@@ -1,5 +1,5 @@
 // <imp-frame> — blob-free HTTP-CSP opaque sandbox, private MessageChannel & SEP-1865 MCP Apps host (ui/SPEC.md §7.2.6, §7.3 #100).
-import { type ImpClient, createImpClient, getDefaultImpClient } from '../core/client';
+import { type ImpClient, createImpClient, getDefaultImpClient } from '../core/host/client';
 import { type DispatchResult, type Dispatcher, type JsonSchema, MAX_SCHEMA_DEPTH, defaultDispatcher, mintClientOpId, validateJsonSchema } from '../core/dispatch';
 import { type Capability, type CapabilityManifest, type ConfirmIntent, type DoorClass, can, canRead, canWrite, isReadOnlyCapability, requestConfirm } from '../core/doors';
 import { type DrivableHandle, type JsonObject, type JsonValue, MAX_STATE_BYTES, attachDrivable } from '../core/drivable';
@@ -7,7 +7,7 @@ import { cycleFocusRegion, ensureFocusVisible, isElementInert, isElementVisible,
 import { checkCapabilities, freezeManifest, isPlainObject as isO, isProtoKey as isPK, isValidCapability as isVC, utf8 } from '../core/mount';
 import { attachPress } from '../core/press';
 import { ESCAPE_FOCUS_DIRS, FRAME_CHORDS, FRAME_READ_KINDS, type EscapeFocusDir, type FrameAvailability, type FrameBridgeMsg as CoreFrameBridgeMsg, type FrameChord, type FrameEndpoint, type FrameSelectionRef, type FrameStateMethod, bindFramePort, createFrameChannel } from '../core/transports/frame';
-import type { InboundSyncEvent, SyncCursor, SyncDeltaOp, SyncTransport, TransportCommitRequest, TransportReadQuery } from '../core/transports/store';
+import type { InboundSyncEvent, SyncCursor, SyncDeltaOp, SyncTransport, TransportCommitRequest, TransportReadQuery } from '../core/transports/types';
 import { type FrameToolSpec, MAX_FRAME_DIRECT_TOOLS, MAX_FRAME_TOOLS, type WebMcpRegistry, sanitizeToolDescription } from '../core/webmcp/registry';
 import { type ResolvedTheme, THEME_TOKEN_NAMES, type ThemeTokenName, onThemeChange, resolveTheme } from '../theme/index';
 

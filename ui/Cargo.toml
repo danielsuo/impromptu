@@ -58,6 +58,10 @@ name = "settings_api_test"
 path = "tests/settings_api_test.rs"
 
 [[test]]
+name = "plugin_setup_api_test"
+path = "tests/plugin_setup_api_test.rs"
+
+[[test]]
 name = "aux_artifacts_test"
 path = "tests/aux_artifacts_test.rs"
 
@@ -98,8 +102,8 @@ name = "onboarding_ui_test"
 path = "tests/onboarding_ui_test.rs"
 
 [[test]]
-name = "view_spec_and_widget_frame_test"
-path = "tests/view_spec_and_widget_frame_test.rs"
+name = "view_spec_and_frame_test"
+path = "tests/view_spec_and_frame_test.rs"
 
 [[test]]
 name = "usage_quota_test"
@@ -118,6 +122,10 @@ name = "attachments_api_test"
 path = "tests/attachments_api_test.rs"
 
 [[test]]
+name = "blobs_api_test"
+path = "tests/blobs_api_test.rs"
+
+[[test]]
 name = "device_auth_test"
 path = "tests/device_auth_test.rs"
 
@@ -129,8 +137,20 @@ path = "tests/tasks_api_test.rs"
 name = "flywheel_triage_api_test"
 path = "tests/flywheel_triage_api_test.rs"
 
+[[test]]
+name = "flywheel_control_api_test"
+path = "tests/flywheel_control_api_test.rs"
+
+[[test]]
+name = "shell_http2_cache_test"
+path = "tests/shell_http2_cache_test.rs"
+
+[[test]]
+name = "agents_api_test"
+path = "tests/agents_api_test.rs"
+
 [dependencies]
-axum.workspace = true
+axum = { workspace = true, features = ["http2"] }
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -160,7 +180,13 @@ tokio-stream.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 agent_test_common.workspace = true
+image.workspace = true
+impromptu_agents.workspace = true
+impromptu_claude.workspace = true
+impromptu_codex.workspace = true
+impromptu_acp.workspace = true
 impromptu_cron.workspace = true
 impromptu_flywheel.workspace = true
 impromptu_fs.workspace = true
@@ -168,6 +194,7 @@ impromptu_tape.workspace = true
 impromptu_turn.workspace = true
 impromptu_ui_assets.workspace = true
 impromptu_workbench.workspace = true
+reqwest.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }

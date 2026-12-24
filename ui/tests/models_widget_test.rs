@@ -17,9 +17,15 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
 
     let models_dir = impromptu_core::plugin::find_builtin_plugin_dir("models")
         .expect("locate builtin plugins/models manifest");
+    let gemini_dir = impromptu_core::plugin::find_builtin_plugin_dir("gemini")
+        .expect("locate builtin plugins/gemini manifest");
     assert!(
         impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-models").is_some(),
         "impromptu-models binary must be resolvable for standalone UI OOP dispatch"
+    );
+    assert!(
+        impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-gemini").is_some(),
+        "impromptu-gemini binary must be resolvable for standalone UI OOP dispatch"
     );
 
     // 1. Configured `[gemini]` endpoint: `POST /api/models/refresh` on standalone `ServerConfig`
@@ -49,14 +55,28 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
     let cfg_path = cfg_tmp.path().join("config.toml");
     std::fs::write(
         &cfg_path,
-        format!("[gemini]\nbase_url = \"http://{mock_addr}\"\nallow_unauthenticated = true\n"),
+        format!(
+            "[plugins.gemini]\nenabled = true\ngrant_manifest = true\n\n[gemini]\nbase_url = \"http://{mock_addr}\"\nallow_unauthenticated = true\n"
+        ),
     )
     .unwrap();
+    let secrets = std::sync::Arc::new(
+        impromptu_services::secrets::SecretStore::vault_only(cfg_tmp.path().join("state"))
+            .with_env_fallback(false),
+    );
+    secrets
+        .set_secret(
+            "GEMINI_API_KEY",
+            "AIza-test-standalone-ui-key",
+            impromptu_services::secrets::SetSecretOptions::for_plugin("gemini"),
+        )
+        .unwrap();
+    let setup_rt = impromptu_services::plugin_host::PluginHostSetup::system(secrets, None);
     let (u, _, st) = Ui::start_seeded("standalone_models_refresh.db", |_, _| {}, |mut c| {
         c.config_path = Some(cfg_path.clone());
-        c.builtin_plugin_roots = vec![models_dir.clone()];
+        c.builtin_plugin_roots = vec![models_dir.clone(), gemini_dir.clone()];
         c.poll_ms = 25;
-        c
+        c.with_plugin_setup(setup_rt)
     })
     .await;
 
@@ -92,8 +112,8 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
     u.end().await;
     mock_srv.abort();
 
-    // 2. Unconfigured default-enabled `[gemini]` (no API key): `POST /api/models/refresh` emits
-    //    neither `quota.refresh.started` nor `quota.refresh.failed`.
+    // 2. Default-OFF unconfigured `[gemini]` (no API key): `POST /api/models/refresh` emits
+    //    neither `quota.refresh.started` nor `quota.refresh.failed`, and opens zero Inbox cards.
     let uncfg_path = cfg_tmp.path().join("unconfigured.toml");
     std::fs::write(
         &uncfg_path,
@@ -102,7 +122,7 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
     .unwrap();
     let (u2, _, st2) = Ui::start_seeded("standalone_models_unconfigured.db", |_, _| {}, |mut c| {
         c.config_path = Some(uncfg_path.clone());
-        c.builtin_plugin_roots = vec![models_dir.clone()];
+        c.builtin_plugin_roots = vec![models_dir.clone(), gemini_dir.clone()];
         c.poll_ms = 25;
         c
     })
@@ -117,6 +137,16 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
             QUOTA_REFRESH_STARTED_EVENT | QUOTA_REFRESH_FAILED_EVENT | QUOTA_UPDATED_EVENT
         )),
         "unconfigured builtin gemini must stay silent on wildcard refresh: {evs2:?}"
+    );
+    let inbox_cards = st2
+        .node_query(impromptu_store::NodeQuery {
+            tags: vec![impromptu_services::inbox::INBOX_NODE_KIND.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        inbox_cards.is_empty(),
+        "default-OFF gemini must open zero setup_required Inbox cards: {inbox_cards:?}"
     );
     u2.end().await;
 }

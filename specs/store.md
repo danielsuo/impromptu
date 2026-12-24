@@ -151,3 +151,38 @@ caller-supplied `&[EdgeBackfillRule]` slice:
     == 0`, `deduplicated == 0`, zero commits emitted), and backfill works even
     while `enforce_registered_schemas` is already enabled provided each target
     `EdgeKind` is registered.
+
+--------------------------------------------------------------------------------
+
+## 5. SQLite WAL Reader Pool & Connection PRAGMAs (`features = ["sqlite"]`)
+
+`impromptu_store` keeps `default = []` strictly zero-`rusqlite`. When built with
+the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
+
+-   **Bounded read-only pool + serialized writer**: File-backed WAL stores pair
+    one serialized read-write connection (`commit`, `ensure_table`,
+    `drop_table`, `prune_events`, `advance_after_cursor`, `op_dedupe`
+    mutations, `compact`, and schema migrations) with a lazy bounded pool of
+    `4..=8` (`SQLITE_READ_POOL_MIN_SIZE..=SQLITE_READ_POOL_MAX_SIZE`, sized
+    from host parallelism via `sqlite_read_pool_size`) `SQLITE_OPEN_READ_ONLY`
+    + `PRAGMA query_only = ON` connections serving all read-only `Store` and
+    `core::rpc` queries (`StoreRead::*` including repeatable-read
+    `StoreRead::Snapshot`, tag queries, `active_nodes_page`,
+    `query_tagged_page`, `query_incoming_tree`, `try_read_table_spec`,
+    `after_cursor`, `op_status`, `lookup_commit_dedupe`, `compact` dry-runs,
+    and `store/watch` catch-up).
+-   **Tuned PRAGMAs**: Connections apply `busy_timeout = 5000`,
+    `journal_mode = WAL` (file-backed writer), `synchronous = NORMAL` (writer),
+    `cache_size = -64000` (64 MiB), `mmap_size = 268435456` (256 MiB,
+    file-backed stores), and `temp_store = MEMORY`, wrapped in bounded
+    `SQLITE_BUSY` / `SQLITE_LOCKED` retry with jittered backoff.
+-   **Consistency, fallback & lifecycle**: Pooled readers return in autocommit
+    mode after every query so commits are immediately visible to subsequent
+    reads and idle connections never pin WAL checkpoints. `:memory:`, in-memory
+    URIs, `immutable=1` URIs, and non-WAL rollback-journal stores skip reader
+    pooling automatically. `SqliteBackend::open_read_only` and `mode=ro` URIs
+    reject writes without creating files or running DDL, schema DDL flushes
+    reader prepared-statement caches, `compact` drains pooled readers before
+    `VACUUM` + `wal_checkpoint(TRUNCATE)`, and dropping or closing a store (and
+    any attached siblings) stops the WAL watcher and closes all pooled reader
+    file descriptors before the primary connection.

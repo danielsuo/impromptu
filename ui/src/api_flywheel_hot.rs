@@ -262,7 +262,7 @@ pub(crate) fn project_dashboard_json_with_tz(
             let next_at = it.transitions.get(i + 1).map(|nxt| nxt.at_ms);
             let end_ms = next_at.map_or(now_ms, |t| t.min(now_ms));
             if tp.at_ms <= now_ms && end_ms >= window_start_ms {
-                stage_dwell[si].push((end_ms - tp.at_ms).max(0));
+                stage_dwell[si].push(end_ms.saturating_sub(tp.at_ms).max(0));
             }
             if overlaps_pressure {
                 let lo = sample_ts.partition_point(|&s| s < tp.at_ms);
@@ -287,7 +287,7 @@ pub(crate) fn project_dashboard_json_with_tz(
 
         match it.stage {
             PipelineStage::Queued => {
-                let age = (now_ms - it.stage_entered_ms).max(0);
+                let age = now_ms.saturating_sub(it.stage_entered_ms).max(0);
                 match it.queued_bucket.unwrap_or(QueuedBucket::Ready) {
                     QueuedBucket::Ready => {
                         ready_count += 1;
@@ -328,7 +328,7 @@ pub(crate) fn project_dashboard_json_with_tz(
                 landed_all_time += 1;
                 if let Some(lms) = it.landed_ms {
                     if landed_in_win {
-                        let cycle_ms = (lms - it.created_ms).max(0);
+                        let cycle_ms = lms.saturating_sub(it.created_ms).max(0);
                         cycle_samples.push(cycle_ms);
                         landed_tiers[it.batch_tier.index()] += 1;
                         if let Some(rec_ms) = latest_recovery_ms {
@@ -383,7 +383,7 @@ pub(crate) fn project_dashboard_json_with_tz(
                     stage_by_exec[fi * n_exec + e] += 1;
                 }
                 if is_active {
-                    let age = (now_ms - it.stage_entered_ms).max(0);
+                    let age = now_ms.saturating_sub(it.stage_entered_ms).max(0);
                     if stage_oldest[fi].is_none_or(|(cur, _)| age > cur) {
                         stage_oldest[fi] = Some((age, it.id.as_str()));
                     }
@@ -737,7 +737,7 @@ pub(crate) fn project_dashboard_json_with_tz(
                 title: it.title.clone(),
                 detail,
                 blocks_count: it.blocks_count,
-                age_ms: (now_ms - it.stage_entered_ms).max(0),
+                age_ms: now_ms.saturating_sub(it.stage_entered_ms).max(0),
                 primary_action,
                 task_id: Some(it.id.clone()),
                 binding_id: None,
@@ -844,7 +844,7 @@ pub(crate) fn project_dashboard_json_with_tz(
                 task_status: Some(it.raw_status.clone()),
                 task_owner: it.owner.clone(),
                 change_ref: it.change_ref.clone(),
-                age_ms: (now_ms - it.updated_at_ms).max(0),
+                age_ms: now_ms.saturating_sub(it.updated_at_ms).max(0),
             });
         }
     }
@@ -908,8 +908,8 @@ pub(crate) fn project_dashboard_json_with_tz(
                 "is_active": it.stage.is_active(),
                 "raw_status": it.raw_status,
                 "priority": it.priority,
-                "stage_age_ms": (now_ms - it.stage_entered_ms).max(0),
-                "total_age_ms": (it.landed_ms.unwrap_or(now_ms) - it.created_ms).max(0),
+                "stage_age_ms": now_ms.saturating_sub(it.stage_entered_ms).max(0),
+                "total_age_ms": it.landed_ms.unwrap_or(now_ms).saturating_sub(it.created_ms).max(0),
                 "batch_tier": it.batch_tier.as_str(),
                 "change_ref": it.change_ref,
                 "url": it.url,
@@ -958,7 +958,9 @@ pub(crate) fn project_dashboard_json_with_tz(
         .collect();
 
     let th = &snap.train_health;
-    let submit_lane_state = if th.baseline_red.is_some() {
+    let submit_lane_state = if th.merge_paused {
+        "paused"
+    } else if th.baseline_red.is_some() {
         "baseline_red"
     } else if th.merge_backoff_until_ms.is_some_and(|u| u > now_ms) {
         "backoff"
@@ -968,7 +970,9 @@ pub(crate) fn project_dashboard_json_with_tz(
             .and_then(|v| v.get("phase").and_then(Value::as_str))
             .unwrap_or(if approved_count > 0 { "draining" } else { "idle" })
     };
-    let promote_lane_state = if th.blocked_culprit_rev.is_some() {
+    let promote_lane_state = if th.promote_paused {
+        "paused"
+    } else if th.blocked_culprit_rev.is_some() {
         "blocked"
     } else if submitted_count > 0 {
         "promoting"
@@ -1071,6 +1075,9 @@ pub(crate) fn project_dashboard_json_with_tz(
     let lane_health_json = json!({
         "submit_lane": {
             "state": submit_lane_state,
+            "paused": th.merge_paused,
+            "pause_reason": th.merge_pause_reason,
+            "paused_by": th.merge_paused_by,
             "queued": approved_count,
             "in_batch": approved_in_batch,
             "waiting_batch": approved_waiting_batch,
@@ -1079,9 +1086,13 @@ pub(crate) fn project_dashboard_json_with_tz(
             "baseline_red": th.baseline_red,
             "backoff_until_ms": th.merge_backoff_until_ms.filter(|&u| u > now_ms),
             "consecutive_errors": th.merge_consecutive_errors,
+            "last_error": th.merge_last_error,
         },
         "promote_lane": {
             "state": promote_lane_state,
+            "paused": th.promote_paused,
+            "pause_reason": th.promote_pause_reason,
+            "paused_by": th.promote_paused_by,
             "promoting": submitted_count,
             "promoting_targets": promoting_targets,
             "target_tip": promoting_target_tip,
@@ -1089,6 +1100,7 @@ pub(crate) fn project_dashboard_json_with_tz(
             "last_promoted_rev": snap.last_promoted_rev,
             "last_promoted_binary_rev": snap.last_promoted_binary_rev,
             "blocked_culprit_rev": th.blocked_culprit_rev,
+            "last_error": th.promote_last_error,
         },
         "merge_train": {
             "window": window.as_str(),

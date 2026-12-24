@@ -42,8 +42,8 @@ Pair with [`agent-docs.md`](agent-docs.md) for agent-consumed documentation and
     (`check`/`sync`/`rollback`), backups, and basic troubleshooting.
 3.  **Customizer & plugin/stack author:** Layers a `user` `[[stack]]` directory,
     writes `SKILL.md` guides, themes, `.layout.json` layouts, panes/widgets,
-    sandboxed `/widget_frame` modules, or `plugin.toml` plugins using
-    `imp plugin` and `imp inspect`, and shares changes upstream (see
+    sandboxed `<imp-frame>` (`/api/frame`) modules, or `plugin.toml` plugins
+    using `imp plugin` and `imp inspect`, and shares changes upstream (see
     [`flywheel-publish.md`](flywheel-publish.md)).
 4.  **Downstream integrator / host author:** Layers an `org` `[[stack]]`
     overlay, configures custom `[flywheel.*]` hooks or `WorkspaceBackend`

@@ -333,7 +333,8 @@ export class ImpOmnibox extends HTMLElement {
   }
   private _evalTrigger(keepCursor = false): void {
     if (!this._input || !this.isConnected || this._composing) return;
-    const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, m: TriggerMatch | null = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
+    const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, rawMatch: TriggerMatch | null = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
+    const m: TriggerMatch | null = rawMatch ?? (!srch && this.dataset['bareQuery'] === 'true' && this._value.trim().length > 0 && !this._value.includes('\n') && !this._value.trimStart().startsWith('@') ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null);
     if (!m || mKey(m) === this._dismissed || m.trigger === this._dismissed) { this._closePopup(); return; }
     const pg = m.trigger === '?' && this._isPageQuery(), s = srch || pg, off = pg ? 1 : 0, raw = off ? this._value.slice(1) : this._value, rCaret = Math.max(0, caret - off);
     const prevId = keepCursor ? this._results[this._activeIdx]?.item.id : undefined, parsed = s ? parsePageSearchQuery(raw, rCaret) : null;

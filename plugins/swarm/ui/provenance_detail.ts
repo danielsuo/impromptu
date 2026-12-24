@@ -3,7 +3,7 @@
 import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import type { IconName, ImpIcon } from '@imp/components/icon.js';
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { getTopFocusLayer, isElementInert, registerEscapePreemptor } from '@imp/core/focus.js';
 import { formatRelativeTime } from '@imp/core/format.js';
 import type { EdgeRecord, Handle, NodeRecord } from '@imp/core/state.js';
@@ -270,6 +270,8 @@ export interface WorkDetailHost<T extends WorkItemLike> {
   readonly onOpenThread: (item: T) => void;
   readonly onOpenTask?: ((id: string) => void) | undefined;
   readonly canOpenTask?: (() => boolean) | undefined;
+  readonly onOpenDiff?: ((change: string, taskId: string) => void) | undefined;
+  readonly canOpenDiff?: (() => boolean) | undefined;
   readonly getWorkById?: (() => ReadonlyMap<string, T>) | undefined;
   readonly getWorkNode?: ((id: string) => NodeRecord | null | undefined) | undefined;
   readonly getWorkEdges?: ((id: string) => readonly EdgeRecord[]) | undefined;
@@ -340,6 +342,7 @@ export function createWorkDetailView<T extends WorkItemLike>(h: WorkDetailHost<T
   let loadingId = '';
   let failedId = '';
   let curItem: T | null = null;
+  let curChange = '';
   let curRefs: WorkRefLinks | null = null;
 
   const back = mkEl(doc, 'button');
@@ -364,10 +367,12 @@ export function createWorkDetailView<T extends WorkItemLike>(h: WorkDetailHost<T
     b.addEventListener('imp-action', onRun);
     return b;
   };
+  const openDiff = mkCta('open-diff', 'Open diff', () => { if (curItem && curChange) h.onOpenDiff?.(curChange, curItem.id); });
+  openDiff.setAttribute('variant', 'secondary');
   const openTask = mkCta('open-task', 'Open task', () => { if (curItem) h.onOpenTask?.(curItem.id); });
   const openThread = mkCta('open-thread', 'Open thread', () => { if (curItem?.threadId) h.onOpenThread(curItem); });
   openThread.setAttribute('variant', 'primary');
-  foot.append(footNote, openTask, openThread);
+  foot.append(footNote, openDiff, openTask, openThread);
 
   const card = mkEl(doc, 'div', 'swarm-prov-pop-item');
   card.dataset['part'] = 'work-detail';
@@ -740,11 +745,17 @@ export function createWorkDetailView<T extends WorkItemLike>(h: WorkDetailHost<T
 
     const isSelf = Boolean(item.threadId && item.threadId === curThread);
     const canThread = Boolean(item.threadId && !isSelf);
+    curChange = subCh || pendCh;
+    const diffOk = h.canOpenDiff
+      ? h.canOpenDiff()
+      : Boolean(doc.querySelector?.('[data-wb-view="diff"]:not([data-wb-disabled="true"])'));
+    const canDiff = Boolean(curChange && h.onOpenDiff && diffOk);
     setHidden(footNote, !isSelf);
+    setHidden(openDiff, !canDiff);
     setHidden(openThread, !canThread);
     setHidden(openTask, !canTask);
     setAttr(openTask, 'variant', canThread ? 'secondary' : 'primary');
-    setHidden(foot, !isSelf && !canThread && !canTask);
+    setHidden(foot, !isSelf && !canThread && !canTask && !canDiff);
 
     const prev = stack.length > 1 ? stack[stack.length - 2]! : null;
     const prevLbl = prev ? shortLabel(prev.id, resolve(prev.id, list, map).ref?.kind) : listTitle;

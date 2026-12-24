@@ -23,9 +23,10 @@ use impromptu_services::settings::{
     SettingsFileView, SettingsLayerInput, SettingsSnapshot, SnapshotBuildParams,
 };
 use impromptu_services::settings_patch::{
-    parse_user_config_toml, patch_user_config_toml, read_user_config_raw, redact_user_config_toml,
-    PatchOptions, SettingDiagnostic, SettingsErrorCode, SettingsPatchError, SettingsPatchOp,
-    SettingsPatchRequest, EMPTY_CONFIG_SHA256, MAX_USER_CONFIG_BYTES,
+    is_user_config_writable, parse_user_config_toml, patch_user_config_toml, read_user_config_raw,
+    redact_user_config_toml, PatchOptions, SettingDiagnostic, SettingsErrorCode,
+    SettingsPatchError, SettingsPatchOp, SettingsPatchRequest, EMPTY_CONFIG_SHA256,
+    MAX_USER_CONFIG_BYTES,
 };
 use impromptu_core::plugin::discovery::load_spec_from_path;
 use impromptu_core::plugin::{PluginReloadHandle, PluginSpec};
@@ -87,26 +88,58 @@ impl PartialEq for PluginReloadHook {
 
 impl Eq for PluginReloadHook {}
 
-/// Per-server boot baseline tracking reversible `pendingRestartKeys`.
+/// Per-server boot baseline tracking reversible `pendingRestartKeys` and cache generation.
 #[derive(Default)]
 pub(crate) struct SettingsRuntimeState {
     boot: StdMutex<BootSettingsSnapshot>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl SettingsRuntimeState {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn snapshot_and_extend(
-        &self,
-        catalog: &SettingsCatalog,
-        provenance: &ConfigProvenance,
-    ) -> BootSettingsSnapshot {
+    pub(crate) fn new() -> Self { Self::default() }
+    pub(crate) fn generation(&self) -> u64 { self.generation.load(std::sync::atomic::Ordering::Acquire) }
+    pub(crate) fn bump_generation(&self) { self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+    pub(crate) fn snapshot_and_extend(&self, catalog: &SettingsCatalog, provenance: &ConfigProvenance) -> BootSettingsSnapshot {
         let mut guard = self.boot.lock().unwrap_or_else(|e| e.into_inner());
+        let before = format!("{guard:?}");
         guard.extend_missing(catalog, provenance);
+        if format!("{guard:?}") != before { self.bump_generation(); }
         guard.clone()
     }
+}
+
+type CachedSettingsPayload = (crate::services::CachedProjectionHit, String);
+
+async fn load_cached_settings_payload(
+    s: &AppState, is_raw: bool,
+    encode: fn(&ServerConfig, &SettingsRuntimeState, &LoadedSettingsContext) -> Result<crate::flywheel_index::EncodedPayload, SettingsPatchError>,
+) -> Result<Result<CachedSettingsPayload, SettingsPatchError>, crate::server::ApiErr> {
+    let (cfg, host, rt, cache, act) = (s.cfg.clone(), Arc::clone(&s.plugin_host), Arc::clone(&s.settings_state), Arc::clone(&s.read_cache), s.active.borrow().clone());
+    blocking(move || {
+        let paths = resolve_settings_paths(&cfg);
+        let key = crate::services::build_settings_cache_key(&crate::services::SettingsMetaArgs { cfg: &cfg, user_path: paths.user_path.as_deref(), bundle_path: paths.bundle_path.as_deref(), protected_paths: &paths.protected_paths, host: &host, eff: None, is_raw });
+        let pre_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
+        let writable = || paths.user_path.as_deref().is_some_and(|p| is_user_config_writable(p, &paths.protected_paths));
+        let hh = crate::services::hash_plugin_host_specs(&host);
+        if let Some(hit) = cache.get_settings_cached(&key, &pre_cfg, (&act.store, &act.store_path), writable, (rt.generation(), hh)) {
+            return Ok(Ok((hit, act.store_id)));
+        }
+        let ep = cache.settings_epoch();
+        Ok(load_settings_context(&cfg, &host).and_then(|ctx| {
+            let payload = encode(&cfg, &rt, &ctx)?;
+            let eff2 = ctx.paths.user_path.as_deref().filter(|_| ctx.exists).or(ctx.paths.bundle_path.as_deref());
+            let (k2, wp, hh2) = crate::services::collect_settings_watch_and_host(crate::services::SettingsMetaArgs { cfg: &cfg, user_path: ctx.paths.user_path.as_deref(), bundle_path: ctx.paths.bundle_path.as_deref(), protected_paths: &ctx.paths.protected_paths, host: &host, eff: eff2, is_raw });
+            let mut ev = BTreeSet::new();
+            let _ = ctx.catalog.build_env_layer(|var| { ev.insert(var.to_string()); None });
+            let post_cfg = crate::tasks_cache::TasksConfigStamp::capture(&cfg);
+            let slot = crate::services::build_settings_cache_slot(crate::services::SettingsSlotArgs { cfg_stamp: post_cfg.clone(), user_writable: ctx.writable, watched_paths: wp, host_hash: hh2, env_vars: ev.into_iter().collect(), store: &act.store, store_path: &act.store_path, runtime_gen: rt.generation(), payload: payload.clone() });
+            let hit = crate::services::CachedProjectionHit { payload, store_uid: slot.store_uid.clone().unwrap_or_default(), body_digest: slot.body_digest.clone() };
+            if k2 == key && hh2 == hh && post_cfg == pre_cfg {
+                cache.put_settings_cached(ep, k2, slot);
+            }
+            Ok((hit, act.store_id))
+        }))
+    }).await
 }
 
 /// Resolved write target (`user_path`) and read-only Layer-1 bundle path (`bundle_path`).
@@ -842,6 +875,7 @@ pub(crate) fn collect_plugin_specs_for_settings(
             }
         }
     }
+    impromptu_services::plugin_setup::insert_registered_builtin_setup_specs(&mut by_name);
     by_name.into_values().collect()
 }
 
@@ -1341,7 +1375,7 @@ fn patch_error_response(err: SettingsPatchError, snapshot: Option<SettingsSnapsh
     json_ok(status, Value::Object(body))
 }
 
-fn is_settings_request_tainted(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn is_settings_request_tainted(state: &AppState, headers: &HeaderMap) -> bool {
     if is_http_untrusted(headers) {
         return true;
     }
@@ -1374,7 +1408,7 @@ fn is_settings_request_tainted(state: &AppState, headers: &HeaderMap) -> bool {
     false
 }
 
-fn verify_mutation_csrf(
+pub(crate) fn verify_mutation_csrf(
     cfg: &ServerConfig,
     headers: &HeaderMap,
     trusted_proxy: bool,
@@ -1426,7 +1460,7 @@ fn verify_mutation_csrf(
     Ok(())
 }
 
-fn is_direct_human_caller(caller: &Caller, headers: &HeaderMap) -> bool {
+pub(crate) fn is_direct_human_caller(caller: &Caller, headers: &HeaderMap) -> bool {
     if !caller.is_human() && caller.principal.trim() != "human" {
         return false;
     }
@@ -1507,17 +1541,15 @@ fn infer_diagnostic_path(msg: &str) -> String {
 
 /// `GET /api/settings` — returns the rolled-up [`SettingsSnapshot`] with 6-layer provenance,
 /// opaque `secretState` (never any secret value/prefix), `baseHash`, and `pendingRestartKeys`.
-pub(crate) async fn handle_get_settings(State(s): State<AppState>) -> Response {
-    let cfg = s.cfg.clone();
-    let host = Arc::clone(&s.plugin_host);
-    let runtime = Arc::clone(&s.settings_state);
-    let res = blocking(move || {
-        Ok(load_settings_context(&cfg, &host)
-            .map(|ctx| snapshot_from_context(&cfg, &runtime, &ctx)))
-    })
-    .await;
-    match res {
-        Ok(Ok(snap)) => json_ok(StatusCode::OK, snap),
+pub(crate) async fn handle_get_settings(
+    State(s): State<AppState>, method: axum::http::Method, headers: HeaderMap,
+    auth: Option<Extension<crate::auth::AuthContext>>,
+) -> Response {
+    match load_cached_settings_payload(&s, false, |cfg, rt, ctx| {
+        crate::tasks_cache::encode_json_payload(&snapshot_from_context(cfg, rt, ctx))
+            .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.1)))
+    }).await {
+        Ok(Ok((hit, sid))) => crate::services::settings_private_etag_response(&s.cfg, &method, &headers, auth.as_ref().map(|e| &e.0), "settings", &sid, hit),
         Ok(Err(err)) => patch_error_response(err, None),
         Err(api_err) => internal_settings_error(api_err.1),
     }
@@ -1533,8 +1565,8 @@ struct RawSettingsResponse {
 /// `GET /api/settings/raw` — returns the read-only comment-preserving user `config.toml` preview
 /// with every secret value replaced server-side by `"[REDACTED]"` (`specs/workbench.md` §3.4).
 pub(crate) async fn handle_get_settings_raw(
-    State(s): State<AppState>,
-    headers: HeaderMap,
+    State(s): State<AppState>, method: axum::http::Method, headers: HeaderMap,
+    auth: Option<Extension<crate::auth::AuthContext>>,
 ) -> Response {
     let caller = match resolve_http_caller(&headers) {
         Ok(c) => c,
@@ -1572,33 +1604,17 @@ pub(crate) async fn handle_get_settings_raw(
         return patch_error_response(SettingsPatchError::forbidden("", e.1), None);
     }
 
-    let cfg = s.cfg.clone();
-    let host = Arc::clone(&s.plugin_host);
-    let res = blocking(move || {
-        Ok(load_settings_context(&cfg, &host).and_then(|ctx| {
-            let redacted = redact_user_config_toml(&ctx.raw_content, &ctx.catalog)?;
-            let display_path = ctx
-                .paths
-                .user_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let override_count = ctx.provenance.user_override_count(&ctx.user_json);
-            Ok(RawSettingsResponse {
-                file: SettingsFileView {
-                    path: display_path,
-                    exists: ctx.exists,
-                    writable: ctx.writable,
-                    base_hash: ctx.base_hash,
-                    override_count,
-                },
-                toml: redacted,
-            })
-        }))
-    })
-    .await;
-    match res {
-        Ok(Ok(resp)) => json_ok(StatusCode::OK, resp),
+    match load_cached_settings_payload(&s, true, |_, _, ctx| {
+        let toml = redact_user_config_toml(&ctx.raw_content, &ctx.catalog)?;
+        let path = ctx.paths.user_path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let resp = RawSettingsResponse {
+            file: SettingsFileView { path, exists: ctx.exists, writable: ctx.writable, base_hash: ctx.base_hash.clone(), override_count: ctx.provenance.user_override_count(&ctx.user_json) },
+            toml,
+        };
+        crate::tasks_cache::encode_json_payload(&resp)
+            .map_err(|e| SettingsPatchError::single(SettingDiagnostic::new("", SettingsErrorCode::ConfigReadOnly, e.1)))
+    }).await {
+        Ok(Ok((hit, sid))) => crate::services::settings_private_etag_response(&s.cfg, &method, &headers, auth.as_ref().map(|e| &e.0), "settings-raw", &sid, hit),
         Ok(Err(err)) => patch_error_response(err, None),
         Err(api_err) => internal_settings_error(api_err.1),
     }
@@ -1863,6 +1879,9 @@ pub(crate) async fn handle_patch_settings(
     };
 
     if !validate_only && work.wrote {
+        s.settings_state.bump_generation();
+        s.read_cache.invalidate_settings();
+        s.read_cache.invalidate_mvp_plugins();
         let browser_only = !work.changed_paths.is_empty()
             && work
                 .changed_paths
@@ -1888,6 +1907,7 @@ pub(crate) async fn handle_patch_settings(
                         redact_secrets(&err)
                     );
                 }
+                crate::plugins::sync_patched_plugin_enables(&store_for_sync.store, &user_path, &changed_for_evt);
                 if let Err(err) = crate::plugins::sync_plugin_skills_to_store(
                     &store_for_sync.store,
                     Some(&user_path),
@@ -1979,6 +1999,9 @@ pub(crate) async fn handle_patch_settings(
                 }
             }
             s.plugin_host.notify_reconcile();
+            s.settings_state.bump_generation();
+            s.read_cache.invalidate_settings();
+            s.read_cache.invalidate_mvp_plugins();
         }
     }
 

@@ -3,15 +3,33 @@
 
 import type { BadgeTone, BadgeVariant, ImpBadge } from '@imp/components/badge.js';
 import { formatRelativeTime } from '@imp/core/format.js';
-import { normalizeChannelParam } from './channel_mute.js';
+import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
+import type { NodeRecord } from '@imp/core/state.js';
+import {
+  SWARM_DETAIL_LRU_MAX,
+  type ScopedLru,
+  type SwarmCachePartition,
+  createScopedLru,
+  getSharedOfflineCache,
+  normalizeChannelParam,
+  wipeSwarmAuth,
+} from './channel_mute.js';
 import type { GraphMessage, ReplySummary } from './graph.js';
+import type { HistoryPageResult, HistoryScope } from './history_cache.js';
 import {
   type ThreadReadCursor,
   type ThreadReadMessage,
   isSelfReplyAuthor,
   isThreadReplyUnread,
 } from './message_status.js';
-import { extractMentions, isSelfMentionTarget, normalizeUserHandle } from './tokens.js';
+import {
+  type AttachmentThumbWidth,
+  extractMentions,
+  isRasterThumbMime,
+  isSelfMentionTarget,
+  normalizeUserHandle,
+  parseBlobThumbWidth,
+} from './tokens.js';
 
 export const EMPTY_MENTION_COUNTS: ReadonlyMap<string, number> = new Map();
 export const EMPTY_MENTION_IDS: ReadonlySet<string> = new Set();
@@ -791,4 +809,466 @@ export function buildChatBreadcrumbSegments(
 /** Dispatches a bubbling `imp-workbench-detail` breadcrumb update for the Chat view. */
 export function dispatchChatCrumb(host: HTMLElement, keys: readonly string[], segments: readonly ChatBreadcrumbSegment[]): void {
   host.dispatchEvent(new CustomEvent('imp-workbench-detail', { bubbles: true, detail: { view: 'chat', keys, segments } }));
+}
+
+// Inline blob image binding (near-viewport IntersectionObserver, raster thumbnails & full-res fallback).
+
+/** Bounded `IntersectionObserver` margin for deferring inline attachment blob fetches until near-viewport. */
+export const SWARM_BLOB_IO_ROOT_MARGIN = '200px' as const;
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const BLOB_ID_RE = /^[a-z0-9][a-z0-9_-]{0,127}$/i;
+
+/** Optional thumbnail tier, MIME guard, and near-viewport deferral flags for `bindClientImage`. */
+export interface BindClientImageOptions {
+  readonly thumbWidth?: AttachmentThumbWidth;
+  readonly thumbUrl?: string;
+  readonly mime?: string;
+  readonly defer?: boolean;
+}
+
+interface BlobIoBucket {
+  readonly io: IntersectionObserver;
+  readonly pending: Map<Element, () => void>;
+}
+
+const blobIoBySig = new WeakMap<AbortSignal, Map<typeof IntersectionObserver, BlobIoBucket>>();
+
+function deferNearViewport(img: HTMLImageElement, sig: AbortSignal | undefined, start: () => void): void {
+  if (sig?.aborted) return;
+  const win = img.ownerDocument?.defaultView as { readonly IntersectionObserver?: unknown } | null | undefined;
+  const rawCtor = win?.IntersectionObserver ?? (globalThis as { readonly IntersectionObserver?: unknown }).IntersectionObserver;
+  if (typeof rawCtor !== 'function') { start(); return; }
+  const Ctor = rawCtor as typeof IntersectionObserver;
+  if (!sig) {
+    let io: IntersectionObserver | null = null;
+    try {
+      io = new Ctor((entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting || e.intersectionRatio > 0) {
+            try { io?.disconnect(); } catch { /* ignore */ }
+            start();
+            return;
+          }
+        }
+      }, { rootMargin: SWARM_BLOB_IO_ROOT_MARGIN });
+      io.observe(img);
+    } catch {
+      try { io?.disconnect(); } catch { /* ignore */ }
+      start();
+    }
+    return;
+  }
+  let byCtor = blobIoBySig.get(sig);
+  if (!byCtor) {
+    const created = new Map<typeof IntersectionObserver, BlobIoBucket>();
+    blobIoBySig.set(sig, created);
+    sig.addEventListener('abort', () => {
+      blobIoBySig.delete(sig);
+      for (const b of created.values()) {
+        b.pending.clear();
+        try { b.io.disconnect(); } catch { /* ignore */ }
+      }
+      created.clear();
+    }, { once: true });
+    byCtor = created;
+  }
+  const map = byCtor;
+  let bucket = map.get(Ctor);
+  if (!bucket) {
+    const pending = new Map<Element, () => void>();
+    let io: IntersectionObserver | null = null;
+    try {
+      io = new Ctor((entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting && !(e.intersectionRatio > 0)) continue;
+          const cb = pending.get(e.target);
+          if (!cb) continue;
+          pending.delete(e.target);
+          try { io?.unobserve(e.target); } catch { /* ignore */ }
+          if (!sig.aborted) cb();
+        }
+        if (pending.size > 64) {
+          for (const el of [...pending.keys()]) {
+            if (el.isConnected === false) {
+              pending.delete(el);
+              try { io?.unobserve(el); } catch { /* ignore */ }
+            }
+          }
+        }
+        if (pending.size === 0) {
+          map.delete(Ctor);
+          try { io?.disconnect(); } catch { /* ignore */ }
+        }
+      }, { rootMargin: SWARM_BLOB_IO_ROOT_MARGIN });
+    } catch {
+      start();
+      return;
+    }
+    bucket = { io, pending };
+    map.set(Ctor, bucket);
+  }
+  bucket.pending.set(img, start);
+  try {
+    bucket.io.observe(img);
+  } catch {
+    bucket.pending.delete(img);
+    if (bucket.pending.size === 0) {
+      map.delete(Ctor);
+      try { bucket.io.disconnect(); } catch { /* ignore */ }
+    }
+    start();
+  }
+}
+
+function shouldFallbackThumb(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { readonly status?: unknown; readonly code?: unknown; readonly name?: unknown };
+  return e.name !== 'AbortError' && (e.status === 422 || e.code === 'E_OFFLINE_UNCACHED');
+}
+
+/** Marks an image attachment thumbnail button as unavailable offline (idempotent). */
+export function markAttachmentOffline(
+  doc: Document,
+  btn: HTMLButtonElement,
+  img: HTMLImageElement,
+  name: string,
+): void {
+  if (btn.dataset['offline'] === '1') return;
+  btn.dataset['offline'] = '1';
+  btn.disabled = true;
+  btn.setAttribute('aria-label', `${name} — Unavailable offline`);
+  img.hidden = true;
+  const chip = doc.createElement('span');
+  chip.className = 'swarm-att-offline';
+  chip.textContent = 'Unavailable offline';
+  btn.appendChild(chip);
+}
+
+/** Binds a blob/root-relative image URL via `ImpClient`, with optional lazy raster thumbnail & full-res fallback. */
+export function bindClientImage(
+  img: HTMLImageElement,
+  path: string,
+  client?: ImpClient,
+  sig?: AbortSignal,
+  blobId?: string,
+  onError?: () => void,
+  opts?: BindClientImageOptions,
+): boolean {
+  const cl = client ?? getDefaultImpClient();
+  const initCache = sig ? getSharedOfflineCache() : null;
+  const rawTw = opts?.thumbWidth === 320 || opts?.thumbWidth === 640 ? opts.thumbWidth : null;
+  const wantThumb = rawTw !== null || Boolean(opts?.thumbUrl);
+  let id = blobId ?? '';
+  if (!id && path.startsWith('/api/blobs/') && (((cl.authKind === 'bearer' || initCache) && sig) || wantThumb)) {
+    const raw = path.slice('/api/blobs/'.length);
+    if (raw && !/[/?#]/.test(raw)) {
+      try { id = decodeURIComponent(raw); } catch { return false; }
+      if (!id) return false;
+    }
+  }
+  const mimeOk = opts?.mime === undefined || isRasterThumbMime(opts.mime);
+  const tw = mimeOk && id && BLOB_ID_RE.test(id)
+    ? (rawTw ?? parseBlobThumbWidth(opts?.thumbUrl, id, path))
+    : null;
+  const fullPath = path || `/api/blobs/${encodeURIComponent(id)}`;
+  const thumbPath = tw ? `/api/blobs/${encodeURIComponent(id)}?w=${tw}` : fullPath;
+
+  const start = (): void => {
+    if (sig?.aborted) return;
+    const cache = sig ? getSharedOfflineCache() : null;
+    if (cache && sig && SHA256_HEX_RE.test(id)) {
+      const base = { signal: sig, element: img, target: img };
+      const applyLease = (lease: { readonly url: string; readonly safeInline: boolean; release(): void }): void => {
+        if (sig.aborted || !lease.safeInline) {
+          lease.release();
+          if (!sig.aborted) onError?.();
+          return;
+        }
+        img.src = lease.url;
+      };
+      const req = tw
+        ? cache.acquireBlobUrl(id, { ...base, thumbWidth: tw }).catch((err: unknown) => {
+            if (sig.aborted || !shouldFallbackThumb(err)) throw err;
+            return cache.acquireBlobUrl(id, base);
+          })
+        : cache.acquireBlobUrl(id, base);
+      void req.then(applyLease, () => { if (!sig.aborted) onError?.(); });
+      return;
+    }
+    if (cl.authKind === 'bearer' && id && sig) {
+      const applyUrl = (u: string): void => {
+        const rev = (): void => URL.revokeObjectURL(u);
+        if (sig.aborted) rev();
+        else { img.src = u; sig.addEventListener('abort', rev, { once: true }); }
+      };
+      const load = async (): Promise<void> => {
+        if (tw) {
+          const doFetch = cl.fetch.bind(cl);
+          const res = await doFetch(thumbPath, { method: 'GET', signal: sig });
+          if (sig.aborted) return;
+          if (res.status === 422) {
+            applyUrl(await cl.fetchBlobObjectUrl(id, sig));
+            return;
+          }
+          if (!res.ok) {
+            if (res.status === 401) wipeSwarmAuth(cache);
+            onError?.();
+            return;
+          }
+          const ct = res.headers?.get?.('content-type') ?? '';
+          if (ct && !isRasterThumbMime(ct)) { onError?.(); return; }
+          const blob = await res.blob();
+          if (sig.aborted) return;
+          applyUrl(URL.createObjectURL(blob));
+          return;
+        }
+        applyUrl(await cl.fetchBlobObjectUrl(id, sig));
+      };
+      void load().catch(() => { if (!sig.aborted) onError?.(); });
+      return;
+    }
+    const resolve = (p: string): string => (p.startsWith('/') ? cl.resolveUrl(p) : p);
+    const fullSrc = resolve(fullPath);
+    const thumbSrc = resolve(thumbPath);
+    if (thumbSrc !== fullSrc && typeof img.addEventListener === 'function') {
+      img.addEventListener('error', () => {
+        if (sig?.aborted) return;
+        if (onError) img.addEventListener('error', () => { if (!sig?.aborted) onError(); }, { once: true });
+        img.src = fullSrc;
+      }, { once: true });
+    }
+    img.src = thumbSrc;
+  };
+
+  if (opts?.defer) deferNearViewport(img, sig, start);
+  else start();
+  return true;
+}
+
+// Bus-scoped hydrated thread lookup + 8-item partitioned warm-thread L1 LRU.
+
+interface HydratedThreadCache {
+  readonly nodes: Map<string, NodeRecord>;
+  readonly channels: Map<string, string>;
+}
+
+const MAX_HYDRATED_NODES = 512;
+const MAX_HYDRATED_CHANNELS = 128;
+const hydratedByBus = new WeakMap<object, HydratedThreadCache>();
+
+/** Prefetched thread head-page entry retained in the bus-scoped 8-item partitioned L1 LRU. */
+export interface WarmThreadEntry {
+  readonly page: HistoryPageResult;
+  readonly at: number;
+  readonly seq: number;
+  readonly rev: string;
+  readonly cacheKey?: string;
+  readonly payloadRef?: object;
+  skipReval: boolean;
+}
+
+type WarmThreadSeeder = (scope: HistoryScope, page: HistoryPageResult) => void;
+
+interface WarmThreadSlot {
+  readonly lru: ScopedLru<WarmThreadEntry>;
+  readonly seeders: Set<WarmThreadSeeder>;
+  refs: number;
+}
+
+const warmThreadsByBus = new WeakMap<object, WarmThreadSlot>();
+
+/** Retains a ref-counted 8-item partitioned warm-thread L1 LRU on `bus` (auto-disposed when last owner aborts). */
+export function retainWarmThreadLru(bus: object, sig: AbortSignal, seeder?: WarmThreadSeeder): void {
+  if (sig.aborted) return;
+  let slot = warmThreadsByBus.get(bus);
+  if (!slot) {
+    slot = { lru: createScopedLru<WarmThreadEntry>({ max: SWARM_DETAIL_LRU_MAX }), seeders: new Set(), refs: 0 };
+    warmThreadsByBus.set(bus, slot);
+  }
+  const s = slot;
+  s.refs += 1;
+  if (seeder) s.seeders.add(seeder);
+  sig.addEventListener('abort', () => {
+    if (seeder) s.seeders.delete(seeder);
+    s.refs = Math.max(0, s.refs - 1);
+    if (s.refs === 0) {
+      s.lru.dispose();
+      if (warmThreadsByBus.get(bus) === s) warmThreadsByBus.delete(bus);
+    }
+  }, { once: true });
+}
+
+/** Reads a partition-fenced warm-thread entry from `bus`, dropping entries evicted from host L1. */
+export function peekWarmThread(
+  bus: object | undefined,
+  key: string,
+  part: SwarmCachePartition,
+  viewer: string,
+  cacheRef: object | null,
+  hostHit?: { readonly payloadRef: object } | null,
+): WarmThreadEntry | null {
+  if (!bus) return null;
+  const slot = warmThreadsByBus.get(bus);
+  if (!slot) return null;
+  const ent = slot.lru.get(key, part, viewer, cacheRef);
+  if (!ent) return null;
+  if (ent.cacheKey && (!hostHit || (ent.payloadRef && hostHit.payloadRef !== ent.payloadRef))) {
+    slot.lru.delete(key);
+    return null;
+  }
+  return ent;
+}
+
+/** Stores a prefetched thread head page in `bus`'s 8-item L1 LRU and seeds mounted thread pagers. */
+export function recordWarmThread(
+  bus: object,
+  inp: {
+    readonly key: string;
+    readonly scope: HistoryScope;
+    readonly part: SwarmCachePartition;
+    readonly viewer: string;
+    readonly cacheRef: object | null;
+    readonly entry: WarmThreadEntry;
+  },
+): void {
+  const slot = warmThreadsByBus.get(bus);
+  if (!slot) return;
+  if (slot.seeders.size === 0) inp.entry.skipReval = true;
+  slot.lru.set(inp.key, inp.entry, inp.part, inp.viewer, inp.cacheRef);
+  for (const seed of [...slot.seeders]) seed(inp.scope, inp.entry.page);
+}
+
+/** Consumes a one-shot skip-revalidation token when a just-prefetched thread is still fresh at `seq`. */
+export function consumeFreshWarmThread(
+  bus: object | undefined,
+  key: string,
+  part: SwarmCachePartition,
+  viewer: string,
+  cacheRef: object | null,
+  seq: number | undefined,
+  hostHit?: { readonly payloadRef: object } | null,
+  nowMs = Date.now(),
+): boolean {
+  const ent = peekWarmThread(bus, key, part, viewer, cacheRef, hostHit);
+  if (!ent || !ent.skipReval) return false;
+  ent.skipReval = false;
+  const age = nowMs - ent.at;
+  if (age < 0 || age >= SWARM_PREFETCH_FRESH_MS) return false;
+  return seq === undefined || seq === ent.seq;
+}
+
+/** Returns the current size of `bus`'s 8-item warm-thread L1 LRU (0 when absent). */
+export function warmThreadLruSize(bus: object): number {
+  return warmThreadsByBus.get(bus)?.lru.size ?? 0;
+}
+
+/** Caches remotely hydrated thread nodes and resolved channel on the shared swarm bus. */
+export function recordHydratedThread(
+  bus: object,
+  requestedId: string,
+  rootId: string,
+  channel: string,
+  nodes: readonly NodeRecord[],
+): void {
+  let cache = hydratedByBus.get(bus);
+  if (!cache) {
+    cache = { nodes: new Map(), channels: new Map() };
+    hydratedByBus.set(bus, cache);
+  }
+  if (cache.nodes.size > MAX_HYDRATED_NODES) cache.nodes.clear();
+  for (const n of nodes) cache.nodes.set(n.id, n);
+  if (cache.channels.size > MAX_HYDRATED_CHANNELS) cache.channels.clear();
+  if (rootId) cache.channels.set(rootId, channel);
+  if (requestedId && requestedId !== rootId) cache.channels.set(requestedId, channel);
+}
+
+/** Looks up a previously hydrated thread node outside the default Store query window. */
+export function lookupHydratedNode(bus: object, id: string): NodeRecord | undefined {
+  return hydratedByBus.get(bus)?.nodes.get(id);
+}
+
+/** Looks up the owning channel for a previously hydrated thread ID. */
+export function lookupHydratedThreadChannel(bus: object, id: string): string | undefined {
+  return hydratedByBus.get(bus)?.channels.get(id);
+}
+
+/** Clears remotely hydrated thread nodes/channels and warm prefetched threads cached on `bus`. */
+export function clearHydratedThreads(bus: object): void {
+  hydratedByBus.delete(bus);
+  warmThreadsByBus.get(bus)?.lru.clear();
+}
+
+// Shared prefetch constants & pure thread-target ranking/resolution helpers.
+
+export const SWARM_PREFETCH_DWELL_MS = 80;
+export const SWARM_PREFETCH_MAX_CONCURRENCY = 2;
+export const SWARM_PREFETCH_IDLE_TOP_N = 5;
+export const SWARM_PREFETCH_FRESH_MS = 15_000;
+export const SWARM_PREFETCH_NAV_YIELD_MS = 200;
+export type SwarmPrefetchDwellSource = 'pointer' | 'focus';
+
+const THREAD_TRIGGER_SEL = '.swarm-reply-bar,.swarm-reply-action,[data-action="open-replies"],[data-action="reply"],[data-action="open-thread"]';
+
+/** Ranks up to `limit` (default 5) unread thread root IDs in the active channel (mentions first, then newest). */
+export function pickTopUnreadThreads(
+  messages: readonly GraphMessage[],
+  counts: ReadonlyMap<string, number>,
+  activeThread = '',
+  limit = SWARM_PREFETCH_IDLE_TOP_N,
+): string[] {
+  const cap = Math.max(0, Math.trunc(limit));
+  if (cap === 0 || counts.size === 0 || messages.length === 0) return [];
+  const mentions = getUnreadMentions(counts);
+  const open = activeThread.trim();
+  const cands: GraphMessage[] = [];
+  for (const m of messages) {
+    if (m.pending || m.status === 'failed' || m.id === open) continue;
+    if ((counts.get(m.id) ?? 0) > 0) cands.push(m);
+  }
+  if (cands.length === 0) return [];
+  cands.sort((a, b) => {
+    const am = (mentions.get(a.id) ?? 0) > 0 ? 1 : 0;
+    const bm = (mentions.get(b.id) ?? 0) > 0 ? 1 : 0;
+    if (am !== bm) return bm - am;
+    const at = a.lastReplyAt ?? a.updatedAt ?? a.createdAt;
+    const bt = b.lastReplyAt ?? b.updatedAt ?? b.createdAt;
+    if (at !== bt) return bt - at;
+    if (a.seq !== b.seq) return b.seq - a.seq;
+    return a.id.localeCompare(b.id);
+  });
+  return cands.slice(0, cap).map((m) => m.id);
+}
+
+/** Resolves a Chat thread root ID from a hovered/pressed reply affordance or focused (`j`/`k`) thread row. */
+export function resolveThreadPrefetchTarget(
+  target: EventTarget | null,
+  kind: SwarmPrefetchDwellSource,
+  messagesById?: ReadonlyMap<string, GraphMessage>,
+): string {
+  if (!target || typeof target !== 'object') return '';
+  const el = target as Partial<HTMLElement>;
+  if (typeof el.closest !== 'function') return '';
+  const trig = el.closest<HTMLElement>(THREAD_TRIGGER_SEL);
+  let art: HTMLElement | null = null;
+  if (trig) {
+    art = trig.closest<HTMLElement>('article.swarm-entry[data-message-id]');
+  } else if (kind === 'focus') {
+    art = el.matches?.('article.swarm-entry[data-message-id]')
+      ? (el as HTMLElement)
+      : (el.matches?.('[data-key],[data-feed-key]')
+        ? (el.querySelector?.<HTMLElement>('article.swarm-entry[data-message-id]') ?? null)
+        : null);
+  }
+  if (!art || art.dataset['pending'] === 'true' || art.dataset['status'] === 'failed') return '';
+  const raw = art.dataset['messageId']?.trim() ?? '';
+  if (!raw) return '';
+  const msg = messagesById?.get(raw);
+  if (msg && (msg.pending || msg.status === 'failed')) return '';
+  const rootId = msg?.rootId || raw;
+  if (!trig) {
+    const root = messagesById?.get(rootId) ?? msg;
+    if (art.dataset['hasReplies'] !== 'true' && !(root && root.replyCount > 0)) return '';
+  }
+  return rootId;
 }

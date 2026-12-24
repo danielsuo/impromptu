@@ -100,7 +100,7 @@ IMP_CMD="${IMP_BIN:-$(command -v imp || true)}"
 if [[ -n "${IMP_CMD}" ]]; then
   "${IMP_CMD}" plugin check "${PLUGIN_DIR}" --strict
   "${IMP_CMD}" plugin compat "${PLUGIN_DIR}"
-  if [[ -d "${PLUGIN_DIR}/ui/dist" ]]; then
+  if [[ -d "${PLUGIN_DIR}/ui/dist" ]] && grep -q '^\[\[widgets\]\]' "${PLUGIN_DIR}/plugin.toml"; then
     "${IMP_CMD}" ui check "${PLUGIN_DIR}" --strict
   fi
 elif [[ "${REQUIRE_IMP:-0}" == "1" ]]; then

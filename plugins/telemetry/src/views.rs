@@ -23,7 +23,8 @@ use crate::rollups_store::{
 };
 use crate::usage_cursors::{is_internal_system_cursor, UsageSourceCursor};
 use crate::usage_events_store::{
-    query_usage_events_filtered, telemetry_store, UsageEventQuery, USAGE_EVENT_RETENTION_MS,
+    query_usage_events_filtered, telemetry_store, UsageEventQuery, MAX_USAGE_QUERY_LIMIT,
+    USAGE_EVENT_RETENTION_MS,
 };
 use impromptu_store::{Filter, NodeQuery, OrderBy, Store, TableQuery};
 use serde_json::{json, Value};
@@ -2189,15 +2190,15 @@ fn run_usage_query(q: UsageQuery<'_>, include_series: bool) -> Result<UsageRepor
                 &UsageEventQuery {
                     since_ms: q.since_ms,
                     until_ms: q.until_ms,
-                    task_id: None,
-                    session_id: None,
-                    endpoint: None,
-                    bucket_key: None,
-                    agent_id: None,
-                    model: None,
-                    limit: None,
+                    ..Default::default()
                 },
             )?;
+            if raw_events.len() >= MAX_USAGE_QUERY_LIMIT {
+                partial_data = true;
+                warnings.push(format!(
+                    "event-only query capped to newest {MAX_USAGE_QUERY_LIMIT} raw usage_events"
+                ));
+            }
             let records = filter_usage_events(&q, raw_events);
             let store_agents = compute_store_agent_stats(&records, q.agent_models, end_ms);
             let mut agg = accumulate_usage_maps(

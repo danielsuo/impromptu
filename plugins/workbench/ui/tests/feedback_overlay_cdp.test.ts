@@ -378,17 +378,14 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const r=b.getBoundingClientRect();return[r.left+r.width/2,r.top+r.height/2];
     `);
     const posted: Array<{ name?: string; data_url?: string }> = [];
+    let heldFbReqId: unknown = null;
     let intercept = true;
     cdp.on('Fetch.requestPaused', (params) => {
       if (!intercept) return;
       const req = (params['request'] ?? {}) as { postData?: string };
       const body = JSON.parse(req.postData ?? '{}') as { images?: Array<{ name?: string; data_url?: string }> };
       posted.push(...(body.images ?? []));
-      void cdp.send('Fetch.fulfillRequest', {
-        requestId: params['requestId'], responseCode: 200,
-        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
-        body: Buffer.from(JSON.stringify({ id: 'fb-test-1' })).toString('base64'),
-      });
+      heldFbReqId = params['requestId'];
     });
     await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback', requestStage: 'Request' }] });
     try {
@@ -396,9 +393,18 @@ describe('Feedback tap preserves and captures open overlays (task-187)', { skip:
       const mpPx = await sampleBoth(...mpPt);
       const expectedUrl = await ev<string>(`return window.__impWorkbench.feedback.lastCapture.peek().dataUrl;`);
       for (const px of [mpPx.raw, mpPx.preview]) assert.ok(px[0]! > 130 && px[1]! < 70 && px[2]! > 170, `modal popover px ${px}`);
-      await ev(`const d=document.querySelector('#workbench-feedback-dialog'),i=d.querySelector('imp-input input');i.value='overlay check';i.dispatchEvent(new Event('input',{bubbles:true}));d.querySelector('[data-action="submit"]')?.click();`);
+      const fbToast0 = await ev<{ tone: string; msg: string; dur: number }>(`const d=document.querySelector('#workbench-feedback-dialog'),i=d.querySelector('imp-input input');i.value='overlay check';i.dispatchEvent(new Event('input',{bubbles:true}));d.querySelector('[data-action="submit"]')?.click();const t=[...document.querySelectorAll('imp-toast')].filter(e=>!e.dismissed).at(-1);window.__fbWt=t;return{tone:t?.tone??'',msg:t?.message??'',dur:t?.duration??-1};`);
+      assert.deepEqual(fbToast0, { tone: 'info', msg: 'Sending feedback\u2026', dur: 0 });
       await waitFbClosed();
-      for (let i = 0; i < 40 && posted.length === 0; i++) await new Promise((r) => setTimeout(r, 25));
+      for (let i = 0; i < 40 && !heldFbReqId; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.ok(heldFbReqId, 'feedback POST reached Fetch interceptor');
+      await cdp.send('Fetch.fulfillRequest', {
+        requestId: heldFbReqId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify({ id: 'fb-test-1' })).toString('base64'),
+      });
+      for (let i = 0; i < 40 && !(await ev<boolean>(`return window.__fbWt?.tone === 'ok';`)); i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(await ev<string>(`return window.__fbWt?.message ?? '';`), 'Feedback submitted \u00b7 fb-test-1');
       assert.equal(posted[0]?.name, 'viewport.png');
       assert.equal(posted[0]?.data_url, expectedUrl, 'submitted viewport.png matches captured overlay PNG');
     } finally {

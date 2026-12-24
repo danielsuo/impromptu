@@ -851,10 +851,362 @@ fn put_bounded_slot<K: Eq + std::hash::Hash + Clone, V>(
     map.insert(key, val);
 }
 
+pub(crate) fn payload_sha256_hex(raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(raw))
+}
+
+fn revalidate_plugins_db_stamp(
+    store: &Store,
+    store_path: &Path,
+    slot_db: &StdMutex<DbFileStamp>,
+    want_uid: Option<&str>,
+    want_tbl: Option<(bool, u64)>,
+) -> bool {
+    revalidate_plugins_db_stamp_with(store, store_path, slot_db, want_uid, want_tbl, || {
+        crate::plugins::read_plugins_table_stamp(store).ok()
+    })
+}
+
+fn revalidate_plugins_db_stamp_with(
+    store: &Store,
+    store_path: &Path,
+    slot_db: &StdMutex<DbFileStamp>,
+    want_uid: Option<&str>,
+    want_tbl: Option<(bool, u64)>,
+    read_tbl: impl FnOnce() -> Option<(bool, u64)>,
+) -> bool {
+    let cur_db = db_file_stamp(store_path);
+    let prev_db = *slot_db.lock().unwrap_or_else(|e| e.into_inner());
+    if cur_db.is_some() && cur_db == prev_db {
+        return true;
+    }
+    let (Some(uid), Some(tbl)) = (want_uid, want_tbl) else {
+        return false;
+    };
+    if store.sync_meta().ok().as_ref().map(|m| m.store_uid.as_str()) != Some(uid)
+        || read_tbl() != Some(tbl)
+    {
+        return false;
+    }
+    if cur_db.is_some() {
+        let mut g = slot_db.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == prev_db {
+            *g = cur_db;
+        }
+    }
+    true
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedProjectionHit {
+    pub payload: crate::flywheel_index::EncodedPayload,
+    pub store_uid: String,
+    pub body_digest: String,
+}
+
+pub(crate) struct SettingsCacheSlot {
+    pub payload: crate::flywheel_index::EncodedPayload,
+    pub body_digest: String,
+    pub cfg_stamp: crate::tasks_cache::TasksConfigStamp,
+    pub user_writable: bool,
+    pub watched_paths: Vec<PathBuf>,
+    pub manifest_stamp: u64,
+    pub env_vars: Vec<String>,
+    pub env_hash: u64,
+    pub store_path: PathBuf,
+    pub store_uid: Option<String>,
+    pub db_stamp: StdMutex<DbFileStamp>,
+    pub plugins_table_stamp: Option<(bool, u64)>,
+    pub runtime_gen: u64,
+    pub host_hash: u64,
+    pub cached_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SettingsCacheKey {
+    pub is_raw: bool,
+    pub user_path: Option<PathBuf>,
+    pub bundle_path: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+    pub active_role: Option<String>,
+    pub allow_restart: bool,
+    pub overrides_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct MvpPluginsCacheKey {
+    pub store_path: PathBuf,
+    pub store_id: String,
+    pub base_path: String,
+    pub auth_required: bool,
+    pub viewer_user: String,
+    pub theme_key: String,
+    pub stack_env: Option<String>,
+    pub overlay_root: Option<PathBuf>,
+}
+
+pub(crate) struct MvpPluginsCacheSlot {
+    pub payload: crate::flywheel_index::EncodedPayload,
+    pub body_digest: String,
+    pub store_uid: Option<String>,
+    pub frontend_gen: u64,
+    pub cfg_stamp: crate::tasks_cache::TasksConfigStamp,
+    pub db_stamp: StdMutex<DbFileStamp>,
+    pub plugins_table_stamp: Option<(bool, u64)>,
+    pub watched_paths: Vec<PathBuf>,
+    pub watched_stamp: u64,
+    pub cached_at: Instant,
+}
+
+pub(crate) fn hash_env_vars(vars: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for v in vars {
+        v.hash(&mut h);
+        std::env::var(v).ok().hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(crate) struct SettingsMetaArgs<'a> {
+    pub cfg: &'a crate::ServerConfig,
+    pub user_path: Option<&'a Path>,
+    pub bundle_path: Option<&'a Path>,
+    pub protected_paths: &'a [PathBuf],
+    pub host: &'a impromptu_services::plugin_host::PluginHost,
+    pub eff: Option<&'a Path>,
+    pub is_raw: bool,
+}
+
+pub(crate) struct SettingsSlotArgs<'a> {
+    pub cfg_stamp: crate::tasks_cache::TasksConfigStamp,
+    pub user_writable: bool,
+    pub watched_paths: Vec<PathBuf>,
+    pub host_hash: u64,
+    pub env_vars: Vec<String>,
+    pub store: &'a Store,
+    pub store_path: &'a Path,
+    pub runtime_gen: u64,
+    pub payload: crate::flywheel_index::EncodedPayload,
+}
+
+pub(crate) fn build_settings_cache_key(a: &SettingsMetaArgs<'_>) -> SettingsCacheKey {
+    use std::hash::{Hash, Hasher};
+    let mut kh = std::collections::hash_map::DefaultHasher::new();
+    for ov in &a.cfg.env_overrides {
+        (0u8, &ov.path, &ov.label, ov.value.to_string()).hash(&mut kh);
+    }
+    for ov in &a.cfg.cli_overrides {
+        (1u8, &ov.path, &ov.label, ov.value.to_string()).hash(&mut kh);
+    }
+    (
+        &a.cfg.plugin_roots,
+        &a.cfg.builtin_plugin_roots,
+        a.protected_paths,
+        std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok(),
+    )
+        .hash(&mut kh);
+    SettingsCacheKey {
+        is_raw: a.is_raw,
+        user_path: a.user_path.map(Path::to_path_buf),
+        bundle_path: a.bundle_path.map(Path::to_path_buf),
+        config_path: a.cfg.config_path.clone(),
+        active_role: a.cfg.active_role.clone(),
+        allow_restart: a.cfg.allow_restart,
+        overrides_hash: kh.finish(),
+    }
+}
+
+pub(crate) fn collect_settings_watch_and_host(
+    a: SettingsMetaArgs<'_>,
+) -> (SettingsCacheKey, Vec<PathBuf>, u64) {
+    let key = build_settings_cache_key(&a);
+    let mut set: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut add_root = |r: &Path| {
+        set.insert(r.to_path_buf());
+        if r.join("plugin.toml").exists() {
+            set.insert(r.join("plugin.toml"));
+        }
+        if let Ok(rd) = std::fs::read_dir(r) {
+            for sub in rd.filter_map(|e| e.ok().map(|d| d.path())) {
+                let pm = sub.join("plugin.toml");
+                if pm.exists() || sub.is_dir() {
+                    set.insert(sub);
+                    set.insert(pm);
+                }
+            }
+        }
+    };
+    for r in a.cfg.builtin_plugin_roots.iter().chain(a.cfg.plugin_roots.iter()) {
+        add_root(r);
+    }
+    if let Ok(extra) = crate::load_plugin_roots(a.eff) {
+        for r in &extra {
+            add_root(r);
+        }
+    }
+    for p in [a.user_path, a.bundle_path].into_iter().flatten() {
+        if let Some(sd) = p.parent().map(|d| d.join("stacks")).filter(|d| d.exists()) {
+            add_root(&sd);
+        }
+    }
+    let hh = hash_plugin_host_specs(a.host);
+    (key, set.into_iter().collect(), hh)
+}
+
+/// Pure in-memory fingerprint of `PluginHost` live status generation and active dynamic
+/// `plugin/hello` schemas (zero Store RPCs or disk reads; on-disk/desired plugin changes are
+/// covered by `TasksConfigStamp`, `watched_paths`, and `plugins_table_stamp`).
+pub(crate) fn hash_plugin_host_specs(host: &impromptu_services::plugin_host::PluginHost) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn hash_json(v: &Value, h: &mut impl Hasher) {
+        match v {
+            Value::Null => 0u8.hash(h),
+            Value::Bool(b) => (1u8, b).hash(h),
+            Value::Number(n) => (2u8, n).hash(h),
+            Value::String(s) => (3u8, s).hash(h),
+            Value::Array(a) => {
+                (4u8, a.len()).hash(h);
+                for it in a {
+                    hash_json(it, h);
+                }
+            }
+            Value::Object(m) => {
+                (5u8, m.len()).hash(h);
+                for (k, val) in m {
+                    k.hash(h);
+                    hash_json(val, h);
+                }
+            }
+        }
+    }
+    let mut hh = std::collections::hash_map::DefaultHasher::new();
+    (*host.subscribe_status().borrow()).hash(&mut hh);
+    for (name, schema) in host.config_schemas() {
+        name.hash(&mut hh);
+        hash_json(&schema, &mut hh);
+    }
+    hh.finish()
+}
+
+pub(crate) fn build_settings_cache_slot(a: SettingsSlotArgs<'_>) -> SettingsCacheSlot {
+    let mut watched_paths = a.watched_paths;
+    if let Ok(rows) = a.store.try_table_query::<PluginRecord>(impromptu_store::TableQuery::new()) {
+        for r in rows {
+            let raw = r.path.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(raw);
+            if p.file_name().and_then(|n| n.to_str()) == Some("plugin.toml") {
+                watched_paths.push(p);
+            } else {
+                watched_paths.push(p.join("plugin.toml"));
+                watched_paths.push(p);
+            }
+        }
+        watched_paths.sort();
+        watched_paths.dedup();
+    }
+    let manifest_stamp = hash_plugin_registry_paths(&watched_paths);
+    let env_hash = hash_env_vars(&a.env_vars);
+    let db_stamp = db_file_stamp(a.store_path);
+    let store_uid = a.store.sync_meta().ok().map(|m| m.store_uid);
+    let plugins_table_stamp = crate::plugins::read_plugins_table_stamp(a.store).ok();
+    let body_digest = payload_sha256_hex(&a.payload.raw);
+    SettingsCacheSlot {
+        payload: a.payload,
+        body_digest,
+        cfg_stamp: a.cfg_stamp,
+        user_writable: a.user_writable,
+        watched_paths,
+        manifest_stamp,
+        env_vars: a.env_vars,
+        env_hash,
+        store_path: a.store_path.to_path_buf(),
+        store_uid,
+        db_stamp: StdMutex::new(db_stamp),
+        plugins_table_stamp,
+        runtime_gen: a.runtime_gen,
+        host_hash: a.host_hash,
+        cached_at: Instant::now(),
+    }
+}
+
+pub(crate) fn settings_private_etag_response(
+    cfg: &crate::ServerConfig,
+    method: &axum::http::Method,
+    headers: &axum::http::HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    prefix: &str,
+    store_id: &str,
+    hit: CachedProjectionHit,
+) -> axum::response::Response {
+    let viewer = crate::server::compute_viewer_etag_scope(cfg, headers, auth);
+    let etag = crate::server::weak_content_etag(
+        prefix,
+        &viewer,
+        &[store_id, &hit.store_uid],
+        hit.body_digest.as_bytes(),
+    );
+    crate::server::build_private_weak_etag_response(
+        method,
+        headers,
+        etag,
+        hit.payload.raw,
+        hit.payload.gzip,
+    )
+}
+
+pub(crate) fn slim_derived_goal_json(
+    obj: &mut serde_json::Map<String, Value>,
+    blocker: Option<(&str, Value)>,
+) {
+    if let Some((bsum, bval)) = blocker {
+        if obj.get("summary").and_then(Value::as_str) == Some(bsum) {
+            obj.remove("summary");
+        }
+        obj.insert("blocker".into(), bval);
+    }
+    if matches!(
+        obj.get("status").and_then(Value::as_str),
+        Some("done" | "archived" | "shipped" | "cancelled" | "abandoned")
+    ) {
+        obj.remove("active_form");
+    }
+    prune_empty_json_fields(obj, &["id", "kind", "title", "status", "updated_at"]);
+}
+
+pub(crate) fn prune_empty_json_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    keep: &[&str],
+) {
+    obj.retain(|k, v| {
+        if keep.contains(&k.as_str()) {
+            return true;
+        }
+        match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => {
+                prune_empty_json_fields(m, &[]);
+                !m.is_empty()
+            }
+            _ => true,
+        }
+    });
+}
+
 pub(crate) struct UiReadCache {
     catalog: StdRwLock<HashMap<PathBuf, CatalogCacheSlot>>,
     plugin_registry: StdRwLock<HashMap<PluginRegistryKey, PluginRegistrySlot>>,
     plugin_registry_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
+    settings_cache: StdRwLock<HashMap<SettingsCacheKey, Arc<SettingsCacheSlot>>>,
+    settings_gen: std::sync::atomic::AtomicU64,
+    mvp_plugins_cache: StdRwLock<HashMap<MvpPluginsCacheKey, Arc<MvpPluginsCacheSlot>>>,
+    mvp_plugins_gen: std::sync::atomic::AtomicU64,
     pub observatory: StdRwLock<HashMap<PathBuf, ObservatoryStoreCache>>,
     quota_history: StdRwLock<HashMap<UsageQueryCacheKey, QuotaHistorySlot>>,
     quota_summary: StdRwLock<HashMap<QuotaSummaryCacheKey, QuotaSummarySlot>>,
@@ -922,6 +1274,10 @@ impl UiReadCache {
             catalog: StdRwLock::new(HashMap::new()),
             plugin_registry: StdRwLock::new(HashMap::new()),
             plugin_registry_flight: StdMutex::new(HashMap::new()),
+            settings_cache: StdRwLock::new(HashMap::new()),
+            settings_gen: std::sync::atomic::AtomicU64::new(0),
+            mvp_plugins_cache: StdRwLock::new(HashMap::new()),
+            mvp_plugins_gen: std::sync::atomic::AtomicU64::new(0),
             observatory: StdRwLock::new(HashMap::new()),
             quota_history: StdRwLock::new(HashMap::new()),
             quota_summary: StdRwLock::new(HashMap::new()),
@@ -969,9 +1325,134 @@ impl UiReadCache {
         rw_write(&self.federated_snapshot).clear();
     }
 
+    pub(crate) fn invalidate_settings(&self) {
+        self.settings_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        rw_write(&self.settings_cache).clear();
+    }
+
+    pub(crate) fn invalidate_mvp_plugins(&self) {
+        self.mvp_plugins_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        rw_write(&self.mvp_plugins_cache).clear();
+    }
+
+    pub(crate) fn settings_epoch(&self) -> u64 {
+        self.settings_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mvp_plugins_epoch(&self) -> u64 {
+        self.mvp_plugins_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn get_settings_cached(
+        &self,
+        key: &SettingsCacheKey,
+        cfg_stamp: &crate::tasks_cache::TasksConfigStamp,
+        store: (&Store, &Path),
+        user_writable: impl FnOnce() -> bool,
+        gens: (u64, u64),
+    ) -> Option<CachedProjectionHit> {
+        const TTL: Duration = Duration::from_secs(30);
+        let epoch = self.settings_epoch();
+        let slot = rw_read(&self.settings_cache)
+            .get(key)
+            .filter(|s| s.cached_at.elapsed() < TTL)
+            .cloned()?;
+        let (store, store_path) = store;
+        let (runtime_gen, host_hash) = gens;
+        if slot.runtime_gen != runtime_gen
+            || slot.host_hash != host_hash
+            || slot.store_path != store_path
+            || &slot.cfg_stamp != cfg_stamp
+            || user_writable() != slot.user_writable
+            || hash_env_vars(&slot.env_vars) != slot.env_hash
+            || hash_plugin_registry_paths(&slot.watched_paths) != slot.manifest_stamp
+        {
+            return None;
+        }
+        if !revalidate_plugins_db_stamp(
+            store,
+            store_path,
+            &slot.db_stamp,
+            slot.store_uid.as_deref(),
+            slot.plugins_table_stamp,
+        ) || self.settings_epoch() != epoch
+        {
+            return None;
+        }
+        Some(CachedProjectionHit {
+            payload: slot.payload.clone(),
+            store_uid: slot.store_uid.clone().unwrap_or_default(),
+            body_digest: slot.body_digest.clone(),
+        })
+    }
+
+    pub(crate) fn put_settings_cached(
+        &self,
+        epoch: u64,
+        key: SettingsCacheKey,
+        slot: SettingsCacheSlot,
+    ) {
+        let mut g = rw_write(&self.settings_cache);
+        if self.settings_epoch() != epoch {
+            return;
+        }
+        put_bounded_slot(&mut g, 16, key, Arc::new(slot), |s| s.cached_at);
+    }
+
+    pub(crate) fn get_mvp_plugins_cached(
+        &self,
+        key: &MvpPluginsCacheKey,
+        store: &Store,
+        cfg_stamp: &crate::tasks_cache::TasksConfigStamp,
+    ) -> Option<CachedProjectionHit> {
+        const TTL: Duration = Duration::from_secs(30);
+        let epoch = self.mvp_plugins_epoch();
+        let slot = rw_read(&self.mvp_plugins_cache)
+            .get(key)
+            .filter(|s| s.cached_at.elapsed() < TTL)
+            .cloned()?;
+        if self.current_frontend_gen() != slot.frontend_gen
+            || &slot.cfg_stamp != cfg_stamp
+            || hash_plugin_registry_paths(&slot.watched_paths) != slot.watched_stamp
+        {
+            return None;
+        }
+        if !revalidate_plugins_db_stamp_with(
+            store,
+            &key.store_path,
+            &slot.db_stamp,
+            slot.store_uid.as_deref(),
+            slot.plugins_table_stamp,
+            || crate::views_rpc::read_mvp_plugins_stamp(store),
+        ) || self.mvp_plugins_epoch() != epoch
+        {
+            return None;
+        }
+        Some(CachedProjectionHit {
+            payload: slot.payload.clone(),
+            store_uid: slot.store_uid.clone().unwrap_or_default(),
+            body_digest: slot.body_digest.clone(),
+        })
+    }
+
+    pub(crate) fn put_mvp_plugins_cached(
+        &self,
+        epoch: u64,
+        key: MvpPluginsCacheKey,
+        slot: MvpPluginsCacheSlot,
+    ) {
+        let mut g = rw_write(&self.mvp_plugins_cache);
+        if self.mvp_plugins_epoch() != epoch {
+            return;
+        }
+        put_bounded_slot(&mut g, 32, key, Arc::new(slot), |s| s.cached_at);
+    }
+
     pub(crate) fn invalidate_catalog(&self) {
         rw_write(&self.catalog).clear();
         rw_write(&self.plugin_registry).clear();
+        self.invalidate_settings();
+        self.invalidate_mvp_plugins();
         crate::plugins::clear_manifest_enable_cache();
         self.tasks.invalidate();
         for entry in rw_write(&self.observatory).values_mut() {
@@ -1167,6 +1648,7 @@ impl UiReadCache {
                 use impromptu_store::StoreOpener as _;
                 opener
                     .with_store_socket(&sock)
+                    .with_isolated_driver()
                     .open(&impromptu_store::StoreTarget::Sqlite(store_path.to_path_buf()))
             });
         match opened {

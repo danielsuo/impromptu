@@ -25,6 +25,7 @@ tomllib: Any = (
 )
 
 CARGO_TOML_REL = "Cargo.toml"
+MOBILE_RUST_CARGO_REL = "mobile/rust/Cargo.toml"
 IOS_XCCONFIG_REL = "mobile/ios/Config/Signing.xcconfig"
 IOS_CONSTANTS_REL = "mobile/ios/Sources/ImpromptuIOSCore/Constants.swift"
 ZONE_A_DISCOVERY_REL = "mobile/src/discovery.ts"
@@ -32,6 +33,7 @@ ANDROID_GRADLE_PROPS_REL = "mobile/android/gradle.properties"
 ANDROID_GRADLEW_REL = "mobile/android/gradlew"
 
 OPTIONAL_VERSION_SPECS: tuple[tuple[str, str], ...] = (
+    (MOBILE_RUST_CARGO_REL, "[workspace.package].version"),
     (IOS_XCCONFIG_REL, "MARKETING_VERSION"),
     (IOS_CONSTANTS_REL, "defaultAppVersion"),
     (ZONE_A_DISCOVERY_REL, "APP_VERSION"),
@@ -42,21 +44,80 @@ VERSION_FILES = frozenset(
     {CARGO_TOML_REL, *(rel for rel, _ in OPTIONAL_VERSION_SPECS)}
 )
 
+# Native/Zone-A paths shared by both iOS and Android app binaries.
 SHARED_MOBILE_PREFIXES = (
     "mobile/src/",
     "mobile/scripts/",
+    "mobile/rust/",
+)
+SHARED_MOBILE_FILES = frozenset({
+    "mobile/tsconfig.json",
+})
+# Embedded Rust Store + UI server paths compiled into `libimpromptu_mobile.a`
+# for iOS (requiring a full iOS TestFlight rebuild + matching OTA bundle).
+IOS_EMBEDDED_RUST_PREFIXES = (
+    "plugins/store/",
+    "store/",
+    "ui/src/",
+    "ui/embedded_assets/",
+)
+IOS_EMBEDDED_RUST_FILES = frozenset({
+    "ui/Cargo.toml",
+})
+# Shared Zone A `@imp/{theme,core,components}` inputs bundled into Android APKs
+# (delivered to installed iOS apps via OTA `ui-bundle`, no TestFlight rebuild).
+ANDROID_ZONE_A_UI_PREFIXES = (
     "ui/theme/",
     "ui/components/",
     "ui/core/",
 )
-SHARED_MOBILE_FILES = frozenset({
-    "mobile/tsconfig.json",
+ANDROID_ZONE_A_UI_FILES = frozenset({
     "ui/scripts/build_frontend.sh",
 })
 IOS_PREFIXES = ("mobile/ios/",)
 IOS_FILES = frozenset({".github/workflows/ios.yml"})
 ANDROID_PREFIXES = ("mobile/android/",)
 ANDROID_FILES = frozenset({".github/workflows/android.yml"})
+
+# Interpreted Web UI paths (Apple Guideline 2.5.2 allowlist + frontend compiler)
+# delivered live to installed iOS builds via atomic OTA `ui-bundle` hot-reload
+# with zero TestFlight rebuild when no native/Rust/Zone-A paths changed.
+UI_BUNDLE_PREFIXES = (
+    "ui/theme/",
+    "ui/components/",
+    "ui/core/",
+    "ui/shell/",
+    "ui/gallery/",
+    "ui/static/",
+    "ui/dist/",
+    "ui/scripts/",
+)
+UI_BUNDLE_FILES = frozenset({
+    ".github/workflows/ui-bundle.yml",
+    "ui/scripts/build_frontend.sh",
+})
+_UI_ROOT_EXTS = frozenset({
+    "css",
+    "html",
+    "ico",
+    "jpeg",
+    "jpg",
+    "js",
+    "json",
+    "mjs",
+    "png",
+    "svg",
+    "ts",
+    "webmanifest",
+    "webp",
+    "woff",
+    "woff2",
+})
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_TEST_FILE_RE = re.compile(
+    r"(?:^|.+[._])(?:test|spec)\.[A-Za-z0-9]+$", re.IGNORECASE
+)
+_MAX_OTA_HISTORY_DEPTH = 500
 
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _ZERO_SHA_RE = re.compile(r"^0+$")
@@ -120,9 +181,9 @@ def _split_eol(line: str) -> tuple[str, str]:
 
 
 def _parse_or_replace_cargo(
-    text: str, new_version: str | None
+    text: str, new_version: str | None, rel: str = CARGO_TOML_REL
 ) -> tuple[str, str]:
-  """Read (and optionally replace) Cargo.toml [workspace.package].version."""
+  """Read (and optionally replace) a Cargo [workspace.package].version."""
   if new_version is not None:
     parse_semver(new_version, "replacement version")
   lines = text.splitlines(keepends=True)
@@ -145,7 +206,7 @@ def _parse_or_replace_cargo(
       m = _TOML_VERSION_RE.match(body)
       if m:
         val = m.group(3)
-        parse_semver(val, f"{CARGO_TOML_REL} [workspace.package].version")
+        parse_semver(val, f"{rel} [workspace.package].version")
         found.append(val)
         if new_version is not None:
           out.append(
@@ -156,7 +217,7 @@ def _parse_or_replace_cargo(
     out.append(raw)
   if len(found) != 1:
     raise MetadataError(
-        f"{CARGO_TOML_REL}: expected exactly 1 [workspace.package].version "
+        f"{rel}: expected exactly 1 [workspace.package].version "
         f"entry, found {len(found)}"
     )
   updated = "".join(out)
@@ -164,12 +225,12 @@ def _parse_or_replace_cargo(
     try:
       parsed = tomllib.loads(updated)
     except Exception as exc:
-      raise MetadataError(f"{CARGO_TOML_REL}: invalid TOML: {exc}") from exc
+      raise MetadataError(f"{rel}: invalid TOML: {exc}") from exc
     ws_pkg = (parsed.get("workspace") or {}).get("package") or {}
     expected = new_version if new_version is not None else found[0]
     if ws_pkg.get("version") != expected:
       raise MetadataError(
-          f"{CARGO_TOML_REL}: parsed [workspace.package].version "
+          f"{rel}: parsed [workspace.package].version "
           f"{ws_pkg.get('version')!r} != {expected!r}"
       )
   return found[0], updated
@@ -214,8 +275,8 @@ def parse_or_replace_version_file(
     rel: str, text: str, new_version: str | None = None
 ) -> tuple[str, str]:
   """Read (and optionally replace) the canonical version in a managed file."""
-  if rel == CARGO_TOML_REL:
-    return _parse_or_replace_cargo(text, new_version)
+  if rel in (CARGO_TOML_REL, MOBILE_RUST_CARGO_REL):
+    return _parse_or_replace_cargo(text, new_version, rel)
   if rel == IOS_XCCONFIG_REL:
     return _parse_or_replace_kv(
         text,
@@ -259,42 +320,145 @@ def _read_text(path: pathlib.Path, rel: str) -> str:
     raise MetadataError(f"{rel}: invalid UTF-8: {exc}") from exc
 
 
-def classify_path(rel: str) -> tuple[bool, bool]:
-  """Return (touches_ios, touches_android) for a repo-relative POSIX path."""
+def _normalize_rel_path(rel: str) -> str | None:
   clean = rel.strip()
   while clean.startswith("./"):
     clean = clean[2:]
   if not clean or clean.startswith("/") or "\\" in clean or "\0" in clean:
-    return (False, False)
+    return None
   if any(seg in ("", ".", "..") for seg in clean.split("/")):
-    return (False, False)
+    return None
+  return clean
+
+
+def _is_doc_or_test_subpath(sub_segs: list[str]) -> bool:
+  if not sub_segs:
+    return True
+  leaf = sub_segs[-1]
+  if leaf.lower().endswith(".md"):
+    return True
+  if any(seg in ("tests", "verifiers", "skills") for seg in sub_segs):
+    return True
+  return _TEST_FILE_RE.fullmatch(leaf) is not None
+
+
+def _is_ios_embedded_rust_path(clean: str) -> bool:
+  """Return whether `clean` modifies the embedded iOS Store/UI Rust runtime."""
+  if clean in IOS_EMBEDDED_RUST_FILES:
+    return True
+  for prefix in IOS_EMBEDDED_RUST_PREFIXES:
+    if clean.startswith(prefix):
+      rest = clean[len(prefix) :].split("/")
+      if prefix == "plugins/store/" and rest[0] in ("ui", "assets"):
+        return False
+      return not _is_doc_or_test_subpath(rest)
+  return False
+
+
+def _is_ui_only_path(clean: str) -> bool:
+  """Return whether `clean` touches interpreted OTA UI bundle inputs."""
+  if clean in UI_BUNDLE_FILES:
+    return True
+  if clean.startswith(UI_BUNDLE_PREFIXES):
+    sub = clean.split("/")[1:]
+    return not _is_doc_or_test_subpath(sub)
+  segs = clean.split("/")
+  if len(segs) == 2 and segs[0] == "ui":
+    leaf = segs[1]
+    if _TEST_FILE_RE.fullmatch(leaf) or "." not in leaf:
+      return False
+    return leaf.rsplit(".", 1)[1].lower() in _UI_ROOT_EXTS
+  if (
+      len(segs) >= 4
+      and segs[0] == "plugins"
+      and _PLUGIN_ID_RE.fullmatch(segs[1])
+      and segs[2] in ("ui", "assets")
+  ):
+    return not _is_doc_or_test_subpath(segs[3:])
+  if (
+      len(segs) == 3
+      and segs[0] == "plugins"
+      and _PLUGIN_ID_RE.fullmatch(segs[1])
+      and segs[1] != "store"
+      and segs[2] == "plugin.toml"
+  ):
+    return True
+  return False
+
+
+def _is_android_zone_a_ui_path(clean: str) -> bool:
+  """Return whether `clean` touches Zone A frontend inputs bundled into Android."""
+  if clean in ANDROID_ZONE_A_UI_FILES:
+    return True
+  if clean.startswith(ANDROID_ZONE_A_UI_PREFIXES):
+    return not _is_doc_or_test_subpath(clean.split("/")[1:])
+  return False
+
+
+def classify_path_detail(rel: str) -> tuple[bool, bool, bool]:
+  """Return (touches_ios, touches_android, touches_ui_bundle) for `rel`."""
+  clean = _normalize_rel_path(rel)
+  if clean is None:
+    return (False, False, False)
   shared = (
       clean.startswith(SHARED_MOBILE_PREFIXES) or clean in SHARED_MOBILE_FILES
   )
-  ios = shared or clean.startswith(IOS_PREFIXES) or clean in IOS_FILES
-  android = (
-      shared or clean.startswith(ANDROID_PREFIXES) or clean in ANDROID_FILES
+  ios = (
+      shared
+      or clean.startswith(IOS_PREFIXES)
+      or clean in IOS_FILES
+      or _is_ios_embedded_rust_path(clean)
   )
+  android = (
+      shared
+      or clean.startswith(ANDROID_PREFIXES)
+      or clean in ANDROID_FILES
+      or _is_android_zone_a_ui_path(clean)
+  )
+  ui_bundle = ios or _is_ui_only_path(clean)
+  return (ios, android, ui_bundle)
+
+
+def classify_path(rel: str) -> tuple[bool, bool]:
+  """Return (touches_ios, touches_android) for a repo-relative POSIX path."""
+  ios, android, _ = classify_path_detail(rel)
   return (ios, android)
+
+
+def classify_paths_detail(
+    paths: Iterable[str],
+) -> tuple[list[str], list[str], list[str], list[str], str]:
+  """Return (targets, matched_ios, matched_android, matched_ui, delivery)."""
+  matched_ios: list[str] = []
+  matched_android: list[str] = []
+  matched_ui: list[str] = []
+  for rel in sorted(set(paths)):
+    ios, android, ui_bundle = classify_path_detail(rel)
+    if ios:
+      matched_ios.append(rel)
+    if android:
+      matched_android.append(rel)
+    if ui_bundle:
+      matched_ui.append(rel)
+  targets: list[str] = []
+  if matched_android:
+    targets.append("android")
+  if matched_ios:
+    targets.append("ios")
+  if matched_ios:
+    delivery = "native-ios"
+  elif matched_ui:
+    delivery = "ui-only"
+  else:
+    delivery = "none"
+  return (targets, matched_ios, matched_android, matched_ui, delivery)
 
 
 def classify_paths(
     paths: Iterable[str],
 ) -> tuple[list[str], list[str], list[str]]:
   """Return (sorted_targets, matched_ios, matched_android)."""
-  matched_ios: list[str] = []
-  matched_android: list[str] = []
-  for rel in sorted(set(paths)):
-    ios, android = classify_path(rel)
-    if ios:
-      matched_ios.append(rel)
-    if android:
-      matched_android.append(rel)
-  targets: list[str] = []
-  if matched_android:
-    targets.append("android")
-  if matched_ios:
-    targets.append("ios")
+  targets, matched_ios, matched_android, _, _ = classify_paths_detail(paths)
   return (targets, matched_ios, matched_android)
 
 
@@ -588,6 +752,93 @@ def _stamp_files(root: pathlib.Path, version: str) -> list[str]:
   return stamped
 
 
+def _first_parent_commit(root: pathlib.Path, commit: str) -> str | None:
+  """Return `commit`'s first parent SHA, or None for a root/shallow boundary."""
+  proc = _run_git(
+      root, ["rev-list", "--parents", "-n", "1", commit], check=False
+  )
+  if proc.returncode != 0:
+    return None
+  parts = proc.stdout.decode("ascii", errors="strict").strip().split()
+  if len(parts) < 2:
+    return None
+  return parts[1]
+
+
+def compute_ota_min_app_version(
+    root: pathlib.Path,
+    after_commit: str,
+    *,
+    max_depth: int = _MAX_OTA_HISTORY_DEPTH,
+) -> str | None:
+  """Compute the minimum compatible iOS app semver for an OTA `ui-bundle`.
+
+  Walks first-parent git history from `after_commit` to find the most recent
+  commit with substantive native-iOS changes and returns its lockstep
+  `Cargo.toml` version (clamped <= `after_commit`'s version). Thus `ui-only`
+  pushes that monotonically bump the patch version remain loadable by the
+  already-installed TestFlight build without a native rebuild, while any
+  native/Rust/store/UI-backend commit advances `min_app_version` fail-closed.
+
+  Args:
+    root: Git repository root directory.
+    after_commit: Target git commit SHA or revision to evaluate.
+    max_depth: Maximum first-parent commits to walk before falling back.
+
+  Returns:
+    The minimum compatible `X.Y.Z` app version string, or `None` if
+    `after_commit` does not contain a valid `Cargo.toml` version.
+  """
+  current_ver = _read_tree_cargo_version(root, after_commit)
+  if current_ver is None:
+    return None
+  cur = after_commit
+  candidate: str | None = None
+  for _ in range(max(1, max_depth)):
+    cur_tree = _resolve_rev(root, cur, "tree")
+    if cur_tree is None:
+      break
+    cur_ver = _read_tree_cargo_version(root, cur)
+    parent = _first_parent_commit(root, cur)
+    if parent is None:
+      root_files = _list_tree_files(root, cur_tree)
+      _, root_ios, _ = classify_paths(root_files)
+      if root_ios and cur_ver is not None:
+        candidate = cur_ver
+      break
+    parent_tree = _resolve_rev(root, parent, "tree")
+    if parent_tree is None:
+      break
+    substantive, _ = diff_trees_substantive(
+        root, parent_tree, cur_tree, require_lockstep=True
+    )
+    _, step_ios, _ = classify_paths(substantive)
+    if step_ios:
+      candidate = cur_ver if cur_ver is not None else current_ver
+      break
+    cur = parent
+  if candidate is None:
+    return current_ver
+  if parse_semver(candidate) > parse_semver(current_ver):
+    return current_ver
+  return candidate
+
+
+def cmd_ota_min_version(args: argparse.Namespace) -> int:
+  """Print the computed OTA `min_app_version` for `--rev` (default: HEAD)."""
+  root = pathlib.Path(args.root).resolve()
+  commit = _resolve_rev(root, args.rev, "commit")
+  if commit is None:
+    raise MetadataError(f"cannot resolve --rev commit: {args.rev!r}")
+  ver = compute_ota_min_app_version(root, commit)
+  if ver is None:
+    raise MetadataError(
+        f"missing {CARGO_TOML_REL} [workspace.package].version at {args.rev}"
+    )
+  print(ver)
+  return 0
+
+
 def cmd_stamp_export(args: argparse.Namespace) -> int:
   """Stamp the next monotonic version, or restore base on zero diff."""
   root = pathlib.Path(args.root).resolve()
@@ -642,12 +893,14 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
         payload: dict[str, object] = {
             "action": "noop",
             "base_version": base_ver,
+            "ios_delivery": "none",
             "matched_mobile_files": [],
             "mobile_targets": [],
             "source_version": source_ver,
             "stamped_files": [],
             "substantive_file_count": 0,
             "tree_sha": tree_sha,
+            "ui_bundle_touched": False,
             "version": base_ver,
         }
       else:
@@ -660,34 +913,42 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
           action = "bump"
         stamped = _stamp_files(root, next_ver)
         tree_sha = _write_fresh_tree(root, index_file)
-        targets, m_ios, m_android = classify_paths(substantive)
+        targets, m_ios, m_android, m_ui, ios_delivery = classify_paths_detail(
+            substantive
+        )
         matched = sorted(set(m_ios) | set(m_android))
         payload = {
             "action": action,
             "base_version": base_ver,
+            "ios_delivery": ios_delivery,
             "matched_mobile_files": matched[:_MAX_REPORTED_FILES],
             "mobile_targets": targets,
             "source_version": source_ver,
             "stamped_files": stamped,
             "substantive_file_count": len(substantive),
             "tree_sha": tree_sha,
+            "ui_bundle_touched": bool(m_ui),
             "version": next_ver,
         }
     else:
       stamped = _stamp_files(root, source_ver)
       tree_sha = _write_fresh_tree(root, index_file)
       all_files = _list_tree_files(root, tree_sha)
-      targets, m_ios, m_android = classify_paths(all_files)
+      targets, m_ios, m_android, m_ui, ios_delivery = classify_paths_detail(
+          all_files
+      )
       matched = sorted(set(m_ios) | set(m_android))
       payload = {
           "action": "bootstrap",
           "base_version": None,
+          "ios_delivery": ios_delivery,
           "matched_mobile_files": matched[:_MAX_REPORTED_FILES],
           "mobile_targets": targets,
           "source_version": source_ver,
           "stamped_files": stamped,
           "substantive_file_count": len(all_files),
           "tree_sha": tree_sha,
+          "ui_bundle_touched": bool(m_ui),
           "version": source_ver,
       }
   finally:
@@ -805,35 +1066,54 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
       mode = "fallback-missing-before"
     substantive = _list_tree_files(root, after_tree)
 
-  targets, m_ios, m_android = classify_paths(substantive)
+  targets, m_ios, m_android, m_ui, ios_delivery = classify_paths_detail(
+      substantive
+  )
   ios_touched = "ios" in targets
   android_touched = "android" in targets
+  ui_bundle_touched = bool(m_ui)
   has_gradlew = (root / ANDROID_GRADLEW_REL).is_file()
   matched = sorted(set(m_ios) | set(m_android))
+  after_ver = _read_tree_cargo_version(root, after_tree)
+  if ios_touched or mode.startswith("fallback-"):
+    ota_min_ver = after_ver
+  else:
+    ota_min_ver = compute_ota_min_app_version(root, after_commit)
   payload: dict[str, object] = {
       "after": after_commit,
       "android_touched": android_touched,
       "before": before_commit,
       "has_gradlew": has_gradlew,
       "ignored_version_only_files": version_only,
+      "ios_delivery": ios_delivery,
       "ios_touched": ios_touched,
       "matched_android": m_android[:_MAX_REPORTED_FILES],
       "matched_android_count": len(m_android),
       "matched_count": len(matched),
       "matched_ios": m_ios[:_MAX_REPORTED_FILES],
       "matched_ios_count": len(m_ios),
+      "matched_ui_bundle": m_ui[:_MAX_REPORTED_FILES],
+      "matched_ui_bundle_count": len(m_ui),
       "mobile_targets": targets,
       "mode": mode,
+      "ota_min_app_version": ota_min_ver,
+      "ui_bundle_touched": ui_bundle_touched,
   }
   if args.github_output:
     out_path = pathlib.Path(args.github_output)
     with out_path.open("a", encoding="utf-8") as fh:
       fh.write(f"ios_touched={'true' if ios_touched else 'false'}\n")
       fh.write(f"android_touched={'true' if android_touched else 'false'}\n")
+      fh.write(
+          f"ui_bundle_touched={'true' if ui_bundle_touched else 'false'}\n"
+      )
+      fh.write(f"ios_delivery={ios_delivery}\n")
+      fh.write(f"ota_min_app_version={ota_min_ver or ''}\n")
       fh.write(f"mobile_targets={','.join(targets)}\n")
       fh.write(f"mode={mode}\n")
       fh.write(f"has_gradlew={'true' if has_gradlew else 'false'}\n")
       fh.write(f"matched_count={len(matched)}\n")
+      fh.write(f"matched_ui_bundle_count={len(m_ui)}\n")
   print(json.dumps(payload, sort_keys=True))
   return 0
 
@@ -889,6 +1169,14 @@ def build_parser() -> argparse.ArgumentParser:
   p_detect.add_argument("--fetch-missing-before", action="store_true")
   p_detect.add_argument("--github-output", default="")
   p_detect.set_defaults(func=cmd_detect_changes)
+
+  p_ota = sub.add_parser(
+      "ota-min-version",
+      help="Compute minimum compatible iOS app semver for an OTA ui-bundle",
+  )
+  p_ota.add_argument("--root", default=".")
+  p_ota.add_argument("--rev", default="HEAD")
+  p_ota.set_defaults(func=cmd_ota_min_version)
 
   return parser
 

@@ -248,7 +248,8 @@ const el = (d, tag, cls, ds, txt) => {
     const b = el(d, 'button', cls, ds, txt);
     b.type = 'button';
     return b;
-}, sa = (n, k, v) => n.setAttribute(k, v), ta = (n, k, v) => n.toggleAttribute(k, v), inAnn = (e) => !!e?.closest?.(ANN), isL = (r) => r.type === 'unified' || r.type === 'split', cLn = (c, sd) => c ? (sd === O ? c.ol : c.nl) : null, cRef = (c, pref) => {
+}, sa = (n, k, v) => { if (n.getAttribute(k) !== v)
+    n.setAttribute(k, v); }, ta = (n, k, v) => n.toggleAttribute(k, v), inAnn = (e) => !!e?.closest?.(ANN), isL = (r) => r.type === 'unified' || r.type === 'split', cLn = (c, sd) => c ? (sd === O ? c.ol : c.nl) : null, cRef = (c, pref) => {
     const side = pref ?? (c?.kind === 'del' ? O : N), line = cLn(c, side);
     return c && line ? { hunk_id: c.hid, side, line } : null;
 }, rRef = (r, pref) => r && isL(r) ? (pref === O ? cRef(r.o, O) ?? cRef(r.n, N) : cRef(r.n, N) ?? cRef(r.o, O)) : null, rHas = (r, sd, ln, hid) => isL(r) && (!hid || r.hid === hid) && cLn(sd === O ? r.o : r.n, sd) === ln, inSel = (s, hid, sd, ln) => !!(s && ln && s.hunk_id === hid && s.side === sd && ln >= s.start_line && ln <= s.end_line), nSel = (s) => {
@@ -268,6 +269,8 @@ export class ImpDiffView extends ImpElement {
     _as = [];
     _ra = null;
     _ah = 0;
+    _st = 0;
+    _sx = 0;
     _ca = true;
     _cr = DEFAULT_CONTEXT_UNAVAILABLE_REASON;
     _to = null;
@@ -351,19 +354,22 @@ export class ImpDiffView extends ImpElement {
                 this.mode === 'split' ? this._inv(true) : this._chrome();
             }
         }, opt);
-        this._sc.addEventListener('click', (e) => this._click(e), opt);
-        this._sc.addEventListener('keydown', (e) => this._key(e), opt);
-        this._sc.addEventListener('copy', (e) => this._copyEv(e), opt);
+        const sc = this._sc;
+        sc.addEventListener('click', (e) => this._click(e), opt);
+        sc.addEventListener('keydown', (e) => this._key(e), opt);
+        sc.addEventListener('copy', (e) => this._copyEv(e), opt);
+        sc.addEventListener('scroll', () => { this._st = sc.scrollTop; this._sx = sc.scrollLeft; }, { signal, passive: true });
         this._on = true;
         this._rebuild();
     }
     connectedMoveCallback() { }
-    teardown() { this._on = false; this._dropVt(); }
+    teardown() { this._on = false; this._st = this._sx = 0; this._dropVt(); }
     attributeChangedCallback(n, o, v) {
         if (o === v || !this._on)
             return;
         if (n === 'wrap' || n === 'aria-label') {
-            this._chrome();
+            if (n !== 'wrap')
+                this._chrome();
             this.bumpEpoch();
         }
         else
@@ -511,7 +517,7 @@ export class ImpDiffView extends ImpElement {
         this.style.setProperty('--_ln-ch', `${mx(2, `${m}`.length)}ch`);
     }
     _rebuild() {
-        const sc = this._sc, d = this.ownerDocument, pt = sc.scrollTop, pl = sc.scrollLeft, ae = d.activeElement, keep = inAnn(ae) && this.contains(ae);
+        const sc = this._sc, d = this.ownerDocument, pt = this._st, pl = this._sx, ae = d.activeElement, keep = inAnn(ae) && this.contains(ae);
         for (const ch of [...this.children]) {
             const id = ch.getAttribute('data-anchor-id');
             if (id && !ch.hasAttribute('data-part')) {
@@ -556,9 +562,9 @@ export class ImpDiffView extends ImpElement {
             this._chrome();
             this._paint();
         }
-        if (sc.scrollTop !== pt)
+        if (pt)
             sc.scrollTop = pt;
-        if (sc.scrollLeft !== pl)
+        if (pl)
             sc.scrollLeft = pl;
         if (keep && ae && d.activeElement !== ae && ae.isConnected)
             ae.focus({ preventScroll: true });
@@ -720,7 +726,6 @@ export class ImpDiffView extends ImpElement {
         const pr = cRef(c, ss ?? undefined), ab = btn(d, 'imp-dv-add-btn', { part: 'line-comment', action: 'comment-line', hunkId: pr.hunk_id, side: pr.side, line: `${pr.line}` }), mk = el(d, 'span', 'imp-dv-mark', { part: 'marker', mark: glyph }), cw = el(d, 'div', 'imp-dv-code-wrap'), code = el(d, 'span', 'imp-dv-code', { part: 'code', ...(ss && { side: ss }) }), exp = this._exp.has(c.k), tr = truncateUtf8Bytes(l.text, exp ? MAX_EXPANDED_LINE_BYTES : MAX_LINE_BYTES), over = tr.byteLength > MAX_LINE_BYTES, tot = mx(tr.byteLength, nn(l.full_bytes)), spans = c.kind === 'context' ? null : l.spans?.length ? l.spans
             : c.pr ? (c.pr[2] === undefined ? (c.pr[2] = computeIntralineSpans(c.pr[0], c.pr[1], this.ignoreWhitespace)) : c.pr[2])?.[c.kind === 'del' ? 'oldSpans' : 'newSpans'] : null, tag = c.kind === 'add' ? 'ins' : 'del';
         sa(ab, 'aria-label', `Comment on ${pr.side} line ${pr.line}`);
-        ab.append(renderIconSvg(d, 'plus', 'sm'));
         sa(mk, 'role', 'img');
         sa(mk, 'aria-label', `${kLbl} line`);
         sa(code, 'translate', 'no');
@@ -773,10 +778,10 @@ export class ImpDiffView extends ImpElement {
                 const a = ch.dataset.action, sd = ch.dataset.side;
                 if (a === 'select-line') {
                     sa(ch, 'aria-pressed', `${inSel(sel, hid, sd, +ch.dataset.line)}`);
-                    ch.tabIndex = isA && act?.side === sd ? 0 : -1;
+                    sa(ch, 'tabindex', isA && act?.side === sd ? '0' : '-1');
                 }
                 else if (a === 'comment-line')
-                    ch.tabIndex = isA ? 0 : -1;
+                    sa(ch, 'tabindex', isA ? '0' : '-1');
             }
         };
         for (const r of this._box.children) {

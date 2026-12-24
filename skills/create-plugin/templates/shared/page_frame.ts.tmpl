@@ -1,0 +1,133 @@
+// Strict, erasable-syntax TypeScript `<imp-frame>` guest page for `{{NAME}}`.
+// Runs inside an opaque-origin sandbox via `window.impFrame` with `--imp-*` tokens.
+
+export const PAGE_ID = '{{PAGE_ID}}';
+export const PAGE_BLOCK_KIND = '{{SNAKE}}.page';
+
+export interface {{PASCAL}}FrameTheme {
+  readonly scheme?: 'light' | 'dark';
+}
+
+export interface {{PASCAL}}FrameBridge {
+  readonly ready: Promise<unknown>;
+  readonly theme: {{PASCAL}}FrameTheme | null;
+  readonly params?: Readonly<Record<string, unknown>> | null;
+  notifyReady(): boolean;
+  onTheme(fn: (theme: {{PASCAL}}FrameTheme) => void): () => void;
+  onParams?(fn: (params: Readonly<Record<string, unknown>>) => void): () => void;
+}
+
+export interface {{PASCAL}}FramePageHandle {
+  update(params: unknown): void;
+  destroy(): void;
+}
+
+function readFrameBridge(): {{PASCAL}}FrameBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const host = window as Window & { readonly impFrame?: {{PASCAL}}FrameBridge };
+  return host.impFrame;
+}
+
+export function mount(
+  container: HTMLElement,
+  bridge?: {{PASCAL}}FrameBridge,
+): {{PASCAL}}FramePageHandle {
+  const root = document.createElement('section');
+  root.dataset['pageId'] = PAGE_ID;
+  root.dataset['widgetKind'] = PAGE_BLOCK_KIND;
+  root.style.minInlineSize = '0';
+  root.style.containerType = 'inline-size';
+  root.style.display = 'grid';
+  root.style.alignContent = 'start';
+  root.style.gap = 'var(--imp-space-2)';
+  root.style.padding = 'var(--imp-space-3)';
+  root.style.background = 'var(--imp-surface-2)';
+  root.style.color = 'var(--imp-fg)';
+  root.style.border = 'var(--imp-border-width) solid var(--imp-border)';
+  root.style.borderRadius = 'var(--imp-radius-md)';
+  root.style.fontFamily = 'var(--imp-font-sans)';
+
+  const header = document.createElement('header');
+  header.style.display = 'flex';
+  header.style.alignItems = 'center';
+  header.style.justifyContent = 'space-between';
+  header.style.gap = 'var(--imp-space-2)';
+
+  const heading = document.createElement('h2');
+  heading.style.margin = '0';
+  heading.style.fontSize = '1rem';
+  heading.textContent = '{{TITLE}}';
+
+  const queryBadge = document.createElement('span');
+  queryBadge.style.paddingBlock = '0';
+  queryBadge.style.paddingInline = 'var(--imp-space-2)';
+  queryBadge.style.borderRadius = 'var(--imp-radius-sm)';
+  queryBadge.style.background = 'var(--imp-accent-soft)';
+  queryBadge.style.color = 'var(--imp-accent-text)';
+  queryBadge.style.fontFamily = 'var(--imp-font-mono)';
+
+  const body = document.createElement('p');
+  body.style.margin = '0';
+  body.style.color = 'var(--imp-fg-muted)';
+
+  header.append(heading, queryBadge);
+  root.append(header, body);
+
+  const applyTheme = (theme: {{PASCAL}}FrameTheme | null): void => {
+    if (theme?.scheme) root.dataset['scheme'] = theme.scheme;
+  };
+
+  const update = (params: unknown): void => {
+    const rec =
+      typeof params === 'object' && params !== null
+        ? (params as Record<string, unknown>)
+        : {};
+    const rawQ = rec['q'];
+    const q = typeof rawQ === 'string' ? rawQ.trim() : '';
+    const nextBadge = q ? `q=${q}` : 'all';
+    const nextBody = q
+      ? `Showing {{TITLE}} filtered by "${q}".`
+      : 'No data connected yet.';
+    if (queryBadge.textContent !== nextBadge) queryBadge.textContent = nextBadge;
+    if (body.textContent !== nextBody) body.textContent = nextBody;
+  };
+
+  const cleanups: Array<() => void> = [];
+  if (bridge) {
+    applyTheme(bridge.theme);
+    update(bridge.params ?? {});
+    cleanups.push(bridge.onTheme(applyTheme));
+    if (typeof bridge.onParams === 'function') {
+      cleanups.push(bridge.onParams(update));
+    }
+  } else {
+    update({});
+  }
+  container.append(root);
+
+  return {
+    update,
+    destroy(): void {
+      for (const off of cleanups.splice(0)) off();
+      root.remove();
+    },
+  };
+}
+
+export async function boot(): Promise<{{PASCAL}}FramePageHandle | null> {
+  const bridge = readFrameBridge();
+  if (!bridge || typeof document === 'undefined' || !document.body) return null;
+  await bridge.ready;
+  const handle = mount(document.body, bridge);
+  bridge.notifyReady();
+  return handle;
+}
+
+if (
+  typeof window !== 'undefined' &&
+  typeof document !== 'undefined' &&
+  document.body &&
+  readFrameBridge()
+) {
+  void boot();
+}

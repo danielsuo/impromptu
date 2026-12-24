@@ -804,6 +804,10 @@ async fn cleanup_workspaces(
             continue;
         }
         if let Some(path) = task_workspace_path(task, &canon_root) {
+            if crate::prewarm::is_prewarm_managed_path(&config.workspace, &path) {
+                seen_paths.insert(path);
+                continue;
+            }
             if task_has_hold_pending(task) {
                 seen_paths.insert(path.clone());
                 if path.exists() {
@@ -832,7 +836,9 @@ async fn cleanup_workspaces(
             let stale_ttl = Duration::from_secs(config.workspace.stale_ttl_secs);
             for ent in entries.flatten() {
                 let p = ent.path();
-                if seen_paths.contains(&p) {
+                if seen_paths.contains(&p)
+                    || crate::prewarm::is_prewarm_managed_path(&config.workspace, &p)
+                {
                     continue;
                 }
                 let name = ent.file_name().to_string_lossy().into_owned();

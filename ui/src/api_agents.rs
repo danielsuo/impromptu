@@ -13,10 +13,11 @@ use crate::api::{pick_live_supervisor_principal, require_ui_roster_admin, run_js
 use crate::api_settings::resolve_settings_paths;
 use crate::api_skills::require_agent;
 use crate::auth::{is_http_untrusted, resolve_http_caller};
-use crate::multistore::{
-    extract_and_strip_store_id, extract_store_id_param, resolve_target_store, MountedStore,
+use crate::multistore::{extract_and_strip_store_id, extract_store_id_param, MountedStore};
+use crate::server::etag_cache::{
+    get_or_build_catalog, serve_cached_model_catalog, CatalogRevTracker, MAX_PLUGIN_MODEL_ROWS,
 };
-use crate::server::{blocking, build_json_etag_response, parse_req_json, ApiErr, AppState};
+use crate::server::{parse_req_json, run_conditional_json_for_store_normalized, ApiErr, AppState};
 use crate::{resolve_ui_preferred_default_model, ServerConfig};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -31,13 +32,8 @@ use impromptu_models::{
     model_option_from_json, model_row_to_registered_option, pick_default_model,
     status_means_unavailable, validate_model_id_syntax, RegisteredModelOption, MODEL_OBJECT_KIND,
 };
-use impromptu_services::plugin_bridge::{
-    ensure_plugin_registry_tables, exec_store_table_rpc, PluginRecord, RowFormat,
-};
-use impromptu_store::rpc::METHOD_STORE_TABLE_QUERY;
-use impromptu_store::{
-    epoch_now_ms as now_epoch_ms, opt_trimmed, Caller, NodeQuery, Store, TableQuery,
-};
+use impromptu_services::plugin_bridge::{ensure_plugin_registry_tables, PluginRecord};
+use impromptu_store::{epoch_now_ms as now_epoch_ms, opt_trimmed, Caller, Store, TableQuery};
 use impromptu_swarm::role_pool::normalize_pool_role;
 use impromptu_swarm::{
     actor_create_agent, actor_delete_with_report, actor_to_ui_json, actor_update_config,
@@ -54,8 +50,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path as FsPath;
-
-const MAX_PLUGIN_MODEL_ROWS: usize = 1000;
 
 /// Aggregated, deterministically deduplicated model catalog across all enabled plugins.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -339,51 +333,34 @@ fn collect_descriptor_models(
     spec: &PluginSpec,
     desc: &ObjectDescriptor,
     now_ms: i64,
+    rev: &mut CatalogRevTracker,
 ) -> Vec<RegisteredModelOption> {
     if let Some(ref tbl) = desc.table {
-        if cfg_path.is_some() && !spec.allowed.allows(Capability::Tables) {
-            return Vec::new();
-        }
-        if spec.check_table_access(tbl, false).is_err() {
+        if (cfg_path.is_some() && !spec.allowed.allows(Capability::Tables))
+            || spec.check_table_access(tbl, false).is_err()
+        {
             return Vec::new();
         }
         let decl = spec.tables.iter().find(|t| t.name == *tbl);
         let access = spec.table_access.iter().find(|a| a.name == *tbl);
-        let Ok(res) = exec_store_table_rpc(
-            store,
-            &spec.name,
-            decl,
-            access,
-            METHOD_STORE_TABLE_QUERY,
-            json!({ "table": tbl, "limit": MAX_PLUGIN_MODEL_ROWS }),
-            RowFormat::Flat,
-        ) else {
+        let Some(res) = rev.read_table(store, &spec.name, tbl, decl, access) else {
             return Vec::new();
         };
-        let rows = res
-            .as_array()
-            .or_else(|| res.get("rows").and_then(Value::as_array))
-            .into_iter()
-            .flatten();
+        let rows = res.as_array().or_else(|| res.get("rows").and_then(Value::as_array)).into_iter().flatten();
         return rows
             .take(MAX_PLUGIN_MODEL_ROWS)
             .filter_map(Value::as_object)
-            .filter_map(|obj| project_object_row(desc, obj, None, now_ms))
+            .filter_map(|obj| { rev.record_row_expiry(obj, now_ms); project_object_row(desc, obj, None, now_ms) })
             .collect();
     }
     if !desc.tags.is_empty() {
-        let Ok(nodes) = store.node_query(NodeQuery {
-            tags: desc.tags.clone(),
-            limit: Some(MAX_PLUGIN_MODEL_ROWS),
-            ..Default::default()
-        }) else {
-            return Vec::new();
-        };
-        return nodes
+        return rev
+            .read_tags(store, &desc.tags)
             .into_iter()
             .filter(|n| !n.deleted)
             .filter_map(|n| {
                 let obj = n.body.as_object()?;
+                rev.record_row_expiry(obj, now_ms);
                 project_object_row(desc, obj, Some(&n.id), now_ms)
             })
             .collect();
@@ -450,16 +427,14 @@ fn collect_descriptor_models(
     }]
 }
 
-/// Collects the deduplicated catalog of models registered by all currently enabled plugins.
-/// Strictly read-only (does not bump `store.head_seq()`).
-pub(crate) fn collect_plugin_model_catalog(
+fn build_model_catalog_uncached(
     cfg: &ServerConfig,
     store: &Store,
     store_path: &FsPath,
     now_ms: i64,
     runtime_objects: &[ObjectDescriptor],
-    include_unavailable: bool,
-) -> Result<AggregatedModelCatalog, String> {
+    rev: &mut CatalogRevTracker,
+) -> Result<(ExecPlugins, AggregatedModelCatalog), String> {
     let cfg_path = cfg.config_path.as_deref();
     let (plugins, disabled) = load_active_plugins_readonly(cfg, store)?;
     let mut by_id: BTreeMap<String, CatalogEntry> = BTreeMap::new();
@@ -468,17 +443,20 @@ pub(crate) fn collect_plugin_model_catalog(
 
     // Built-in `plugins/models` catalog (works even in standalone binaries without on-disk
     // `plugins/models/plugin.toml`), omitted completely when `models` is disabled.
-    let models_plugin_enabled = !disabled.contains(impromptu_models::PLUGIN_NAME);
-    if models_plugin_enabled {
+    if !disabled.contains(impromptu_models::PLUGIN_NAME) {
         let rows = list_active_models(store, now_ms)?;
         if !rows.is_empty() {
+            rev.mark_models_nonempty();
             builtin_default = pick_default_model(&rows, &preferred, now_ms);
             for row in &rows {
+                if let Some(cd) = row.record.cooldown_until { rev.bump_expiry(cd, now_ms); }
+                if let Some(ttl) = row.record.ttl_ms { rev.bump_ttl(row.updated_at, ttl, now_ms); }
                 if let Some(opt) = model_row_to_registered_option(row, now_ms) {
                     merge_option(&mut by_id, opt, false, &disabled);
                 }
             }
         } else if let Some(ref hook) = cfg.model_catalog {
+            rev.mark_fallback_hook(now_ms);
             let cat = (hook.0)(store_path, now_ms)?;
             builtin_default = cat.default_model;
             for raw in &cat.models {
@@ -494,34 +472,20 @@ pub(crate) fn collect_plugin_model_catalog(
     // can declare `[[objects]] kind = "model"` without granting unrelated UI/tool capabilities.
     let mut descriptors = plugins.static_object_descriptors(false)?;
     for ro in runtime_objects {
-        if !plugins.specs().iter().any(|s| s.name == ro.plugin) {
-            continue;
-        }
-        if !descriptors.iter().any(|d| d.plugin == ro.plugin && d.id == ro.id) {
+        if plugins.specs().iter().any(|s| s.name == ro.plugin)
+            && !descriptors.iter().any(|d| d.plugin == ro.plugin && d.id == ro.id)
+        {
             descriptors.push(ro.clone());
         }
     }
     descriptors.sort_by(|a, b| (&a.plugin, &a.id).cmp(&(&b.plugin, &b.id)));
     for desc in &descriptors {
-        let is_model_kind = desc
-            .kind
-            .as_deref()
-            .is_some_and(|k| k.trim().eq_ignore_ascii_case(MODEL_OBJECT_KIND));
-        if !is_model_kind || disabled.contains(&desc.plugin) {
-            continue;
-        }
-        if desc.plugin == impromptu_models::PLUGIN_NAME
-            && desc.table.as_deref() == Some("models")
-        {
-            continue;
-        }
-        let Some(spec) = plugins.specs().iter().find(|s| s.name == desc.plugin) else {
-            continue;
-        };
-        if cfg_path.is_some() && !spec.allows_omnibox() && !spec.allowed.allows(Capability::Models) {
-            continue;
-        }
-        for opt in collect_descriptor_models(store, cfg_path, spec, desc, now_ms) {
+        let is_model_kind = desc.kind.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case(MODEL_OBJECT_KIND));
+        if !is_model_kind || disabled.contains(&desc.plugin) { continue; }
+        if desc.plugin == impromptu_models::PLUGIN_NAME && desc.table.as_deref() == Some("models") { continue; }
+        let Some(spec) = plugins.specs().iter().find(|s| s.name == desc.plugin) else { continue };
+        if cfg_path.is_some() && !spec.allows_omnibox() && !spec.allowed.allows(Capability::Models) { continue; }
+        for opt in collect_descriptor_models(store, cfg_path, spec, desc, now_ms, rev) {
             merge_option(&mut by_id, opt, false, &disabled);
         }
     }
@@ -607,24 +571,18 @@ pub(crate) fn collect_plugin_model_catalog(
             }
         });
 
-    let models: Vec<RegisteredModelOption> = if include_unavailable {
-        all_models.clone()
-    } else {
-        all_models.iter().filter(|m| m.available).cloned().collect()
-    };
-    let mut source_set = BTreeSet::new();
-    for m in &models {
-        source_set.insert(m.source_plugin.clone());
-        for s in &m.sources {
-            source_set.insert(s.clone());
-        }
-    }
-    Ok(AggregatedModelCatalog {
-        models,
-        default_model,
-        source_plugins: source_set.into_iter().collect(),
-        all_models,
-    })
+    Ok((plugins, AggregatedModelCatalog { models: Vec::new(), default_model, source_plugins: Vec::new(), all_models }))
+}
+
+/// Collects the deduplicated, revision-cached model catalog across all enabled plugins (read-only).
+pub(crate) fn collect_plugin_model_catalog(
+    cfg: &ServerConfig, store: &Store, store_path: &FsPath, now_ms: i64,
+    runtime_objects: &[ObjectDescriptor], include_unavailable: bool,
+) -> Result<AggregatedModelCatalog, String> {
+    let rc = cfg.caches.as_ref().map(|c| c.0.as_ref());
+    Ok(get_or_build_catalog(cfg, store, store_path, now_ms, runtime_objects, rc, |rev| {
+        build_model_catalog_uncached(cfg, store, store_path, now_ms, runtime_objects, rev)
+    })?.project(include_unavailable))
 }
 
 /// Validates and resolves a requested model identifier against the aggregated plugin catalog.
@@ -795,81 +753,66 @@ pub(crate) fn delete_agent_in_store(
 }
 
 /// `GET /api/models/catalog` — returns deduplicated models registered by all enabled plugins
-/// with strong/weak ETag (`If-None-Match` -> `304 Not Modified`), `Vary: Accept-Encoding`,
-/// `Cache-Control: no-cache`, and optional gzip compression.
+/// with a viewer-scoped weak `ETag` (`If-None-Match` pre-checked before recomputation -> `< 3 ms`
+/// `304 Not Modified`), `Cache-Control: private, no-cache`, `Vary: Accept-Encoding, Cookie,
+/// Authorization`, and memoized gzip compression.
 pub(crate) async fn handle_get_models_catalog(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&query, None)?;
     let include_unavailable = parse_bool_param(&query, "include_unavailable");
     let full_detail = query.get("detail").is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
-    let runtime_objects = state.plugin_host.object_descriptors();
-    let target = resolve_target_store(&state, sid.as_deref())?;
-    let cfg = state.cfg.clone();
-    let payload_bytes = blocking(move || {
-        let mut cat = collect_plugin_model_catalog(
-            &cfg,
-            &target.store,
-            &target.store_path,
-            now_epoch_ms(),
-            &runtime_objects,
-            include_unavailable,
-        )?;
-        let total_registered = cat.all_models.len();
-        if !full_detail {
-            for m in &mut cat.models {
-                m.source_links.clear();
-            }
-        }
-        let body = json!({
-            "store_id": target.store_id,
-            "models": cat.models,
-            "default_model": cat.default_model,
-            "source_plugins": cat.source_plugins,
-            "total_registered": total_registered,
-        });
-        serde_json::to_vec(&body)
-            .map(Bytes::from)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-    })
-    .await?;
-    Ok(build_json_etag_response(&method, &headers, payload_bytes, None))
+    serve_cached_model_catalog(
+        &state, sid.as_deref(), &method, &headers, auth.as_ref().map(|e| &e.0),
+        (include_unavailable, full_detail), build_model_catalog_uncached,
+    )
+    .await
 }
 
-/// `GET /api/agents` — lists persisted agent actor records and canonical supported roles.
+/// `GET /api/agents` — lists persisted agent actor records and supported roles with a viewer-scoped
+/// weak `ETag` (ignoring per-second `last_seen_age_secs` while keeping it in `200` responses).
 pub(crate) async fn handle_get_agents(
-    State(state): State<AppState>,
-    Query(query): Query<HashMap<String, String>>,
+    State(state): State<AppState>, method: Method, headers: HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>, Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&query, None)?;
-    run_json_for_store(&state, sid.as_deref(), move |cfg, m| {
-        let now_ms = now_epoch_ms();
-        let rows = agent_list(&m.store, None, None)?;
-        let (roles, agent_types) = registered_agent_types(cfg, &rows)?;
-        let order_by_type: HashMap<&str, i64> =
-            agent_types.iter().map(|t| (t.id.as_str(), t.ui_order)).collect();
-        let mut ranked: Vec<(i64, String, Value)> = rows
-            .iter()
-            .map(|r| {
-                let (_, _, id, val) = actor_to_ui_json(r, cfg.stale_after_secs, now_ms);
-                (actor_ui_order(r, &order_by_type), id, val)
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let agents: Vec<Value> = ranked.into_iter().map(|(_, _, v)| v).collect();
-        Ok((
-            StatusCode::OK,
-            json!({
-                "store_id": m.store_id,
-                "agents": agents,
-                "roles": roles,
-                "agent_types": agent_types,
-            }),
-        ))
-    })
+    run_conditional_json_for_store_normalized(
+        &state, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(),
+        |jv| {
+            if let Some(arr) = jv.get_mut("agents").and_then(Value::as_array_mut) {
+                for obj in arr.iter_mut().filter_map(Value::as_object_mut) { obj.remove("last_seen_age_secs"); }
+            }
+        },
+        move |cfg, m| {
+            let now_ms = now_epoch_ms();
+            let rows = agent_list(&m.store, None, None)?;
+            let (roles, agent_types) = registered_agent_types(cfg, &rows)?;
+            let order_by_type: HashMap<&str, i64> =
+                agent_types.iter().map(|t| (t.id.as_str(), t.ui_order)).collect();
+            let mut ranked: Vec<(i64, String, Value)> = rows
+                .iter()
+                .map(|r| {
+                    let (_, _, id, val) = actor_to_ui_json(r, cfg.stale_after_secs, now_ms);
+                    (actor_ui_order(r, &order_by_type), id, val)
+                })
+                .collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let agents: Vec<Value> = ranked.into_iter().map(|(_, _, v)| v).collect();
+            Ok((
+                StatusCode::OK,
+                json!({
+                    "store_id": m.store_id,
+                    "agents": agents,
+                    "roles": roles,
+                    "agent_types": agent_types,
+                }),
+            ))
+        },
+    )
     .await
 }
 

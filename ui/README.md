@@ -13,8 +13,8 @@ ES2022 frontend engine (`ui/SPEC.md`), implementing `impromptu::UiBackend` via
     and `impromptu-ui` peers converge cleanly.
 -   **Loopback-first security**: binds `127.0.0.1:7700` by default, rejects
     non-loopback `--bind` without `--allow-remote`, checks local `Origin` on
-    `POST` requests, and enforces per-request 128-bit nonced CSP on `GET /`
-    and `/widget_frame`.
+    `POST` requests, and enforces per-request 128-bit nonced CSP on `GET /` and
+    single-use `GET /api/frame/{cap}` (`POST /api/frame`).
 -   **Canonical Workbench shell (`plugins/workbench/ui/`) + peer plugin UIs
     (`plugins/{models,swarm}/ui/`)**: `GET /` serves the content-hashed
     v2 nonced shell (`ui/src/asset_pack.rs`) loading `@imp/{theme,core,components}`
@@ -79,10 +79,12 @@ or `--ui` / `--ui-port`.
     `[ui].logo_bg`, and `/sw.js`). `/guardrails` redirects `303` to
     `/?view=guardrails`.
 -   `src/frame.rs`, `src/surface_verify.rs`, `src/ui_construct.rs`,
-    `src/widget_sandbox.d.ts`: Hardened opaque `/widget_frame` sandbox host
-    (`default-src 'none'`, `connect-src 'none'`, per-request CSP nonce),
-    Tier-2 `ViewSpec` / Tier-3 `WidgetSpec` verification, and `ui_construct`
-    SSE live pane construction.
+    `src/widget_sandbox.d.ts`: Hardened opaque `<imp-frame>` sandbox host
+    (`POST /api/frame` -> single-use `GET /api/frame/{cap}`,
+    `default-src 'none'`, `connect-src 'none'`, `sandbox allow-scripts`,
+    `blob:`-free per-request CSP nonce, `window.impFrame` bridge, and cap-scoped
+    CORS frame assets), Tier-2 `ViewSpec` / Tier-3 `WidgetSpec` verification,
+    and `ui_construct` SSE live pane construction.
 -   `src/api.rs`, `src/api_ops.rs`, `src/api_config.rs`,
     `src/api_settings.rs`, `src/api_feed.rs`, `src/api_threads.rs`,
     `src/api_feedback.rs`, `src/api_observatory.rs`, `src/api_skills.rs`,

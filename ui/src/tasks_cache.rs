@@ -4,14 +4,16 @@
 use crate::api_settings::resolve_settings_paths;
 use crate::flywheel_index::{EncodedPayload, BINDING_TAG, HEALTH_SNAPSHOT_TAG};
 use crate::plugins::{hash_plugin_table_rows, read_plugins_table_stamp, DisabledPluginsStamp};
-use crate::server::{build_json_etag_response, ApiErr};
+use crate::server::{
+    build_private_weak_etag_response, weak_content_etag, ApiErr,
+};
 use crate::services::{
     config_content_stamp, db_file_stamp, hash_plugin_registry_paths, rw_read, rw_write,
     ConfigFileStamp, DbFileStamp,
 };
 use crate::ServerConfig;
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use impromptu_core::lock_or_recover;
 use impromptu_models::QUOTA_UPDATED_EVENT;
@@ -163,12 +165,13 @@ pub(crate) fn encode_json_payload(val: &impl Serialize) -> Result<EncodedPayload
 pub(crate) fn tasks_etag_response(
     method: &Method,
     headers: &HeaderMap,
+    store_id: &str,
+    store_uid: &str,
+    viewer_scope: &str,
     payload: EncodedPayload,
 ) -> Response {
-    let mut resp = build_json_etag_response(method, headers, payload.raw, payload.gzip);
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-    resp
+    let etag = weak_content_etag("tasks", viewer_scope, &[store_id, store_uid], &payload.raw);
+    build_private_weak_etag_response(method, headers, etag, payload.raw, payload.gzip)
 }
 
 /// Records `id` in `watched` when it lives under a normally-ignorable node-ID prefix so later
@@ -293,6 +296,7 @@ struct TasksCacheSlot {
 #[derive(Clone)]
 struct FlightOutcome {
     payload: EncodedPayload,
+    store_uid: String,
     inserted: bool,
     epoch_changed: bool,
 }
@@ -632,15 +636,21 @@ impl TasksReadCache {
         tokio::spawn(async move {
             let msg = match fut.await {
                 Ok(built) => {
-                    let (inserted, epoch_changed) = match built.meta {
+                    let (store_uid, inserted, epoch_changed) = match built.meta {
                         Some(meta) => {
+                            let uid = meta.pre.sync_meta.store_uid.clone();
                             let ok = cache.insert(key_s, build_epoch, meta, built.payload.clone());
-                            (ok, !ok)
+                            (uid, ok, !ok)
                         }
-                        None => (false, cache.current_epoch(&key_s.store_path) != build_epoch),
+                        None => (
+                            String::new(),
+                            false,
+                            cache.current_epoch(&key_s.store_path) != build_epoch,
+                        ),
                     };
                     Ok(FlightOutcome {
                         payload: built.payload,
+                        store_uid,
                         inserted,
                         epoch_changed,
                     })
@@ -653,12 +663,12 @@ impl TasksReadCache {
         FlightJoin::Joined { is_leader: true, rx }
     }
 
-    pub(crate) async fn get_or_build<V, F, Fut>(
+    pub(crate) async fn get_or_build_scoped<V, F, Fut>(
         self: &Arc<Self>,
         key: TasksCacheKey,
         make_validate: V,
         build: F,
-    ) -> Result<EncodedPayload, ApiErr>
+    ) -> Result<(EncodedPayload, String), ApiErr>
     where
         V: Fn() -> TasksValidateInput,
         F: Fn() -> Fut,
@@ -667,6 +677,7 @@ impl TasksReadCache {
         for attempt in 0..MAX_SINGLEFLIGHT_ATTEMPTS {
             let seen_slot_id = if let Some(slot) = self.peek(&key) {
                 let id = slot.slot_id;
+                let slot_uid = slot.store_uid.clone();
                 let input = make_validate();
                 let cache = Arc::clone(self);
                 let key_v = key.clone();
@@ -676,7 +687,7 @@ impl TasksReadCache {
                 .await
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("worker: {e}")))?;
                 if let Some(payload) = hit {
-                    return Ok(payload);
+                    return Ok((payload, slot_uid));
                 }
                 Some(id)
             } else {
@@ -689,7 +700,17 @@ impl TasksReadCache {
                 FlightJoin::Joined { is_leader, mut rx } => {
                     let outcome = wait_for_flight(&mut rx).await?;
                     if is_leader || !allow_retry || (!outcome.inserted && !outcome.epoch_changed) {
-                        return Ok(outcome.payload);
+                        let uid = if outcome.store_uid.is_empty() {
+                            let store = make_validate().store;
+                            tokio::task::spawn_blocking(move || {
+                                store.sync_meta().ok().map(|m| m.store_uid).unwrap_or_default()
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            outcome.store_uid
+                        };
+                        return Ok((outcome.payload, uid));
                     }
                 }
             }
@@ -698,6 +719,21 @@ impl TasksReadCache {
             StatusCode::INTERNAL_SERVER_ERROR,
             "tasks cache single-flight exhausted retries".into(),
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn get_or_build<V, F, Fut>(
+        self: &Arc<Self>,
+        key: TasksCacheKey,
+        make_validate: V,
+        build: F,
+    ) -> Result<EncodedPayload, ApiErr>
+    where
+        V: Fn() -> TasksValidateInput,
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<TasksBuildResult, ApiErr>> + Send + 'static,
+    {
+        self.get_or_build_scoped(key, make_validate, build).await.map(|(p, _)| p)
     }
 
     #[cfg(test)]

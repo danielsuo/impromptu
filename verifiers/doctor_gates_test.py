@@ -14,7 +14,9 @@ Covers:
   generated-doc / skill / budget / SameSite parity.
 """
 
+import datetime
 import importlib.util
+import json
 import os
 import pathlib
 import runpy
@@ -549,6 +551,10 @@ class DoctorGatesTest(unittest.TestCase):
             "client_import",
             "import { getDefaultImpClient } from '@imp/core/client';\n",
         ),
+        (
+            "host_client_import",
+            "import { getDefaultImpClient } from '@imp/core/host/client';\n",
+        ),
         ("idb_import", "import '@imp/core/idb';\n"),
         ("local_storage", "localStorage.getItem('k');\n"),
         ("session_storage", "window['sessionStorage'].clear();\n"),
@@ -962,9 +968,20 @@ class DoctorGatesTest(unittest.TestCase):
     nm.rmdir()
 
     orig_cargo = (self.ws / "Cargo.toml").read_text(encoding="utf-8")
-    _write(self.ws / "Cargo.toml", orig_cargo + 'leftpad = "0.1"\n')
+    extra = "".join(
+        f'{c} = "0.1"\n'
+        for c in (
+            "chacha20poly1305",
+            "hkdf",
+            "hmac",
+            "image",
+            "zeroize",
+            "leftpad",
+        )
+    )
+    _write(self.ws / "Cargo.toml", orig_cargo + extra)
     res = self._run_doctor()
-    self._assert_fail(res, "exceeds ceiling 42")
+    self._assert_fail(res, "exceeds ceiling 47")
     self._assert_fail(res, "unaudited external crate(s)")
 
     _write(
@@ -1043,6 +1060,422 @@ class DoctorGatesTest(unittest.TestCase):
         )
       finally:
         target.unlink()
+
+  def test_retired_widget_frame_guard_and_frame_csp(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(
+        fmap,
+        fmap.read_text(encoding="utf-8")
+        + "plugins/store/ui/\nplugins/workbench/ui/\n",
+    )
+    good_frame = (
+        'pub(crate) const HOST_CORE_PREFIX: &str = "ui/core/host/";\n'
+        'pub(crate) const SW_CORE_ENTRY: &str = "ui/core/sw.js";\n'
+        "pub(crate) const FRAME_EXCLUDED_CORE_SUFFIXES: &[&str] = "
+        '&[".host", ".sw", ".worker"];\n'
+        "fn build_frame_csp_with_base_path() -> Result<String, String> {\n"
+        "    Ok(format!(\"default-src 'none'; connect-src 'none'; "
+        'sandbox allow-scripts"))\n'
+        "}\n"
+    )
+    _write(self.ws / "ui/src/frame.rs", good_frame)
+    # Permitted: fail-closed deny-lists in ui/core/sw.ts & mobile/, protected
+    # imp/ CLI (separate §9.1(5) follow-up), and the two scoped rejection tests.
+    _write(
+        self.ws / "ui/core/tsconfig.sw.json",
+        '{"compilerOptions":{"lib":["ES2022","WebWorker"]},'
+        '"include":["./sw.ts","./**/*.sw.ts"]}\n',
+    )
+    _write(
+        self.ws / "ui/core/sw.ts",
+        "export const DENY_RE = /^\\/(?:api|widget_frame(?:\\/|$))/;\n",
+    )
+    _write(
+        self.ws / "mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift",
+        'let blocked = lower == "/widget_frame"\n',
+    )
+    _write(
+        self.ws / "imp/src/cli/ui.rs",
+        'pub const R: &str = "/widget_frame";\n'
+        'pub const G: &str = "window.IMP_WIDGET";\n',
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/tests/ios_shell_warm.test.ts",
+        "export const denied = ['/widget_frame'];\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    _write(
+        self.ws / "ui/src/surface_verify_test.rs",
+        'const BAD: &str = "window.IMP_WIDGET.confirmOneWay({})";\n',
+    )
+    self._assert_pass(self._run_doctor())
+
+    for rel, snippet, token in (
+        (
+            "ui/src/server.rs",
+            'fn r() { let _ = ".route(\\"/widget_frame\\", get(h))"; }\n',
+            "/widget_frame",
+        ),
+        (
+            "ui/src/sse.rs",
+            "pub(crate) async fn handle_widget_frame() {}\n",
+            "handle_widget_frame",
+        ),
+        (
+            "ui/src/sse.rs",
+            'const WIDGET_FRAME_HTML: &str = "<html></html>";\n',
+            "WIDGET_FRAME_HTML",
+        ),
+        (
+            "ui/src/sse.rs",
+            'const WIDGET_FRAME_CSP_TEMPLATE: &str = "default-src \'none\'";\n',
+            "WIDGET_FRAME_CSP_TEMPLATE",
+        ),
+        (
+            "ui/src/bridge.rs",
+            'const JS: &str = "window.IMP_WIDGET = {};";\n',
+            "window.IMP_WIDGET",
+        ),
+        (
+            "plugins/store/src/bad.rs",
+            'pub const P: &str = "/widget_frame/foo";\n',
+            "/widget_frame",
+        ),
+        (
+            "plugins/store/src/bad.rs",
+            "pub fn handle_widget_frame() {}\n",
+            "handle_widget_frame",
+        ),
+        (
+            "plugins/store/ui/bad.ts",
+            "export const w = (window as unknown) && 'window.IMP_WIDGET';\n",
+            "window.IMP_WIDGET",
+        ),
+        (
+            "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+            "# UI Architecture\nUses `WIDGET_FRAME_HTML`.\n",
+            "WIDGET_FRAME_HTML",
+        ),
+        (
+            "plugins/workbench/ui/tests/ios_shell_warm.test.ts",
+            "export const bad = 'WIDGET_FRAME_HTML';\n",
+            "WIDGET_FRAME_HTML",
+        ),
+        (
+            "ui/src/surface_verify_test.rs",
+            'const BAD: &str = "/widget_frame";\n',
+            "/widget_frame",
+        ),
+    ):
+      with self.subTest(rel=rel, token=token):
+        target = self.ws / rel
+        prev = target.read_text(encoding="utf-8") if target.is_file() else None
+        _write(target, snippet)
+        try:
+          self._assert_fail(
+              self._run_doctor(),
+              f"retired `{token}` is forbidden",
+          )
+        finally:
+          if prev is None:
+            target.unlink()
+          else:
+            _write(target, prev)
+
+    # Also verify ui/src/frame.rs CSP stays sealed and blob:-free.
+    for label, mutated in (
+        ("missing connect-src", good_frame.replace("connect-src 'none'; ", "")),
+        (
+            "allows blob",
+            good_frame.replace(
+                "default-src 'none';", "default-src 'none'; script-src blob:;"
+            ),
+        ),
+    ):
+      with self.subTest(csp=label):
+        _write(self.ws / "ui/src/frame.rs", mutated)
+        self._assert_fail(
+            self._run_doctor(),
+            "build_frame_csp_with_base_path must enforce",
+        )
+    _write(self.ws / "ui/src/frame.rs", good_frame)
+    self._assert_pass(self._run_doctor())
+
+  def test_workbench_page_isolation_gate(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(
+        fmap,
+        fmap.read_text(encoding="utf-8")
+        + "plugins/store/ui/\nplugins/workbench/ui/\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/tests/ok_cdp.test.ts",
+        "export const WORKBENCH_VIEW_IDS = ['chat'];\n"
+        "export const W = 'swarm.feed';\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/index.ts",
+        "export function registerWidgets(): void {}\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/dist/index.js",
+        "// Code generated by tsc from plugins/workbench/ui/index.ts."
+        " DO NOT EDIT.\n"
+        "// @generated\n"
+        "export function registerWidgets() {}\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/plugin.toml",
+        'name = "workbench"\n'
+        'version = "0.1.0"\n'
+        "rpc_version = 1\n"
+        "[capabilities]\nallow = []\n"
+        '[ui]\nentry = "ui/dist/index.js"\n'
+        '[[ui.blocks]]\nkind = "workbench.settings"\ntitle = "Settings"\n'
+        '[[ui.pages]]\nid = "settings"\ntitle = "Settings"\n'
+        'icon = "settings"\nnav = "actions"\ndefault_priority = 1000\n'
+        'widget = "workbench.settings"\n'
+        '[[ui.chrome]]\nid = "back"\ncommand = "workbench.nav.back"\n',
+    )
+    _write(self.ws / "plugins/workbench/src/lib.rs", "pub fn ok() {}\n")
+    _write(
+        self.ws / "plugins/workbench/ui/layouts/default.layout.json",
+        json.dumps({
+            "document": {
+                "params": {"view": {"default": ""}},
+                "root": {
+                    "id": "shell",
+                    "children": [{
+                        "id": "views",
+                        "children": [{
+                            "id": "settings",
+                            "props": {"widget": "workbench.settings"},
+                        }],
+                    }],
+                },
+            }
+        }),
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/offline_cache.ts",
+        "export const KEYS = ['swarm.read.v1', 'swarm.feed.activeChannel',"
+        " 'swarm.activeChannel', 'swarm.feed.lastReadSeq'];\n",
+    )
+    _write(
+        self.ws / "plugins/workbench/ui/shell.ts",
+        "const tasks: number[] = [];\n"
+        "tasks.push(1);\n"
+        "export const ok = (p: string, ev: string): boolean =>"
+        " p.startsWith('models.') || ev === 'models.refresh' ||"
+        " `workbench.view.${p}` === 'workbench.view.settings';\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/page.ts",
+        "export function mount(): void {}\n",
+    )
+    _write(
+        self.ws / "plugins/store/ui/dist/page.js",
+        "// Code generated by tsc from plugins/store/ui/page.ts. DO NOT EDIT.\n"
+        "// @generated\n"
+        "export function mount() {}\n",
+    )
+    store_ok = (
+        'name = "store"\n'
+        'version = "0.1.0"\n'
+        "rpc_version = 1\n"
+        '[capabilities]\nallow = ["widgets"]\n'
+        "[ui]\n"
+        '[[ui.pages]]\nid = "ledger"\ntitle = "Ledger"\nicon = "file"\n'
+        'mode = "frame"\nframe_entry = "ui/dist/page.js"\nparams = ["q"]\n'
+        'filter_params = ["q"]\nslash = "ledger"\nslash_arg_param = "q"\n'
+    )
+    _write(self.ws / "plugins/store/plugin.toml", store_ok)
+    self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
+
+    cases = (
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const WORKBENCH_VIEW_IDS = ['settings'];\n",
+            "WORKBENCH_VIEW_IDS",
+        ),
+        (
+            "plugins/workbench/src/lib.rs",
+            "pub enum WorkbenchView { Settings }\n",
+            "enum WorkbenchView",
+        ),
+        (
+            "plugins/workbench/src/lib.rs",
+            'pub const W: &str = "swarm.feed";\n',
+            "swarm.feed",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'swarm.feed';\n",
+            "swarm.feed",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'tasks.board';\n",
+            "tasks.board",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'flywheel.dashboard';\n",
+            "flywheel.dashboard",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'models.quota';\n",
+            "models.quota",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const f = (view: string): boolean => view === 'tasks';\n",
+            "sibling view branch on `tasks`",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const C = 'workbench.view.chat';\n",
+            "workbench.view.chat",
+        ),
+        (
+            "plugins/workbench/ui/layouts/default.layout.json",
+            json.dumps({
+                "document": {
+                    "params": {"view": {"default": "chat"}},
+                    "root": {
+                        "id": "shell",
+                        "children": [{
+                            "id": "views",
+                            "children": [{
+                                "id": "chat",
+                                "props": {"widget": "swarm.feed"},
+                            }],
+                        }],
+                    },
+                }
+            }),
+            "sibling page node `chat`",
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok
+            + '\n[[ui.layouts]]\nid = "x"\nrequires_plugin = "tasks"\n',
+            'requires_plugin = "tasks"',
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok + 'requires_plugin = "tasks"\n',
+            'requires_plugin = "tasks"',
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok.replace('id = "ledger"', 'id = "BadSlug"'),
+            "invalid or missing `id`",
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok.replace('icon = "file"\n', ""),
+            "requires valid `icon` slug",
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok.replace(
+                'mode = "frame"\nframe_entry = "ui/dist/page.js"',
+                'mode = "module"\nwidget = "swarm.feed"',
+            ),
+            "must use owning plugin prefix",
+        ),
+        (
+            "plugins/store/plugin.toml",
+            store_ok
+            + '\n[[ui.pages]]\nid = "ledger"\ntitle = "Dup"\nicon = "file"\n'
+            'mode = "frame"\nframe_entry = "ui/dist/page.js"\n',
+            "duplicate [[ui.pages]] id `ledger`",
+        ),
+        (
+            "downstream/plugins/ext/plugin.toml",
+            (
+                'name = "ext"\nversion = "0.1.0"\nrpc_version = 1\n'
+                "[ui]\n"
+                '[[ui.pages]]\nid = "ledger"\ntitle = "Ext"\nicon = "file"\n'
+                'mode = "frame"\nframe_entry = "ui/dist/page.js"\n'
+            ),
+            "duplicate [[ui.pages]] id `ledger`",
+        ),
+    )
+    for rel, snippet, needle in cases:
+      with self.subTest(rel=rel, needle=needle):
+        target = self.ws / rel
+        prev = target.read_text(encoding="utf-8") if target.is_file() else None
+        _write(target, snippet)
+        try:
+          res = self._run_doctor(extra_args=("--ui-only",))
+          self._assert_fail(res, "[workbench-page-isolation]")
+          self._assert_fail(res, needle)
+        finally:
+          if prev is None:
+            target.unlink()
+          else:
+            _write(target, prev)
+    shutil.rmtree(self.ws / "downstream", ignore_errors=True)
+    self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
+
+  def test_css_will_change_and_scope_linear_guard(self) -> None:
+    fmap = (
+        self.ws
+        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(
+        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        "export const ok = true;\n",
+    )
+    css = self.ws / "plugins/store/ui/store.css"
+    # Large selector + declaration block without will-change stays fast (no
+    # O(selector * body) regex backtracking) and allows transient/auto rules.
+    big_sel = ", ".join(f".tok-{i}" for i in range(400))
+    big_body = "".join(f"--t-{i}: {i}px;\n" for i in range(4000))
+    ok_css = (
+        f"{big_sel} {{\n{big_body}}}\n"
+        ".card { will-change: auto; }\n"
+        ".card[data-dragging] { will-change: transform; }\n"
+        "@scope (.card) { :root :scope { opacity: 1; } }\n"
+    )
+    _write(css, ok_css)
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+
+    _write(css, ok_css + ".sticky { will-change: transform; }\n")
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "permanent unscoped `will-change: transform`",
+    )
+
+    _write(css, ok_css + "@scope (.card) { :root .x { opacity: 0; } }\n")
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "dead `@scope` ancestor selector `:root .x`",
+    )
+    css.unlink()
 
   def test_crate_inventory_dead_paths_and_generated_parity(self) -> None:
     orig_arch = (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
@@ -1908,6 +2341,436 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_fail(self._run_doctor(), "has_gradlew == 'true'")
+
+  def test_r4_execution_zone_and_crate_boundaries(self) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+
+    bad_cases = [
+        (
+            "bare_fetch",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => fetch('/api/x');\n",
+        ),
+        (
+            "global_fetch_call",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => globalThis.fetch('/api/x');\n",
+        ),
+        (
+            "global_fetch_bind",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => window.fetch.bind(window);\n",
+        ),
+        (
+            "raw_local_storage",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => localStorage.getItem('k');\n",
+        ),
+        (
+            "win_session_storage",
+            "plugins/demo/ui/index.ts",
+            "export const f = (w: Window) => w.sessionStorage.clear();\n",
+        ),
+        (
+            "raw_indexed_db",
+            "ui/components/box.ts",
+            "export const f = () => globalThis.indexedDB.open('d');\n",
+        ),
+        (
+            "storage_bracket",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => window['localStorage'];\n",
+        ),
+        (
+            "storage_destruct_window",
+            "plugins/demo/ui/index.ts",
+            (
+                "export const f = () => "
+                "{ const { localStorage: s } = window; return s; };\n"
+            ),
+        ),
+        (
+            "storage_di_alias_bypass",
+            "plugins/demo/ui/index.ts",
+            (
+                "export const f = () => "
+                "{ const opts = window; return opts.localStorage; };\n"
+            ),
+        ),
+        (
+            "new_event_source",
+            "plugins/demo/ui/index.ts",
+            "export const f = () => new EventSource('/api/events');\n",
+        ),
+        (
+            "top_level_timer",
+            "plugins/demo/ui/index.ts",
+            "setInterval(() => {}, 1000);\n",
+        ),
+        (
+            "top_level_iife_timer",
+            "plugins/demo/ui/index.ts",
+            "(() => { setTimeout(() => {}, 10); })();\n",
+        ),
+        (
+            "top_level_static_block_dom",
+            "ui/components/box.ts",
+            "export class Box { static { document.createElement('div'); } }\n",
+        ),
+        (
+            "top_level_unguarded_dom",
+            "plugins/demo/ui/index.ts",
+            "const el = document.querySelector('#app');\nexport { el };\n",
+        ),
+        (
+            "top_level_unguarded_ce",
+            "ui/components/box.ts",
+            "customElements.define('imp-box', class extends HTMLElement {});\n",
+        ),
+        (
+            "cross_plugin_static",
+            "plugins/alpha/ui/index.ts",
+            "import { x } from '../../beta/ui/index';\nexport { x };\n",
+        ),
+        (
+            "cross_plugin_dynamic",
+            "plugins/alpha/ui/index.ts",
+            "export const load = () => import('../../beta/ui/index.js');\n",
+        ),
+        (
+            "plugin_relative_ui_escape",
+            "plugins/alpha/ui/index.ts",
+            "import { x } from '../../../ui/core/format';\nexport { x };\n",
+        ),
+        (
+            "sw_outside_core",
+            "plugins/alpha/ui/cache.sw.ts",
+            "export const ok = 1;\n",
+        ),
+        (
+            "sw_imports_dom",
+            "ui/core/cache.sw.ts",
+            "import { focus } from './focus.js';\nexport { focus };\n",
+        ),
+        (
+            "main_imports_sw_direct",
+            "plugins/alpha/ui/index.ts",
+            (
+                "import { registerServiceWorker } from '@imp/core/sw';\n"
+                "export { registerServiceWorker };\n"
+            ),
+        ),
+        (
+            "main_imports_sse_worker",
+            "plugins/alpha/ui/index.ts",
+            (
+                "import { createSseMuxHub } from "
+                "'@imp/core/host/sse_worker';\n"
+                "export { createSseMuxHub };\n"
+            ),
+        ),
+        (
+            "frame_safe_core_imports_host",
+            "ui/core/helper.ts",
+            (
+                "import type { ImpClient } from './host/client.js';\n"
+                "export type C = ImpClient;\n"
+            ),
+        ),
+        (
+            "frame_safe_core_fetch",
+            "ui/core/helper.ts",
+            "export const f = () => fetch('/api/x');\n",
+        ),
+        (
+            "frame_safe_core_imp_host",
+            "ui/core/helper.ts",
+            (
+                "export const h = () => "
+                "(window as { ImpHost?: unknown }).ImpHost;\n"
+            ),
+        ),
+        (
+            "core_too_deep",
+            "ui/core/host/nested/secret.ts",
+            "export const s = 1;\n",
+        ),
+        (
+            "component_imports_host",
+            "ui/components/badge.ts",
+            (
+                "import { getDefaultImpClient } from "
+                "'../core/host/client';\n"
+                "export { getDefaultImpClient };\n"
+            ),
+        ),
+        (
+            "sandbox_frame_imports_host",
+            "plugins/alpha/ui/frames/widget.ts",
+            (
+                "import { getDefaultImpClient } from "
+                "'@imp/core/host/client';\n"
+                "export { getDefaultImpClient };\n"
+            ),
+        ),
+        (
+            "sandbox_frame_suffix_imports_host",
+            "plugins/alpha/ui/card.frame.ts",
+            (
+                "import { getPlatformAdapter } from "
+                "'@imp/core/host/platform';\n"
+                "export { getPlatformAdapter };\n"
+            ),
+        ),
+        (
+            "zone_b_imports_zone_a",
+            "plugins/alpha/ui/index.ts",
+            (
+                "import { boot } from '../../../mobile/zone-a/main';\n"
+                "export { boot };\n"
+            ),
+        ),
+        (
+            "zone_b_capacitor_global",
+            "plugins/alpha/ui/index.ts",
+            (
+                "export const c = () => "
+                "(window as { Capacitor?: unknown }).Capacitor;\n"
+            ),
+        ),
+        (
+            "zone_a_imports_host",
+            "mobile/zone-a/app.ts",
+            (
+                "import { getDefaultImpClient } from "
+                "'@imp/core/host/client';\n"
+                "export { getDefaultImpClient };\n"
+            ),
+        ),
+        (
+            "zone_a_imports_plugin",
+            "mobile/src/app.ts",
+            (
+                "import { x } from '../../plugins/swarm/ui/index';\n"
+                "export { x };\n"
+            ),
+        ),
+        (
+            "theme_imports_core",
+            "ui/theme/theme.ts",
+            (
+                "import { getWebStorage } from '../core/idb';\n"
+                "export { getWebStorage };\n"
+            ),
+        ),
+        (
+            "theme_exceeds_storage_cap",
+            "ui/theme/theme.ts",
+            "export const f = () => [\n"
+            + "  globalThis.localStorage,\n" * 6
+            + "];\n",
+        ),
+    ]
+    for label, rel, src in bad_cases:
+      with self.subTest(bad=label):
+        hits = pg.scan_ts_execution_zone(rel, src)
+        self.assertTrue(hits, f"expected execution-zone finding for {label}")
+
+    good_cases = [
+        (
+            "di_storage_and_client_fetch",
+            "plugins/demo/ui/index.ts",
+            (
+                "import { getWebStorage } from '@imp/core/idb';\n"
+                "import { getDefaultImpClient } from "
+                "'@imp/core/host/client';\n"
+                "export interface O "
+                "{ readonly localStorage?: Storage | null; }\n"
+                "export function run(opts: O): { ok: boolean } | null {\n"
+                "  const { localStorage: s } = opts;\n"
+                "  const st = opts.localStorage ?? s ?? "
+                "getWebStorage('local');\n"
+                "  void getDefaultImpClient().fetch('/api/x');\n"
+                "  return st ? { ok: true } : null;\n"
+                "}\n"
+            ),
+        ),
+        (
+            "guarded_ce_and_obj_method",
+            "ui/components/box.ts",
+            (
+                "export const fx = { render(el: HTMLElement) "
+                "{ el.addEventListener('click', () => {}); } };\n"
+                "if (typeof customElements !== 'undefined' && "
+                "!customElements.get('imp-box')) "
+                "customElements.define('imp-box', "
+                "class extends HTMLElement {});\n"
+            ),
+        ),
+        (
+            "zone_a_capacitor",
+            "mobile/zone-a/bridge.ts",
+            (
+                "import { Capacitor } from '@capacitor/core';\n"
+                "export const isNative = () => Boolean(Capacitor);\n"
+            ),
+        ),
+        (
+            "sw_imports_sibling_sw",
+            "ui/core/sw.ts",
+            "import { helper } from './cache.sw.js';\nexport { helper };\n",
+        ),
+        (
+            "host_sw_facade",
+            "ui/core/host/sw.ts",
+            "export * from '../sw.js';\n",
+        ),
+        (
+            "comments_and_strings_ignored",
+            "plugins/demo/ui/index.ts",
+            (
+                "// fetch('/x') localStorage new EventSource('/e')\n"
+                "export const s = \"fetch('/x') sessionStorage indexedDB\";\n"
+            ),
+        ),
+    ]
+    for label, rel, src in good_cases:
+      with self.subTest(good=label):
+        self.assertEqual(pg.scan_ts_execution_zone(rel, src), [])
+
+    # Contract checks: tsconfig.sw.json DOM lib & retired OMITTED_CORE_IMPORTS.
+    sw_ts = self.ws / "ui/core/sw.ts"
+    sw_cfg = self.ws / "ui/core/tsconfig.sw.json"
+    _write(sw_ts, "export const ok = 1;\n")
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "missing `ui/core/tsconfig.sw.json`",
+    )
+    _write(
+        sw_cfg,
+        '{"compilerOptions":{"lib":["ES2022","WebWorker","DOM"]},"include":["./sw.ts","./**/*.sw.ts"]}\n',
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "must not include DOM libs",
+    )
+    _write(
+        sw_cfg,
+        '{"compilerOptions":{"lib":["ES2022","WebWorker"]},"include":["./sw.ts","./**/*.sw.ts"]}\n',
+    )
+    frame_rs = self.ws / "ui/src/frame.rs"
+    _write(
+        frame_rs,
+        'const OMITTED_CORE_IMPORTS: &[&str] = &["ui/core/client.js"];\n',
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe")),
+        "OMITTED_CORE_IMPORTS",
+    )
+    frame_rs.unlink()
+    sw_ts.unlink()
+    sw_cfg.unlink()
+
+    # Rust crate DAG: renamed alias in [target.*.dependencies] & downstream.
+    (self.ws / "acme/plugins").mkdir(parents=True, exist_ok=True)
+    store_cargo = self.ws / "plugins/store/Cargo.toml"
+    orig_store = store_cargo.read_text(encoding="utf-8")
+    _write(
+        store_cargo,
+        orig_store
+        + "\n[target.'cfg(unix)'.dependencies]\n"
+        + 'sneaky = { package = "impromptu_acme_ext", '
+        + 'path = "../../acme/ext" }\n',
+    )
+    self._assert_fail(self._run_doctor(), "[boundary-oss-downstream]")
+    _write(
+        store_cargo,
+        orig_store
+        + "\n[build-dependencies]\n"
+        + 'fw = { package = "impromptu_flywheel", version = "0.1.0" }\n',
+    )
+    self._assert_fail(self._run_doctor(), "impromptu_flywheel")
+    _write(store_cargo, orig_store)
+    shutil.rmtree(self.ws / "acme")
+
+  def test_provider_onboarding_gate_rejects_url_and_duplicate_copy(
+      self,
+  ) -> None:
+    leak_rs = self.ws / "ui/src/onboarding_leak.rs"
+    # Even with zero provider manifests in the fixture, hardcoded console URLs
+    # in production code are rejected.
+    _write(
+        leak_rs,
+        (
+            "pub const URL: &str = "
+            '"https://console.anthropic.com/settings/keys";\n'
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(),
+        "hardcoded provider API-key console URL",
+    )
+
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    copy_line = (
+        "Rotate DEMO_KEY inside the Demo Console and re-run imp secret set."
+    )
+    prov_dir = self.ws / "plugins/demo_prov"
+    _write(
+        prov_dir / "plugin.toml",
+        (
+            'name = "demo_prov"\n'
+            'version = "0.1.0"\n'
+            "default_enabled = false\n"
+            "[contracts]\n"
+            "model_provider = 1\n"
+            "[setup]\n"
+            'docs_url = "https://example.com/docs"\n'
+            f'last_verified = "{today}"\n'
+            f'update_instructions = "{copy_line}"\n'
+            "[[setup.steps]]\n"
+            'id = "detect"\n'
+            'kind = "detect"\n'
+            'title = "Detect"\n'
+            'body = "Check key."\n'
+            "[[setup.steps]]\n"
+            'id = "secret"\n'
+            'kind = "secret"\n'
+            'secret_key = "DEMO_KEY"\n'
+            'title = "Save"\n'
+            'body = "Save key."\n'
+            "[[setup.steps]]\n"
+            'id = "verify"\n'
+            'kind = "verify"\n'
+            'title = "Verify"\n'
+            'body = "Verify key."\n'
+            "[[setup.secrets]]\n"
+            'key = "DEMO_KEY"\n'
+            'help_url = "https://example.com/api-keys"\n'
+            'key_prefix = "dm-"\n'
+            'format_hint = "Starts with dm-."\n'
+            'find_instructions = "Click Create Key in Demo Console."\n'
+            f'update_instructions = "{copy_line}"\n'
+            'validate = { kind = "http_get", '
+            'url = "https://api.example.com/v1/models", '
+            'header = "x-api-key" }\n'
+        ),
+    )
+    _write(leak_rs, f'pub const COPY: &str = "{copy_line}";\n')
+    self._assert_fail(
+        self._run_doctor(),
+        "duplicated verbatim onboarding copy",
+    )
+    _write(
+        leak_rs,
+        'pub const URL: &str = "https://example.com/api-keys";\n',
+    )
+    self._assert_fail(
+        self._run_doctor(),
+        "hardcoded provider API-key console URL",
+    )
+    leak_rs.unlink()
+    shutil.rmtree(prov_dir)
 
 
 if __name__ == "__main__":

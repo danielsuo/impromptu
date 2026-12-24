@@ -19,13 +19,11 @@ tags:
 
 # Creating an Impromptu Plugin
 
-Use `skills/create-plugin/scripts/scaffold.py` (stdlib Python 3, zero
-third-party dependencies) and `skills/create-plugin/templates/` to generate a
-validated plugin directory—including `plugin.toml` (`[setup]`, `[contracts]`,
-`[config_schema]`), mandatory `tests/`, and executable
-`<dir>/verifiers/verify.sh`—aligned with `core::rpc` v1,
-`core/src/plugin/protocol.rs`, `core/src/plugin/validate.rs`,
-`plugins/services/`, `specs/plugin-setup.md`, and `specs/agent-runtimes.md`.
+Use `skills/create-plugin/scripts/scaffold.py` (stdlib Python 3, zero deps) and
+`skills/create-plugin/templates/` to generate a validated plugin directory
+(`plugin.toml`, mandatory `tests/`, executable `<dir>/verifiers/verify.sh`)
+aligned with `core::rpc` v1, `core/src/plugin/{protocol,validate}.rs`,
+`plugins/services/`, and `specs/{plugin-setup,agent-runtimes,workbench}.md`.
 
 ## MECE Boundary
 
@@ -61,24 +59,27 @@ separate top-level contract or bundle directories). Pick the lightest flavor:
 
 Composable flags: `--with-skill` (`<dir>/skills/<name>/SKILL.md`), `--with-ui`
 (strict `<dir>/ui/widget.ts` using `ui/theme/tokens.css` `--imp-*` tokens +
-`<dir>/ui/tsconfig.json`, zero plain `.js` sources), `--contract <name>`
-(`[contracts] <name> = 1`, e.g. `agent_runtime` or `diff_provider` on
-`oop`/`inproc`), `--requires-bin <bin>` (plus `--require-any-binary` for
-multi-preset CLIs), `--secret <KEY>`, `--with-auth-probe`, and
-`--with-config-schema` (built-in on `inproc`).
+`<dir>/ui/tsconfig.json`, zero plain `.js` sources), `--with-page` (declarative
+`[[ui.pages]]` + `[[ui.blocks]]` Workbench page; `--page-mode frame|module`,
+default `frame` for `asset`/`oop` and `module` for `inproc`),
+`--contract <name>` (`[contracts] <name> = 1` on `oop`/`inproc`),
+`--requires-bin <bin>` (plus `--require-any-binary`), `--secret <KEY>`,
+`--with-auth-probe`, and `--with-config-schema` (built-in on `inproc`).
 
 ## 2. Run the Scaffolder
 
 ```bash
 ./skills/create-plugin/scripts/scaffold.py my-notes \
   --flavor asset --with-skill --with-ui --out /tmp/my-notes
+./skills/create-plugin/scripts/scaffold.py my-notes \
+  --flavor oop --lang sh --with-page --out /tmp/my-notes-page
 ./skills/create-plugin/scripts/scaffold.py my-api \
   --flavor oop --lang rust --secret MY_API_KEY --with-config-schema --out /tmp/my-api
 ./skills/create-plugin/scripts/scaffold.py my-agent \
   --flavor oop --lang rust --contract agent_runtime --requires-bin my-cli \
   --secret MY_AGENT_API_KEY --with-auth-probe --with-config-schema --out /tmp/my-agent
 ./skills/create-plugin/scripts/scaffold.py my-notes \
-  --flavor inproc --description "Track structured scratch notes."
+  --flavor inproc --with-page --description "Track structured scratch notes."
 ```
 
 Other flags: `--description TEXT` (single line, `<= 240` chars), `--dry-run`
@@ -122,12 +123,8 @@ identity_match = '^acme-cli\b'
 version_regex = '(\d+\.\d+\.\d+)'
 min_version = "1.4.0"
 docs_url = "https://docs.acme.example/cli"
-install.macos = [
-  { id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "acme-cli"] },
-]
-uninstall.macos = [
-  { id = "brew", manager = "brew", cmd = ["brew", "uninstall", "acme-cli"] },
-]
+install.macos = [{ id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "acme-cli"] }]
+uninstall.macos = [{ id = "brew", manager = "brew", cmd = ["brew", "uninstall", "acme-cli"] }]
 
 [setup.auth]
 label = "Acme account"
@@ -166,24 +163,25 @@ user_hooks = { type = "string", enum = ["preserve", "isolated"], default = "pres
     `bash -c` inside `cmd`; declare `shell = "..."` explicitly so the shell
     warning badge is never bypassed. For multi-preset optional binaries, set
     `[setup] require_any_binary = true` (or `any_of`) so 0 installed reports
-    `NeedsBinary` (6-state `PluginSetupState`: `Ready | NeedsBinary | Outdated |
-    NeedsAuth | NeedsSecret | Error`, with auto-clearing `Inbox` setup cards).
+    `NeedsBinary` (6-state `PluginSetupState`:
+    `Ready | NeedsBinary | Outdated | NeedsAuth | NeedsSecret | Error`, with
+    auto-clearing `Inbox` setup cards).
 -   **Secrets hygiene**: keys match `^[A-Z][A-Z0-9_]{1,63}$`, resolve from OS
     keychain -> `0600` AEAD vault -> read-only env, and enter children strictly
     via scoped post-scrub env injection (`core/src/child.rs`). Never put secrets
-    in `config.toml`, `[config_schema]`, `Store`, logs, or `argv` (`imp secret
-    set` accepts TTY prompt or `--stdin`, never `--value`); scrub errors via
-    `core/src/redact.rs` (`redact_secrets` + exact-literal redaction); require
-    HTTPS on `docs_url`/`console_url`/`validate.url`. API-only `[[models]]`
-    plugins declare `schemes = ["<provider>"]` (never `prefix`) plus
-    `[[setup.secrets]]` with zero `requires_binaries`.
+    in `config.toml`, `[config_schema]`, `Store`, logs, or `argv`
+    (`imp secret set` accepts TTY prompt or `--stdin`, never `--value`); scrub
+    errors via `core/src/redact.rs` (`redact_secrets` + exact-literal
+    redaction); require HTTPS on `docs_url`/`console_url`/`validate.url`.
+    API-only `[[models]]` plugins declare `schemes = ["<provider>"]` (never
+    `prefix`) plus `[[setup.secrets]]` with zero `requires_binaries`.
 -   **`[contracts]` & `config_schema`**: keep vendor knobs inside
-    `[config_schema]` (`additionalProperties = false`, `"x-section" =
-    "plugins.<name>"`), never in shared contracts. Agent runtimes declare
-    `[contracts] agent_runtime = 1` (composable in `[agents.<id>]` via `runtime`
-    + `mcp_plugins` + validated `runtime_config`, emitting usage/quota into
-    unified `effective_bucket_key` pools); diff backends declare `[contracts]
-    diff_provider = 1`.
+    `[config_schema]` (`additionalProperties = false`,
+    `"x-section" = "plugins.<name>"`), never in shared contracts. Agent runtimes
+    declare `[contracts] agent_runtime = 1` (composable in `[agents.<id>]` via
+    `runtime`, `mcp_plugins`, and validated `runtime_config`, emitting
+    usage/quota into unified `effective_bucket_key` pools); diff backends
+    declare `[contracts] diff_provider = 1`.
 
 ## 4. Decoupling & Anti-Coupling Checklist
 
@@ -211,18 +209,17 @@ See `plugins/flywheel/skills/flywheel/references/kernel.md`:
 Every plugin MUST ship both (auto-generated by `scaffold.py` from
 `skills/create-plugin/templates/`):
 
--   **`tests/`**: behavioral tests covering install/handshake, tool or contract
-    dispatch, fail-closed bad-config rollback, clean `NeedsBinary`/`NeedsSecret`
-    degradation, and zero secret leakage in stdout/stderr/config/logs (prefix
-    Rust test names with `<snake>_`).
--   **`<dir>/verifiers/verify.sh`**: executable (`chmod +x`, `set -euo
-    pipefail`), CWD-agnostic, portable OSS script honoring `CARGO_TARGET_DIR`
-    (and `verifiers/_cargo_env.sh` in-repo), validating `plugin.toml` (including
-    `[setup]` secret/URL/shell-in-`cmd` hygiene), non-empty `tests/`, `default =
-    []`, no higher-layer deps, optional `tsc --noEmit`, `cargo clippy --no-deps
-    --all-targets -- -D warnings` + `cargo test` across `--no-default-features`
-    and opt-in features, and `imp plugin {check --strict,compat}` (fail-closed
-    on `REQUIRE_IMP=1` / `REQUIRE_TSC=1`).
+-   **`tests/`**: behavioral tests covering install/handshake, tool/contract
+    dispatch, fail-closed bad-config rollback, `NeedsBinary`/`NeedsSecret`
+    degradation, and zero secret leakage (prefix Rust tests with `<snake>_`).
+-   **`<dir>/verifiers/verify.sh`**: executable, CWD-agnostic
+    (`set -euo pipefail`, honoring `CARGO_TARGET_DIR` /
+    `verifiers/_cargo_env.sh`), checking `plugin.toml` (`[setup]` hygiene),
+    `tests/`, `default = []`, no higher-layer deps, optional `tsc --noEmit`,
+    `cargo clippy --no-deps --all-targets -- -D warnings` + `cargo test`
+    (`--no-default-features` & opt-in features), and
+    `imp plugin {check --strict,compat}` (fail-closed on `REQUIRE_IMP=1` /
+    `REQUIRE_TSC=1`).
 
 ```bash
 ./plugins/<name>/verifiers/verify.sh                  # in-repo (also add to plugins/README.md)
@@ -234,12 +231,19 @@ imp plugin setup <name> && imp plugin status <name>   # OneWay install/auth + re
 imp doctor                                            # verify setup readiness & keychain/vault
 ```
 
--   With `--with-ui`, compile `<dir>/ui/widget.ts` -> `<dir>/ui/dist/widget.js`
+-   **`--with-page` (`specs/workbench.md` §7, zero `plugins/workbench/` or `ui/`
+    edits)**: emits `[ui]`, `[ui.omnibox]`, owned `[[ui.blocks]]`
+    (`<snake>.page`), `[[ui.pages]]` (`id = "<name>"`, `<= 32` chars,
+    non-reserved, `icon = "file"`, `params = ["q"]`), and `"widgets"` in
+    `[capabilities].allow`. `frame` (Ring 2 OOP/asset default; grant
+    `allow = ["widgets"]` in `[plugins.<name>]`) ships `<dir>/ui/page.ts`
+    (`window.impFrame`, `imp.frame@1`, `frame_entry = "ui/dist/page.js"`);
+    `module` (Ring 1 first-party trust only) ships `<dir>/ui/index.ts`
+    (`registerWidgets`) + `@layer widgets` `<dir>/ui/<name>.css`.
+-   With `--with-ui`/`--with-page`, compile `<dir>/ui/*.ts` -> `<dir>/ui/dist/`
     (`tsc -p <dir>/ui/tsconfig.json --noEmit false --outDir <dir>/ui/dist` for
-    `asset`/`oop`, or update
-    `plugins/flywheel/skills/flywheel/references/ui-feature-map.md` and run
-    `ui/scripts/build_frontend.sh` for `inproc`), then `imp ui check <dir>
-    --strict`.
+    `asset`/`oop`, or register in `ui-feature-map.md` and run
+    `ui/scripts/build_frontend.sh` for `inproc`); run
+    `imp ui check <dir> --strict` when `[[widgets]]` is present (`--with-ui`).
 -   For in-repo or skill edits, run `verifiers/test_create_plugin.py`,
     `verifiers/doctor.sh --strict`, and `verifiers/pre_push_audit.sh --fast`.
-

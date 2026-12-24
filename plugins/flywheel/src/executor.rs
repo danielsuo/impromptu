@@ -99,19 +99,41 @@ impl FlywheelExecutor for ImpromptuExecutor {
             let now_ms = epoch_now_ms();
             let task_id = Self::deterministic_task_id(binding);
 
+            let mut revive_version: Option<u64> = None;
             if let Some(existing) = store.node_get(&task_id)? {
                 if !existing.deleted {
-                    let dispatched_at_ms = existing
-                        .body
-                        .get("created_ms")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(existing.updated_at);
-                    return Ok(ExecutionHandle {
-                        executor_name: self.id.clone(),
-                        execution_id: task_id,
-                        url: None,
-                        dispatched_at_ms,
-                    });
+                    let is_cancelled = existing
+                        .tags
+                        .iter()
+                        .any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "status:cancelled" | "status:canceled" | "cancelled" | "canceled"
+                            )
+                        })
+                        || existing
+                            .body
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| {
+                                s.eq_ignore_ascii_case("cancelled")
+                                    || s.eq_ignore_ascii_case("canceled")
+                            });
+                    if is_cancelled {
+                        revive_version = Some(existing.version);
+                    } else {
+                        let dispatched_at_ms = existing
+                            .body
+                            .get("created_ms")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(existing.updated_at);
+                        return Ok(ExecutionHandle {
+                            executor_name: self.id.clone(),
+                            execution_id: task_id,
+                            url: None,
+                            dispatched_at_ms,
+                        });
+                    }
                 }
             }
 
@@ -180,8 +202,15 @@ impl FlywheelExecutor for ImpromptuExecutor {
                 });
             }
 
+            let preconds: Vec<Precondition> = revive_version
+                .into_iter()
+                .map(|expected| Precondition::NodeVersion {
+                    id: task_id.clone(),
+                    expected,
+                })
+                .collect();
             store
-                .commit_as(caller, &[], &ops)
+                .commit_as(caller, &preconds, &ops)
                 .map_err(|e| e.to_string())?;
 
             Ok(ExecutionHandle {

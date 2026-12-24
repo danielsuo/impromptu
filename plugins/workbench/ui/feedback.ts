@@ -32,7 +32,7 @@ import '@imp/components/popover';
 import type { ImpPopover } from '@imp/components/popover';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import { type ImpTextarea, defineTextarea } from '@imp/components/textarea';
-import { toast } from '@imp/components/toast';
+import { type ImpToast, createWorkingToasts, toast } from '@imp/components/toast';
 import {
   ACTION_FEEDBACK_SUBMIT,
   BLOB_ID_RE,
@@ -3118,7 +3118,16 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     });
   };
 
+  const workingToasts = createWorkingToasts(doc, opts.signal);
+  const pendingSendToasts = new Map<string, ImpToast | null>();
+  const takeSendToast = (opId: string): ImpToast | null => {
+    const wt = pendingSendToasts.get(opId) ?? null;
+    pendingSendToasts.delete(opId);
+    return wt;
+  };
+
   const dequeueByOpId = (opId: string): void => {
+    workingToasts.dismiss(takeSendToast(opId));
     recoveryDrafts.delete(opId);
     notifiedQueued.delete(opId);
     const entry = opts.state.outbox.peek().find((e) => e.clientOpId === opId);
@@ -3144,16 +3153,20 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     opId: string,
     recoveryDraft: FeedbackTransientDraft,
   ): void => {
+    const wt = takeSendToast(opId);
     const saved = Object.freeze({ ...recoveryDraft, savedAtMs: Date.now() });
     if (draft === null) {
       persistActiveDraft(saved, opId);
     }
-    if (opts.signal.aborted) return;
+    if (opts.signal.aborted) {
+      workingToasts.dismiss(wt);
+      return;
+    }
     const trimmed = rawMessage.trim().replace(/[.!?]+$/, '');
     const detail = trimmed ? `${trimmed}. Draft saved.` : 'Draft saved.';
-    toast({
+    workingToasts.settle(wt, {
       title: 'Feedback failed to send',
-      message: detail,
+      description: detail,
       tone: 'danger',
       durationMs: 8000,
       action: {
@@ -3163,18 +3176,24 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           void openDialog(true, saved, opId);
         },
       },
-      document: doc,
     });
   };
 
   const reportQueuedOffline = (opId: string, recoveryDraft: FeedbackTransientDraft): void => {
-    if (notifiedQueued.has(opId)) return;
+    const wt = takeSendToast(opId);
+    if (notifiedQueued.has(opId)) {
+      workingToasts.dismiss(wt);
+      return;
+    }
     notifiedQueued.add(opId);
     persistActiveDraft(recoveryDraft, opId);
-    if (opts.signal.aborted) return;
-    toast({
+    if (opts.signal.aborted) {
+      workingToasts.dismiss(wt);
+      return;
+    }
+    workingToasts.settle(wt, {
       title: 'Feedback queued offline',
-      message: 'Will submit automatically on reconnect.',
+      description: 'Will submit automatically on reconnect.',
       tone: 'warn',
       durationMs: 5000,
       action: {
@@ -3183,7 +3202,6 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
           void openDialog(true, recoveryDraft, opId);
         },
       },
-      document: doc,
     });
   };
 
@@ -3199,12 +3217,15 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         if (failedDraftOpId === opId) persistActiveDraft(null, null);
         afterExit(opId, () => {
           exitPromises.delete(opId);
-          if (opts.signal.aborted) return;
-          toast({
+          const wt = takeSendToast(opId);
+          if (opts.signal.aborted) {
+            workingToasts.dismiss(wt);
+            return;
+          }
+          workingToasts.settle(wt, {
             title: `Feedback submitted \u00b7 ${outcome.id}`,
             tone: 'ok',
             durationMs: 4000,
-            document: doc,
           });
         });
       },
@@ -3220,8 +3241,13 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         afterExit(opId, () => {
           exitPromises.delete(opId);
           if (rec) reportSendFailure(message, opId, rec);
-          else if (!opts.signal.aborted) {
-            toast({ title: 'Feedback failed to send', message, tone: 'danger', durationMs: 8000, document: doc });
+          else {
+            const wt = takeSendToast(opId);
+            if (!opts.signal.aborted) {
+              workingToasts.settle(wt, { title: 'Feedback failed to send', description: message, tone: 'danger', durationMs: 8000 });
+            } else {
+              workingToasts.dismiss(wt);
+            }
           }
         });
       },
@@ -3230,6 +3256,9 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
   );
 
   const submitInBackground = async (job: PendingFeedbackSend): Promise<void> => {
+    workingToasts.dismiss(takeSendToast(job.clientOpId));
+    const shortTitle = job.title.length > 64 ? `${job.title.slice(0, 61)}\u2026` : job.title;
+    pendingSendToasts.set(job.clientOpId, workingToasts.open('Sending feedback\u2026', shortTitle || undefined));
     const images: FeedbackImagePayload[] = [];
     let recoveryDraft = job.recoveryDraft;
     if (job.capture) {
@@ -3363,6 +3392,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
         savedAtMs: Date.now(),
       });
     }
+    workingToasts.dismiss(takeSendToast(entry.clientOpId));
     recoveryDrafts.delete(entry.clientOpId);
     notifiedQueued.delete(entry.clientOpId);
     persistActiveDraft(rec, null);
@@ -3374,6 +3404,8 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
   };
 
   const clearDraft = async (): Promise<void> => {
+    workingToasts.clear();
+    pendingSendToasts.clear();
     recoveryDrafts.clear();
     persistActiveDraft(null, null);
     await draftPersistTail;

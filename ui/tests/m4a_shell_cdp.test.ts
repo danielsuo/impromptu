@@ -550,6 +550,9 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
     const scoped = await cdp.eval<{
       dockedShell: number; dockedMain: number; dockedDrawer: number;
       dockedPlusFloatShell: number; dockedPlusFloatMain: number;
+      overlayShell: number; overlayMain: number; overlayDrawer: number;
+      overlayPlusFloatShell: number; overlayPlusFloatMain: number; overlayPlusFloatDrawer: number;
+      overlayVkShell: number; overlayVkMain: number;
       chromelessShell: number; chromelessMain: number;
     }>(`(async () => {
       const st = document.getElementById('stage'); st.replaceChildren();
@@ -570,18 +573,40 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       shell.measure();
       const dockedPlusFloatShell = rd(shell), dockedPlusFloatMain = rd(main);
-      fl.remove(); bot.remove();
+      bot.style.gridRow = '2'; bot.style.alignSelf = 'end';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      shell.measure();
+      const overlayPlusFloatShell = rd(shell), overlayPlusFloatMain = rd(main), overlayPlusFloatDrawer = rd(drawer);
+      fl.remove();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      shell.measure();
+      const overlayShell = rd(shell), overlayMain = rd(main), overlayDrawer = rd(drawer);
+      document.documentElement.style.setProperty('--imp-inset-kb', '200px');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      shell.measure();
+      const overlayVkShell = rd(shell), overlayVkMain = rd(main);
+      document.documentElement.style.removeProperty('--imp-inset-kb');
+      bot.remove();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       shell.measure();
       const chromelessShell = rd(shell), chromelessMain = rd(main);
       document.documentElement.style.removeProperty('--imp-inset-bottom');
-      return { dockedShell, dockedMain, dockedDrawer, dockedPlusFloatShell, dockedPlusFloatMain, chromelessShell, chromelessMain };
+      return {
+        dockedShell, dockedMain, dockedDrawer, dockedPlusFloatShell, dockedPlusFloatMain,
+        overlayShell, overlayMain, overlayDrawer, overlayPlusFloatShell, overlayPlusFloatMain, overlayPlusFloatDrawer,
+        overlayVkShell, overlayVkMain, chromelessShell, chromelessMain,
+      };
     })()`);
     assert.ok(scoped.dockedShell >= 72, `shell root keeps full viewport reserve (${scoped.dockedShell}px)`);
     assert.equal(scoped.dockedMain, 0, `main slot must not double-pad docked bottombar (${scoped.dockedMain}px)`);
     assert.equal(scoped.dockedDrawer, 0, `drawer slot must not double-pad docked bottombar (${scoped.dockedDrawer}px)`);
     assert.ok(scoped.dockedPlusFloatShell > scoped.dockedShell, 'bottom float expands shell viewport reserve');
     assert.equal(scoped.dockedPlusFloatMain, scoped.dockedPlusFloatShell - scoped.dockedShell, 'main slot reserves exact float overlap');
+    assert.equal(scoped.overlayMain, scoped.overlayShell, 'overlaying bottombar reserves full overlap inside main');
+    assert.equal(scoped.overlayDrawer, 0, 'drawer anchored above --_shell-bottom must not double-pad overlaying bottombar');
+    assert.equal(scoped.overlayPlusFloatMain, scoped.overlayPlusFloatShell, 'overlaying bottombar + float reserves combined overlap in main');
+    assert.equal(scoped.overlayPlusFloatDrawer, scoped.overlayPlusFloatShell - scoped.overlayShell, 'drawer reserves only float delta above overlaying bottombar');
+    assert.equal(scoped.overlayVkMain, scoped.overlayVkShell - 200, 'overlaying bottombar subtracts VK inset already absorbed by shell');
     assert.equal(scoped.chromelessShell, 34, 'chromeless shell reserves safe-area chin');
     assert.equal(scoped.chromelessMain, 34, 'chromeless main preserves safe-area chin');
   });
@@ -743,6 +768,15 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
       if (!sp.collapsed[0]) throw new Error('expected dblclick collapse');
       sep0.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
       if (sp.collapsed[0]) throw new Error('expected dblclick restore');
+      // Reflecting collapsed lets setAttribute('collapsed', '') clear programmatic collapse and inert.
+      sp.setAttribute('collapsed', '');
+      sp.setCollapsed(0, true);
+      if (sp.getAttribute('collapsed') !== '0' || !pLead.inert) throw new Error('expected reflected collapsed="0"');
+      sp.setAttribute('collapsed', '');
+      if (sp.collapsed[0] || pLead.inert) throw new Error('expected setAttribute collapsed="" to clear inert');
+      sp.removeAttribute('collapsed');
+      sp.resetSizes();
+      if (sp.hasAttribute('collapsed')) throw new Error('expected resetSizes not to add collapsed attr');
 
       // Vertical split orientation & ArrowDown/ArrowUp.
       sp.style.blockSize = '680px';

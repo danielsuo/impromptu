@@ -478,6 +478,10 @@ fn touch_heartbeat_throttled(store: &Store, principal: &str, min_ms: i64) {
 }
 
 /// Upserts an agent's self Actor Node (`agent:<principal>`) with spec, model, and lineage metadata.
+///
+/// When running with a scoped child capability token (`STORE_AUTH_TOKEN_ENV` set), fails closed
+/// without writing if the host-pre-registered actor node is absent/deleted, retired, paged out
+/// (outside an active host `status:starting` page-in), or manually stopped.
 pub fn register_agent_spec(
     store: &Store,
     principal: &str,
@@ -485,131 +489,173 @@ pub fn register_agent_spec(
     s: &StoreAgentSpec,
     model: Option<&str>,
 ) -> Result<(), String> {
-    let ex = actor_get(store, principal)?;
     let is_scoped_child_token = std::env::var_os(STORE_AUTH_TOKEN_ENV).is_some();
-    let mut spec = json!({ "args": s.args });
-    if let Some(cmd) = s.command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        spec["command"] = json!(cmd);
-    }
-    if let Some(c) = s.cwd.as_deref() {
-        spec["cwd"] = json!(c.display().to_string());
-    }
-    let (mut old, mut meta) = ex.as_ref().map_or_else(|| (vec![], json!({})), |a| (a.handles_list(), a.meta.clone()));
-    old.retain(|h| !h.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT));
-    if let Some(obj) = meta.as_object_mut() {
-        super::watchdog::clear_paged_out_meta_map(obj);
-        let was_active =
-            obj.get(crate::activity::META_ACTIVE_TURN).and_then(Value::as_bool) == Some(true);
-        let prev_active_seq =
-            obj.get(crate::activity::META_ACTIVE_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
-        if !ex.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
-            crate::activity::clear_active_turn_meta(obj);
+    for _ in 0..8 {
+        let ex = actor_get(store, principal)?;
+        if is_scoped_child_token {
+            let Some(ref existing) = ex else {
+                let cid = crate::actors::canonical_actor_id(principal)
+                    .unwrap_or_else(|_| principal.trim().to_string());
+                return Err(format!(
+                    "permission denied: scoped child actor '{cid}' is not pre-registered or was deleted"
+                ));
+            };
+            if crate::actors::is_fenced_inactive_actor(existing) {
+                return Err(format!(
+                    "permission denied: scoped child actor '{}' is {} and cannot self-register",
+                    existing.id,
+                    crate::actors::fenced_inactive_actor_reason(existing)
+                ));
+            }
         }
-        if ex.is_some() {
-            let prev_consumed = obj
-                .get(crate::activity::META_CONSUMED_WAKE_SEQ)
+        let mut spec = json!({ "args": s.args });
+        if let Some(cmd) = s.command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            spec["command"] = json!(cmd);
+        }
+        if let Some(c) = s.cwd.as_deref() {
+            spec["cwd"] = json!(c.display().to_string());
+        }
+        let (mut old, mut meta) =
+            ex.as_ref().map_or_else(|| (vec![], json!({})), |a| (a.handles_list(), a.meta.clone()));
+        old.retain(|h| !h.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT));
+        if let Some(obj) = meta.as_object_mut() {
+            super::watchdog::clear_paged_out_meta_map(obj);
+            let was_active =
+                obj.get(crate::activity::META_ACTIVE_TURN).and_then(Value::as_bool) == Some(true);
+            let prev_active_seq = obj
+                .get(crate::activity::META_ACTIVE_WAKE_SEQ)
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let cursor_opt = crate::edges::watcher_cursor_get(store, principal).ok().flatten();
-            let cursor_seq = cursor_opt.unwrap_or(0);
-            // When a persisted watcher cursor sits behind the interrupted turn's wake `seq`,
-            // `StoreWatcher` will replay that uncommitted wake on boot — do not prematurely mark
-            // it consumed in `meta.consumed_wake_seq` / `meta.last_turn_done_ms`.
-            let will_replay_active = was_active
-                && prev_active_seq > 0
-                && cursor_opt.is_some_and(|c| c < prev_active_seq);
-            let next_consumed = prev_consumed
-                .max(cursor_seq)
-                .max(if was_active && !will_replay_active { prev_active_seq } else { 0 });
-            if next_consumed > prev_consumed {
-                obj.insert(crate::activity::META_CONSUMED_WAKE_SEQ.into(), json!(next_consumed));
+            if !ex.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
+                crate::activity::clear_active_turn_meta(obj);
             }
-            if was_active && !will_replay_active {
-                let now_ms = store.now_ms();
-                let prev_done = obj
-                    .get(crate::activity::META_LAST_TURN_DONE_MS)
-                    .and_then(Value::as_i64)
+            if ex.is_some() {
+                let prev_consumed = obj
+                    .get(crate::activity::META_CONSUMED_WAKE_SEQ)
+                    .and_then(Value::as_u64)
                     .unwrap_or(0);
-                if now_ms > prev_done {
-                    obj.insert(crate::activity::META_LAST_TURN_DONE_MS.into(), json!(now_ms));
+                let cursor_opt = crate::edges::watcher_cursor_get(store, principal).ok().flatten();
+                let cursor_seq = cursor_opt.unwrap_or(0);
+                // When a persisted watcher cursor sits behind the interrupted turn's wake `seq`,
+                // `StoreWatcher` will replay that uncommitted wake on boot — do not prematurely mark
+                // it consumed in `meta.consumed_wake_seq` / `meta.last_turn_done_ms`.
+                let will_replay_active = was_active
+                    && prev_active_seq > 0
+                    && cursor_opt.is_some_and(|c| c < prev_active_seq);
+                let next_consumed = prev_consumed
+                    .max(cursor_seq)
+                    .max(if was_active && !will_replay_active { prev_active_seq } else { 0 });
+                if next_consumed > prev_consumed {
+                    obj.insert(crate::activity::META_CONSUMED_WAKE_SEQ.into(), json!(next_consumed));
                 }
-            }
-        }
-    }
-    let hs = actor_handles_for(Some(principal), role, &old);
-    if let Some(m) = model {
-        spec["model"] = json!(m);
-        meta["model"] = json!(m);
-    }
-    let parent = parent_from_env();
-    let bare = strip_agent_prefix(principal);
-    let mut endpoint_list = vec![format!("{PROC_SCHEME}://{bare}")];
-    meta["pid"] = json!(std::process::id());
-    if let Some(par) = parent {
-        meta["parent_agent_id"] = json!(par);
-        meta["depth"] = json!(depth_from_env());
-    }
-    if is_scoped_child_token {
-        if let Some(ref existing) = ex {
-            spec = existing.spec.clone();
-            if let Some(obj) = meta.as_object_mut() {
-                match existing.meta.get("model").filter(|v| !v.is_null()) {
-                    Some(m) => {
-                        obj.insert("model".into(), m.clone());
-                    }
-                    None => {
-                        obj.remove("model");
+                if was_active && !will_replay_active {
+                    let now_ms = store.now_ms();
+                    let prev_done = obj
+                        .get(crate::activity::META_LAST_TURN_DONE_MS)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    if now_ms > prev_done {
+                        obj.insert(crate::activity::META_LAST_TURN_DONE_MS.into(), json!(now_ms));
                     }
                 }
             }
-            if !existing.endpoints.is_empty() {
-                endpoint_list = existing.endpoints.clone();
+        }
+        let hs = actor_handles_for(Some(principal), role, &old);
+        if let Some(m) = model {
+            spec["model"] = json!(m);
+            meta["model"] = json!(m);
+        }
+        let parent = parent_from_env();
+        let bare = strip_agent_prefix(principal);
+        let mut endpoint_list = vec![format!("{PROC_SCHEME}://{bare}")];
+        meta["pid"] = json!(std::process::id());
+        if let Some(par) = parent {
+            meta["parent_agent_id"] = json!(par);
+            meta["depth"] = json!(depth_from_env());
+        }
+        if is_scoped_child_token {
+            if let Some(ref existing) = ex {
+                spec = existing.spec.clone();
+                if let Some(obj) = meta.as_object_mut() {
+                    match existing.meta.get("model").filter(|v| !v.is_null()) {
+                        Some(m) => {
+                            obj.insert("model".into(), m.clone());
+                        }
+                        None => {
+                            obj.remove("model");
+                        }
+                    }
+                }
+                if !existing.endpoints.is_empty() {
+                    endpoint_list = existing.endpoints.clone();
+                }
             }
         }
-    }
-    let delegated_tags: Vec<String> = if is_scoped_child_token {
-        Vec::new()
-    } else {
-        let mut dt: Vec<String> = hs.iter().filter(|h| h.starts_with("role:")).cloned().collect();
-        if dt.is_empty() {
-            dt.push("actor".to_string());
-        }
-        dt
-    };
-    let caller = Caller::new(principal);
-    actor_upsert_host_spawn(
-        store,
-        &caller,
-        ActorUpsertReq {
-            id: Some(principal.into()),
-            handles: hs,
-            endpoints: Some(endpoint_list),
-            spec: Some(spec),
-            meta: Some(meta),
-            ..Default::default()
-        },
-        &delegated_tags,
-    )?;
-    if let Some(ref existing) = ex {
-        let stale_tags: Vec<String> = existing
-            .tags
-            .iter()
-            .filter(|t| t.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT))
-            .cloned()
-            .collect();
-        if !stale_tags.is_empty() {
-            let _ = store.commit_as(
+        let caller = Caller::new(principal);
+        let upserted = if is_scoped_child_token {
+            let expected_version = ex.as_ref().map(|a| a.version);
+            match crate::actors::actor_upsert_existing(
+                store,
                 &caller,
-                &[],
-                &[impromptu_store::CommitOp::RemoveTags {
-                    id: existing.id.clone(),
-                    tags: stale_tags,
-                    actor: caller.principal.clone(),
-                }],
-            );
+                ActorUpsertReq {
+                    id: Some(principal.into()),
+                    handles: hs,
+                    endpoints: Some(endpoint_list),
+                    spec: Some(spec),
+                    meta: Some(meta),
+                    expected_version,
+                    ..Default::default()
+                },
+            ) {
+                Ok(actor) => actor,
+                Err(err) if err.starts_with("CAS conflict on actor ") => continue,
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut delegated_tags: Vec<String> =
+                hs.iter().filter(|h| h.starts_with("role:")).cloned().collect();
+            if delegated_tags.is_empty() {
+                delegated_tags.push("actor".to_string());
+            }
+            actor_upsert_host_spawn(
+                store,
+                &caller,
+                ActorUpsertReq {
+                    id: Some(principal.into()),
+                    handles: hs,
+                    endpoints: Some(endpoint_list),
+                    spec: Some(spec),
+                    meta: Some(meta),
+                    ..Default::default()
+                },
+                &delegated_tags,
+            )?
+        };
+        if let Some(ref existing) = ex {
+            let stale_tags: Vec<String> = existing
+                .tags
+                .iter()
+                .filter(|t| t.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT))
+                .cloned()
+                .collect();
+            if !stale_tags.is_empty() {
+                let _ = store.commit_as(
+                    &caller,
+                    &[impromptu_store::Precondition::NodeVersion {
+                        id: upserted.id.clone(),
+                        expected: upserted.version,
+                    }],
+                    &[impromptu_store::CommitOp::RemoveTags {
+                        id: upserted.id,
+                        tags: stale_tags,
+                        actor: caller.principal.clone(),
+                    }],
+                );
+            }
         }
+        return Ok(());
     }
-    Ok(())
+    Err(format!("register_agent_spec CAS contention exceeded for '{principal}'"))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -660,20 +706,28 @@ pub fn register_agent_tools(ctx: &mut Context, tools: &StoreRouter) {
         "agent_upsert",
         |a: &StoreAgentUpsertArgs| a.store.as_deref(),
         |s, c, a| {
-            actor_upsert(
-                &s,
-                &c,
-                ActorUpsertReq {
-                    id: a.id,
-                    tags: a.tags,
-                    handles: a.handles,
-                    endpoints: a.endpoints,
-                    working_on: a.working_on,
-                    spec: a.spec,
-                    meta: a.meta,
-                    expected_version: a.expected_version,
-                },
-            )
+            let req = ActorUpsertReq {
+                id: a.id,
+                tags: a.tags,
+                handles: a.handles,
+                endpoints: a.endpoints,
+                working_on: a.working_on,
+                spec: a.spec,
+                meta: a.meta,
+                expected_version: a.expected_version,
+            };
+            let is_unprivileged_scoped_child = std::env::var_os(STORE_AUTH_TOKEN_ENV).is_some()
+                && impromptu_store::backend::canonical_caller_principal(&c.principal).is_ok_and(
+                    |p| {
+                        !impromptu_store::backend::is_human_principal(&p)
+                            && !impromptu_store::backend::is_store_principal(&p)
+                    },
+                );
+            if is_unprivileged_scoped_child {
+                crate::actors::actor_upsert_existing(&s, &c, req)
+            } else {
+                actor_upsert(&s, &c, req)
+            }
         },
     );
     if let Some(f) = ctx.funcs.iter_mut().rfind(|f| f.name == "agent_upsert") {
@@ -743,14 +797,14 @@ fn is_scoped_pm_watcher_principal(
     role: Option<&str>,
     existing: Option<&crate::actors::Actor>,
 ) -> bool {
-    if existing.is_some_and(crate::goal_pm::is_scoped_pm_shepherd_actor) {
+    if existing.is_some_and(crate::task_shepherd::is_scoped_pm_shepherd_actor) {
         return true;
     }
-    principal.is_some_and(crate::goal_pm::is_pm_instance_principal)
+    principal.is_some_and(crate::task_shepherd::is_pm_instance_principal)
         && role.is_some_and(|r| {
             r.trim()
                 .trim_start_matches("role:")
-                .eq_ignore_ascii_case(crate::goal_pm::ROLE_PM)
+                .eq_ignore_ascii_case(crate::task_shepherd::ROLE_PM)
         })
         && std::env::var_os("IMP_GOAL_ID").is_some()
 }
@@ -767,8 +821,8 @@ pub(crate) fn scope_pm_watcher_targets(principal: &str, targets: &[String]) -> V
         if t.is_empty()
             || t.eq_ignore_ascii_case(bare)
             || t.eq_ignore_ascii_case(&canon)
-            || t.eq_ignore_ascii_case(crate::goal_pm::ROLE_PM)
-            || t.eq_ignore_ascii_case(crate::goal_pm::TAG_ROLE_PM)
+            || t.eq_ignore_ascii_case(crate::task_shepherd::ROLE_PM)
+            || t.eq_ignore_ascii_case(crate::task_shepherd::TAG_ROLE_PM)
             || t.eq_ignore_ascii_case("agent:pm")
         {
             continue;

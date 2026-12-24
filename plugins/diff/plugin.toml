@@ -333,3 +333,80 @@ comment_id = { type = "string", minLength = 1 }
 resolved = { type = "boolean" }
 await_targets = { type = "array", items = { type = "string" }, default = [] }
 expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/diff.css"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "diff.view"
+title = "Diff"
+description = "Physical and conceptual 100%-coverage diff viewer, multi-party reviews, and comment-to-task loop."
+icon = "code"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:diff",
+  "state.read:tasks",
+  "state.write:diff",
+]
+reads = ["diff", "tasks"]
+writes = ["diff"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/index.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:diff",
+  "state.read:tasks",
+  "state.write:diff",
+]
+reads = ["diff", "tasks"]
+writes = ["diff"]
+
+[[ui.pages]]
+id = "diff"
+title = "Diff"
+description = "Inspect physical diffs, 100%-coverage conceptual tours, and multi-party reviews."
+icon = "code"
+aria_label = "Diff"
+nav = "none"
+default_priority = 900
+mode = "module"
+layout = "pane"
+widget = "diff.view"
+params = ["change", "rev", "base", "tab", "task", "section", "focus", "scope", "filter", "q"]
+filter_params = ["tab", "filter", "q"]
+unwind_params = ["focus", "section", "base", "rev", "change"]
+slash = "diff"
+slash_arg_param = "change"
+omnibox = true
+focus = true
+
+[ui.pages.search]
+enabled = true
+label = "Diff"
+placeholder = "Search diff…"
+icon = "code"
+
+[[ui.commands]]
+id = "diff.open"
+title = "Diff"
+description = "Open Diff Mode for a change reference or browse incoming, authored, and recent changes."
+door = "read"
+target = "?view=diff"
+aliases = ["diff", "/diff"]

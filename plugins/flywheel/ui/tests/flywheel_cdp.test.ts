@@ -1,11 +1,17 @@
-// Headless Chrome CDP tests for Flywheel dashboard (`plugins/flywheel/ui`):
-// 5-tile Pipeline Status hero at top, synced queueing-pressure + throughput `<imp-plot>` charts,
-// executor/source/window URL deep-linking & filter round-trip, By-Stage/By-Executor pressure toggle,
-// partial-hour x2 scaling, funnel per-executor breakdown, batch-tier mix, circuit-open & empty states,
-// 7-slot primary nav + 99+ badge non-overlap across 4 viewports and light/dark themes.
+// Headless Chrome CDP E2E suite for `specs/flywheel.md` M2.2 4-band Desktop Control Plane:
+// - Band 0 Verdict & global controls, Band 1 `Needs You` (<=5 + `+N more`, 0px collapse when 0),
+//   strict `needs_you` bottom-nav badge inside full Workbench shell (`null` at 0), Band 2 5-box
+//   pipeline + KPI explain popovers + interactive lane pills, Band 3a `Swarm Auto-Fixing` strip +
+//   Band 3b 1-row-per-suite `Project Health` (non-blocking never red, zero 80%-proximity false warn),
+//   and Band 4 lazy collapsed `Pipeline Items` & `Trends & Dwell` (zero `<imp-plot>` mounted until opened).
+// - All M2.1 inline actions (`POST /api/flywheel/control`, `POST /api/flywheel/triage/{id}`,
+//   `POST /api/flywheel/health/findings`, `Reopen`, `sync_dag_edges` dry-run->apply, `unpark_all > 5`
+//   2-click confirm, `ProofReceipt` undo toast) with `client_op_id`, `< 100 ms` RAIL transitions,
+//   0px overflow, WCAG AA contrast, and 0 console/page/CSP errors at 1440×900, 1024×768, and 375×812
+//   in both Light and Dark themes.
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -16,6 +22,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const FW_UI = resolve(HERE, '..');
 const REPO_ROOT = resolve(FW_UI, '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const SHOT_DIR = process.env['IMP_FLYWHEEL_SCREENSHOT_DIR'] ?? '';
 
 const MIME: Readonly<Record<string, string>> = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -25,260 +32,641 @@ const MIME: Readonly<Record<string, string>> = Object.freeze({
   '.svg': 'image/svg+xml',
 });
 
-function findChromeBin(): string | null {
-  const candidates = [
-    process.env['IMP_CHROME_BIN'],
-    process.env['CHROME_BIN'],
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter((v): v is string => Boolean(v && v.length > 0));
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
-}
+const CHROME = [
+  process.env['IMP_CHROME_BIN'],
+  process.env['CHROME_BIN'],
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].find((p): p is string => Boolean(p && existsSync(p))) ?? null;
 
-const CHROME = findChromeBin();
-
-function resolveAssetPath(urlPath: string): string | null {
+function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
   if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
+  if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'ui/dist/boot.css');
+  if (clean.startsWith('/core/host/')) {
+    return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
+  }
   if (clean.startsWith('/core/transports/')) {
-    return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'ui/core/transports/dist', clean.slice('/core/transports/'.length));
   }
   if (clean.startsWith('/core/webmcp/')) {
-    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, 'ui/core/webmcp/dist', clean.slice('/core/webmcp/'.length));
   }
-  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice('/core/'.length).replace(/\.js$/, '')}.js`);
+  if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', clean.slice('/core/'.length));
   if (clean.startsWith('/components/')) {
     const rest = clean.slice('/components/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'ui/components', rest);
-    return resolve(REPO_ROOT, 'ui/components/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'ui/components' : 'ui/components/dist', rest);
   }
   if (clean.startsWith('/theme/')) {
     const rest = clean.slice('/theme/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'ui/theme', rest);
-    return resolve(REPO_ROOT, 'ui/theme/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'ui/theme' : 'ui/theme/dist', rest);
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice('/workbench/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'plugins/workbench/ui', rest);
-    return resolve(REPO_ROOT, 'plugins/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'plugins/workbench/ui' : 'plugins/workbench/ui/dist', rest);
   }
-  if (clean.startsWith('/plugin-assets/flywheel/test123/')) {
-    const rest = clean.slice('/plugin-assets/flywheel/test123/'.length);
-    return resolve(REPO_ROOT, 'plugins/flywheel', rest);
-  }
-  if (clean.startsWith('/tasks/')) {
-    const rest = clean.slice('/tasks/'.length);
-    return resolve(REPO_ROOT, 'plugins/tasks/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
-  }
+  if (clean.startsWith('/tasks/')) return resolve(REPO_ROOT, 'plugins/tasks/ui/dist', clean.slice('/tasks/'.length));
   if (clean.startsWith('/flywheel/')) {
     const rest = clean.slice('/flywheel/'.length);
-    if (rest.endsWith('.css')) return resolve(REPO_ROOT, 'plugins/flywheel/ui', rest);
-    return resolve(REPO_ROOT, 'plugins/flywheel/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return resolve(REPO_ROOT, rest.endsWith('.css') ? 'plugins/flywheel/ui' : 'plugins/flywheel/ui/dist', rest);
+  }
+  if (clean.startsWith('/plugin-assets/flywheel/0123456789abcdef/')) {
+    return resolve(REPO_ROOT, 'plugins/flywheel', clean.slice('/plugin-assets/flywheel/0123456789abcdef/'.length));
   }
   return null;
 }
 
-function makeMockDashboard(
-  windowId: string,
-  executor: string,
-  source: string,
-  scenario: string,
-  pendingTriageCount = 2,
-) {
+interface SimState {
+  scenario: 'needs_you' | 'clear' | 'many_parked';
+  dispatchPaused: boolean;
+  submitPaused: boolean;
+  promotePaused: boolean;
+  promoteBroken: boolean;
+  breakerOpen: boolean;
+  parked: Array<{ task_id: string; title: string; version: number; consecutive_failures: number; reason: string }>;
+  bindings: Array<{ binding_id: string; title: string; status: 'pending' | 'accepted' | 'deferred' | 'rejected'; rev: string; suite_id: string }>;
+  unboundResolved: Record<string, { status: 'deferred' | 'rejected'; reason: string }>;
+  retiredArchived: boolean;
+  dagSynced: boolean;
+  posts: Array<{ url: string; body: Record<string, unknown> }>;
+  gets: Array<{ url: string; ifNoneMatch: string | null; status: number }>;
+  autoEtag: boolean;
+  seenTriageOps: Map<string, Record<string, unknown>>;
+}
+
+function createSim(scenario: SimState['scenario'] = 'needs_you'): SimState {
+  const parked =
+    scenario === 'many_parked'
+      ? Array.from({ length: 6 }, (_, i) => ({
+          task_id: `task-p${i + 1}`,
+          title: `Recover worker shard ${i + 1}`,
+          node_version: 10 + i,
+          version: 10 + i,
+          consecutive_failures: 3,
+          reason: 'verify failed 3x (exit 1)',
+        }))
+      : scenario === 'clear'
+        ? []
+        : [
+            {
+              task_id: 'task-6612',
+              title: 'Harden SSE reconnect backoff on mobile sleep',
+              node_version: 7,
+              version: 7,
+              consecutive_failures: 3,
+              reason: '3 consecutive verify failures',
+            },
+            {
+              task_id: 'task-6619',
+              title: 'Normalize plugin config schema defaults',
+              version: 4,
+              consecutive_failures: 3,
+              reason: 'clippy -D warnings failed 3x',
+            },
+          ];
+  return {
+    scenario,
+    dispatchPaused: false,
+    submitPaused: false,
+    promotePaused: false,
+    promoteBroken: false,
+    breakerOpen: false,
+    parked,
+    bindings:
+      scenario === 'clear'
+        ? [{ binding_id: 'bind-snoozed', title: 'Audit vendor LOC trend', status: 'deferred', rev: 'rv-2', suite_id: 'arch-vendor' }]
+        : [
+            { binding_id: 'bind-g10', title: 'ui/src/api_*.rs exceeded G10 ceiling (+42 LOC)', status: 'pending', rev: 'rv-1', suite_id: 'arch-oss' },
+            { binding_id: 'bind-snoozed', title: 'Audit vendor LOC trend', status: 'deferred', rev: 'rv-2', suite_id: 'arch-vendor' },
+          ],
+    unboundResolved: {},
+    retiredArchived: false,
+    dagSynced: false,
+    posts: [],
+    gets: [],
+    autoEtag: false,
+    seenTriageOps: new Map(),
+  };
+}
+
+function buildDashboard(sim: SimState, windowId: string, executor: string, source: string) {
   const now = 1_700_000_000_000;
-  const bucketMs = 3_600_000;
-  if (scenario === 'empty' || scenario === 'no_sources') {
-    const noChoices = scenario === 'no_sources';
-    return {
-      window: windowId,
-      executor,
-      source,
-      now_ms: now,
-      compute_ms: 2,
-      executors: noChoices ? [] : [
-        { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', active_count: 0, landed_count: 0, changes_per_hr: 0, available: true, updated_at_ms: now - 5_000, stale: false },
-      ],
-      sources: noChoices ? [] : [
-        { id: 'store_channel', label: 'Store channel', kind: 'store_channel', active_count: 0, landed_count: 0 },
-      ],
-      summary: {
-        active_wip: 0,
-        queued: 0,
-        todo_count: 0,
-        blocked_count: 0,
-        working: 0,
-        in_review: 0,
-        in_flight: 0,
-        workers_active: 0,
-        workers_max: 6,
-        reviewers_active: 0,
-        approved: 0,
-        submitted: 0,
-        promoting_refs: '',
-        landed_in_window: 0,
-        landed_today: 0,
-        landed_last_1h: 0,
-        changes_per_hr: 0,
-        rolling_changes_per_hr: 0,
-        pending_triage_count: 0,
-        bottleneck_stage: 'none',
-        bottleneck_reason: '',
-        median_cycle_ms: null,
-        p90_cycle_ms: null,
-      },
-      stages: [
-        { id: 'queued', label: 'Queued', is_active: true, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        { id: 'working', label: 'Working', is_active: true, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        { id: 'in_review', label: 'In Review', is_active: true, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        { id: 'approved', label: 'Approved', is_active: true, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        { id: 'submitted', label: 'Submitted', is_active: true, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        { id: 'landed', label: 'Landed', is_active: false, count: 0, by_executor: {}, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-      ],
-      pressure_series: { bucket_ms: bucketMs, buckets: [] },
-      throughput_series: { bucket_ms: bucketMs, buckets: [] },
-      lane_health: {
-        submit_lane: { state: 'idle', queued: 0, active: 0 },
-        promote_lane: { state: 'idle', promoting: 0, last_promoted_rev: null },
-        circuit_breaker: { state: 'closed', parked_count: 0 },
-      },
-      items: [],
-    };
+  const pendingBindings = sim.bindings.filter((b) => b.status === 'pending');
+  const snoozed = sim.bindings.filter((b) => b.status === 'deferred').length;
+  const dismissed = sim.bindings.filter((b) => b.status === 'rejected').length;
+  const attention: Array<Record<string, unknown>> = [];
+  if (sim.promoteBroken) {
+    attention.push({
+      subject: 'lane:promote',
+      kind: 'train',
+      severity: 'blocking',
+      priority: 0,
+      title: 'Promote lane halted on culprit @512',
+      detail: 'Canary health probe timed out at @512',
+      blocks_count: 1,
+      age_ms: 180_000,
+      primary_action: 'kick_train',
+    });
   }
-  const mult = executor === 'alpha' ? 1 : executor === 'impromptu' ? 2 : 3;
-  const circuitOpen = scenario === 'circuit_open';
-  const manySources = scenario === 'many_sources' || scenario === 'many_sources_single_exec';
+  if (sim.breakerOpen) {
+    attention.push({
+      subject: 'breaker:dispatch',
+      kind: 'breaker',
+      severity: 'blocking',
+      priority: 0,
+      title: 'Dispatch circuit breaker open',
+      detail: '3 consecutive task failures',
+      blocks_count: 3,
+      age_ms: 120_000,
+      primary_action: 'reset_breaker',
+    });
+  }
+  for (const p of sim.parked) {
+    attention.push({
+      subject: `task:${p.task_id}`,
+      kind: 'parked',
+      severity: 'action_needed',
+      priority: 1,
+      title: p.title,
+      detail: p.reason,
+      blocks_count: 0,
+      task_id: p.task_id,
+      expected_version: p.version,
+      age_ms: 420_000,
+      primary_action: 'unpark_task',
+      url: `/?view=tasks&task=${p.task_id}`,
+    });
+  }
+  for (const b of pendingBindings) {
+    attention.push({
+      subject: `binding:${b.binding_id}`,
+      kind: 'triage',
+      severity: 'action_needed',
+      priority: 1,
+      title: b.title,
+      detail: `Suite ${b.suite_id} · ratchet breach`,
+      blocks_count: 0,
+      binding_id: b.binding_id,
+      suite_id: b.suite_id,
+      age_ms: 600_000,
+      primary_action: 'accept_triage',
+    });
+  }
+  const blockingCount = attention.filter((a) => a['severity'] === 'blocking').length;
+  const needsYou = attention.length;
+  const autoFixing =
+    sim.scenario === 'clear'
+      ? []
+      : [
+          {
+            subject: 'af:task-6698',
+            task_id: 'task-6698',
+            title: 'Split api_flywheel_hot helpers below G10 target',
+            stage: 'working',
+            stage_label: 'Working',
+            suite_id: 'arch-oss',
+            age_ms: 540_000,
+            url: '/?view=tasks&task=task-6698',
+          },
+          {
+            subject: 'af:task-6701',
+            task_id: 'task-6701',
+            title: 'Tighten idle RSS sampling budget',
+            stage: 'in_review',
+            stage_label: 'In Review',
+            suite_id: 'runtime-efficiency',
+            age_ms: 300_000,
+            url: '/?view=tasks&task=task-6701',
+          },
+        ];
+
+  const ready = 3;
+  const dagWaiting = 4;
+  const attBlocked = sim.parked.length;
+  const queued = ready + dagWaiting + attBlocked;
+  const verdict =
+    sim.dispatchPaused && blockingCount === 0
+      ? {
+          state: needsYou > 0 ? 'needs_you' : 'healthy_idle',
+          severity: needsYou > 0 ? 'action_needed' : 'none',
+          needs_you_count: needsYou,
+          blocking_count: 0,
+          auto_fixing_count: autoFixing.length,
+          live_promoted_rev: 512,
+          last_promoted_binary_rev: 510,
+          headline: 'Dispatch paused',
+        }
+      : needsYou > 0
+        ? {
+            state: 'needs_you',
+            severity: blockingCount > 0 ? 'blocking' : 'action_needed',
+            needs_you_count: needsYou,
+            blocking_count: blockingCount,
+            auto_fixing_count: autoFixing.length,
+            live_promoted_rev: 512,
+            last_promoted_binary_rev: 510,
+            headline: blockingCount > 0
+              ? `${needsYou} need you · ${blockingCount} blocking`
+              : `${needsYou} ${needsYou === 1 ? 'item needs' : 'items need'} you · 4 in flight`,
+          }
+        : {
+            state: 'healthy_idle',
+            severity: 'none',
+            needs_you_count: 0,
+            blocking_count: 0,
+            auto_fixing_count: 0,
+            live_promoted_rev: 512,
+            last_promoted_binary_rev: 510,
+            headline: 'All clear · 14 landed (24h)',
+          };
+
+  const buckets = Array.from({ length: 12 }, (_, i) => ({
+    ts_ms: now - (12 - i) * 7_200_000,
+    total: 4 + (i % 4),
+    by_stage: { queued: 2, working: 1 + (i % 2), in_review: 1, approved: i % 2, submitted: 0 },
+  }));
+  const tBuckets = Array.from({ length: 12 }, (_, i) => ({
+    ts_ms: now - (12 - i) * 7_200_000,
+    count: 1 + (i % 2),
+    rate_per_day: 12 + (i % 4),
+  }));
+
   return {
     window: windowId,
-    executor,
-    source,
+    window_ms: 86_400_000,
     now_ms: now,
-    compute_ms: 4,
-    executors: scenario === 'many_sources_single_exec'
-      ? [
-          { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', active_count: 36, landed_count: 158, changes_per_hr: 5.7, available: true, updated_at_ms: now - 10_000, stale: false },
-        ]
-      : [
-          { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', active_count: 6, landed_count: 14, changes_per_hr: 2.3, available: true, updated_at_ms: now - 10_000, stale: false },
-          { id: 'alpha', label: 'Alpha', kind: 'alpha', active_count: 3, landed_count: 7, changes_per_hr: 1.1, available: true, updated_at_ms: now - 420_000, stale: true },
-        ],
-    sources: manySources
-      ? [
-          { id: 'external_patches', label: 'External Patches', kind: 'command', active_count: 0, landed_count: 0 },
-          { id: 'feedback', label: 'Feedback', kind: 'store_channel', active_count: 5, landed_count: 31 },
-          { id: 'github_issues', label: 'GitHub Issues', kind: 'github_issues', active_count: 0, landed_count: 0 },
-          { id: 'github_prs', label: 'GitHub PRs', kind: 'github_prs', active_count: 0, landed_count: 0 },
-          { id: 'imp::flywheel', label: 'imp::flywheel', kind: 'store', active_count: 32, landed_count: 126 },
-          { id: 'shift_left', label: 'Shift Left', kind: 'store', active_count: 0, landed_count: 1 },
-          { id: 'long_src', label: 'Upstream Community Integration Queue Feed', kind: 'command', active_count: 0, landed_count: 0 },
-        ]
-      : [
-          { id: 'store_channel', label: 'Store channel', kind: 'store_channel', active_count: 5, landed_count: 12 },
-          { id: 'github', label: 'GitHub', kind: 'github', active_count: 4, landed_count: 9 },
-        ],
+    snapshot_gen: sim.posts.length + 1,
+    warming: false,
+    filters: { executor, source },
     summary: {
-      active_wip: 3 * mult,
-      queued: mult,
-      todo_count: mult,
-      blocked_count: 0,
-      working: mult,
+      active_wip: queued + 4 + 1 + 1,
+      queued,
+      ready,
+      dag_waiting: dagWaiting,
+      attention_blocked: attBlocked,
+      stopped: 0,
+      working: 3,
       in_review: 1,
-      in_flight: mult + 1,
-      workers_active: mult,
+      in_flight: 4,
+      workers_active: 3,
       workers_max: 6,
       reviewers_active: 1,
-      approved: executor === 'alpha' ? 1 : 2,
+      approved: 1,
+      approved_waiting: 1,
       submitted: 1,
-      promoting_refs: 'rev-42',
-      landed_in_window: 7 * mult,
-      landed_today: 7 * mult,
-      landed_last_1h: 2,
-      changes_per_hr: 1.2 * mult,
-      rolling_changes_per_hr: 1.5 * mult,
-      pending_triage_count: pendingTriageCount,
-      bottleneck_stage: 'approved',
-      bottleneck_reason: '2 approved awaiting submit/promote',
-      median_cycle_ms: 1_260_000,
-      p90_cycle_ms: 2_820_000,
+      submitted_promoting: 1,
+      blocked: attBlocked,
+      landed_in_window: 14,
+      landed_today: 11,
+      changes_per_hr: 0.58,
+      rolling_1h_rate: 1.0,
+      closed_no_change_in_window: 2,
+      pending_triage_count: pendingBindings.length,
+      live_promoted_rev: 512,
+      last_promoted_binary_rev: 510,
+      promoting_target_tip: 513,
+      median_cycle_ms: 1_080_000,
+      p90_cycle_ms: 2_340_000,
+      bottleneck_stage: 'in_review',
+      bottleneck_label: 'In Review',
     },
     stages: [
-      { id: 'queued', label: 'Queued', is_active: true, count: mult, by_executor: { impromptu: 2, alpha: 1 }, median_dwell_ms: 180_000, p90_dwell_ms: 420_000, oldest_age_ms: 420_000, oldest_item_id: 't-1', is_bottleneck: false },
-      { id: 'working', label: 'Working', is_active: true, count: mult, by_executor: { impromptu: 2, alpha: 1 }, median_dwell_ms: 600_000, p90_dwell_ms: 1_200_000, oldest_age_ms: 1_200_000, oldest_item_id: 't-2', is_bottleneck: false },
-      { id: 'in_review', label: 'In Review', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 300_000, p90_dwell_ms: 540_000, oldest_age_ms: 540_000, oldest_item_id: 't-3', is_bottleneck: false },
-      { id: 'approved', label: 'Approved', is_active: true, count: 2, by_executor: { impromptu: 1, alpha: 1 }, median_dwell_ms: 720_000, p90_dwell_ms: 1_440_000, oldest_age_ms: 1_440_000, oldest_item_id: 't-4', is_bottleneck: true },
-      { id: 'submitted', label: 'Submitted', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 120_000, p90_dwell_ms: 240_000, oldest_age_ms: 240_000, oldest_item_id: 't-5', is_bottleneck: false },
-      { id: 'landed', label: 'Landed', is_active: false, count: 7 * mult, by_executor: { impromptu: 14, alpha: 7 }, median_dwell_ms: 1_260_000, p90_dwell_ms: 2_820_000, oldest_age_ms: 3_600_000, oldest_item_id: 't-6', is_bottleneck: false },
+      { id: 'queued', label: 'Queued', is_active: true, count: queued, blocked_count: attBlocked, median_dwell_ms: 240_000, p90_dwell_ms: 540_000, oldest_dwell_ms: 720_000 },
+      { id: 'working', label: 'Working', is_active: true, count: 3, blocked_count: 0, median_dwell_ms: 480_000, p90_dwell_ms: 900_000, oldest_dwell_ms: 960_000 },
+      { id: 'in_review', label: 'In Review', is_active: true, count: 1, blocked_count: 0, median_dwell_ms: 300_000, p90_dwell_ms: 600_000, oldest_dwell_ms: 600_000 },
+      { id: 'approved', label: 'Approved', is_active: true, count: 1, blocked_count: 0, median_dwell_ms: 60_000, p90_dwell_ms: 120_000, oldest_dwell_ms: 120_000 },
+      { id: 'submitted', label: 'Promoting', is_active: true, count: 1, blocked_count: 0, median_dwell_ms: 120_000, p90_dwell_ms: 180_000, oldest_dwell_ms: 180_000 },
+      { id: 'landed', label: 'Landed', is_active: false, count: 14, blocked_count: 0, median_dwell_ms: 1_080_000, p90_dwell_ms: 2_340_000, oldest_dwell_ms: 3_000_000 },
     ],
-    pressure_series: {
-      bucket_ms: bucketMs,
-      buckets: [0, 1, 2, 3].map((i) => ({
-        ts_ms: now - (3 - i) * bucketMs,
-        label: `T-${3 - i}h`,
-        by_stage: { queued: 1, working: mult, in_review: 1, approved: i === 3 ? 2 : 1, submitted: 1 },
-        by_executor: { impromptu: mult, alpha: 2 },
-        total: 3 + mult + (i === 3 ? 1 : 0),
-      })),
+    pressure_series: { bucket_ms: 7_200_000, buckets },
+    throughput_series: { bucket_ms: 7_200_000, buckets: tBuckets },
+    executors: [
+      { id: 'impromptu', label: 'Impromptu', active: 7, blocked: attBlocked, landed_in_window: 11, median_cycle_ms: 960_000 },
+      { id: 'swarm', label: 'Swarm', active: 3, blocked: 0, landed_in_window: 3, median_cycle_ms: 1_320_000 },
+    ],
+    sources: [
+      { id: 'store', label: 'Store', active: 8, blocked: attBlocked, landed_in_window: 12 },
+      { id: 'health', label: 'Health', active: 2, blocked: 0, landed_in_window: 2 },
+    ],
+    merge_train: {
+      merges_in_window: 14,
+      success_rate: 1,
+      rollback_count: 0,
+      conflict_count: 0,
+      queue_depth: 1,
+      pending_promotions: 1,
+      promoted_rev: 512,
+      submit_status: sim.submitPaused ? 'paused' : 'ok',
+      promote_status: sim.promoteBroken ? 'error' : sim.promotePaused ? 'paused' : 'ok',
+      canary_phase: 'soaking',
     },
-    throughput_series: {
-      bucket_ms: bucketMs,
-      buckets: [0, 1, 2, 3].map((i) => ({
-        ts_ms: now - (3 - i) * bucketMs,
-        label: `T-${3 - i}h`,
-        partial: i === 3,
-        elapsed_fraction: i === 3 ? 0.5 : 1,
-        total: mult,
-        rate_per_hr: i === 3 ? mult * 2 : mult,
-        rolling_avg_per_hr: 1.5 * mult,
-        by_executor: { impromptu: mult, alpha: 1 },
-        by_tier: { docs: 1, ui: i === 0 ? 1 : 0, binary: i === 1 ? 1 : 0 },
-      })),
+    verdict,
+    attention_items: attention,
+    attention_items_total: attention.length,
+    auto_fixing: autoFixing,
+    auto_fixing_total: autoFixing.length,
+    triage_counts: {
+      pending: pendingBindings.length,
+      fixing: autoFixing.length,
+      snoozed,
+      dismissed,
+    },
+    health_triage_counts: {
+      pending: pendingBindings.length,
+      fixing: autoFixing.length,
+      snoozed,
+      dismissed,
     },
     lane_health: {
-      submit_lane: { state: circuitOpen ? 'paused' : 'draining', queued: 2, active: 1 },
-      promote_lane: { state: 'promoting', promoting: 1, last_promoted_rev: 105000000 },
-      circuit_breaker: { state: circuitOpen ? 'open' : 'closed', parked_count: circuitOpen ? 3 : 0 },
+      dispatch: {
+        state: sim.dispatchPaused ? 'paused' : 'running',
+        paused: sim.dispatchPaused,
+        active_count: 4,
+        ready_count: ready,
+        parked_count: attBlocked,
+      },
+      circuit_breaker: {
+        state: sim.breakerOpen ? 'open' : sim.dispatchPaused ? 'paused' : 'closed',
+        label: sim.breakerOpen ? 'Open' : sim.dispatchPaused ? 'Paused' : 'Closed',
+        circuit_open: sim.breakerOpen,
+        external_pause_active: sim.dispatchPaused,
+        paused: sim.dispatchPaused,
+        consecutive_failures: sim.breakerOpen ? 3 : 0,
+        threshold: 3,
+        parked_count: attBlocked,
+        parked_items: sim.parked,
+      },
+      submit_lane: { state: sim.submitPaused ? 'paused' : 'ok', paused: sim.submitPaused, queued: 1, last_error: null },
+      promote_lane: {
+        state: sim.promoteBroken ? 'blocked' : sim.promotePaused ? 'paused' : 'ok',
+        paused: sim.promotePaused,
+        promoting: 1,
+        live_promoted_rev: 512,
+        target_tip: 513,
+        blocked_culprit_rev: sim.promoteBroken ? 512 : null,
+        last_error: sim.promoteBroken ? 'Canary probe timed out' : null,
+      },
     },
     items: [
       {
-        id: 'task-6488',
-        title: 'Build Flywheel dashboard view',
+        id: 'task-6710',
+        title: 'Wire M2.2 4-band control plane',
         executor_id: 'impromptu',
         executor_label: 'Impromptu',
-        source_id: 'store_channel',
-        source_label: 'Store channel',
+        source_id: 'store',
+        source_label: 'Store',
         stage: 'working',
         stage_label: 'Working',
         is_active: true,
         raw_status: 'in_progress',
-        priority: 1,
+        priority: 0,
         stage_age_ms: 420_000,
-        total_age_ms: 900_000,
-        batch_tier: 'T1-ui',
-        change_ref: '105000001',
-        url: '/?view=tasks&task=task-6488',
+        total_age_ms: 600_000,
+        batch_tier: 'ui',
+        change_ref: null,
+        url: '/?view=tasks&task=task-6710',
       },
       {
-        id: 'task-6490',
-        title: 'Verify backend batch tier',
-        executor_id: 'alpha',
-        executor_label: 'Alpha',
-        source_id: 'github',
-        source_label: 'GitHub',
+        id: 'task-6714',
+        title: 'Add docked M2.3 right drawer',
+        executor_id: 'impromptu',
+        executor_label: 'Impromptu',
+        source_id: 'store',
+        source_label: 'Store',
+        stage: 'queued',
+        stage_label: 'Queued',
+        queued_bucket: 'dag_waiting',
+        is_active: true,
+        raw_status: 'todo',
+        priority: 1,
+        stage_age_ms: 900_000,
+        total_age_ms: 900_000,
+        batch_tier: 'ui',
+        change_ref: null,
+        blocks_count: 2,
+        blocker: { category: 'dependency', label: 'Dependency', summary: 'Waiting on task-6710' },
+        url: '/?view=tasks&task=task-6714',
+      },
+      ...sim.parked.map((p) => ({
+        id: p.task_id,
+        title: p.title,
+        executor_id: 'impromptu',
+        executor_label: 'Impromptu',
+        source_id: 'store',
+        source_label: 'Store',
+        stage: 'queued',
+        stage_label: 'Queued',
+        queued_bucket: 'attention_blocked' as const,
+        is_active: true,
+        raw_status: 'blocked',
+        priority: 1,
+        stage_age_ms: 420_000,
+        total_age_ms: 840_000,
+        batch_tier: 'core',
+        change_ref: null,
+        blocker: { category: 'parked' as const, label: 'Parked', summary: p.reason },
+        url: `/?view=tasks&task=${p.task_id}`,
+      })),
+      {
+        id: 'task-6670',
+        title: 'Land M2.1 inline control & triage APIs',
+        executor_id: 'impromptu',
+        executor_label: 'Impromptu',
+        source_id: 'store',
+        source_label: 'Store',
         stage: 'landed',
         stage_label: 'Landed',
         is_active: false,
         raw_status: 'done',
-        priority: 2,
-        stage_age_ms: 120_000,
-        total_age_ms: 600_000,
-        batch_tier: 'T2-backend',
-        change_ref: '105000002',
-        url: '/?view=tasks&task=task-6490',
+        priority: 0,
+        stage_age_ms: 60_000,
+        total_age_ms: 1_080_000,
+        batch_tier: 'core',
+        change_ref: '#512',
+        url: '/?view=tasks&task=task-6670',
       },
     ],
+  };
+}
+
+function buildHealth(sim: SimState) {
+  const now = 1_700_000_000_000;
+  const g10 = sim.bindings.find((b) => b.binding_id === 'bind-g10');
+  const g10Unhandled = g10?.status === 'pending';
+  const unbRes = sim.unboundResolved['fp-unbound-1'] ?? null;
+  const suites: Array<Record<string, unknown>> = [
+    {
+      suite_id: 'verify-fast',
+      label: 'Fast Verifier',
+      kind: 'static',
+      gate: 'blocking',
+      enabled: true,
+      configured: true,
+      last_run_at_ms: now - 180_000,
+      last_promoted_rev: 512,
+      last_status: 'pass',
+      ratchet_ok: true,
+      display_status: 'passing',
+      freshness: { state: 'current', label: '@512 · 3m ago', detail: 'Current at @512', fix_promoted_since_run: false },
+      counts: { at_goal: 4 },
+      metrics: [{ id: 'core_deps', label: 'Core forbidden deps', value: 0, unit: 'edges', direction: 'down', baseline: 0, target: 0 }],
+      open_violations: [],
+      history: [],
+    },
+    {
+      suite_id: 'arch-oss',
+      label: 'OSS Architecture',
+      kind: 'static',
+      gate: 'triage',
+      enabled: true,
+      configured: true,
+      snapshot_version: 19,
+      last_run_at_ms: now - 300_000,
+      last_promoted_rev: 512,
+      last_status: g10Unhandled || !unbRes ? 'fail' : 'pass',
+      ratchet_ok: !g10Unhandled,
+      display_status: sim.scenario === 'clear' ? 'passing' : g10Unhandled || !unbRes ? 'needs_triage' : 'fixing',
+      freshness: { state: 'current', label: '@512 · 5m ago', detail: 'Current at @512', fix_promoted_since_run: false },
+      counts: {
+        unhandled_errors: sim.scenario === 'clear' ? 0 : (g10Unhandled ? 1 : 0) + (unbRes ? 0 : 1),
+        fixing: sim.scenario === 'clear' ? 0 : 1,
+        snoozed: unbRes?.status === 'deferred' ? 1 : 0,
+        dismissed: unbRes?.status === 'rejected' ? 1 : 0,
+        over_limit: sim.scenario === 'clear' ? 0 : g10Unhandled ? 1 : 0,
+        within_limit: 2,
+        at_goal: 6,
+      },
+      linked_tasks: sim.scenario === 'clear' ? [] : ['task-6698'],
+      metrics: [
+        { id: 'ui_domain_api_loc', label: 'UI domain API LOC (G10)', value: g10Unhandled ? 24_819 : 24_700, unit: 'loc', direction: 'down', baseline: 24_777, target: 1_500 },
+        { id: 'l2_sibling_dep_edges', label: 'L2 sibling edges (G1)', value: 6, unit: 'edges', direction: 'down', baseline: 6, target: 0 },
+      ],
+      open_violations:
+        sim.scenario === 'clear'
+          ? []
+          : [
+              ...(g10
+                ? [{
+                    fingerprint: 'fp-g10',
+                    gate_id: 'G10',
+                    severity: 'error',
+                    summary: g10.title,
+                    binding_id: g10.binding_id,
+                    binding_revision: g10.rev,
+                    ...(g10.status === 'deferred' || g10.status === 'rejected'
+                      ? { resolution: { status: g10.status, reason: g10.status } }
+                      : {}),
+                  }]
+                : []),
+              {
+                fingerprint: 'fp-unbound-1',
+                gate_id: 'G11',
+                severity: 'error',
+                summary: 'Unbound helper complexity exceedance in ui/src/flywheel_routes.rs',
+                path: 'ui/src/flywheel_routes.rs',
+                line: 88,
+                ...(unbRes ? { resolution: { status: unbRes.status, reason: unbRes.reason } } : {}),
+              },
+            ],
+      history: [],
+    },
+    {
+      suite_id: 'arch-vendor',
+      label: 'Vendor Architecture',
+      kind: 'static',
+      gate: 'advisory',
+      enabled: true,
+      configured: true,
+      trigger_paths: ['vendor/**'],
+      last_run_at_ms: now - 900_000,
+      last_promoted_rev: 510,
+      last_relevant_rev: 510,
+      last_status: 'warn',
+      ratchet_ok: true,
+      display_status: 'passing',
+      freshness: { state: 'current', label: '@510 · 15m ago', detail: 'No vendor changes since @510', fix_promoted_since_run: false },
+      counts: { baseline_capped: 2, within_limit: 2, at_goal: 3, snoozed: 1 },
+      metrics: [
+        { id: 'vendor_deploy_loc', label: 'Vendor deploy LOC (G12)', value: 29_097, unit: 'loc', direction: 'down', baseline: 29_110, target: 4_000 },
+      ],
+      open_violations: [
+        { fingerprint: 'fp-vcap', gate_id: 'G12', severity: 'warning', summary: 'Vendor deploy LOC baseline-capped', baseline_capped: true },
+      ],
+      history: [],
+    },
+    {
+      suite_id: 'runtime-efficiency',
+      label: 'Runtime Efficiency',
+      kind: 'perf',
+      gate: 'triage',
+      enabled: true,
+      configured: true,
+      schedule_cron: '0 */6 * * *',
+      last_run_at_ms: now - 3_600_000,
+      last_status: 'pass',
+      ratchet_ok: true,
+      display_status: sim.scenario === 'clear' ? 'passing' : 'fixing',
+      freshness: { state: 'scheduled_ok', label: '1h ago · next 5h', detail: 'On 6h schedule', fix_promoted_since_run: false },
+      counts: { fixing: sim.scenario === 'clear' ? 0 : 1, at_goal: 3 },
+      linked_tasks: sim.scenario === 'clear' ? [] : ['task-6701'],
+      metrics: [],
+      open_violations: [],
+      history: [],
+    },
+    {
+      suite_id: 'dag_integrity',
+      label: 'DAG Integrity',
+      kind: 'static',
+      gate: 'advisory',
+      enabled: true,
+      configured: true,
+      last_run_at_ms: now - 420_000,
+      last_promoted_rev: 512,
+      last_status: sim.dagSynced || sim.scenario === 'clear' ? 'pass' : 'warn',
+      ratchet_ok: true,
+      display_status: sim.dagSynced || sim.scenario === 'clear' ? 'passing' : 'advisory',
+      freshness: { state: 'current', label: '@512 · 7m ago', detail: 'Current at @512', fix_promoted_since_run: false },
+      counts: { unhandled_warnings: sim.dagSynced || sim.scenario === 'clear' ? 0 : 1 },
+      metrics: [],
+      open_violations:
+        sim.dagSynced || sim.scenario === 'clear'
+          ? []
+          : [{
+              fingerprint: 'fp-dag-1',
+              gate_id: 'DAG-01',
+              severity: 'warning',
+              summary: 'task-6714 mentions depends on task-6710 without edge',
+            }],
+      history: [],
+    },
+  ];
+  if (!sim.retiredArchived) {
+    suites.push({
+      suite_id: 'arch-static',
+      label: 'Legacy Static Arch',
+      kind: 'static',
+      gate: 'advisory',
+      enabled: false,
+      configured: false,
+      last_run_at_ms: now - 86_400_000,
+      last_status: 'fail',
+      ratchet_ok: false,
+      metrics: [],
+      open_violations: [],
+      history: [],
+    });
+  }
+  return {
+    now_ms: now,
+    current_promoted_rev: 512,
+    triage_counts: {
+      pending: sim.bindings.filter((b) => b.status === 'pending').length,
+      fixing: sim.scenario === 'clear' ? 0 : 2,
+      snoozed: sim.bindings.filter((b) => b.status === 'deferred').length,
+      dismissed: sim.bindings.filter((b) => b.status === 'rejected').length,
+    },
+    suites,
   };
 }
 
@@ -287,7 +675,8 @@ const HARNESS_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Flywheel Dashboard CDP</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';" />
+  <title>Flywheel M2.2 Control Plane CDP</title>
   <script type="importmap">
   {
     "imports": {
@@ -299,6 +688,8 @@ const HARNESS_HTML = `<!doctype html>
   }
   </script>
   <link rel="stylesheet" href="/theme/theme.css" />
+  <link rel="stylesheet" href="/theme/themes/terminal-one-dark.css" />
+  <link rel="stylesheet" href="/theme/boot.css" />
   <link rel="stylesheet" href="/workbench/shell.css" />
   <link rel="stylesheet" href="/workbench/topbar.css" />
   <link rel="stylesheet" href="/workbench/bottombar.css" />
@@ -315,7 +706,14 @@ const HARNESS_HTML = `<!doctype html>
   <link rel="stylesheet" href="/components/icon.css" />
   <link rel="stylesheet" href="/components/plot.css" />
   <link rel="stylesheet" href="/components/popover.css" />
+  <link rel="stylesheet" href="/components/drawer.css" />
+  <link rel="stylesheet" href="/components/sheet.css" />
+  <link rel="stylesheet" href="/components/dialog.css" />
+  <link rel="stylesheet" href="/components/confirm_gate.css" />
+  <link rel="stylesheet" href="/components/select.css" />
+  <link rel="stylesheet" href="/components/skeleton.css" />
   <link rel="stylesheet" href="/components/state_card.css" />
+  <link rel="stylesheet" href="/components/toast.css" />
   <style>
     html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
     #app { height: 100%; }
@@ -323,104 +721,307 @@ const HARNESS_HTML = `<!doctype html>
 </head>
 <body>
   <div id="app"></div>
+  <script>
+    window.__fwShifts = [];
+    if (typeof PerformanceObserver === 'function') {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          window.__fwShifts.push({
+            value: e.value,
+            hadRecentInput: Boolean(e.hadRecentInput),
+            sources: (e.sources || []).map((s) => {
+              const n = s.node;
+              const inFw = Boolean(n && n.nodeType === 1 && n.closest && n.closest('imp-flywheel-view'));
+              const label = n && n.nodeType === 1
+                ? n.tagName + (n.className ? '.' + String(n.className).trim().replace(/\\s+/g, '.') : '')
+                : 'null';
+              return { inFw, label };
+            }),
+          });
+        }
+      }).observe({ type: 'layout-shift', buffered: true });
+    }
+  </script>
   <script type="module">
-    window.__fwCdpErrors = [];
-    window.addEventListener('error', (e) => window.__fwCdpErrors.push('err:' + e.message));
-    window.addEventListener('unhandledrejection', (e) => window.__fwCdpErrors.push('rej:' + String(e.reason)));
-    import * as clientMod from '/core/client.js';
-    import * as reactiveMod from '/core/reactive.js';
+    window.__fwErrs = [];
+    window.addEventListener('error', (e) => window.__fwErrs.push('error:' + e.message));
+    window.addEventListener('unhandledrejection', (e) => window.__fwErrs.push('rejection:' + String(e.reason)));
+    document.addEventListener('securitypolicyviolation', (e) => window.__fwErrs.push('csp:' + e.violatedDirective));
+    import * as clientMod from '/core/host/client.js';
     import * as themeMod from '/theme/theme.js';
     import * as wb from '/workbench/shell.js';
     import * as tasksPlugin from '/tasks/index.js';
-
     themeMod.bootstrapTheme();
-    const root = document.getElementById('app');
     const client = clientMod.createImpClient({ baseUrl: location.origin, mode: 'cookie' });
-    const agentsInd = reactiveMod.signal({ tone: 'accent', count: 120, cap: 99, tooltip: 'Agents', ariaLabel: 'Agents' });
-    const quotaInd = reactiveMod.signal({ tone: 'ok', tooltip: 'Quota', ariaLabel: 'Quota' });
-    const mounted = wb.mountWorkbench(root, {
+    const mounted = wb.mountWorkbench(document.getElementById('app'), {
       client,
       connectEvents: false,
       loadPlugins: true,
-      initialPlugins: [
-        {
-          plugin: 'swarm',
-          chrome: [{
-            id: 'swarm.agents_pet',
-            plugin: 'swarm',
-            region: 'bottom-nav',
-            order: 40,
-            icon: 'bot',
-            ariaLabel: 'Agents',
-            action: { kind: 'view', viewId: 'agents' },
-            indicator: agentsInd,
-          }],
-        },
-        {
-          plugin: 'models',
-          chrome: [{
-            id: 'models.quota_pill',
-            plugin: 'models',
-            region: 'bottom-nav',
-            order: 50,
-            icon: 'gauge',
-            ariaLabel: 'Quota',
-            action: { kind: 'view', viewId: 'quota' },
-            indicator: quotaInd,
-          }],
-        },
+      initialPages: [
+        { id: 'tasks', plugin: 'tasks', title: 'Tasks', icon: 'check-square', nav: 'primary', navOrder: 30, defaultPriority: 20, layout: 'split', widget: 'tasks.board', detailWidget: 'tasks.detail', detailParam: 'task', params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q'] },
       ],
     });
-    const tasksHandle = tasksPlugin.createTasksNavPlugin(mounted, { pollOnSeq: false });
-    tasksHandle.watcher.setSummary(tasksPlugin.parseTasksSummaryPayload({
-      count: 140,
-      hidden: false,
-      preset: 'needs_decision',
-      tone: 'warn',
-      cap: 99,
-      waiting_on_you: 140,
-      active: 0,
-      total: 140,
-    }));
-    const viewsEl = document.getElementById('views');
-    viewsEl?.dispatchEvent(new CustomEvent(wb.WORKBENCH_VIEW_UNREAD_EVENT, {
-      bubbles: true,
-      detail: { view: 'chat', count: 140 },
-    }));
+    tasksPlugin.createTasksNavPlugin(mounted, { pollOnSeq: false });
     window.__fwCdp = { mounted, themeMod };
   </script>
 </body>
 </html>`;
 
-interface CdpSession {
+const OFFLINE_HARNESS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self';" />
+  <title>Flywheel M3.2/M3.3 Offline & Glance CDP</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "@imp/core/": "/core/",
+      "@imp/components/": "/components/",
+      "@imp/theme": "/theme/index.js",
+      "@imp/theme/": "/theme/"
+    }
+  }
+  </script>
+  <link rel="stylesheet" href="/theme/theme.css" />
+  <link rel="stylesheet" href="/flywheel/flywheel.css" />
+  <link rel="stylesheet" href="/components/button.css" />
+  <link rel="stylesheet" href="/components/badge.css" />
+  <link rel="stylesheet" href="/components/icon.css" />
+  <link rel="stylesheet" href="/components/popover.css" />
+  <link rel="stylesheet" href="/components/drawer.css" />
+  <link rel="stylesheet" href="/components/sheet.css" />
+  <link rel="stylesheet" href="/components/dialog.css" />
+  <link rel="stylesheet" href="/components/confirm_gate.css" />
+  <link rel="stylesheet" href="/components/select.css" />
+  <link rel="stylesheet" href="/components/state_card.css" />
+  <link rel="stylesheet" href="/components/toast.css" />
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; background: var(--imp-bg); color: var(--imp-fg); }
+    #app { height: 100%; }
+    #glance-stage { padding: 12px; display: grid; gap: 12px; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="glance-stage" hidden></div>
+  <script type="module">
+    window.__fwErrs = [];
+    window.addEventListener('error', (e) => window.__fwErrs.push('error:' + e.message));
+    window.addEventListener('unhandledrejection', (e) => window.__fwErrs.push('rejection:' + String(e.reason)));
+    document.addEventListener('securitypolicyviolation', (e) => window.__fwErrs.push('csp:' + e.violatedDirective));
+
+    // Minimal Zone B ImpHost bridge stub for foreground resume & network change verification.
+    const resumeCbs = new Set();
+    const pauseCbs = new Set();
+    const netCbs = new Set();
+    window.ImpHost = {
+      kind: 'ios',
+      bridgeVersion: 1,
+      protocol: 'imp-host-v1',
+      version: 1,
+      capabilities: ['lifecycle'],
+      lifecycle: {
+        onResume(fn) { resumeCbs.add(fn); return () => resumeCbs.delete(fn); },
+        onPause(fn) { pauseCbs.add(fn); return () => pauseCbs.delete(fn); },
+        onNetworkChange(fn) { netCbs.add(fn); return () => netCbs.delete(fn); },
+        onDeepLink() { return () => {}; },
+        onMemoryWarning() { return () => {}; },
+      },
+    };
+
+    import * as themeMod from '/theme/theme.js';
+    import * as idbMod from '/core/idb.js';
+    import * as stateMod from '/core/state.js';
+    import * as reactiveMod from '/core/reactive.js';
+    import * as fwMod from '/flywheel/index.js';
+
+    themeMod.bootstrapTheme();
+    const qs = new URLSearchParams(location.search);
+    const mode = qs.get('mode') || 'live';
+    const inst = qs.get('inst') || 'cdp-m32';
+    const initParams = { view: qs.get('view') || 'flywheel' };
+    for (const k of ['window', 'executor', 'source', 'scope', 'section', 'tab', 'focus']) {
+      const v = qs.get(k);
+      if (v) initParams[k] = v;
+    }
+
+    const storage = idbMod.createIdbStorage({
+      instanceId: inst,
+      principalHash: 'ph-cdp',
+      storeId: 'default',
+    });
+    let emitSync = () => {};
+    const state = stateMod.createState({
+      storeId: 'default',
+      instanceId: inst,
+      principalHash: 'ph-cdp',
+      storage,
+      locks: idbMod.createLeaderLock({ locks: null, storage: null }),
+      channelFactory: () => null,
+      url: null,
+      reconnectMaskMs: 0,
+      retryBaseMs: 25,
+      transport: {
+        connect(_cursor, onEvent) { emitSync = onEvent; },
+        async read() { return { kind: 'nodes', items: [], totalExact: 0, hasMore: false, nextCursor: null, asOfSeq: 1 }; },
+        async commit() { throw new Error('unexpected store commit'); },
+      },
+    });
+    await state.ready;
+    if (mode === 'live') {
+      emitSync({ kind: 'hello', storeId: 'default', headSeq: 1 });
+      emitSync({ kind: 'status', state: 'live' });
+    } else {
+      emitSync({ kind: 'status', state: 'offline' });
+    }
+
+    const calls = [];
+    const navs = [];
+    const ctxState = {
+      netBlocked: mode !== 'live',
+      calls,
+      navs,
+      hydrateMs: null,
+      dbName: storage.dbName,
+      storage,
+      state,
+      fwMod,
+      idbMod,
+      themeMod,
+      ctrl: null,
+      emitSync: (ev) => emitSync(ev),
+      emitResume: (hiddenMs = 4000) => { for (const fn of resumeCbs) fn({ hiddenMs }); },
+      emitNetwork: (online) => { for (const fn of netCbs) fn(online); },
+      setParams: null,
+      readPageKeys: async () => {
+        const db = await storage.open();
+        if (!db) return [];
+        return await new Promise((ok, fail) => {
+          const r = db.transaction(['pages'], 'readonly').objectStore('pages').getAllKeys();
+          r.onsuccess = () => ok(r.result.map(String).sort());
+          r.onerror = () => fail(r.error);
+        });
+      },
+    };
+    window.__fwOff = ctxState;
+
+    let curParams = { ...initParams };
+    const paramSubs = new Set();
+    const setParams = (next) => {
+      curParams = next;
+      for (const fn of [...paramSubs]) fn(curParams);
+    };
+    ctxState.setParams = setParams;
+    const ac = new AbortController();
+    const client = {
+      async fetch(url, init) {
+        const method = (init?.method || 'GET').toUpperCase();
+        const inm = new Headers(init?.headers).get('If-None-Match');
+        calls.push({ url, method, inm });
+        if (ctxState.netBlocked) {
+          throw new TypeError('Failed to fetch (simulated offline)');
+        }
+        return fetch(url, init);
+      },
+    };
+
+    let factory = null;
+    fwMod.registerWidgets(
+      { register: (_m, opts) => { factory = opts.factory; } },
+      {
+        client,
+        state,
+        storage,
+        signal: ac.signal,
+        navigate(next) {
+          navs.push(next);
+          setParams({ ...curParams, ...next });
+        },
+        onController(c) { ctxState.ctrl = c; },
+      },
+    );
+
+    const app = document.getElementById('app');
+    const t0 = performance.now();
+    const checkHydrated = () => {
+      const v = app.querySelector('imp-flywheel-view');
+      if (v && v.dataset.fromCache === 'true' && v.querySelector('.fw-status-strip[data-state="offline"]:not([hidden])') && v.querySelector('.fw-attention-row')) {
+        if (ctxState.hydrateMs === null) ctxState.hydrateMs = performance.now() - t0;
+        return true;
+      }
+      return false;
+    };
+    const mo = new MutationObserver(() => {
+      if (checkHydrated()) mo.disconnect();
+    });
+    mo.observe(app, { subtree: true, childList: true, attributes: true });
+    factory(app, {
+      params: {
+        peek: () => curParams,
+        subscribe: (fn) => { paramSubs.add(fn); return () => paramSubs.delete(fn); },
+      },
+      state,
+      signal: ac.signal,
+    });
+    if (checkHydrated()) mo.disconnect();
+    state.setActionsSettled(true);
+    ctxState.ready = true;
+  </script>
+</body>
+</html>`;
+
+interface Cdp {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  consoleErrors: string[];
   close(): Promise<void>;
 }
 
-async function openCdp(wsUrl: string): Promise<CdpSession> {
+async function openCdp(wsUrl: string): Promise<Cdp> {
   const ws = new WebSocket(wsUrl);
-  await new Promise<void>((resolveReady, rejectReady) => {
-    ws.addEventListener('open', () => resolveReady(), { once: true });
-    ws.addEventListener('error', (e) => rejectReady(e), { once: true });
+  await new Promise<void>((ok, fail) => {
+    ws.addEventListener('open', () => ok(), { once: true });
+    ws.addEventListener('error', (e) => fail(e), { once: true });
   });
   let seq = 1;
-  const inflight = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+  const consoleErrors: string[] = [];
+  const pending = new Map<number, { ok: (v: Record<string, unknown>) => void; fail: (e: Error) => void }>();
   ws.addEventListener('message', (ev) => {
-    const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+    const msg = JSON.parse(String(ev.data)) as {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: Record<string, unknown>;
+      error?: { message: string };
+    };
+    if (
+      msg.method === 'Runtime.consoleAPICalled' &&
+      (msg.params?.['type'] === 'error' || msg.params?.['type'] === 'warning')
+    ) {
+      consoleErrors.push(JSON.stringify(msg.params['args'] ?? []));
+    }
+    if (msg.method === 'Log.entryAdded') {
+      consoleErrors.push(JSON.stringify(msg.params?.['entry'] ?? {}));
+    }
+    if (msg.method === 'Runtime.exceptionThrown') {
+      consoleErrors.push(JSON.stringify(msg.params['exceptionDetails'] ?? {}));
+    }
     if (typeof msg.id === 'number') {
-      const h = inflight.get(msg.id);
+      const h = pending.get(msg.id);
       if (h) {
-        inflight.delete(msg.id);
-        if (msg.error) h.reject(new Error(msg.error.message));
-        else h.resolve(msg.result ?? {});
+        pending.delete(msg.id);
+        if (msg.error) h.fail(new Error(msg.error.message));
+        else h.ok(msg.result ?? {});
       }
     }
   });
-  return {
+  const cdp: Cdp = {
+    consoleErrors,
     send(method, params) {
       const id = seq++;
-      return new Promise((resolveSend, rejectSend) => {
-        inflight.set(id, { resolve: resolveSend, reject: rejectSend });
+      return new Promise((ok, fail) => {
+        pending.set(id, { ok, fail });
         ws.send(JSON.stringify({ id, method, params }));
       });
     },
@@ -428,2063 +1029,3537 @@ async function openCdp(wsUrl: string): Promise<CdpSession> {
       ws.close();
     },
   };
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await cdp.send('Log.enable');
+  return cdp;
 }
 
-async function evalJs<T = unknown>(cdp: CdpSession, expr: string): Promise<T> {
-  const out = await cdp.send('Runtime.evaluate', {
-    expression: `(() => { ${expr} })()`,
-    returnByValue: true,
+async function evalJs<T>(cdp: Cdp, body: string): Promise<T> {
+  const res = await cdp.send('Runtime.evaluate', {
+    expression: `(async () => { ${body} })()`,
     awaitPromise: true,
+    returnByValue: true,
   });
-  const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
-  if (exc) throw new Error(`JS error: ${exc.exception?.description ?? exc.text ?? JSON.stringify(exc)}`);
-  return (out['result'] as { value?: T } | undefined)?.value as T;
+  if (res['exceptionDetails']) {
+    throw new Error(`CDP eval error: ${JSON.stringify(res['exceptionDetails'])}`);
+  }
+  return (res['result'] as { value: T }).value;
 }
 
-describe('plugins/flywheel/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
-  let server: ReturnType<typeof createServer> | null = null;
-  let port = 0;
-  let chromeProc: ChildProcess | null = null;
-  let wsUrl = '';
-  let userDataDir = '';
-  let mockScenario = 'normal';
-  let triageRequests = 0;
-  let mockHealthHandler: ((detailFull: boolean) => unknown) | null = null;
-  let mockHealthRequests = 0;
-  let mockHealthFullRequests = 0;
-  let mockDashboardHandler: ((win: string, ex: string, src: string, res: ServerResponse) => void) | null = null;
+async function waitFor(cdp: Cdp, predExpr: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await evalJs<boolean>(cdp, `return Boolean(${predExpr});`)) return;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  const diag = await evalJs<string>(cdp, `return JSON.stringify({ errs: window.__fwErrs, inspect: window.__fwCdp?.mounted?.inspect?.(), html: document.querySelector('imp-flywheel-view')?.outerHTML?.slice(0, 400) ?? null });`).catch((e) => String(e));
+  throw new Error(`Timed out waiting for: ${predExpr} | diag=${diag} | console=${cdp.consoleErrors.join('; ')}`);
+}
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(Buffer.from(c));
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+}
+
+async function trustedClick(cdp: Cdp, findBtnBody: string): Promise<void> {
+  const pt = await evalJs<{ x: number; y: number }>(cdp, `
+    const el = (() => { ${findBtnBody} })();
+    if (!el) throw new Error('trustedClick target missing');
+    el.scrollIntoView({ block: 'center' });
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  `);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+}
+
+async function acceptConfirmGate(cdp: Cdp, shotName?: string): Promise<void> {
+  await waitFor(cdp, `Boolean(document.querySelector('imp-confirm-gate[open] button[data-part="confirm"]'))`);
+  if (shotName) await saveShot(cdp, shotName);
+  // Wait for the 350ms anti-clickjack guard to clear and confirm button to enable.
+  await waitFor(cdp, `document.querySelector('imp-confirm-gate[open] button[data-part="confirm"]')?.disabled === false`);
+  // Verify synthetic untrusted .click() is rejected by requireTrusted.
+  const stillOpen = await evalJs<boolean>(cdp, `
+    document.querySelector('imp-confirm-gate[open] button[data-part="confirm"]').click();
+    return Boolean(document.querySelector('imp-confirm-gate[open]'));
+  `);
+  assert.equal(stillOpen, true, 'synthetic untrusted click must be rejected by <imp-confirm-gate>');
+  await trustedClick(cdp, `return document.querySelector('imp-confirm-gate[open] button[data-part="confirm"]');`);
+  await waitFor(cdp, `!document.querySelector('imp-confirm-gate[open]')`);
+}
+
+const KEY_META: Readonly<Record<string, { readonly code: string; readonly keyCode: number; readonly text?: string }>> =
+  Object.freeze({
+    j: { code: 'KeyJ', keyCode: 74, text: 'j' },
+    k: { code: 'KeyK', keyCode: 75, text: 'k' },
+    r: { code: 'KeyR', keyCode: 82, text: 'r' },
+    '/': { code: 'Slash', keyCode: 191, text: '/' },
+    Enter: { code: 'Enter', keyCode: 13 },
+    Escape: { code: 'Escape', keyCode: 27 },
+  });
+
+async function pressKey(cdp: Cdp, key: string, modifiers = 0): Promise<void> {
+  const m = KEY_META[key] ?? { code: key, keyCode: 0 };
+  const sendText = m.text && modifiers === 0 ? { text: m.text } : {};
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    key,
+    code: m.code,
+    windowsVirtualKeyCode: m.keyCode,
+    nativeVirtualKeyCode: m.keyCode,
+    modifiers,
+    ...sendText,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key,
+    code: m.code,
+    windowsVirtualKeyCode: m.keyCode,
+    nativeVirtualKeyCode: m.keyCode,
+    modifiers,
+  });
+  await evalJs(cdp, `await new Promise((r) => requestAnimationFrame(r));`);
+}
+
+async function saveShot(cdp: Cdp, name: string): Promise<void> {
+  if (!SHOT_DIR) return;
+  mkdirSync(SHOT_DIR, { recursive: true });
+  const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(join(SHOT_DIR, `${name}.png`), Buffer.from(String(shot['data']), 'base64'));
+}
+
+describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Docked Detail Drawer CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
+  let sim = createSim('needs_you');
+  let dashDelayMs = 0;
+  let healthDelayMs = 0;
+  let dashEtag: string | null = null;
+  let healthEtag: string | null = null;
+  let dashRevOverride: number | null = null;
+  let fwGets: Array<{ url: string; inm: string | null; status: number }> = [];
+  let holdTriagePost = false;
+  let releaseTriagePost: (() => void) | null = null;
+  let holdControlPost = false;
+  let releaseControlPost: (() => void) | null = null;
+  let failControlStatus = 0;
+  const resetNet = () => {
+    dashDelayMs = 0;
+    healthDelayMs = 0;
+    dashEtag = null;
+    healthEtag = null;
+    dashRevOverride = null;
+    fwGets = [];
+    holdTriagePost = false;
+    releaseTriagePost?.();
+    releaseTriagePost = null;
+    holdControlPost = false;
+    releaseControlPost?.();
+    releaseControlPost = null;
+    failControlStatus = 0;
+  };
+  let baseUrl = '';
+  let srv: ReturnType<typeof createServer> | null = null;
+  let chrome: ChildProcess | null = null;
+  let profileDir = '';
+  let cdp: Cdp | null = null;
 
   before(async () => {
-    if (!CHROME) {
-      if (REQUIRE_CDP) throw new Error('IMP_REQUIRE_CDP=1 but Chrome binary not found');
-      return;
-    }
-    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    assert.ok(CHROME, 'Chrome binary required for flywheel_cdp.test.ts');
+    srv = createServer(async (req: IncomingMessage, res: ServerResponse) => {
       const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const sendJson = (obj: unknown, code = 200, etag?: string | null) => {
+        res.writeHead(code, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': etag ? 'private, no-cache' : 'no-store',
+          ...(etag ? { etag } : {}),
+        });
+        res.end(JSON.stringify(obj));
+      };
       if (u.pathname === '/' || u.pathname === '/index.html') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.writeHead(200, { 'content-type': MIME['.html']! });
         res.end(HARNESS_HTML);
         return;
       }
-      if (u.pathname === '/api/flywheel/dashboard') {
-        const win = u.searchParams.get('window') ?? '24h';
-        const ex = u.searchParams.get('executor') ?? 'all';
-        const src = u.searchParams.get('source') ?? 'all';
-        if (mockDashboardHandler) {
-          mockDashboardHandler(win, ex, src, res);
-          return;
-        }
-        const pendingCnt = mockScenario === 'empty' ? 0 : 2;
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify(makeMockDashboard(win, ex, src, mockScenario, pendingCnt)));
+      if (u.pathname === '/offline-harness') {
+        res.writeHead(200, { 'content-type': MIME['.html']! });
+        res.end(OFFLINE_HARNESS_HTML);
         return;
       }
-      if (u.pathname === '/api/flywheel/triage' || u.pathname.startsWith('/api/flywheel/triage/')) {
-        triageRequests += 1;
-        res.writeHead(404, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: 'unexpected triage request from flywheel view' }));
-        return;
-      }
-      if (u.pathname === '/api/flywheel/health') {
-        mockHealthRequests += 1;
-        const detailFull = u.searchParams.get('detail') === 'full';
-        if (detailFull) mockHealthFullRequests += 1;
-        const payload = mockHealthHandler
-          ? mockHealthHandler(detailFull)
-          : { enabled: true, detail_full: detailFull, now_ms: 1_700_000_000_000, ratchet_warn_pct: 80, open_triage_count: 0, suites: [] };
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify(payload));
-        return;
-      }
-      if (u.pathname === '/api/tasks/summary') {
-        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-        res.end(JSON.stringify({
-          count: 140,
-          hidden: false,
-          preset: 'needs_decision',
-          tone: 'warn',
-          cap: 99,
-          waiting_on_you: 140,
-          active: 0,
-          total: 140,
-        }));
+      if (u.pathname === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
         return;
       }
       if (u.pathname === '/api/mvp/plugins') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({
+        sendJson({
           enabled: [{
             name: 'flywheel',
+            sha16: '0123456789abcdef',
             trust: 'first-party',
             ring: 'ring1a',
-            entryUrl: '/plugin-assets/flywheel/test123/ui/dist/index.js',
-            styleUrls: ['/plugin-assets/flywheel/test123/ui/flywheel.css'],
+            entryUrl: '/plugin-assets/flywheel/0123456789abcdef/ui/dist/index.js',
+            styleUrls: ['/plugin-assets/flywheel/0123456789abcdef/ui/flywheel.css'],
             omnibox: { enabled: true },
+            pages: [{
+              id: 'flywheel',
+              title: 'Flywheel',
+              description: 'Open Flywheel project health, queueing pressure & landing throughput view.',
+              icon: 'pinwheel',
+              ariaLabel: 'Flywheel',
+              nav: 'primary',
+              navOrder: 35,
+              defaultPriority: 30,
+              mode: 'module',
+              layout: 'pane',
+              widget: 'flywheel.dashboard',
+              params: ['tab', 'window', 'scope', 'executor', 'source', 'section', 'focus'],
+              filterParams: ['window', 'executor', 'source'],
+              keepInactiveFilters: true,
+              unwindParams: ['focus', 'section', 'scope', 'executor', 'source'],
+              slash: 'flywheel',
+              slashArgParam: 'scope',
+              omnibox: true,
+              focus: true,
+              search: { enabled: true, label: 'Flywheel', placeholder: 'Search Flywheel\u2026', icon: 'pinwheel' },
+            }],
           }],
           disabled: [],
-        }));
+        });
         return;
       }
       if (u.pathname === '/api/settings') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ sections: [], effective: {}, disabled_plugins: [], pendingRestartKeys: [] }));
+        sendJson({ sections: [], effective: {}, disabled_plugins: [], pendingRestartKeys: [] });
+        return;
+      }
+      if (u.pathname === '/api/auth/session') {
+        sendJson({ authenticated: true, mode: 'single_user', principal: 'owner' });
+        return;
+      }
+      if (u.pathname === '/api/flywheel/dashboard') {
+        const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
+        const fullUrl = `${u.pathname}${u.search}`;
+        if (dashDelayMs > 0) await new Promise((r) => setTimeout(r, dashDelayMs));
+        if (dashEtag && inm === dashEtag) {
+          fwGets.push({ url: fullUrl, inm, status: 304 });
+          sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 304 });
+          res.writeHead(304, { etag: dashEtag, 'cache-control': 'private, no-cache' });
+          res.end();
+          return;
+        }
+        const payload = buildDashboard(
+          sim,
+          u.searchParams.get('window') ?? '24h',
+          u.searchParams.get('executor') ?? 'all',
+          u.searchParams.get('source') ?? 'all',
+        );
+        if (dashRevOverride !== null) {
+          (payload.verdict as Record<string, unknown>)['live_promoted_rev'] = dashRevOverride;
+          (payload.summary as Record<string, unknown>)['live_promoted_rev'] = dashRevOverride;
+          (payload.summary as Record<string, unknown>)['landed_in_window'] = 19;
+        }
+        const raw = JSON.stringify(payload);
+        const etag =
+          dashEtag ??
+          (sim.autoEtag
+            ? `"d-${sim.scenario}-${sim.posts.length}-${sim.breakerOpen ? 1 : 0}-${sim.promoteBroken ? 1 : 0}-${sim.bindings.map((b) => `${b.status}:${b.rev}`).join(',')}-${raw.length}"`
+            : null);
+        if (etag && inm === etag) {
+          fwGets.push({ url: fullUrl, inm, status: 304 });
+          sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 304 });
+          res.writeHead(304, { etag, 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+        fwGets.push({ url: fullUrl, inm, status: 200 });
+        sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 200 });
+        sendJson(payload, 200, etag);
+        return;
+      }
+      if (u.pathname === '/api/flywheel/health' && req.method === 'GET') {
+        const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
+        const fullUrl = `${u.pathname}${u.search}`;
+        if (healthDelayMs > 0) await new Promise((r) => setTimeout(r, healthDelayMs));
+        if (healthEtag && inm === healthEtag) {
+          fwGets.push({ url: fullUrl, inm, status: 304 });
+          sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 304 });
+          res.writeHead(304, { etag: healthEtag, 'cache-control': 'private, no-cache' });
+          res.end();
+          return;
+        }
+        const payload = buildHealth(sim);
+        const raw = JSON.stringify(payload);
+        const etag =
+          healthEtag ??
+          (sim.autoEtag
+            ? `"h-${sim.scenario}-${sim.posts.length}-${sim.bindings.map((b) => `${b.status}:${b.rev}`).join(',')}-${raw.length}"`
+            : null);
+        if (etag && inm === etag) {
+          fwGets.push({ url: fullUrl, inm, status: 304 });
+          sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 304 });
+          res.writeHead(304, { etag, 'cache-control': 'no-store' });
+          res.end();
+          return;
+        }
+        fwGets.push({ url: fullUrl, inm, status: 200 });
+        sim.gets.push({ url: u.pathname, ifNoneMatch: inm, status: 200 });
+        sendJson(payload, 200, etag);
+        return;
+      }
+      if (u.pathname === '/api/flywheel/health/run' && req.method === 'POST') {
+        const body = await readBody(req);
+        sim.posts.push({ url: u.pathname, body });
+        sendJson({ ok: true });
+        return;
+      }
+      if (u.pathname === '/api/flywheel/control' && req.method === 'POST') {
+        const body = await readBody(req);
+        sim.posts.push({ url: u.pathname, body });
+        if (holdControlPost) {
+          holdControlPost = false;
+          await new Promise<void>((res) => { releaseControlPost = res; });
+          releaseControlPost = null;
+        }
+        if (failControlStatus > 0) {
+          const code = failControlStatus;
+          failControlStatus = 0;
+          sendJson({ ok: false, error: `simulated ${code}` }, code);
+          return;
+        }
+        const act = String(body['action'] ?? '');
+        let undo: Record<string, unknown> | null = null;
+        if (act === 'unpark_task') {
+          const tid = String(body['task_id'] ?? '');
+          const hit = sim.parked.find((p) => p.task_id === tid);
+          sim.parked = sim.parked.filter((p) => p.task_id !== tid);
+          undo = {
+            action: 'repark_task',
+            label: 'Undo',
+            endpoint: '/api/flywheel/control',
+            payload: { action: 'repark_task', task_id: tid, reason: hit?.reason ?? 'parked' },
+          };
+        } else if (act === 'repark_task') {
+          const tid = String(body['task_id'] ?? '');
+          sim.parked.unshift({ task_id: tid, title: `Reparked ${tid}`, version: 8, consecutive_failures: 3, reason: String(body['reason'] ?? 'reparked') });
+        } else if (act === 'unpark_all') {
+          const ids = new Set(Array.isArray(body['task_ids']) ? (body['task_ids'] as string[]) : []);
+          sim.parked = sim.parked.filter((p) => !ids.has(p.task_id));
+        } else if (act === 'pause_dispatch') {
+          sim.dispatchPaused = true;
+          undo = { action: 'resume_dispatch', label: 'Undo', endpoint: '/api/flywheel/control', payload: { action: 'resume_dispatch' } };
+        } else if (act === 'resume_dispatch') {
+          sim.dispatchPaused = false;
+        } else if (act === 'reset_breaker') {
+          sim.breakerOpen = false;
+        } else if (act === 'pause_train') {
+          if (body['lane'] === 'submit') sim.submitPaused = true;
+          if (body['lane'] === 'promote') sim.promotePaused = true;
+        } else if (act === 'resume_train') {
+          if (body['lane'] === 'submit') sim.submitPaused = false;
+          if (body['lane'] === 'promote') sim.promotePaused = false;
+        } else if (act === 'kick_train') {
+          if (
+            body['override_culprit_rev'] !== undefined &&
+            (typeof body['reason'] !== 'string' || body['reason'].trim().length === 0)
+          ) {
+            sendJson({ ok: false, error: "kick_train with override_culprit_rev requires a non-empty 'reason'" }, 400);
+            return;
+          }
+          if (body['lane'] === 'promote') sim.promoteBroken = false;
+        } else if (act === 'archive_retired_suite') {
+          sim.retiredArchived = true;
+        } else if (act === 'sync_dag_edges') {
+          const reqIds = Array.isArray(body['task_ids']) ? (body['task_ids'] as string[]) : [];
+          if (reqIds.length !== 1 || reqIds[0] !== 'task-6714') {
+            sendJson({ ok: false, error: `unexpected non-subject task_ids: ${reqIds.join(',')}` }, 404);
+            return;
+          }
+          if (body['dry_run'] === true) {
+            sendJson({
+              ok: true,
+              detail: {
+                cycle_ok: true,
+                proposed_edges: [{ src: 'task-6714', dst: 'task-6710', kind: 'depends_on', dst_terminal: false }],
+                existing_edges: [],
+                cycle_edges: [],
+                unresolved_refs: [],
+                auto_unblock_task_ids: [],
+              },
+            });
+            return;
+          }
+          sim.dagSynced = true;
+        }
+        sendJson({
+          ok: true,
+          receipt: { op_id: String(body['client_op_id'] ?? ''), store_seq: sim.posts.length, door: 'reversible', actor: 'owner', undo },
+        });
+        return;
+      }
+      if (u.pathname === '/api/flywheel/triage' && req.method === 'GET') {
+        const st = u.searchParams.get('status');
+        sendJson({
+          items: sim.bindings
+            .filter((b) => st === 'all' || b.status === st)
+            .map((b) => ({ binding_id: b.binding_id, title: b.title, triage_status: b.status, revision_fingerprint: b.rev })),
+        });
+        return;
+      }
+      if (u.pathname.startsWith('/api/flywheel/triage/') && req.method === 'POST') {
+        const body = await readBody(req);
+        sim.posts.push({ url: u.pathname, body });
+        if (holdTriagePost) {
+          holdTriagePost = false;
+          await new Promise<void>((res) => { releaseTriagePost = res; });
+          releaseTriagePost = null;
+        }
+        const expRev = typeof body['expected_revision'] === 'string' ? body['expected_revision'].trim() : '';
+        if (!expRev) {
+          sendJson({ ok: false, error: 'expected_revision is required so stale reviews cannot dispatch modified items' }, 400);
+          return;
+        }
+        const id = decodeURIComponent(u.pathname.slice('/api/flywheel/triage/'.length));
+        const opId = typeof body['client_op_id'] === 'string' ? body['client_op_id'] : '';
+        if (opId && sim.seenTriageOps.has(opId)) {
+          sendJson(sim.seenTriageOps.get(opId));
+          return;
+        }
+        const b = sim.bindings.find((x) => x.binding_id === id);
+        if (b && expRev !== b.rev) {
+          sendJson({ ok: false, code: 'revision_conflict', error: 'revision conflict', current_revision: b.rev }, 409);
+          return;
+        }
+        let undo: Record<string, unknown> | null = null;
+        if (b) {
+          const act = String(body['action'] ?? '');
+          b.status = act === 'accept' ? 'accepted' : act === 'defer' ? 'deferred' : act === 'reject' ? 'rejected' : 'pending';
+          b.rev = `rv-${sim.posts.length + 2}`;
+          if (act === 'accept' || act === 'defer' || act === 'reject') {
+            undo = {
+              action: 'reopen',
+              label: 'Undo triage',
+              endpoint: `/api/flywheel/triage/${b.binding_id}`,
+              payload: { action: 'reopen', expected_revision: b.rev },
+            };
+          }
+        }
+        const respBody = { ok: true, receipt: { op_id: opId, store_seq: sim.posts.length, door: 'reversible', actor: 'owner', undo } };
+        if (opId) sim.seenTriageOps.set(opId, respBody);
+        sendJson(respBody);
+        return;
+      }
+      if (u.pathname === '/api/flywheel/health/findings' && req.method === 'POST') {
+        const body = await readBody(req);
+        sim.posts.push({ url: u.pathname, body });
+        const act = String(body['action'] ?? '');
+        for (const fp of (body['fingerprints'] as string[] | undefined) ?? []) {
+          if (act === 'reopen') delete sim.unboundResolved[fp];
+          else if (act === 'defer' || act === 'reject') {
+            sim.unboundResolved[fp] = { status: act === 'defer' ? 'deferred' : 'rejected', reason: act };
+          }
+        }
+        sendJson({ ok: true, receipt: { op_id: String(body['client_op_id'] ?? ''), store_seq: sim.posts.length, door: 'reversible', actor: 'owner', undo: null } });
+        return;
+      }
+      if (u.pathname.startsWith('/api/tasks/') && req.method === 'GET') {
+        const tid = decodeURIComponent(u.pathname.slice('/api/tasks/'.length));
+        const parkedHit = sim.parked.find((p) => p.task_id === tid);
+        sendJson({
+          task: {
+            id: tid,
+            title:
+              parkedHit?.title ??
+              (tid === 'task-6714'
+                ? 'Wire docked detail drawer & sync DAG edges'
+                : `Task ${tid}`),
+            description:
+              tid === 'task-6714' && !sim.dagSynced
+                ? 'Follow-up after task-6700; also depends on task-6710 before landing.'
+                : 'Verified task payload for docked right-drawer inspection.',
+            status: parkedHit ? 'blocked' : tid === 'task-6714' ? 'blocked' : 'in_progress',
+            priority: 1,
+            owner: 'worker4',
+            version: parkedHit?.version ?? 11,
+            change_ref: tid === 'task-6714' ? 'pr/418' : null,
+            parked_reason:
+              parkedHit?.reason ??
+              (tid === 'task-6714' && !sim.dagSynced ? 'waiting on task-6710' : null),
+          },
+          prerequisites: [
+            { id: 'task-6700', title: 'Land M2.2 4-band layout', status: 'done' },
+          ],
+          unblocks: [
+            { id: 'task-6735', title: 'M3.1 mobile sheet UX', status: 'todo' },
+          ],
+          readiness: {
+            ready: sim.dagSynced && !parkedHit,
+            summary: parkedHit ? parkedHit.reason : sim.dagSynced ? 'All prerequisites done' : '1 missing typed edge',
+          },
+          timeline: [
+            { ts_ms: 1_700_000_000_000 - 3_600_000, summary: 'Claimed by worker4' },
+            { ts_ms: 1_700_000_000_000 - 600_000, summary: 'Verification run recorded' },
+          ],
+        });
         return;
       }
       if (u.pathname.startsWith('/api/')) {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, items: [], channels: [], posts: [] }));
+        sendJson({ items: [], nodes: [], channels: [], tasks: [] });
         return;
       }
-      const fp = resolveAssetPath(u.pathname);
-      if (fp && existsSync(fp)) {
-        res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
-        res.end(readFileSync(fp));
+      const file = resolveAsset(u.pathname);
+      if (file && existsSync(file)) {
+        res.writeHead(200, { 'content-type': MIME[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+        res.end(readFileSync(file));
         return;
       }
       res.writeHead(404);
       res.end('not found');
     });
-    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
-    const addr = server.address();
-    port = typeof addr === 'object' && addr ? addr.port : 0;
+    await new Promise<void>((ok) => srv!.listen(0, '127.0.0.1', () => ok()));
+    const port = (srv.address() as { port: number }).port;
+    baseUrl = `http://127.0.0.1:${port}`;
 
-    const tmpBase = process.env['SWARM_TMP_ROOT'] || process.env['TEST_TMPDIR'] || tmpdir();
-    userDataDir = mkdtempSync(join(tmpBase, 'fw-cdp-'));
-    chromeProc = spawn(
-      CHROME,
-      [
-        '--headless=new',
-        '--no-sandbox',
-        '--disable-gpu',
-        '--disable-dev-shm-usage',
-        '--remote-debugging-port=0',
-        `--user-data-dir=${userDataDir}`,
-        `http://127.0.0.1:${port}/?view=flywheel&window=24h&executor=alpha&source=github`,
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    const debugPort = await new Promise<number>((resPort, rejPort) => {
-      const timer = setTimeout(() => rejPort(new Error('Chrome DevTools port timeout')), 15_000);
+    profileDir = mkdtempSync(join(tmpdir(), 'imp-fw-m22-cdp-'));
+    chrome = spawn(CHROME!, [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${profileDir}`,
+      'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const browserWs = await new Promise<string>((ok, fail) => {
       let buf = '';
-      chromeProc!.stderr?.on('data', (chunk: Buffer) => {
+      const t = setTimeout(() => fail(new Error('Chrome DevTools WS timeout')), 15_000);
+      chrome!.stderr!.on('data', (chunk: Buffer) => {
         buf += chunk.toString('utf8');
-        const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(buf);
-        if (m) {
-          clearTimeout(timer);
-          resPort(Number(m[1]));
-        }
+        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) { clearTimeout(t); ok(m[1]!); }
       });
     });
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      try {
-        const r = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
-        if (r.ok) {
-          const targets = (await r.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-          const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-          if (page?.webSocketDebuggerUrl) {
-            wsUrl = page.webSocketDebuggerUrl;
-            break;
-          }
-        }
-      } catch {
-        // retry
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    assert.ok(wsUrl, 'CDP page WebSocket target must resolve');
+    const debugOrigin = browserWs.replace(/^ws:/, 'http:').replace(/\/devtools\/.*$/, '');
+    const targets = (await (await fetch(`${debugOrigin}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+    const page = targets.find((t) => t.type === 'page');
+    assert.ok(page, 'Chrome page target required');
+    cdp = await openCdp(page.webSocketDebuggerUrl);
   });
 
   after(async () => {
-    try { chromeProc?.kill('SIGKILL'); } catch {}
-    try { server?.close(); } catch {}
-    if (userDataDir) {
-      try { rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    await cdp?.close();
+    if (chrome && chrome.exitCode === null) {
+      const exited = new Promise<void>((ok) => chrome!.once('exit', () => ok()));
+      chrome.kill('SIGKILL');
+      await exited;
     }
+    await new Promise<void>((ok) => (srv ? srv.close(() => ok()) : ok()));
+    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  it('verifies Pipeline Status, URL deep-link, charts, toggles, circuit_open, empty state, and 7-slot 4-viewport light/dark geometry', async () => {
-    if (!CHROME) return;
-    const cdp = await openCdp(wsUrl);
-    try {
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  it('renders 4-band layout with 0px overflow, >=44px mobile touch targets, WCAG AA contrast & lazy Band 4 across 1440/1024/430/390/375/320 in Light & Dark', async () => {
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view .fw-suite-row'))`);
 
-      const deadline = Date.now() + 8_000;
-      while (Date.now() < deadline) {
-        const ready = await evalJs<boolean>(cdp, 'return Boolean(document.querySelector("imp-flywheel-view .fw-status-grid"))');
-        if (ready) break;
-        await new Promise((r) => setTimeout(r, 100));
-      }
-
-      const initial = await evalJs<{
-        firstChildIsStatus: boolean;
-        tileLabels: string[];
-        approvedVal: string;
-        landedVal: string;
-        activeSegs: string[];
-        plotCount: number;
-        stageCount: number;
-        execSubRows: number;
-        tierRows: number;
-        x2Count: number;
-        slotOrder: string[];
-        pinwheelPresent: boolean;
-        errors: unknown[];
-      }>(cdp, `
-        const wrap = document.querySelector('imp-flywheel-view .fw-wrap');
-        const root = wrap?.firstElementChild?.classList.contains('fw-dashboard-root')
-          ? wrap.firstElementChild
-          : wrap;
-        const first = root?.firstElementChild;
-        const tiles = Array.from(document.querySelectorAll('imp-flywheel-view .fw-status-tile .fw-tile-label')).map((e) => e.textContent ?? '');
-        const vals = Array.from(document.querySelectorAll('imp-flywheel-view .fw-status-tile .fw-tile-value')).map((e) => e.textContent ?? '');
-        const activeSegs = Array.from(document.querySelectorAll('imp-flywheel-view .fw-seg-btn[aria-pressed="true"]')).map((e) => e.textContent ?? '');
-        const plots = document.querySelectorAll('imp-flywheel-view imp-plot').length;
-        const stages = document.querySelectorAll('imp-flywheel-view .fw-stage-card').length;
-        const execSubRows = document.querySelectorAll('imp-flywheel-view .fw-stage-exec-pill').length;
-        const tierText = document.querySelector('imp-flywheel-view .fw-tier-strip')?.textContent ?? '';
-        const tPlot = document.querySelectorAll('imp-flywheel-view imp-plot')[1];
-        const tBar = (tPlot?.marks ?? []).find((m) => m.type === 'bar');
-        const tBarY = tBar?.data?.y ? Array.from(tBar.data.y) : [];
-        const partialMeta = (document.querySelectorAll('imp-flywheel-view .fw-card-meta')[1]?.textContent ?? '').includes('current bar partial');
-        const slotOrder = Array.from(document.querySelectorAll('[data-slot-id]')).map((e) => e.getAttribute('data-slot-id') ?? '');
-        const pinwheel = Boolean(document.querySelector('[data-slot-id="flywheel"] imp-icon[name="pinwheel"]'));
-        return {
-          firstChildIsStatus: Boolean(first && first.classList.contains('fw-status-grid')),
-          tileLabels: tiles,
-          approvedVal: vals[2] ?? '',
-          landedVal: vals[4] ?? '',
-          activeSegs,
-          plotCount: plots,
-          stageCount: stages,
-          execSubRows,
-          tierText,
-          tBarY,
-          partialMeta,
-          slotOrder,
-          pinwheelPresent: pinwheel,
-          errors: window.__fwCdpErrors || [],
-        };
-      `);
-      assert.equal(initial.firstChildIsStatus, true, 'Pipeline Status 5-tile card must be first child at top');
-      assert.deepEqual(initial.tileLabels, ['Queued', 'In Flight', 'Approved', 'Promoting', 'Landed']);
-      assert.equal(initial.approvedVal, '1', 'URL deep-link ?executor=alpha sets Approved=1');
-      assert.equal(initial.landedVal, '7', 'URL deep-link ?executor=alpha sets Landed=7');
-      assert.ok(initial.activeSegs.includes('24h'), '24h pill active from URL');
-      assert.ok(initial.activeSegs.some((s) => s.startsWith('Alpha')), 'Alpha pill active from URL');
-      assert.ok(initial.activeSegs.some((s) => s.startsWith('GitHub')), 'GitHub pill active from URL');
-      assert.equal(initial.plotCount, 2, 'Queueing Pressure + Landing Throughput plots');
-      assert.equal(initial.stageCount, 6, '6 stage dwell cards');
-      assert.ok(initial.execSubRows >= 4, `per-executor breakdown rows visible inside funnel (${initial.execSubRows})`);
-      assert.ok(initial.tierText.includes('Docs 4') && initial.tierText.includes('UI 1') && initial.tierText.includes('Binary 1'), `batch-tier mix strip rendered (${initial.tierText})`);
-      assert.equal(initial.partialMeta, true, 'throughput header notes current bar partial');
-      assert.equal(initial.tBarY[3], initial.tBarY[2] * 2, `partial-hour x2 rate scaling (${JSON.stringify(initial.tBarY)})`);
-      assert.equal(initial.pinwheelPresent, true, 'pinwheel icon present in nav');
-      const tasksIdx = initial.slotOrder.indexOf('tasks');
-      const fwIdx = initial.slotOrder.indexOf('flywheel');
-      assert.ok(tasksIdx >= 0 && fwIdx === tasksIdx + 1, `flywheel must appear right after tasks (${JSON.stringify(initial.slotOrder)})`);
-      assert.deepEqual(initial.errors, [], 'zero runtime errors on load');
-
-      // Verify Flywheel omits the duplicate Triage Queue (owned by Tasks -> Needs You -> Triage)
-      // even when pending_triage_count > 0, issues zero /api/flywheel/triage requests, and renders
-      // zero raw <select> elements.
-      const noTriage = await evalJs<{
-        hasTriageCard: boolean;
-        hasTriageRegion: boolean;
-        rawSelectCount: number;
-      }>(cdp, `
-        const view = document.querySelector('imp-flywheel-view');
-        return {
-          hasTriageCard: Boolean(view?.querySelector('.fw-triage-card')),
-          hasTriageRegion: Boolean(view?.querySelector('[aria-label="Triage Queue"]')),
-          rawSelectCount: view?.querySelectorAll('select').length ?? -1,
-        };
-      `);
-      assert.equal(noTriage.hasTriageCard, false, 'flywheel view must not render .fw-triage-card');
-      assert.equal(noTriage.hasTriageRegion, false, 'flywheel view must not render Triage Queue section');
-      assert.equal(noTriage.rawSelectCount, 0, 'flywheel view renders zero raw <select> elements');
-      assert.equal(triageRequests, 0, 'flywheel view must not request /api/flywheel/triage');
-
-      // Test Pressure By-Executor toggle + 7d + All Executors filter -> URL sync.
-      await evalJs(cdp, `
-        const btns = Array.from(document.querySelectorAll('imp-flywheel-view .fw-seg-btn'));
-        btns.find((b) => b.textContent === 'By Executor')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 80));
-      const pressureSeriesNames = await evalJs<string[]>(cdp, `
-        const p = document.querySelectorAll('imp-flywheel-view imp-plot')[0];
-        return (p?.marks ?? []).map((m) => m.label);
-      `);
-      assert.deepEqual(pressureSeriesNames, ['Alpha'], 'By Executor mode filters to active executor Alpha');
-
-      await evalJs(cdp, `
-        const btns = Array.from(document.querySelectorAll('imp-flywheel-view .fw-seg-btn'));
-        btns.find((b) => b.textContent === '7d')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 150));
-      await evalJs(cdp, `
-        document.querySelector('imp-flywheel-view .fw-filter-toggle')?.click();
-        const btns = Array.from(document.querySelectorAll('imp-flywheel-view .fw-seg-btn'));
-        btns.find((b) => b.textContent === 'All')?.click();
-        document.querySelector('imp-flywheel-view .fw-filter-toggle')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 150));
-      const allExecutorSeries = await evalJs<string[]>(cdp, `
-        const p = document.querySelectorAll('imp-flywheel-view imp-plot')[0];
-        return (p?.marks ?? []).map((m) => m.label);
-      `);
-      assert.deepEqual(allExecutorSeries, ['Impromptu', 'Alpha'], 'By Executor mode shows all executors after selecting All');
-      const syncedUrl = await evalJs<{ search: string; landedVal: string }>(cdp, `
-        const vals = Array.from(document.querySelectorAll('imp-flywheel-view .fw-status-tile .fw-tile-value')).map((e) => e.textContent ?? '');
-        return { search: location.search, landedVal: vals[4] ?? '' };
-      `);
-      assert.ok(syncedUrl.search.includes('window=7d'), `URL updated with window=7d (${syncedUrl.search})`);
-      assert.equal(syncedUrl.search.includes('executor='), false, 'All executors removes executor param from URL');
-      assert.equal(syncedUrl.landedVal, '21', 'All executors updates Landed tile to 21');
-
-      // Test circuit_open lane highlight.
-      mockScenario = 'circuit_open';
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
-      await new Promise((r) => setTimeout(r, 150));
-      const circuitText = await evalJs<{ openPill: boolean; pulseTone: string; text: string }>(cdp, `
-        const chips = Array.from(document.querySelectorAll('imp-flywheel-view .fw-lane-rows .fw-chip[data-tone="danger"]'));
-        const cb = chips.find((c) => (c.textContent ?? '').includes('parked'));
-        const pulse = document.querySelector('imp-flywheel-view .fw-pulse-card');
-        return { openPill: Boolean(cb), pulseTone: pulse?.getAttribute('data-tone') ?? '', text: cb?.textContent ?? '' };
-      `);
-      assert.equal(circuitText.openPill, true, 'circuit_open renders danger lane chip');
-      assert.equal(circuitText.pulseTone, 'danger', 'circuit_open promotes danger tone on top pulse bar');
-      assert.ok(circuitText.text.includes('3 parked'), `circuit_open text includes parked count (${circuitText.text})`);
-
-      // Test empty-window zero-state (no false bottleneck warning for 'none', collapsed idle/health).
-      mockScenario = 'empty';
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
-      await new Promise((r) => setTimeout(r, 150));
-      const emptyCheck = await evalJs<{ emptyPresent: boolean; landedVal: string; idle: boolean; falseWarn: boolean; healthCollapsed: boolean }>(cdp, `
-        const vals = Array.from(document.querySelectorAll('imp-flywheel-view .fw-status-tile .fw-tile-value')).map((e) => e.textContent ?? '');
-        const sub = document.querySelector('imp-flywheel-view .fw-items-list .fw-tile-sub');
-        const pulse = document.querySelector('imp-flywheel-view .fw-pulse-card');
-        const bBar = document.querySelector('imp-flywheel-view .fw-bottleneck-bar');
-        const health = document.querySelector('imp-flywheel-view .fw-health-card');
-        return {
-          emptyPresent: Boolean(sub && (sub.textContent ?? '').includes('No matching flywheel items')),
-          landedVal: vals[4] ?? '',
-          idle: pulse?.getAttribute('data-idle') === 'true',
-          falseWarn: bBar?.getAttribute('data-warn') === 'true',
-          healthCollapsed: health?.getAttribute('data-collapsed') === 'true',
-        };
-      `);
-      assert.equal(emptyCheck.emptyPresent, true, 'empty-window zero-state renders cleanly');
-      assert.equal(emptyCheck.landedVal, '0', 'empty-window Landed tile renders 0');
-      assert.equal(emptyCheck.idle, true, 'healthy idle pulse bar collapses to single-line idle state');
-      assert.equal(emptyCheck.falseWarn, false, 'bottleneck_stage="none" must not trigger warning state');
-      assert.equal(emptyCheck.healthCollapsed, true, 'empty health scorecard collapses cleanly');
-
-      // Restore normal state and test preserveDom + 4d plot axis integrity + all 4 viewports x 2 themes.
-      mockScenario = 'normal';
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
-      await new Promise((r) => setTimeout(r, 180));
-
-      // Verify preserveDom keeps chip, plot, stage-row, item-row identity and selected state across refresh.
-      await evalJs(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const chip = v.querySelector('.fw-status-tile[data-stage="in_flight"]');
-        chip.click();
-        const sc = v.querySelector('.fw-scroll');
-        sc.scrollTop = 40;
-        window.__fwRefs = {
-          chip,
-          plot: v.querySelector('imp-plot'),
-          stage: v.querySelector('.fw-stage-card[data-stage="queued"]'),
-          item: v.querySelector('.fw-item-row[data-item-id="task-6488"]'),
-          scrollTop: sc.scrollTop,
-        };
-        v.querySelector('.fw-controls imp-button')?.click();
-      `);
-      await new Promise((r) => setTimeout(r, 180));
-      const preserved = await evalJs<{
-        sameChip: boolean; samePlot: boolean; sameStage: boolean; sameItem: boolean; stillSelected: boolean; sameScroll: boolean;
-      }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const r = window.__fwRefs;
-        const out = {
-          sameChip: v.querySelector('.fw-status-tile[data-stage="in_flight"]') === r.chip,
-          samePlot: v.querySelector('imp-plot') === r.plot,
-          sameStage: v.querySelector('.fw-stage-card[data-stage="queued"]') === r.stage,
-          sameItem: v.querySelector('.fw-item-row[data-item-id="task-6488"]') === r.item,
-          stillSelected: r.chip?.getAttribute('aria-pressed') === 'true',
-          sameScroll: v.querySelector('.fw-scroll').scrollTop === r.scrollTop,
-        };
-        r.chip.click();
-        return out;
-      `);
-      assert.deepEqual(preserved, {
-        sameChip: true, samePlot: true, sameStage: true, sameItem: true, stillSelected: true, sameScroll: true,
-      }, 'live refresh must preserve DOM identity, stage selection, and scroll position');
-
-      // Verify large-payload (250 queue) sync-render budget, pagination, keyed DOM
-      // identity, disclosure preservation, warming hint, and zero redundant plot redraws.
-      const perf = await evalJs<{
-        hasTriageRegion: boolean;
-        visibleQueue: number;
-        domNodes: number;
-        footText: string;
-        warmingAttr: string | null;
-        warmingMeta: string;
-        syncLoadMs: number;
-        syncSameMs: number;
-        syncOneHealthMs: number;
-        plotCallsOnNoop: number;
-        plotCallsOnChange: number;
-        sameFirstQueue: boolean;
-        sameHealthSuite: boolean;
-        keptHealthCollapsed: boolean;
-        healthErrShown: boolean;
-      }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const now = 1_700_000_000_000;
-        const HOUR = 3_600_000;
-        const pBuckets = Array.from({ length: 48 }, (_, i) => ({
-          ts_ms: now - (48 - i) * 2 * HOUR,
-          label: '',
-          by_stage: { queued: 4 + (i % 3), working: 6, in_review: 2, approved: 1, submitted: 1 },
-          by_executor: { impromptu: { queued: 4 + (i % 3), working: 6, in_review: 2, approved: 1, submitted: 1 } },
-          total: 14 + (i % 3),
-        }));
-        const tBuckets = Array.from({ length: 48 }, (_, i) => ({
-          ts_ms: now - (48 - i) * 2 * HOUR,
-          label: '',
-          partial: i === 47,
-          elapsed_fraction: i === 47 ? 0.5 : 1,
-          total: 2,
-          rate_per_hr: 1,
-          rolling_avg_per_hr: 1,
-          by_executor: { impromptu: 2 },
-          rate_by_executor: { impromptu: 1 },
-          by_tier: { docs: 0, ui: 1, binary: 1, other: 0 },
-        }));
-        const bigDash = {
-          window: '4d',
-          executor: 'all',
-          source: 'all',
-          now_ms: now,
-          compute_ms: 1.5,
-          warming: true,
-          executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'store', active_count: 120, landed_count: 130, changes_per_hr: 1.4, available: true, updated_at_ms: now, stale: false }],
-          sources: [{ id: 'feedback', label: 'Feedback', kind: 'store_channel', active_count: 120, landed_count: 130 }],
-          summary: {
-            pending_triage_count: 500, active_wip: 120, queued: 20, todo_count: 18, blocked_count: 2,
-            working: 60, in_review: 20, in_flight: 80, workers_active: 8, workers_max: 10,
-            reviewers_active: 2, approved: 10, submitted: 10, promoting_refs: null,
-            landed_in_window: 130, landed_today: 20, landed_last_1h: 2, changes_per_hr: 1.4,
-            rolling_changes_per_hr: 1.0, bottleneck_stage: 'working', bottleneck_reason: '60 item(s) in Working (oldest 90m)',
-            median_cycle_ms: 1_800_000, p90_cycle_ms: 5_400_000,
-          },
-          stages: [
-            { id: 'queued', label: 'Queued', is_active: true, count: 20, by_executor: { impromptu: 20 }, median_dwell_ms: 600_000, p90_dwell_ms: 1_200_000, oldest_age_ms: 1_800_000, oldest_item_id: 'task-b-0', is_bottleneck: false },
-            { id: 'working', label: 'Working', is_active: true, count: 60, by_executor: { impromptu: 60 }, median_dwell_ms: 900_000, p90_dwell_ms: 3_600_000, oldest_age_ms: 5_400_000, oldest_item_id: 'task-b-1', is_bottleneck: true },
-            { id: 'in_review', label: 'In Review', is_active: true, count: 20, by_executor: { impromptu: 20 }, median_dwell_ms: 300_000, p90_dwell_ms: 600_000, oldest_age_ms: 900_000, oldest_item_id: 'task-b-2', is_bottleneck: false },
-            { id: 'approved', label: 'Approved', is_active: true, count: 10, by_executor: { impromptu: 10 }, median_dwell_ms: 120_000, p90_dwell_ms: 300_000, oldest_age_ms: 400_000, oldest_item_id: 'task-b-3', is_bottleneck: false },
-            { id: 'submitted', label: 'Submitted', is_active: true, count: 10, by_executor: { impromptu: 10 }, median_dwell_ms: 120_000, p90_dwell_ms: 300_000, oldest_age_ms: 400_000, oldest_item_id: 'task-b-4', is_bottleneck: false },
-            { id: 'landed', label: 'Landed', is_active: false, count: 130, by_executor: { impromptu: 130 }, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-          ],
-          pressure_series: { bucket_ms: 2 * HOUR, buckets: pBuckets },
-          throughput_series: { bucket_ms: 2 * HOUR, buckets: tBuckets },
-          lane_health: {
-            submit_lane: { state: 'draining', queued: 10, active: 0 },
-            promote_lane: { state: 'promoting', promoting: 10, last_promoted_rev: 1001 },
-            circuit_breaker: { state: 'closed', parked_count: 0 },
-          },
-          items: Array.from({ length: 250 }, (_, i) => ({
-            id: 'task-b-' + i,
-            title: 'Queue item ' + i,
-            executor_id: 'impromptu',
-            executor_label: 'Impromptu',
-            source_id: 'feedback',
-            source_label: 'Feedback',
-            stage: i < 120 ? 'working' : 'landed',
-            stage_label: i < 120 ? 'Working' : 'Landed',
-            is_active: i < 120,
-            raw_status: i < 120 ? 'in_progress' : 'done',
-            priority: i % 3,
-            stage_age_ms: 60_000 * (i + 1),
-            total_age_ms: 120_000 * (i + 1),
-            batch_tier: 'ui',
-            change_ref: String(1000 + i),
-            url: '/?view=tasks&task=task-b-' + i,
-          })),
-        };
-        const bigHealth = {
-          enabled: true,
-          now_ms: now,
-          ratchet_warn_pct: 80,
-          open_triage_count: 2,
-          suites: [{
-            suite_id: 'arch-static',
-            label: 'Arch Static',
-            kind: 'static',
-            gate: 'triage',
-            last_run_at_ms: now - 120_000,
-            last_status: 'warn',
-            ratchet_ok: true,
-            open_violations_count: 115,
-            metrics: [{ id: 'edges', label: 'Edges', value: 6, unit: 'edges', direction: 'down', baseline: 6, target: 0 }],
-            open_violations: [{ summary: 'Sample violation', severity: 'warn', fingerprint: 'fp1', detail: 'd' }],
-            history: [{ ts_ms: now - 120_000, status: 'warn', ratchet_ok: true, violation_count: 1, duration_ms: 50 }],
-          }],
-        };
-        v.setState({ data: bigDash, healthData: bigHealth, healthError: 'transient warning', loading: false, window: '4d' });
-        const hasTriageRegion = Boolean(v.querySelector('.fw-triage-card, [aria-label="Triage Queue"]'));
-        const visibleQueue = v.querySelectorAll('.fw-item-row').length;
-        const domNodes = v.querySelectorAll('*').length;
-        const footText = v.querySelector('.fw-items-foot .fw-inline-meta')?.textContent ?? '';
-        const warmingAttr = v.querySelector('.fw-dashboard-root')?.getAttribute('data-warming') ?? null;
-        const warmingMeta = v.querySelector('.fw-bottleneck-meta')?.textContent ?? '';
-        const healthErrShown = (v.querySelector('.fw-health-err')?.textContent ?? '').includes('transient warning');
-        const firstQueue = v.querySelectorAll('.fw-item-row')[0];
-        const healthSuite = v.querySelector('.fw-health-suite[data-suite-id="arch-static"]');
-
-        const plots = Array.from(v.querySelectorAll('imp-plot'));
-        const origs = plots.map((p) => p.setProps);
-        let plotCalls = 0;
-        plots.forEach((p, idx) => { p.setProps = (...a) => { plotCalls += 1; return origs[idx].apply(p, a); }; });
-
-        const d2 = JSON.parse(JSON.stringify(bigDash));
-        d2.warming = false;
-        const h2 = JSON.parse(JSON.stringify(bigHealth));
-        const h3 = JSON.parse(JSON.stringify(bigHealth));
-        h3.suites[0].open_violations_count = 114;
-
-        const s0 = performance.now();
-        v.setState({ loading: true });
-        const syncLoadMs = performance.now() - s0;
-
-        const s1 = performance.now();
-        v.setState({ data: d2, healthData: h2, loading: false });
-        const syncSameMs = performance.now() - s1;
-
-        const s2 = performance.now();
-        v.setState({ healthData: h3 });
-        const syncOneHealthMs = performance.now() - s2;
-
-        const plotCallsOnNoop = plotCalls;
-        const sameFirstQueue = v.querySelectorAll('.fw-item-row')[0] === firstQueue;
-        const sameHealthSuite = v.querySelector('.fw-health-suite[data-suite-id="arch-static"]') === healthSuite;
-
-        // Collapse health card and verify disclosure survives a subsequent refresh.
-        v.querySelector('.fw-health-card .fw-health-toggle')?.click();
-        v.setState({ healthData: JSON.parse(JSON.stringify(bigHealth)) });
-        const keptHealthCollapsed = v.querySelector('.fw-health-card')?.getAttribute('data-collapsed') === 'true';
-
-        // Changing only pressure series updates only the pressure plot (1 setProps call).
-        // Update both by_stage and by_executor consistently (view may be in By Executor mode).
-        const d3 = JSON.parse(JSON.stringify(d2));
-        d3.pressure_series.buckets[0].by_stage.working = 99;
-        d3.pressure_series.buckets[0].by_executor.impromptu.working = 99;
-        d3.pressure_series.buckets[0].total = 107;
-        v.setState({ data: d3 });
-        const plotCallsOnChange = plotCalls - plotCallsOnNoop;
-        plots.forEach((p, idx) => { p.setProps = origs[idx]; });
-
-        return {
-          hasTriageRegion, visibleQueue, domNodes, footText, warmingAttr, warmingMeta,
-          syncLoadMs, syncSameMs, syncOneHealthMs, plotCallsOnNoop, plotCallsOnChange,
-          sameFirstQueue, sameHealthSuite, keptHealthCollapsed, healthErrShown,
-        };
-      `);
-      assert.equal(perf.hasTriageRegion, false, 'triage queue stays absent even with pending_triage_count=500');
-      assert.equal(perf.visibleQueue, 25, 'queue list caps initial render to 25 rows');
-      assert.ok(perf.domNodes < 3_000, `250-queue DOM must stay bounded (got ${perf.domNodes})`);
-      assert.equal(perf.footText, 'Showing 25 of 120');
-      assert.equal(perf.warmingAttr, 'true');
-      assert.ok(perf.warmingMeta.includes('indexing history'), `warming hint visible (${perf.warmingMeta})`);
-      assert.equal(perf.healthErrShown, true, 'healthError remains visible alongside populated suites');
-      assert.equal(perf.plotCallsOnNoop, 0, 'loading/identical-clone/health-only updates skip plot.setProps');
-      assert.equal(perf.plotCallsOnChange, 1, 'pressure-only edit updates only the pressure plot');
-      assert.equal(perf.sameFirstQueue, true, 'queue row keeps DOM identity');
-      assert.equal(perf.sameHealthSuite, true, 'health suite card keeps DOM identity');
-      assert.equal(perf.keptHealthCollapsed, true, 'health disclosure state survives live refresh');
-      assert.ok(perf.syncLoadMs <= 16.6, `loading-flag sync render exceeded 16.6ms: ${perf.syncLoadMs.toFixed(2)}ms`);
-      assert.ok(perf.syncSameMs <= 16.6, `identical-refresh sync render exceeded 16.6ms: ${perf.syncSameMs.toFixed(2)}ms`);
-      assert.ok(perf.syncOneHealthMs <= 16.6, `single-health-edit sync render exceeded 16.6ms: ${perf.syncOneHealthMs.toFixed(2)}ms`);
-
-      // Verify 4d multi-day, 4-digit chip counts, sparse 1-bucket, and all-zero plot axes never clip or overlap at 375px/443px.
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
-      await evalJs(cdp, `window.__fwCdp.themeMod.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' });`);
-      await new Promise((r) => setTimeout(r, 80));
-      const axisAudit = await evalJs<Array<{
-        name: string;
-        chipSingleRow: boolean;
-        chipStripOverflow: number;
-        plots: Array<{ yLabels: string[]; xLabels: string[]; clipped: string[]; overlaps: number; hasNaN: boolean }>;
-      }>>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const HOUR = 3600000;
-        const start = Date.UTC(2026, 11, 18, 10, 0, 0);
-        const mkDash = (mode) => {
-          const count = mode === 'single' ? 1 : 49;
-          const pb = [], tb = [];
-          for (let i = 0; i < count; i++) {
-            const ts = start + i * 2 * HOUR;
-            const q = mode === 'zero' ? 0 : mode === 'single' ? 1 : (i > 40 ? 20 : 0);
-            const w = mode === 'zero' ? 0 : mode === 'single' ? 0 : (i > 40 ? 16 : 0);
-            const r = mode === 'zero' ? 0 : mode === 'single' ? 1 : (i === 44 ? 13 : i > 42 ? 6.5 : 0);
-            pb.push({ ts_ms: ts, label: '', by_stage: { queued: q, working: w, in_review: 0, approved: 0, submitted: 0 }, by_executor: { impromptu: { queued: q, working: w } }, total: q + w });
-            tb.push({ ts_ms: ts, label: '', partial: i === count - 1, elapsed_fraction: 0.5, total: r, rate_per_hr: r, rolling_avg_per_hr: r * 0.5, by_executor: { impromptu: r }, rate_by_executor: { impromptu: r }, by_tier: { docs: 0, ui: 0, binary: 0 } });
-          }
-          return {
-            window: '4d', executor: 'all', source: 'all', now_ms: start + 98 * HOUR, compute_ms: 12,
-            executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'impromptu', active_count: 123, landed_count: 4321, changes_per_hr: 12.4, available: true, updated_at_ms: start, stale: false }],
-            sources: [{ id: 'store', label: 'Store', kind: 'store', active_count: 123, landed_count: 4321 }],
-            summary: {
-              pending_triage_count: 0, active_wip: 123, queued: 1234, todo_count: 1200, blocked_count: 34,
-              working: 99, in_review: 12, in_flight: 111, workers_active: 12, workers_max: 20, reviewers_active: 2,
-              approved: 456, submitted: 78, promoting_refs: '1050647136..5042', landed_in_window: 4321,
-              landed_today: 120, landed_last_1h: 8, changes_per_hr: 12.4, rolling_changes_per_hr: 4.5,
-              bottleneck_stage: 'queued', bottleneck_reason: '1234 item(s) in Queued (oldest 760m)',
-              median_cycle_ms: 10800000, p90_cycle_ms: 20400000,
-            },
-            stages: [],
-            pressure_series: { bucket_ms: 2 * HOUR, buckets: pb },
-            throughput_series: { bucket_ms: 2 * HOUR, buckets: tb },
-            lane_health: {
-              submit_lane: { state: 'verifying', queued: 5, active: 1 },
-              promote_lane: { state: 'promoting', promoting: 4, last_promoted_rev: 1050510165 },
-              circuit_breaker: { state: 'partial', parked_count: 15 },
-            },
-            items: [],
-          };
-        };
-        const inspectPlot = (pl) => {
-          const cv = pl.querySelector('canvas');
-          const cw = cv.getBoundingClientRect().width;
-          const calls = [];
-          const orig = CanvasRenderingContext2D.prototype.fillText;
-          CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxW) {
-            if (this.canvas === cv && (x !== 0 || y !== 0)) {
-              const tw = this.measureText(String(text)).width;
-              const left = this.textAlign === 'right' ? x - tw : this.textAlign === 'left' ? x : x - tw / 2;
-              calls.push({ text: String(text), align: this.textAlign, left, right: left + tw, y });
-            }
-            return maxW !== undefined ? orig.call(this, text, x, y, maxW) : orig.call(this, text, x, y);
-          };
-          try { pl.renderNow(); } finally { CanvasRenderingContext2D.prototype.fillText = orig; }
-          const yCalls = calls.filter((c) => c.align === 'right');
-          const xCalls = calls.filter((c) => c.align === 'center').sort((a, b) => a.left - b.left);
-          const clipped = calls.filter((c) => c.left < 0 || c.right > cw + 0.5).map((c) => c.text + '@' + c.left.toFixed(1));
-          let overlaps = 0;
-          for (let i = 1; i < xCalls.length; i++) {
-            if (xCalls[i].left < xCalls[i - 1].right + 2) overlaps += 1;
-          }
-          return {
-            yLabels: yCalls.map((c) => c.text),
-            xLabels: xCalls.map((c) => c.text),
-            clipped,
-            overlaps,
-            hasNaN: calls.some((c) => c.text.includes('NaN')),
-          };
-        };
-        return ['4d', 'single', 'zero'].map((name) => {
-          v.setState({ data: mkDash(name), window: '4d', loading: false });
-          const strip = v.querySelector('.fw-status-strip');
-          const rects = Array.from(v.querySelectorAll('.fw-status-tile')).map((c) => c.getBoundingClientRect());
-          return {
-            name,
-            chipSingleRow: rects.length === 5 && rects.every((r) => Math.abs(r.top - rects[0].top) <= 1),
-            chipStripOverflow: strip.scrollWidth - strip.clientWidth,
-            plots: Array.from(v.querySelectorAll('imp-plot')).map(inspectPlot),
-          };
-        });
-      `);
-      for (const entry of axisAudit) {
-        assert.equal(entry.chipSingleRow, true, `${entry.name}: 4-digit chips stay on one row`);
-        assert.ok(entry.chipStripOverflow <= 1, `${entry.name}: 4-digit chip strip overflow=${entry.chipStripOverflow}`);
-        assert.deepEqual(entry.plots[0]?.xLabels, entry.plots[1]?.xLabels, `${entry.name}: synced plots share identical X ticks`);
-        for (const pl of entry.plots) {
-          assert.deepEqual(pl.clipped, [], `${entry.name}: zero clipped axis ticks`);
-          assert.equal(pl.overlaps, 0, `${entry.name}: zero overlapping X ticks (${JSON.stringify(pl.xLabels)})`);
-          assert.equal(pl.hasNaN, false, `${entry.name}: zero NaN axis ticks`);
-          assert.ok(pl.xLabels.length >= 2, `${entry.name}: >=2 X ticks (${JSON.stringify(pl.xLabels)})`);
-          assert.equal(new Set(pl.xLabels).size, pl.xLabels.length, `${entry.name}: unique X ticks`);
-          assert.ok(pl.yLabels.length >= 2 && pl.yLabels[0] === '0', `${entry.name}: Y axis anchored at 0 (${JSON.stringify(pl.yLabels)})`);
-          assert.equal(new Set(pl.yLabels).size, pl.yLabels.length, `${entry.name}: unique Y ticks`);
-        }
-      }
-
-      // Regression (R2): overlapping or duplicate-adjacent X ticks must step by a uniform stride (2, 3, ...),
-      // never collapsing to a single tick [xt[0]] on narrow 375px/443px plots (e.g. 48h mdhm brush zoom).
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
-      await new Promise((r) => setTimeout(r, 80));
-      const strideAudit = await evalJs<Array<{
-        name: string;
-        candidates: string[];
-        rendered: string[];
-        overlaps: number;
-        clipped: string[];
-        tickXs: number[];
-      }>>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const pl = v.querySelector('imp-plot');
-        const HOUR = 3600000;
-        const start = Date.UTC(2026, 11, 18, 10, 0, 0);
-        const measure = (target, name, candidates) => {
-          const cv = target.querySelector('canvas');
-          const cw = cv.getBoundingClientRect().width;
-          const calls = [];
-          const origFill = CanvasRenderingContext2D.prototype.fillText;
-          const origMove = CanvasRenderingContext2D.prototype.moveTo;
-          const origLine = CanvasRenderingContext2D.prototype.lineTo;
-          const tickXs = [];
-          let lastMove = null;
-          CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxW) {
-            if (this.canvas === cv && this.textAlign === 'center' && (x !== 0 || y !== 0)) {
-              const tw = this.measureText(String(text)).width;
-              calls.push({ text: String(text), left: x - tw / 2, right: x + tw / 2 });
-            }
-            return maxW !== undefined ? origFill.call(this, text, x, y, maxW) : origFill.call(this, text, x, y);
-          };
-          CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
-            if (this.canvas === cv) lastMove = [x, y];
-            return origMove.call(this, x, y);
-          };
-          CanvasRenderingContext2D.prototype.lineTo = function (x, y) {
-            if (this.canvas === cv && lastMove && x === lastMove[0] && Math.abs((y - lastMove[1]) - 3.5) < 0.01) {
-              tickXs.push(x);
-            }
-            lastMove = null;
-            return origLine.call(this, x, y);
-          };
-          try { target.renderNow(); } finally {
-            CanvasRenderingContext2D.prototype.fillText = origFill;
-            CanvasRenderingContext2D.prototype.moveTo = origMove;
-            CanvasRenderingContext2D.prototype.lineTo = origLine;
-          }
-          let overlaps = 0;
-          for (let i = 1; i < calls.length; i++) {
-            if (calls[i].left < calls[i - 1].right + 2) overlaps += 1;
-          }
-          return {
-            name,
-            candidates: candidates.slice(),
-            rendered: calls.map((c) => c.text),
-            overlaps,
-            clipped: calls.filter((c) => c.left < 0 || c.right > cw + 0.5).map((c) => c.text),
-            tickXs,
-          };
-        };
-        const out = [];
-        // 1. 48h brush-zoomed 4d Flywheel plot at 375px (emits wide mdhm labels).
-        const origX = pl.x;
-        const zoomCands = [];
-        pl.x = { ...origX, tickFormat: (val, span) => { const s = origX.tickFormat(val, span); if (s) zoomCands.push(s); return s; } };
-        pl.setZoom({ x: [start, start + 48 * HOUR] }, false);
-        zoomCands.length = 0;
-        out.push(measure(pl, 'zoom-48h', zoomCands));
-        // 2. 60h brush-zoomed 4d Flywheel plot at 375px (also 36h..71h mdhm range).
-        pl.setZoom({ x: [start, start + 60 * HOUR] }, false);
-        zoomCands.length = 0;
-        out.push(measure(pl, 'zoom-60h', zoomCands));
-        pl.setZoom(null, false);
-        pl.x = origX;
-
-        // 3. Dedicated narrow <imp-plot> forcing overlap (stride 2 on 5 wide labels) & adjacent-duplicate dedup.
-        const probe = document.createElement('imp-plot');
-        probe.style.width = '340px';
-        probe.style.display = 'block';
-        document.body.append(probe);
-        try {
-          const wideCands = [];
-          probe.setProps({
-            legend: false,
-            x: { type: 'linear', domain: [0, 4], tickFormat: (val) => { const s = 'Dec 2' + val + ', 12:00'; wideCands.push(s); return s; } },
-            y: { domain: [0, 4] },
-            marks: [{ type: 'line', data: { x: [0, 1, 2, 3, 4], y: [1, 2, 3, 2, 1] } }],
-          });
-          wideCands.length = 0;
-          out.push(measure(probe, 'wide-overlap', wideCands));
-
-          const dupCands = [];
-          probe.setProps({
-            legend: false,
-            x: { type: 'linear', domain: [0, 4], tickFormat: (val) => { const s = 'D' + Math.floor(val / 2); dupCands.push(s); return s; } },
-            y: { domain: [0, 4] },
-            marks: [{ type: 'line', data: { x: [0, 1, 2, 3, 4], y: [1, 2, 3, 2, 1] } }],
-          });
-          dupCands.length = 0;
-          out.push(measure(probe, 'dup-adjacent', dupCands));
-        } finally {
-          probe.remove();
-        }
-        return out;
-      `);
-      for (const sc of strideAudit) {
-        assert.ok(sc.rendered.length >= 2, `${sc.name}: must keep >=2 X ticks, got ${JSON.stringify(sc.rendered)} from ${JSON.stringify(sc.candidates)}`);
-        assert.equal(sc.overlaps, 0, `${sc.name}: zero overlapping X ticks (${JSON.stringify(sc.rendered)})`);
-        assert.deepEqual(sc.clipped, [], `${sc.name}: zero clipped X ticks`);
-        assert.equal(new Set(sc.rendered).size, sc.rendered.length, `${sc.name}: unique X ticks (${JSON.stringify(sc.rendered)})`);
-        if (sc.tickXs.length >= 3) {
-          const step = sc.tickXs[1]! - sc.tickXs[0]!;
-          for (let i = 2; i < sc.tickXs.length; i++) {
-            assert.ok(Math.abs((sc.tickXs[i]! - sc.tickXs[i - 1]!) - step) <= 1.5, `${sc.name}: non-uniform tick spacing ${JSON.stringify(sc.tickXs)}`);
-          }
-        }
-      }
-      const wideCase = strideAudit.find((s) => s.name === 'wide-overlap')!;
-      assert.ok(wideCase.rendered.length < wideCase.candidates.length, `wide-overlap must trigger striding (${JSON.stringify(wideCase)})`);
-      assert.ok(
-        [2, 3, 4].some((st) => JSON.stringify(wideCase.rendered) === JSON.stringify(wideCase.candidates.filter((_, i) => i % st === 0))),
-        `wide-overlap must use a uniform stride (${JSON.stringify(wideCase)})`,
-      );
-      const dupCase = strideAudit.find((s) => s.name === 'dup-adjacent')!;
-      assert.deepEqual(dupCase.rendered, ['D0', 'D1', 'D2'], `dup-adjacent must keep uniform stride-2 ticks (${JSON.stringify(dupCase)})`);
-      // Restore normal mock data before the 4-viewport x 2-theme sweep.
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-controls imp-button')?.click();`);
-      await new Promise((r) => setTimeout(r, 180));
-
-      const viewports = [
-        { width: 375, height: 812, mobile: true },
-        { width: 443, height: 862, mobile: true },
-        { width: 768, height: 1024, mobile: false },
-        { width: 1440, height: 900, mobile: false },
-      ];
-      for (const pair of [
-        { theme: 'default', colorScheme: 'light' },
-        { theme: 'terminal-one-dark', colorScheme: 'dark' },
-      ] as const) {
-        await evalJs(cdp, `window.__fwCdp.themeMod.setUserPrefs(${JSON.stringify(pair)});`);
-        const theme = `${pair.theme}/${pair.colorScheme}`;
-        for (const vp of viewports) {
-          await cdp.send('Emulation.setDeviceMetricsOverride', {
-            width: vp.width,
-            height: vp.height,
-            deviceScaleFactor: vp.mobile ? 2 : 1,
-            mobile: vp.mobile,
-          });
-          await new Promise((r) => setTimeout(r, 120));
-          const geom = await evalJs<{
-            overflowPx: number;
-            chipCount: number;
-            chipSingleRow: boolean;
-            chipClipped: number;
-            chipStripOverflow: number;
-            navCount: number;
-            clippedButtons: number;
-            badgeOverlapPairs: number;
-            has99Plus: boolean;
-          }>(cdp, `
-            const scroller = document.querySelector('imp-flywheel-view .fw-scroll');
-            const overflowPx = scroller ? scroller.scrollWidth - scroller.clientWidth : 999;
-            const strip = document.querySelector('imp-flywheel-view .fw-status-strip');
-            const chips = Array.from(document.querySelectorAll('imp-flywheel-view .fw-status-tile'));
-            const chipRects = chips.map((c) => c.getBoundingClientRect());
-            const chipSingleRow = chipRects.length === 5 && chipRects.every((r) => Math.abs(r.top - chipRects[0].top) <= 1);
-            const chipClipped = chips.filter((c) => {
-              const lbl = c.querySelector('.fw-tile-label');
-              const val = c.querySelector('.fw-tile-value');
-              return (lbl && lbl.scrollWidth > lbl.clientWidth + 1) || (val && val.scrollWidth > val.clientWidth + 1);
-            }).length;
-            const chipStripOverflow = strip ? strip.scrollWidth - strip.clientWidth : 999;
-            const navBar = document.querySelector('[data-widget="workbench.nav"]');
-            const navBtns = navBar ? Array.from(navBar.querySelectorAll('button[data-slot-id]')) : [];
-            const navRect = navBar ? navBar.getBoundingClientRect() : null;
-            let clippedButtons = 0;
-            for (const b of navBtns) {
-              const r = b.getBoundingClientRect();
-              if (!navRect || r.width < 16 || r.height < 16 || r.left < navRect.left - 1 || r.right > navRect.right + 1 || r.top < navRect.top - 1 || r.bottom > navRect.bottom + 1) {
-                clippedButtons += 1;
-              }
-            }
-            const badges = navBar
-              ? Array.from(navBar.querySelectorAll('imp-badge'))
-                  .map((el) => ({ el, r: el.getBoundingClientRect() }))
-                  .filter((x) => x.r.width > 0 && x.r.height > 0)
-              : [];
-            let badgeOverlapPairs = 0;
-            for (let i = 0; i < badges.length; i++) {
-              for (let j = i + 1; j < badges.length; j++) {
-                const a = badges[i].r;
-                const b = badges[j].r;
-                const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-                const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-                if (ix > 0.5 && iy > 0.5) badgeOverlapPairs += 1;
-              }
-            }
-            const has99Plus = Array.from(document.querySelectorAll('[data-widget="workbench.nav"] [data-slot-id="tasks"] imp-badge')).some((e) => (e.textContent ?? '').includes('99+'));
-            return { overflowPx, chipCount: chips.length, chipSingleRow, chipClipped, chipStripOverflow, navCount: navBtns.length, clippedButtons, badgeOverlapPairs, has99Plus };
-          `);
-          assert.ok(geom.overflowPx <= 0, `${theme} ${vp.width}x${vp.height} overflow=${geom.overflowPx}`);
-          assert.equal(geom.chipCount, 5, `${theme} ${vp.width}x${vp.height} must render 5 top chips`);
-          assert.equal(geom.chipSingleRow, true, `${theme} ${vp.width}x${vp.height} top chips must stay on one row`);
-          assert.equal(geom.chipClipped, 0, `${theme} ${vp.width}x${vp.height} top chip labels/values must not clip`);
-          assert.ok(geom.chipStripOverflow <= 1, `${theme} ${vp.width}x${vp.height} chip strip overflow=${geom.chipStripOverflow}`);
-          assert.ok(geom.navCount >= 7, `${theme} ${vp.width}x${vp.height} expected >=7 nav slots, got ${geom.navCount}`);
-          assert.equal(geom.clippedButtons, 0, `${theme} ${vp.width}x${vp.height} clipped nav buttons=${geom.clippedButtons}`);
-          assert.equal(geom.badgeOverlapPairs, 0, `${theme} ${vp.width}x${vp.height} badge overlap pairs=${geom.badgeOverlapPairs}`);
-          assert.equal(geom.has99Plus, true, `${theme} ${vp.width}x${vp.height} 99+ badge visible`);
-        }
-      }
-    } finally {
-      await cdp.close();
-    }
-  });
-
-  it('keeps Flywheel filter popover bounded, undoable, and dismissible on mobile (375/443 + thread=) and desktop (1440)', async () => {
-    if (!CHROME) return;
-    const cdp = await openCdp(wsUrl);
-    const waitFor = async (expr: string, label: string, timeoutMs = 6_000): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        if (await evalJs<boolean>(cdp, `return Boolean(${expr});`)) return;
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      throw new Error(`timed out waiting for: ${label}`);
-    };
-    const tapSelector = async (sel: string): Promise<void> => {
-      const pt = await evalJs<{ x: number; y: number; w: number; h: number } | null>(cdp, `
-        const el = document.querySelector(${JSON.stringify(sel)});
-        if (!el) return null;
-        const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
-      `);
-      assert.ok(pt && pt.w > 0 && pt.h > 0, `tap target must be visible: ${sel}`);
-      await cdp.send('Input.dispatchTouchEvent', {
-        type: 'touchStart',
-        touchPoints: [{ x: pt.x, y: pt.y, id: 1 }],
-      });
-      await cdp.send('Input.dispatchTouchEvent', {
-        type: 'touchEnd',
-        touchPoints: [],
-      });
-      await new Promise((r) => setTimeout(r, 120));
-    };
-    const pressEscape = async (): Promise<void> => {
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-      await new Promise((r) => setTimeout(r, 100));
-    };
-    const measureFilterGeom = () => evalJs<{
-      vw: number;
-      vh: number;
-      scrollOv: number;
-      controlsOv: number;
-      winOv: number;
-      singleRow: boolean;
-      toggleHidden: boolean;
-      toggleExpanded: string | null;
-      toggleHaspopup: string | null;
-      toggleControlsMatch: boolean;
-      toggleActive: boolean;
-      toggleText: string;
-      toggleInBounds: boolean;
-      toggleLabelClipped: boolean;
-      refreshInBounds: boolean;
-      popOpen: boolean;
-      popInBounds: boolean;
-      popOvX: number;
-      execVisible: boolean;
-      srcVisible: boolean;
-      colWrap: string[];
-      smallTargets: Array<{ label: string; w: number; h: number }>;
-      rawSelects: number;
-      controlsRect: { left: number; right: number; width: number };
-      toggleRect: { left: number; right: number; width: number; height: number };
-      refreshRect: { left: number; right: number; width: number; height: number };
-      popRect: { left: number; right: number; top: number; bottom: number; width: number; height: number } | null;
-    }>(cdp, `
-      const v = document.querySelector('imp-flywheel-view');
-      const sc = v.querySelector('.fw-scroll');
-      const wrap = v.querySelector('.fw-wrap');
-      const controls = v.querySelector('.fw-controls');
-      const win = v.querySelector('.fw-win-group');
-      const toggle = v.querySelector('.fw-filter-toggle');
-      const refresh = v.querySelector('.fw-refresh-btn');
-      const pop = v.querySelector('imp-popover.fw-filter-popover');
-      const execSec = v.querySelector('[aria-label="Executor filter"]');
-      const srcSec = v.querySelector('[aria-label="Source filter"]');
-      const wr = wrap.getBoundingClientRect();
-      const cr = controls.getBoundingClientRect();
-      const winR = win.getBoundingClientRect();
-      const tr = toggle.getBoundingClientRect();
-      const rr = refresh.getBoundingClientRect();
-      const pr = pop ? pop.getBoundingClientRect() : null;
-      const shell = document.querySelector('imp-shell');
-      const safe = shell?.safeWorkRect?.value ?? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
-      const popOpen = Boolean(pop && pop.hasAttribute('open') && !pop.hidden && pr && pr.width > 0 && pr.height > 0);
-      const isVis = (el) => Boolean(el && !el.hidden && !el.closest('[hidden]') && el.getBoundingClientRect().width > 0);
-      const toggleLbl = toggle.querySelector('span');
-      const targets = Array.from(controls.querySelectorAll('button, imp-button')).filter(isVis);
-      const smallTargets = targets
-        .map((el) => {
-          const b = el.getBoundingClientRect();
-          return { label: el.getAttribute('aria-label') || (el.textContent || '').trim(), w: Math.round(b.width), h: Math.round(b.height) };
-        })
-        .filter((t) => t.w < 44 || t.h < 44);
-      const colWrap = Array.from(v.querySelectorAll('*'))
-        .filter((e) => {
-          const c = getComputedStyle(e);
-          return (c.display === 'flex' || c.display === 'inline-flex') && c.flexDirection.startsWith('column') && c.flexWrap === 'wrap';
-        })
-        .map((e) => e.className);
-      const mid = (r) => r.top + r.height / 2;
-      return {
-        vw: window.innerWidth,
-        vh: window.innerHeight,
-        scrollOv: sc.scrollWidth - sc.clientWidth,
-        controlsOv: controls.scrollWidth - controls.clientWidth,
-        winOv: win.scrollWidth - win.clientWidth,
-        singleRow: Math.abs(mid(winR) - mid(rr)) <= 2 && (toggle.hidden || Math.abs(mid(winR) - mid(tr)) <= 2),
-        toggleHidden: toggle.hidden,
-        toggleExpanded: toggle.getAttribute('aria-expanded'),
-        toggleHaspopup: toggle.getAttribute('aria-haspopup'),
-        toggleControlsMatch: Boolean(pop && pop.id && toggle.getAttribute('aria-controls') === pop.id),
-        toggleActive: toggle.getAttribute('data-active') === 'true',
-        toggleText: (toggle.textContent || '').trim(),
-        toggleInBounds: toggle.hidden || (tr.left >= wr.left - 0.5 && tr.right <= wr.right + 0.5 && tr.right <= rr.left + 0.5 && tr.left >= winR.right - 0.5),
-        toggleLabelClipped: Boolean(!toggle.hidden && toggleLbl && toggleLbl.scrollWidth > toggleLbl.clientWidth + 1),
-        refreshInBounds: rr.left >= wr.left - 0.5 && rr.right <= wr.right + 0.5,
-        popOpen,
-        popInBounds: Boolean(popOpen && pr && pr.left >= safe.left - 0.5 && pr.right <= safe.right + 0.5 && pr.top >= safe.top - 0.5 && pr.bottom <= safe.bottom + 0.5),
-        popOvX: popOpen && pop ? pop.scrollWidth - pop.clientWidth : 0,
-        execVisible: isVis(execSec),
-        srcVisible: isVis(srcSec),
-        colWrap,
-        smallTargets,
-        rawSelects: v.querySelectorAll('select').length,
-        controlsRect: { left: Math.round(cr.left), right: Math.round(cr.right), width: Math.round(cr.width) },
-        toggleRect: { left: Math.round(tr.left), right: Math.round(tr.right), width: Math.round(tr.width), height: Math.round(tr.height) },
-        refreshRect: { left: Math.round(rr.left), right: Math.round(rr.right), width: Math.round(rr.width), height: Math.round(rr.height) },
-        popRect: pr ? { left: Math.round(pr.left), right: Math.round(pr.right), top: Math.round(pr.top), bottom: Math.round(pr.bottom), width: Math.round(pr.width), height: Math.round(pr.height) } : null,
-      };
-    `);
-    try {
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      mockScenario = 'many_sources_single_exec';
-
-      // 1. Mobile 443x862 (terminal-one-dark) with ?view=flywheel&thread=... and 7 sources + 1 executor.
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2.44, mobile: true });
-      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
-      const threadId = 'msg-test-thread-42';
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&thread=${threadId}&executor=all&source=all&window=24h` });
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-filter-toggle') && document.querySelectorAll('imp-flywheel-view .fw-item-row').length >= 1`, 'mobile flywheel ready');
-      await evalJs(cdp, `window.__fwCdp.themeMod.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' });`);
-      await new Promise((r) => setTimeout(r, 80));
-
-      const fwNavBadge = await evalJs<string>(cdp, `
-        return (document.querySelector('[data-widget="workbench.nav"] [data-slot-id="flywheel"] imp-badge')?.textContent ?? '').trim();
-      `);
-      assert.equal(fwNavBadge, '9', 'unfiltered Flywheel nav badge shows active_wip (9), not pending_triage_count (2)');
-
-      const before = await measureFilterGeom();
-      assert.equal(before.toggleHidden, false);
-      assert.equal(before.toggleExpanded, 'false');
-      assert.equal(before.toggleActive, false);
-      assert.equal(before.popOpen, false);
-      assert.equal(before.scrollOv <= 0, true, `before overflow=${before.scrollOv}`);
-      assert.deepEqual(before.colWrap, [], `no column+wrap flex containers before open: ${JSON.stringify(before.colWrap)}`);
-
-      // Tap Filters: opens bounded Top-Layer popover, keeps Filters + Refresh in place, hides redundant 1-executor row.
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      const opened = await measureFilterGeom();
-      assert.equal(opened.popOpen, true, 'tapping Filters opens <imp-popover>');
-      assert.equal(opened.toggleExpanded, 'true');
-      assert.equal(opened.toggleHaspopup, 'dialog');
-      assert.equal(opened.toggleControlsMatch, true, 'aria-controls matches popover id');
-      assert.ok(opened.scrollOv <= 0, `443x862 scroll overflow after tap: ${opened.scrollOv}`);
-      assert.ok(opened.controlsOv <= 0, `443x862 controls overflow after tap: ${opened.controlsOv}`);
-      assert.equal(opened.toggleInBounds, true, `Filters pushed out of bounds: ${JSON.stringify(opened.toggleRect)}`);
-      assert.equal(opened.refreshInBounds, true, `Refresh pushed out of bounds: ${JSON.stringify(opened.refreshRect)}`);
-      assert.equal(opened.singleRow, true, 'toolbar remains single-row when popover opens');
-      assert.equal(opened.popInBounds, true, `popover out of safeWorkRect: ${JSON.stringify(opened.popRect)}`);
-      assert.ok(opened.popOvX <= 0, `popover horizontal overflow: ${opened.popOvX}`);
-      assert.equal(opened.execVisible, false, 'single inactive executor section is hidden');
-      assert.equal(opened.srcVisible, true, 'multi-source section is visible');
-      assert.deepEqual(opened.colWrap, [], `no column+wrap flex containers: ${JSON.stringify(opened.colWrap)}`);
-      assert.deepEqual(opened.smallTargets, [], `mobile touch targets < 44px: ${JSON.stringify(opened.smallTargets)}`);
-      assert.equal(opened.rawSelects, 0);
-
-      // Re-tapping Filters dismisses cleanly without close-then-reopen bounce.
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      assert.equal((await measureFilterGeom()).popOpen, false, 're-tapping Filters closes popover');
-
-      // 2. Multi-executor (stale dot) + 7 sources: select both, re-tap toggle-off, preserveDom, Escape, outside tap, Clear.
-      mockScenario = 'many_sources';
-      await tapSelector('imp-flywheel-view .fw-refresh-btn');
-      await waitFor(`document.querySelector('imp-flywheel-view [data-executor="alpha"]')`, 'alpha executor loaded');
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      await tapSelector('imp-flywheel-view [data-executor="alpha"]');
-      await waitFor(`location.search.includes('executor=alpha')`, 'executor=alpha in URL');
-      await tapSelector('imp-flywheel-view [data-source="feedback"]');
-      await waitFor(`location.search.includes('source=feedback')`, 'source=feedback in URL');
-
-      // Check 375x812 and 443x862 with 2 active filters + stale dot + open popover.
-      for (const vp of [{ width: 375, height: 812 }, { width: 443, height: 862 }] as const) {
-        await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: true });
-        await new Promise((r) => setTimeout(r, 120));
-        const g = await measureFilterGeom();
-        assert.equal(g.popOpen, true, `${vp.width}x${vp.height} popover stays open`);
-        assert.equal(g.toggleActive, true, `${vp.width}x${vp.height} toggle active`);
-        assert.ok(g.toggleText.includes('2'), `${vp.width}x${vp.height} shows active count 2 (${g.toggleText})`);
-        assert.ok(g.scrollOv <= 0, `${vp.width}x${vp.height} scrollOv=${g.scrollOv}`);
-        assert.ok(g.controlsOv <= 0, `${vp.width}x${vp.height} controlsOv=${g.controlsOv}`);
-        assert.ok(g.winOv <= 0, `${vp.width}x${vp.height} winOv=${g.winOv}`);
-        assert.equal(g.singleRow, true, `${vp.width}x${vp.height} singleRow`);
-        assert.equal(g.toggleInBounds, true, `${vp.width}x${vp.height} toggle=${JSON.stringify(g.toggleRect)} refresh=${JSON.stringify(g.refreshRect)}`);
-        assert.equal(g.toggleLabelClipped, false, `${vp.width}x${vp.height} toggle label clipped`);
-        assert.equal(g.refreshInBounds, true, `${vp.width}x${vp.height} refresh=${JSON.stringify(g.refreshRect)}`);
-        assert.equal(g.popInBounds, true, `${vp.width}x${vp.height} pop=${JSON.stringify(g.popRect)}`);
-        assert.ok(g.popOvX <= 0, `${vp.width}x${vp.height} popOvX=${g.popOvX}`);
-        assert.equal(g.execVisible, true, `${vp.width}x${vp.height} execVisible`);
-        assert.equal(g.srcVisible, true, `${vp.width}x${vp.height} srcVisible`);
-        assert.deepEqual(g.smallTargets, [], `${vp.width}x${vp.height} smallTargets=${JSON.stringify(g.smallTargets)}`);
-      }
-
-      // Live SSE setState keeps open popover, chip DOM identity, and focus intact.
-      const sseDash = makeMockDashboard('24h', 'alpha', 'feedback', 'many_sources', 2);
-      const sseOpen = await evalJs<{ stayedOpen: boolean; sameBtn: boolean; keptFocus: boolean }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const btn = v.querySelector('[data-source="feedback"]');
-        btn.focus();
-        v.setState({ data: ${JSON.stringify({ ...sseDash, now_ms: sseDash.now_ms + 5_000 })}, loading: false });
-        return {
-          stayedOpen: Boolean(v.querySelector('imp-popover.fw-filter-popover')?.hasAttribute('open')),
-          sameBtn: v.querySelector('[data-source="feedback"]') === btn,
-          keptFocus: document.activeElement === btn,
-        };
-      `);
-      assert.deepEqual(sseOpen, { stayedOpen: true, sameBtn: true, keptFocus: true });
-
-      // Tapping [data-imp-preserve-overlays] keeps popover open; tapping outside dismisses it.
-      const preservedOverlay = await evalJs<boolean>(cdp, `
-        const probe = document.createElement('button');
-        probe.setAttribute('data-imp-preserve-overlays', '');
-        document.body.append(probe);
-        probe.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true }));
-        probe.remove();
-        return Boolean(document.querySelector('imp-flywheel-view imp-popover.fw-filter-popover')?.hasAttribute('open'));
-      `);
-      assert.equal(preservedOverlay, true, '[data-imp-preserve-overlays] must keep filter popover open');
-
-      await tapSelector('imp-flywheel-view .fw-pulse-card');
-      assert.equal((await measureFilterGeom()).popOpen, false, 'outside tap dismisses filter popover');
-
-      // Dismissed popover stays closed across live SSE refresh and tab round-trip while filters + thread= persist.
-      await evalJs(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.setState({ data: ${JSON.stringify({ ...sseDash, now_ms: sseDash.now_ms + 10_000 })}, loading: false });
-        window.__fwCdp.mounted.navigateView('tasks');
-      `);
-      await new Promise((r) => setTimeout(r, 80));
-      await evalJs(cdp, `window.__fwCdp.mounted.navigateView('flywheel');`);
-      await new Promise((r) => setTimeout(r, 120));
-      const afterReturn = await measureFilterGeom();
-      assert.equal(afterReturn.popOpen, false, 'dismissed popover does not reopen on tab return');
-      assert.equal(afterReturn.toggleActive, true, 'active filters stay applied on tab return');
-      const returnSearch = await evalJs<string>(cdp, 'return location.search;');
-      assert.ok(returnSearch.includes(`thread=${threadId}`) && returnSearch.includes('executor=alpha') && returnSearch.includes('source=feedback'), returnSearch);
-
-      // Escape dismisses open popover and restores focus to toggle without dropping thread=.
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-filter-toggle').focus();`);
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      assert.equal((await measureFilterGeom()).popOpen, true);
-      await pressEscape();
-      const afterEsc = await evalJs<{ open: boolean; focusedToggle: boolean; search: string }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        return {
-          open: Boolean(v.querySelector('imp-popover.fw-filter-popover')?.hasAttribute('open')),
-          focusedToggle: document.activeElement === v.querySelector('.fw-filter-toggle'),
-          search: location.search,
-        };
-      `);
-      assert.equal(afterEsc.open, false, 'Escape dismisses filter popover');
-      assert.equal(afterEsc.focusedToggle, true, 'Escape restores focus to Filters toggle');
-      assert.ok(afterEsc.search.includes(`thread=${threadId}`), `Escape preserves thread= (${afterEsc.search})`);
-
-      // Programmatic view switch while open closes popover so it never lingers on return.
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      assert.equal((await measureFilterGeom()).popOpen, true);
-      await evalJs(cdp, `window.__fwCdp.mounted.navigateView('tasks');`);
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(
-        await evalJs<boolean>(cdp, `return Boolean(document.querySelector('imp-flywheel-view imp-popover.fw-filter-popover')?.hasAttribute('open'));`),
-        false,
-        'programmatic view leave closes filter popover',
-      );
-      await evalJs(cdp, `window.__fwCdp.mounted.navigateView('flywheel');`);
-      await new Promise((r) => setTimeout(r, 80));
-
-      // Re-tap active executor toggles it back to All; close button dismisses; Clear resets remaining + dismisses.
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      await tapSelector('imp-flywheel-view [data-executor="alpha"]');
-      await waitFor(`!location.search.includes('executor=')`, 're-tap alpha clears executor=');
-      await tapSelector('imp-flywheel-view .fw-filter-close');
-      assert.equal((await measureFilterGeom()).popOpen, false, 'close (×) button dismisses popover');
-
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      await tapSelector('imp-flywheel-view .fw-filter-clear');
-      await waitFor(
-        `!location.search.includes('source=') && !document.querySelector('imp-flywheel-view .fw-filter-toggle')?.hasAttribute('data-active')`,
-        'Clear removes source=',
-      );
-      const afterClear = await measureFilterGeom();
-      assert.equal(afterClear.popOpen, false, 'Clear dismisses popover');
-      assert.equal(afterClear.toggleActive, false, 'Clear resets active indicator');
-      assert.equal(
-        await evalJs<boolean>(cdp, `return document.activeElement === document.querySelector('imp-flywheel-view .fw-filter-toggle');`),
-        true,
-        'Clear restores focus to Filters toggle',
-      );
-
-      // Window reset (7d -> 24h omits window=), cleared persistence across tab return, and stage filter Escape clear.
-      await tapSelector('imp-flywheel-view [data-window="7d"]');
-      await waitFor(`location.search.includes('window=7d')`, 'window=7d set');
-      await tapSelector('imp-flywheel-view [data-window="24h"]');
-      await waitFor(`!location.search.includes('window=')`, 'window=24h clears window= param');
-      await evalJs(cdp, `window.__fwCdp.mounted.navigateView('tasks');`);
-      await new Promise((r) => setTimeout(r, 60));
-      await evalJs(cdp, `window.__fwCdp.mounted.navigateView('flywheel');`);
-      await new Promise((r) => setTimeout(r, 80));
-      const clearedReturnSearch = await evalJs<string>(cdp, 'return location.search;');
-      assert.ok(
-        clearedReturnSearch.includes(`thread=${threadId}`)
-          && !clearedReturnSearch.includes('executor=')
-          && !clearedReturnSearch.includes('source=')
-          && !clearedReturnSearch.includes('window='),
-        `cleared filters stay cleared across tab return with thread= intact (${clearedReturnSearch})`,
-      );
-
-      await evalJs(cdp, `
-        const tile = document.querySelector('imp-flywheel-view .fw-status-tile[data-stage="queued"]');
-        tile.focus();
-        tile.click();
-      `);
-      assert.equal(await evalJs<string | null>(cdp, `return document.querySelector('imp-flywheel-view .fw-status-tile[data-stage="queued"]')?.getAttribute('aria-pressed');`), 'true');
-      await pressEscape();
-      assert.equal(await evalJs<string | null>(cdp, `return document.querySelector('imp-flywheel-view .fw-status-tile[data-stage="queued"]')?.getAttribute('aria-pressed');`), 'false', 'Escape clears focused stage filter');
-
-      // 3. Deep-link unknown ?scope=legacy + ?executor=ALL when backend returns empty executors/sources.
-      mockScenario = 'no_sources';
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&thread=${threadId}&executor=ALL&scope=legacy` });
-      await waitFor(`document.querySelector('imp-flywheel-view [data-source="legacy"]')`, 'unknown legacy scope chip rendered');
-      const legacyClosed = await measureFilterGeom();
-      assert.equal(legacyClosed.popOpen, false, 'deep-linked active filter starts collapsed');
-      assert.equal(legacyClosed.toggleActive, true);
-      assert.ok(legacyClosed.toggleText.includes('1'), `executor=ALL normalized, only scope=legacy active (${legacyClosed.toggleText})`);
-      await tapSelector('imp-flywheel-view .fw-filter-toggle');
-      assert.equal(await evalJs<string | null>(cdp, `return document.querySelector('imp-flywheel-view [data-source="legacy"]')?.getAttribute('aria-pressed');`), 'true');
-      await tapSelector('imp-flywheel-view .fw-filter-clear');
-      await waitFor(`!location.search.includes('scope=') && !location.search.includes('source=') && !location.search.includes('executor=')`, 'legacy scope cleared');
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-filter-toggle')?.hidden === true`, 'toggle hides when 0 choices remain');
-      assert.equal((await measureFilterGeom()).popOpen, false);
-
-      // 4. Desktop 1440x900: open popover, select source, select All sources, use inline Clear, 0px overflow.
-      mockScenario = 'many_sources';
-      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-refresh-btn')?.click();`);
-      await waitFor(`document.querySelector('imp-flywheel-view [data-source="github_prs"]')`, 'desktop many_sources loaded');
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-filter-toggle')?.click();`);
-      await new Promise((r) => setTimeout(r, 100));
-      const deskOpen = await measureFilterGeom();
-      assert.equal(deskOpen.popOpen, true);
-      assert.equal(deskOpen.popInBounds, true, `desktop pop=${JSON.stringify(deskOpen.popRect)}`);
-      assert.equal(deskOpen.singleRow, true);
-      assert.ok(deskOpen.scrollOv <= 0 && deskOpen.controlsOv <= 0 && deskOpen.popOvX <= 0);
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-source="github_prs"]')?.click();`);
-      await waitFor(
-        `location.search.includes('source=github_prs') && document.querySelector('imp-flywheel-view [data-source="github_prs"]')?.getAttribute('aria-pressed') === 'true'`,
-        'desktop source selected',
-      );
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-source="all"]')?.click();`);
-      await waitFor(
-        `!location.search.includes('source=') && document.querySelector('imp-flywheel-view [data-source="all"]')?.getAttribute('aria-pressed') === 'true'`,
-        'desktop All sources resets',
-      );
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-source="shift_left"]')?.click();`);
-      await waitFor(
-        `location.search.includes('source=shift_left') && document.querySelector('imp-flywheel-view .fw-filter-clear-inline')?.hidden === false`,
-        'desktop shift_left selected',
-      );
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-filter-clear-inline')?.click();`);
-      await waitFor(
-        `!location.search.includes('source=') && !document.querySelector('imp-flywheel-view .fw-filter-toggle')?.hasAttribute('data-active') && !document.querySelector('imp-flywheel-view .fw-refresh-btn')?.hasAttribute('data-syncing')`,
-        'desktop inline Clear resets and settles',
-      );
-      assert.equal((await measureFilterGeom()).popOpen, false, 'desktop inline Clear closes popover');
-
-      // Choices dropping to 0 while open closes popover without orphaning or stranding focus.
-      mockScenario = 'empty';
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view .fw-filter-toggle')?.click();`);
-      await waitFor(
-        `document.querySelector('imp-flywheel-view imp-popover.fw-filter-popover')?.hasAttribute('open')`,
-        'popover reopened before empty snapshot',
-      );
-      await evalJs(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.setState({ data: ${JSON.stringify(makeMockDashboard('24h', 'all', 'all', 'empty', 0))}, loading: false });
-      `);
-      await new Promise((r) => setTimeout(r, 80));
-      const dropped = await measureFilterGeom();
-      assert.equal(dropped.toggleHidden, true);
-      assert.equal(dropped.popOpen, false);
-      assert.equal(
-        await evalJs<boolean>(cdp, `return Boolean(document.activeElement && !document.activeElement.closest('[hidden]'));`),
-        true,
-        'focus is not stranded inside hidden toggle or popover',
-      );
-      assert.deepEqual(await evalJs<unknown[]>(cdp, 'return window.__fwCdpErrors || [];'), [], 'zero runtime errors');
-    } finally {
-      mockScenario = 'normal';
-      await cdp.close();
-    }
-  });
-
-  it('renders self-explanatory Project Health scorecard, lazy detail=full, preserveDom, touch targets, and 0px overflow', async () => {
-    if (!CHROME) return;
-    const now = 1_700_000_000_000;
-    const makeViolations = (n: number) =>
-      Array.from({ length: n }, (_, i) => ({
-        fingerprint: `fp-${i}`,
-        gate_id: i < 4 ? 'G12' : 'G9',
-        severity: i < 4 ? 'error' : i < 10 ? 'warning' : 'info',
-        summary: i < 4
-          ? `[export-leak] docs/spec_${i}.md:${100 + i}: forbidden token in exported doc`
-          : `finding item ${i} with long_identifier_path_segment_for_wrapping_check`,
-        path: i < 4 ? 'vendor' : `plugins/mod_${i}/src/lib.rs`,
-        line: i < 4 ? null : 10 + i,
-        detail: i < 4 ? null : 'Keep adapter modules clean and small.',
-        first_seen_ms: now - 3_600_000,
-        occurrence: i === 0 ? 2 : 1,
-      }));
-    const allVendorViolations = makeViolations(32);
-    const buildHealth = (detailFull: boolean) => ({
-      enabled: true,
-      detail_full: detailFull,
-      now_ms: now,
-      ratchet_warn_pct: 80,
-      current_promoted_rev: 1050,
-      open_triage_count: 0,
-      suites: [
-        {
-          suite_id: 'arch-oss',
-          label: 'Arch (OSS)',
-          kind: 'static',
-          gate: 'advisory',
-          enabled: true,
-          configured: true,
-          trigger_paths: ['Cargo.toml', 'core/**', 'plugins/**', 'ui/**'],
-          timeout_secs: 30,
-          last_run_at_ms: now - 360_000,
-          last_duration_ms: 896,
-          last_trigger: 'path_change',
-          last_promoted_rev: 1050,
-          last_status: 'warn',
-          ratchet_ok: true,
-          ratchet_failures: [],
-          open_triage_count: 0,
-          open_violations_count: 2,
-          violation_counts: { error: 1, warning: 1, info: 0 },
-          violation_gates: [
-            { gate_id: 'G1', total: 1, error: 1, warning: 0, info: 0 },
-            { gate_id: 'G10', total: 1, error: 0, warning: 1, info: 0 },
-          ],
-          metrics: [
-            { id: 'l2_sibling_dep_edges', label: 'L2 sibling edges (G1)', value: 6, unit: 'edges', direction: 'down', baseline: 6, target: 0 },
-            { id: 'empty_plugin_groups', label: 'Empty groups (G2)', value: 2, unit: 'plugins', direction: 'down', baseline: 2, target: 0 },
-            { id: 'undeclared_or_colliding_tools', label: 'Undeclared tools (G3)', value: 12, unit: 'findings', direction: 'down', baseline: 12, target: 0 },
-            { id: 'ui_manifest_drift', label: 'UI manifest drift (G8)', value: 10, unit: 'findings', direction: 'down', baseline: 10, target: 0 },
-            { id: 'ui_domain_api_loc', label: 'UI API LOC (G10)', value: 23182, unit: 'loc', direction: 'down', baseline: 24772, target: 1500 },
-            { id: 'missing_manifests_or_unbundled', label: 'Missing manifests (G2)', value: 0, unit: 'plugins', direction: 'down', baseline: 0, target: 0 },
-          ],
-          open_violations: [
-            { fingerprint: 'o1', gate_id: 'G1', severity: 'error', summary: 'disallowed sibling edge a -> b', path: 'plugins/a/Cargo.toml', line: 12, detail: 'Depend only on core and substrate.' },
-            { fingerprint: 'o2', gate_id: 'G10', severity: 'warning', summary: 'production file has 2600 LOC', path: 'plugins/a/src/lib.rs', line: 1 },
-          ],
-          history_count: 4,
-          history: [
-            { ts_ms: now - 1_800_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 810, trigger: 'schedule', promoted_rev: 1048 },
-            { ts_ms: now - 1_200_000, status: 'warn', ratchet_ok: true, violation_count: 2, duration_ms: 850, trigger: 'path_change', promoted_rev: 1049 },
-            { ts_ms: now - 720_000, status: 'error', ratchet_ok: false, violation_count: 2, duration_ms: 400, trigger: 'path_change', promoted_rev: 1049, error_summary: 'timed out after 30s' },
-            { ts_ms: now - 360_000, status: 'warn', ratchet_ok: true, violation_count: 2, duration_ms: 896, trigger: 'path_change', promoted_rev: 1050 },
-          ],
-        },
-        {
-          suite_id: 'arch-vendor',
-          label: 'Arch (Vendor)',
-          kind: 'static',
-          gate: 'advisory',
-          enabled: true,
-          configured: true,
-          trigger_paths: ['vendor/**'],
-          timeout_secs: 90,
-          last_run_at_ms: now - 420_000,
-          last_duration_ms: 49_634,
-          last_trigger: 'manual',
-          last_promoted_rev: 1042,
-          last_status: 'error',
-          last_error: 'check command exited 2: scanner interrupted\nline 2 full diagnostic output',
-          ratchet_ok: false,
-          ratchet_failures: ['check command exited 2: scanner interrupted\nline 2 full diagnostic output'],
-          open_triage_count: 0,
-          open_violations_count: 32,
-          violation_counts: { error: 4, warning: 6, info: 22 },
-          violation_gates: [
-            { gate_id: 'G12', total: 4, error: 4, warning: 0, info: 0 },
-            { gate_id: 'G9', total: 28, error: 0, warning: 6, info: 22 },
-          ],
-          metrics: [
-            { id: 'vendor_build_cycles', label: 'Vendor BUILD cycles (G12)', value: 0, unit: 'cycles', direction: 'down', baseline: 0, target: 0 },
-            { id: 'vendor_deploy_loc', label: 'Vendor deploy LOC (G12)', value: 29097, unit: 'loc', direction: 'down', baseline: 29110, target: 4000 },
-          ],
-          open_violations: detailFull ? allVendorViolations : allVendorViolations.slice(0, 10),
-          history_count: 15,
-          history: Array.from({ length: detailFull ? 15 : 12 }, (_, i) => ({
-            ts_ms: now - (15 - i) * 300_000,
-            status: i === 0 ? 'pass' : i === 1 ? 'warn' : i === (detailFull ? 14 : 11) ? 'error' : 'fail',
-            ratchet_ok: i < 2,
-            violation_count: 32,
-            duration_ms: 49_634,
-            trigger: 'path_change',
-            promoted_rev: 1042,
-          })),
-        },
-        {
-          suite_id: 'clean-suite',
-          label: 'Clean Policy',
-          kind: 'static',
-          gate: 'blocking',
-          enabled: true,
-          configured: true,
-          last_run_at_ms: now - 180_000,
-          last_duration_ms: 210,
-          last_trigger: 'initial',
-          last_promoted_rev: 1050,
-          last_status: 'pass',
-          ratchet_ok: true,
-          metrics: [{ id: 'arch_doc_drift', label: 'Doc drift (G11)', value: 0, unit: 'findings', direction: 'down', baseline: 0, target: 0 }],
-          open_violations: [],
-          history: [{ ts_ms: now - 180_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 210 }],
-        },
-        {
-          suite_id: 'runtime-efficiency',
-          label: 'Runtime Efficiency (KV-Cache, Landing Time, Quota)',
-          kind: 'runtime',
-          gate: 'triage',
-          enabled: true,
-          configured: true,
-          schedule_cron: '0 */6 * * *',
-          timeout_secs: 60,
-          last_run_at_ms: null,
-          last_status: 'pending',
-          ratchet_ok: true,
-          metrics: [],
-          open_violations: [],
-          history: [],
-        },
-        {
-          suite_id: 'arch-static',
-          label: 'OSS Architecture Gates (G1-G11)',
-          kind: 'static',
-          gate: 'triage',
-          enabled: false,
-          configured: false,
-          last_run_at_ms: now - 8 * 3_600_000,
-          last_status: 'fail',
-          ratchet_ok: false,
-          metrics: [],
-          open_violations: [],
-          history: [],
-        },
-        {
-          suite_id: 'paused-suite',
-          label: 'Paused Audit',
-          kind: 'semantic',
-          gate: 'advisory',
-          enabled: false,
-          configured: true,
-          last_run_at_ms: now - 6 * 3_600_000,
-          last_status: 'warn',
-          ratchet_ok: true,
-          metrics: [],
-          open_violations: [],
-          history: [],
-        },
-      ],
-    });
-
-    mockHealthHandler = buildHealth;
-    mockHealthFullRequests = 0;
-    const cdp = await openCdp(wsUrl);
-    try {
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      await evalJs(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.setState({ healthData: ${JSON.stringify(buildHealth(false))}, healthError: null });
-        const card = v.querySelector('.fw-health-card');
-        if (card?.getAttribute('data-collapsed') === 'true') {
-          card.querySelector('.fw-health-toggle')?.click();
-        }
-      `);
-
-      const summary = await evalJs<{
-        badge: string;
-        verdict: string;
-        legend: string;
-        key: string;
-        attentionIds: string[];
-        passingIds: string[];
-        pendingIds: string[];
-        inactiveVisibleBefore: number;
-        vendorErrPreview: string;
-        vendorFindingsHead: string;
-        vendorFresh: string;
-        vendorLoc: string;
-        uniformBarHeights: boolean;
-        meterCount: number;
-        danglingControls: string[];
-      }>(cdp, `
-        const card = document.querySelector('imp-flywheel-view .fw-health-card');
-        const ids = (g) => Array.from(card.querySelectorAll('.fw-health-group[data-group="' + g + '"] .fw-health-suite')).map((e) => e.dataset.suiteId);
-        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
-        const bars = Array.from(card.querySelectorAll('.fw-health-suite[data-suite-id="arch-oss"] .fw-health-bar')).map((b) => Math.round(b.getBoundingClientRect().height));
-        const danglingControls = Array.from(card.querySelectorAll('[aria-controls]'))
-          .map((el) => el.getAttribute('aria-controls'))
-          .filter((id) => id && !document.getElementById(id));
-        return {
-          badge: card.querySelector('.fw-health-verdict-chip')?.textContent ?? '',
-          verdict: card.querySelector('.fw-health-verdict')?.textContent ?? '',
-          legend: card.querySelector('.fw-health-legend')?.textContent ?? '',
-          key: card.querySelector('.fw-health-key')?.textContent ?? '',
-          attentionIds: ids('attention'),
-          passingIds: ids('passing'),
-          pendingIds: ids('pending'),
-          inactiveVisibleBefore: ids('inactive').length,
-          vendorErrPreview: vendor?.querySelector('.fw-health-err-preview')?.textContent ?? '',
-          vendorFindingsHead: vendor?.querySelector('.fw-health-violations .fw-health-sec-head')?.textContent ?? '',
-          vendorFresh: vendor?.querySelector('.fw-health-badges')?.textContent ?? '',
-          vendorLoc: vendor?.querySelector('.fw-health-loc')?.textContent ?? '',
-          uniformBarHeights: bars.length === 4 && bars.every((h) => h === bars[0] && h > 0),
-          meterCount: card.querySelectorAll('[role="meter"]').length,
-          danglingControls,
-        };
-      `);
-      assert.equal(summary.badge, '1 failed · non-blocking');
-      assert.match(summary.verdict, /none block landing/);
-      assert.match(summary.legend, /1 run error.*1 warning.*1 passing.*1 not run.*4 active suites/);
-      assert.match(summary.key, /≥80%.*Limit = ratchet cap.*Goal = long-term target/);
-      assert.deepEqual(summary.attentionIds, ['arch-vendor', 'arch-oss']);
-      assert.deepEqual(summary.passingIds, ['clean-suite']);
-      assert.deepEqual(summary.pendingIds, ['runtime-efficiency']);
-      assert.equal(summary.inactiveVisibleBefore, 0, 'retired/disabled suites start collapsed');
-      assert.match(summary.vendorErrPreview, /check command exited 2/);
-      assert.match(summary.vendorFindingsHead, /32 open \(4 errors · 6 warnings · 22 info\)/);
-      assert.match(summary.vendorFresh, /Stale/);
-      assert.equal(summary.vendorLoc, 'docs/spec_0.md:100');
-      assert.equal(summary.uniformBarHeights, true, 'recent-run status cells use uniform height');
-      assert.ok(summary.meterCount >= 5, `expected >= 5 role=meter bars, got ${summary.meterCount}`);
-      assert.deepEqual(summary.danglingControls, []);
-
-      // Expand findings (triggers ?detail=full), error output, checks, run log, passing details, and retired group.
-      await evalJs(cdp, `
-        const card = document.querySelector('imp-flywheel-view .fw-health-card');
-        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
-        const oss = card.querySelector('.fw-health-suite[data-suite-id="arch-oss"]');
-        window.__fwVendorRef = vendor;
-        vendor.querySelector('[data-health-toggle="error"]')?.click();
-        vendor.querySelector('[data-health-toggle="findings"]')?.click();
-        vendor.querySelector('[data-health-toggle="pass-checks"]')?.click();
-        oss.querySelector('[data-health-toggle="warn-checks"]')?.click();
-        oss.querySelector('[data-health-toggle="runs"]')?.click();
-        card.querySelector('.fw-health-suite[data-suite-id="clean-suite"] [data-health-toggle="details"]')?.click();
-        card.querySelector('[data-health-toggle="inactive"]')?.click();
-      `);
-      const fullDeadline = Date.now() + 4_000;
-      while (Date.now() < fullDeadline) {
-        const cnt = await evalJs<number>(cdp, `
-          return document.querySelectorAll('.fw-health-suite[data-suite-id="arch-vendor"] .fw-health-finding').length;
+    for (const [w, h, mobile] of [
+      [1440, 900, false],
+      [1024, 768, false],
+      [430, 932, true],
+      [390, 844, true],
+      [375, 812, true],
+      [320, 568, true],
+    ] as const) {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 2, mobile });
+      for (const theme of ['light', 'dark'] as const) {
+        await evalJs(cdp!, `
+          window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${theme}' });
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         `);
-        if (cnt === 25) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      assert.ok(mockHealthFullRequests >= 1, 'expanding truncated findings requests ?detail=full');
-
-      const expanded = await evalJs<{
-        page1Count: number;
-        afterMoreCount: number;
-        sameVendorNode: boolean;
-        keptAfterRefresh: number;
-        rawErrVisible: boolean;
-        ossChecks: number;
-        ossRunRows: number;
-        retiredRunHidden: boolean;
-        pausedRunLabel: string;
-        danglingControls: string[];
-      }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        const card = v.querySelector('.fw-health-card');
-        const vendor = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
-        const page1Count = vendor.querySelectorAll('.fw-health-finding').length;
-        vendor.querySelector('[data-health-more="findings"]')?.click();
-        const afterMoreCount = vendor.querySelectorAll('.fw-health-finding').length;
-        // Simulate live SSE refresh with fresh cloned full payload.
-        v.setState({ healthData: ${JSON.stringify(buildHealth(true))} });
-        const vendorAfter = card.querySelector('.fw-health-suite[data-suite-id="arch-vendor"]');
-        const oss = card.querySelector('.fw-health-suite[data-suite-id="arch-oss"]');
-        const retiredBtn = card.querySelector('.fw-health-suite[data-suite-id="arch-static"] .fw-health-foot imp-button');
-        const pausedBtn = card.querySelector('.fw-health-suite[data-suite-id="paused-suite"] .fw-health-foot imp-button');
-        const danglingControls = Array.from(card.querySelectorAll('[aria-controls]'))
-          .map((el) => el.getAttribute('aria-controls'))
-          .filter((id) => id && !document.getElementById(id));
-        return {
-          page1Count,
-          afterMoreCount,
-          sameVendorNode: vendorAfter === window.__fwVendorRef,
-          keptAfterRefresh: vendorAfter.querySelectorAll('.fw-health-finding').length,
-          rawErrVisible: (vendorAfter.querySelector('.fw-health-raw')?.textContent ?? '').includes('line 2 full diagnostic output'),
-          ossChecks: oss.querySelectorAll('.fw-health-metric').length,
-          ossRunRows: oss.querySelectorAll('.fw-health-run-row').length,
-          retiredRunHidden: Boolean(retiredBtn?.hidden),
-          pausedRunLabel: (pausedBtn?.textContent ?? '').trim(),
-          danglingControls,
-        };
-      `);
-      assert.equal(expanded.page1Count, 25);
-      assert.equal(expanded.afterMoreCount, 32);
-      assert.equal(expanded.sameVendorNode, true, 'suite DOM identity preserved across detail=full + refresh');
-      assert.equal(expanded.keptAfterRefresh, 32, 'expanded findings survive live refresh');
-      assert.equal(expanded.rawErrVisible, true);
-      assert.equal(expanded.ossChecks, 5, 'all 5 warning checks revealed on expand');
-      assert.equal(expanded.ossRunRows, 4, 'run history log renders all 4 runs');
-      assert.equal(expanded.retiredRunHidden, true, 'unconfigured retired suite hides Run button');
-      assert.equal(expanded.pausedRunLabel, 'Run once');
-      assert.deepEqual(expanded.danglingControls, []);
-
-      // Verify 0px overflow and >= 44px mobile touch targets across 375x812, 443x862, and 1440x900.
-      for (const vp of [
-        { width: 375, height: 812, mobile: true },
-        { width: 443, height: 862, mobile: true },
-        { width: 1440, height: 900, mobile: false },
-      ]) {
-        await cdp.send('Emulation.setDeviceMetricsOverride', {
-          width: vp.width,
-          height: vp.height,
-          deviceScaleFactor: vp.mobile ? 2 : 1,
-          mobile: vp.mobile,
-        });
-        await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
-        await new Promise((r) => setTimeout(r, 100));
-        const geom = await evalJs<{
+        const audit = await evalJs<{
+          overflow: number;
           scrollOverflow: number;
-          cardOverflow: number;
-          coarse: boolean;
-          smallTargets: string[];
-        }>(cdp, `
-          const scroller = document.querySelector('imp-flywheel-view .fw-scroll');
-          const card = document.querySelector('imp-flywheel-view .fw-health-card');
-          const cardRect = card.getBoundingClientRect();
-          let maxRight = cardRect.right;
-          for (const el of card.querySelectorAll('*')) {
-            const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && r.right > maxRight) maxRight = r.right;
+          dupTopbar: number;
+          mobileAttr: boolean;
+          band0Top: number;
+          band0Height: number;
+          band0SingleLine: boolean;
+          band1Visible: boolean;
+          band1Rows: number;
+          stageCount: number;
+          stageRows: number[];
+          clippedKpiTiles: string[];
+          laneCount: number;
+          autoFixRows: number;
+          autoFixExpanded: boolean;
+          suiteCount: number;
+          passingToggleText: string;
+          undersizedControls: string[];
+          dangerNonBlocking: number;
+          vendorTone: string;
+          itemsCollapsed: boolean;
+          trendsCollapsed: boolean;
+          plotsMounted: number;
+          healthTop: number;
+          minContrast: number;
+          navBadgeText: string;
+          pageErrs: string[];
+        }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          const sc = v.querySelector('.fw-scroll');
+          sc.scrollTop = 0;
+          const b0El = v.querySelector('.fw-band0');
+          const b0 = b0El.getBoundingClientRect();
+          const b0Start = b0El.querySelector('.fw-band0-start').getBoundingClientRect();
+          const b0End = b0El.querySelector('.fw-band0-end').getBoundingClientRect();
+          const b1 = v.querySelector('[data-band="needs-you"]');
+          const hCard = v.querySelector('[data-band="health"]').getBoundingClientRect();
+          const cvs = document.createElement('canvas');
+          cvs.width = 1;
+          cvs.height = 1;
+          const ctx = cvs.getContext('2d', { willReadFrequently: true });
+          const parseRgb = (s) => {
+            if (!s || s === 'transparent') return null;
+            ctx.clearRect(0, 0, 1, 1);
+            ctx.fillStyle = s;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+            return a === 0 ? null : { r, g, b, a: a / 255 };
+          };
+          const lum = ({ r, g, b }) => {
+            const f = (c) => { const x = c / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const effBg = (el) => {
+            let cur = el;
+            while (cur) {
+              const c = parseRgb(getComputedStyle(cur).backgroundColor);
+              if (c && c.a >= 0.95) return c;
+              cur = cur.parentElement;
+            }
+            return { r: 255, g: 255, b: 255, a: 1 };
+          };
+          const ratio = (el) => {
+            const fg = parseRgb(getComputedStyle(el).color);
+            const bg = effBg(el);
+            const [l1, l2] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+            return (l1 + 0.05) / (l2 + 0.05);
+          };
+          const samples = [
+            v.querySelector('.fw-verdict-headline'),
+            v.querySelector('.fw-stage-count'),
+            ...v.querySelectorAll('.fw-suite-badge'),
+          ].filter(Boolean);
+          const nonBlkDanger = [...v.querySelectorAll('.fw-suite-row')].filter((r) => {
+            const sid = r.dataset.suiteId;
+            const tone = r.querySelector('.fw-suite-badge')?.dataset.tone;
+            return sid !== 'verify-fast' && tone === 'danger';
+          }).length;
+          const vendorTone = v.querySelector('.fw-suite-row[data-suite-id="arch-vendor"] .fw-suite-badge')?.dataset.tone ?? '';
+          const navBtn = document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]');
+          const tiles = [...v.querySelectorAll('.fw-stage-tile')];
+          const rowMap = new Map();
+          const clippedKpiTiles = [];
+          for (const t of tiles) {
+            const tr = t.getBoundingClientRect();
+            const key = Math.round(tr.top);
+            rowMap.set(key, (rowMap.get(key) ?? 0) + 1);
+            const cnt = t.querySelector('.fw-stage-count');
+            const sub = t.querySelector('.fw-stage-sub');
+            if (cnt && cnt.scrollWidth > cnt.clientWidth + 1) clippedKpiTiles.push(t.dataset.stage + ':count');
+            if (sub && (sub.scrollWidth > sub.clientWidth + 1 || sub.getBoundingClientRect().height < 10)) {
+              clippedKpiTiles.push(t.dataset.stage + ':sub');
+            }
           }
-          const coarse = window.matchMedia('(any-pointer: coarse)').matches;
-          const smallTargets = [];
-          if (coarse) {
-            for (const btn of card.querySelectorAll('button, imp-button')) {
-              if (btn.closest('[hidden]')) continue;
-              const r = btn.getBoundingClientRect();
-              if (r.width === 0 || r.height === 0) continue;
-              if (r.height < 43.5 || r.width < 43.5) {
-                smallTargets.push((btn.textContent || btn.tagName).trim().slice(0, 30) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
-              }
+          const passBtn = v.querySelector('[data-health-action="toggle-passing"]');
+          const undersizedControls = [];
+          for (const ctrl of v.querySelectorAll('button, a[href], input, select')) {
+            const r = ctrl.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (getComputedStyle(ctrl).visibility === 'hidden') continue;
+            if (r.width < 43.5 || r.height < 43.5) {
+              undersizedControls.push(
+                (ctrl.dataset.action || ctrl.dataset.attentionAction || ctrl.dataset.suiteAction || ctrl.className) +
+                  ':' + Math.round(r.width) + 'x' + Math.round(r.height),
+              );
             }
           }
           return {
-            scrollOverflow: scroller.scrollWidth - scroller.clientWidth,
-            cardOverflow: Math.max(0, Math.round(maxRight - cardRect.right)),
-            coarse,
-            smallTargets,
+            overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+            scrollOverflow: Math.max(0, sc.scrollWidth - sc.clientWidth),
+            dupTopbar: v.querySelectorAll('imp-topbar').length,
+            mobileAttr: v.dataset.mobile === 'true',
+            band0Top: Math.round(b0.top),
+            band0Height: Math.round(b0.height),
+            band0SingleLine:
+              Math.abs((b0Start.top + b0Start.height / 2) - (b0End.top + b0End.height / 2)) <= 6 &&
+              b0Start.right <= b0End.left + 1,
+            band1Visible: !b1.hidden && b1.getBoundingClientRect().height > 0,
+            band1Rows: v.querySelectorAll('.fw-attention-row').length,
+            stageCount: tiles.length,
+            stageRows: [...rowMap.values()],
+            clippedKpiTiles,
+            laneCount: v.querySelectorAll('.fw-lane-pill').length,
+            autoFixRows: v.querySelectorAll('[data-band="auto-fixing"] .fw-autofix-row').length,
+            autoFixExpanded:
+              v.querySelector('[data-band="auto-fixing"] .fw-autofix-head')?.getAttribute('aria-expanded') === 'true',
+            suiteCount: v.querySelectorAll('.fw-suite-row').length,
+            passingToggleText:
+              passBtn && !passBtn.hidden && !passBtn.parentElement?.hidden ? (passBtn.textContent?.trim() ?? '') : '',
+            undersizedControls,
+            dangerNonBlocking: nonBlkDanger,
+            vendorTone,
+            itemsCollapsed: v.querySelector('[data-band="items"] .fw-fold-toggle')?.getAttribute('aria-expanded') === 'false',
+            trendsCollapsed: v.querySelector('[data-band="trends"] .fw-fold-toggle')?.getAttribute('aria-expanded') === 'false',
+            plotsMounted: v.querySelectorAll('imp-plot').length,
+            healthTop: Math.round(hCard.top),
+            minContrast: Math.min(...samples.map(ratio)),
+            navBadgeText: (() => {
+              const b = navBtn?.querySelector('imp-badge[data-part="count"]');
+              return b && !b.hidden ? (b.textContent?.trim() ?? '') : '';
+            })(),
+            pageErrs: window.__fwErrs.slice(),
           };
         `);
-        assert.ok(geom.scrollOverflow <= 0, `${vp.width}x${vp.height} scrollOverflow=${geom.scrollOverflow}`);
-        assert.ok(geom.cardOverflow <= 0, `${vp.width}x${vp.height} cardOverflow=${geom.cardOverflow}`);
-        if (vp.mobile) {
-          assert.equal(geom.coarse, true, `${vp.width}x${vp.height} should match any-pointer: coarse`);
-          assert.deepEqual(geom.smallTargets, [], `${vp.width}x${vp.height} touch targets < 44px: ${geom.smallTargets.join(', ')}`);
+        assert.equal(audit.overflow, 0, `0px document overflow at ${w}x${h} ${theme}`);
+        assert.equal(audit.scrollOverflow, 0, `0px scroll overflow at ${w}x${h} ${theme}`);
+        assert.equal(audit.dupTopbar, 0, 'zero duplicate page topbar');
+        assert.equal(audit.mobileAttr, mobile, `mobile mode matches <768px breakpoint at ${w}x${h}`);
+        assert.equal(audit.band1Visible, true);
+        assert.equal(audit.band1Rows, 3);
+        assert.equal(audit.stageCount, 5);
+        assert.equal(audit.laneCount, 5, '4 interactive lane pills + Cycle KPI pill');
+        assert.equal(audit.dangerNonBlocking, 0, 'non-blocking suites NEVER render red');
+        assert.equal(audit.itemsCollapsed, true);
+        assert.equal(audit.trendsCollapsed, true);
+        assert.equal(audit.plotsMounted, 0, 'lazy Band 4 mounts zero <imp-plot> before expansion');
+        assert.ok(audit.minContrast >= 4.5, `WCAG AA contrast >= 4.5 at ${w}x${h} ${theme}, got ${audit.minContrast.toFixed(2)}`);
+        if (!mobile) {
+          assert.deepEqual(audit.stageRows, [5], `desktop/tablet 5-col stage strip at ${w}x${h}`);
+          assert.equal(audit.autoFixExpanded, true);
+          assert.equal(audit.autoFixRows, 2, 'Band 3a Swarm Auto-Fixing renders 2 active auto-fix rows');
+          assert.equal(audit.suiteCount, 5, '5 active suites; retired suite isolated in disclosure');
+          assert.equal(audit.vendorTone, 'ok', '99.9% baseline-capped Vendor Arch suite is green Passing (zero false warn)');
+          assert.equal(audit.passingToggleText, '');
+          assert.ok(audit.healthTop < h - 80, `Band 3b Project Health starts above fold at ${w}x${h} (top=${audit.healthTop})`);
+          assert.equal(audit.navBadgeText, '3', 'bottom-nav badge shows strict needs_you=3');
+        } else {
+          assert.equal(audit.band0SingleLine, true, `single-line sticky 48px mobile header at ${w}x${h}`);
+          assert.ok(audit.band0Height >= 48 && audit.band0Height <= 60, `48px mobile status strip at ${w}x${h}, got ${audit.band0Height}`);
+          assert.deepEqual(audit.stageRows, [3, 2], `2-row (3+2) mobile pipeline KPI grid at ${w}x${h}`);
+          assert.deepEqual(audit.clippedKpiTiles, [], `zero clipped KPI counts or sub-text at ${w}x${h}`);
+          assert.equal(audit.autoFixExpanded, false, 'mobile compacts Swarm Auto-Fixing into 1-line summary disclosure');
+          assert.equal(audit.suiteCount, 3, 'mobile shows 3 failed/needs-triage/overdue suites inline');
+          assert.equal(audit.passingToggleText, 'Passing suites (2)', 'mobile summarizes 2 passing suites in disclosure');
+          assert.deepEqual(audit.undersizedControls, [], `every visible mobile control >= 44x44px at ${w}x${h}`);
+        }
+        assert.deepEqual(audit.pageErrs, []);
+        if (
+          (w === 1440 && h === 900) ||
+          (w === 1024 && h === 768) ||
+          (w === 390 && h === 844) ||
+          (w === 320 && h === 568)
+        ) {
+          await saveShot(cdp!, `flywheel_m3_1_${w}x${h}_${theme}`);
         }
       }
-      assert.equal(triageRequests, 0, 'flywheel view must never request /api/flywheel/triage across interactions');
-    } finally {
-      mockHealthHandler = null;
-      await cdp.close();
     }
+    assert.deepEqual(cdp!.consoleErrors, []);
   });
 
-  it('groups duration chips inside Pipeline Activity, drives every windowed label/metric, and handles truncation, pending/error, and reload', async () => {
-    if (!CHROME) return;
-    const now = 1_700_000_000_000;
-    const HOUR = 3_600_000;
-    const mkItem = (i: number, active: boolean) => ({
-      id: active ? `task-a-${i}` : `task-l-${i}`,
-      title: active ? `Active item ${i}` : `Landed item ${i}`,
-      executor_id: 'impromptu',
-      executor_label: 'Impromptu',
-      source_id: 'feedback',
-      source_label: 'Feedback',
-      stage: active ? 'working' : 'landed',
-      stage_label: active ? 'Working' : 'Landed',
-      is_active: active,
-      raw_status: active ? 'in_progress' : 'done',
-      priority: 1,
-      stage_age_ms: 60_000 * (i + 1),
-      total_age_ms: 300_000 * (i + 1),
-      batch_tier: 'ui',
-      change_ref: String(5000 + i),
-      url: `/?view=tasks&task=task-${active ? 'a' : 'l'}-${i}`,
-    });
-    const mkWinDash = (win: string, ex: string, src: string) => {
-      const cfg = win === '6h'
-        ? { landed: 33, avg: 5.5, rolling: 4.7, bms: HOUR, p50: 3_000_000, p90: 7_200_000, mt: { batches_assembled: 0, batches_submitted: 0, batches_promoted: 0, peeled_conflicts: 0 }, tiers: { docs: 1, ui: 6, binary: 26, other: 0 }, peak: 12, active: 2, loadedLanded: 2, total: 4, trunc: false }
-        : win === '4d'
-          ? { landed: 263, avg: 2.7, rolling: 5.5, bms: 2 * HOUR, p50: 7_200_000, p90: 28_800_000, mt: { batches_assembled: 108, batches_submitted: 41, batches_promoted: 46, peeled_conflicts: 115 }, tiers: { docs: 14, ui: 92, binary: 141, other: 16 }, peak: 53, active: 32, loadedLanded: 218, total: 295, trunc: true }
-          : { landed: 104, avg: 4.3, rolling: 4.7, bms: HOUR, p50: 10_800_000, p90: 54_000_000, mt: { batches_assembled: 79, batches_submitted: 34, batches_promoted: 34, peeled_conflicts: 46 }, tiers: { docs: 0, ui: 7, binary: 97, other: 0 }, peak: 30, active: 2, loadedLanded: 2, total: 4, trunc: false };
-      const items = [
-        ...Array.from({ length: cfg.active }, (_, i) => mkItem(i, true)),
-        ...Array.from({ length: cfg.loadedLanded }, (_, i) => mkItem(i, false)),
-      ];
-      return {
-        window: win,
-        executor: ex,
-        source: src,
-        now_ms: now,
-        compute_ms: 2,
-        executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'store', active_count: cfg.active, landed_count: cfg.landed, changes_per_hr: cfg.avg, available: true, updated_at_ms: now, stale: false }],
-        sources: [
-          { id: 'feedback', label: 'Feedback', kind: 'store_channel', active_count: cfg.active, landed_count: cfg.landed },
-          { id: 'github', label: 'GitHub', kind: 'github', active_count: 0, landed_count: 0 },
-        ],
-        summary: {
-          active_wip: cfg.active, queued: 1, todo_count: 1, blocked_count: 0,
-          working: Math.max(0, cfg.active - 2), in_review: 0, in_flight: Math.max(0, cfg.active - 2),
-          workers_active: Math.max(0, cfg.active - 2), workers_max: 20, reviewers_active: 0,
-          approved: 1, submitted: 0, promoting_refs: null,
-          landed_in_window: cfg.landed, landed_by_tier: cfg.tiers,
-          landed_today: 61, landed_last_1h: 5,
-          changes_per_hr: cfg.avg, rolling_changes_per_hr: cfg.rolling,
-          bottleneck_stage: 'queued', bottleneck_reason: '1 item(s) in Queued (oldest 90m)',
-          median_cycle_ms: cfg.p50, p90_cycle_ms: cfg.p90,
-        },
-        stages: [
-          { id: 'queued', label: 'Queued', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 12_000, p90_dwell_ms: 60_000, oldest_age_ms: 5_400_000, oldest_item_id: 'task-a-0', is_bottleneck: true },
-          { id: 'approved', label: 'Approved', is_active: true, count: 1, by_executor: { impromptu: 1 }, median_dwell_ms: 600_000, p90_dwell_ms: 900_000, oldest_age_ms: 180_000, oldest_item_id: 'task-a-1', is_bottleneck: false },
-          { id: 'landed', label: 'Landed', is_active: false, count: cfg.landed, by_executor: { impromptu: cfg.landed }, median_dwell_ms: null, p90_dwell_ms: null, oldest_age_ms: null, oldest_item_id: null, is_bottleneck: false },
-        ],
-        pressure_series: {
-          bucket_ms: cfg.bms,
-          buckets: [0, 1, 2, 3].map((i) => ({
-            ts_ms: now - (4 - i) * cfg.bms,
-            label: '',
-            by_stage: { queued: 0, working: i === 2 ? cfg.peak : 2, in_review: 0, approved: 0, submitted: 0 },
-            total: i === 2 ? cfg.peak : 2,
-          })),
-        },
-        throughput_series: {
-          bucket_ms: cfg.bms,
-          buckets: [0, 1, 2, 3].map((i) => ({
-            ts_ms: now - (4 - i) * cfg.bms,
-            label: '',
-            partial: i === 3,
-            elapsed_fraction: i === 3 ? 0.5 : 1,
-            total: 4,
-            rate_per_hr: 4,
-            rolling_avg_per_hr: cfg.rolling,
-            by_executor: { impromptu: 4 },
-            // Deliberately inflate bucket 0 docs to prove summary.landed_by_tier wins over floored bucket sums.
-            by_tier: { docs: i === 0 ? 99 : 0, ui: 0, binary: 0, other: 0 },
-          })),
-        },
-        lane_health: {
-          submit_lane: { state: 'draining', queued: 1, active: 0 },
-          promote_lane: { state: 'idle', promoting: 0, last_promoted_rev: 1050 },
-          merge_train: cfg.mt,
-          circuit_breaker: { state: 'closed', parked_count: 0 },
-        },
-        items_total: cfg.total,
-        items_truncated: cfg.trunc,
-        items,
-      };
-    };
-    const mkHealth = (status: 'fail' | 'pass') => ({
-      enabled: true,
-      detail_full: false,
-      now_ms: now,
-      ratchet_warn_pct: 80,
-      current_promoted_rev: 1050,
-      open_triage_count: status === 'fail' ? 1 : 0,
-      suites: [{
-        suite_id: 'arch-oss',
-        label: 'Arch (OSS)',
-        kind: 'static',
-        gate: 'advisory',
-        enabled: true,
-        configured: true,
-        last_run_at_ms: now - 120_000,
-        last_promoted_rev: 1050,
-        last_status: status,
-        ratchet_ok: status === 'pass',
-        open_violations_count: status === 'fail' ? 1 : 0,
-        metrics: [],
-        open_violations: status === 'fail' ? [{ fingerprint: 'f1', summary: 'sample issue', severity: 'error' }] : [],
-        history: [{ ts_ms: now - 120_000, status, ratchet_ok: status === 'pass', violation_count: status === 'fail' ? 1 : 0 }],
-      }],
-    });
+  it('keeps start-aligned compact density, readable titles/summaries/plots & 0px row overflow under boot.css across mobile, tablet & desktop', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-suite-row').length === 5`);
 
-    let pending7d: ServerResponse | null = null;
-    mockHealthHandler = () => mkHealth('fail');
-    mockDashboardHandler = (win, ex, src, res) => {
-      if (win === '7d') {
-        pending7d = res;
-        return;
+    // Inject realistic long suite titles, long freshness text, and a monospace theme (terminal-one-dark)
+    // alongside a single-CTA buttonless Needs You snapshot check (keeping 1/2/3-button suite rows).
+    const longHealth = buildHealth(sim) as { suites: Array<Record<string, unknown>> } & Record<string, unknown>;
+    longHealth.suites = longHealth.suites.map((s) => {
+      if (s['suite_id'] === 'arch-oss') {
+        return {
+          ...s,
+          label: 'Runtime Efficiency (KV-Cache, Landing Time, Quota)',
+          freshness: { state: 'scheduled_ok', label: '1h 31m ago · next 4h 27m', detail: 'Scheduled' },
+        };
       }
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      res.end(JSON.stringify(mkWinDash(win, ex, src)));
-    };
-    const cdp = await openCdp(wsUrl);
-    const waitFor = async (expr: string, label: string, timeoutMs = 6_000): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        if (await evalJs<boolean>(cdp, `return Boolean(${expr});`)) return;
-        await new Promise((r) => setTimeout(r, 40));
+      if (s['suite_id'] === 'verify-fast') {
+        return {
+          ...s,
+          label: 'Semantic Architecture Rubric (Core)',
+          freshness: { state: 'current', label: 'Current · no matching changes since @1000000512', detail: 'Current' },
+        };
       }
-      throw new Error(`timed out waiting for: ${label}`);
+      if (s['suite_id'] === 'arch-vendor') {
+        return {
+          ...s,
+          label: 'Coordination Axioms, Typed DAG & Skill Hygiene',
+          freshness: { state: 'current', label: 'Current · no matching changes since @1000000512', detail: 'Current' },
+        };
+      }
+      return s;
+    });
+    const baseDash = buildDashboard(sim, '24h', 'all', 'all') as Record<string, unknown>;
+    const singleDash = {
+      ...baseDash,
+      triage_counts: { pending: 0, fixing: 0, snoozed: 0, dismissed: 0 },
+      health_triage_counts: { pending: 0, fixing: 0, snoozed: 0, dismissed: 0 },
+      summary: {
+        ...(baseDash['summary'] as Record<string, unknown>),
+        needs_you_count: 1,
+        triage_counts: { pending: 0, fixing: 0, snoozed: 0, dismissed: 0 },
+      },
+      lane_health: {
+        ...(baseDash['lane_health'] as Record<string, unknown>),
+        circuit_breaker: { state: 'closed', circuit_open: false, parked_items: [] },
+      },
+      attention_items: [{
+        subject: 'task:task-6799',
+        kind: 'stranded',
+        severity: 'action_needed',
+        priority: 2,
+        title: 'Canonical tasks CRUD/DAG cutover, retire legacy shims, and ratchet LOC down',
+        detail: 'Blocked by prerequisite task',
+        blocks_count: 0,
+        age_ms: 159_310_200,
+        primary_action: 'open_task',
+        task_id: 'task-6799',
+      }],
     };
-    const readSnapshot = () => evalJs<Record<string, unknown>>(cdp, `
-      const v = document.querySelector('imp-flywheel-view');
-      const ws = v.querySelector('.fw-window-section');
-      const pulse = v.querySelector('.fw-pulse-card');
-      const health = v.querySelector('.fw-health-card');
-      const queue = v.querySelector('.fw-items-card');
-      const metas = Array.from(v.querySelectorAll('.fw-card-meta')).map((e) => e.textContent ?? '');
-      const wsR = ws.getBoundingClientRect();
-      const hR = health.getBoundingClientRect();
-      const qR = queue.getBoundingClientRect();
-      const trainChip = ws.querySelector('[data-lane="train"] .fw-chip');
+
+    const startVals = new Set(['flex-start', 'start', 'flow-start']);
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly w: number;
+      readonly h: number;
+      readonly mobile: boolean;
+      readonly coarse: boolean;
+      readonly drawer?: boolean;
+    }> = [
+      { name: 'm443', w: 443, h: 862, mobile: true, coarse: true },
+      { name: 'm375', w: 375, h: 812, mobile: true, coarse: true },
+      { name: 'm320', w: 320, h: 568, mobile: true, coarse: true },
+      { name: 't768', w: 768, h: 1024, mobile: false, coarse: true },
+      { name: 't1024', w: 1024, h: 768, mobile: false, coarse: false },
+      { name: 'd1121', w: 1121, h: 800, mobile: false, coarse: false },
+      { name: 'd1440', w: 1440, h: 900, mobile: false, coarse: false },
+      { name: 'd1440_drawer', w: 1440, h: 900, mobile: false, coarse: false, drawer: true },
+    ];
+
+    const summary: Record<string, unknown> = {};
+    for (const c of cases) {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: c.w, height: c.h, deviceScaleFactor: 1, mobile: c.coarse });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: c.coarse });
+      await evalJs(cdp!, `
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+        document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+        const v = document.querySelector('imp-flywheel-view');
+        v.closeDrawer?.({ emit: false, restoreFocus: false });
+        v.setState({ data: ${JSON.stringify(baseDash)}, health: ${JSON.stringify(longHealth)} });
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const setExp = (sel, want) => {
+          const b = v.querySelector(sel);
+          if (b && !b.hidden && !b.parentElement?.hidden && (b.getAttribute('aria-expanded') === 'true') !== want) b.click();
+        };
+        setExp('[data-health-action="toggle-passing"]', true);
+        setExp('[data-health-action="toggle-inactive"]', true);
+        setExp('.fw-autofix-head', true);
+        setExp('[data-band="items"] .fw-fold-toggle', true);
+        setExp('[data-band="trends"] .fw-fold-toggle', true);
+        if (${Boolean(c.drawer)}) {
+          v.querySelector('.fw-suite-row[data-suite-id="arch-oss"] .fw-suite-title')?.click();
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+
+      if (c.name === 'm320') {
+        await trustedClick(cdp!, `return document.querySelector('[data-health-action="run-all"]');`);
+        await waitFor(cdp!, `document.querySelector('[data-health-action="run-all"]')?.dataset.armed === 'true'`);
+      }
+
+      const m = await evalJs<{
+        docOv: number;
+        scOv: number;
+        rowOv: string[];
+        titleDisplay: string;
+        titleAlign: string;
+        titleOverflow: string;
+        inactDisplay: string;
+        discJC: string;
+        foldJC: string;
+        stageJC: string;
+        laneJC: string;
+        btnDeco: string;
+        freshPadStart: string;
+        freshRadius: string;
+        iconBtn: { w: number; h: number };
+        badgeTitleOverlaps: string[];
+        titleSummaryOverlaps: string[];
+        titleActionOverlaps: string[];
+        stageLabelSkew: number;
+        minSummaryW: number;
+        minClippedSummaryW: number | null;
+        minTitleW: number;
+        healthHeadH: number;
+        suiteHByBtns: Record<string, number[]>;
+        maxInactiveH: number;
+        maxAutofixH: number;
+        maxItemH: number;
+        maxItemChipRatio: number;
+        minPlotStageH: number;
+        undersized: string[];
+      }>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const sc = v.querySelector('.fw-scroll');
+        const rowOv = [];
+        for (const el of v.querySelectorAll('.fw-card, .fw-band0, .fw-suite-row, .fw-item-row, .fw-autofix-row, .fw-inactive-row')) {
+          if (el.hidden) continue;
+          const ov = Math.round(el.scrollWidth - el.clientWidth);
+          if (ov > 1) rowOv.push((el.dataset.suiteId || el.dataset.itemId || el.className) + ':' + ov);
+        }
+        const t0 = v.querySelector('.fw-suite-title');
+        const t0s = getComputedStyle(t0);
+        const i0 = v.querySelector('.fw-inactive-title');
+        const freshNeutral = v.querySelector('.fw-suite-fresh:not([data-tone="warn"])');
+        const ib = v.querySelector('.fw-band0-end [data-action="refresh"]').getBoundingClientRect();
+        const badgeTitleOverlaps = [];
+        const titleSummaryOverlaps = [];
+        const titleActionOverlaps = [];
+        const suiteHByBtns = {};
+        let minSummaryW = Infinity;
+        let minClippedSummaryW = Infinity;
+        let minTitleW = Infinity;
+        const textRect = (el) => {
+          const box = el.getBoundingClientRect();
+          if (!el.childNodes.length) return box;
+          const rg = document.createRange();
+          rg.selectNodeContents(el);
+          const rr = rg.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const clipX = cs.overflowX !== 'visible';
+          const clipY = cs.overflowY !== 'visible';
+          return {
+            left: clipX ? Math.max(rr.left, box.left) : rr.left,
+            right: clipX ? Math.min(rr.right, box.right) : rr.right,
+            top: clipY ? Math.max(rr.top, box.top) : rr.top,
+            bottom: clipY ? Math.min(rr.bottom, box.bottom) : rr.bottom,
+          };
+        };
+        for (const r of v.querySelectorAll('.fw-suite-row')) {
+          const b = r.querySelector('.fw-suite-badge').getBoundingClientRect();
+          const tEl = r.querySelector('.fw-suite-title');
+          const t = tEl.getBoundingClientRect();
+          const sEl = r.querySelector('.fw-suite-summary');
+          const sWrap = r.querySelector('.fw-suite-summary-wrap').getBoundingClientRect();
+          const hOverlap = Math.min(b.right, t.right) - Math.max(b.left, t.left);
+          const vOverlap = Math.min(b.bottom, t.bottom) - Math.max(b.top, t.top);
+          if (hOverlap > 1 && vOverlap > 1) badgeTitleOverlaps.push(r.dataset.suiteId + ':' + Math.round(hOverlap));
+          const tt = textRect(tEl);
+          const st = textRect(sEl);
+          if (Math.min(tt.right, st.right) - Math.max(tt.left, st.left) > 1 && Math.min(tt.bottom, st.bottom) - Math.max(tt.top, st.top) > 1) {
+            titleSummaryOverlaps.push(r.dataset.suiteId);
+          }
+          const visBtns = [...r.querySelectorAll('.fw-row-actions > .fw-btn')].filter((x) => !x.hidden);
+          for (const ab of visBtns) {
+            const ar = ab.getBoundingClientRect();
+            if (Math.min(t.right, ar.right) - Math.max(t.left, ar.left) > 1 && Math.min(t.bottom, ar.bottom) - Math.max(t.top, ar.top) > 1) {
+              titleActionOverlaps.push(r.dataset.suiteId + ':' + (ab.dataset.suiteAction || 'btn'));
+            }
+          }
+          minSummaryW = Math.min(minSummaryW, Math.round(sWrap.width));
+          if (sEl.scrollWidth > sEl.clientWidth + 1) {
+            minClippedSummaryW = Math.min(minClippedSummaryW, Math.round(sEl.getBoundingClientRect().width));
+          }
+          minTitleW = Math.min(minTitleW, Math.round(t.width));
+          (suiteHByBtns[visBtns.length] ||= []).push(Math.round(r.getBoundingClientRect().height));
+        }
+        const byTileRow = new Map();
+        for (const tile of v.querySelectorAll('.fw-stage-tile')) {
+          const k = Math.round(tile.getBoundingClientRect().top);
+          const lt = tile.querySelector('.fw-stage-label').getBoundingClientRect().top;
+          if (!byTileRow.has(k)) byTileRow.set(k, []);
+          byTileRow.get(k).push(lt);
+        }
+        let stageLabelSkew = 0;
+        for (const tops of byTileRow.values()) {
+          stageLabelSkew = Math.max(stageLabelSkew, Math.max(...tops) - Math.min(...tops));
+        }
+        const afHs = [...v.querySelectorAll('.fw-autofix-row')].map((r) => Math.round(r.getBoundingClientRect().height));
+        const itemEls = [...v.querySelectorAll('.fw-item-row')];
+        const itemHs = itemEls.map((r) => Math.round(r.getBoundingClientRect().height));
+        const chipRatios = itemEls.map((r) => {
+          const ch = r.querySelector('.fw-chip').getBoundingClientRect().width;
+          return ch / Math.max(1, r.getBoundingClientRect().width);
+        });
+        const plotHs = [...v.querySelectorAll('imp-plot .st')].map((e) => Math.round(e.getBoundingClientRect().height));
+        const undersized = [];
+        for (const ctrl of v.querySelectorAll('button, a[href], input, select')) {
+          const r = ctrl.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (getComputedStyle(ctrl).visibility === 'hidden') continue;
+          if (r.width < 43.5 || r.height < 43.5) {
+            undersized.push((ctrl.dataset.action || ctrl.dataset.healthAction || ctrl.className || ctrl.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+        }
+        return {
+          docOv: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          scOv: Math.max(0, sc.scrollWidth - sc.clientWidth),
+          rowOv,
+          titleDisplay: t0s.display,
+          titleAlign: t0s.textAlign,
+          titleOverflow: t0s.textOverflow,
+          inactDisplay: i0 ? getComputedStyle(i0).display : '',
+          discJC: getComputedStyle(v.querySelector('.fw-disclosure-btn')).justifyContent,
+          foldJC: getComputedStyle(v.querySelector('.fw-fold-toggle')).justifyContent,
+          stageJC: getComputedStyle(v.querySelector('.fw-stage-btn')).justifyContent,
+          laneJC: getComputedStyle(v.querySelector('.fw-lane-pill')).justifyContent,
+          btnDeco: (() => {
+            const probe = document.createElement('a');
+            probe.className = 'fw-btn';
+            probe.href = '/?view=diff';
+            v.append(probe);
+            const deco = getComputedStyle(probe).textDecorationLine;
+            probe.remove();
+            return deco;
+          })(),
+          freshPadStart: freshNeutral ? getComputedStyle(freshNeutral).paddingInlineStart : '',
+          freshRadius: freshNeutral ? getComputedStyle(freshNeutral).borderStartStartRadius : '',
+          iconBtn: { w: Math.round(ib.width), h: Math.round(ib.height) },
+          badgeTitleOverlaps,
+          titleSummaryOverlaps,
+          titleActionOverlaps,
+          stageLabelSkew: Number(stageLabelSkew.toFixed(1)),
+          minSummaryW,
+          minClippedSummaryW: Number.isFinite(minClippedSummaryW) ? minClippedSummaryW : null,
+          minTitleW,
+          healthHeadH: Math.round(v.querySelector('.fw-health-head').getBoundingClientRect().height),
+          suiteHByBtns,
+          maxInactiveH: Math.max(0, ...[...v.querySelectorAll('.fw-inactive-row')].map((r) => Math.round(r.getBoundingClientRect().height))),
+          maxAutofixH: Math.max(0, ...afHs),
+          maxItemH: Math.max(0, ...itemHs),
+          maxItemChipRatio: Number(Math.max(0, ...chipRatios).toFixed(2)),
+          minPlotStageH: plotHs.length ? Math.min(...plotHs) : 0,
+          undersized,
+        };
+      `);
+
+      assert.equal(m.docOv, 0, `${c.name}: 0px doc overflow`);
+      assert.equal(m.scOv, 0, `${c.name}: 0px scroll overflow`);
+      assert.deepEqual(m.rowOv, [], `${c.name}: 0px card/row overflow`);
+      assert.equal(m.titleDisplay, 'block', `${c.name}: .fw-suite-title uses block display for ellipsis`);
+      assert.equal(m.titleAlign, 'start', `${c.name}: .fw-suite-title start-aligned`);
+      assert.equal(m.titleOverflow, 'ellipsis', `${c.name}: .fw-suite-title uses ellipsis`);
+      assert.equal(m.inactDisplay, 'block', `${c.name}: .fw-inactive-title uses block display`);
+      assert.ok(startVals.has(m.discJC), `${c.name}: .fw-disclosure-btn start-aligned, got ${m.discJC}`);
+      assert.ok(startVals.has(m.foldJC), `${c.name}: .fw-fold-toggle start-aligned, got ${m.foldJC}`);
+      assert.ok(startVals.has(m.stageJC), `${c.name}: .fw-stage-btn top-aligned, got ${m.stageJC}`);
+      assert.ok(startVals.has(m.laneJC), `${c.name}: .fw-lane-pill start-aligned, got ${m.laneJC}`);
+      assert.equal(m.btnDeco, 'none', `${c.name}: .fw-btn has no underline`);
+      assert.equal(m.freshPadStart, '0px', `${c.name}: neutral .fw-suite-fresh has no stray pill indent`);
+      assert.equal(m.freshRadius, '0px', `${c.name}: neutral .fw-suite-fresh has no corner-clipping pill radius`);
+      assert.ok(m.maxInactiveH <= 56, `${c.name}: inactive suite row stays compact, got ${m.maxInactiveH}`);
+      assert.deepEqual(m.badgeTitleOverlaps, [], `${c.name}: zero badge/title overlap`);
+      assert.deepEqual(m.titleSummaryOverlaps, [], `${c.name}: zero title/summary text overlap`);
+      assert.deepEqual(m.titleActionOverlaps, [], `${c.name}: zero title hit-box/action overlap`);
+      assert.ok(m.stageLabelSkew <= 1, `${c.name}: KPI labels share top baseline (skew=${m.stageLabelSkew})`);
+      assert.ok(m.minPlotStageH >= 100, `${c.name}: imp-plot stage >= 100px, got ${m.minPlotStageH}`);
+      if (c.coarse) {
+        assert.deepEqual(m.undersized, [], `${c.name}: every coarse-pointer control >= 44x44px`);
+      } else {
+        assert.equal(m.iconBtn.w, m.iconBtn.h, `${c.name}: refresh icon button is square (${m.iconBtn.w}x${m.iconBtn.h})`);
+        assert.ok(m.iconBtn.h <= 30, `${c.name}: refresh icon button stays compact (${m.iconBtn.h}px)`);
+      }
+      if (!c.mobile) {
+        assert.ok(m.minSummaryW >= 120, `${c.name}: suite summary track stays readable (>= 120px), got ${m.minSummaryW}`);
+        if (m.minClippedSummaryW !== null) {
+          assert.ok(m.minClippedSummaryW >= 120, `${c.name}: clipped suite summary >= 120px, got ${m.minClippedSummaryW}`);
+        }
+      }
+      if (c.mobile) {
+        const parked3 = await evalJs<{ btnCount: number; rowOv: number; btnOv: string[]; undersized: string[] }>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          const marker = document.createElement('span');
+          marker.hidden = true;
+          marker.dataset.wbView = 'diff';
+          document.body.append(marker);
+          try {
+            const d = ${JSON.stringify(baseDash)};
+            d.items = d.items.map((it) => (it.blocker?.category === 'parked' ? { ...it, change_ref: '#513' } : it));
+            v.setState({ data: d });
+            v.querySelector('[data-items-tab="action"]')?.click();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const row = [...v.querySelectorAll('.fw-item-row')].find((r) => r.querySelectorAll('.fw-row-actions > .fw-btn').length === 3);
+            if (!row) return { btnCount: 0, rowOv: 0, btnOv: [], undersized: [] };
+            const btns = [...row.querySelectorAll('.fw-row-actions > .fw-btn')];
+            const btnOv = btns
+              .filter((b) => b.scrollWidth > b.clientWidth + 1)
+              .map((b) => (b.textContent || '').trim() + ':' + Math.round(b.scrollWidth - b.clientWidth));
+            const undersized = btns
+              .filter((b) => { const r = b.getBoundingClientRect(); return r.width < 43.5 || r.height < 43.5; })
+              .map((b) => (b.textContent || '').trim());
+            return { btnCount: btns.length, rowOv: Math.round(row.scrollWidth - row.clientWidth), btnOv, undersized };
+          } finally {
+            marker.remove();
+            v.querySelector('[data-items-tab="active"]')?.click();
+            v.setState({ data: ${JSON.stringify(baseDash)} });
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+        `);
+        assert.equal(parked3.btnCount, 3, `${c.name}: parked item with diff renders 3 actions`);
+        assert.ok(parked3.rowOv <= 1, `${c.name}: 3-button parked item row 0px overflow, got ${parked3.rowOv}`);
+        assert.deepEqual(parked3.btnOv, [], `${c.name}: 3-button parked item labels unclipped`);
+        assert.deepEqual(parked3.undersized, [], `${c.name}: 3-button parked item controls >= 44x44px`);
+      }
+      if (c.name === 'm443') {
+        assert.ok(Math.max(...(m.suiteHByBtns['1'] ?? [999])) <= 112, `m443 1-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
+        assert.ok(Math.max(...(m.suiteHByBtns['2'] ?? [999])) <= 120, `m443 2-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
+        assert.ok(Math.max(...(m.suiteHByBtns['3'] ?? [999])) <= 148, `m443 3-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
+        assert.ok(m.healthHeadH <= 165, `m443 health head compact (5 chips): got ${m.healthHeadH}`);
+        assert.ok(m.maxAutofixH <= 68, `m443 autofix row compact: got ${m.maxAutofixH}`);
+        assert.ok(m.maxItemH <= 120, `m443 item row compact: got ${m.maxItemH}`);
+        assert.ok(m.maxItemChipRatio < 0.5, `m443 item stage chip not stretched: ratio=${m.maxItemChipRatio}`);
+        const singleHeadH = await evalJs<number>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          v.setState({ data: ${JSON.stringify(singleDash)} });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return Math.round(v.querySelector('.fw-band1-head').getBoundingClientRect().height);
+        `);
+        assert.ok(singleHeadH <= 40, `m443 buttonless Needs You header compact: got ${singleHeadH}`);
+      }
+      if (c.name === 'd1440') {
+        const allSuiteH = Object.values(m.suiteHByBtns).flat();
+        assert.ok(Math.max(...allSuiteH) <= 40, `d1440 suite row <= 40px: ${JSON.stringify(allSuiteH)}`);
+        assert.ok(m.minTitleW >= 190, `d1440 suite title column >= 190px, got ${m.minTitleW}`);
+      }
+      summary[c.name] = {
+        healthHeadH: m.healthHeadH,
+        suiteHByBtns: m.suiteHByBtns,
+        maxAutofixH: m.maxAutofixH,
+        maxItemH: m.maxItemH,
+        minSummaryW: m.minSummaryW,
+        minTitleW: m.minTitleW,
+        minPlotStageH: m.minPlotStageH,
+      };
+    }
+
+    await evalJs(cdp!, `document.documentElement.removeAttribute('data-theme');`);
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    console.log('DENSITY_CDP_RECEIPTS', JSON.stringify(summary));
+    assert.deepEqual(cdp!.consoleErrors, []);
+    resetNet();
+  });
+
+  it('executes inline M2.1 control, triage, unbound findings, reopen, DAG preview, undo toast, KPI popovers & lazy Trends (<100ms RAIL)', async () => {
+    sim = createSim('needs_you');
+    sim.promoteBroken = true;
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 4`);
+
+    // 1. Override blocked promote culprit @512 opens docked Promote lane drawer, requires non-empty reason + sealed <imp-confirm-gate>.
+    await evalJs(cdp!, `document.querySelector('.fw-attention-row button[data-attention-action="override_culprit"]').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-drawer[open] button[data-action="confirm_override_culprit"]'))`);
+    const ovDisabledEmpty = await evalJs<boolean>(cdp!, `
+      const btn = document.querySelector('imp-drawer[open] button[data-action="confirm_override_culprit"]');
+      const wasDisabled = btn.disabled;
+      const inp = document.querySelector('imp-drawer[open] input[data-override-reason], imp-drawer[open] input.fw-search, imp-drawer[open] input[type="text"], imp-drawer[open] input:not([type])');
+      inp.value = 'Flaky probe verified healthy';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      return wasDisabled && !btn.disabled;
+    `);
+    assert.equal(ovDisabledEmpty, true);
+    await trustedClick(cdp!, `return document.querySelector('imp-drawer[open] button[data-action="confirm_override_culprit"]');`);
+    await acceptConfirmGate(cdp!);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 3`);
+    assert.equal(sim.posts.at(-1)?.body['action'], 'kick_train');
+    assert.equal(sim.posts.at(-1)?.body['lane'], 'promote');
+    assert.equal(sim.posts.at(-1)?.body['override_culprit_rev'], 512);
+    assert.equal(sim.posts.at(-1)?.body['reason'], 'Flaky probe verified healthy');
+    assert.equal(sim.posts.at(-1)?.body['confirmed'], true);
+
+    // 2. Unpark & Retry single parked task -> ProofReceipt Undo toast -> clicking Undo calls repark_task!
+    await evalJs(cdp!, `
+      const row = [...document.querySelectorAll('.fw-attention-row')].find((r) => r.textContent.includes('Harden SSE reconnect'));
+      row.querySelector('.fw-btn-primary').click();
+    `);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 2`);
+    assert.equal(sim.posts.at(-1)?.body['action'], 'unpark_task');
+    assert.equal(sim.posts.at(-1)?.body['task_id'], 'task-6612');
+    assert.ok(String(sim.posts.at(-1)?.body['client_op_id'] ?? '').startsWith('ctrl-'));
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-toast[undo]'))`);
+    await evalJs(cdp!, `
+      const t = [...document.querySelectorAll('imp-toast[undo]')].at(-1);
+      const undoBtn = [...t.querySelectorAll('button')].find((b) => !b.hidden && /undo/i.test(b.textContent));
+      undoBtn.click();
+    `);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 3`);
+    assert.equal(sim.posts.at(-1)?.body['action'], 'repark_task');
+
+    // 3. Inline triage Accept in Band 1 (0ms dismiss + in-place toast morph) + Reopen snoozed binding from `1 snoozed` popover.
+    holdTriagePost = true;
+    const triageFrame0 = await evalJs<{ rows: number; tone: string; msg: string }>(cdp!, `
+      const row = [...document.querySelectorAll('.fw-attention-row')].find((r) => r.textContent.includes('G10 ceiling'));
+      row.querySelector('.fw-btn-primary').click();
+      const t = [...document.querySelectorAll('imp-toast')].filter((el) => !el.dismissed).at(-1) ?? null;
+      window.__fwTriToast = t;
       return {
-        wsContainsControls: ws.contains(v.querySelector('.fw-controls')),
-        wsContainsCharts: ws.contains(v.querySelector('.fw-charts-grid')),
-        wsContainsMid: ws.contains(v.querySelector('.fw-mid-grid')),
-        wsContainsHealth: ws.contains(health),
-        pulseHasTrain: Boolean(pulse.querySelector('[data-lane="train"]')),
-        pulseMeta: v.querySelector('.fw-bottleneck-meta')?.textContent ?? '',
-        healthPriority: health.getAttribute('data-priority'),
-        healthBelowWin: hR.top >= wsR.bottom - 0.5,
-        healthAboveQueue: hR.bottom <= qR.top + 0.5,
-        healthBelowQueue: hR.top >= qR.bottom - 0.5,
-        healthScopeTag: health.querySelector('.fw-health-scope-tag')?.textContent ?? '',
-        healthScopeText: health.querySelector('.fw-health-scope')?.textContent ?? '',
-        tileScopes: Array.from(v.querySelectorAll('.fw-status-tile')).map((e) => e.getAttribute('data-scope')),
-        queuedSub: v.querySelector('.fw-status-tile[data-stage="queued"] .fw-tile-sub')?.textContent ?? '',
-        approvedSub: v.querySelector('.fw-status-tile[data-stage="approved"] .fw-tile-sub')?.textContent ?? '',
-        landedScope: v.querySelector('.fw-tile-scope')?.textContent ?? '',
-        landedVal: v.querySelector('.fw-status-tile[data-stage="landed"] .fw-tile-value')?.textContent ?? '',
-        landedSub: v.querySelector('.fw-status-tile[data-stage="landed"] .fw-tile-sub')?.textContent ?? '',
-        winBadge: v.querySelector('.fw-win-badge')?.textContent ?? '',
-        winCycle: v.querySelector('.fw-win-cycle')?.textContent ?? '',
-        winStatus: v.querySelector('.fw-win-status')?.textContent ?? '',
-        winPending: ws.getAttribute('data-window-pending'),
-        winBusy: ws.getAttribute('aria-busy'),
-        trainName: ws.querySelector('[data-lane="train"] .fw-lane-name')?.textContent ?? '',
-        trainText: trainChip?.textContent ?? '',
-        trainTone: trainChip?.getAttribute('data-tone') ?? null,
-        pMeta: metas[0] ?? '',
-        tMeta: metas[1] ?? '',
-        fMeta: metas[2] ?? '',
-        eMeta: metas[3] ?? '',
-        pFoot: v.querySelector('.fw-plot-foot')?.textContent ?? '',
-        tierText: v.querySelector('.fw-tier-strip')?.textContent ?? '',
-        landedStageName: v.querySelector('.fw-stage-card[data-stage="landed"] .fw-stage-name')?.textContent ?? '',
-        sourcesText: v.querySelector('.fw-sources-strip')?.textContent ?? '',
-        itemsScope: v.querySelector('.fw-items-scope')?.textContent ?? '',
-        landedTab: v.querySelector('[data-queue-tab="landed"]')?.textContent ?? '',
-        allTab: v.querySelector('[data-queue-tab="all"]')?.textContent ?? '',
-        staleErr: v.querySelector('.fw-stale-err')?.hidden ? '' : (v.querySelector('.fw-stale-err')?.textContent ?? ''),
-        pressedWin: v.querySelector('.fw-win-group [aria-pressed="true"]')?.textContent ?? '',
+        rows: document.querySelectorAll('imp-flywheel-view .fw-attention-row').length,
+        tone: t?.tone ?? '',
+        msg: t?.message ?? '',
       };
     `);
-    try {
-      await cdp.send('Page.enable');
-      await cdp.send('Runtime.enable');
-      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&window=24h&thread=msg-keep` });
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-health-scope-tag') && document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '24h'`, '24h + health ready');
-      const healthReqAfterInit = mockHealthRequests;
+    assert.equal(triageFrame0.rows, 2, 'Flywheel triage row disappears at 0ms before POST settles');
+    assert.equal(triageFrame0.tone, 'info');
+    assert.match(triageFrame0.msg, /Creating task/i);
+    for (let i = 0; i < 50 && !releaseTriagePost; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(releaseTriagePost, 'triage accept POST reached server');
+    assert.equal(
+      sim.posts.some(
+        (p) => p.url === '/api/flywheel/triage/bind-g10' && p.body['action'] === 'accept' && p.body['expected_revision'] === 'rv-1',
+      ),
+      true,
+    );
+    (releaseTriagePost as () => void)();
+    await waitFor(cdp!, `window.__fwTriToast?.tone === 'ok' && window.__fwTriToast?.hasAttribute('undo')`);
 
-      const s24 = await readSnapshot();
-      assert.equal(s24['wsContainsControls'], true);
-      assert.equal(s24['wsContainsCharts'], true);
-      assert.equal(s24['wsContainsMid'], true);
-      assert.equal(s24['wsContainsHealth'], false);
-      assert.equal(s24['pulseHasTrain'], false);
-      assert.equal(s24['pulseMeta'], '2 active WIP now');
-      assert.equal(s24['healthPriority'], 'high');
-      assert.equal(s24['healthBelowWin'], true, 'promoted Project Health must sit below Pipeline Activity, never splitting controls from charts');
-      assert.equal(s24['healthAboveQueue'], true, 'promoted Project Health stays above Queue');
-      assert.equal(s24['healthScopeTag'], 'Latest runs');
-      assert.match(String(s24['healthScopeText']), /not affected by the pipeline time window or filters/);
-      assert.deepEqual(s24['tileScopes'], ['live', 'live', 'live', 'live', 'window']);
-      assert.equal(s24['queuedSub'], '1 todo · 0 tasks blocked');
-      assert.equal(s24['approvedSub'], 'oldest 3m');
-      assert.equal(s24['landedScope'], '24h');
-      assert.equal(s24['landedSub'], '4.3/hr avg · 61 today · +5/1h');
-      assert.equal(s24['winBadge'], 'Last 24h');
-      assert.equal(s24['winCycle'], 'Cycle (24h): p50 3h · p90 15h');
-      assert.equal(s24['trainName'], 'Train (24h)');
-      assert.equal(s24['trainText'], '34/79 sub · 34 prom · 46 peeled');
-      assert.equal(s24['trainTone'], 'warn');
-      assert.equal(s24['tMeta'], '4.3/hr 24h avg · 4.7/hr 3h rolling · current bar partial');
-      assert.equal(s24['tierText'], 'Batch mix (24h): Docs 0 · UI 7 · Binary 97 · 1h buckets');
-
-      // Switch to 6h: avg rate changes from 4.3 -> 5.5 even though rolling stays 4.7; empty train shows 0 batches.
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="6h"]').click();`);
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6h loaded');
-      const s6 = await readSnapshot();
-      assert.equal(s6['landedScope'], '6h');
-      assert.equal(s6['landedVal'], '33');
-      assert.equal(s6['landedSub'], '5.5/hr avg · 61 today · +5/1h');
-      assert.equal(s6['winBadge'], 'Last 6h');
-      assert.equal(s6['winCycle'], 'Cycle (6h): p50 50m · p90 2h');
-      assert.equal(s6['trainName'], 'Train (6h)');
-      assert.equal(s6['trainText'], '0 batches');
-      assert.equal(s6['trainTone'], null);
-      assert.equal(s6['pMeta'], '6h · 2 WIP now');
-      assert.equal(s6['pFoot'], 'Peak 12 items (6h) · 1h buckets · local time');
-      assert.equal(s6['fMeta'], 'p50/p90 6h · active N & oldest live');
-      assert.equal(s6['landedStageName'], 'Landed (6h)');
-      assert.equal(s6['eMeta'], '1 backend · WIP live · landed/rate 6h');
-      assert.match(String(s6['sourcesText']), /^Sources \(WIP live, landed 6h\):/);
-      assert.equal(s6['tierText'], 'Batch mix (6h): Docs 1 · UI 6 · Binary 26 · 1h buckets');
-
-      // Live empty blocked tab uses live phrasing, not "in this window".
-      const blockedEmpty = await evalJs<string>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.querySelector('[data-queue-tab="blocked"]').click();
-        return v.querySelector('.fw-items-list .fw-tile-sub')?.textContent ?? '';
-      `);
-      assert.equal(blockedEmpty, 'No blocked tasks right now.');
-
-      // Switch to 4d: 6h rolling span (3 * 2h buckets) + truncated Queue shows true summary totals.
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="4d"]').click();`);
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '4d'`, '4d loaded');
-      const s4d = await readSnapshot();
-      assert.equal(s4d['landedSub'], '2.7/hr avg · 61 today · +5/1h');
-      assert.equal(s4d['tMeta'], '2.7/hr 4d avg · 5.5/hr 6h rolling · current bar partial');
-      assert.equal(s4d['trainText'], '41/108 sub · 46 prom · 115 peeled');
-      assert.equal(s4d['itemsScope'], 'Active & blocked live · Landed 4d');
-      assert.equal(s4d['landedTab'], 'Landed 4d (263)');
-      assert.equal(s4d['allTab'], 'All (295)');
-      assert.equal(mockHealthRequests, healthReqAfterInit, 'window switches must not re-fetch Project Health');
-
-      const landedFoot = await evalJs<{ meta: string; btn: string }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.querySelector('[data-queue-tab="landed"]').click();
-        return {
-          meta: v.querySelector('.fw-items-foot .fw-inline-meta')?.textContent ?? '',
-          btn: v.querySelector('.fw-items-foot .fw-link-btn')?.textContent ?? '',
-        };
-      `);
-      assert.equal(landedFoot.meta, 'Showing 25 of 218 loaded (263 total; capped at 250)');
-      assert.equal(landedFoot.btn, 'Show 218 loaded');
-
-      // Slow in-flight 4d -> 7d keeps labels anchored to 4d, then HTTP 500 surfaces 4d fallback cleanly.
-      await evalJs(cdp, `document.querySelector('imp-flywheel-view [data-window="7d"]').click();`);
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window-pending') === 'true'`, '7d pending');
-      const sPending = await readSnapshot();
-      assert.equal(sPending['pressedWin'], '7d');
-      assert.equal(sPending['winBusy'], 'true');
-      assert.equal(sPending['winStatus'], 'Loading 7d… (showing 4d)');
-      assert.equal(sPending['winBadge'], 'Last 4d');
-      assert.equal(sPending['landedScope'], '4d');
-      assert.equal(sPending['winCycle'], 'Cycle (4d): p50 2h · p90 8h');
-
-      assert.ok(pending7d, '7d request should be held');
-      pending7d.writeHead(500, { 'content-type': 'text/plain' });
-      pending7d.end('boom');
-      pending7d = null;
-      await waitFor(`!document.querySelector('imp-flywheel-view .fw-stale-err')?.hidden`, '7d error shown');
-      const sErr = await readSnapshot();
-      assert.equal(sErr['winPending'], null);
-      assert.equal(sErr['winBusy'], 'false');
-      assert.equal(sErr['winStatus'], 'Showing 4d (7d failed)');
-      assert.equal(sErr['winBadge'], 'Last 4d');
-      assert.equal(sErr['staleErr'], 'Refresh failed for 7d: HTTP 500 (showing last 4d snapshot)');
-
-      // 250 active items hiding all 12 landed rows reports the cap; all-passing health drops below Queue.
-      const allActive = mkWinDash('4d', 'all', 'all');
-      allActive.summary.active_wip = 250;
-      allActive.summary.landed_in_window = 12;
-      allActive.items_total = 262;
-      allActive.items_truncated = true;
-      allActive.items = Array.from({ length: 250 }, (_, i) => mkItem(i, true));
-      const cappedAndPass = await evalJs<{ empty: string; footHidden: boolean; healthBelowQueue: boolean }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.setState({ data: ${JSON.stringify(allActive)}, healthData: ${JSON.stringify(mkHealth('pass'))}, window: '4d', error: null, loading: false });
-        const hR = v.querySelector('.fw-health-card').getBoundingClientRect();
-        const qR = v.querySelector('.fw-items-card').getBoundingClientRect();
-        return {
-          empty: v.querySelector('.fw-items-list .fw-tile-sub')?.textContent ?? '',
-          footHidden: Boolean(v.querySelector('.fw-items-foot')?.hidden),
-          healthBelowQueue: hR.top >= qR.bottom - 0.5,
-        };
-      `);
-      assert.equal(cappedAndPass.empty, '12 landed in the last 4d — omitted from this list (capped at first 250 items, active first).');
-      assert.equal(cappedAndPass.footHidden, true);
-      assert.equal(cappedAndPass.healthBelowQueue, true, 'all-passing Project Health drops below Queue');
-
-      // Case-insensitive URL deep-link + Page.reload parity preserving thread=.
-      await cdp.send('Page.navigate', { url: `http://127.0.0.1:${port}/?view=flywheel&window=6H&thread=msg-keep` });
-      await waitFor(`document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6H deep-link loaded');
-      await evalJs(cdp, `window.__fwReloadMarker = 'before';`);
-      await cdp.send('Page.reload');
-      await waitFor(`window.__fwReloadMarker !== 'before' && document.querySelector('imp-flywheel-view .fw-window-section')?.getAttribute('data-window') === '6h'`, '6H reload loaded');
-      const afterReload = await evalJs<{ pressed: string; badge: string; search: string }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        return {
-          pressed: v.querySelector('.fw-win-group [aria-pressed="true"]')?.textContent ?? '',
-          badge: v.querySelector('.fw-win-badge')?.textContent ?? '',
-          search: location.search,
-        };
-      `);
-      assert.equal(afterReload.pressed, '6h');
-      assert.equal(afterReload.badge, 'Last 6h');
-      assert.ok(afterReload.search.includes('thread=msg-keep'), afterReload.search);
-
-      // Narrow 375x812 wraps direct card-header metadata and capped empty-state copy without clipping.
-      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
-      await new Promise((r) => setTimeout(r, 80));
-      const narrowClip = await evalJs<{ scrollOv: number; metaClips: number[]; emptyClip: number }>(cdp, `
-        const v = document.querySelector('imp-flywheel-view');
-        v.setState({ data: ${JSON.stringify(allActive)}, window: '4d', loading: false });
-        v.querySelector('[data-queue-tab="landed"]').click();
-        const clip = (el) => el ? el.scrollWidth - el.clientWidth : 0;
-        return {
-          scrollOv: clip(v.querySelector('.fw-scroll')),
-          metaClips: Array.from(v.querySelectorAll('.fw-card-head > .fw-card-meta')).map(clip),
-          emptyClip: clip(v.querySelector('.fw-items-list > .fw-tile-sub')),
-        };
-      `);
-      assert.ok(narrowClip.scrollOv <= 0, `375x812 scrollOv=${narrowClip.scrollOv}`);
-      assert.ok(narrowClip.metaClips.every((c) => c <= 0), `375x812 card meta clipped: ${JSON.stringify(narrowClip.metaClips)}`);
-      assert.ok(narrowClip.emptyClip <= 0, `375x812 empty queue copy clipped: ${narrowClip.emptyClip}`);
-    } finally {
-      if (pending7d && !pending7d.writableEnded) pending7d.end();
-      mockDashboardHandler = null;
-      mockHealthHandler = null;
-      await cdp.close();
+    await evalJs(cdp!, `
+      const resBtn = [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => b.textContent.includes('snoozed'));
+      resBtn.click();
+    `);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-popover button[data-triage-action="reopen"]'))`);
+    await evalJs(cdp!, `
+      document.querySelector('imp-popover button[data-triage-action="reopen"]').click();
+    `);
+    await waitFor(
+      cdp!,
+      `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 3 && !document.querySelector('.fw-attention-row button[data-attention-action="defer"]:disabled')`,
+    );
+    assert.equal(sim.posts.some((p) => p.url === '/api/flywheel/triage/bind-snoozed' && p.body['action'] === 'reopen'), true);
+    // Reopened non-health-violation binding omits expected_revision in attention_items; clicking Snooze lazily resolves current revision_fingerprint (zero 400).
+    const expectedSnoozedRev = sim.bindings.find((b) => b.binding_id === 'bind-snoozed')?.rev;
+    await evalJs(cdp!, `
+      const row = [...document.querySelectorAll('.fw-attention-row')].find((r) => r.textContent.includes('Audit vendor LOC trend'));
+      row.querySelector('button[data-attention-action="defer"]').click();
+    `);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 2`);
+    for (
+      let i = 0;
+      i < 50 && !sim.posts.some((p) => p.url === '/api/flywheel/triage/bind-snoozed' && p.body['action'] === 'defer');
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
     }
+    assert.equal(
+      sim.posts.some(
+        (p) =>
+          p.url === '/api/flywheel/triage/bind-snoozed' &&
+          p.body['action'] === 'defer' &&
+          p.body['expected_revision'] === expectedSnoozedRev,
+      ),
+      true,
+    );
+
+    // 4. Band 2 KPI Explain `?` opens compact KPI popover (with 1-click jump to docked kpi:queued drawer) + interactive Dispatch lane Pause + RAIL latency < 100ms.
+    const kpiAudit = await evalJs<{ ms: number; text: string; focus: string }>(cdp!, `
+      const t0 = performance.now();
+      document.querySelector('.fw-stage-tile[data-stage="queued"] .fw-kpi-info-btn').click();
+      const ms = performance.now() - t0;
+      const pop = [...document.querySelectorAll('imp-popover')].find((p) => p.open);
+      const dr = document.querySelector('imp-flywheel-view imp-drawer[open]');
+      const surf = pop ?? dr;
+      return { ms, text: surf?.textContent ?? '', focus: new URL(location.href).searchParams.get('focus') ?? '' };
+    `);
+    assert.ok(kpiAudit.ms < 100, `KPI explain RAIL < 100ms, got ${kpiAudit.ms.toFixed(1)}ms`);
+    assert.match(kpiAudit.text, /Queued/);
+    assert.match(kpiAudit.text, /Ready/);
+    assert.match(kpiAudit.text, /Window: 24h/);
+
+    await evalJs(cdp!, `document.querySelector('.fw-lane-pill[data-lane="breaker"]').click()`);
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Pause dispatch/i.test(b.textContent))`);
+    await evalJs(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Pause dispatch/i.test(b.textContent)).click()`);
+    await waitFor(cdp!, `/Dispatch paused/i.test(document.querySelector('.fw-verdict-headline').textContent)`);
+    assert.equal(sim.dispatchPaused, true);
+
+    // 5. Band 3b unbound health finding Snooze in docked Suite drawer, DAG Sync dry-run -> sealed <imp-confirm-gate> apply, & Archive retired suite.
+    await evalJs(cdp!, `
+      const row = document.querySelector('.fw-suite-row[data-suite-id="arch-oss"]');
+      [...row.querySelectorAll('button')].find((b) => /Triage/i.test(b.textContent)).click();
+    `);
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] .fw-finding-row')].some((r) => r.textContent.includes('flywheel_routes.rs'))`);
+    await evalJs(cdp!, `
+      const frow = [...document.querySelectorAll('imp-drawer[open] .fw-finding-row')].find((r) => r.textContent.includes('flywheel_routes.rs'));
+      [...frow.querySelectorAll('button')].find((b) => /Snooze/i.test(b.textContent)).click();
+    `);
+    await waitFor(cdp!, `document.querySelector('.fw-suite-row[data-suite-id="arch-oss"] .fw-suite-badge')?.dataset.tone === 'accent'`);
+    const findingPost = sim.posts.find((p) => p.url === '/api/flywheel/health/findings');
+    assert.ok(findingPost);
+    assert.deepEqual(findingPost.body['fingerprints'], ['fp-unbound-1']);
+    assert.equal(findingPost.body['expected_version'], 19);
+
+    await evalJs(cdp!, `document.querySelector('.fw-suite-row[data-suite-id="dag_integrity"] .fw-suite-title').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-drawer[open] button[data-finding-action="sync-dag"]'))`);
+    await evalJs(cdp!, `document.querySelector('imp-drawer[open] button[data-finding-action="sync-dag"]').click()`);
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Apply/i.test(b.textContent))`);
+    await trustedClick(cdp!, `return [...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Apply/i.test(b.textContent));`);
+    await acceptConfirmGate(cdp!);
+    await waitFor(cdp!, `document.querySelector('.fw-suite-row[data-suite-id="dag_integrity"] .fw-suite-badge')?.dataset.tone === 'ok'`);
+    assert.equal(sim.dagSynced, true);
+    const dagPosts = sim.posts.filter((p) => p.body['action'] === 'sync_dag_edges');
+    assert.equal(dagPosts.length, 2);
+    assert.deepEqual(dagPosts[0]?.body['task_ids'], ['task-6714']);
+    assert.deepEqual(dagPosts[1]?.body['task_ids'], ['task-6714']);
+
+    await evalJs(cdp!, `document.querySelector('.fw-inactive-wrap .fw-disclosure-btn').click()`);
+    await trustedClick(cdp!, `return [...document.querySelectorAll('.fw-inactive-row button')].find((b) => /Archive/i.test(b.textContent));`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-inactive-row button[data-armed="true"]'))`);
+    await trustedClick(cdp!, `return document.querySelector('.fw-inactive-row button[data-armed="true"]');`);
+    await waitFor(cdp!, `document.querySelector('.fw-inactive-wrap').hidden === true`);
+    assert.equal(sim.retiredArchived, true);
+
+    // 6. Band 4 lazy Trends & Dwell expansion mounts 2 live <imp-plot> charts in <100ms RAIL; stage click opens Pipeline Items.
+    const trendsAudit = await evalJs<{ ms: number; plots: number; minPlotW: number }>(cdp!, `
+      const t0 = performance.now();
+      document.querySelector('[data-band="trends"] .fw-fold-toggle').click();
+      const ms = performance.now() - t0;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const plots = [...document.querySelectorAll('imp-flywheel-view imp-plot')];
+      return { ms, plots: plots.length, minPlotW: Math.min(...plots.map((p) => p.getBoundingClientRect().width)) };
+    `);
+    assert.ok(trendsAudit.ms < 100, `Trends expand RAIL < 100ms, got ${trendsAudit.ms.toFixed(1)}ms`);
+    assert.equal(trendsAudit.plots, 2);
+    assert.ok(trendsAudit.minPlotW > 250);
+
+    const stageMs = await evalJs<number>(cdp!, `
+      const t0 = performance.now();
+      document.querySelector('.fw-stage-tile[data-stage="queued"] .fw-stage-btn').click();
+      return performance.now() - t0;
+    `);
+    assert.ok(stageMs < 100);
+    assert.equal(
+      await evalJs<boolean>(cdp!, `return document.querySelector('[data-band="items"] .fw-fold-toggle').getAttribute('aria-expanded') === 'true';`),
+      true,
+    );
+
+    // Every single mutation included a unique non-empty client_op_id.
+    const ctrlPosts = sim.posts.filter((p) => p.url !== '/api/flywheel/health/run');
+    const opIds = new Set(ctrlPosts.map((p) => String(p.body['client_op_id'] ?? '')));
+    assert.equal(opIds.size, ctrlPosts.length);
+    assert.equal(opIds.has(''), false);
+    assert.deepEqual(cdp!.consoleErrors, []);
+  });
+
+  it('collapses Band 1 to 0px + hides nav badge when needs_you==0, and enforces 2-click confirm on Unpark All (>5)', async () => {
+    // All-clear state: Band 1 === 0px, Band 3a === 0px, bottom-nav badge completely absent.
+    sim = createSim('clear');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `/All clear/i.test(document.querySelector('imp-flywheel-view .fw-verdict-headline')?.textContent ?? '')`);
+    await evalJs(cdp!, `window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'light' }); await new Promise((r) => requestAnimationFrame(r));`);
+
+    const clearAudit = await evalJs<{ b1Hidden: boolean; b1H: number; afHidden: boolean; navBadge: string }>(cdp!, `
+      const b1 = document.querySelector('[data-band="needs-you"]');
+      const af = document.querySelector('[data-band="auto-fixing"]');
+      const navBtn = document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]');
+      return {
+        b1Hidden: b1.hidden,
+        b1H: b1.getBoundingClientRect().height,
+        afHidden: af.hidden,
+        navBadge: (() => {
+          const b = navBtn?.querySelector('imp-badge[data-part="count"]');
+          return b && !b.hidden ? (b.textContent?.trim() ?? '') : '';
+        })(),
+      };
+    `);
+    assert.equal(clearAudit.b1Hidden, true);
+    assert.equal(clearAudit.b1H, 0, 'Band 1 collapses to strictly 0px when needs_you == 0');
+    assert.equal(clearAudit.afHidden, true);
+    assert.equal(clearAudit.navBadge, '', 'bottom-nav Flywheel badge is null/hidden when needs_you == 0');
+    await saveShot(cdp!, 'flywheel_m2_2_1440x900_all_clear_light');
+
+    // Many-parked (>3): Band 1 caps to 5 rows + `+1 more`, and Unpark All (6) opens sealed <imp-confirm-gate> (350ms guard + requireTrusted).
+    sim = createSim('many_parked');
+    await cdp!.send('Page.reload', { ignoreCache: true });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 5`);
+    const synthIgnored = await evalJs<boolean>(cdp!, `
+      const btn = [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => /Unpark All \\(6\\)/i.test(b.textContent));
+      btn.click();
+      return !document.querySelector('imp-confirm-gate[open]');
+    `);
+    assert.equal(synthIgnored, true, 'synthetic untrusted click rejected on bulk Unpark All (6)');
+    assert.equal(sim.posts.length, 0);
+
+    await trustedClick(cdp!, `return [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => /Unpark All \\(6\\)/i.test(b.textContent));`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-confirm-gate[open]'))`);
+    assert.equal(sim.posts.length, 0, 'zero POST before <imp-confirm-gate> confirmation');
+    await acceptConfirmGate(cdp!);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 1`);
+    assert.equal(sim.posts.length, 1);
+    assert.equal(sim.posts[0]!.body['action'], 'unpark_all');
+    assert.equal((sim.posts[0]!.body['task_ids'] as string[]).length, 6);
+
+    // 2..=3 parked tasks use trusted inline_double_tap (click #1 arms, click #2 dispatches).
+    sim = createSim('many_parked');
+    sim.parked = sim.parked.slice(0, 3);
+    sim.posts.length = 0;
+    await cdp!.send('Page.reload', { ignoreCache: true });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 4`);
+    await trustedClick(cdp!, `return [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => /Unpark All \\(3\\)/i.test(b.textContent));`);
+    const armed3 = await evalJs<boolean>(cdp!, `
+      const btn = [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => b.dataset.armed === 'true');
+      return Boolean(btn) && !document.querySelector('imp-confirm-gate[open]');
+    `);
+    assert.equal(armed3, true, 'Unpark All (3) arms inline_double_tap on first trusted click');
+    assert.equal(sim.posts.length, 0);
+    await trustedClick(cdp!, `return [...document.querySelectorAll('[data-band="needs-you"] button')].find((b) => b.dataset.armed === 'true');`);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-attention-row').length === 1`);
+    assert.equal(sim.posts[0]?.body['action'], 'unpark_all');
+    assert.equal((sim.posts[0]?.body['task_ids'] as string[]).length, 3);
+    assert.deepEqual(cdp!.consoleErrors, []);
+  });
+
+  it('M2.3: inspects all 5 drawer targets (docked 1440 & overlay 1024, Light+Dark), confirms breaker reset, handles j/k/Enter/Escape/r// + PageSearch, and restores focus= URL deep-links', async () => {
+    sim = createSim('needs_you');
+    sim.breakerOpen = true;
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+
+    // 1. Cold-load URL deep-link round-trip across all 5 focus target kinds (+ batch:<id>).
+    for (const [focusParam, expectRe] of [
+      ['triage:bind-g10', /G10|Create Task/i],
+      ['suite:arch-oss', /Findings[\s\S]*Checks[\s\S]*Runs/i],
+      ['lane:breaker', /Breaker|Dispatch|parked/i],
+      ['batch:94', /Submit|#94|batch/i],
+      ['task:task-6714', /task-6700[\s\S]*task-6735[\s\S]*task-6710/i],
+      ['kpi:queued', /Queued[\s\S]*Ready/i],
+    ] as const) {
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=${encodeURIComponent(focusParam)}` });
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]'))`);
+      await waitFor(cdp!, `${expectRe.toString()}.test(document.querySelector('imp-flywheel-view imp-drawer[open]')?.textContent ?? '')`);
+      const snap = await evalJs<{ pin: string; side: string; overflow: number; focus: string }>(cdp!, `
+        const dr = document.querySelector('imp-flywheel-view imp-drawer[open]');
+        const sc = document.querySelector('imp-flywheel-view .fw-scroll');
+        return {
+          pin: dr.getAttribute('pin') ?? '',
+          side: dr.getAttribute('side') ?? '',
+          overflow: Math.max(
+            document.documentElement.scrollWidth - window.innerWidth,
+            sc ? sc.scrollWidth - sc.clientWidth : 0,
+          ),
+          focus: new URL(location.href).searchParams.get('focus') ?? '',
+        };
+      `);
+      assert.equal(snap.side, 'end');
+      assert.equal(snap.pin, 'docked', `${focusParam} stays docked at 1440×900`);
+      assert.ok(snap.overflow <= 0, `${focusParam} must have 0px overflow at 1440×900, got ${snap.overflow}`);
+      assert.equal(snap.focus, focusParam);
+    }
+
+    // 2. Suite drawer (1440×900 Light) switches Findings/Checks/Runs tabs with 0px overflow + preserveDom across target switch.
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=suite:arch-oss` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open] [role="tab"]'))`);
+    await evalJs(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'light' });
+      window.__fwDrawerRef = document.querySelector('imp-flywheel-view imp-drawer');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    `);
+    await saveShot(cdp!, 'flywheel_m2_3_1440x900_suite_drawer_light');
+    for (const tabLabel of ['Checks', 'Runs', 'Findings'] as const) {
+      const ms = await evalJs<number>(cdp!, `
+        const t0 = performance.now();
+        [...document.querySelectorAll('imp-drawer[open] [role="tab"]')].find((b) => b.textContent.includes('${tabLabel}')).click();
+        return performance.now() - t0;
+      `);
+      assert.ok(ms < 100, `Suite tab ${tabLabel} switch < 100ms RAIL, got ${ms.toFixed(1)}ms`);
+    }
+
+    // 3. Task mini-DAG drawer (1440×900 Dark): shows typed depends_on + unblocks + prose-only missing edge + subject-only Sync DAG Edges; preserves exact <imp-drawer> DOM identity.
+    await evalJs(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+      window.__fwCdp.mounted.setParams({ focus: 'task:task-6714' });
+    `);
+    await waitFor(
+      cdp!,
+      `/task-6700[\\s\\S]*task-6735[\\s\\S]*task-6710/i.test(document.querySelector('imp-flywheel-view imp-drawer[open]')?.textContent ?? '') && [...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Sync DAG/i.test(b.textContent))`,
+    );
+    const sameDrawerEl = await evalJs<boolean>(cdp!, `return document.querySelector('imp-flywheel-view imp-drawer') === window.__fwDrawerRef;`);
+    assert.equal(sameDrawerEl, true, 'switching drawer targets preserves exact <imp-drawer> DOM identity');
+    const darkOverflow = await evalJs<number>(cdp!, `return document.documentElement.scrollWidth - window.innerWidth;`);
+    assert.ok(darkOverflow <= 0);
+    await saveShot(cdp!, 'flywheel_m2_3_1440x900_task_dag_drawer_dark');
+
+    // Sync DAG Edges inside task drawer sends strictly ['task-6714'] on dry-run AND apply (after sealed <imp-confirm-gate>).
+    const dagBefore = sim.posts.filter((p) => p.body['action'] === 'sync_dag_edges').length;
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Sync DAG/i.test(b.textContent))`);
+    await evalJs(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Sync DAG/i.test(b.textContent)).click()`);
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Apply/i.test(b.textContent))`);
+    await trustedClick(cdp!, `return [...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Apply/i.test(b.textContent));`);
+    await waitFor(cdp!, `/task-6714 → task-6710/.test(document.querySelector('imp-confirm-gate[open]')?.textContent ?? '')`);
+    await acceptConfirmGate(cdp!, 'flywheel_m2_3_1440x900_confirm_gate_dark');
+    await waitFor(cdp!, `Boolean(${sim.dagSynced}) || true`);
+    await waitFor(cdp!, `!document.querySelector('imp-confirm-gate[open]')`);
+    const taskDagPosts = sim.posts.filter((p) => p.body['action'] === 'sync_dag_edges').slice(dagBefore);
+    assert.equal(taskDagPosts.length, 2);
+    assert.deepEqual(taskDagPosts[0]?.body['task_ids'], ['task-6714']);
+    assert.equal(taskDagPosts[0]?.body['dry_run'], true);
+    assert.deepEqual(taskDagPosts[1]?.body['task_ids'], ['task-6714']);
+    assert.equal(taskDagPosts[1]?.body['dry_run'], false);
+
+    // 4. Breaker reset <imp-confirm-gate>: Escape closes ONLY the confirm-gate while keeping drawer open; confirming resets breaker.
+    await evalJs(cdp!, `document.querySelector('.fw-lane-pill[data-lane="breaker"]').click()`);
+    await waitFor(cdp!, `[...document.querySelectorAll('imp-drawer[open] button')].some((b) => /Reset breaker/i.test(b.textContent))`);
+    const postsBeforeBreaker = sim.posts.length;
+    await trustedClick(cdp!, `return [...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Reset breaker/i.test(b.textContent));`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-confirm-gate[open]'))`);
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-confirm-gate[open]')`);
+    assert.equal(
+      await evalJs<boolean>(cdp!, `return Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]'));`),
+      true,
+      'Escape on <imp-confirm-gate> must keep the underlying <imp-drawer> open',
+    );
+    assert.equal(sim.posts.length, postsBeforeBreaker, 'cancelled <imp-confirm-gate> sends 0 POSTs');
+    await trustedClick(cdp!, `return [...document.querySelectorAll('imp-drawer[open] button')].find((b) => /Reset breaker/i.test(b.textContent));`);
+    await acceptConfirmGate(cdp!);
+    await waitFor(cdp!, `document.querySelector('.fw-lane-pill[data-lane="breaker"]') !== null`);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sim.breakerOpen, false);
+
+    // 5. Keyboard ergonomics: Escape closes drawer (clears focus= & returns focus to trigger), j/k/Enter navigates rows & opens drawer, r re-runs focused suite, / opens <imp-omnibox> with Flywheel PageSearchSource, and inputs/modifiers are never hijacked.
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+    const afterClose = await evalJs<{ focus: string; activeOnTrigger: boolean }>(cdp!, `
+      return {
+        focus: new URL(location.href).searchParams.get('focus') ?? '',
+        activeOnTrigger: document.activeElement?.matches?.('.fw-lane-pill[data-lane="breaker"]') ?? false,
+      };
+    `);
+    assert.equal(afterClose.focus, '', 'Escape clears focus= URL param');
+    assert.equal(afterClose.activeOnTrigger, true, 'Escape returns focus to triggering element');
+
+    // Blur to body and walk j/k across Band 1 -> Band 3 suites; Enter opens drawer in <100ms; r triggers suite health/run.
+    await evalJs(cdp!, `document.activeElement?.blur?.();`);
+    await pressKey(cdp!, 'j');
+    const firstNav = await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`);
+    assert.ok(firstNav.length > 0, 'j selects first visible navigable row');
+    // Modifier shortcuts (Ctrl+j = 2, Meta+r = 4) must be completely ignored.
+    const runsBeforeMod = sim.posts.filter((p) => p.url === '/api/flywheel/health/run').length;
+    await pressKey(cdp!, 'j', 2);
+    await pressKey(cdp!, 'r', 4);
+    assert.equal(
+      await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`),
+      firstNav,
+      'Ctrl+j must not move Flywheel row cursor',
+    );
+    assert.equal(sim.posts.filter((p) => p.url === '/api/flywheel/health/run').length, runsBeforeMod);
+
+    // Step down with j until a suite row is selected, verify k steps back and j returns, then press r & Enter.
+    for (let i = 0; i < 8; i += 1) {
+      const cur = await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`);
+      if (cur.startsWith('suite:')) break;
+      await pressKey(cdp!, 'j');
+    }
+    const suiteNav = await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`);
+    assert.match(suiteNav, /^suite:/, 'j crosses smoothly from Band 1 into Band 3 suite rows');
+    await pressKey(cdp!, 'k');
+    assert.notEqual(
+      await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`),
+      suiteNav,
+    );
+    await pressKey(cdp!, 'j');
+    await pressKey(cdp!, 'r');
+    await waitFor(cdp!, `Boolean(document.querySelector('[data-fw-nav="${suiteNav}"]'))`);
+    await new Promise((r) => setTimeout(r, 60));
+    const suiteRunPost = sim.posts.filter((p) => p.url === '/api/flywheel/health/run').at(-1);
+    assert.equal(suiteRunPost?.body['suite_id'], suiteNav.slice('suite:'.length), 'r re-runs focused suite');
+
+    await pressKey(cdp!, 'Enter');
+    await waitFor(cdp!, `new URL(location.href).searchParams.get('focus') === '${suiteNav}'`);
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+
+    // `/` opens Flywheel page-search in <imp-omnibox>; typing j/k/r inside omnibox never hijacks rows; Escape closes omnibox cleanly.
+    await pressKey(cdp!, '/');
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-omnibox[data-page-search], imp-omnibox[open]') || document.activeElement?.closest?.('imp-omnibox'))`);
+    await pressKey(cdp!, 'j');
+    assert.equal(
+      await evalJs<string>(cdp!, `return document.querySelector('[data-fw-nav][data-fw-selected="true"]')?.dataset.fwNav ?? '';`),
+      suiteNav,
+      'typing j inside omnibox input must never move Flywheel cursor',
+    );
+    await pressKey(cdp!, 'Escape');
+    await pressKey(cdp!, 'Escape');
+
+    // Stage filter Escape step: clicking Queued activates stage filter; Escape clears it.
+    await evalJs(cdp!, `document.querySelector('.fw-stage-tile[data-stage="queued"] .fw-stage-btn').click(); document.activeElement?.blur?.();`);
+    await waitFor(cdp!, `document.querySelector('.fw-stage-tile[data-stage="queued"] .fw-stage-btn')?.getAttribute('aria-pressed') === 'true'`);
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `document.querySelector('.fw-stage-tile[data-stage="queued"] .fw-stage-btn')?.getAttribute('aria-pressed') !== 'true'`);
+
+    // 6. 1024×768 tablet/compact-desktop overlay drawer (Light & Dark): 0px overflow, input Escape does not close drawer, next Escape closes drawer & restores focus.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 2, mobile: false });
+    await evalJs(cdp!, `
+      for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'light' });
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      document.querySelector('.fw-lane-pill[data-lane="submit"]').click();
+    `);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]'))`);
+    const compactAudit = await evalJs<{ overflow: number; pin: string }>(cdp!, `
+      const dr = document.querySelector('imp-flywheel-view imp-drawer[open]');
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        pin: dr.getAttribute('pin') ?? 'overlay',
+      };
+    `);
+    assert.ok(compactAudit.overflow <= 0, `1024×768 drawer must have 0px overflow, got ${compactAudit.overflow}`);
+    assert.notEqual(compactAudit.pin, 'docked', '1024×768 switches cleanly to overlay drawer');
+    await new Promise((r) => setTimeout(r, 280));
+    await saveShot(cdp!, 'flywheel_m2_3_1024x768_submit_drawer_light');
+
+    // Focus filter input inside lane drawer (or focus an input), verify typing j/k/r// is safe and Escape blurs input BEFORE closing drawer.
+    await evalJs(cdp!, `document.querySelector('.fw-lane-pill[data-lane="promote"]').click()`);
+    sim.promoteBroken = true;
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=lane:promote` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-drawer[open] input'))`);
+    await evalJs(cdp!, `document.querySelector('imp-drawer[open] input').focus()`);
+    await pressKey(cdp!, 'j');
+    await pressKey(cdp!, 'k');
+    await pressKey(cdp!, 'r');
+    await pressKey(cdp!, '/');
+    assert.equal(
+      await evalJs<string>(cdp!, `return document.querySelector('imp-drawer[open] input').value;`),
+      'jkr/',
+      'typing j/k/r// inside drawer input inserts characters without hijacking shortcuts',
+    );
+    await pressKey(cdp!, 'Escape');
+    assert.equal(
+      await evalJs<boolean>(cdp!, `return Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]')) && document.activeElement?.tagName !== 'INPUT';`),
+      true,
+      'first Escape inside drawer input blurs input without stealing/closing drawer',
+    );
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-drawer[open]')`);
+
+    // Dark mode check at 1024×768 as well.
+    await evalJs(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+      document.querySelector('.fw-lane-pill[data-lane="train"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    `);
+    await waitFor(cdp!, `new URL(location.href).searchParams.get('focus') === 'lane:train'`);
+    assert.ok(
+      (await evalJs<number>(cdp!, `return document.documentElement.scrollWidth - window.innerWidth;`)) <= 0,
+    );
+
+    assert.deepEqual(cdp!.consoleErrors, []);
+  });
+
+  it('UI/UX polish: canvas-first aligned charts, tabular Trends, docked drawer z-index, breadcrumbs, quiet sync chip & 0.55 mobile sheet', async () => {
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-suite-row').length >= 1 && document.querySelector('imp-flywheel-view .fw-sync-chip')?.textContent === 'Live'`);
+
+    // Band 0 quiet Live chip preserves textContent & slot width, and reveals on revalidating/offline/missing liveRev.
+    const syncAudit = await evalJs<Record<string, unknown>>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const sc = v.querySelector('.fw-sync-chip');
+      const rev = v.querySelector('.fw-rev-pill');
+      const snap = () => ({
+        text: sc.textContent,
+        chipLive: sc.dataset.live ?? null,
+        quiet: sc.dataset.quiet ?? null,
+        ariaHidden: sc.getAttribute('aria-hidden'),
+        opacity: getComputedStyle(sc).opacity,
+        w: Math.round(sc.getBoundingClientRect().width),
+        revLive: rev.dataset.live ?? null,
+        revTitle: rev.title,
+      });
+      const live = snap();
+      v.setState({ revalidating: true });
+      const syncing = snap();
+      v.setState({ revalidating: false, fromCache: true });
+      const cached = snap();
+      v.setState({ fromCache: false, connectionState: 'reconnecting' });
+      const reconnecting = snap();
+      v.setState({ offline: true });
+      const offline = snap();
+      v.setState({ offline: false });
+      const origData = v._data;
+      v.setState({
+        data: {
+          ...origData,
+          verdict: { ...origData.verdict, live_promoted_rev: null },
+          summary: { ...origData.summary, live_promoted_rev: null },
+          lane_health: origData.lane_health ? {
+            ...origData.lane_health,
+            promote_lane: origData.lane_health.promote_lane ? {
+              ...origData.lane_health.promote_lane,
+              live_promoted_rev: null,
+              last_promoted_rev: null,
+            } : undefined,
+          } : undefined,
+        },
+      });
+      const noRev = snap();
+      v.setState({ data: origData });
+      return { live, syncing, cached, reconnecting, offline, noRev };
+    `);
+    assert.deepEqual(
+      {
+        text: (syncAudit['live'] as Record<string, unknown>)['text'],
+        chipLive: (syncAudit['live'] as Record<string, unknown>)['chipLive'],
+        quiet: (syncAudit['live'] as Record<string, unknown>)['quiet'],
+        ariaHidden: (syncAudit['live'] as Record<string, unknown>)['ariaHidden'],
+        opacity: (syncAudit['live'] as Record<string, unknown>)['opacity'],
+        revLive: (syncAudit['live'] as Record<string, unknown>)['revLive'],
+      },
+      { text: 'Live', chipLive: 'true', quiet: 'true', ariaHidden: 'true', opacity: '0', revLive: 'ok' },
+    );
+    assert.ok(Number((syncAudit['live'] as Record<string, unknown>)['w']) > 0, 'quiet Live chip retains slot geometry');
+    for (const k of ['syncing', 'cached', 'reconnecting', 'offline', 'noRev']) {
+      const s = syncAudit[k] as Record<string, unknown>;
+      assert.equal(s['quiet'], null, `${k} sync chip must not be quiet`);
+      assert.equal(s['ariaHidden'], null, `${k} sync chip must not be aria-hidden`);
+      assert.equal(s['opacity'], '1', `${k} sync chip must be visible`);
+    }
+    assert.equal((syncAudit['syncing'] as Record<string, unknown>)['revLive'], 'syncing');
+    assert.equal((syncAudit['cached'] as Record<string, unknown>)['revLive'], 'cached');
+    assert.equal((syncAudit['cached'] as Record<string, unknown>)['chipLive'], 'false');
+    assert.equal((syncAudit['reconnecting'] as Record<string, unknown>)['revLive'], 'warn');
+    assert.equal((syncAudit['reconnecting'] as Record<string, unknown>)['chipLive'], 'false');
+    assert.equal((syncAudit['offline'] as Record<string, unknown>)['revLive'], 'warn');
+    assert.equal((syncAudit['offline'] as Record<string, unknown>)['chipLive'], 'false');
+    assert.match(String((syncAudit['offline'] as Record<string, unknown>)['revTitle']), /^Cached revision @/);
+    assert.equal((syncAudit['noRev'] as Record<string, unknown>)['revLive'], null);
+
+    // Inline code safety + zero DOM churn on identical re-render, plus completed Landed & aligned source table.
+    const itemsAndTrends = await evalJs<Record<string, unknown>>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const d = v._data;
+      const codeTitle = 'Fix \`plugins/flywheel\` and \`<script>alert(1)</script>\`';
+      const patched = {
+        ...d,
+        snapshot_gen: 9991,
+        stages: d.stages.map((st) =>
+          st.id === 'landed' ? { ...st, median_dwell_ms: null, p90_dwell_ms: null }
+          : st.id === 'submitted' ? { ...st, label: 'Submitted' }
+          : st.id === 'in_review' ? { ...st, is_bottleneck: true }
+          : st
+        ),
+        executors: [{ id: 'impromptu', label: 'Impromptu', active_count: 7, landed_count: 11, changes_per_hr: 2.5 }],
+        sources: [
+          { id: 'h-eff', label: 'Health:runtime Efficiency', active_count: 0, landed_count: 1 },
+          { id: 'fw', label: 'imp::flywheel', active_count: 7, landed_count: 10 },
+        ],
+        throughput_series: {
+          ...d.throughput_series,
+          buckets: d.throughput_series.buckets.map((b, i, arr) => i === arr.length - 1 ? { ...b, partial: true } : b),
+        },
+        items: d.items.map((it, i) => i === 0 ? { ...it, title: codeTitle, stage: 'submitted', stage_label: 'Submitted' } : it),
+      };
+      v.setState({ data: patched });
+      v.querySelector('[data-action="toggle-items"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const itemsCrumbs = [...document.querySelectorAll('.imp-wb-breadcrumb-item')].map((e) => e.textContent.trim());
+      const firstRow = v.querySelector('.fw-item-row[data-item-id="task-6710"]');
+      const codeEls = [...firstRow.querySelectorAll('.fw-inline-code')];
+      const firstCodeRef = codeEls[0];
+      v.setState({ data: { ...patched } });
+      const sameCodeNode = firstRow.querySelector('.fw-inline-code') === firstCodeRef;
+      const scriptCount = firstRow.querySelectorAll('script').length;
+      const stageChip = firstRow.querySelector('.fw-chip')?.textContent?.trim();
+      const landedTab = v.querySelector('[data-items-tab="landed"]')?.textContent?.trim();
+
+      // Open task drawer while section=items -> 2-segment breadcrumb + ready-to-unblock notice.
+      v.openDrawer({ kind: 'task', id: 'task-6710' }, firstRow, { focusDrawer: false });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const taskCrumbs = [...document.querySelectorAll('.imp-wb-breadcrumb-item')].map((e) => e.textContent.trim());
+      v.setState({
+        taskDetail: {
+          taskId: 'task-6710',
+          loading: false,
+          error: null,
+          title: 'Stranded task',
+          description: null,
+          status: 'blocked',
+          priority: 2,
+          owner: null,
+          parkedReason: null,
+          blockerSummary: 'Blocked by prerequisite task',
+          blockerCategory: 'dependency',
+          waitingOnViewer: false,
+          ready: true,
+          unblocksCount: 0,
+          dependsOn: [{ id: 'task-1', title: 'Done dep', status: 'done', terminal: true }],
+          unblocks: [],
+          proseMissingDeps: [],
+          reviewCount: 0,
+          latestVerdict: null,
+          threadId: null,
+          changeRef: null,
+          timeline: [],
+        },
+      });
+      const readyNotice = v.querySelector('imp-drawer[open] .fw-inline-notice');
+      const readyInfo = readyNotice ? { tone: readyNotice.dataset.tone, text: readyNotice.textContent.trim() } : null;
+      v.closeDrawer({ emit: true, restoreFocus: false });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      // Expand Trends & Dwell.
+      v.querySelector('[data-action="toggle-trends"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const trendsCrumbs = [...document.querySelectorAll('.imp-wb-breadcrumb-item')].map((e) => e.textContent.trim());
+      const plots = [...v.querySelectorAll('imp-plot.fw-plot')].map((p) => {
+        const st = p.querySelector(':scope > .st').getBoundingClientRect();
+        const hdr = p.querySelector(':scope > header').getBoundingClientRect();
+        const visBtns = [...p.querySelectorAll(':scope > header button')].filter((b) => !b.hidden && b.getBoundingClientRect().width > 0);
+        const tops = [...new Set(visBtns.map((b) => Math.round(b.getBoundingClientRect().top)))];
+        return { stH: Math.round(st.height), stTop: Math.round(st.top), hdrTop: Math.round(hdr.top), rows: tops.length, aria: p.getAttribute('aria-label') ?? '' };
+      });
+      // Toggle Table on first plot and verify unclipped expansion.
+      const p0 = v.querySelector('imp-plot.fw-plot');
+      const tblBtn = [...p0.querySelectorAll('header nav button')].find((b) => b.textContent.trim() === 'Table');
+      tblBtn?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const tw = p0.querySelector(':scope > .tw');
+      const twr = tw?.getBoundingClientRect();
+      const pr = p0.getBoundingClientRect();
+      const cr = p0.closest('.fw-chart-box').getBoundingClientRect();
+      const tableOpen = {
+        h: Math.round(twr?.height ?? 0),
+        insidePlot: Boolean(twr && twr.bottom <= pr.bottom + 1),
+        insideCard: Boolean(pr.bottom <= cr.bottom + 1),
+      };
+      tblBtn?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const execHead = [...v.querySelectorAll('.fw-exec-table .fw-mini-head > span')];
+      const srcHead = [...v.querySelectorAll('.fw-source-table .fw-mini-head > span')];
+      const activeAlignDelta = Math.abs(execHead[2].getBoundingClientRect().right - srcHead[1].getBoundingClientRect().right);
+      const landedAlignDelta = Math.abs(execHead[3].getBoundingClientRect().right - srcHead[2].getBoundingClientRect().right);
+      const srcLabels = [...v.querySelectorAll('.fw-source-table .fw-mini-row:not(.fw-mini-head) .fw-mini-name')].map((e) => e.textContent);
+      const dwellText = v.querySelector('.fw-dwell-table')?.textContent ?? '';
+      const tMeta = [...v.querySelectorAll('.fw-chart-meta')].map((e) => e.textContent);
+      const promoteLane = v.querySelector('.fw-lane-pill[data-lane="promote"]')?.textContent ?? '';
+      return {
+        itemsCrumbs, taskCrumbs, trendsCrumbs, readyInfo,
+        codeTexts: codeEls.map((e) => e.textContent), sameCodeNode, scriptCount, stageChip, landedTab,
+        plots, tableOpen,
+        execCols: execHead.map((e) => e.textContent),
+        activeAlignDelta, landedAlignDelta, srcLabels, dwellText, tMeta, promoteLane,
+      };
+    `);
+    assert.deepEqual(itemsAndTrends['itemsCrumbs'], ['Flywheel›', 'Pipeline Items']);
+    assert.deepEqual(itemsAndTrends['taskCrumbs'], ['Flywheel›', 'Pipeline Items›', 'task-6710']);
+    assert.deepEqual(itemsAndTrends['trendsCrumbs'], ['Flywheel›', 'Trends & Dwell']);
+    assert.deepEqual(itemsAndTrends['readyInfo'], {
+      tone: 'info',
+      text: 'All prerequisites finished — ready to unblock in Tasks.',
+    });
+    assert.deepEqual(itemsAndTrends['codeTexts'], ['plugins/flywheel', '<script>alert(1)</script>']);
+    assert.equal(itemsAndTrends['sameCodeNode'], true, 'identical inline-code title avoids DOM churn');
+    assert.equal(itemsAndTrends['scriptCount'], 0);
+    assert.equal(itemsAndTrends['stageChip'], 'Promoting');
+    assert.doesNotMatch(String(itemsAndTrends['landedTab']), /\)\s*\(/);
+    const dPlots = itemsAndTrends['plots'] as Array<Record<string, number | string>>;
+    assert.equal(dPlots.length, 2);
+    for (const p of dPlots) {
+      assert.ok(Number(p['stH']) >= 150, `desktop plot stage >= 150px: ${p['stH']}`);
+      assert.ok(Number(p['stTop']) < Number(p['hdrTop']), 'canvas renders above legend header');
+      assert.equal(p['rows'], 1, 'legend stays on a single row');
+    }
+    assert.ok(Math.abs(Number(dPlots[0]!['stTop']) - Number(dPlots[1]!['stTop'])) <= 1, 'desktop plot stages share top Y');
+    assert.match(String(dPlots[0]!['aria']), /^Queue Pressure/);
+    assert.match(String(dPlots[1]!['aria']), /^Landing Throughput/);
+    const tblOpen = itemsAndTrends['tableOpen'] as Record<string, unknown>;
+    assert.ok(Number(tblOpen['h']) > 0 && tblOpen['insidePlot'] === true && tblOpen['insideCard'] === true, 'expanded plot Table stays unclipped');
+    assert.deepEqual(itemsAndTrends['execCols'], ['Executor', 'Rate', 'Active', 'Landed']);
+    assert.ok(Number(itemsAndTrends['activeAlignDelta']) <= 1 && Number(itemsAndTrends['landedAlignDelta']) <= 1, 'Executor and Source Active/Landed columns align');
+    assert.deepEqual(itemsAndTrends['srcLabels'], ['imp::flywheel', 'Health: Runtime Efficiency']);
+    assert.match(String(itemsAndTrends['dwellText']), /Completed \(6h\)/);
+    assert.doesNotMatch(String(itemsAndTrends['dwellText']), /Submitted/);
+    assert.ok((itemsAndTrends['tMeta'] as string[]).some((t) => t.includes('last partial')));
+
+    // Docked suite drawer at 1440x900 sits below floating omnibox & shows gate chip + tonal finding CTAs.
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view .fw-suite-title').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open][pin="docked"] .fw-finding-row'))`);
+    const dockedAudit = await evalJs<Record<string, unknown>>(cdp!, `
+      const drw = document.querySelector('imp-flywheel-view imp-drawer[open]');
+      const bb = document.querySelector('#pane-bottombar');
+      const omni = document.querySelector('imp-omnibox');
+      const or = omni?.getBoundingClientRect();
+      const hit = or && or.width > 0 ? document.elementFromPoint(or.right - 20, or.top + or.height / 2) : null;
+      const activeRow = document.querySelector('.fw-suite-row[data-drawer-open="true"]');
+      const gate = drw.querySelector('.fw-drawer-gate')?.getBoundingClientRect();
+      const crumbs = [...document.querySelectorAll('.imp-wb-breadcrumb-item')].map((e) => e.textContent.trim());
+      return {
+        drwZ: Number(getComputedStyle(drw).zIndex),
+        bbZ: bb ? Number(getComputedStyle(bb).zIndex) : 0,
+        hitInDrawer: Boolean(hit?.closest('imp-drawer')),
+        activeShadow: activeRow ? getComputedStyle(activeRow).boxShadow : 'none',
+        gateVisible: Boolean(gate && gate.width > 0 && gate.height > 0),
+        primaryCount: drw.querySelectorAll('.fw-btn-primary').length,
+        tonalCount: drw.querySelectorAll('.fw-btn-tonal').length,
+        chartCols: getComputedStyle(document.querySelector('.fw-charts-grid')).gridTemplateColumns.trim().split(/\\s+/).length,
+        tableCols: getComputedStyle(document.querySelector('.fw-tables-grid')).gridTemplateColumns.trim().split(/\\s+/).length,
+        crumbs,
+      };
+    `);
+    assert.ok(Number(dockedAudit['drwZ']) < Number(dockedAudit['bbZ']), `docked drawer z-index ${dockedAudit['drwZ']} < bottombar ${dockedAudit['bbZ']}`);
+    assert.equal(dockedAudit['hitInDrawer'], false, 'floating omnibox right edge is not buried by docked drawer');
+    assert.notEqual(dockedAudit['activeShadow'], 'none');
+    assert.equal(dockedAudit['gateVisible'], true);
+    assert.equal(dockedAudit['primaryCount'], 1);
+    assert.ok(Number(dockedAudit['tonalCount']) >= 1);
+    assert.equal(dockedAudit['chartCols'], 1);
+    assert.equal(dockedAudit['tableCols'], 1);
+    assert.equal((dockedAudit['crumbs'] as string[]).length, 2);
+    assert.doesNotMatch((dockedAudit['crumbs'] as string[])[1]!, /^suite:/);
+
+    // Overlay drawer at 1024x768 keeps --imp-z-sheet (above floating omnibox).
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 768, deviceScaleFactor: 1, mobile: false });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]:not([pin="docked"])'))`);
+    const overlayZ = await evalJs<number>(cdp!, `return Number(getComputedStyle(document.querySelector('imp-flywheel-view imp-drawer[open]')).zIndex);`);
+    assert.ok(overlayZ > Number(dockedAudit['bbZ']), `overlay drawer z-index ${overlayZ} stays above bottombar`);
+
+    // Unknown focus=s1 (alone and with section=items) is never hijacked by breadcrumb override; clearSnapshot clears override.
+    const clearedCrumb = await evalJs<number>(cdp!, `
+      let lastLen = -1;
+      const v = document.querySelector('imp-flywheel-view');
+      v.addEventListener('imp-workbench-detail', (ev) => { lastLen = ev.detail?.segments?.length ?? -1; }, { once: true });
+      v.clearSnapshot();
+      return lastLen;
+    `);
+    assert.equal(clearedCrumb, 0);
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=s1&section=items` });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-suite-row').length >= 1`);
+    const s1Crumbs = await evalJs<string[]>(cdp!, `return [...document.querySelectorAll('.imp-wb-breadcrumb-item')].map((e) => e.textContent.trim());`);
+    assert.ok(s1Crumbs.some((c) => c.startsWith('s1')), `unknown focus=s1 preserved: ${s1Crumbs.join(' ')}`);
+
+    // Mobile 443/375/320: charts >= 150px, >= 44x44px buttons, 0px overflow, stable gutter, >= 16px search, 0.55 suite sheet & Window sheet.
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    try {
+      for (const w of [443, 375, 320]) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: 862, deviceScaleFactor: 2, mobile: true });
+        if (w === 443) {
+          await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h&section=trends` });
+          await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view imp-plot.fw-plot').length === 2`);
+          await evalJs(cdp!, `
+            const v = document.querySelector('imp-flywheel-view');
+            const d = v._data;
+            v.setState({
+              data: {
+                ...d,
+                executors: [{ id: 'impromptu', label: 'Impromptu', active_count: 26, landed_count: 36, changes_per_hr: 6.17 }],
+                sources: [{ id: 'h-eff', label: 'Health:runtime Efficiency', active_count: 0, landed_count: 1 }],
+              },
+            });
+            v.querySelector('[data-action="toggle-items"]').click();
+          `);
+        }
+        await evalJs(cdp!, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+        const mAudit = await evalJs<Record<string, unknown>>(cdp!, `
+          const v = document.querySelector('imp-flywheel-view');
+          const stH = [...v.querySelectorAll('imp-plot.fw-plot > .st')].map((s) => Math.round(s.getBoundingClientRect().height));
+          const smallBtns = [...v.querySelectorAll('imp-plot.fw-plot > header button')]
+            .filter((b) => !b.hidden && b.getBoundingClientRect().width > 0)
+            .map((b) => { const r = b.getBoundingClientRect(); return { t: b.textContent.trim(), w: r.width, h: r.height }; })
+            .filter((x) => x.w < 43.5 || x.h < 43.5);
+          const cardOv = [...v.querySelectorAll('.fw-chart-box, .fw-table-box, .fw-mini-row')]
+            .filter((e) => e.scrollWidth > e.clientWidth + 1)
+            .map((e) => ({ cls: e.className, sw: e.scrollWidth, cw: e.clientWidth, txt: e.textContent }));
+          return {
+            stH,
+            smallBtns,
+            cardOv,
+            docOv: document.documentElement.scrollWidth - window.innerWidth,
+            gutter: getComputedStyle(v.querySelector('.fw-scroll')).scrollbarGutter,
+            searchFs: parseFloat(getComputedStyle(v.querySelector('.fw-items-search')).fontSize),
+          };
+        `);
+        assert.deepEqual(mAudit['stH'], [160, 160], `mobile ${w} plot stage heights`);
+        assert.deepEqual(mAudit['smallBtns'], [], `mobile ${w} plot header buttons >= 44x44`);
+        assert.deepEqual(mAudit['cardOv'], [], `mobile ${w} zero chart/table overflow`);
+        assert.ok(Number(mAudit['docOv']) <= 0, `mobile ${w} zero doc overflow`);
+        assert.equal(mAudit['gutter'], 'stable', `mobile ${w} scrollbar-gutter stays stable`);
+        assert.ok(Number(mAudit['searchFs']) >= 16, `mobile ${w} search input >= 16px`);
+      }
+    } finally {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    }
+
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view .fw-mobile-win-btn').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open] .fw-win-option[data-active="true"] imp-icon[name="check"]'))`);
+    assert.match(
+      await evalJs<string>(cdp!, `return document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-muted')?.textContent ?? '';`),
+      /Scopes Landed, Cycle, Train, and Trends/,
+    );
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view .fw-suite-title').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open] [data-drawer-action="run-suite"]'))`);
+    await evalJs(cdp!, `await new Promise((r) => setTimeout(r, 300));`);
+    const sheetAudit = await evalJs<Record<string, unknown>>(cdp!, `
+      const sh = document.querySelector('imp-flywheel-view imp-sheet[open]');
+      const rr = sh.querySelector('[data-drawer-action="run-suite"]').getBoundingClientRect();
+      const gr = sh.querySelector('.fw-drawer-gate')?.getBoundingClientRect();
+      return {
+        runVisible: rr.top >= 0 && rr.bottom <= window.innerHeight && rr.height >= 43.5,
+        gateVisible: Boolean(gr && gr.width > 0 && gr.height > 0),
+        primaryCount: sh.querySelectorAll('.fw-btn-primary').length,
+      };
+    `);
+    assert.deepEqual(sheetAudit, { runVisible: true, gateVisible: true, primaryCount: 1 });
+    assert.deepEqual(cdp!.consoleErrors, []);
+  });
+
+  it('M3.1: drives mobile <imp-sheet> across all 5 focus= kinds + Controls/Window, swipe-right-to-snooze (24h) + Undo + reduced-motion, calm state, offline banner & bottom-bar clearance', async () => {
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view[data-mobile="true"] .fw-attention-row'))`);
+    await evalJs(cdp!, `window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'light' });`);
+
+    // 1. Sticky Band 0 header stays pinned at top during scroll without clipping scrollIntoView or trapping focus,
+    //    and --imp-reserve-bottom clearance keeps the last disclosure CTA unobstructed above the mobile tab bar.
+    const scrollAudit = await evalJs<{
+      stickyTop: number;
+      stickyOpaque: boolean;
+      lastBottomClear: boolean;
+      overflow: number;
+    }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      v.style.setProperty('--imp-reserve-bottom', '56px');
+      const sc = v.querySelector('.fw-scroll');
+      sc.scrollTop = sc.scrollHeight;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const b0 = v.querySelector('.fw-band0');
+      const b0r = b0.getBoundingClientRect();
+      const trendsBtn = v.querySelector('[data-band="trends"] .fw-fold-toggle');
+      const tr = trendsBtn.getBoundingClientRect();
+      const scRect = sc.getBoundingClientRect();
+      const bg = getComputedStyle(b0).backgroundColor;
+      sc.scrollTop = 0;
+      return {
+        stickyTop: Math.round(b0r.top - scRect.top),
+        stickyOpaque: Boolean(bg && bg !== 'transparent' && !bg.endsWith(', 0)')),
+        lastBottomClear: tr.bottom <= scRect.bottom - 56 + 1,
+        overflow: Math.max(0, sc.scrollWidth - sc.clientWidth),
+      };
+    `);
+    assert.equal(scrollAudit.stickyTop, 0, 'Band 0 remains pinned at top on scroll');
+    assert.equal(scrollAudit.stickyOpaque, true, 'sticky header has opaque surface token');
+    assert.equal(scrollAudit.lastBottomClear, true, 'bottom-bar reserve leaves final CTA completely unobstructed');
+    assert.equal(scrollAudit.overflow, 0);
+
+    // 2. Swipe-right-to-snooze (24h): sub-threshold, vertical scroll, & non-triage (one-way/parked) rows fire 0 mutations;
+    //    past-threshold swipe on a two-way triage row snoozes 24h, shows Undo toast, and reverts cleanly on Undo.
+    const dispatchSwipe = async (
+      rowSelector: string,
+      dx: number,
+      dy: number,
+    ): Promise<{ swiping: boolean; armed: boolean; reduced: boolean; transform: string; revealText: string }> => {
+      return await evalJs(cdp!, `
+        const row = document.querySelector(${JSON.stringify(rowSelector)});
+        const surf = row.querySelector('.fw-attention-surface');
+        const rev = row.querySelector('.fw-swipe-reveal-label');
+        const r = surf.getBoundingClientRect();
+        const x0 = Math.round(r.left + 40);
+        const y0 = Math.round(r.top + 22);
+        const fire = (type, x, y, target = surf) => {
+          target.dispatchEvent(new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            pointerId: 7,
+            pointerType: 'touch',
+            isPrimary: true,
+            button: 0,
+            buttons: type === 'pointerup' ? 0 : 1,
+            clientX: x,
+            clientY: y,
+          }));
+        };
+        fire('pointerdown', x0, y0);
+        const steps = 6;
+        for (let i = 1; i <= steps; i++) {
+          fire('pointermove', x0 + (${dx} * i) / steps, y0 + (${dy} * i) / steps, window);
+        }
+        const mid = {
+          swiping: row.dataset.swiping === 'true',
+          armed: row.dataset.swipeArmed === 'true',
+          reduced: row.dataset.swipeReduced === 'true',
+          transform: surf.style.transform,
+          revealText: rev?.textContent ?? '',
+        };
+        fire('pointerup', x0 + ${dx}, y0 + ${dy}, window);
+        return mid;
+      `);
+    };
+
+    const postsBeforeSwipe = sim.posts.length;
+    // (a) Non-triage (parked) card never swipes or triggers a control action.
+    const nonTriageMid = await dispatchSwipe('.fw-attention-row[data-kind="parked"]', 140, 0);
+    assert.equal(nonTriageMid.swiping, false, 'non-triage attention card never arms swipe-to-snooze');
+    assert.equal(sim.posts.length, postsBeforeSwipe);
+
+    // (b) Vertical drag on triage card yields cleanly to vertical scroll without arming.
+    const vertMid = await dispatchSwipe('.fw-attention-row[data-kind="triage"]', 12, 96);
+    assert.equal(vertMid.swiping, false, 'vertical scroll gesture never arms horizontal swipe');
+    assert.equal(sim.posts.length, postsBeforeSwipe);
+
+    // (c) Sub-threshold horizontal swipe (+50px < 88px threshold) snaps back with 0 mutations & 0 accidental sheet opens.
+    const shortMid = await dispatchSwipe('.fw-attention-row[data-kind="triage"]', 50, 2);
+    assert.equal(shortMid.swiping, true, 'sub-threshold swipe reveals Snooze 24h lane');
+    assert.equal(shortMid.armed, false, 'sub-threshold swipe does not arm commit');
+    assert.equal(sim.posts.length, postsBeforeSwipe, 'sub-threshold swipe fires zero triage mutations');
+    assert.equal(
+      await evalJs<boolean>(cdp!, `return Boolean(document.querySelector('imp-flywheel-view imp-sheet[open]'));`),
+      false,
+      'sub-threshold swipe does not open detail sheet',
+    );
+
+    // (d) Past-threshold right-swipe (+132px >= 88px after 10px touch slop) commits 24h defer + Undo toast + clean Undo revert.
+    const triageSelector = '.fw-attention-row[data-swipe-snooze="bind-g10"]';
+    const commitMid = await dispatchSwipe(triageSelector, 132, 2);
+    assert.equal(commitMid.armed, true, 'past-threshold swipe arms 24h snooze');
+    assert.equal(commitMid.revealText, 'Release to snooze 24h');
+    assert.ok(commitMid.transform.startsWith('translate3d('), 'standard motion translates foreground card smoothly');
+    await waitFor(cdp!, `!document.querySelector('.fw-attention-row[data-subject="binding:bind-g10"]')`);
+    for (let i = 0; i < 50 && sim.posts.length === postsBeforeSwipe; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const deferPost = sim.posts.at(-1)!;
+    assert.equal(deferPost.url, '/api/flywheel/triage/bind-g10');
+    assert.equal(deferPost.body['action'], 'defer');
+    assert.equal(deferPost.body['until_ms'], 1_700_000_000_000 + 24 * 3_600_000, 'mobile swipe snoozes exact 24h');
+    assert.equal(typeof deferPost.body['client_op_id'], 'string');
+
+    // Immediate Undo toast is visible and clicking Undo reverts the snooze cleanly.
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-toast[undo]'))`);
+    const toastInfo = await evalJs<{ text: string; undoClicked: boolean }>(cdp!, `
+      const t = [...document.querySelectorAll('imp-toast[undo]')].at(-1);
+      const txt = t?.textContent ?? '';
+      const undoBtn = t ? [...t.querySelectorAll('button')].find((b) => !b.hidden && /undo/i.test(b.textContent ?? '')) : null;
+      undoBtn?.click();
+      return { text: txt, undoClicked: Boolean(undoBtn) };
+    `);
+    assert.equal(toastInfo.undoClicked, true, 'Undo toast action rendered after swipe-to-snooze');
+    assert.match(toastInfo.text, /24 hours/i);
+    await waitFor(cdp!, `Boolean(document.querySelector('${triageSelector}'))`);
+    assert.equal(sim.posts.at(-1)?.body['action'], 'reopen', 'Undo cleanly reopens snoozed triage card');
+
+    // (e) prefers-reduced-motion: reduce suppresses translate3d & transition while preserving past-threshold 24h snooze + Undo.
+    await evalJs(cdp!, `for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();`);
+    await cdp!.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    const reducedMid = await dispatchSwipe(triageSelector, 132, 0);
+    assert.equal(reducedMid.armed, true);
+    assert.equal(reducedMid.reduced, true, 'reduced-motion flag applied during swipe');
+    assert.equal(reducedMid.transform, '', 'zero sliding translate3d under prefers-reduced-motion: reduce');
+    await waitFor(cdp!, `!document.querySelector('.fw-attention-row[data-subject="binding:bind-g10"]')`);
+    // Revert again via Undo so all 3 Needs You items are back for sheet walkthrough.
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-toast[undo]'))`);
+    await evalJs(cdp!, `
+      const t = [...document.querySelectorAll('imp-toast[undo]')].at(-1);
+      [...t.querySelectorAll('button')].find((b) => !b.hidden && /undo/i.test(b.textContent ?? '')).click();
+    `);
+    await waitFor(cdp!, `Boolean(document.querySelector('${triageSelector}'))`);
+    await evalJs(cdp!, `for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();`);
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+
+    // 3. All 5 canonical focus= kinds open in bottom <imp-sheet> (NEVER <imp-drawer>) on mobile,
+    //    sync URL focus=, pass 0px overflow & >=44px sheet touch targets, support 2-detent snap, and restore focus on close.
+    const assertMobileSheet = async (expectedFocus: string, expectedKind: string): Promise<void> => {
+      await waitFor(
+        cdp!,
+        `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open]')) && new URL(location.href).searchParams.get('focus') === '${expectedFocus}'`,
+      );
+      const st = await evalJs<{
+        drawerOpen: boolean;
+        kind: string;
+        overflow: number;
+        sheetOverflow: number;
+        undersized: string[];
+      }>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const sh = v.querySelector('imp-sheet[open]');
+        const body = sh.querySelector('.fw-drawer-body');
+        const undersized = [];
+        for (const c of sh.querySelectorAll('button, a[href], input, select')) {
+          const r = c.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (r.width < 43.5 || r.height < 43.5) {
+            undersized.push((c.className || c.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+        }
+        return {
+          drawerOpen: Boolean(v.querySelector('imp-drawer[open]')),
+          kind: sh.dataset.drawerKind ?? '',
+          overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          sheetOverflow: body ? Math.max(0, body.scrollWidth - body.clientWidth) : 0,
+          undersized,
+        };
+      `);
+      assert.equal(st.drawerOpen, false, `desktop <imp-drawer> never opens on mobile for ${expectedFocus}`);
+      assert.equal(st.kind, expectedKind);
+      assert.equal(st.overflow, 0, `0px overflow with ${expectedFocus} sheet open`);
+      assert.equal(st.sheetOverflow, 0, `0px sheet body overflow for ${expectedFocus}`);
+      assert.deepEqual(st.undersized, [], `every interactive control in ${expectedFocus} sheet >= 44x44px`);
+    };
+
+    // (3a) triage:<binding_id> sheet (Light screenshot) + two-detent expand via handle ArrowUp
+    // Trailing synthetic click right after swipe is suppressed once; a fresh tap opens the sheet.
+    await evalJs(cdp!, `
+      const r = document.querySelector('${triageSelector}');
+      r.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 9, pointerType: 'touch', isPrimary: true }));
+      window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 9, pointerType: 'touch', isPrimary: true }));
+      r.click();
+    `);
+    await assertMobileSheet('triage:bind-g10', 'triage');
+    const expandedVal = await evalJs<string>(cdp!, `
+      const h = document.querySelector('imp-flywheel-view imp-sheet[open] .imp-sheet-handle');
+      h.focus();
+      h.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      return h.getAttribute('aria-valuenow') ?? '';
+    `);
+    assert.equal(expandedVal, '92', 'bottom sheet expands from half (55%) to full (92%) detent');
+    await waitFor(
+      cdp!,
+      `(() => { const s = document.querySelector('imp-flywheel-view imp-sheet[open]'); return s?.dataset.state === 'open' && Math.abs(parseFloat(s.style.getPropertyValue('--_sheet-y') || '0')) < 2; })()`,
+    );
+    await saveShot(cdp!, 'flywheel_m3_1_390x844_sheet_triage_light');
+
+    // (3b) suite:<suite_id> sheet (Dark screenshot)
+    await evalJs(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+      document.querySelector('imp-flywheel-view imp-sheet[open] .imp-sheet-close').click();
+    `);
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]') && !new URL(location.href).searchParams.get('focus')`);
+    await evalJs(cdp!, `document.querySelector('.fw-suite-row[data-suite-id="arch-oss"] .fw-suite-title').click()`);
+    await assertMobileSheet('suite:arch-oss', 'suite');
+    await waitFor(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open]')?.dataset.state === 'open'`);
+    await saveShot(cdp!, 'flywheel_m3_1_390x844_sheet_suite_dark');
+
+    // Close via Escape and verify opener focus restoration to the suite trigger.
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]') && !new URL(location.href).searchParams.get('focus')`);
+    assert.equal(
+      await evalJs<boolean>(cdp!, `return Boolean(document.activeElement?.closest('.fw-suite-row[data-suite-id="arch-oss"]'));`),
+      true,
+      'closing mobile sheet restores focus to the suite opener',
+    );
+
+    // (3c) kpi:<id> sheet via direct tap on the 2-row (3+2) pipeline KPI card
+    await evalJs(cdp!, `document.querySelector('.fw-stage-btn[data-stage-select="queued"]').click()`);
+    await assertMobileSheet('kpi:queued', 'kpi');
+
+    // (3d) lane:<id> sheet
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open] .imp-sheet-close').click()`);
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+    await evalJs(cdp!, `document.querySelector('.fw-lane-pill[data-lane="submit"]').click()`);
+    await assertMobileSheet('lane:submit', 'lane');
+
+    // (3e) task:<task_id> sheet via cold URL deep-link at 375×812 + live responsive resize -> 1440×900 docked drawer -> 375×812 sheet
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&focus=task:task-6714` });
+    await assertMobileSheet('task:task-6714', 'task');
+
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await evalJs(cdp!, `window.dispatchEvent(new Event('resize'));`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open][pin="docked"]')) && !document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
+    await evalJs(cdp!, `window.dispatchEvent(new Event('resize'));`);
+    await assertMobileSheet('task:task-6714', 'task');
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+
+    // 4. Mobile Window pill & Controls sheet (with <imp-confirm-gate> safety preserved for breaker reset).
+    await evalJs(cdp!, `document.querySelector('button[data-action="mobile-window"]').click()`);
+    await waitFor(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open]')?.dataset.sheetAux === 'window'`);
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open] button[data-window="7d"]').click()`);
+    await waitFor(
+      cdp!,
+      `!document.querySelector('imp-flywheel-view imp-sheet[open]') && new URL(location.href).searchParams.get('window') === '7d' && document.querySelector('button[data-action="mobile-window"]')?.textContent?.trim() === '7d'`,
+    );
+
+    sim.breakerOpen = true;
+    await evalJs(cdp!, `document.querySelector('button[data-action="controls"]').click()`);
+    await waitFor(
+      cdp!,
+      `document.querySelector('imp-flywheel-view imp-sheet[open]')?.dataset.sheetAux === 'controls' && document.querySelector('imp-flywheel-view imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`,
+    );
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open] button[data-control-cmd="refresh"]').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-attention-row[data-kind="breaker"]'))`);
+    await evalJs(cdp!, `document.querySelector('button[data-action="controls"]').click()`);
+    await waitFor(
+      cdp!,
+      `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open][data-state="open"] button[data-control-cmd="reset_breaker"]'))`,
+    );
+    await trustedClick(cdp!, `return document.querySelector('imp-flywheel-view imp-sheet[open] button[data-control-cmd="reset_breaker"]');`);
+    await acceptConfirmGate(cdp!);
+    await waitFor(cdp!, `!document.querySelector('.fw-attention-row[data-kind="breaker"]')`);
+    assert.equal(sim.posts.at(-1)?.body['action'], 'reset_breaker');
+
+    // 5. Offline status strip on mobile preserves cached snapshot, disables write CTAs & provides >=44px Retry.
+    await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(false);`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip:not([hidden])'))`);
+    const offlineAudit = await evalJs<{ text: string; retryOk: boolean; acceptDisabled: boolean }>(cdp!, `
+      const strip = document.querySelector('.fw-status-strip');
+      const retry = strip.querySelector('button[data-action="status-retry"]');
+      const rr = retry.getBoundingClientRect();
+      const acc = document.querySelector('.fw-attention-row button[data-attention-action="accept"]');
+      return {
+        text: strip.textContent ?? '',
+        retryOk: rr.width >= 43.5 && rr.height >= 43.5,
+        acceptDisabled: Boolean(acc?.disabled),
+      };
+    `);
+    assert.match(offlineAudit.text, /Offline/i);
+    assert.equal(offlineAudit.retryOk, true);
+    assert.equal(offlineAudit.acceptDisabled, true);
+    await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(true);`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip[hidden]'))`);
+
+    // 6. Calm mobile state (needs_you == 0): Band 1 hidden, calm summary card shown, nav badge null.
+    sim = createSim('clear');
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-calm-card:not([hidden])'))`);
+    const calmAudit = await evalJs<{ band1Hidden: boolean; verdict: string; calm: string; overflow: number }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      return {
+        band1Hidden: Boolean(v.querySelector('[data-band="needs-you"]')?.hidden),
+        verdict: v.querySelector('.fw-verdict-headline')?.textContent?.trim() ?? '',
+        calm: v.querySelector('.fw-calm-text')?.textContent?.trim() ?? '',
+        overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+      };
+    `);
+    assert.equal(calmAudit.band1Hidden, true);
+    assert.equal(calmAudit.verdict, 'Healthy');
+    assert.match(calmAudit.calm, /^Nothing needs you · /);
+    assert.equal(calmAudit.overflow, 0);
+
+    assert.deepEqual(cdp!.consoleErrors, []);
+  });
+
+  it('M3.2 + M3.3: offline IDB cold reload (<=100ms), E_OFFLINE_ONE_WAY, two-way outbox + Undo toast + 409, sign-out IDB wipe, Zone B resume & glanceable redact_locked', async (t) => {
+    resetNet();
+    cdp!.consoleErrors.length = 0;
+    sim = createSim('needs_you');
+    sim.breakerOpen = true;
+    sim.autoEtag = true;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+
+    // 1. Uncached offline cold open -> <imp-state-card kind="offline"> + Retry, 0 fetches, no Live dot.
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/offline-harness?mode=offline&inst=cdp-empty` });
+    await waitFor(cdp!, `Boolean(window.__fwOff?.ready && document.querySelector('imp-flywheel-view imp-state-card[kind="offline"]'))`);
+    const emptyAudit = await evalJs<{ calls: number; live: string; hasRetry: boolean; title: string }>(cdp!, `
+      const sc = document.querySelector('imp-flywheel-view imp-state-card[kind="offline"]');
+      const chip = document.querySelector('imp-flywheel-view .fw-sync-chip');
+      const retry = sc?.querySelector('button') ?? sc?.shadowRoot?.querySelector('button');
+      return {
+        calls: window.__fwOff.calls.length,
+        live: chip?.dataset.live ?? '',
+        hasRetry: Boolean(retry && /retry/i.test(retry.textContent ?? '')),
+        title: sc?.getAttribute('title') ?? sc?.textContent ?? '',
+      };
+    `);
+    assert.equal(emptyAudit.calls, 0);
+    assert.equal(emptyAudit.live, 'false');
+    assert.equal(emptyAudit.hasRetry, true, 'empty offline state card must offer Retry');
+    assert.match(emptyAudit.title, /Offline/i);
+
+    // 2. Live mount populates real partitioned imp-ui-v2 IDB (dashboard + health + triage) & opens ?focus=triage:bind-g10.
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/offline-harness?mode=live&inst=cdp-m32&view=flywheel&focus=triage:bind-g10` });
+    await waitFor(cdp!, `Boolean(window.__fwOff?.ready && document.querySelector('imp-flywheel-view .fw-attention-row[data-kind="triage"]'))`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open]'))`);
+    await waitFor(cdp!, `window.__fwOff.readPageKeys().then((k) => k.length === 3)`);
+    const seededKeys = await evalJs<{ dbName: string; keys: string[] }>(cdp!, `
+      return { dbName: window.__fwOff.dbName, keys: await window.__fwOff.readPageKeys() };
+    `);
+    assert.equal(seededKeys.dbName, 'imp-ui-v2:cdp-m32:ph-cdp:default');
+    assert.deepEqual(seededKeys.keys, [
+      'snap:flywheel_dashboard',
+      'snap:flywheel_health',
+      'snap:flywheel_triage',
+    ]);
+
+    // 3. Full offline cold reload (new document, 0 in-memory cache, netBlocked=true) renders <= 100 ms.
+    const postsBeforeOffline = sim.posts.length;
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/offline-harness?mode=offline&inst=cdp-m32&view=flywheel` });
+    await waitFor(cdp!, `window.__fwOff?.ready && window.__fwOff.hydrateMs !== null`);
+    const coldAudit = await evalJs<{
+      hydrateMs: number;
+      calls: number;
+      stripText: string;
+      stripTone: string;
+      chipText: string;
+      chipLive: string;
+      chipTone: string;
+      dotTone: string;
+      disabledMap: Record<string, { disabled: boolean; reason: string }>;
+      snoozeDisabled: boolean;
+      rowCount: number;
+    }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const strip = v.querySelector('.fw-status-strip');
+      const chip = v.querySelector('.fw-sync-chip');
+      const dot = v.querySelector('.fw-verdict-dot');
+      const probe = (sel) => {
+        const b = v.querySelector(sel);
+        return b ? { disabled: Boolean(b.disabled), reason: b.dataset.offlineReason || b.title || '' } : { disabled: false, reason: 'MISSING' };
+      };
+      const snooze = v.querySelector('.fw-attention-row[data-kind="triage"] button[data-attention-action="defer"]');
+      return {
+        hydrateMs: window.__fwOff.hydrateMs,
+        calls: window.__fwOff.calls.length,
+        stripText: strip?.textContent?.trim() ?? '',
+        stripTone: strip?.dataset.tone ?? '',
+        chipText: chip?.textContent?.trim() ?? '',
+        chipLive: chip?.dataset.live ?? '',
+        chipTone: chip?.dataset.tone ?? '',
+        dotTone: dot?.dataset.tone ?? '',
+        disabledMap: {
+          accept: probe('.fw-attention-row[data-kind="triage"] button[data-attention-action="accept"]'),
+          unpark: probe('.fw-attention-row[data-kind="parked"] button[data-attention-action="unpark_task"]'),
+          resetBreaker: probe('.fw-attention-row[data-kind="breaker"] button[data-attention-action="reset_breaker"]'),
+          runHealth: probe('button[data-health-action="run-due"], button[data-health-action="run-all"]'),
+        },
+        snoozeDisabled: Boolean(snooze?.disabled),
+        rowCount: v.querySelectorAll('.fw-attention-row').length,
+      };
+    `);
+    t.diagnostic(`offline IDB cold-reload hydrateMs=${coldAudit.hydrateMs.toFixed(2)}ms`);
+    assert.ok(coldAudit.hydrateMs <= 100, `offline cold reload took ${coldAudit.hydrateMs.toFixed(1)}ms (> 100ms)`);
+    assert.equal(coldAudit.calls, 0, '0 network calls on offline cold reload');
+    assert.ok(coldAudit.rowCount >= 3, 'cached attention rows rendered (no blank pane)');
+    assert.match(coldAudit.stripText, /Offline · cached /);
+    assert.equal(coldAudit.stripTone, 'warn');
+    assert.match(coldAudit.chipText, /Offline · cached /);
+    assert.equal(coldAudit.chipLive, 'false');
+    assert.equal(coldAudit.chipTone, 'warn');
+    assert.notEqual(coldAudit.dotTone, 'ok');
+    for (const [name, info] of Object.entries(coldAudit.disabledMap)) {
+      assert.equal(info.disabled, true, `${name} must be disabled offline (got ${JSON.stringify(info)})`);
+      assert.equal(info.reason, 'Needs connection', `${name} must show Needs connection`);
+    }
+    assert.equal(coldAudit.snoozeDisabled, false, 'two-way Snooze stays enabled for offline queueing');
+
+    // 4. Programmatic E_OFFLINE_ONE_WAY gating across every one-way/online_only action (0 leaked POSTs).
+    const gateCodes = await evalJs<{ codes: Record<string, string>; noticeCode: string; calls: number }>(cdp!, `
+      const { ctrl, fwMod } = window.__fwOff;
+      const codes = {};
+      const grab = async (k, fn) => {
+        try { await fn(); codes[k] = 'ALLOWED'; }
+        catch (e) { codes[k] = e?.code || String(e); }
+      };
+      for (const action of fwMod.FLYWHEEL_ONLINE_ONLY_CONTROL_ACTIONS) {
+        await grab('control:' + action, () => ctrl.control({ action, task_id: 'task-6612', task_ids: ['task-6714'], lane: 'submit', suite_id: 'arch-old', dry_run: false, confirmed: true }));
+      }
+      await grab('triage:accept', () => ctrl.triage({ bindingId: 'bind-g10', action: 'accept', expectedRevision: 'rv-1' }));
+      await grab('triage:reject_external', () => ctrl.triage({ bindingId: 'bind-g10', action: 'reject', expectedRevision: 'rv-1', executor: 'github:pr' }));
+      await grab('health/run', () => ctrl.runHealth({ suiteId: 'arch-oss', force: true }));
+      await grab('sync_dag_edges', () => ctrl.previewDagSync(['task-6714']));
+      await grab('unbound_finding', () => ctrl.triageFinding({ kind: 'unbound', suiteId: 'arch-oss', fingerprints: ['fp-1'], action: 'defer' }));
+      const notice = document.querySelector('imp-flywheel-view [data-error-code]');
+      return { codes, noticeCode: notice?.dataset.errorCode ?? '', calls: window.__fwOff.calls.length };
+    `);
+    for (const [k, code] of Object.entries(gateCodes.codes)) {
+      assert.equal(code, 'E_OFFLINE_ONE_WAY', `${k} must reject with E_OFFLINE_ONE_WAY`);
+    }
+    assert.equal(gateCodes.noticeCode, 'E_OFFLINE_ONE_WAY');
+    assert.equal(gateCodes.calls, 0);
+    assert.equal(sim.posts.length, postsBeforeOffline);
+
+    // 4b. External triage Dismiss (inline + drawer) and direct accept conflict Confirm latest disable offline;
+    // failed/unknown outbox entries render in the outbox banner with Dismiss.
+    const extUi = await evalJs<{
+      inlineExtDisabled: boolean;
+      inlineExtReason: string;
+      drawerExtDisabled: boolean;
+      drawerExtReason: string;
+      directAcceptDisabled: boolean;
+      inlineLocalDisabled: boolean;
+      hasUnknownCard: boolean;
+      hasFailedCard: boolean;
+    }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      v.openDrawer({ kind: 'triage', id: 'bind-g10' });
+      v.setState({
+        triageDetail: {
+          bindingId: 'bind-g10',
+          loading: false,
+          error: null,
+          title: 'External PR',
+          body: null,
+          sourceName: 'github',
+          itemKind: 'pr',
+          fileScopes: [],
+          priority: 2,
+          revisionFingerprint: 'rv-1',
+          triageStatus: 'pending',
+          decisionReason: null,
+          deferredUntilMs: null,
+          executorName: 'github:pr',
+          externalExecutor: true,
+          taskId: null,
+          suiteId: 'arch-oss',
+        },
+        triageConflict: {
+          bindingId: 'bind-g10',
+          currentRevision: 'rv-2',
+          title: 'bind-g10',
+          retry: { bindingId: 'bind-g10', action: 'accept', expectedRevision: 'rv-1' },
+        },
+        queuedTriage: [
+          { clientOpId: 'op-u', bindingId: 'bind-u', action: 'defer', expectedRevision: 'r1', status: 'unknown', createdAt: 1 },
+          { clientOpId: 'op-f', bindingId: 'bind-f', action: 'reject', expectedRevision: 'r1', status: 'failed', errorMessage: 'mismatch', createdAt: 1 },
+        ],
+      });
+      const inBtn = v.querySelector('.fw-attention-row[data-kind="triage"] button[data-attention-action="reject"]');
+      const drBtn = v.querySelector('button[data-triage-action="reject"]');
+      const cfBtn = v.querySelector('button[data-attention-action="confirm-conflict"]');
+      const hasUnknownCard = Boolean(v.querySelector('[data-outbox-status="unknown"] button[data-outbox-action="dismiss"]'));
+      const hasFailedCard = Boolean(v.querySelector('[data-outbox-status="failed"] button[data-outbox-action="dismiss"]'));
+      const snap = {
+        inlineExtDisabled: Boolean(inBtn?.disabled),
+        inlineExtReason: inBtn?.dataset.offlineReason ?? '',
+        drawerExtDisabled: Boolean(drBtn?.disabled),
+        drawerExtReason: drBtn?.dataset.offlineReason ?? '',
+        directAcceptDisabled: Boolean(cfBtn?.disabled),
+        hasUnknownCard,
+        hasFailedCard,
+      };
+      v.setState({ triageDetail: null, triageConflict: null, queuedTriage: [] });
+      v.closeDrawer();
+      const inLocal = v.querySelector('.fw-attention-row[data-kind="triage"] button[data-attention-action="reject"]');
+      return { ...snap, inlineLocalDisabled: Boolean(inLocal?.disabled) };
+    `);
+    assert.equal(extUi.inlineExtDisabled, true, 'external inline Dismiss disabled offline');
+    assert.equal(extUi.inlineExtReason, 'Needs connection');
+    assert.equal(extUi.drawerExtDisabled, true, 'external drawer Dismiss disabled offline');
+    assert.equal(extUi.drawerExtReason, 'Needs connection');
+    assert.equal(extUi.directAcceptDisabled, true, 'direct accept conflict Confirm latest disabled offline');
+    assert.equal(extUi.inlineLocalDisabled, false, 'local inline Dismiss stays enabled offline');
+    assert.equal(extUi.hasUnknownCard, true, 'unknown outbox entry surfaced with Dismiss');
+    assert.equal(extUi.hasFailedCard, true, 'failed outbox entry surfaced with Dismiss');
+
+    // 5. Reconnecting banner + still fail-closed.
+    await evalJs(cdp!, `window.__fwOff.emitSync({ kind: 'status', state: 'reconnecting' });`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip[data-state="reconnecting"]:not([hidden])'))`);
+    const reconnText = await evalJs<string>(cdp!, `return document.querySelector('.fw-status-strip').textContent ?? '';`);
+    assert.match(reconnText, /Reconnecting/);
+    await evalJs(cdp!, `window.__fwOff.emitSync({ kind: 'status', state: 'offline' });`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip[data-state="offline"]:not([hidden])'))`);
+
+    // 6. Click two-way Snooze offline -> Queued offline chip + Undo toast -> click Undo cancels with 0 POSTs.
+    await evalJs(cdp!, `document.querySelector('.fw-attention-row[data-kind="triage"] button[data-attention-action="defer"]').click();`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-queued-chip')) && Boolean(document.querySelector('imp-toast[undo]'))`);
+    const toastAudit = await evalJs<{ chipText: string; toastText: string; queuedCount: number; undoClicked: boolean }>(cdp!, `
+      const chip = document.querySelector('.fw-queued-chip');
+      const toastEl = [...document.querySelectorAll('imp-toast[undo]')].at(-1);
+      const undoBtn = toastEl ? [...toastEl.querySelectorAll('button')].find((b) => !b.hidden && /undo/i.test(b.textContent ?? '')) : null;
+      const out = {
+        chipText: chip?.textContent?.trim() ?? '',
+        toastText: toastEl?.textContent?.trim() ?? '',
+        queuedCount: window.__fwOff.state.outbox.peek().filter((e) => e.status === 'queued').length,
+        undoClicked: Boolean(undoBtn),
+      };
+      undoBtn?.click();
+      return out;
+    `);
+    assert.equal(toastAudit.undoClicked, true, 'Undo button rendered on offline queued toast');
+    assert.match(toastAudit.chipText, /Queued offline/);
+    assert.match(toastAudit.toastText, /Queued offline/);
+    assert.equal(toastAudit.queuedCount, 1);
+    await waitFor(cdp!, `!document.querySelector('.fw-queued-chip') && window.__fwOff.state.outbox.peek().length === 0`);
+    assert.equal(sim.posts.length, postsBeforeOffline);
+
+    // 7. Queue defer (will 409) + reopen (will succeed), reconnect, inspect Needs review card & Confirm latest.
+    await evalJs(cdp!, `
+      await window.__fwOff.ctrl.triage({ bindingId: 'bind-g10', action: 'defer', expectedRevision: 'rv-1', untilMs: 1700086400000 });
+      await window.__fwOff.ctrl.triage({ bindingId: 'bind-g10', action: 'defer', expectedRevision: 'rv-1', untilMs: 1700086400000 });
+      await window.__fwOff.ctrl.triage({ bindingId: 'bind-snoozed', action: 'reopen', expectedRevision: 'rv-2' });
+    `);
+    assert.equal(sim.posts.length, postsBeforeOffline, '0 live POSTs before reconnect');
+    const qLen = await evalJs<number>(cdp!, `return window.__fwOff.state.outbox.peek().length;`);
+    assert.equal(qLen, 2, 'duplicate offline defer dedupes to 1 entry');
+
+    sim.bindings.find((b) => b.binding_id === 'bind-g10')!.rev = 'rv-99';
+    await evalJs(cdp!, `
+      window.__fwOff.netBlocked = false;
+      window.__fwOff.emitSync({ kind: 'hello', storeId: 'default', headSeq: 2 });
+      window.__fwOff.emitSync({ kind: 'status', state: 'live' });
+    `);
+    await waitFor(
+      cdp!,
+      `Boolean(document.querySelector('button[data-attention-action="confirm-conflict"]')) && Boolean(document.querySelector('button[data-attention-action="dismiss-conflict"]')) && window.__fwOff.state.outbox.peek().every((e) => e.action?.payload?.binding_id !== 'bind-snoozed' || e.status === 'acked')`,
+    );
+    assert.equal(sim.bindings.find((b) => b.binding_id === 'bind-snoozed')!.status, 'pending');
+    assert.equal(sim.bindings.find((b) => b.binding_id === 'bind-g10')!.status, 'pending', '409 must not overwrite server state');
+    // Click the inline row Confirm latest (not the banner button) and confirm the outbox conflict is resolved, not orphaned.
+    await evalJs(cdp!, `document.querySelector('button[data-attention-action="confirm-conflict"]').click();`);
+    await waitFor(cdp!, `!document.querySelector('[data-outbox-conflict], button[data-conflict-action="apply-latest"], button[data-attention-action="confirm-conflict"]') && window.__fwOff.state.outbox.peek().every((e) => e.status === 'acked') && window.__fwOff.state.sync.peek().conflictCount === 0`);
+    assert.equal(sim.bindings.find((b) => b.binding_id === 'bind-g10')!.status, 'deferred');
+
+    // 8. > 5m stale snapshot banner when live.
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view').setState({ fetchedAtMs: Date.now() - 360_000, revalidating: false });`);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-status-strip[data-state="stale"][data-tone="warn"]:not([hidden])'))`);
+
+    // 9. Zone B ImpHost.lifecycle.onResume burst -> 1 coalesced If-None-Match dashboard + health 304.
+    await new Promise((r) => setTimeout(r, 300));
+    const getsBeforeResume = sim.gets.length;
+    await evalJs(cdp!, `
+      window.__fwOff.emitResume(8000);
+      window.__fwOff.emitResume(8000);
+      window.__fwOff.emitResume(8000);
+    `);
+    await new Promise((r) => setTimeout(r, 150));
+    const resumeGets = sim.gets.slice(getsBeforeResume);
+    assert.equal(resumeGets.length, 2, `expected 2 coalesced resume GETs, got ${JSON.stringify(resumeGets)}`);
+    assert.ok(resumeGets.every((g) => g.ifNoneMatch !== null && g.status === 304), `expected 304 ETag hits: ${JSON.stringify(resumeGets)}`);
+
+    // 10. Sign-out IDB wipe removes snapshots & queued outbox entries from real imp-ui-v2 IDB.
+    await evalJs(cdp!, `
+      window.__fwOff.netBlocked = true;
+      window.__fwOff.emitSync({ kind: 'status', state: 'offline' });
+    `);
+    await waitFor(cdp!, `window.__fwOff.ctrl.getConnectionState() === 'offline'`);
+    const beforePurge = await evalJs<{ pages: number; outbox: number }>(cdp!, `
+      await window.__fwOff.ctrl.triage({ bindingId: 'bind-snoozed', action: 'reject', expectedRevision: 'rv-3' });
+      const st = await window.__fwOff.storage.stats();
+      return { pages: st.pages.count, outbox: st.outbox.count };
+    `);
+    assert.ok(beforePurge.pages >= 2, `expected cached pages before purge, got ${JSON.stringify(beforePurge)}`);
+    assert.ok(beforePurge.outbox >= 1, `expected queued outbox before purge, got ${JSON.stringify(beforePurge)}`);
+    const afterPurge = await evalJs<{ hasDb: boolean; outboxMem: number; hasOfflineCard: boolean }>(cdp!, `
+      await window.__fwOff.ctrl.purgeOffline({ wipeState: true });
+      const dbs = await indexedDB.databases();
+      return {
+        hasDb: dbs.some((d) => d.name === window.__fwOff.dbName),
+        outboxMem: window.__fwOff.state.outbox.peek().length,
+        hasOfflineCard: Boolean(document.querySelector('imp-flywheel-view imp-state-card[kind="offline"]')),
+      };
+    `);
+    assert.equal(afterPurge.hasDb, false, 'imp-ui-v2 DB must be wiped on sign-out');
+    assert.equal(afterPurge.outboxMem, 0);
+    assert.equal(afterPurge.hasOfflineCard, true);
+
+    // Cold reload after sign-out shows empty offline card (0 resurrected snapshots/outbox).
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/offline-harness?mode=offline&inst=cdp-m32` });
+    await waitFor(cdp!, `Boolean(window.__fwOff?.ready && document.querySelector('imp-flywheel-view imp-state-card[kind="offline"]'))`);
+    const postReloadStats = await evalJs<{ pages: number; outbox: number }>(cdp!, `
+      const st = await window.__fwOff.storage.stats();
+      return { pages: st.pages.count, outbox: st.outbox.count };
+    `);
+    assert.deepEqual(postReloadStats, { pages: 0, outbox: 0 });
+
+    // 11. M3.3: <imp-flywheel-glance> sm/md × inline/glance × unlocked/locked + XSS + deep-link + asset fetch at 375×812.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 2, mobile: true });
+    const glanceAudit = await evalJs<{
+      specId: string;
+      specStatus: number;
+      lockedLeaks: string[];
+      lockedRedactedCount: number;
+      smItemCount: number;
+      offlineDotTone: string;
+      offlineStatusText: string;
+      xssTriggered: boolean;
+      injectedTags: number;
+      clickedUrl: string;
+      overflowLight: number;
+      overflowDark: number;
+    }>(cdp!, `
+      const { fwMod, themeMod } = window.__fwOff;
+      const specResp = await fetch('/plugin-assets/flywheel/0123456789abcdef/ui/glance.view.json');
+      const specJson = await specResp.json();
+      const dashResp = await fetch('/api/flywheel/dashboard?window=24h');
+      const dash = await dashResp.json();
+      const secretTitle = 'SECRET_TITLE_XYZ <img src=x onerror="window.__xss=1">';
+      dash.verdict = { state: 'needs_you', severity: 'blocking', needs_you_count: 1, blocking_count: 1, auto_fixing_count: 0, headline: 'Blocked on SECRET_TITLE_XYZ' };
+      dash.attention_items = [{
+        subject: 'task-secret-42',
+        kind: 'parked',
+        severity: 'blocking',
+        priority: 0,
+        title: secretTitle,
+        detail: 'SECRET_DETAIL_ABC',
+        blocks_count: 2,
+        age_ms: 5000,
+        primary_action: 'unpark',
+        task_id: 'task-secret-42',
+      }];
+
+      document.getElementById('app').hidden = true;
+      const stage = document.getElementById('glance-stage');
+      stage.hidden = false;
+      stage.replaceChildren();
+      let clickedUrl = '';
+      const addCard = (id, data, opts) => {
+        const el = document.createElement('imp-flywheel-glance');
+        el.id = id;
+        stage.append(el);
+        el.setSummary(fwMod.projectFlywheelGlanceSummary(data, opts), {
+          nowMs: 1700000120000,
+          onNavigate: (u) => { clickedUrl = u; },
+        });
+        return el;
+      };
+      const smLocked = addCard('sm-locked', dash, { displayMode: 'glance', sizeSlot: 'sm', locked: true, connection: 'offline', cachedAtMs: 1700000000000 });
+      const mdLocked = addCard('md-locked', dash, { displayMode: 'glance', sizeSlot: 'md', locked: true, connection: 'offline', cachedAtMs: 1700000000000 });
+      const mdOpen = addCard('md-open', dash, { displayMode: 'inline', sizeSlot: 'md', locked: false, connection: 'live' });
+      const healthyDash = { ...dash, verdict: { state: 'healthy', severity: 'ok', needs_you_count: 0, blocking_count: 0, auto_fixing_count: 0, headline: 'All clear' }, attention_items: [] };
+      const smHealthyOff = addCard('sm-healthy-off', healthyDash, { displayMode: 'glance', sizeSlot: 'sm', locked: false, connection: 'offline', cachedAtMs: 1700000000000 });
+
+      const lockedHtml = smLocked.outerHTML + mdLocked.outerHTML;
+      const lockedLeaks = ['SECRET_TITLE_XYZ', 'SECRET_DETAIL_ABC', 'task-secret-42', 'onerror'].filter((s) => lockedHtml.includes(s));
+      mdOpen.querySelector('a.fw-glance-item-title')?.click();
+
+      themeMod.setTheme?.('light');
+      const overflowLight = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      themeMod.setTheme?.('dark');
+      const overflowDark = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+
+      return {
+        specId: specJson.id,
+        specStatus: specResp.status,
+        lockedLeaks,
+        lockedRedactedCount: mdLocked.querySelectorAll('[data-privacy="redact_locked"][data-redacted="true"]').length,
+        smItemCount: smLocked.querySelectorAll('.fw-glance-item').length,
+        offlineDotTone: smHealthyOff.querySelector('.fw-verdict-dot')?.dataset.tone ?? '',
+        offlineStatusText: smHealthyOff.querySelector('.fw-glance-status')?.textContent?.trim() ?? '',
+        xssTriggered: Boolean(window.__xss),
+        injectedTags: stage.querySelectorAll('img, script').length,
+        clickedUrl,
+        overflowLight,
+        overflowDark,
+      };
+    `);
+    assert.equal(glanceAudit.specStatus, 200);
+    assert.equal(glanceAudit.specId, 'flywheel-dashboard-glance');
+    assert.deepEqual(glanceAudit.lockedLeaks, []);
+    assert.equal(glanceAudit.lockedRedactedCount, 1);
+    assert.equal(glanceAudit.smItemCount, 0);
+    assert.equal(glanceAudit.offlineDotTone, 'neutral');
+    assert.equal(glanceAudit.offlineStatusText, 'Offline · cached 2m ago');
+    assert.equal(glanceAudit.xssTriggered, false);
+    assert.equal(glanceAudit.injectedTags, 0);
+    assert.equal(glanceAudit.clickedUrl, '/?view=flywheel&focus=task%3Atask-secret-42');
+    assert.equal(glanceAudit.overflowLight, 0);
+    assert.equal(glanceAudit.overflowDark, 0);
+
+    const pageErrs = await evalJs<string[]>(cdp!, `return window.__fwErrs;`);
+    assert.deepEqual(pageErrs, []);
+    const isExpected409 = (msg: string) =>
+      msg.includes('"source":"network"') &&
+      msg.includes('409 (Conflict)') &&
+      msg.includes('/api/flywheel/triage/bind-g10');
+    assert.equal(cdp!.consoleErrors.filter(isExpected409).length, 1, 'expected exactly 1 intentional 409 network log');
+    assert.deepEqual(cdp!.consoleErrors.filter((m) => !isExpected409(m)), []);
+    cdp!.consoleErrors.length = 0;
+  });
+
+  it('delivers frame-0 peekPage zero-flash SWR, 120ms quiet cold skeleton, filtered-only Clear filter, 0 dup GETs & CLS <= 0.01 at 1440/443/375', async () => {
+    const readFwCls = async () =>
+      evalJs<{ cls: number; rawCls: number; overflow: number; scrollOverflow: number; sources: string[] }>(cdp!, `
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const entries = (window.__fwShifts || []).filter((e) => e.sources.some((s) => s.inFw));
+        const cls = entries.filter((e) => !e.hadRecentInput).reduce((a, e) => a + e.value, 0);
+        const rawCls = entries.reduce((a, e) => a + e.value, 0);
+        const sc = document.querySelector('imp-flywheel-view .fw-scroll');
+        return {
+          cls: Number(cls.toFixed(5)),
+          rawCls: Number(rawCls.toFixed(5)),
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          scrollOverflow: sc ? sc.scrollWidth - sc.clientWidth : 0,
+          sources: entries.flatMap((e) => e.sources.filter((s) => s.inFw).map((s) => s.label + ':' + e.value.toFixed(5))),
+        };
+      `);
+
+    const receipts: Record<string, unknown> = {};
+    cdp!.consoleErrors.length = 0;
+
+    // 1. Cold uncached 0-120ms quiet -> delayed skeleton -> hydrated content, plus 0 dup GETs on boot.
+    resetNet();
+    sim = createSim('needs_you');
+    dashDelayMs = 260;
+    healthDelayMs = 260;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view'))`);
+    const quietSnap = await evalJs<{ loadState: string; skels: number; cards: number; clearBtns: number }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      return {
+        loadState: v.dataset.loadState ?? '',
+        skels: v.querySelectorAll('imp-skeleton').length,
+        cards: v.querySelectorAll('imp-state-card').length,
+        clearBtns: v.querySelectorAll('[data-action="clear-filter"]').length,
+      };
+    `);
+    assert.deepEqual(quietSnap, { loadState: 'quiet', skels: 0, cards: 0, clearBtns: 0 }, 'cold 0-120ms window stays quiet with zero skeleton/empty/Clear filter');
+    await waitFor(cdp!, `document.querySelector('imp-flywheel-view')?.dataset.loadState === 'skeleton'`, 1_000);
+    const skelSnap = await evalJs<{ skels: number; cards: number; clearBtns: number }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      return {
+        skels: v.querySelectorAll('imp-skeleton').length,
+        cards: v.querySelectorAll('imp-state-card').length,
+        clearBtns: v.querySelectorAll('[data-action="clear-filter"]').length,
+      };
+    `);
+    assert.ok(skelSnap.skels > 0, 'delayed skeleton renders after 120ms');
+    assert.equal(skelSnap.cards, 0, 'never flashes empty state card during cold load');
+    assert.equal(skelSnap.clearBtns, 0);
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-suite-row').length === 5`);
+    const coldDashGets = fwGets.filter((g) => g.url.startsWith('/api/flywheel/dashboard')).length;
+    const coldHealthGets = fwGets.filter((g) => g.url.startsWith('/api/flywheel/health')).length;
+    assert.equal(coldDashGets, 1, '0 duplicate dashboard GETs on cold boot');
+    assert.equal(coldHealthGets, 1, '0 duplicate health GETs on cold boot');
+
+    // 2. Warm frame-0 peekPage SWR (0 flashes, ETag/304, 0 dup GETs) + staggered cold CLS + SWR/banner/offline CLS across 1440/443/375.
+    for (const [w, h, mobile] of [
+      [1440, 900, false],
+      [443, 862, true],
+      [375, 812, true],
+    ] as const) {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+
+      // 2a. Staggered cold mount (dashboard fast, health +180ms with retired suite disclosure) in clear & needs_you.
+      const coldClsByMode: Record<string, number> = {};
+      for (const mode of ['clear', 'needs_you'] as const) {
+        resetNet();
+        sim = createSim(mode);
+        dashDelayMs = 20;
+        healthDelayMs = 180;
+        await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+        const expectedSuites = mobile ? (mode === 'clear' ? 0 : 3) : 5;
+        const expectedPassing = mobile
+          ? (mode === 'clear' ? 'All 5 suites passing' : 'Passing suites (2)')
+          : '';
+        await waitFor(
+          cdp!,
+          `(() => {
+            const v = document.querySelector('imp-flywheel-view');
+            if (!v || v.querySelectorAll('.fw-suite-row').length !== ${expectedSuites}) return false;
+            const pb = v.querySelector('[data-health-action="toggle-passing"]');
+            const pt = pb && !pb.hidden && !pb.parentElement?.hidden ? (pb.textContent?.trim() ?? '') : '';
+            return pt === ${JSON.stringify(expectedPassing)};
+          })()`,
+        );
+        await new Promise((r) => setTimeout(r, 80));
+        const m = await readFwCls();
+        assert.ok(m.rawCls <= 0.01, `cold ${mode} CLS <= 0.01 at ${w}x${h}, got ${m.rawCls} (${m.sources.join(', ')})`);
+        assert.equal(m.overflow, 0, `0px doc overflow at ${w}x${h} ${mode}`);
+        assert.equal(m.scrollOverflow, 0, `0px scroll overflow at ${w}x${h} ${mode}`);
+        coldClsByMode[mode] = m.rawCls;
+      }
+
+      // 2b. Warm peekPage open from /?view=tasks -> frame-0 paint, 0 flashes, ETag/304, 0 dup GETs, then fresh SWR + notice/healthError/offline.
+      resetNet();
+      sim = createSim('needs_you');
+      dashEtag = '"fw-d-1"';
+      healthEtag = '"fw-h-1"';
+      dashDelayMs = 180;
+      healthDelayMs = 180;
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=tasks` });
+      await waitFor(cdp!, `Boolean(window.__fwCdp?.mounted?.params?.peek?.().view === 'tasks' && window.__fwCdp?.mounted?.offlineCache && customElements.get('imp-flywheel-view') && !document.querySelector('imp-flywheel-view') && document.querySelector('[data-chrome-id="flywheel"], [aria-label^="Flywheel"]'))`);
+
+      const seedDash = buildDashboard(sim, '24h', 'all', 'all');
+      const seedHealth = buildHealth(sim);
+      await evalJs(cdp!, `
+        const oc = window.__fwCdp.mounted.offlineCache;
+        const part = oc.partition;
+        const tz = -new Date().getTimezoneOffset();
+        const url = '/api/flywheel/dashboard?window=24h&tz_offset_min=' + tz;
+        const now = Date.now();
+        await oc.putPage({
+          key: 'snap:flywheel_dashboard',
+          scopeKey: 'snap',
+          kind: 'snap',
+          payload: {
+            v: 1,
+            instanceId: part.instanceId,
+            principalHash: part.principalHash,
+            storeId: part.storeId,
+            entries: { [url]: { etag: '"fw-d-1"', fetchedAtMs: now, data: ${JSON.stringify(seedDash)} } },
+          },
+        });
+        await oc.putPage({
+          key: 'snap:flywheel_health',
+          scopeKey: 'snap',
+          kind: 'snap',
+          payload: {
+            v: 1,
+            instanceId: part.instanceId,
+            principalHash: part.principalHash,
+            storeId: part.storeId,
+            etag: '"fw-h-1"',
+            fetchedAtMs: now,
+            data: ${JSON.stringify(seedHealth)},
+          },
+        });
+      `);
+      fwGets = [];
+      const warmOpen = await evalJs<{
+        frame0LoadState: string;
+        frame0Suites: number;
+        frame0Passing: string;
+        frame0Attention: number;
+        frame0Skels: number;
+        frame0Cards: number;
+        flashes: number;
+        syncText: string;
+      }>(cdp!, `
+        window.__fwShifts.length = 0;
+        let flashes = 0;
+        const scan = () => {
+          const v = document.querySelector('imp-flywheel-view');
+          if (!v) return;
+          if (v.querySelector('imp-skeleton, imp-state-card') || v.dataset.loadState !== 'content') flashes += 1;
+        };
+        const mo = new MutationObserver(scan);
+        mo.observe(document.getElementById('app'), { childList: true, subtree: true, attributes: true, attributeFilter: ['data-load-state'] });
+        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });
+        await new Promise((r) => requestAnimationFrame(r));
+        const v = document.querySelector('imp-flywheel-view');
+        const pb = v?.querySelector('[data-health-action="toggle-passing"]');
+        const frame0 = {
+          frame0LoadState: v?.dataset.loadState ?? '',
+          frame0Suites: v?.querySelectorAll('.fw-suite-row').length ?? 0,
+          frame0Passing: pb && !pb.hidden && !pb.parentElement?.hidden ? (pb.textContent?.trim() ?? '') : '',
+          frame0Attention: v?.querySelectorAll('.fw-attention-row').length ?? 0,
+          frame0Skels: v?.querySelectorAll('imp-skeleton').length ?? 0,
+          frame0Cards: v?.querySelectorAll('imp-state-card').length ?? 0,
+        };
+        // Rapid tab toggle while revalidation is in flight must not emit duplicate GETs or flash.
+        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'tasks' });
+        await window.__fwCdp.mounted.dispatcher.dispatch('workbench.navigate', { view: 'flywheel' });
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && v?.querySelector('.fw-sync-chip')?.textContent !== 'Live') {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        mo.disconnect();
+        return { ...frame0, flashes, syncText: v?.querySelector('.fw-sync-chip')?.textContent ?? '' };
+      `);
+      assert.equal(warmOpen.frame0LoadState, 'content', `frame-0 content at ${w}x${h}`);
+      assert.equal(warmOpen.frame0Suites, mobile ? 3 : 5, `frame-0 health suites at ${w}x${h}`);
+      assert.equal(warmOpen.frame0Passing, mobile ? 'Passing suites (2)' : '', `frame-0 folded passing suites at ${w}x${h}`);
+      assert.equal(warmOpen.frame0Attention, 3, `frame-0 attention rows at ${w}x${h}`);
+      assert.equal(warmOpen.frame0Skels, 0);
+      assert.equal(warmOpen.frame0Cards, 0);
+      assert.equal(warmOpen.flashes, 0, `0 warm flashes at ${w}x${h}`);
+      assert.equal(warmOpen.syncText, 'Live');
+
+      const warmDash = fwGets.filter((g) => g.url.startsWith('/api/flywheel/dashboard'));
+      const warmHealth = fwGets.filter((g) => g.url.startsWith('/api/flywheel/health'));
+      assert.equal(warmDash.length, 1, `0 dup dashboard GETs on warm open at ${w}x${h}`);
+      assert.equal(warmHealth.length, 1, `0 dup health GETs on warm open at ${w}x${h}`);
+      assert.equal(warmDash[0]!.inm, '"fw-d-1"');
+      assert.equal(warmDash[0]!.status, 304);
+      assert.equal(warmHealth[0]!.inm, '"fw-h-1"');
+      assert.equal(warmHealth[0]!.status, 304);
+      const warmCls = await readFwCls();
+      assert.ok(warmCls.rawCls <= 0.01, `warm open CLS <= 0.01 at ${w}x${h}, got ${warmCls.rawCls} (${warmCls.sources.join(', ')})`);
+
+      // 2c. Cached-to-fresh SWR reconciliation + banner/healthError/offline arrival & dismiss.
+      dashEtag = '"fw-d-2"';
+      dashRevOverride = 519;
+      dashDelayMs = 20;
+      healthDelayMs = 20;
+      const expectedRev = mobile ? '@519' : 'Live @519';
+      const updateState = await evalJs<{
+        revText: string;
+        statusShown: boolean;
+        statusDismissOk: boolean;
+        statusHiddenAfterDismiss: boolean;
+      }>(cdp!, `
+        window.__fwShifts.length = 0;
+        const v = document.querySelector('imp-flywheel-view');
+        v.querySelector('[data-action="refresh"]').click();
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && v.querySelector('.fw-rev-pill')?.textContent !== ${JSON.stringify(expectedRev)}) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        const revText = v.querySelector('.fw-rev-pill')?.textContent ?? '';
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        v.setState({ error: 'Transient 503', healthError: 'Health probe timeout' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        v.setState({ offline: true, fetchedAtMs: Date.now() - 120000 });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const strip = v.querySelector('.fw-status-strip');
+        const statusShown = Boolean(strip && !strip.hidden);
+        const sDismiss = v.querySelector('[data-action="dismiss-status"]');
+        const sdr = sDismiss?.getBoundingClientRect();
+        const statusDismissOk = Boolean(sdr && sdr.width >= 43.5 && sdr.height >= 43.5);
+        sDismiss?.click();
+        const statusHiddenAfterDismiss = Boolean(strip?.hidden);
+        v.querySelector('[data-action="dismiss-notice"]')?.click();
+        v.querySelector('[data-health-action="dismiss-error"]')?.click();
+        v.setState({ error: null, healthError: null, offline: false, fetchedAtMs: Date.now() });
+        return { revText, statusShown, statusDismissOk, statusHiddenAfterDismiss };
+      `);
+      assert.equal(updateState.revText, expectedRev, `SWR refreshed rev pill at ${w}x${h}`);
+      if (mobile) {
+        assert.equal(updateState.statusShown, true, `mobile offline status strip shown at ${w}x${h}`);
+        assert.equal(updateState.statusDismissOk, true, `mobile status dismiss >= 44x44px at ${w}x${h}`);
+        assert.equal(updateState.statusHiddenAfterDismiss, true, `mobile status strip dismissible at ${w}x${h}`);
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      const updateCls = await readFwCls();
+      assert.ok(updateCls.rawCls <= 0.01, `SWR/banner/offline CLS <= 0.01 at ${w}x${h}, got ${updateCls.rawCls} (${updateCls.sources.join(', ')})`);
+      assert.equal(updateCls.overflow, 0);
+      assert.equal(updateCls.scrollOverflow, 0);
+
+      receipts[`${w}x${h}`] = {
+        coldClearCls: coldClsByMode['clear'],
+        coldNeedsCls: coldClsByMode['needs_you'],
+        warmCls: warmCls.rawCls,
+        updateCls: updateCls.rawCls,
+        warmFlashes: warmOpen.flashes,
+        warmDashGets: warmDash.length,
+        warmHealthGets: warmHealth.length,
+        overflow: updateCls.overflow,
+      };
+    }
+
+    // 3. 4-way empty states: Clear filter gated strictly on active non-empty filter (items, health, root) + signOut wipe.
+    resetNet();
+    sim = createSim('clear');
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `document.querySelectorAll('imp-flywheel-view .fw-suite-row').length === 5`);
+
+    const emptyAudit = await evalJs<Record<string, unknown>>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const inspect = (sel) => {
+        const sc = v.querySelector(sel + ' imp-state-card');
+        return {
+          kind: sc?.dataset.kind ?? null,
+          filtered: sc?.dataset.filtered ?? null,
+          clearBtn: Boolean(sc?.querySelector('[data-action="clear-filter"]')),
+        };
+      };
+      // Items: unfiltered empty tab (Needs Action has 0 items in clear scenario).
+      v.querySelector('[data-action="toggle-items"]').click();
+      v.querySelector('[data-items-tab="action"]').click();
+      const itemsUnfiltered = inspect('[data-band="items"]');
+      // Items: filtered empty (stageFilter = approved has 0 items).
+      v.querySelector('[data-stage-select="approved"]').click();
+      const itemsFiltered = inspect('[data-band="items"]');
+      v.querySelector('[data-band="items"] [data-action="clear-filter"]').click();
+      const itemsAfterClear = v.querySelectorAll('[data-band="items"] .fw-item-row').length;
+
+      // Health: filtered empty (Needs Triage has 0 suites in clear scenario).
+      v.querySelector('[data-health-filter="needs_triage"]').click();
+      const healthFiltered = inspect('[data-band="health"]');
+      v.querySelector('[data-health-action="clear-filter"]').click();
+      const healthAfterClear = v.querySelectorAll('.fw-suite-row').length;
+      // Health: unfiltered empty (enabled: true, 0 suites).
+      v.setState({ health: { enabled: true, now_ms: Date.now(), ratchet_warn_pct: 80, open_triage_count: 0, suites: [] } });
+      const healthUnfiltered = inspect('[data-band="health"]');
+
+      // Root: unfiltered empty vs filtered empty, plus stale DOM rows purged.
+      v.setState({ data: null, loading: false, loadingVisible: false, error: null, executor: 'all', source: 'all', stageFilter: null });
+      const rootUnfiltered = inspect('.fw-state-wrap');
+      const staleRowsAfterNull = v.querySelectorAll('.fw-item-row, .fw-suite-row, .fw-attention-row').length;
+      v.setState({ executor: 'swarm' });
+      const rootFiltered = inspect('.fw-state-wrap');
+
+      // Sign-out wipes offlineCache L1 snapshot.
+      const oc = window.__fwCdp.mounted.offlineCache;
+      await window.__fwCdp.mounted.signOut({ navigate: false });
+      const peekAfterSignOut = oc.peekPage('snap:flywheel_dashboard');
+
+      return {
+        itemsUnfiltered,
+        itemsFiltered,
+        itemsAfterClear,
+        healthFiltered,
+        healthAfterClear,
+        healthUnfiltered,
+        rootUnfiltered,
+        staleRowsAfterNull,
+        rootFiltered,
+        peekAfterSignOut,
+      };
+    `);
+    assert.deepEqual(emptyAudit['itemsUnfiltered'], { kind: 'empty', filtered: 'false', clearBtn: false });
+    assert.deepEqual(emptyAudit['itemsFiltered'], { kind: 'empty', filtered: 'true', clearBtn: true });
+    assert.equal(emptyAudit['itemsAfterClear'], 1);
+    assert.deepEqual(emptyAudit['healthFiltered'], { kind: 'empty', filtered: 'true', clearBtn: true });
+    assert.equal(emptyAudit['healthAfterClear'], 5);
+    assert.deepEqual(emptyAudit['healthUnfiltered'], { kind: 'empty', filtered: 'false', clearBtn: false });
+    assert.deepEqual(emptyAudit['rootUnfiltered'], { kind: 'empty', filtered: 'false', clearBtn: false });
+    assert.equal(emptyAudit['staleRowsAfterNull'], 0);
+    assert.deepEqual(emptyAudit['rootFiltered'], { kind: 'empty', filtered: 'true', clearBtn: true });
+    assert.equal(emptyAudit['peekAfterSignOut'], null);
+
+    console.log('S4A_CDP_RECEIPTS', JSON.stringify(receipts));
+    assert.deepEqual(cdp!.consoleErrors, []);
+    resetNet();
+  });
+
+  it('groups Operator Controls with live status, descriptions, focus stability, a11y & 0px overflow on mobile sheet and desktop popover', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+
+    // 1. Mobile 443x862 (dark): open Controls sheet, verify grouping,
+    //    0.92 detent, sheet mounted outside .fw-scroll, initial focus, touch targets, >=8px gaps & contrast.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view[data-mobile="true"] .fw-attention-row'))`);
+    await evalJs(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+      const sc = document.querySelector('imp-flywheel-view .fw-scroll');
+      if (sc) sc.scrollTop = 60;
+      document.querySelector('button[data-action="controls"]').click();
+    `);
+    await waitFor(
+      cdp!,
+      `(() => { const s = document.querySelector('imp-flywheel-view imp-sheet[open][data-sheet-aux="controls"]'); return s?.dataset.state === 'open'; })()`,
+    );
+    await new Promise((r) => setTimeout(r, 260));
+    await saveShot(cdp!, 'flywheel_controls_443x862_dark');
+
+    const auditControls = async (rootSel: string, mobile: boolean) =>
+      evalJs<{
+        groups: string[];
+        stages: string[];
+        flatMenuCount: number;
+        detent: string;
+        sheetDirectChild: boolean;
+        triggerExpanded: string;
+        activeCmd: string;
+        overflow: number;
+        bodyOverflow: number;
+        undersized: string[];
+        tightGaps: string[];
+        minContrast: number;
+        lowContrast: string[];
+        clippedBtns: string[];
+        hasKickText: boolean;
+        popInViewport: boolean;
+        popVerticalOverflow: number;
+      }>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const root = document.querySelector(${JSON.stringify(rootSel)});
+        const body = root.querySelector('.fw-drawer-body, .fw-popover-body') ?? root;
+        const sh = v.querySelector('imp-sheet');
+        const trig = v.querySelector('button[data-action="controls"]');
+        const undersized = [];
+        const clippedBtns = [];
+        for (const b of root.querySelectorAll('button, a[href], input, select')) {
+          const r = b.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
+          if (${mobile} && (r.width < 43.5 || r.height < 43.5)) {
+            undersized.push((b.dataset.controlCmd || b.textContent?.trim() || b.className) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+          if (b.scrollWidth > b.clientWidth + 1) {
+            clippedBtns.push((b.dataset.controlCmd || b.textContent?.trim() || b.className) + ':' + b.scrollWidth + '>' + b.clientWidth);
+          }
+        }
+        const tightGaps = [];
+        if (${mobile}) {
+          for (const row of body.querySelectorAll('.fw-ctrl-actions, .fw-facet-chips')) {
+            const btns = [...row.querySelectorAll('button')].filter((b) => b.getBoundingClientRect().width > 0);
+            for (let i = 0; i < btns.length; i++) {
+              for (let j = i + 1; j < btns.length; j++) {
+                const a = btns[i].getBoundingClientRect();
+                const c = btns[j].getBoundingClientRect();
+                const dx = Math.max(0, c.left - a.right, a.left - c.right);
+                const dy = Math.max(0, c.top - a.bottom, a.top - c.bottom);
+                const gap = Math.max(dx, dy);
+                if (gap < 7.5) tightGaps.push((btns[i].textContent?.trim() ?? '') + '/' + (btns[j].textContent?.trim() ?? '') + ':' + gap.toFixed(1));
+              }
+            }
+          }
+        }
+        const cvs = document.createElement('canvas');
+        cvs.width = 1; cvs.height = 1;
+        const ctx = cvs.getContext('2d', { willReadFrequently: true });
+        const parseRgb = (s) => {
+          if (!s || s === 'transparent') return null;
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = s;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+          return a === 0 ? null : { r, g, b, a: a / 255 };
+        };
+        const lum = ({ r, g, b }) => {
+          const f = (c) => { const x = c / 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const effBg = (el) => {
+          let cur = el;
+          while (cur) {
+            const c = parseRgb(getComputedStyle(cur).backgroundColor);
+            if (c && c.a >= 0.95) return c;
+            cur = cur.parentElement;
+          }
+          return { r: 255, g: 255, b: 255, a: 1 };
+        };
+        let minContrast = 21;
+        const lowContrast = [];
+        for (const el of body.querySelectorAll('.fw-ctrl-heading, .fw-ctrl-title, .fw-ctrl-desc, .fw-ctrl-note, .fw-chip, .fw-ctrl-notice, .fw-btn:not(:disabled)')) {
+          const fg = parseRgb(getComputedStyle(el).color);
+          if (!fg) continue;
+          const bg = effBg(el);
+          const [l1, l2] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+          const cr = (l1 + 0.05) / (l2 + 0.05);
+          if (cr < minContrast) minContrast = cr;
+          if (cr < 4.5) lowContrast.push((el.textContent?.trim().slice(0, 24) ?? '') + ':' + cr.toFixed(2));
+        }
+        const rr = root.getBoundingClientRect();
+        return {
+          groups: [...body.querySelectorAll('[data-control-group]')].map((g) => g.dataset.controlGroup),
+          stages: [...body.querySelectorAll('[data-control-stage]')].map((s) => s.dataset.controlStage),
+          flatMenuCount: body.querySelectorAll('.fw-menu-list').length,
+          detent: sh?.querySelector('.imp-sheet-handle')?.getAttribute('aria-valuenow') ?? '',
+          sheetDirectChild: sh?.parentElement === v && !sh?.closest('.fw-scroll'),
+          triggerExpanded: trig?.getAttribute('aria-expanded') ?? '',
+          activeCmd: document.activeElement?.dataset?.controlCmd ?? '',
+          overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          bodyOverflow: Math.max(0, body.scrollWidth - body.clientWidth),
+          undersized,
+          tightGaps,
+          minContrast: Number(minContrast.toFixed(2)),
+          lowContrast,
+          clippedBtns,
+          hasKickText: /\\bkick\\b/i.test(body.textContent ?? ''),
+          popInViewport: rr.left >= -1 && rr.right <= window.innerWidth + 1 && rr.top >= -1 && rr.bottom <= window.innerHeight + 1,
+          popVerticalOverflow: Math.max(0, root.scrollHeight - root.clientHeight),
+        };
+      `);
+
+    const m443 = await auditControls('imp-flywheel-view imp-sheet[open]', true);
+    assert.deepEqual(m443.groups, ['pipeline', 'checks', 'view']);
+    assert.deepEqual(m443.stages, ['dispatch', 'submit', 'promote']);
+    assert.equal(m443.flatMenuCount, 0, 'replaces flat .fw-menu-list with grouped sections');
+    assert.equal(m443.detent, '92', 'mobile Controls sheet opens at full 0.92 detent');
+    assert.equal(m443.sheetDirectChild, true, 'imp-sheet mounts outside .fw-scroll so scrolled feedback capture never clips it');
+    assert.equal(m443.triggerExpanded, 'true');
+    assert.equal(m443.activeCmd, 'pause_dispatch', 'initial focus lands on first enabled control, not buried All filter chip');
+    assert.equal(m443.overflow, 0);
+    assert.equal(m443.bodyOverflow, 0);
+    assert.deepEqual(m443.undersized, []);
+    assert.deepEqual(m443.tightGaps, []);
+    assert.deepEqual(m443.clippedBtns, []);
+    assert.deepEqual(m443.lowContrast, [], `443x862 dark minContrast=${m443.minContrast}`);
+    assert.equal(m443.hasKickText, false);
+
+    // Scroll to inspect View & Filters section capture at 443x862.
+    await evalJs(cdp!, `
+      const b = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+      b.scrollTop = b.scrollHeight;
+    `);
+    await new Promise((r) => setTimeout(r, 80));
+    await saveShot(cdp!, 'flywheel_controls_443x862_dark_bottom');
+    await evalJs(cdp!, `
+      const b = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+      b.scrollTop = 0;
+    `);
+
+    // Also verify the monospace terminal-one-dark theme at 443x862 (0px overflow, no clipping, WCAG AA).
+    await evalJs(cdp!, `
+      const lk = document.createElement('link');
+      lk.id = 'fw-test-one-dark';
+      lk.rel = 'stylesheet';
+      lk.href = '/theme/themes/terminal-one-dark.css';
+      await new Promise((ok, fail) => { lk.onload = ok; lk.onerror = fail; document.head.append(lk); });
+      window.__fwCdp.themeMod.setTheme({ theme: 'terminal-one-dark' }, { persist: false });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    `);
+    const m443Mono = await auditControls('imp-flywheel-view imp-sheet[open]', true);
+    assert.equal(m443Mono.overflow, 0, 'terminal-one-dark 443x862 overflow');
+    assert.equal(m443Mono.bodyOverflow, 0, 'terminal-one-dark 443x862 sheet overflow');
+    assert.deepEqual(m443Mono.undersized, [], 'terminal-one-dark 443x862 touch targets');
+    assert.deepEqual(m443Mono.tightGaps, [], 'terminal-one-dark 443x862 >=8px gaps');
+    assert.deepEqual(m443Mono.clippedBtns, [], 'terminal-one-dark 443x862 clipped buttons');
+    assert.deepEqual(m443Mono.lowContrast, [], `terminal-one-dark 443x862 minContrast=${m443Mono.minContrast}`);
+    await saveShot(cdp!, 'flywheel_controls_443x862_one_dark');
+    await evalJs(cdp!, `document.getElementById('fw-test-one-dark')?.remove();`);
+
+    // 2. Unchanged re-render preserves DOM node identity & focus; Pause -> Resume disables Run now
+    //    with visible copy and restores focus to the same data-control-slot.
+    const sameNode = await evalJs<boolean>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const btn = v.querySelector('imp-sheet[open] button[data-control-cmd="pause_submit"]');
+      btn.focus();
+      v.setState({ healthDetailLoading: true });
+      v.setState({ healthDetailLoading: false });
+      return v.querySelector('imp-sheet[open] button[data-control-cmd="pause_submit"]') === btn && document.activeElement === btn;
+    `);
+    assert.equal(sameNode, true, 'unrelated state updates keep Controls DOM & focus intact');
+
+    await evalJs(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="pause_submit"]').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-sheet[open] button[data-control-cmd="resume_submit"]:not(:disabled)'))`);
+    const pausedAudit = await evalJs<{ kickDisabled: boolean; desc: string; focusedCmd: string }>(cdp!, `
+      const row = document.querySelector('imp-sheet[open] [data-control-stage="submit"]');
+      return {
+        kickDisabled: Boolean(row.querySelector('button[data-control-cmd="kick_submit"]')?.disabled),
+        desc: row.querySelector('.fw-ctrl-desc')?.textContent ?? '',
+        focusedCmd: document.activeElement?.dataset?.controlCmd ?? '',
+      };
+    `);
+    assert.equal(pausedAudit.kickDisabled, true);
+    assert.match(pausedAudit.desc, /Resume to enable Run now/);
+    assert.equal(pausedAudit.focusedCmd, 'resume_submit', 'focus stays on submit toggle across Pause -> Resume');
+
+    // Run due health + resume submit + kick submit all dispatch canonical payloads.
+    const waitUntil = async (pred: () => boolean, label: string) => {
+      const deadline = Date.now() + 4_000;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    const dashGetCount = () => fwGets.filter((g) => g.url.startsWith('/api/flywheel/dashboard')).length;
+    await evalJs(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="resume_submit"]').click()`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-sheet[open] button[data-control-cmd="kick_submit"]:not(:disabled)'))`);
+    const beforeKickGets = dashGetCount();
+    await evalJs(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="kick_submit"]').click()`);
+    await waitUntil(
+      () => sim.posts.some((p) => p.body['action'] === 'kick_train' && p.body['lane'] === 'submit') && dashGetCount() > beforeKickGets,
+      'kick_train:submit + reload',
+    );
+    await waitFor(
+      cdp!,
+      `Boolean(document.querySelector('imp-sheet[open] button[data-control-cmd="kick_submit"]:not(:disabled)')) && document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`,
+    );
+    const beforeHealthGets = dashGetCount();
+    await evalJs(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="run_due_health"]').click()`);
+    await waitUntil(
+      () => sim.posts.some((p) => p.url === '/api/flywheel/health/run' && p.body['only_due'] === true) && dashGetCount() > beforeHealthGets,
+      'health/run:only_due + reload',
+    );
+    await evalJs(cdp!, `await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
+    await waitFor(
+      cdp!,
+      `document.querySelector('imp-sheet[open] button[data-control-cmd="run_due_health"]')?.disabled === false && document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`,
+    );
+
+    // 3. Offline notice disables mutations while keeping Refresh & View (N) usable.
+    await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(false);`);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-sheet[open] [data-control-notice="offline"]'))`);
+    const offSheet = await evalJs<{
+      pauseDis: boolean;
+      pauseReason: string | null;
+      healthReason: string | null;
+      refreshDis: boolean;
+      refreshReason: string | null;
+      resolvedDis: boolean;
+      resolvedReason: string | null;
+    }>(cdp!, `
+      const sh = document.querySelector('imp-sheet[open]');
+      const pause = sh.querySelector('[data-control-cmd="pause_dispatch"]');
+      const health = sh.querySelector('[data-control-cmd="run_due_health"]');
+      const refresh = sh.querySelector('[data-control-cmd="refresh"]');
+      const resolved = sh.querySelector('[data-control-cmd="open_resolved"]');
+      return {
+        pauseDis: Boolean(pause?.disabled),
+        pauseReason: pause?.dataset.offlineReason ?? null,
+        healthReason: health?.dataset.offlineReason ?? null,
+        refreshDis: Boolean(refresh?.disabled),
+        refreshReason: refresh?.dataset.offlineReason ?? null,
+        resolvedDis: Boolean(resolved?.disabled),
+        resolvedReason: resolved?.dataset.offlineReason ?? null,
+      };
+    `);
+    assert.deepEqual(offSheet, {
+      pauseDis: true,
+      pauseReason: 'Needs connection',
+      healthReason: 'Needs connection',
+      refreshDis: false,
+      refreshReason: null,
+      resolvedDis: false,
+      resolvedReason: null,
+    });
+    await evalJs(cdp!, `window.__fwCdp.mounted.setOnline(true);`);
+    await waitFor(cdp!, `!document.querySelector('imp-sheet[open] [data-control-notice="offline"]')`);
+
+    // 4. Narrow mobile viewports (375x812 light & 320x568 dark) with tripped breaker callout.
+    sim.breakerOpen = true;
+    await waitFor(cdp!, `document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]')?.disabled === false`);
+    await evalJs(cdp!, `
+      for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();
+      document.querySelector('imp-sheet[open] button[data-control-cmd="refresh"]').click();
+    `);
+    await waitFor(cdp!, `Boolean(document.querySelector('.fw-attention-row[data-kind="breaker"]'))`);
+    for (const [w, h, scheme, shot] of [
+      [375, 812, 'light', 'flywheel_controls_375x812_light_breaker'],
+      [320, 568, 'dark', 'flywheel_controls_320x568_dark_breaker'],
+    ] as const) {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 2, mobile: true });
+      await evalJs(cdp!, `
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${scheme}' });
+        window.dispatchEvent(new Event('resize'));
+        if (!document.querySelector('imp-flywheel-view imp-sheet[open][data-sheet-aux="controls"]')) {
+          document.querySelector('button[data-action="controls"]').click();
+        }
+      `);
+      await waitFor(
+        cdp!,
+        `Boolean(document.querySelector('imp-flywheel-view imp-sheet[open][data-state="open"] [data-control-group="breaker"]'))`,
+      );
+      await new Promise((r) => setTimeout(r, 220));
+      const res = await auditControls('imp-flywheel-view imp-sheet[open]', true);
+      assert.deepEqual(res.groups, ['breaker', 'pipeline', 'checks', 'view'], `${w}x${h} group order`);
+      assert.equal(res.overflow, 0, `${w}x${h} overflow`);
+      assert.equal(res.bodyOverflow, 0, `${w}x${h} sheet body overflow`);
+      assert.deepEqual(res.undersized, [], `${w}x${h} touch targets`);
+      assert.deepEqual(res.tightGaps, [], `${w}x${h} >=8px gaps`);
+      assert.deepEqual(res.clippedBtns, [], `${w}x${h} clipped buttons`);
+      assert.deepEqual(res.lowContrast, [], `${w}x${h} ${scheme} minContrast=${res.minContrast}`);
+      await saveShot(cdp!, shot);
+    }
+
+    // 5. Uncached open_resolved never flashes "Unable to load resolved triage." before loading finishes.
+    const resolvedFirstFrame = await evalJs<string>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      v.setState({ resolvedTriage: null, resolvedTriageLoading: false });
+      v.querySelector('imp-sheet[open] button[data-control-cmd="open_resolved"]').click();
+      return v.querySelector('imp-sheet[open] .fw-drawer-body')?.textContent ?? '';
+    `);
+    assert.doesNotMatch(resolvedFirstFrame, /Unable to load resolved triage/);
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-sheet[open][data-sheet-aux="resolved"] button[data-triage-action="reopen"]'))`);
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-sheet[open]')`);
+
+    // 6. Desktop 1440x900 popover (dark & light) after mobile->desktop resize:
+    //    omits View & Filters, syncs aria-expanded, fits unclipped without scrolling.
+    sim.breakerOpen = false;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await evalJs(cdp!, `
+      const sc = document.querySelector('imp-flywheel-view .fw-scroll');
+      if (sc) sc.scrollTop = 0;
+      window.dispatchEvent(new Event('resize'));
+    `);
+    await waitFor(
+      cdp!,
+      `Boolean(document.querySelector('imp-flywheel-view:not([data-mobile]) button[data-action="refresh"]:not(:disabled)'))`,
+    );
+    await evalJs(cdp!, `document.querySelector('imp-flywheel-view button[data-action="refresh"]').click();`);
+    await waitFor(
+      cdp!,
+      `Boolean(document.querySelector('imp-flywheel-view:not([data-mobile]) .fw-attention-row')) && !document.querySelector('.fw-attention-row[data-kind="breaker"]')`,
+    );
+    for (const scheme of ['dark', 'light'] as const) {
+      await evalJs(cdp!, `
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: '${scheme}' });
+        if (!document.querySelector('imp-flywheel-view imp-popover[open]')) {
+          document.querySelector('button[data-action="controls"]').click();
+        }
+      `);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-popover[open][data-pop-kind="controls"]'))`);
+      await new Promise((r) => setTimeout(r, 180));
+      const d1440 = await auditControls('imp-flywheel-view imp-popover[open]', false);
+      assert.deepEqual(d1440.groups, ['pipeline', 'checks']);
+      assert.equal(d1440.triggerExpanded, 'true');
+      assert.equal(d1440.overflow, 0);
+      assert.equal(d1440.bodyOverflow, 0);
+      assert.equal(d1440.popInViewport, true);
+      assert.equal(d1440.popVerticalOverflow, 0, `1440x900 ${scheme} popover fits without scrolling`);
+      assert.deepEqual(d1440.clippedBtns, []);
+      assert.deepEqual(d1440.lowContrast, [], `1440x900 ${scheme} minContrast=${d1440.minContrast}`);
+      await saveShot(cdp!, `flywheel_controls_1440x900_${scheme}`);
+    }
+    await pressKey(cdp!, 'Escape');
+    await waitFor(cdp!, `!document.querySelector('imp-flywheel-view imp-popover[open]')`);
+    assert.equal(
+      await evalJs<string>(cdp!, `return document.querySelector('button[data-action="controls"]')?.getAttribute('aria-expanded') ?? '';`),
+      'false',
+      'closing desktop Controls popover resets aria-expanded',
+    );
+
+    assert.deepEqual(cdp!.consoleErrors, []);
+    resetNet();
+  });
+
+  it('task-353: applies 0ms optimistic unpark_task control with 500/409 rollback, ok+Undo morph, and imp-triage-sync', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `[...document.querySelectorAll('.fw-attention-row')].some((r) => r.textContent.includes('Harden SSE reconnect'))`);
+    const clickUnpark = () => evalJs<{ gone: boolean; tone: string; dur: number }>(cdp!, `
+      const row = [...document.querySelectorAll('.fw-attention-row')].find((r) => r.textContent.includes('Harden SSE reconnect'));
+      row.querySelector('.fw-btn-primary').click();
+      const t = [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1);
+      window.__fwCtrlT = t;
+      return {
+        gone: ![...document.querySelectorAll('.fw-attention-row')].some((r) => r.textContent.includes('Harden SSE reconnect')),
+        tone: t?.tone ?? '',
+        dur: t?.duration ?? -1,
+      };
+    `);
+
+    // 500 rollback -> danger on same toast.
+    holdControlPost = true; failControlStatus = 500;
+    assert.deepEqual(await clickUnpark(), { gone: true, tone: 'info', dur: 0 });
+    for (let i = 0; i < 50 && !releaseControlPost; i++) await new Promise((r) => setTimeout(r, 20));
+    (releaseControlPost as () => void)();
+    await waitFor(cdp!, `[...document.querySelectorAll('.fw-attention-row')].some((r) => r.textContent.includes('Harden SSE reconnect')) && window.__fwCtrlT?.tone === 'danger'`);
+
+    // 409 rollback -> warn on same toast + re-sync GET.
+    const gets0 = fwGets.length;
+    holdControlPost = true; failControlStatus = 409;
+    assert.deepEqual(await clickUnpark(), { gone: true, tone: 'info', dur: 0 });
+    for (let i = 0; i < 50 && !releaseControlPost; i++) await new Promise((r) => setTimeout(r, 20));
+    (releaseControlPost as () => void)();
+    await waitFor(cdp!, `[...document.querySelectorAll('.fw-attention-row')].some((r) => r.textContent.includes('Harden SSE reconnect')) && window.__fwCtrlT?.tone === 'warn'`);
+    for (let i = 0; i < 40 && fwGets.length <= gets0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(fwGets.length > gets0, '409 reloads flywheel');
+
+    // 200 -> ok + Undo on same toast.
+    holdControlPost = true;
+    assert.deepEqual(await clickUnpark(), { gone: true, tone: 'info', dur: 0 });
+    for (let i = 0; i < 50 && !releaseControlPost; i++) await new Promise((r) => setTimeout(r, 20));
+    (releaseControlPost as () => void)();
+    await waitFor(cdp!, `window.__fwCtrlT?.tone === 'ok' && window.__fwCtrlT?.hasAttribute('undo')`);
+
+    // Cross-plugin imp-triage-sync hides & restores G10 row synchronously at 0ms.
+    const syncRes = await evalJs<{ afterPending: boolean; afterRollback: boolean }>(cdp!, `
+      const has = () => [...document.querySelectorAll('.fw-attention-row')].some((r) => r.textContent.includes('G10 ceiling'));
+      document.dispatchEvent(new CustomEvent('imp-triage-sync', { detail: { kind: 'pending', id: 'bind-g10', action: 'accept', storeId: 'default', source: 'tasks' } }));
+      const afterPending = has();
+      document.dispatchEvent(new CustomEvent('imp-triage-sync', { detail: { kind: 'rollback', id: 'bind-g10', action: 'accept', storeId: 'default', source: 'tasks' } }));
+      return { afterPending, afterRollback: has() };
+    `);
+    assert.deepEqual(syncRes, { afterPending: false, afterRollback: true });
+    assert.deepEqual(cdp!.consoleErrors.filter((m) => !(/\/api\/flywheel\/control/.test(m) && /(500|409)/.test(m))), []);
+    cdp!.consoleErrors.length = 0;
+    resetNet();
   });
 });
+

@@ -41,10 +41,10 @@
       min-block-size: 0;
       --imp-reserve-bottom: var(--_shell-main-reserve-bottom, 0px);
     }
-    :scope:not(:has(> [data-slot='rail']:not([data-side='end']):not([hidden]))) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
+    :scope:not([data-has-rail-start]) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
       padding-inline-start: var(--_inset-s);
     }
-    :scope:not(:has(> [data-slot='rail'][data-side='end']:not([hidden]))) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
+    :scope:not([data-has-rail-end]) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
       padding-inline-end: var(--_inset-e);
     }
     :scope > [data-slot='topbar'] {
@@ -96,7 +96,7 @@
       inset-block-end: var(--_shell-bottom, 0px);
       inset-inline-start: 0;
       z-index: var(--imp-z-sheet);
-      --imp-reserve-bottom: var(--_shell-main-reserve-bottom, 0px);
+      --imp-reserve-bottom: var(--_shell-drawer-reserve-bottom, 0px);
     }
     :scope > [data-slot='drawer'][data-side='end'] {
       inset-inline-start: auto;

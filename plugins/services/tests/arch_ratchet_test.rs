@@ -306,6 +306,7 @@ entry = "ui/dist/index.js"
 [[ui.pages]]
 id = "alpha"
 title = "Alpha"
+icon = "file"
 widget = "alpha.panel"
 
 [[ui.blocks]]
@@ -328,6 +329,10 @@ entry = "ui/dist/index.js"
 "#,
     );
     write(&alpha_manifest, &alpha_body);
+    write(
+        &dir.path().join("plugins/alpha/ui/dist/index.js"),
+        "export function registerWidgets() {}\n",
+    );
     let clean = check(dir.path());
     assert_eq!(
         clean.status,
@@ -388,6 +393,333 @@ entry = "ui/dist/index.js"
         .violations
         .iter()
         .any(|v| v.gate_id == "G8" && v.summary.contains("duplicate [[ui.blocks]] kind `alpha.panel`")));
+}
+
+fn check_stack(root: &Path) -> HealthReport {
+    run_arch_check(&ArchCheckOptions {
+        root: root.to_path_buf(),
+        check: true,
+        stack: true,
+        ratchet: None,
+    })
+    .unwrap()
+}
+
+fn g8_summaries(rep: &HealthReport) -> Vec<&str> {
+    rep.violations
+        .iter()
+        .filter(|v| v.gate_id == "G8")
+        .map(|v| v.summary.as_str())
+        .collect()
+}
+
+#[test]
+fn g8_validates_ui_pages_schema_ownership_and_stack_uniqueness() {
+    let dir = build_clean_fixture();
+    let r = dir.path();
+    let alpha_manifest = r.join("plugins/alpha/plugin.toml");
+    let mut alpha_body = fs::read_to_string(&alpha_manifest).unwrap();
+    alpha_body.push_str(
+        r#"
+[ui]
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "alpha.panel"
+title = "Alpha Panel"
+
+[[ui.pages]]
+id = "alpha"
+title = "Alpha"
+icon = "file"
+widget = "alpha.panel"
+params = ["tab", "q"]
+filter_params = ["q"]
+slash = "alpha"
+slash_arg_param = "q"
+
+[[ui.pages.aliases]]
+id = "alpha-alt"
+params = { tab = "alt" }
+slash = "aalt"
+"#,
+    );
+    write(&alpha_manifest, &alpha_body);
+    write(
+        &r.join("plugins/alpha/ui/dist/index.js"),
+        "export function registerWidgets() {}\n",
+    );
+
+    let beta_manifest = r.join("plugins/beta/plugin.toml");
+    let beta_orig = fs::read_to_string(&beta_manifest).unwrap();
+    write(
+        &r.join("plugins/beta/ui/dist/page.js"),
+        "export function mount() {}\n",
+    );
+    write(
+        &beta_manifest,
+        &format!(
+            r#"{beta_orig}
+[ui]
+
+[[ui.pages]]
+id = "beta"
+title = "Beta"
+icon = "file"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+params = ["q"]
+"#
+        ),
+    );
+    let ok = check(r);
+    assert_eq!(metric(&ok, "ui_manifest_drift"), 0, "{:?}", g8_summaries(&ok));
+
+    let bad_cases = [
+        (
+            "invalid slug",
+            "[ui]\n[[ui.pages]]\nid = \"Bad_Slug\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n",
+            "must match ^[a-z][a-z0-9_-]{0,31}$",
+        ),
+        (
+            "missing required icon",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n",
+            "missing field `icon`",
+        ),
+        (
+            "reserved page id",
+            "[ui]\n[[ui.pages]]\nid = \"settings\"\ntitle = \"S\"\nicon = \"settings\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n",
+            "reserved by the Workbench shell",
+        ),
+        (
+            "unowned widget prefix",
+            "[ui]\nentry = \"ui/dist/index.js\"\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nwidget = \"alpha.panel\"\n",
+            "must use owning plugin prefix",
+        ),
+        (
+            "undeclared block and missing entry",
+            "[ui]\nentry = \"ui/dist/index.js\"\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nwidget = \"beta.missing\"\n",
+            "is not declared in [[ui.blocks]]",
+        ),
+        (
+            "missing frame entry on disk",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/absent.js\"\n",
+            "is missing on disk",
+        ),
+        (
+            "traversal frame entry",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/../page.js\"\n",
+            "invalid path segment",
+        ),
+        (
+            "cross-plugin requires_plugin in page",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\nrequires_plugin = \"alpha\"\n",
+            "requires_plugin = \"alpha\"",
+        ),
+        (
+            "cross-plugin requires_plugin in layout",
+            "[ui]\n[[ui.layouts]]\nid = \"alpha\"\ntitle = \"A\"\nrequires_plugin = \"alpha\"\n",
+            "requires_plugin = \"alpha\"",
+        ),
+        (
+            "legacy route key",
+            "[ui]\nroute = \"/?view=beta\"\n",
+            "legacy key `route`",
+        ),
+        (
+            "duplicate primary page id",
+            "[ui]\n[[ui.pages]]\nid = \"alpha\"\ntitle = \"Dup\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n",
+            "duplicate [[ui.pages]] id `alpha`",
+        ),
+        (
+            "duplicate alias id",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\n[[ui.pages.aliases]]\nid = \"alpha-alt\"\n",
+            "duplicate [[ui.pages]] alias id `alpha-alt`",
+        ),
+        (
+            "duplicate slash trigger",
+            "[ui]\n[[ui.pages]]\nid = \"beta\"\ntitle = \"B\"\nicon = \"file\"\nmode = \"frame\"\nframe_entry = \"ui/dist/page.js\"\nslash = \"aalt\"\n",
+            "duplicate [[ui.pages]] slash `/aalt`",
+        ),
+        (
+            "page-duplicating ui.chrome",
+            "[ui]\n[[ui.chrome]]\nid = \"alpha\"\ncommand = \"workbench.view.alpha\"\n",
+            "duplicates a page view entry",
+        ),
+    ];
+    for (label, snippet, needle) in bad_cases {
+        write(&beta_manifest, &format!("{beta_orig}\n{snippet}"));
+        let rep = check(r);
+        assert_eq!(rep.status, HealthStatus::Fail, "{label} should fail");
+        assert!(metric(&rep, "ui_manifest_drift") >= 1, "{label}");
+        let hits = g8_summaries(&rep);
+        assert!(
+            hits.iter().any(|s| s.contains(needle)),
+            "{label}: expected {needle:?} in {hits:?}"
+        );
+    }
+
+    // Restore beta and verify downstream --stack plugin duplicate [[ui.pages]].id fails G8.
+    write(&beta_manifest, &format!("{beta_orig}\n[ui]\n"));
+    write(
+        &r.join("downstream/plugins/ext/Cargo.toml"),
+        "[package]\nname = \"impromptu_ext\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../../../core\" }\n",
+    );
+    write(&r.join("downstream/plugins/ext/src/lib.rs"), "pub fn ext() {}\n");
+    write(
+        &r.join("downstream/plugins/ext/ui/dist/page.js"),
+        "export {};\n",
+    );
+    write(
+        &r.join("downstream/plugins/ext/plugin.toml"),
+        r#"name = "ext"
+rpc_version = 1
+[capabilities]
+allow = ["widgets"]
+[ui]
+[[ui.pages]]
+id = "alpha"
+title = "Ext Alpha"
+icon = "file"
+mode = "frame"
+frame_entry = "ui/dist/page.js"
+"#,
+    );
+    assert_eq!(metric(&check(r), "ui_manifest_drift"), 0);
+    let stack_rep = check_stack(r);
+    assert_eq!(stack_rep.status, HealthStatus::Fail);
+    assert!(
+        g8_summaries(&stack_rep)
+            .iter()
+            .any(|s| s.contains("duplicate [[ui.pages]] id `alpha`")),
+        "{:?}",
+        g8_summaries(&stack_rep)
+    );
+}
+
+#[test]
+fn g8_enforces_workbench_page_isolation_and_ignores_tests_and_allowlisted_keys() {
+    let dir = build_clean_fixture();
+    let r = dir.path();
+    write(
+        &r.join("plugins/workbench/plugin.toml"),
+        r#"name = "workbench"
+rpc_version = 1
+[capabilities]
+allow = []
+[ui]
+entry = "ui/dist/index.js"
+[[ui.blocks]]
+kind = "workbench.settings"
+title = "Settings"
+[[ui.pages]]
+id = "settings"
+title = "Settings"
+icon = "settings"
+nav = "actions"
+default_priority = 1000
+widget = "workbench.settings"
+[[ui.chrome]]
+id = "back"
+command = "workbench.nav.back"
+"#,
+    );
+    write(&r.join("plugins/workbench/src/lib.rs"), "pub fn ok() {}\n");
+    write(
+        &r.join("plugins/workbench/ui/dist/index.js"),
+        "export {};\n",
+    );
+    write(
+        &r.join("plugins/workbench/ui/layouts/default.layout.json"),
+        r#"{"document":{"params":{"view":{"default":""}},"root":{"id":"shell","children":[{"id":"views","children":[{"id":"settings","props":{"widget":"workbench.settings"}}]}]}}}"#,
+    );
+    write(
+        &r.join("plugins/workbench/ui/offline_cache.ts"),
+        "export const K = ['swarm.read.v1', 'swarm.feed.activeChannel', 'swarm.activeChannel', 'swarm.feed.lastReadSeq'];\n",
+    );
+    write(
+        &r.join("plugins/workbench/ui/shell.ts"),
+        "const tasks: number[] = []; tasks.push(1);\nconst RE = /[\"\\\\]/g;\nexport const ok = (p: string, ev: string) => p.startsWith('models.') || ev === 'models.refresh' || `${tasks.length}` === '0' || `workbench.view.${p}` === 'workbench.view.settings' || RE.test(p);\n",
+    );
+    write(
+        &r.join("plugins/workbench/ui/tests/ok.test.ts"),
+        "export const WORKBENCH_VIEW_IDS = ['chat']; export const W = 'swarm.feed';\n",
+    );
+    let clean = check(r);
+    assert_eq!(
+        metric(&clean, "ui_manifest_drift"),
+        0,
+        "{:?}",
+        g8_summaries(&clean)
+    );
+
+    let cases = [
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const WORKBENCH_VIEW_IDS = ['settings'];\n",
+            "WORKBENCH_VIEW_IDS",
+        ),
+        (
+            "plugins/workbench/src/lib.rs",
+            "pub enum WorkbenchView { Settings }\n",
+            "enum WorkbenchView",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "const RE = /[\"\\\\]/g;\nexport const W = 'swarm.feed';\nexport const R = RE;\n",
+            "swarm.feed",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'tasks.board';\n",
+            "tasks.board",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'flywheel.dashboard';\n",
+            "flywheel.dashboard",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const W = 'models.quota_pill';\n",
+            "models.quota_pill",
+        ),
+        (
+            "plugins/workbench/ui/offline_cache.ts",
+            "export const W = 'swarm.feed';\n",
+            "swarm.feed",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const C = 'workbench.view.tasks';\n",
+            "workbench.view.tasks",
+        ),
+        (
+            "plugins/workbench/ui/bad.ts",
+            "export const f = (view: string) => view === 'chat';\n",
+            "sibling view branch on `chat`",
+        ),
+        (
+            "plugins/workbench/ui/layouts/default.layout.json",
+            r#"{"document":{"params":{"view":{"default":"chat"}},"root":{"id":"shell","children":[{"id":"views","children":[{"id":"chat","props":{"widget":"swarm.feed"}},{"id":"settings","props":{"widget":"workbench.settings"}}]}]}}}"#,
+            "sibling page node `chat`",
+        ),
+    ];
+    for (rel, body, needle) in cases {
+        let target = r.join(rel);
+        let prev = fs::read_to_string(&target).ok();
+        write(&target, body);
+        let rep = check(r);
+        let hits = g8_summaries(&rep);
+        assert!(
+            hits.iter().any(|s| s.contains(needle)),
+            "{rel}: expected {needle:?} in {hits:?}"
+        );
+        match prev {
+            Some(old) => write(&target, &old),
+            None => fs::remove_file(&target).unwrap(),
+        }
+    }
 }
 
 #[test]
@@ -706,5 +1038,93 @@ fn live_workspace_passes_oss_ratchet_when_present() {
     assert_eq!(
         serde_json::to_string_pretty(&r1).unwrap(),
         serde_json::to_string_pretty(&r2).unwrap()
+    );
+}
+
+#[test]
+fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contracts_dir() {
+    use impromptu_services::contracts::L1_SUBSTRATE_CRATES;
+
+    assert_eq!(
+        L1_SUBSTRATE_CRATES,
+        &[
+            "impromptu_turn",
+            "impromptu_store",
+            "impromptu_workspace",
+            "impromptu_models",
+            "impromptu_agents",
+        ]
+    );
+
+    let dir = build_clean_fixture();
+    let root = dir.path();
+
+    // 1) Reqwest-free `impromptu_models` depending on `{core, turn, store}` + peer `impromptu_gemini`
+    //    depending on `{core, turn, store, models}` has 0 G1 violations.
+    write(
+        &root.join("plugins/models/Cargo.toml"),
+        "[package]\nname = \"impromptu_models\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_turn = \"0.1\"\nimpromptu_store = \"0.1\"\n",
+    );
+    write(
+        &root.join("plugins/models/plugin.toml"),
+        "name = \"models\"\ndistribution = \"external-only\"\n[[groups]]\nname = \"models\"\nkind = \"capability\"\n",
+    );
+    write(
+        &root.join("plugins/gemini/Cargo.toml"),
+        "[package]\nname = \"impromptu_gemini\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_turn = \"0.1\"\nimpromptu_models = \"0.1\"\nreqwest = \"0.12\"\n",
+    );
+    write(
+        &root.join("plugins/gemini/plugin.toml"),
+        "name = \"gemini\"\ndistribution = \"external-only\"\n[[groups]]\nname = \"gemini\"\nkind = \"capability\"\n",
+    );
+    write(
+        &root.join("plugins/telemetry/Cargo.toml"),
+        "[package]\nname = \"impromptu_telemetry\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_models = \"0.1\"\n",
+    );
+    write(
+        &root.join("plugins/telemetry/plugin.toml"),
+        "name = \"telemetry\"\ndistribution = \"external-only\"\n[[groups]]\nname = \"telemetry\"\nkind = \"capability\"\n",
+    );
+    let clean = check(root);
+    assert_eq!(metric(&clean, "l2_sibling_dep_edges"), 0, "violations: {:?}", clean.violations);
+
+    // 2) Adding `reqwest`, `impromptu_telemetry`, or `impromptu_gemini` to `plugins/models`,
+    //    `impromptu_models` to lower L1 `plugins/turn`, a peer `gemini -> telemetry` edge, or a
+    //    top-level `contracts/` directory must ALL fail G1.
+    write(
+        &root.join("plugins/models/Cargo.toml"),
+        "[package]\nname = \"impromptu_models\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_telemetry = \"0.1\"\nimpromptu_gemini = \"0.1\"\nreqwest = \"0.12\"\n",
+    );
+    write(
+        &root.join("plugins/turn/Cargo.toml"),
+        "[package]\nname = \"impromptu_turn\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_models = \"0.1\"\n",
+    );
+    write(
+        &root.join("plugins/gemini/Cargo.toml"),
+        "[package]\nname = \"impromptu_gemini\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = \"0.1\"\nimpromptu_models = \"0.1\"\nimpromptu_telemetry = \"0.1\"\n",
+    );
+    std::fs::create_dir_all(root.join("contracts/models")).unwrap();
+
+    let bad = check(root);
+    assert_eq!(metric(&bad, "l2_sibling_dep_edges"), 6, "violations: {:?}", bad.violations);
+    let g1_summaries: Vec<&str> =
+        bad.violations.iter().filter(|v| v.gate_id == "G1").map(|v| v.summary.as_str()).collect();
+    assert!(g1_summaries.iter().any(|s| s.contains("reqwest")), "{g1_summaries:?}");
+    assert!(g1_summaries.iter().any(|s| s.contains("contracts/")), "{g1_summaries:?}");
+    assert!(
+        g1_summaries.iter().any(|s| s.contains("`impromptu_models` -> `impromptu_telemetry`")),
+        "{g1_summaries:?}"
+    );
+    assert!(
+        g1_summaries.iter().any(|s| s.contains("`impromptu_models` -> `impromptu_gemini`")),
+        "{g1_summaries:?}"
+    );
+    assert!(
+        g1_summaries.iter().any(|s| s.contains("`impromptu_turn` -> `impromptu_models`")),
+        "{g1_summaries:?}"
+    );
+    assert!(
+        g1_summaries.iter().any(|s| s.contains("`impromptu_gemini` -> `impromptu_telemetry`")),
+        "{g1_summaries:?}"
     );
 }

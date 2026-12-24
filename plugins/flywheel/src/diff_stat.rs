@@ -143,6 +143,7 @@ pub struct ParsedGitDiff {
     pub files: Vec<DiffFileStat>,
     pub canonical_paths: BTreeSet<String>,
     pub changed_files: Vec<RepoChangedFile>,
+    pub non_generated_bytes: usize,
 }
 
 /// Supported portable VCS backends for [`collect_vcs_diff_stat`].
@@ -991,6 +992,7 @@ where
     if let Some(prev) = current.take() {
         out.files.push(prev.finish(&mut out.canonical_paths, &mut out.changed_files, &map_path)?);
     }
+    out.non_generated_bytes = non_generated_bytes;
     Ok(out)
 }
 
@@ -1126,6 +1128,7 @@ fn inspect_untracked_file(
     tree_prefix: Option<&str>,
     plugin_roots: &[&str],
     total_budget: &mut usize,
+    non_generated_budget: &mut usize,
 ) -> Result<(String, DiffFileStat, Vec<u8>), String> {
     let (canon_path, rel_path) = map_repo_rel_with_prefix(raw_rel, tree_prefix)?;
     let full_path = vcs_root.join(raw_rel);
@@ -1165,23 +1168,57 @@ fn inspect_untracked_file(
         ));
     }
 
+    let is_gen = !special_mode
+        && is_generated_frontend_output_with_plugin_roots(&rel_path, plugin_roots);
     let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    *total_budget = total_budget.saturating_add(len);
+    let next_total = total_budget.saturating_add(len);
+    if next_total > MAX_FAST_TRACK_TOTAL_DIFF_BYTES {
+        return Err(format!(
+            "git diff + untracked size ({next_total} bytes) exceeds max {MAX_FAST_TRACK_TOTAL_DIFF_BYTES} bytes"
+        ));
+    }
+    if !is_gen {
+        let next_non_gen = non_generated_budget.saturating_add(len);
+        if next_non_gen > MAX_FAST_TRACK_DIFF_BYTES {
+            return Err(format!(
+                "non-generated git diff + untracked size ({next_non_gen} bytes) exceeds max {MAX_FAST_TRACK_DIFF_BYTES} bytes"
+            ));
+        }
+    }
+    let remaining_cap = if is_gen {
+        MAX_FAST_TRACK_TOTAL_DIFF_BYTES.saturating_sub(*total_budget)
+    } else {
+        MAX_FAST_TRACK_TOTAL_DIFF_BYTES
+            .saturating_sub(*total_budget)
+            .min(MAX_FAST_TRACK_DIFF_BYTES.saturating_sub(*non_generated_budget))
+    };
+    let file = fs::File::open(&full_path)
+        .map_err(|e| format!("failed opening untracked file '{raw_rel}': {e}"))?;
+    let mut bytes = Vec::with_capacity(len.min(remaining_cap));
+    std::io::Read::take(file, (remaining_cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed reading untracked file '{raw_rel}': {e}"))?;
+    *total_budget = total_budget.saturating_add(bytes.len());
     if *total_budget > MAX_FAST_TRACK_TOTAL_DIFF_BYTES {
         return Err(format!(
             "git diff + untracked size ({} bytes) exceeds max {MAX_FAST_TRACK_TOTAL_DIFF_BYTES} bytes",
             *total_budget
         ));
     }
-    let bytes = fs::read(&full_path)
-        .map_err(|e| format!("failed reading untracked file '{raw_rel}': {e}"))?;
+    if !is_gen {
+        *non_generated_budget = non_generated_budget.saturating_add(bytes.len());
+        if *non_generated_budget > MAX_FAST_TRACK_DIFF_BYTES {
+            return Err(format!(
+                "non-generated git diff + untracked size ({} bytes) exceeds max {MAX_FAST_TRACK_DIFF_BYTES} bytes",
+                *non_generated_budget
+            ));
+        }
+    }
     let file_sha = format!("{:x}", Sha256::digest(&bytes));
     digest_record.extend_from_slice(file_sha.as_bytes());
 
     let (binary, added) = match std::str::from_utf8(&bytes) {
         Ok(text) if !bytes.contains(&0) => {
-            let is_gen = !special_mode
-                && is_generated_frontend_output_with_plugin_roots(&rel_path, plugin_roots);
             let max_line = if is_gen {
                 MAX_FAST_TRACK_GENERATED_LINE_BYTES
             } else {
@@ -1346,6 +1383,7 @@ fn collect_git_diff_stat(
     untracked_paths.sort_unstable();
 
     let mut total_budget = raw_diff.len();
+    let mut non_generated_budget = parsed.non_generated_bytes;
     for raw_rel in untracked_paths {
         let (canon_path, stat, digest_rec) = inspect_untracked_file(
             &vcs_root,
@@ -1353,6 +1391,7 @@ fn collect_git_diff_stat(
             tree_prefix.as_deref(),
             plugin_roots,
             &mut total_budget,
+            &mut non_generated_budget,
         )?;
         parsed.canonical_paths.insert(canon_path);
         parsed.changed_files.push(RepoChangedFile::new(stat.path.clone(), false));

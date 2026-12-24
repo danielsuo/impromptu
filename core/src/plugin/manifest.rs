@@ -281,6 +281,287 @@ impl PluginGroupDecl {
     }
 }
 
+/// Single OS-specific install or uninstall recipe under `[[setup.requires_binaries]]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupRecipe {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+}
+
+impl SetupRecipe {
+    /// Returns `true` when the recipe executes a shell pipeline (`shell = "..."`) or wraps a shell
+    /// interpreter (`cmd = ["sh", "-c", ...]`), preventing shell-badge bypass.
+    pub fn uses_shell(&self) -> bool {
+        self.shell.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || super::validate::is_shell_wrapper_cmd(&self.cmd)
+    }
+
+    /// Formats the exact human-visible command preview shown before confirmation.
+    pub fn display_command(&self) -> String {
+        if let Some(sh) = self.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sh.to_string()
+        } else {
+            self.cmd.join(" ")
+        }
+    }
+}
+
+/// Per-OS install or uninstall recipe lists (`macos`, `linux`, `windows`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SetupOsRecipes {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macos: Vec<SetupRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linux: Vec<SetupRecipe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SetupRecipe>,
+}
+
+impl SetupOsRecipes {
+    pub fn is_empty(&self) -> bool {
+        self.macos.is_empty() && self.linux.is_empty() && self.windows.is_empty()
+    }
+
+    pub const fn current_os() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        }
+    }
+
+    pub fn for_os(&self, os: &str) -> &[SetupRecipe] {
+        match os {
+            "macos" => &self.macos,
+            "linux" => &self.linux,
+            "windows" => &self.windows,
+            _ => &[],
+        }
+    }
+
+    pub fn iter_all(&self) -> [(&'static str, &[SetupRecipe]); 3] {
+        [("macos", &self.macos), ("linux", &self.linux), ("windows", &self.windows)]
+    }
+}
+
+/// Declarative external binary dependency (`[[setup.requires_binaries]]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupBinaryDecl {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_match: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub any_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_uninstall_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "SetupOsRecipes::is_empty")]
+    pub install: SetupOsRecipes,
+    #[serde(default, skip_serializing_if = "SetupOsRecipes::is_empty")]
+    pub uninstall: SetupOsRecipes,
+}
+
+impl SetupBinaryDecl {
+    pub fn effective_binary(&self) -> &str {
+        self.binary.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or_else(|| self.name.trim())
+    }
+
+    pub fn effective_version_args(&self) -> Vec<&str> {
+        if self.version_args.is_empty() {
+            vec!["--version"]
+        } else {
+            self.version_args.iter().map(String::as_str).collect()
+        }
+    }
+}
+
+/// Output parsing mode for `[setup.auth]` readiness probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupAuthProbeFormat {
+    ExitCode,
+    Json,
+}
+
+/// Declarative authentication probe & login/logout recipe (`[setup.auth]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SetupAuthDecl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_rpc: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_format: Option<SetupAuthProbeFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logout_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub satisfies_secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+/// Live verification probe kind for `[[setup.secrets]].validate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupValidateKind {
+    HttpGet,
+    Rpc,
+    AuthProbe,
+}
+
+/// Declarative live verification probe (`[[setup.secrets]].validate`, zero secrets in URL).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupValidateSpec {
+    pub kind: SetupValidateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+/// Ordered happy-path onboarding step kind for `[[setup.steps]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStepKind {
+    Detect,
+    Install,
+    Auth,
+    Secret,
+    Verify,
+}
+
+/// Single declarative happy-path onboarding step (`[[setup.steps]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupStepDecl {
+    pub id: String,
+    pub kind: SetupStepKind,
+    pub title: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+}
+
+/// Declarative plugin secret dependency (`[[setup.secrets]]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetupSecretDecl {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_var: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<SetupValidateSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+impl SetupSecretDecl {
+    pub fn effective_env_var(&self) -> &str {
+        self.env_var.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or_else(|| self.key.trim())
+    }
+}
+
+/// Platform-wide declarative `[setup]` section in `plugin.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManifestSetup {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_any_binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<SetupStepDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_binaries: Vec<SetupBinaryDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<SetupAuthDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SetupSecretDecl>,
+}
+
+impl ManifestSetup {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn declared_env_vars(&self) -> Vec<&str> {
+        self.secrets.iter().map(SetupSecretDecl::effective_env_var).collect()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(default)]
 pub struct PluginManifest<T = ToolDecl> {
@@ -335,6 +616,8 @@ pub struct PluginManifest<T = ToolDecl> {
     #[serde(default, skip_serializing_if = "ManifestStateKeys::is_empty")]
     pub state_keys: ManifestStateKeys,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ManifestSetup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<PluginGroupDecl>,
@@ -353,7 +636,7 @@ impl<T> Default for PluginManifest<T> {
             requires: Vec::new(), emit_schemes: Vec::new(), isolated_edge_kinds: Vec::new(),
             consumes: Vec::new(), emits: Vec::new(), lifecycle_emits: Vec::new(),
             event_schemas: BTreeMap::new(), state_keys: ManifestStateKeys::default(),
-            config_schema: None, groups: Vec::new(),
+            setup: None, config_schema: None, groups: Vec::new(),
         }
     }
 }
@@ -408,6 +691,8 @@ pub struct PluginSpec<T = ToolDecl> {
     pub host: HostContext,
     pub config: Value,
     pub has_background_source: bool,
+    pub setup: Option<ManifestSetup>,
+    pub scoped_secrets: Vec<crate::child::ScopedSecretEnv>,
     pub config_schema: Option<Value>,
 }
 
@@ -470,6 +755,8 @@ impl<T> PluginSpec<T> {
             host: self.host,
             config: self.config,
             has_background_source: self.has_background_source,
+            setup: self.setup,
+            scoped_secrets: self.scoped_secrets,
             config_schema: self.config_schema,
         })
     }

@@ -23,30 +23,40 @@ must be updated in the same change when contracts move.
         (`ui/src/api_inspect.rs` invokes scratch simulation strictly through
         `Store::simulate_scratch*`).
     -   Plugin registry, graph, frame & runtime assets:
-        `ui/src/{plugins,plugin_graph,frame,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade,asset_pack,api_settings,shortcuts}.rs`.
+        `ui/src/{plugins,plugin_graph,frame,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade,asset_pack,mvp_pages,mvp_blocks,api_settings,shortcuts}.rs`
+        (sharing the strict `[[ui.pages]]` manifest parser in
+        `plugins/services/src/contracts/arch_pages.rs`).
 -   **Built-in canonical Workbench plugin (`plugins/workbench/`, `Workbench`)
     `[Live at HEAD]`**: Mounted as the sole canonical shell at `/` (with
     `/guardrails` redirecting to `/?view=guardrails` and stale `?layout=mvp`
     bookmarks stripped via `replaceState`) under strict per-request 128-bit
     nonced CSP, `@imp/*` importmap, authenticated immutable
-    `/plugin-assets/<plugin>/<sha16>/ui/*` bundles, inline `#imp-mvp-plugins` +
-    `GET /api/mvp/plugins` peer-plugin UI discovery (`registerWorkbenchPlugin` /
-    `workbenchPlugin`, zero cross-plugin imports). Ships
-    `plugins/workbench/ui/layouts/default.layout.json`, icon-only eyes-top
-    `workbench.topbar` (`quota`, `agents` status slots) and hands-bottom
-    `workbench.bottombar` (`←` Back, Chat, `workbench.omnibox`, `!` Feedback,
-    Settings; mobile `< 768px` `repeat(4, 1fr)` safe-area strip + VK hide),
-    context-targeted `workbench.omnibox` with per-target drafts & FIFO outbox,
-    silent secret-masked `workbench.feedback` with lazy
-    `<imp-canvas-annotator>`, rolled-up sparse `workbench.settings` over
-    `GET/PATCH /api/settings` and `GET /api/settings/raw`, and the strict
+    `/plugin-assets/<plugin>/<sha16>/ui/*` bundles, and inline
+    `#imp-mvp-plugins` + `GET /api/mvp/plugins` declarative `[[ui.pages]]` /
+    `[[ui.blocks]]` discovery (`registerWidgets` / `registerWorkbenchPlugin` /
+    `registerPage`, zero cross-plugin imports; `specs/workbench.md` §7). Ships
+    `plugins/workbench/ui/layouts/default.layout.json` (owning only shell chrome
+    and the fallback `settings` pane), passive `workbench.topbar`, unified
+    `workbench.rail` + `workbench.bottombar` (shell-owned `back`, `feedback`,
+    `settings`, plus dynamic `[[ui.pages]]` nav slots; collapsible vertical rail
+    at `>= 600 px`, expanded by default at `>= 1024 px`, icon-only safe-area
+    bottom grid at `< 600 px` with VK hide), context-targeted
+    `workbench.omnibox` with per-target drafts & FIFO outbox (command-only when
+    no plugin supplies a `composer`), silent secret-masked `workbench.feedback`
+    with lazy `<imp-canvas-annotator>`, rolled-up sparse `workbench.settings`
+    over `GET/PATCH /api/settings` and `GET /api/settings/raw`, and the strict
     three-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) with
-    live `[ui.shortcuts].bindings` reload.
+    live `[ui.shortcuts].bindings` reload. First-party Ring 1 plugins may mount
+    `mode = "module"` pages; Ring 2 OOP/asset plugins require
+    `allow = ["widgets"]` and mount sandboxed `mode = "frame"` pages via
+    `<imp-frame>`. Enforced by G8 (`ui_manifest_drift = 0`) and
+    `verifiers/doctor.sh` (`workbench-page-isolation`).
 -   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs (`ui/theme/`,
     `ui/core/`, `ui/components/`, `plugins/*/ui/`)**:
     -   Strict DAG: `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`,
         `ui/core/transports/*`, `ui/core/webmcp/*`) -> `ui/components/`
-        (`@imp/components`) -> `plugins/{workbench,models,swarm}/ui/`.
+        (`@imp/components`) -> `plugins/*/ui/` (`workbench`, `swarm`, `tasks`,
+        `flywheel`, `models`, `diff`, `views`, `agents`, `speech2text`).
     -   Zero cross-plugin imports between `plugins/<a/>/ui/` and
         `plugins/<b/>/ui/`, zero `window.__IMP_*` globals in pure
         theme/components, zero `: any`, zero raw `#hex` outside token files,
@@ -56,6 +66,30 @@ must be updated in the same change when contracts move.
         any optional plugin, `[[groups]]` entry, or view is disabled or omitted,
         hide its controls/tabs/palette commands or render a clean empty state
         with zero `404`/`500` console errors.
+    -   **Instant (`0 ms`) optimistic actions & toast contract**
+        (`ui/skills/ui-interactions/SKILL.md` §2, `specs/visual-style.md` §5.4):
+        -   *Reversible (`two-way`)*: Apply visually on the click frame (`0 ms`)
+            via non-destructive, per-item token-keyed, generation-fenced
+            overlays (never mutate/bump cached `version` in L1/IDB before `200`,
+            never use one global busy lock, preserve sibling DOM via
+            `preserveDom`, hand focus to the adjacent item on list removal, and
+            dedupe double-taps single-flight). Cue one working `<imp-toast>` via
+            `createWorkingToasts` (`@imp/components/toast`, `tone: 'info'`,
+            `durationMs: 0`, passing `description` for secondary copy rather
+            than both `title` and `message`) and morph it in place on settle
+            (`ok`/`neutral` + `Undo` where applicable; `(queued)` for
+            outbox-backed offline writes). On `400`/`403`/`5xx`/network failure,
+            drop the overlay to restore from the latest server base (keeping
+            newer SSE updates and drafts intact) and morph to `danger` (+
+            `Retry` when retryable); on `409`, restore, morph to `warn`, and
+            re-sync; on `404`, keep hidden and reload; on `401`, scope switch,
+            or unmount, clear overlays and dismiss persistent working toasts.
+        -   *Irreversible (`one-way`) & server-computed*: Gate `one-way` actions
+            upfront with `<imp-confirm-gate>`, shift immediately on confirm to
+            an explicit in-progress/dismissed state + working feedback, never
+            fake completion, and fail closed offline (`E_OFFLINE_ONE_WAY`).
+            Server-computed or secret-gated actions show immediate `0 ms`
+            busy/working feedback without faking completion.
 
 --------------------------------------------------------------------------------
 
@@ -201,6 +235,7 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     and `light` and `dark` themes (`ui/tests/plugin_disable_modularity_test.rs`,
     `ui/tests/ui_cdp_core_test.rs`).
 3.  **Write-protected deterministic UI invariant suite**:
+
     -   `ui/tests/invariants.test.ts` (`<1s`, zero LLM) dynamically scans
         `ui/**` and `plugins/*/ui/**` (plus built `dist/` outputs) and runs
         unconditionally alongside
@@ -209,10 +244,9 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
         mixed Rust+UI diffs) in `verifiers/pre_push_audit.sh`,
         `verifiers/test.sh`, and stage checks.
     -   `ui/tests/invariants_cdp.test.ts` runs targeted `[INV-*]`
-        headless-Chrome CDP subtests (`--enable-features=ElasticOverscroll`)
-        via `--test-name-pattern` whenever matching UI surfaces change; it
-        skips cleanly only when no Chrome binary exists and
-        `IMP_REQUIRE_CDP != 1`.
+        headless-Chrome CDP subtests (`--enable-features=ElasticOverscroll`) via
+        `--test-name-pattern` whenever matching UI surfaces change; it skips
+        cleanly only when no Chrome binary exists and `IMP_REQUIRE_CDP != 1`.
     -   **Write-protection**: Edit `ui/tests/invariants*.test.ts` only when
         explicitly changing the feature or appending a new invariant without
         weakening existing ones. Set both `IMPROMPTU_UI_INVARIANT_CHANGE=1` and

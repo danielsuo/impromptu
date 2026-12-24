@@ -2,12 +2,13 @@
 // (specs/mobile-native.md §§3.3, 4.4, 5.4; specs/offline.md §§4.1, 6.3).
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { SafeInsets, SessionState, ShellStateReport, WarmPolicy, WarmReport } from '@imp/core/platform';
+import vm from 'node:vm';
+import type { SafeInsets, SessionState, ShellStateReport, WarmPolicy, WarmReport } from '@imp/core/host/platform';
 import type { DeepLinkPatch, TimerHandle, WarmManifest } from '../ios_shell_warm';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -43,10 +44,10 @@ if (typeof globalThis.HTMLElement === 'undefined') {
 }
 
 const [platformMod, clientMod, idbMod, storeMod, warmMod, ocMod, shellMod, settingsMod] = await Promise.all([
-  import('@imp/core/platform'),
-  import('@imp/core/client'),
+  import('@imp/core/host/platform'),
+  import('@imp/core/host/client'),
   import('@imp/core/idb'),
-  import('@imp/core/transports/store'),
+  import('@imp/core/host/store'),
   import('../ios_shell_warm.ts'),
   import('../offline_cache.ts'),
   import('../shell.ts'),
@@ -297,6 +298,91 @@ function makeCache(now: () => number) {
     indexedDB: null,
   });
   return ocMod.createOfflineCache({ idb, now });
+}
+
+function extractSwiftBootstrapScript(vars: {
+  origin: string;
+  basePath: string;
+  channel: string;
+  token: string;
+  guard: boolean;
+  bootGeneration: number | null;
+}): string {
+  const swift = readFileSync(
+    resolve(REPO_ROOT, 'mobile/ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'),
+    'utf8',
+  );
+  const startMarker = '        return """\n';
+  const endMarker = '\n        """\n    }\n\n    private static func jsonLiteral';
+  const start = swift.indexOf(startMarker);
+  const end = swift.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, 'expected makeBootstrapScript literal in BridgeEnvelope.swift');
+  const caps = [
+    'auth.session_v1',
+    'share.out_v1',
+    'haptics.v1',
+    'lifecycle.v1',
+    'insets.v1',
+    'offline.shell_warm_v1',
+    'switcher.v1',
+  ];
+  const raw = swift.slice(start + startMarker.length, end)
+    .split('\n')
+    .map((line) => (line.startsWith('        ') ? line.slice(8) : line))
+    .join('\n');
+  return raw
+    .replace('\\(originJSON)', JSON.stringify(vars.origin))
+    .replace('\\(basePathJSON)', JSON.stringify(vars.basePath))
+    .replace('\\(channelJSON)', JSON.stringify(vars.channel))
+    .replace('\\(tokenJSON)', JSON.stringify(vars.token))
+    .replace('\\(guardFlag)', vars.guard ? 'true' : 'false')
+    .replace('\\(bootGenJSON)', vars.bootGeneration === null ? 'null' : String(vars.bootGeneration))
+    .replace('\\(capsJSON)', JSON.stringify(caps))
+    .replace('\\(insetsJSON)', JSON.stringify({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 }))
+    .replace(/\\\\/g, '\\');
+}
+
+function runBootstrapInVm(opts: {
+  pathname: string;
+  isSubframe?: boolean;
+  guard?: boolean;
+  bootGeneration?: number | null;
+}) {
+  const posted: Array<Record<string, unknown>> = [];
+  const win = new EventTarget() as EventTarget & Record<string, unknown>;
+  const doc = new EventTarget() as EventTarget & Record<string, unknown>;
+  doc['documentElement'] = { style: { setProperty: () => {} } };
+  win['top'] = opts.isSubframe ? {} : win;
+  win['location'] = { origin: 'https://lab.example.com', pathname: opts.pathname };
+  win['webkit'] = {
+    messageHandlers: {
+      impHost: {
+        postMessage: (env: Record<string, unknown>) => {
+          posted.push(env);
+          if (env['op'] === 'auth.getSessionState') {
+            return Promise.resolve({ authenticated: true, expiresAtMs: Date.now() + 600_000, deviceId: 'dev_1' });
+          }
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+  };
+  const channel = '__imp_test_ch';
+  const token = 'tok_secret';
+  const source = extractSwiftBootstrapScript({
+    origin: 'https://lab.example.com',
+    basePath: '/imp',
+    channel,
+    token,
+    guard: opts.guard ?? true,
+    bootGeneration: opts.bootGeneration ?? null,
+  });
+  const run = vm.compileFunction(source, ['window', 'document']);
+  run(win, doc);
+  const emitNative = (kind: string, payload: unknown = null, overrideToken = token): void => {
+    win.dispatchEvent(new CustomEvent(channel, { detail: { token: overrideToken, kind, payload } }));
+  };
+  return { win, posted, emitNative };
 }
 
 describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
@@ -862,15 +948,16 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     native.emitInsets({ top: 44, right: 0, bottom: 34, left: 0, keyboard: 0 });
     assert.equal(log.at(-1), 'insets:0');
 
-    // Deep links buffer until markReady() and reject unknown views/tokens.
+    // Deep links buffer until markReady(), normalize routes domain-freely, and reject malformed tokens
+    // (alias/unknown view fallback is resolved by the active Workbench page registry).
     native.emitDeepLink({ view: 'chat', channel: 'main', thread: 't-1' });
     native.emitDeepLink({ view: 'guardrails' });
-    native.emitDeepLink({ view: 'unknown' });
+    native.emitDeepLink({ view: 'Bad/View' });
     assert.deepEqual(routed, []);
     bridge.markReady();
     assert.deepEqual(routed, [
       { view: 'chat', channel: '', thread: 't-1' },
-      { view: 'quota', tab: 'guardrails' },
+      { view: 'guardrails' },
     ]);
 
     // Pause cancels warm, flushes queued count immediately, and closes SSE after grace window.
@@ -938,5 +1025,116 @@ describe('iOS WKWebsiteDataStore offline shell warmer & Zone B bridge', () => {
     assert.equal(settingsMod.matchesOfflineShellFilter('', true, ''), false);
     assert.equal(settingsMod.matchesOfflineShellFilter('', false, 'plugins'), false);
     queued = 0;
+  });
+
+  it('bridges real BridgeEnvelope.swift ImpHost memoryWarning, BOOT_GENERATION, disarmOfflineGuard & /widget_frame deny-list', async () => {
+    // Retired /widget_frame (kept fail-closed for older servers), /api/frame/{cap}, and subframes never receive window.ImpHost.
+    for (const badPath of ['/imp/widget_frame', '/imp/widget_frame/x', '/imp/api/frame/cap1']) {
+      const blocked = runBootstrapInVm({ pathname: badPath, bootGeneration: 3 });
+      assert.equal(blocked.win['ImpHost'], undefined, `must withhold ImpHost on ${badPath}`);
+    }
+    assert.equal(runBootstrapInVm({ pathname: '/imp/shell.html', isSubframe: true }).win['ImpHost'], undefined);
+
+    const { win, posted, emitNative } = runBootstrapInVm({
+      pathname: '/imp/shell.html',
+      guard: true,
+      bootGeneration: 42,
+    });
+    const host = win['ImpHost'] as Record<string, unknown>;
+    assert.ok(host, 'expected frozen window.ImpHost on paired main frame');
+    assert.equal(Object.isFrozen(host), true);
+
+    const platform = platformMod.createPlatformAdapter({
+      window: win as unknown as Window,
+      document: null,
+      navigator: { onLine: true, userActivation: { isActive: true } } as unknown as Navigator,
+    });
+
+    // Disarming offlineBootGuard prevents subsequent unhandledrejection/error from reporting failed.
+    emitNative('disarmOfflineGuard');
+    win.dispatchEvent(new Event('unhandledrejection'));
+    await flushMicrotasks(10);
+    assert.equal(posted.length, 0);
+
+    // reportShellState stamps the native BOOT_GENERATION even when invoked via PlatformAdapter
+    // and ignores caller attempts to spoof a different bootGeneration.
+    await platform.offline.reportShellState({ status: 'ready', uiVersion: 'v1_abc' });
+    assert.equal(posted.length, 1);
+    assert.deepEqual(posted[0]!['args'], { status: 'ready', uiVersion: 'v1_abc', bootGeneration: 42 });
+    const rawOffline = host['offline'] as { reportShellState(s: Record<string, unknown>): Promise<void> };
+    await rawOffline.reportShellState({ status: 'ready', uiVersion: 'v1_abc', bootGeneration: 999 });
+    assert.deepEqual(posted[1]!['args'], { status: 'ready', uiVersion: 'v1_abc', bootGeneration: 42 });
+
+    // Wire attachNativePlatformBridge -> offline_cache without touching shell.ts.
+    const blobIdOf = (n: number): string => n.toString(16).padStart(64, '0');
+    const ph = ocMod.computePrincipalHash('owner', true);
+    const idb = idbMod.createIdbStorage({ instanceId: 'inst-s8-br', principalHash: ph, storeId: 'default', indexedDB: null });
+    const revoked: string[] = [];
+    let seq = 0;
+    const cache = ocMod.createOfflineCache({
+      idb,
+      isMobile: true,
+      document: null,
+      createObjectUrl: () => `blob:https://lab.example.com/b${++seq}`,
+      revokeObjectUrl: (u) => { revoked.push(u); },
+    });
+    await cache.putBlob(blobIdOf(10), new Blob(['off'], { type: 'image/png' }), { mime: 'image/png' });
+    await cache.putBlob(blobIdOf(11), new Blob(['vis'], { type: 'image/png' }), { mime: 'image/png' });
+    const offLease = await cache.acquireBlobUrl(blobIdOf(10));
+    const visLease = await cache.acquireBlobUrl(blobIdOf(11), { visible: true });
+
+    const g = globalThis as Record<symbol, unknown>;
+    const prevShared = g[ocMod.OFFLINE_CACHE_SYMBOL];
+    g[ocMod.OFFLINE_CACHE_SYMBOL] = cache;
+
+    const events: string[] = [];
+    const bridge = warmMod.attachNativePlatformBridge({
+      platform,
+      warmer: {
+        pause: () => events.push('pause'),
+        resume: () => events.push('resume'),
+        cancel: () => events.push('cancel'),
+        reportQueuedCount: () => {},
+      },
+      getQueuedCount: () => 0,
+      isOnline: () => true,
+      refreshSession: async () => true,
+      onNetworkState: (o) => events.push(`net:${o}`),
+      onReopenSse: (r) => events.push(`sse:${r}`),
+      onDrainOutbox: () => events.push('drain'),
+      onResumeWarm: () => events.push('rewarm'),
+      onDeepLink: () => {},
+    });
+
+    try {
+      // Spoofed token is ignored.
+      emitNative('memoryWarning', null, 'wrong_token');
+      assert.deepEqual(revoked, []);
+      assert.deepEqual(events, []);
+
+      // Authentic memoryWarning cancels active warm and revokes only off-screen blob: URL (once, deduplicated).
+      emitNative('memoryWarning');
+      assert.deepEqual(events, ['cancel']);
+      assert.deepEqual(revoked, [offLease.url]);
+      assert.equal(visLease.revoked, false);
+
+      // Optimistic-boot promotion emits network(true) -> reopens SSE, drains outbox, and schedules rewarm.
+      events.length = 0;
+      emitNative('network', { online: true });
+      await flushMicrotasks(10);
+      assert.deepEqual(events, ['net:true', 'sse:false', 'drain', 'rewarm']);
+
+      // Dispose unsubscribes cleanly from onMemoryWarning.
+      bridge.dispose();
+      const offLease2 = await cache.acquireBlobUrl(blobIdOf(10));
+      emitNative('memoryWarning');
+      assert.equal(offLease2.revoked, false);
+    } finally {
+      bridge.dispose();
+      if (prevShared === undefined) delete g[ocMod.OFFLINE_CACHE_SYMBOL];
+      else g[ocMod.OFFLINE_CACHE_SYMBOL] = prevShared;
+      cache.dispose();
+      idb.close();
+    }
   });
 });

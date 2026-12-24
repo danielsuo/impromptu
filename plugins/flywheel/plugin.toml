@@ -6,12 +6,17 @@ cmd = ["impromptu-flywheel"]
 handshake = true
 handshake_timeout_ms = 5000
 consumes = ["store.commit.before", "store.commit.after"]
-reads_edges = ["depends_on", "blocks", "replies_to", "superseded_by", "working_on"]
+reads_edges = ["depends_on", "blocks", "child_of", "replies_to", "requests_changes", "superseded_by", "working_on"]
 emits = [
     "trace.flywheel_landing_blocked",
     "trace.flywheel_cleanup",
+    "trace.flywheel_control",
     "task.promoted",
+    "task.unblocked",
+    "task_dispatch.pause",
+    "task_dispatch.resume",
     "trace.flywheel_promote_train",
+    "trace.flywheel_ui_lane",
     "flywheel.batch.assembled",
     "flywheel.batch.peeled",
     "flywheel.batch.verified",
@@ -32,8 +37,13 @@ emit_allow = [
     "store.commit.apply",
     "trace.flywheel_landing_blocked",
     "trace.flywheel_cleanup",
+    "trace.flywheel_control",
     "task.promoted",
+    "task.unblocked",
+    "task_dispatch.pause",
+    "task_dispatch.resume",
     "trace.flywheel_promote_train",
+    "trace.flywheel_ui_lane",
     "flywheel.batch.assembled",
     "flywheel.batch.peeled",
     "flywheel.batch.verified",
@@ -93,8 +103,12 @@ mode = { type = "string", enum = ["worktree", "custom", "none"], default = "work
 root = { type = ["string", "null"], minLength = 1, title = "Workspace root", description = "Directory confining isolated per-task workspaces; cleanup refuses paths outside this root.", "x-reload" = "hot" }
 create_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Create command", description = "Optional argv command creating an isolated workspace (receives FLYWHEEL_TASK_ID and FLYWHEEL_WORKSPACE_PATH).", "x-reload" = "hot", "x-advanced" = true }
 status_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Status command", description = "Optional argv command verifying workspace cleanliness (must exit 0 with empty stdout before deletion).", "x-reload" = "hot", "x-advanced" = true }
+sync_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Sync command", description = "Optional argv command syncing a verified-clean pre-warmed workspace to HEAD (receives FLYWHEEL_SLOT_ID, FLYWHEEL_WORKSPACE_PATH, and FLYWHEEL_HEAD_REV).", "x-reload" = "hot", "x-advanced" = true }
 remove_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Remove command", description = "Optional argv command removing a verified-clean isolated workspace.", "x-reload" = "hot", "x-advanced" = true }
 stale_ttl_secs = { type = "integer", minimum = 0, default = 86400, title = "Stale workspace TTL (seconds)", description = "Age threshold before unattached clean workspaces under workspace.root are pruned.", "x-reload" = "hot" }
+prewarm_root = { type = ["string", "null"], minLength = 1, title = "Pre-warmed pool root", description = "Optional dedicated absolute directory confining pre-warmed HEAD workspace slots (defaults to <workspace.root>/.prewarm when prewarm_pool_size > 0).", "x-reload" = "hot", "x-advanced" = true }
+prewarm_pool_size = { type = "integer", minimum = 0, maximum = 16, default = 0, title = "Pre-warmed pool size", description = "Number of clean pre-warmed HEAD workspaces maintained for fast flywheel task reuse (0 disables).", "x-reload" = "hot" }
+prewarm_ttl_secs = { type = "integer", minimum = 1, default = 3600, title = "Pre-warmed slot TTL (seconds)", description = "Freshness TTL before a ready pre-warmed workspace slot is refreshed or invalidated.", "x-reload" = "hot", "x-advanced" = true }
 
 [[config_schema."x-sections"]]
 type = "object"
@@ -108,6 +122,10 @@ additionalProperties = false
 [config_schema."x-sections".properties]
 fast_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Fast verify command", description = "Fast inner-loop verification argv run before draft upload.", "x-reload" = "hot" }
 test_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Test command", description = "Full test verification argv run before landing.", "x-reload" = "hot" }
+receipt_cache_dir = { type = ["string", "null"], minLength = 1, title = "Proof receipt cache directory", description = "Optional dedicated absolute directory storing content-addressed TreeDigest-bound ProofReceipt JSON files outside all workspace roots.", "x-reload" = "hot", "x-advanced" = true }
+receipt_max_age_secs = { type = "integer", minimum = 0, maximum = 604800, default = 86400, title = "Proof receipt max age (seconds)", description = "Maximum age before a cached ProofReceipt expires (0 disables reuse and recording).", "x-reload" = "hot", "x-advanced" = true }
+tree_digest_roots = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Tree digest subtree roots", description = "Optional workspace-relative subtree roots hashed for ProofReceipt deduplication (empty defaults to ['.']).", "x-reload" = "hot", "x-advanced" = true }
+receipt_env_keys = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Extra receipt env keys", description = "Additional POSIX environment variable names folded into tool_env_sha256 (values are hashed only and never stored).", "x-reload" = "hot", "x-advanced" = true }
 
 [[config_schema."x-sections"]]
 type = "object"
@@ -155,6 +173,12 @@ rollback_cmd = { type = ["array", "null"], items = { type = "string", minLength 
 diff_range_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Diff range command", description = "Optional argv command listing changed files across (from_rev, to_rev] for tiered fast-path classification.", "x-reload" = "hot", "x-advanced" = true }
 docs_verify_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Docs-only verify command", description = "Optional fast argv command verifying docs-only batches without building or restarting.", "x-reload" = "hot", "x-advanced" = true }
 ui_promote_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "UI-only promote command", description = "Optional fast argv command rebuilding/smoking dist/ and hot-swapping UI assets without a Rust rebuild.", "x-reload" = "hot", "x-advanced" = true }
+ui_fast_lane = { type = "string", enum = ["off", "express", "optimistic"], default = "off", title = "UI fast-deploy lane", description = "Fast UI lane for flywheel-scoped pure-UI tasks: off, express (Option A VCS-first ui-fast + express submit), or optimistic (Option B live UiOverlayStack + async submit/reconcile/revert).", "x-reload" = "hot" }
+ui_fast_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "UI fast verify command", description = "Optional argv command running one-shot ephemeral ui-fast and emitting a JSON UiFastReceipt (defaults to in-process ui-fast / imp flywheel ui-fast --json).", "x-reload" = "hot", "x-advanced" = true }
+ui_overlay_root = { type = ["string", "null"], minLength = 1, title = "UI overlay assets root", description = "Optional absolute IMP_UI_ASSETS_ROOT path managed by UiOverlayStack in optimistic mode.", "x-reload" = "hot", "x-advanced" = true }
+ui_overlay_health_url = { type = ["string", "null"], minLength = 1, title = "UI overlay health URL", description = "Optional base URL whose /readyz endpoint is probed after optimistic UI overlay swaps (defaults to main_url).", "x-reload" = "hot", "x-advanced" = true }
+ui_overlay_ttl_secs = { type = "integer", minimum = 1, maximum = 7200, default = 1800, title = "UI overlay TTL (seconds)", description = "Default TTL in seconds before an unlanded optimistic UI overlay patch expires automatically.", "x-reload" = "hot", "x-advanced" = true }
+ui_overlay_max_source_lines = { type = "integer", minimum = 1, maximum = 80, default = 80, title = "UI overlay max source lines", description = "Maximum changed .css/.ts source lines (added + deleted) eligible for optimistic live UI overlay hot-swap.", "x-reload" = "hot", "x-advanced" = true }
 workspace_root = { type = ["string", "null"], minLength = 1, title = "Promoter workspace root", description = "Optional repository root used by the coalesced promoter for diff classification and local assets.", "x-reload" = "hot", "x-advanced" = true }
 plugin_roots = { type = "array", items = { type = "string", minLength = 1 }, default = ["plugins"], title = "UI plugin roots", description = "Repository-relative plugin root prefixes whose <root>/*/ui/ trees participate in UI-only fast-path classification.", "x-reload" = "hot", "x-advanced" = true }
 canary_timeout_secs = { type = "integer", minimum = 1, default = 1200, title = "Canary timeout (seconds)", description = "Hard wall-clock timeout for stage_dev_cmd / promote_main_cmd / ui_promote_cmd.", "x-reload" = "hot" }
@@ -544,28 +568,49 @@ cardinality = "singleton"
 capabilities = [
   "ui.read",
   "ui.navigate",
+  "ui.select",
+  "ui.clipboard",
   "state.read:tasks",
   "state.read:flywheel",
+  "state.write:flywheel",
+  "state.write:tasks",
+  "plugin.action:flywheel",
 ]
 reads = ["tasks", "flywheel"]
-writes = []
+writes = ["flywheel", "tasks"]
 
 [[ui.blocks.representations]]
 paradigm = "imp.module@1"
 min_version = 1
 max_version = 1
 display_modes = ["pane", "drawer", "fullscreen"]
-offline = "online_only"
+offline = "interactive"
 entry = "ui/dist/index.js"
+
+[[ui.blocks.representations]]
+paradigm = "imp.view@1"
+min_version = 1
+max_version = 1
+display_modes = ["inline", "glance"]
+size_slots = ["sm", "md"]
+offline = "snapshot"
+optional_features = ["redact_locked"]
+spec_ref = "ui/glance.view.json"
 
 [ui.capabilities]
 capabilities = [
   "ui.read",
   "ui.navigate",
+  "ui.select",
+  "ui.clipboard",
   "state.read:tasks",
   "state.read:flywheel",
+  "state.write:flywheel",
+  "state.write:tasks",
+  "plugin.action:flywheel",
 ]
 reads = ["tasks", "flywheel"]
+writes = ["flywheel", "tasks"]
 
 [[ui.pages]]
 id = "flywheel"
@@ -579,10 +624,10 @@ default_priority = 30
 mode = "module"
 layout = "pane"
 widget = "flywheel.dashboard"
-params = ["tab", "window", "scope", "executor", "source", "focus"]
+params = ["tab", "window", "scope", "executor", "source", "section", "focus"]
 filter_params = ["window", "executor", "source"]
 keep_inactive_filters = true
-unwind_params = ["focus", "scope", "executor", "source"]
+unwind_params = ["focus", "section", "scope", "executor", "source"]
 slash = "flywheel"
 slash_arg_param = "scope"
 omnibox = true
@@ -592,13 +637,6 @@ focus = true
 enabled = true
 label = "Flywheel"
 placeholder = "Search Flywheel…"
-icon = "pinwheel"
-
-[[ui.layouts]]
-id = "flywheel"
-title = "Flywheel"
-description = "Open Flywheel queueing pressure & landing throughput view."
-command = "workbench.view.flywheel"
 icon = "pinwheel"
 
 [[ui.commands]]

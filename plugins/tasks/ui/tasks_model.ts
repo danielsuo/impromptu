@@ -1,5 +1,5 @@
 // Pure data model, parsers, markdown/principal helpers & filter matching for `plugins/tasks/ui`
-// (`specs/tasks.md` §§3.3, 7.1, 7.2, 7.4, 7.5). Zero DOM, zero raw wait-tag parsing.
+// (`specs/tasks.md`). Zero DOM, zero raw wait-tag parsing.
 
 import { formatDuration, isSafeUrl } from '@imp/core/format';
 import {
@@ -15,6 +15,7 @@ export const TASKS_PROPOSAL_RESOLVE_PREFIX: string = ['', 'api', 'tasks', 'propo
 export const TASKS_INBOX_PREFIX: string = ['', 'api', 'inbox'].join('/');
 export const TASKS_TOOL_ACCESS_KIND = 'tool_access_request' as const;
 export const TASKS_TOOL_ACCESS_SYNC_EVENT = 'imp-tool-access-sync' as const;
+export const TASKS_TRIAGE_SYNC_EVENT = 'imp-triage-sync' as const;
 export const TASKS_DEFAULT_APPROVAL_TTL_SECS = 1800;
 export const TASKS_MAX_NET_APPROVAL_TTL_SECS = 14400;
 export const TASKS_SHELL_NET_SCOPE_NOTE =
@@ -266,7 +267,9 @@ export interface TaskInboxItem {
   readonly kind: string;
   readonly title: string;
   readonly ask: string;
+  readonly why_blocked?: string | null;
   readonly options: readonly string[];
+  readonly recommendation?: string | null;
   readonly requester: string;
   readonly since_ms: number;
   readonly one_way: boolean;
@@ -354,11 +357,26 @@ export interface TaskDecision {
   readonly id: string;
   readonly kind: string;
   readonly question: string;
+  readonly why_blocked?: string | null;
   readonly options: readonly string[];
+  readonly recommendation?: string | null;
+  readonly decider?: string | null;
   readonly requested_by: string;
   readonly requested_at_ms: number;
   readonly resume_status?: TaskStatus;
+  readonly message_id?: string | null;
   readonly inbox_id?: string | null;
+}
+
+/** Normalized 3-part decision card projection shared by Global Needs You and tasks.detail. */
+export interface TaskDecisionCard {
+  readonly question: string;
+  readonly whyBlocked: string | null;
+  readonly options: readonly string[];
+  readonly recommendation: string | null;
+  readonly recommendedIndex: number;
+  readonly decider: string | null;
+  readonly structured: boolean;
 }
 
 export interface TaskFrontierItem {
@@ -414,6 +432,9 @@ export interface TaskDecisionRecord {
   readonly id: string;
   readonly kind: string;
   readonly question: string;
+  readonly why_blocked?: string | null;
+  readonly recommendation?: string | null;
+  readonly decider?: string | null;
   readonly answer: string;
   readonly resolved_by: string;
   readonly resolved_at_ms: number;
@@ -464,6 +485,7 @@ export interface TaskRow {
   readonly origin_message_id?: string | null;
   readonly origin_thread_id?: string | null;
   readonly discussion_thread_id?: string | null;
+  readonly activity_thread_id?: string | null;
   readonly thread_id?: string | null;
   readonly parent_id?: string | null;
   readonly parent_title?: string | null;
@@ -505,7 +527,12 @@ export interface TaskDetailPayload {
   readonly edges?: TaskEdgesView | null;
   readonly review_history?: readonly TaskReviewRecord[];
   readonly thread_id?: string | null;
+  readonly discussion_thread_id?: string | null;
+  readonly thread_channel?: string | null;
+  readonly shared_thread?: boolean;
   readonly thread?: readonly TaskThreadMessage[];
+  readonly activity_thread_id?: string | null;
+  readonly activity_thread?: readonly TaskThreadMessage[];
   readonly readiness_ready: boolean;
   readonly readiness_unblocks_count: number;
   readonly timeline: readonly TaskTimelineEvent[];
@@ -692,9 +719,19 @@ function asRefString(v: unknown): string | null {
   return asString(v);
 }
 
+const EMPTY_FROZEN_LIST: readonly never[] = Object.freeze([]);
+const EMPTY_STR_LIST: readonly string[] = EMPTY_FROZEN_LIST;
+
 function asStringList(v: unknown): readonly string[] {
-  if (!Array.isArray(v)) return [];
-  return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim());
+  if (!Array.isArray(v) || v.length === 0) return EMPTY_STR_LIST;
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i += 1) {
+    const x: unknown = v[i];
+    if (typeof x !== 'string') continue;
+    const t = x.trim();
+    if (t.length > 0) out.push(t);
+  }
+  return out.length > 0 ? Object.freeze(out) : EMPTY_STR_LIST;
 }
 
 function asFiniteNumber(v: unknown, fallback = 0): number {
@@ -968,7 +1005,7 @@ export function resolveWaitingEntryKind(entry: TaskWaitingEntry): TaskWaitingEnt
 }
 
 function parseWaitingEntries(raw: unknown): readonly TaskWaitingEntry[] {
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw) || raw.length === 0) return EMPTY_FROZEN_LIST;
   const out: TaskWaitingEntry[] = [];
   for (const item of raw) {
     if (!isRecord(item)) continue;
@@ -1025,25 +1062,172 @@ function parseRollup(raw: unknown): TaskRollup | null {
   });
 }
 
+/** Document event emitted by `tasks.detail` to share the active task's resolved discussion thread ID with Workbench. */
+export const WORKBENCH_TASK_TARGET_EVENT = 'imp-workbench-task-target' as const;
+
 function parseDecision(raw: unknown): TaskDecision | null {
   if (!isRecord(raw)) return null;
   const id = asString(raw['id']) ?? '';
-  const question = asString(raw['question']) ?? '';
-  if (!id && !question) return null;
+  const whyBlocked = asString(raw['why_blocked']);
+  const question = asString(raw['question']) ?? whyBlocked ?? '';
+  if (!id && !question && !whyBlocked) return null;
+  const recommendation = asString(raw['recommendation']);
+  const decider = asString(raw['decider']);
+  const messageId = asString(raw['message_id']);
   return Object.freeze({
     id,
     kind: asString(raw['kind']) ?? 'question',
     question,
+    ...(whyBlocked ? { why_blocked: whyBlocked } : {}),
     options: Object.freeze([...asStringList(raw['options'])]),
+    ...(recommendation ? { recommendation } : {}),
+    ...(decider ? { decider } : {}),
     requested_by: asString(raw['requested_by']) ?? '',
     requested_at_ms: asFiniteNumber(raw['requested_at_ms'], 0),
     ...(raw['resume_status'] ? { resume_status: normalizeTaskStatus(raw['resume_status']) } : {}),
+    ...(messageId ? { message_id: messageId } : {}),
     inbox_id: asString(raw['inbox_id']),
   });
 }
 
+function normDecisionToken(s: string): string {
+  return s.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/** Returns the index of the option unambiguously matching `recommendation`, or `-1`. */
+export function matchRecommendedOptionIndex(
+  options: readonly string[],
+  recommendation: string | null | undefined,
+): number {
+  const rec = recommendation ? normDecisionToken(recommendation) : '';
+  if (!rec || options.length === 0) return -1;
+  let exactIdx = -1;
+  let bestPrefixIdx = -1;
+  let bestPrefixLen = 0;
+  let prefixTie = false;
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = normDecisionToken(options[i] ?? '');
+    if (!opt) continue;
+    if (opt === rec) {
+      if (exactIdx >= 0) return -1;
+      exactIdx = i;
+      continue;
+    }
+    if (rec.startsWith(opt)) {
+      const rest = rec.slice(opt.length);
+      if (/^(?:[:.,;!]|\s+(?:[\u2014\u2013\-:(]|because\b))/.test(rest)) {
+        if (opt.length > bestPrefixLen) {
+          bestPrefixIdx = i;
+          bestPrefixLen = opt.length;
+          prefixTie = false;
+        } else if (opt.length === bestPrefixLen) {
+          prefixTie = true;
+        }
+      }
+    }
+  }
+  if (exactIdx >= 0) return exactIdx;
+  return prefixTie ? -1 : bestPrefixIdx;
+}
+
+/** Projects a normalized 3-part decision card (`why_blocked`, `options[]`, `recommendation`). */
+export function resolveTaskDecisionCard(input: {
+  readonly question?: string | null | undefined;
+  readonly why_blocked?: string | null | undefined;
+  readonly options?: readonly string[] | undefined;
+  readonly recommendation?: string | null | undefined;
+  readonly decider?: string | null | undefined;
+  readonly fallbackAsk?: string | null | undefined;
+  readonly fallbackWhyBlocked?: string | null | undefined;
+}): TaskDecisionCard {
+  const rawQ = input.question?.trim() || '';
+  const rawRec = input.recommendation?.trim() || null;
+  const rawWhy = input.why_blocked?.trim()
+    || (rawRec ? (input.fallbackWhyBlocked?.trim() || '') : '')
+    || null;
+  const options = Object.freeze((input.options ?? []).map((o) => o.trim()).filter((o) => o.length > 0));
+  const question = rawQ || rawWhy || input.fallbackAsk?.trim() || 'Reply to unblock this task.';
+  const whyBlocked = rawWhy;
+  const decider = input.decider?.trim() || null;
+  const structured = Boolean(whyBlocked || rawRec);
+  return Object.freeze({
+    question,
+    whyBlocked,
+    options,
+    recommendation: rawRec,
+    recommendedIndex: matchRecommendedOptionIndex(options, rawRec),
+    decider,
+    structured,
+  });
+}
+
+/** Resolves a task's human-facing discussion thread ID, excluding a mirrored `activity_thread_id`. */
+export function resolveTaskDiscussionThreadId(task: {
+  readonly discussion_thread_id?: string | null;
+  readonly activity_thread_id?: string | null;
+  readonly thread_id?: string | null;
+  readonly origin_thread_id?: string | null;
+}): string | null {
+  const disc = task.discussion_thread_id?.trim() || '';
+  if (disc) return disc;
+  const act = task.activity_thread_id?.trim() || '';
+  const tid = task.thread_id?.trim() || '';
+  if (tid && tid !== act) return tid;
+  const orig = task.origin_thread_id?.trim() || '';
+  return orig || null;
+}
+
+/** Splits `derived_from` origins into the pinned primary origin and secondary "Also linked from" entries. */
+export function partitionTaskOrigins(
+  origins: readonly TaskOriginEntry[],
+  originMessageId?: string | null,
+): { readonly primary: TaskOriginEntry | null; readonly alsoLinked: readonly TaskOriginEntry[] } {
+  if (origins.length === 0) return { primary: null, alsoLinked: [] };
+  const want = originMessageId?.trim().replace(/^node:/, '') ?? '';
+  const idx = want ? origins.findIndex((o) => o.id === want || o.handle === `node:${want}`) : 0;
+  const primaryIdx = idx >= 0 ? idx : 0;
+  const primary = origins[primaryIdx] ?? null;
+  const alsoLinked = origins.filter((_, i) => i !== primaryIdx);
+  return { primary, alsoLinked };
+}
+
+/**
+ * Scopes inline discussion messages for `taskId`.
+ * In `1:N` shared threads, keeps only `body.node_id === taskId` plus origin messages (or the thread
+ * root when no origin ID is known). In `0:1` / `1:1` threads, keeps unscoped Chat replies too while
+ * still filtering out messages explicitly tagged with another task's `node_id`.
+ */
+export function scopeTaskThreadMessages(
+  messages: readonly TaskThreadMessage[],
+  opts: {
+    readonly taskId: string;
+    readonly threadId?: string | null | undefined;
+    readonly originMessageId?: string | null | undefined;
+    readonly originIds?: readonly string[] | undefined;
+    readonly sharedThread?: boolean | undefined;
+  },
+): readonly TaskThreadMessage[] {
+  const origins = new Set<string>();
+  const primary = opts.originMessageId?.trim().replace(/^node:/, '');
+  if (primary) origins.add(primary);
+  for (const raw of opts.originIds ?? []) {
+    const clean = raw.trim().replace(/^node:/, '');
+    if (clean) origins.add(clean);
+  }
+  const tid = opts.threadId?.trim() || '';
+  const shared = opts.sharedThread === true;
+  return messages.filter((m) => {
+    const nid = m.node_id?.trim() || '';
+    if (nid === opts.taskId) return true;
+    if (origins.has(m.id)) return true;
+    if (shared) return origins.size === 0 && tid.length > 0 && m.id === tid;
+    if (tid.length > 0 && m.id === tid) return true;
+    return nid.length === 0;
+  });
+}
+
 function parsePrereqEntries(raw: unknown): readonly TaskPrereqEntry[] {
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw) || raw.length === 0) return EMPTY_FROZEN_LIST;
   const out: TaskPrereqEntry[] = [];
   for (const p of raw) {
     if (!isRecord(p)) continue;
@@ -1120,14 +1304,14 @@ function parseAttention(raw: unknown): TaskAttention | null {
     since_ms: asFiniteNumber(raw['since_ms'], 0),
     ...(stall_kind ? { stall_kind } : {}),
     ...(stall ? { stall } : {}),
-    inline_actions: Object.freeze([...asStringList(raw['inline_actions'])]),
+    inline_actions: asStringList(raw['inline_actions']),
   });
 }
 
 function parseReviewView(raw: unknown): TaskReviewView | null {
   if (!isRecord(raw)) return null;
   return Object.freeze({
-    reviewers: Object.freeze([...asStringList(raw['reviewers'])]),
+    reviewers: asStringList(raw['reviewers']),
     round: Math.max(1, asNonNegInt(raw['round'], 1)),
     approvals: asNonNegInt(raw['approvals'], 0),
     required_approvals: Math.max(1, asNonNegInt(raw['required_approvals'], 1)),
@@ -1153,7 +1337,7 @@ function parseChangeView(raw: unknown): TaskChangeView | null {
     batch_phase: asString(raw['batch_phase']),
     batch_tier: asString(raw['batch_tier']),
     peel_count: asOptNumber(raw['peel_count']),
-    conflict_files: Object.freeze([...asStringList(raw['conflict_files'])]),
+    conflict_files: asStringList(raw['conflict_files']),
     diff_stat,
     review_url: asString(raw['review_url']),
   });
@@ -1163,14 +1347,14 @@ function parseEdgesView(raw: unknown): TaskEdgesView | null {
   if (!isRecord(raw)) return null;
   return Object.freeze({
     parent_id: asString(raw['parent_id']),
-    child_ids: Object.freeze([...asStringList(raw['child_ids'])]),
-    depends_on: Object.freeze([...asStringList(raw['depends_on'])]),
-    unblocks: Object.freeze([...asStringList(raw['unblocks'])]),
-    derived_from: Object.freeze([...asStringList(raw['derived_from'])]),
-    relates_to: Object.freeze([...asStringList(raw['relates_to'])]),
-    assigned_to: Object.freeze([...asStringList(raw['assigned_to'])]),
-    review_by: Object.freeze([...asStringList(raw['review_by'])]),
-    working_on: Object.freeze([...asStringList(raw['working_on'])]),
+    child_ids: asStringList(raw['child_ids']),
+    depends_on: asStringList(raw['depends_on']),
+    unblocks: asStringList(raw['unblocks']),
+    derived_from: asStringList(raw['derived_from']),
+    relates_to: asStringList(raw['relates_to']),
+    assigned_to: asStringList(raw['assigned_to']),
+    review_by: asStringList(raw['review_by']),
+    working_on: asStringList(raw['working_on']),
   });
 }
 
@@ -1366,13 +1550,17 @@ function parseInboxItem(raw: unknown): TaskInboxItem | null {
   if (!id) return null;
   const reason = raw['reason'] === 'review' ? 'review' : 'decision';
   const ask = asString(raw['ask']) ?? asString(raw['title']) ?? 'Pending request';
+  const whyBlocked = asString(raw['why_blocked']);
+  const recommendation = asString(raw['recommendation']);
   return Object.freeze({
     id,
     reason,
     kind: asString(raw['kind']) ?? 'input_request',
     title: asString(raw['title']) ?? ask,
     ask,
+    ...(whyBlocked ? { why_blocked: whyBlocked } : {}),
     options: Object.freeze([...asStringList(raw['options'])]),
+    ...(recommendation ? { recommendation } : {}),
     requester: asString(raw['requester']) ?? '',
     since_ms: asFiniteNumber(raw['since_ms'], 0),
     one_way: Boolean(raw['one_way']),
@@ -1552,11 +1740,17 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     const question = asString(h['question']) ?? '';
     const answer = asString(h['answer']) ?? '';
     if (!hid && !question && !answer) continue;
+    const hWhy = asString(h['why_blocked']);
+    const hRec = asString(h['recommendation']);
+    const hDecider = asString(h['decider']);
     decision_history.push(
       Object.freeze({
         id: hid,
         kind: asString(h['kind']) ?? 'question',
-        question,
+        question: question || hWhy || '',
+        ...(hWhy ? { why_blocked: hWhy } : {}),
+        ...(hRec ? { recommendation: hRec } : {}),
+        ...(hDecider ? { decider: hDecider } : {}),
         answer,
         resolved_by: asString(h['resolved_by']) ?? '',
         resolved_at_ms: asFiniteNumber(h['resolved_at_ms'], 0),
@@ -1614,11 +1808,11 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     ...(blocker ? { blocker } : {}),
     resolution: asString(raw['resolution']),
     superseded_by: normalizeTaskRefId(pickStr('superseded_by')),
-    acceptance: Object.freeze([...asStringList(raw['acceptance'])]),
-    steps: Object.freeze([...asStringList(raw['steps'])]),
-    file_scopes: Object.freeze([...asStringList(raw['file_scopes'])]),
+    acceptance: asStringList(raw['acceptance']),
+    steps: asStringList(raw['steps']),
+    file_scopes: asStringList(raw['file_scopes']),
     is_container: Boolean(raw['is_container']),
-    tags: Object.freeze([...asStringList(raw['tags'])]),
+    tags: asStringList(raw['tags']),
     version: asFiniteNumber(raw['version'], 1),
     updated_at: asFiniteNumber(raw['updated_at'], 0),
     created_ms: asOptNumber(raw['created_ms']),
@@ -1629,17 +1823,18 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
     origin_message_id: pickStr('origin_message_id'),
     origin_thread_id: pickStr('origin_thread_id'),
     discussion_thread_id: pickStr('discussion_thread_id'),
+    activity_thread_id: pickStr('activity_thread_id'),
     thread_id: pickStr('thread_id'),
     parent_id: asString(raw['parent_id']),
     parent_title: asString(raw['parent_title']),
-    children_ids: Object.freeze([...asStringList(raw['children_ids'])]),
-    depends_on: Object.freeze([...asStringList(raw['depends_on'])]),
-    derived_from: Object.freeze([...asStringList(raw['derived_from'])]),
-    origins: Object.freeze(origins),
+    children_ids: asStringList(raw['children_ids']),
+    depends_on: asStringList(raw['depends_on']),
+    derived_from: asStringList(raw['derived_from']),
+    origins: origins.length > 0 ? Object.freeze(origins) : EMPTY_FROZEN_LIST,
     prerequisites,
     rollup: parseRollup(raw['rollup']),
-    decision: parseDecision(raw['decision']),
-    decision_history: Object.freeze(decision_history),
+    decision: parseDecision(raw['decision'] ?? rawBody?.['decision']),
+    decision_history: decision_history.length > 0 ? Object.freeze(decision_history) : EMPTY_FROZEN_LIST,
     waiting_on: parseWaitingEntries(raw['waiting_on']),
     descendant_waiting: parseWaitingEntries(raw['descendant_waiting']),
     unblocks_count: typeof raw['unblocks_count'] === 'number' && Number.isFinite(raw['unblocks_count'])
@@ -1647,7 +1842,7 @@ export function parseTaskRow(raw: unknown): TaskRow | null {
       : null,
     ...(Object.hasOwn(raw, 'attention_reason') ? { attention_reason: normalizeAttentionReason(raw['attention_reason']) } : {}),
     ...(Object.hasOwn(raw, 'attention') ? { attention: parseAttention(raw['attention']) } : {}),
-    ...(Array.isArray(raw['areas']) ? { areas: Object.freeze([...asStringList(raw['areas'])]) } : {}),
+    ...(Array.isArray(raw['areas']) ? { areas: asStringList(raw['areas']) } : {}),
     review: parseReviewView(raw['review']),
     change: parseChangeView(raw['change']),
     edges: parseEdgesView(raw['edges']),
@@ -1719,14 +1914,15 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
       );
     }
   }
-  const thread: TaskThreadMessage[] = [];
-  if (Array.isArray(raw['thread'])) {
-    for (const m of raw['thread']) {
+  const parseThreadList = (val: unknown): readonly TaskThreadMessage[] => {
+    if (!Array.isArray(val)) return Object.freeze([]);
+    const out: TaskThreadMessage[] = [];
+    for (const m of val) {
       if (!isRecord(m)) continue;
       const mid = asString(m['id']);
       const body = typeof m['body'] === 'string' ? m['body'] : '';
       if (!mid || !body.trim()) continue;
-      thread.push(
+      out.push(
         Object.freeze({
           id: mid,
           author: asString(m['author']) ?? 'unknown',
@@ -1738,7 +1934,14 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
         }),
       );
     }
-  }
+    return Object.freeze(out);
+  };
+  const thread = parseThreadList(raw['thread']);
+  const activityThread = parseThreadList(raw['activity_thread']);
+  const activityThreadId = asString(raw['activity_thread_id']) ?? task.activity_thread_id ?? null;
+  const resolvedThreadId = asString(raw['discussion_thread_id'])
+    ?? asString(raw['thread_id'])
+    ?? resolveTaskDiscussionThreadId({ ...task, activity_thread_id: activityThreadId });
   return Object.freeze({
     store_id: asString(raw['store_id']) ?? 'default',
     task,
@@ -1749,8 +1952,13 @@ export function parseTaskDetailResponse(raw: unknown): TaskDetailPayload | null 
     unblocks: parsePrereqEntries(raw['unblocks']),
     edges: parseEdgesView(raw['edges']) ?? task.edges ?? null,
     review_history: Object.freeze(review_history),
-    thread_id: asString(raw['thread_id']) ?? task.discussion_thread_id ?? task.thread_id ?? task.origin_thread_id ?? null,
-    thread: Object.freeze(thread),
+    thread_id: resolvedThreadId,
+    discussion_thread_id: resolvedThreadId,
+    thread_channel: asString(raw['thread_channel']),
+    shared_thread: raw['shared_thread'] === true,
+    thread,
+    activity_thread_id: activityThreadId,
+    activity_thread: activityThread,
     readiness_ready: readiness ? readiness['ready'] !== false : true,
     readiness_unblocks_count: readiness ? asFiniteNumber(readiness['unblocks_count'], 0) : 0,
     timeline: Object.freeze(timeline),
@@ -2300,7 +2508,7 @@ export function resolveTaskAttention(
     const since = task.decision?.requested_at_ms && task.decision.requested_at_ms > 0
       ? task.decision.requested_at_ms
       : waitSince;
-    const ask = task.decision?.question || task.blocked_reason || task.summary || task.origins.find((o) => o.exists && o.text)?.text || 'Decision needed from you';
+    const ask = task.decision?.question || task.decision?.why_blocked || task.blocked_reason || task.summary || task.origins.find((o) => o.exists && o.text)?.text || 'Decision needed from you';
     return Object.freeze({ reason: 'decision', ask, unblocks_count: unblocks, since_ms: since, inline_actions: ['decide', 'defer'] });
   }
   if (isReview) {
@@ -2419,14 +2627,23 @@ export function computeTransitiveUnblocksMap(tasks: readonly TaskRow[]): Readonl
       counts.set(t.id, t.unblocks_count);
       continue;
     }
+    const direct = reverse.get(t.id);
+    if (!direct || direct.length === 0) {
+      counts.set(t.id, 0);
+      continue;
+    }
     const visited = new Set<string>([t.id]);
-    const queue: string[] = [...(reverse.get(t.id) ?? [])];
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
+    const queue: string[] = [...direct];
+    let qi = 0;
+    while (qi < queue.length) {
+      const cur = queue[qi++]!;
       if (visited.has(cur)) continue;
       visited.add(cur);
-      for (const nxt of reverse.get(cur) ?? []) {
-        if (!visited.has(nxt)) queue.push(nxt);
+      const next = reverse.get(cur);
+      if (next) {
+        for (const nxt of next) {
+          if (!visited.has(nxt)) queue.push(nxt);
+        }
       }
     }
     counts.set(t.id, Math.max(0, visited.size - 1));
@@ -3530,7 +3747,7 @@ export function buildTaskSearchItems(
   const out: PageSearchItem[] = [];
   const seen = new Set<string>();
   for (const { task: t, category, workstream } of entries) {
-    if (seen.has(t.id) || out.length >= 500) continue;
+    if (seen.has(t.id)) continue;
     seen.add(t.id);
     const assignee = resolveTaskAssignee(t);
     const areas = extractTaskAreas(t);
@@ -3576,7 +3793,6 @@ export function buildTaskSearchItems(
     });
   }
   for (const p of opts.proposals ?? []) {
-    if (out.length >= 500) break;
     const pTags = ['proposal', 'attention', 'needs_you', 'reason:triage'];
     if (p.area) {
       const at = sanitizeNodeSearchTag(`area:${p.area}`, TASK_TAG_EXCLUDE);
@@ -3596,7 +3812,6 @@ export function buildTaskSearchItems(
     });
   }
   for (const tr of opts.triageItems ?? []) {
-    if (out.length >= 500) break;
     const tc = tr.context;
     const label = tc?.headline || tr.title || tr.id;
     const desc = [
@@ -3625,7 +3840,6 @@ export function buildTaskSearchItems(
     });
   }
   for (const ib of opts.inboxItems ?? []) {
-    if (out.length >= 500) break;
     out.push({
       id: `item:inbox:${ib.id}`,
       label: clipSearchText(ib.title || ib.id, 120),
@@ -4168,4 +4382,505 @@ export function splitTaskMentionSpans(text: string): readonly TaskMentionSpan[] 
   }
   if (cursor < text.length) out.push({ kind: 'text', text: text.slice(cursor) });
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// O(N) exact revision-tuple diffing (zero full-payload JSON serialization).
+// ---------------------------------------------------------------------------
+
+/** Input feeds tracked by `diffTasksBoardRevision` for `tasks.board`. */
+export interface TasksBoardDataInput {
+  readonly tasks: readonly TaskRow[];
+  readonly doneTasks: readonly TaskRow[];
+  readonly proposals: readonly TaskProposal[];
+  readonly triageItems: readonly TaskTriageItem[];
+  readonly inboxItems: readonly TaskInboxItem[];
+  readonly pendingApprovals: readonly TaskPendingApproval[];
+  readonly workstreams: readonly WorkstreamView[] | undefined;
+  readonly completedWorkstreamCount: number | undefined;
+  readonly pendingById: ReadonlyMap<string, string>;
+}
+
+/** Compact revision-tuple fingerprint and per-feed monotonic epochs for `tasks.board`. */
+export interface TasksBoardRevision {
+  readonly rev: number;
+  readonly sig: string;
+  readonly changed: boolean;
+  readonly tasksRev: number;
+  readonly doneRev: number;
+  readonly proposalsRev: number;
+  readonly triageRev: number;
+  readonly inboxRev: number;
+  readonly approvalsRev: number;
+  readonly workstreamsRev: number;
+  readonly pendingRev: number;
+  readonly snapshot: TasksBoardDataInput;
+}
+
+const EMPTY_PENDING_SNAPSHOT: ReadonlyMap<string, string> = new Map();
+
+function sameStrList(
+  a: readonly string[] | null | undefined,
+  b: readonly string[] | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameList<T>(
+  a: readonly T[] | null | undefined,
+  b: readonly T[] | null | undefined,
+  eq: (x: T, y: T) => boolean,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!eq(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
+function samePrimRecord<V>(
+  a: Readonly<Record<string, V>> | null | undefined,
+  b: Readonly<Record<string, V>> | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  let aCount = 0;
+  for (const k in a) {
+    if (!Object.hasOwn(a, k)) continue;
+    if (!Object.hasOwn(b, k) || a[k] !== b[k]) return false;
+    aCount += 1;
+  }
+  let bCount = 0;
+  for (const k in b) {
+    if (Object.hasOwn(b, k)) bCount += 1;
+  }
+  return aCount === bCount;
+}
+
+function sameStringMap(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+/** Exact structural equality for small card/summary/UI revision tuples without JSON serialization. */
+export function sameTaskValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
+    return typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b);
+  }
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    const ba = b as readonly unknown[];
+    if (a.length !== ba.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!sameTaskValue(a[i], ba[i])) return false;
+    }
+    return true;
+  }
+  const ao = a as Readonly<Record<string, unknown>>;
+  const bo = b as Readonly<Record<string, unknown>>;
+  let aCount = 0;
+  for (const k in ao) {
+    if (!Object.hasOwn(ao, k)) continue;
+    if (!Object.hasOwn(bo, k) || !sameTaskValue(ao[k], bo[k])) return false;
+    aCount += 1;
+  }
+  let bCount = 0;
+  for (const k in bo) {
+    if (Object.hasOwn(bo, k)) bCount += 1;
+  }
+  return aCount === bCount;
+}
+
+function sameWaitingList(
+  a: readonly TaskWaitingEntry[] | null | undefined,
+  b: readonly TaskWaitingEntry[] | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  const n = a.length;
+  if (n !== b.length) return false;
+  for (let i = 0; i < n; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x !== y && (x.kind !== y.kind || x.target !== y.target || x.label !== y.label || x.since_ms !== y.since_ms)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameOriginEntry(a: TaskOriginEntry, b: TaskOriginEntry): boolean {
+  return a === b || (
+    a.id === b.id && a.handle === b.handle && a.exists === b.exists && a.deleted === b.deleted
+    && a.title === b.title && a.text === b.text && a.author === b.author
+    && a.channel === b.channel && a.thread_id === b.thread_id && a.stub === b.stub
+  );
+}
+
+function samePrereqEntry(a: TaskPrereqEntry, b: TaskPrereqEntry): boolean {
+  return a === b || (
+    a.id === b.id && a.exists === b.exists && a.deleted === b.deleted && a.title === b.title
+    && a.status === b.status && a.resolved === b.resolved && a.stub === b.stub
+  );
+}
+
+function sameFrontierItem(a: TaskFrontierItem, b: TaskFrontierItem): boolean {
+  return a === b || (a.id === b.id && a.status === b.status && a.title === b.title && a.active_form === b.active_form);
+}
+
+function sameRollup(a: TaskRollup | null | undefined, b: TaskRollup | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.leaf_done === b.leaf_done && a.leaf_total === b.leaf_total
+    && a.active_leaves === b.active_leaves && a.live === b.live
+    && a.own_decision === b.own_decision && a.descendant_decisions === b.descendant_decisions
+    && samePrimRecord(a.direct_counts, b.direct_counts)
+    && samePrimRecord(a.leaf_counts, b.leaf_counts)
+    && sameList(a.frontier, b.frontier, sameFrontierItem);
+}
+
+function sameBlocker(a: TaskBlocker | null | undefined, b: TaskBlocker | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.category === b.category && a.label === b.label && a.summary === b.summary
+    && a.stage === b.stage && a.target === b.target && a.dependency_count === b.dependency_count
+    && a.circuit_open === b.circuit_open && a.detail === b.detail;
+}
+
+function sameDecision(a: TaskDecision | null | undefined, b: TaskDecision | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.kind === b.kind && a.requested_at_ms === b.requested_at_ms
+    && a.question === b.question && a.why_blocked === b.why_blocked
+    && a.recommendation === b.recommendation && a.decider === b.decider
+    && a.requested_by === b.requested_by && a.resume_status === b.resume_status
+    && a.message_id === b.message_id && a.inbox_id === b.inbox_id
+    && sameStrList(a.options, b.options);
+}
+
+function sameDecisionRecord(a: TaskDecisionRecord, b: TaskDecisionRecord): boolean {
+  return a === b || (
+    a.id === b.id && a.kind === b.kind && a.resolved_at_ms === b.resolved_at_ms
+    && a.question === b.question && a.why_blocked === b.why_blocked
+    && a.recommendation === b.recommendation && a.decider === b.decider
+    && a.answer === b.answer && a.resolved_by === b.resolved_by
+  );
+}
+
+function sameStallInfo(a: TaskStallInfo | null | undefined, b: TaskStallInfo | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.stage === b.stage && a.label === b.label && a.cause === b.cause
+    && a.count === b.count && a.limit === b.limit && a.sla_ms === b.sla_ms
+    && a.circuit_open === b.circuit_open && a.actor === b.actor
+    && a.actor_state === b.actor_state && a.actor_tool === b.actor_tool
+    && a.actor_last_seen_ms === b.actor_last_seen_ms
+    && sameStrList(a.conflict_files, b.conflict_files);
+}
+
+function sameAttention(a: TaskAttention | null | undefined, b: TaskAttention | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.reason === b.reason && a.since_ms === b.since_ms && a.unblocks_count === b.unblocks_count
+    && a.stall_kind === b.stall_kind && a.ask === b.ask
+    && sameStrList(a.inline_actions, b.inline_actions)
+    && sameStallInfo(a.stall, b.stall);
+}
+
+function sameReviewView(a: TaskReviewView | null | undefined, b: TaskReviewView | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.round === b.round && a.approvals === b.approvals
+    && a.required_approvals === b.required_approvals && sameStrList(a.reviewers, b.reviewers);
+}
+
+function sameDiffStat(a: TaskDiffStat | null | undefined, b: TaskDiffStat | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.additions === b.additions && a.deletions === b.deletions && a.files === b.files;
+}
+
+function sameChangeView(a: TaskChangeView | null | undefined, b: TaskChangeView | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.pending_change === b.pending_change && a.submitted_change === b.submitted_change
+    && a.promoted_rev === b.promoted_rev && a.state === b.state
+    && a.batch_id === b.batch_id && a.batch_phase === b.batch_phase && a.batch_tier === b.batch_tier
+    && a.peel_count === b.peel_count && a.review_url === b.review_url
+    && (a.diff_stat === b.diff_stat || sameDiffStat(a.diff_stat, b.diff_stat))
+    && (a.conflict_files === b.conflict_files || sameStrList(a.conflict_files, b.conflict_files));
+}
+
+function sameEdgesView(a: TaskEdgesView | null | undefined, b: TaskEdgesView | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.parent_id === b.parent_id
+    && sameStrList(a.child_ids, b.child_ids) && sameStrList(a.depends_on, b.depends_on)
+    && sameStrList(a.unblocks, b.unblocks) && sameStrList(a.derived_from, b.derived_from)
+    && sameStrList(a.relates_to, b.relates_to) && sameStrList(a.assigned_to, b.assigned_to)
+    && sameStrList(a.review_by, b.review_by) && sameStrList(a.working_on, b.working_on);
+}
+
+function sameTaskRowNested(a: TaskRow, b: TaskRow): boolean {
+  return (a.tags === b.tags || sameStrList(a.tags, b.tags))
+    && (a.areas === b.areas || sameStrList(a.areas, b.areas))
+    && (a.dispatched_workers === b.dispatched_workers || sameStrList(a.dispatched_workers, b.dispatched_workers))
+    && (a.dispatched_reviewers === b.dispatched_reviewers || sameStrList(a.dispatched_reviewers, b.dispatched_reviewers))
+    && (a.reviewers === b.reviewers || sameStrList(a.reviewers, b.reviewers))
+    && (a.children_ids === b.children_ids || sameStrList(a.children_ids, b.children_ids))
+    && (a.depends_on === b.depends_on || sameStrList(a.depends_on, b.depends_on))
+    && (a.derived_from === b.derived_from || sameStrList(a.derived_from, b.derived_from))
+    && (a.file_scopes === b.file_scopes || sameStrList(a.file_scopes, b.file_scopes))
+    && (a.acceptance === b.acceptance || sameStrList(a.acceptance, b.acceptance))
+    && (a.steps === b.steps || sameStrList(a.steps, b.steps))
+    && (a.waiting_on === b.waiting_on || sameWaitingList(a.waiting_on, b.waiting_on))
+    && (a.descendant_waiting === b.descendant_waiting || sameWaitingList(a.descendant_waiting, b.descendant_waiting))
+    && (a.attention === b.attention || sameAttention(a.attention, b.attention))
+    && (a.blocker === b.blocker || sameBlocker(a.blocker, b.blocker))
+    && (a.review === b.review || sameReviewView(a.review, b.review))
+    && (a.change === b.change || sameChangeView(a.change, b.change))
+    && (a.rollup === b.rollup || sameRollup(a.rollup, b.rollup))
+    && (a.decision === b.decision || sameDecision(a.decision, b.decision))
+    && (a.edges === b.edges || sameEdgesView(a.edges, b.edges))
+    && (a.prerequisites === b.prerequisites || sameList(a.prerequisites, b.prerequisites, samePrereqEntry))
+    && (a.origins === b.origins || sameList(a.origins, b.origins, sameOriginEntry))
+    && (a.decision_history === b.decision_history || sameList(a.decision_history, b.decision_history, sameDecisionRecord));
+}
+
+/** Exact O(1)-allocation revision-tuple comparison across every `TaskRow` field (header-first). */
+export function sameTaskRow(a: TaskRow, b: TaskRow): boolean {
+  if (a === b) return true;
+  return a.version === b.version && a.updated_at === b.updated_at && a.id === b.id
+    && a.status === b.status && a.priority === b.priority && a.is_container === b.is_container
+    && a.unblocks_count === b.unblocks_count && a.attention_reason === b.attention_reason
+    && a.active_form_at_ms === b.active_form_at_ms && a.stage_entered_ms === b.stage_entered_ms
+    && a.completed_at_ms === b.completed_at_ms && a.deferred_until_ms === b.deferred_until_ms
+    && a.created_ms === b.created_ms && a.circuit_open === b.circuit_open
+    && a.blocked_kind === b.blocked_kind && a.resolution === b.resolution
+    && a.superseded_by === b.superseded_by && a.parent_id === b.parent_id
+    && a.parent_title === b.parent_title && a.owner === b.owner && a.assignee === b.assignee
+    && a.dispatched_worker === b.dispatched_worker && a.dispatched_reviewer === b.dispatched_reviewer
+    && a.dispatched_agent === b.dispatched_agent && a.dispatched_pm === b.dispatched_pm
+    && a.channel === b.channel && a.title === b.title && a.active_form === b.active_form
+    && a.summary === b.summary && a.blocked_reason === b.blocked_reason
+    && a.parked_reason === b.parked_reason && a.parked_stage === b.parked_stage
+    && a.last_promote_error === b.last_promote_error && a.last_canary_error === b.last_canary_error
+    && a.last_submit_error === b.last_submit_error && a.last_dispatch_error === b.last_dispatch_error
+    && a.origin_message_id === b.origin_message_id && a.origin_thread_id === b.origin_thread_id
+    && a.discussion_thread_id === b.discussion_thread_id && a.activity_thread_id === b.activity_thread_id
+    && a.thread_id === b.thread_id && a.description === b.description
+    && sameTaskRowNested(a, b);
+}
+
+function sameTaskRowList(a: readonly TaskRow[], b: readonly TaskRow[]): boolean {
+  if (a === b) return true;
+  const n = a.length;
+  if (n !== b.length) return false;
+  for (let i = 0; i < n; i += 1) {
+    if (!sameTaskRow(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
+function sameProposalMember(a: TaskProposalMember, b: TaskProposalMember): boolean {
+  return a === b || (a.id === b.id && a.exists === b.exists && a.status === b.status && a.title === b.title);
+}
+
+/** Exact revision-tuple comparison across every `TaskProposal` field. */
+export function sameTaskProposal(a: TaskProposal, b: TaskProposal): boolean {
+  if (a === b) return true;
+  return a.id === b.id && a.node_version === b.node_version && a.updated_at === b.updated_at
+    && a.score === b.score && a.title === b.title && a.rule === b.rule && a.area === b.area
+    && sameStrList(a.member_ids, b.member_ids)
+    && sameList(a.members, b.members, sameProposalMember);
+}
+
+function sameTriageFinding(a: TaskTriageFinding, b: TaskTriageFinding): boolean {
+  return a === b || (a.summary === b.summary && a.location === b.location && a.detail === b.detail);
+}
+
+function sameTriageRelatedTask(a: TaskTriageRelatedTask, b: TaskTriageRelatedTask): boolean {
+  return a === b || (a.id === b.id && a.exists === b.exists && a.status === b.status && a.title === b.title);
+}
+
+function sameTriageLink(a: TaskTriageLink, b: TaskTriageLink): boolean {
+  return a === b || (
+    a.label === b.label && a.view === b.view && a.plugin === b.plugin && samePrimRecord(a.params, b.params)
+  );
+}
+
+function sameTriageContext(a: TaskTriageContext | null | undefined, b: TaskTriageContext | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.automated === b.automated && a.blocks_landing === b.blocks_landing
+    && a.finding_count === b.finding_count && a.occurrence === b.occurrence
+    && a.last_seen_at === b.last_seen_at && a.kind_label === b.kind_label
+    && a.source_label === b.source_label && a.source_description === b.source_description
+    && a.rule_id === b.rule_id && a.rule_label === b.rule_label && a.severity === b.severity
+    && a.headline === b.headline && a.summary === b.summary && a.why_it_matters === b.why_it_matters
+    && a.recommendation === b.recommendation && a.caveat === b.caveat && a.scope_label === b.scope_label
+    && a.detail === b.detail && a.re_triage_reason === b.re_triage_reason
+    && a.accept_hint === b.accept_hint && a.reject_hint === b.reject_hint
+    && sameStrList(a.file_scopes, b.file_scopes)
+    && sameList(a.findings, b.findings, sameTriageFinding)
+    && sameList(a.related_tasks, b.related_tasks, sameTriageRelatedTask)
+    && sameList(a.related_links, b.related_links, sameTriageLink);
+}
+
+/** Exact revision-tuple comparison across every `TaskTriageItem` field (including nested context). */
+export function sameTaskTriageItem(a: TaskTriageItem, b: TaskTriageItem): boolean {
+  if (a === b) return true;
+  return a.id === b.id && a.updated_at === b.updated_at && a.expected_revision === b.expected_revision
+    && a.priority === b.priority && a.trusted === b.trusted && a.kind === b.kind
+    && a.source === b.source && a.title === b.title && a.ask === b.ask && a.author === b.author
+    && a.url === b.url && a.action_path === b.action_path
+    && sameStrList(a.areas, b.areas) && sameTriageContext(a.context, b.context);
+}
+
+/** Exact revision-tuple comparison across every `TaskInboxItem` field. */
+export function sameTaskInboxItem(a: TaskInboxItem, b: TaskInboxItem): boolean {
+  if (a === b) return true;
+  return a.id === b.id && a.since_ms === b.since_ms && a.reason === b.reason
+    && a.kind === b.kind && a.one_way === b.one_way && a.title === b.title && a.ask === b.ask
+    && a.why_blocked === b.why_blocked && a.recommendation === b.recommendation
+    && a.requester === b.requester && sameStrList(a.options, b.options);
+}
+
+/** Exact revision-tuple comparison across every `TaskPendingApproval` field. */
+export function sameTaskPendingApproval(a: TaskPendingApproval, b: TaskPendingApproval): boolean {
+  if (a === b) return true;
+  return a.id === b.id && a.node_version === b.node_version && a.updated_ms === b.updated_ms
+    && a.status === b.status && a.ttl_secs === b.ttl_secs && a.agent === b.agent
+    && a.tool === b.tool && a.scope === b.scope && a.action === b.action
+    && a.target === b.target && a.domain === b.domain && a.command === b.command
+    && a.reason === b.reason && a.task_id === b.task_id && a.task_title === b.task_title;
+}
+
+function sameCriticalBlocker(a: CriticalBlockerView | null, b: CriticalBlockerView | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.task_id === b.task_id && a.status === b.status && a.attention_reason === b.attention_reason
+    && a.unblocks_count === b.unblocks_count && a.chain_len === b.chain_len
+    && a.external === b.external && a.missing === b.missing && a.title === b.title;
+}
+
+function sameOriginThread(
+  a: WorkstreamOriginThread | null | undefined,
+  b: WorkstreamOriginThread | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.id === b.id && a.channel === b.channel && a.title === b.title;
+}
+
+/** Exact revision-tuple comparison across every `WorkstreamView` field. */
+export function sameWorkstreamView(a: WorkstreamView, b: WorkstreamView): boolean {
+  if (a === b) return true;
+  return a.id === b.id && a.updated_at === b.updated_at && a.kind === b.kind
+    && a.done_count === b.done_count && a.total_count === b.total_count
+    && a.completed === b.completed && a.priority === b.priority && a.title === b.title
+    && samePrimRecord(a.leaf_counts, b.leaf_counts)
+    && sameStrList(a.active_agents, b.active_agents)
+    && sameStrList(a.areas, b.areas)
+    && sameStrList(a.task_ids, b.task_ids)
+    && sameCriticalBlocker(a.critical_blocker, b.critical_blocker)
+    && sameOriginThread(a.origin_thread, b.origin_thread);
+}
+
+/** Exact O(N) comparison of resolved per-task principal maps without JSON serialization. */
+export function sameTaskPrincipalsMap(
+  a: ReadonlyMap<string, ResolvedTaskPrincipals>,
+  b: ReadonlyMap<string, ResolvedTaskPrincipals>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [id, pa] of a) {
+    const pb = b.get(id);
+    if (!pb) return false;
+    if (pa === pb) continue;
+    if (
+      pa.primary !== pb.primary || pa.owner !== pb.owner || pa.worker !== pb.worker
+      || pa.reviewer !== pb.reviewer || pa.assignee !== pb.assignee
+      || !sameStrList(pa.reviewers, pb.reviewers)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Diffs all `tasks.board` feeds + optimistic outbox `pendingById` against `prev` in O(N) with zero
+ * payload stringification, returning a compact fixed-size revision-tuple fingerprint (`sig`).
+ */
+export function diffTasksBoardRevision(
+  prev: TasksBoardRevision | null,
+  next: TasksBoardDataInput,
+): TasksBoardRevision {
+  const ps = prev?.snapshot;
+  const tasksChanged = !ps || !sameTaskRowList(ps.tasks, next.tasks);
+  const doneChanged = !ps || !sameTaskRowList(ps.doneTasks, next.doneTasks);
+  const proposalsChanged = !ps || !sameList(ps.proposals, next.proposals, sameTaskProposal);
+  const triageChanged = !ps || !sameList(ps.triageItems, next.triageItems, sameTaskTriageItem);
+  const inboxChanged = !ps || !sameList(ps.inboxItems, next.inboxItems, sameTaskInboxItem);
+  const approvalsChanged = !ps || !sameList(ps.pendingApprovals, next.pendingApprovals, sameTaskPendingApproval);
+  const wsChanged = !ps
+    || ps.completedWorkstreamCount !== next.completedWorkstreamCount
+    || !sameList(ps.workstreams, next.workstreams, sameWorkstreamView);
+  const pendingChanged = !ps || !sameStringMap(ps.pendingById, next.pendingById);
+  const changed = tasksChanged || doneChanged || proposalsChanged || triageChanged
+    || inboxChanged || approvalsChanged || wsChanged || pendingChanged;
+
+  if (prev && !changed) {
+    return prev.changed ? Object.freeze({ ...prev, changed: false }) : prev;
+  }
+
+  const rev = (prev?.rev ?? 0) + 1;
+  const tasksRev = (prev?.tasksRev ?? 0) + (tasksChanged ? 1 : 0);
+  const doneRev = (prev?.doneRev ?? 0) + (doneChanged ? 1 : 0);
+  const proposalsRev = (prev?.proposalsRev ?? 0) + (proposalsChanged ? 1 : 0);
+  const triageRev = (prev?.triageRev ?? 0) + (triageChanged ? 1 : 0);
+  const inboxRev = (prev?.inboxRev ?? 0) + (inboxChanged ? 1 : 0);
+  const approvalsRev = (prev?.approvalsRev ?? 0) + (approvalsChanged ? 1 : 0);
+  const workstreamsRev = (prev?.workstreamsRev ?? 0) + (wsChanged ? 1 : 0);
+  const pendingRev = (prev?.pendingRev ?? 0) + (pendingChanged ? 1 : 0);
+  const wsLen = next.workstreams === undefined ? -1 : next.workstreams.length;
+  const wsDone = next.completedWorkstreamCount === undefined ? -1 : next.completedWorkstreamCount;
+  const sig = `r${rev}:${next.tasks.length}:${next.doneTasks.length}:${next.proposals.length}:${next.triageItems.length}:${next.inboxItems.length}:${next.pendingApprovals.length}:${wsLen}:${wsDone}:${next.pendingById.size}`;
+  const snapshot: TasksBoardDataInput = Object.freeze({
+    tasks: next.tasks,
+    doneTasks: next.doneTasks,
+    proposals: next.proposals,
+    triageItems: next.triageItems,
+    inboxItems: next.inboxItems,
+    pendingApprovals: next.pendingApprovals,
+    workstreams: next.workstreams,
+    completedWorkstreamCount: next.completedWorkstreamCount,
+    pendingById: next.pendingById.size > 0 ? new Map(next.pendingById) : EMPTY_PENDING_SNAPSHOT,
+  });
+  return Object.freeze({
+    rev,
+    sig,
+    changed: true,
+    tasksRev,
+    doneRev,
+    proposalsRev,
+    triageRev,
+    inboxRev,
+    approvalsRev,
+    workstreamsRev,
+    pendingRev,
+    snapshot,
+  });
 }

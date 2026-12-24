@@ -7,6 +7,7 @@ import { isEditableElement, isElementInert, registerEscapePreemptor } from '../c
 import { MISSING_VALUE, copyText, formatNumber, formatValue } from '../core/format.js';
 import { attachPress } from '../core/press.js';
 import { createVirtualizer } from '../core/virtual.js';
+import { createVisibleResizeObserver, isInInactivePane } from './scroll_helpers.js';
 export const IMP_TABLE_TAG = 'imp-table';
 const NUMERIC_FORMATS = new Set(['number', 'compact', 'si', 'bytes', 'iec', 'percent', 'rate', 'duration']);
 const FORMULA_PREFIX = /^\s*[=+@-]/;
@@ -96,6 +97,9 @@ export class ImpTable extends ElementBase {
     _widths = new Map();
     _edits = new Map();
     _mounted = new Map();
+    _lastTop = 0;
+    _lastLeft = 0;
+    _hidden = false;
     get columns() { return this._columns; }
     set columns(next) {
         this._cancelEdit(false);
@@ -190,21 +194,37 @@ export class ImpTable extends ElementBase {
             this.append(this._footer);
         }
         this._virt = createVirtualizer({ count: this._items.length, estimateSize: this._estHeight(), keyFor: (i) => this._keyAt(i), overscan: 6, signal });
-        const onViewport = () => { if (!signal.aborted) {
+        this._lastTop = 0;
+        this._lastLeft = 0;
+        this._hidden = this._isHidden();
+        const onViewport = () => {
+            if (signal.aborted)
+                return;
+            if (this._isHidden()) {
+                this._hidden = true;
+                return;
+            }
+            const vp = this._viewport;
+            if (this._hidden) {
+                this._hidden = false;
+                if (this._lastTop > 0 && vp.scrollTop === 0) {
+                    this._syncViewport(this._lastTop);
+                    this._renderRows(false);
+                    vp.scrollTop = this._lastTop;
+                }
+                if (this._lastLeft !== 0 && vp.scrollLeft === 0)
+                    vp.scrollLeft = this._lastLeft;
+            }
             this._syncViewport();
             this._renderRows(false);
             this._maybeLoadMore();
-        } };
+        };
         this._moreBtn.addEventListener('click', () => void this._loadMore(true), { signal });
         this._viewport.addEventListener('scroll', onViewport, { passive: true, signal });
         this._viewport.addEventListener('keydown', (e) => this._onKeyDown(e), { signal });
         this._body.addEventListener('click', (e) => this._onBodyClick(e, false), { signal });
         this._body.addEventListener('dblclick', (e) => this._onBodyClick(e, true), { signal });
-        if (typeof ResizeObserver === 'function') {
-            const ro = new ResizeObserver(onViewport);
-            ro.observe(this._viewport);
-            signal.addEventListener('abort', () => ro.disconnect(), { once: true });
-        }
+        createVisibleResizeObserver(this, onViewport, { probe: this._viewport, onHide: () => { this._hidden = true; }, onResume: onViewport, signal }).observe(this._viewport);
         this._syncViewport();
         this._render(false);
         this._attachDrivable(signal);
@@ -293,13 +313,30 @@ export class ImpTable extends ElementBase {
     _colWidth(c) {
         return clampColumnWidth(this._widths.get(c.id) ?? (typeof c.width === 'number' ? c.width : c.pin ? 144 : 120), c.minWidth, c.maxWidth);
     }
-    _setTop(top) { if (top !== undefined) {
+    _isHidden() { return isInInactivePane(this) || this._viewport.clientHeight <= 0; }
+    _setTop(top) {
+        if (top === undefined)
+            return;
+        if (this._isHidden()) {
+            this._hidden = true;
+            this._lastTop = top;
+            return;
+        }
+        this._hidden = false;
         this._viewport.scrollTop = top;
         this._syncViewport();
-    } }
-    _syncViewport() {
-        const vp = this._viewport, hh = this._header?.getBoundingClientRect().height || this._estHeight();
-        this._virt?.setViewport(vp.scrollTop, Math.max(0, vp.clientHeight - hh));
+    }
+    _syncViewport(topOv) {
+        if (this._isHidden()) {
+            this._hidden = true;
+            return;
+        }
+        const vp = this._viewport, hh = this._header?.getBoundingClientRect().height || this._estHeight(), top = topOv ?? vp.scrollTop;
+        this._virt?.setViewport(top, Math.max(0, vp.clientHeight - hh));
+        if (topOv === undefined) {
+            this._lastTop = top;
+            this._lastLeft = vp.scrollLeft;
+        }
         const maxX = vp.scrollWidth - vp.clientWidth, x = Math.abs(vp.scrollLeft);
         this.toggleAttribute('data-scroll-start', maxX > 1 && x > 0.5);
         this.toggleAttribute('data-scroll-end', maxX > 1 && x < maxX - 0.5);
@@ -315,7 +352,7 @@ export class ImpTable extends ElementBase {
         this._order = keys.length && this._items.length > 1 ? sortTableIndices(this._items.length, keys) : undefined;
     }
     _captureAnchor() {
-        const v = this._virt, top = this._viewport?.scrollTop ?? 0, i = v && this._items.length && top > 0 ? v.indexAtOffset(top) : -1;
+        const v = this._virt, top = this._viewport ? (this._isHidden() ? this._lastTop : this._viewport.scrollTop) : 0, i = v && this._items.length && top > 0 ? v.indexAtOffset(top) : -1;
         return i >= 0 ? [this._keyAt(i), top - v.offsetOf(i)] : null;
     }
     _resetVirt(anchor) {
@@ -325,8 +362,8 @@ export class ImpTable extends ElementBase {
         this._syncViewport();
         v.setItems({ count: this._items.length, estimateSize: this._estHeight(), keyFor: (i) => this._keyAt(i) });
         this._syncPin();
-        const ai = anchor ? this._indexOf(anchor[0]) : -1;
-        const top = clamp(ai >= 0 ? v.offsetOf(ai) + anchor[1] : this._viewport.scrollTop, 0, Math.max(0, v.totalSize - v.viewportSize));
+        const ai = anchor ? this._indexOf(anchor[0]) : -1, base = this._isHidden() ? this._lastTop : this._viewport.scrollTop;
+        const top = clamp(ai >= 0 ? v.offsetOf(ai) + anchor[1] : base, 0, Math.max(0, v.totalSize - v.viewportSize));
         v.setViewport(top, v.viewportSize);
         return top;
     }
@@ -489,7 +526,7 @@ export class ImpTable extends ElementBase {
         const rg = this.error ? { startIndex: 0, endIndex: 0, offsetBefore: 0, offsetAfter: 0, items: [] } : this._virt.range();
         this._topPad.style.setProperty('--_space-top', `${rg.offsetBefore}px`);
         this._botPad.style.setProperty('--_space-bottom', `${rg.offsetAfter}px`);
-        const keep = new Set(rg.items.map((x) => String(x.key))), eh = this._estHeight(), hh = this._header.getBoundingClientRect().height || eh, sel = this.selection !== 'none';
+        const keep = new Set(rg.items.map((x) => String(x.key))), eh = this._estHeight(), hh = isInInactivePane(this) ? eh : (this._header.getBoundingClientRect().height || eh), sel = this.selection !== 'none';
         for (const [k, r] of this._mounted)
             if (!keep.has(k)) {
                 r.el.remove();

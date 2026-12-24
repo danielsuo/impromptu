@@ -12,7 +12,7 @@ export type SelectEntry = SelectOption | SelectOptionGroup;
 
 const isGrp = (e: SelectEntry): e is SelectOptionGroup => 'options' in e && Array.isArray(e.options);
 const flat = (l: readonly SelectEntry[]): SelectOption[] => l.flatMap((e) => (isGrp(e) ? e.options.map((o) => ({ ...o, group: e.label })) : [e]));
-const optSig = (l: readonly SelectEntry[]): string => JSON.stringify(l.map((e) => isGrp(e) ? [1, e.label, e.options.map((o) => [o.value, o.label, Boolean(o.disabled), o.description ?? ''])] : [0, e.value, e.label, e.group ?? '', Boolean(e.disabled), e.description ?? '']));
+const KEEP_POP_MAX = 16;
 const FLD_DESC_RE = /^imp-fld-\d+-(hint|err)$/;
 const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) as typeof HTMLElement;
 let seq = 0;
@@ -27,8 +27,8 @@ const upgrade = (el: object, ks: readonly string[]): void => { const r = el as R
 
 export class ImpSelect extends BaseEl {
   static readonly observedAttributes = ['value', 'placeholder', 'name', 'size', 'open', 'disabled', 'invalid', 'loading', 'required', 'placement', 'aria-label', 'aria-labelledby', 'aria-describedby'] as const;
-  private _opts: readonly SelectEntry[] = [];
-  private _val = ''; private _defVal = ''; private _hasDef = false; private _buf = ''; private _sync = false;
+  private _opts: readonly SelectEntry[] = []; private _flat: SelectOption[] = [];
+  private _val = ''; private _defVal = ''; private _hasDef = false; private _buf = ''; private _sync = false; private _popReady = false;
   private _btn: HTMLButtonElement | null = null; private _lbl: HTMLSpanElement | null = null;
   private _sizer: HTMLSpanElement | null = null; private _inp: HTMLInputElement | null = null; private _pop: HTMLDivElement | null = null;
   private _ac: AbortController | null = null; private _itemAc: AbortController | null = null;
@@ -37,7 +37,7 @@ export class ImpSelect extends BaseEl {
   private readonly _sig = mkSig();
 
   get options(): readonly SelectEntry[] { return this._opts; }
-  set options(v: readonly SelectEntry[]) { const next = Array.isArray(v) ? [...v] : []; const same = optSig(this._opts) === optSig(next); this._opts = next; if (same) return; if (this._ac) this._render(); this._drv?.bumpEpoch(); }
+  set options(v: readonly SelectEntry[]) { const next = Array.isArray(v) ? [...v] : []; const same = this._sameOpts(next); this._opts = next; if (same) return; this._flat = flat(next); if (this._ac) this._render(); this._drv?.bumpEpoch(); }
   get value(): string { return this._val; }
   set value(v: string) { const s = v == null ? '' : String(v); if (this._val !== s) { this._val = s; this._syncBtn(); this._syncSel(); this._drv?.bumpEpoch(); } }
   get placeholder(): string { return this.getAttribute('placeholder') ?? 'Select…'; }
@@ -69,15 +69,14 @@ export class ImpSelect extends BaseEl {
     if (!this._hasDef) { this._defVal = this._val; this._hasDef = true; }
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this._buildDom(ac.signal); this._sig.set(false);
-    presence(this._pop!, this._sig, { keepAlive: true, onExited: () => { if (!this.open && this._pop) { this._floatAc?.abort(); this._floatAc = null; this._float = null; topOff(this._pop); } }, signal: ac.signal });
-    attachRovingFocus(this._pop!, { selector: '[role="option"]:not([aria-disabled="true"])', orientation: 'vertical', loop: false, typeahead: true, signal: ac.signal });
+    presence(this._pop!, this._sig, { keepAlive: true, onExited: () => { if (!this.open && this._pop) { this._floatAc?.abort(); this._floatAc = null; this._float = null; topOff(this._pop); this._prunePop(!this._popReady); } }, signal: ac.signal });
     this._pop!.addEventListener('focusin', (e) => { if (e.target instanceof HTMLElement && e.target.getAttribute('role') === 'option' && e.target.id) this._btn?.setAttribute('aria-activedescendant', e.target.id); }, { signal: ac.signal });
     this._pop!.addEventListener('keydown', (e) => { if (e.key === 'Tab') this.hide(); else if (isEsc(e) && this.open && isTopEsc(this._pop!)) { e.preventDefault(); e.stopPropagation(); this.hide(); } }, { signal: ac.signal });
     this._pop!.addEventListener('click', (e) => { if (this.closest('label')) e.preventDefault(); }, { signal: ac.signal });
     this.closest('form')?.addEventListener('reset', () => { this.value = this._defVal; }, { signal: ac.signal });
     this._drv = attachDrivable(this, {
       kind: 'select', label: () => this.getAttribute('aria-label') ?? (this.name || 'Select'),
-      state: () => ({ value: this._val, open: this.open, disabled: this.disabled, invalid: this.invalid, loading: this.loading, optionCount: flat(this._opts).length }),
+      state: () => ({ value: this._val, open: this.open, disabled: this.disabled, invalid: this.invalid, loading: this.loading, optionCount: this._flat.length }),
       commands: [
         { id: 'select.open', title: 'Open select', description: 'Opens options', door: 'two-way', capabilities: ['ui.navigate'], run: () => { this.show(); return { value: true, undo: () => this.hide() }; } },
         { id: 'select.close', title: 'Close select', description: 'Closes options', door: 'two-way', capabilities: ['ui.navigate'], run: () => { this.hide(); return { value: false, undo: () => this.show() }; } },
@@ -88,14 +87,14 @@ export class ImpSelect extends BaseEl {
           } } : {}) }; } },
       ],
     }, { signal: ac.signal });
-    this._render();
+    this._popReady = false; this._syncSizer(); this._syncBtn();
     if (this.open) { if (!this.disabled && !this.loading) this._activate(); else { this._sync = true; this.removeAttribute('open'); this._sync = false; } }
   }
 
   connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
-    clearTimeout(this._bufT); this._itemAc?.abort(); this._scopeAc?.abort(); this._floatAc?.abort(); this._ac?.abort();
-    this._itemAc = this._scopeAc = this._floatAc = this._ac = null; this._float = null; if (this._pop) { delete this._pop.dataset['impEsc']; topOff(this._pop); }
+    clearTimeout(this._bufT); this._prunePop(true); this._scopeAc?.abort(); this._floatAc?.abort(); this._ac?.abort();
+    this._scopeAc = this._floatAc = this._ac = null; this._float = null; if (this._pop) { delete this._pop.dataset['impEsc']; topOff(this._pop); }
   }
   attributeChangedCallback(n: string, o: string | null, v: string | null): void {
     if (o === v || !this._ac || this._sync) return;
@@ -110,7 +109,7 @@ export class ImpSelect extends BaseEl {
   toggle(): void { if (this.open) this.hide(); else this.show(); }
   selectValue(next: string): boolean {
     if (this.disabled || this.loading) return false;
-    const opt = flat(this._opts).find((o) => o.value === next && !o.disabled);
+    const opt = this._flat.find((o) => o.value === next && !o.disabled);
     if (!opt) return false;
     const ch = this._val !== opt.value; this._val = opt.value;
     this._syncBtn(); this._syncSel(); this._drv?.bumpEpoch();
@@ -126,7 +125,7 @@ export class ImpSelect extends BaseEl {
       btn.setAttribute('role', 'combobox'); btn.setAttribute('aria-haspopup', 'listbox'); btn.setAttribute('aria-autocomplete', 'none');
       const [st, lbl, sz, sp] = [doc.createElement('span'), doc.createElement('span'), doc.createElement('span'), doc.createElement('span')];
       st.className = 'imp-select-stack'; lbl.className = 'imp-select-value'; sz.className = 'imp-select-sizer'; sp.className = 'imp-select-spinner';
-      sz.setAttribute('aria-hidden', 'true'); sp.setAttribute('aria-hidden', 'true'); this._lbl = lbl; this._sizer = sz; st.append(lbl, sz);
+      sz.setAttribute('aria-hidden', 'true'); sz.style.whiteSpace = 'pre'; sp.setAttribute('aria-hidden', 'true'); this._lbl = lbl; this._sizer = sz; st.append(lbl, sz);
       const chev = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
       chev.setAttribute('viewBox', '0 0 16 16'); chev.setAttribute('aria-hidden', 'true'); chev.setAttribute('data-imp-icon', ''); chev.classList.add('imp-select-chevron');
       const p = doc.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', 'M4 6l4 4 4-4'); p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round'); chev.append(p);
@@ -150,7 +149,7 @@ export class ImpSelect extends BaseEl {
       return;
     }
     if (!this.open && e.key.length === 1 && (e.key !== ' ' || this._buf)) {
-      const en = flat(this._opts).filter((o) => !o.disabled); if (!en.length) return;
+      const en = this._flat.filter((o) => !o.disabled); if (!en.length) return;
       const q = this._buf + e.key.toLowerCase(); const same = q.length > 1 && new Set(q).size === 1;
       const cur = en.findIndex((o) => o.value === this._val);
       const s = !this._buf || same ? (cur + 1) % en.length : Math.max(0, cur);
@@ -158,16 +157,16 @@ export class ImpSelect extends BaseEl {
       for (let i = 0; i < en.length; i++) { const c = en[(s + i) % en.length]!; if (c.label.trim().toLowerCase().startsWith(same ? q[0]! : q)) { e.preventDefault(); this.selectValue(c.value); break; } }
     }
   }
-  private _render(): void {
+  private _prunePop(all = false): void { this._itemAc?.abort(); this._itemAc = null; this._popReady = false; if (this._pop?.firstChild && (all || this._flat.length > KEEP_POP_MAX)) this._pop.replaceChildren(); }
+  private _render(): void { this._syncSizer(); this._syncBtn(); if (this.open) this._renderPop(); else if (this._pop?.dataset['state'] === 'exiting') this._popReady = false; else this._prunePop(true); }
+  private _renderPop(): void {
     const pop = this._pop; if (!pop) return;
-    this._itemAc?.abort(); const isig = this._ac ? (this._itemAc = new AbortController()).signal : null;
+    const wasReady = this._popReady && !pop.hidden; this._itemAc?.abort(); const isig = this._ac ? (this._itemAc = new AbortController()).signal : null;
     const [doc, groups, top] = [this.ownerDocument, new Map<string, SelectOption[]>(), [] as SelectOption[]];
-    const ae = doc.activeElement, prevScroll = pop.scrollTop;
-    const activeVal = this.open && ae instanceof HTMLElement && pop.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined;
-    for (const e of this._opts) {
-      if (isGrp(e)) groups.set(e.label, [...(groups.get(e.label) ?? []), ...e.options]);
-      else if (e.group) groups.set(e.group, [...(groups.get(e.group) ?? []), e]); else top.push(e);
-    }
+    const ae = doc.activeElement; const prevScroll = wasReady ? pop.scrollTop : 0;
+    const activeVal = wasReady && ae instanceof HTMLElement && pop.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined;
+    const addG = (k: string, os: readonly SelectOption[]) => { let g = groups.get(k); if (!g) groups.set(k, g = []); for (const o of os) g.push(o); };
+    for (const e of this._opts) { if (isGrp(e)) addG(e.label, e.options); else if (e.group) addG(e.group, [e]); else top.push(e); }
     const mk = (o: SelectOption): HTMLDivElement => {
       const [r, c, t] = [doc.createElement('div'), doc.createElement('span'), doc.createElement('span')];
       r.className = 'imp-select-option'; r.id = `${pop.id}-o-${++seq}`; r.setAttribute('role', 'option'); r.dataset['value'] = o.value; r.tabIndex = -1;
@@ -183,17 +182,16 @@ export class ImpSelect extends BaseEl {
       g.setAttribute('aria-labelledby', h.id); g.append(h, ...items.map(mk)); out.push(g);
     }
     if (!out.length) { const e = doc.createElement('div'); e.className = 'imp-select-empty'; e.dataset['slot'] = 'empty'; e.textContent = 'No options'; out.push(e); }
-    pop.replaceChildren(...out); const tgt = this._syncSel(activeVal); this._syncSizer(); this._syncBtn();
-    if (this.open) {
-      pop.scrollTop = prevScroll;
-      if (activeVal !== undefined) { const f = tgt ?? pop; f.focus({ preventScroll: true }); if (tgt?.id) this._btn?.setAttribute('aria-activedescendant', tgt.id); else this._btn?.removeAttribute('aria-activedescendant'); }
-      this._float?.update();
-    }
+    pop.replaceChildren(...out); this._popReady = true; const tgt = this._syncSel(activeVal);
+    if (!wasReady) return;
+    pop.scrollTop = prevScroll;
+    if (activeVal !== undefined) { (tgt ?? pop).focus({ preventScroll: true }); if (tgt?.id) this._btn?.setAttribute('aria-activedescendant', tgt.id); else this._btn?.removeAttribute('aria-activedescendant'); }
+    this._float?.update();
   }
   private _syncSel(preferVal?: string): HTMLElement | null {
-    const pop = this._pop, rows = Array.from(pop?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
-    const ae = this.open && pop ? this.ownerDocument.activeElement : null;
-    const keepVal = preferVal !== undefined ? preferVal : (ae instanceof HTMLElement && pop?.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined);
+    const pop = this._pop; if (!pop?.firstChild) return null;
+    const rows = Array.from(pop.querySelectorAll<HTMLElement>('[role="option"]')); const ae = this.open ? this.ownerDocument.activeElement : null;
+    const keepVal = preferVal !== undefined ? preferVal : (ae instanceof HTMLElement && pop.contains(ae) && ae.getAttribute('role') === 'option' ? ae.dataset['value'] : undefined);
     let kept: HTMLElement | null = null, selTgt: HTMLElement | null = null;
     for (const r of rows) {
       const sel = r.dataset['value'] === this._val, en = r.getAttribute('aria-disabled') !== 'true';
@@ -205,12 +203,14 @@ export class ImpSelect extends BaseEl {
     for (const r of rows) r.tabIndex = r === tgt ? 0 : -1;
     return tgt;
   }
-  private _syncSizer(): void {
-    this._sizer?.replaceChildren(...[this.placeholder, ...flat(this._opts).map((o) => o.label)].map((t) => { const s = this.ownerDocument.createElement('span'); s.textContent = t; return s; }));
+  private _sameOpts(b: readonly SelectEntry[]): boolean {
+    const eq = (a: SelectOption, c: SelectOption, g = false): boolean => a.value === c.value && a.label === c.label && (g || (a.group ?? '') === (c.group ?? '')) && !a.disabled === !c.disabled && (a.description ?? '') === (c.description ?? '');
+    return this._opts.length === b.length && this._opts.every((x, i) => { const y = b[i]!; return isGrp(x) ? isGrp(y) && x.label === y.label && x.options.length === y.options.length && x.options.every((o, j) => eq(o, y.options[j]!, true)) : !isGrp(y) && eq(x, y); });
   }
+  private _syncSizer(): void { if (!this._sizer) return; const norm = (s: string) => s.replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, ''); const t = [...new Set([norm(this.placeholder), ...this._flat.map((o) => norm(o.label))])].join('\n'); if (this._sizer.textContent !== t) this._sizer.textContent = t; }
   private _syncBtn(): void {
     const [btn, lbl, inp] = [this._btn, this._lbl, this._inp]; if (!btn || !lbl || !inp) return;
-    const sel = flat(this._opts).find((o) => o.value === this._val);
+    const sel = this._flat.find((o) => o.value === this._val);
     lbl.textContent = sel ? sel.label : this.placeholder; btn.toggleAttribute('data-placeholder', !sel);
     btn.disabled = this.disabled; btn.setAttribute('aria-expanded', String(this.open));
     if (this.invalid) btn.setAttribute('aria-invalid', 'true'); else if (!this.closest('imp-field[data-invalid]')) btn.removeAttribute('aria-invalid');
@@ -233,9 +233,11 @@ export class ImpSelect extends BaseEl {
   }
   private _activate(): void {
     const [btn, pop] = [this._btn, this._pop]; if (!btn || !pop) return;
-    this._scopeAc?.abort(); this._floatAc?.abort();
+    this._scopeAc?.abort(); this._floatAc?.abort(); this._float = null;
     const [sc, fc] = [(this._scopeAc = new AbortController()), (this._floatAc = new AbortController())];
-    this._syncSel(); this._syncBtn(); pop.hidden = false; topOn(pop);
+    attachRovingFocus(pop, { selector: '[role="option"]:not([aria-disabled="true"])', orientation: 'vertical', loop: false, typeahead: true, signal: sc.signal });
+    if (!this._popReady) this._renderPop(); else this._syncSel();
+    this._syncBtn(); pop.hidden = false; topOn(pop);
     pop.style.inlineSize = ''; pop.style.maxInlineSize = ''; pop.style.maxBlockSize = '';
     const safeRect = () => { const r = resolveSafeWorkRect(btn), mw = `${Math.min(btn.offsetWidth, Math.max(0, Math.floor(r.width - (r.width >= 16 ? 16 : 0))))}px`; if (pop.style.minInlineSize !== mw) pop.style.minInlineSize = mw; return r; };
     this._float = attachFloating(btn, pop, { placement: this.placement, offset: 4, flip: true, shift: true, safeRect, signal: fc.signal });

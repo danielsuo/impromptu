@@ -18,12 +18,14 @@ import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
+const HOST_DIST = resolve(TEST_DIR, '..', 'core', 'host', 'dist');
 const WEBMCP_DIST = resolve(TEST_DIR, '..', 'core', 'webmcp', 'dist');
 const CORE_ALLOW = new Set([
   'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js',
   'format.js', 'key.js', 'layout.js', 'mount.js', 'widgets.js',
 ]);
-const WEBMCP_ALLOW = new Set(['registry.js', 'browser.js', 'server.js']);
+const HOST_ALLOW = new Set(['webmcp_server.js']);
+const WEBMCP_ALLOW = new Set(['registry.js', 'browser.js']);
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
 function findChrome(): string | null {
@@ -193,7 +195,13 @@ describe('M2b headless Chrome CDP verification (webmcp, mount, layout, widgets)'
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(INDEX_HTML);
         return;
       }
-      if (path.startsWith('/core/webmcp/')) {
+      if (path.startsWith('/core/host/')) {
+        const name = path.slice('/core/host/'.length);
+        if (HOST_ALLOW.has(name) && existsSync(join(HOST_DIST, name))) {
+          res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' }).end(readFileSync(join(HOST_DIST, name)));
+          return;
+        }
+      } else if (path.startsWith('/core/webmcp/')) {
         const name = path.slice('/core/webmcp/'.length);
         if (WEBMCP_ALLOW.has(name) && existsSync(join(WEBMCP_DIST, name))) {
           res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' }).end(readFileSync(join(WEBMCP_DIST, name)));
@@ -435,7 +443,7 @@ describe('M2b headless Chrome CDP verification (webmcp, mount, layout, widgets)'
     const out = await cdp!.evalJson<Record<string, unknown>>(sessionId, `
       const { createDispatcher } = await import('/core/dispatch.js');
       const { createWebMcpRegistry } = await import('/core/webmcp/registry.js');
-      const { attachServerWebMcp } = await import('/core/webmcp/server.js');
+      const { attachServerWebMcp } = await import('/core/host/webmcp_server.js');
 
       const baseLeaks = window.__LEAK_AUDIT.count();
       const app = document.getElementById('app');

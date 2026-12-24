@@ -1,13 +1,14 @@
 // plugins/tasks/ui — Tasks bottom-nav/rail slot, live attention badge watcher, `tasks.board`, & `tasks.detail`
-// (`specs/tasks.md` §§5, 7, 10.1 M2.1 + M2.2).
+// (`specs/tasks.md`).
 // Zero cross-plugin imports: depends only on `@imp/core/*`, `@imp/components/*`, and structural Workbench host interfaces.
 
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
-import type { ImpClient } from '@imp/core/client';
+import type { ImpClient } from '@imp/core/host/client';
 import type { QueryResult } from '@imp/core/mount';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive';
 import type { JsonValue, SyncStatus } from '@imp/core/state';
 import type { WidgetRegistry } from '@imp/core/widgets';
+import { toast } from '@imp/components/toast';
 
 import {
   TASKS_BOARD_MANIFEST,
@@ -30,8 +31,26 @@ import {
   parseStageCounts,
 } from './tasks_model.js';
 import {
+  TaskApiError,
+  type TasksCacheScope,
+  type TasksCacheScopeInput,
   type TasksOfflineCacheLike,
+  acquireTasksCacheLease,
+  clearTasksMemoryCache,
+  createTasksSyncTracker,
+  getTasksCacheEpoch,
+  getTasksMutationGen,
   getTasksOfflineCache,
+  getTasksPage,
+  isTasksOutboxState,
+  isTasksSyncAuthRequired,
+  peekTasksPage,
+  putTasksPage,
+  resolveTasksCacheScope,
+  singleFlightTasksGet,
+  submitTaskCreate,
+  submitTaskUpdate,
+  syncTasksCacheScope,
   tasksSummaryCacheKey,
 } from './tasks_offline.js';
 import {
@@ -41,17 +60,24 @@ import {
   type TaskProfileLinkOptions,
   type TasksDetailHandle,
   type TasksReadableState,
+  type TasksStoreDeltaEvent,
   type TasksStoreNodeLike,
+  type TasksSubscribeStoreDelta,
   type TasksUiHost,
   appendTaskInlineMarkdown,
+  bumpTasksMutationEpoch,
   createTaskMarkdownTitleEl,
   createTaskPrincipalBadge,
   createTaskProfileLink,
   createTaskResolutionBadge,
   createTaskWaitingBadge,
+  decisionOptionVariant,
   flushTaskMarkdown,
   formatWaitingLabel,
+  isTasksRelevantDelta,
   mountTasksDetail,
+  renderTaskDecisionPacket,
+  resolveTasksClient,
   setTaskBlockMarkdown,
   setTaskInlineMarkdown,
   setTaskMentionText,
@@ -69,10 +95,13 @@ export {
   createTaskProfileLink,
   createTaskResolutionBadge,
   createTaskWaitingBadge,
+  decisionOptionVariant,
   flushTaskMarkdown,
   formatWaitingLabel,
+  isTasksRelevantDelta,
   mountTasksBoard,
   mountTasksDetail,
+  renderTaskDecisionPacket,
   setTaskBlockMarkdown,
   setTaskInlineMarkdown,
   setTaskMentionText,
@@ -84,6 +113,8 @@ export type {
   TasksBoardHandle,
   TasksBoardHost,
   TasksDetailHandle,
+  TasksStoreDeltaEvent,
+  TasksSubscribeStoreDelta,
   TasksUiHost,
 };
 export * from './tasks_model.js';
@@ -162,26 +193,86 @@ export interface TasksChromeIndicator {
   readonly ariaLabel: string;
 }
 
-export interface TasksChromeSlotContribution {
+export interface TasksPageUnwindContext {
+  readonly state: {
+    readonly edges?: (
+      id: string,
+      dir: 'out' | 'in' | 'both',
+      kind?: string,
+    ) => { readonly peek: () => readonly { readonly dst?: string }[] };
+  };
+}
+
+export interface TasksPageRuntimeHook {
   readonly id: 'tasks';
-  readonly plugin: 'tasks';
-  readonly region: 'bottom-nav';
-  readonly order: number;
-  readonly icon: 'check-square';
-  readonly ariaLabel: string;
-  readonly action: { readonly kind: 'view'; readonly viewId: 'tasks' };
   readonly indicator: ReadonlySignal<TasksChromeIndicator | null>;
+  readonly parseSlashArgs?: (raw: string) => Readonly<Record<string, string>> | null;
+  readonly onUnwindDetail?: (
+    params: Readonly<Record<string, string>>,
+    ctx: TasksPageUnwindContext,
+  ) => Readonly<Record<string, string>> | null;
+  readonly detailReplyCommandId?: string;
+}
+
+export interface TasksSlashAliasSpec {
+  readonly slash: 'task';
+  readonly title: '/task';
+  readonly commandId: 'tasks.create';
+  readonly description: string;
+  readonly icon: 'plus';
+  readonly parseArgs: (raw: string) => Readonly<Record<string, string>>;
 }
 
 export interface TasksWorkbenchPluginContribution {
   readonly plugin: 'tasks';
-  readonly chrome: readonly [TasksChromeSlotContribution];
+  readonly pageHooks: readonly [TasksPageRuntimeHook];
+  readonly slashAliases: readonly [TasksSlashAliasSpec];
+}
+
+const TASK_ID_SLASH_RE = /^task-[a-z0-9][a-z0-9_-]*$/i;
+
+/** Parses `/tasks [global|explore|attention|<focus>]` slash command arguments. */
+export function parseTasksSlashArgs(raw: string): Record<string, string> {
+  const arg = raw.trim();
+  if (!arg) return {};
+  const lower = arg.toLowerCase();
+  if (lower === 'global' || lower === 'attention') return { tab: 'global' };
+  if (lower === 'explore') return { tab: 'explore' };
+  return { focus: arg };
+}
+
+/** Parses `/task [task-<id>|<title>]` slash command arguments (open existing ID or quick-create title). */
+export function parseTaskSlashArgs(raw: string): Record<string, string> {
+  const arg = raw.trim();
+  if (!arg) return {};
+  if (TASK_ID_SLASH_RE.test(arg)) return { task: arg };
+  return { title: arg };
+}
+
+/** Unwinds `tasks` detail route: closes open `task` drawer first, resets `batch:<id>`, else walks `focus` up `subtask_of`. */
+export function unwindTasksPageDetail(
+  params: Readonly<Record<string, string>>,
+  ctx: TasksPageUnwindContext,
+): Readonly<Record<string, string>> | null {
+  const curTask = params['task'] ?? '';
+  if (curTask) return { task: '' };
+  const curFocus = params['focus'] ?? '';
+  if (!curFocus) return null;
+  if (curFocus.startsWith('batch:')) return { focus: '' };
+  const rawDst = (ctx.state.edges?.(curFocus, 'out', 'subtask_of').peek()[0]?.dst ?? '').trim();
+  const parentId = rawDst.startsWith('node:') ? rawDst.slice(5).trim() : rawDst;
+  const nextFocus = parentId && parentId !== curFocus ? parentId : '';
+  return { focus: nextFocus };
 }
 
 export interface TasksWorkbenchHost {
   readonly client?: Pick<ImpClient, 'fetch'>;
   readonly state?: { readonly sync: ReadonlySignal<SyncStatus> };
+  readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
+  readonly document?: Document | null;
   readonly offlineCache?: TasksOfflineCacheLike | null;
+  readonly cacheScope?: TasksCacheScopeInput;
+  readonly getViewerUserName?: () => string;
   readonly settingsSnapshot?: ReadonlySignal<unknown>;
   readonly view?: ReadonlySignal<string>;
   readonly registerPlugin: (contribution: TasksWorkbenchPluginContribution) => () => void;
@@ -190,7 +281,12 @@ export interface TasksWorkbenchHost {
 export interface TasksSummaryWatcherOptions {
   readonly client?: Pick<ImpClient, 'fetch'>;
   readonly state?: { readonly sync: ReadonlySignal<SyncStatus> };
+  readonly subscribeStoreDelta?: TasksSubscribeStoreDelta;
+  readonly document?: Document | null;
+  readonly minRefreshIntervalMs?: number;
   readonly offlineCache?: TasksOfflineCacheLike | null;
+  readonly cacheScope?: TasksCacheScopeInput;
+  readonly getViewerUserName?: () => string;
   readonly settingsSnapshot?: ReadonlySignal<unknown>;
   readonly view?: ReadonlySignal<string>;
   readonly initialSummary?: TasksSummarySnapshot | null;
@@ -613,6 +709,9 @@ export function buildTasksBadgeIndicator(
   });
 }
 
+const clientViewerGetters = new WeakMap<Pick<ImpClient, 'fetch'>, () => string>();
+const watcherEnsureMap = new WeakMap<TasksSummaryWatcher, () => Promise<TasksSummarySnapshot | null>>();
+
 /**
  * Watches the tasks summary endpoint, Store `sync.{lastSeq, storeId}`, and `[plugins.tasks.badge]` settings.
  * Degrades cleanly on `404` (pre-M1.4 backend) to `count = 0` with zero console errors,
@@ -622,6 +721,18 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
   const ac = new AbortController();
   const onOuterAbort = (): void => ac.abort();
   opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
+
+  const getCache = (): TasksOfflineCacheLike | null => getTasksOfflineCache(opts.offlineCache);
+  const getScope = (storeId?: string, cache = getCache()): TasksCacheScope => {
+    const viewer = opts.getViewerUserName?.() ?? (opts.client ? clientViewerGetters.get(opts.client)?.() : undefined);
+    return resolveTasksCacheScope({
+      ...(opts.client ? { client: opts.client } : {}),
+      cache,
+      ...(storeId !== undefined ? { storeId } : {}),
+      ...(viewer ? { viewer } : {}),
+      ...(opts.cacheScope ? { scope: opts.cacheScope } : {}),
+    });
+  };
 
   const summary = signal<TasksSummarySnapshot | null>(opts.initialSummary ?? null);
   const manualPreset = signal<TasksBadgePreset | null>(opts.initialPreset ?? null);
@@ -646,13 +757,40 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
     buildTasksBadgeIndicator(summary.value, config.value),
   );
 
+  const visDoc = opts.document !== undefined
+    ? opts.document
+    : (typeof document !== 'undefined' ? document : null);
+  const hasDeltaFilter = typeof opts.subscribeStoreDelta === 'function';
+  const minIntervalMs = Math.max(
+    0,
+    opts.minRefreshIntervalMs ?? (hasDeltaFilter ? 1_200 : 0),
+  );
   let endpointMissing = false;
   let inFlight: AbortController | null = null;
-  let inFlightStoreKey: string | null = null;
+  let inFlightPromise: Promise<void> | null = null;
+  let inFlightScopeKey: string | null = null;
+  let inFlightScope: TasksCacheScope | null = null;
+  let inFlightSeq = -1;
+  let inFlightMutGen = -1;
   let pendingRefresh = false;
   let pendingForceProbe = false;
+  let pendingBypassEtag = false;
   let pendingWaiters: Array<() => void> = [];
+  let cachedRaw: JsonValue | undefined;
+  let cachedEtag: string | null = null;
+  let cachedScopeKey: string | null = null;
+  let fetchedScopeKey: string | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timerForceProbe = false;
+  let timerBypassEtag = false;
+  let lastRefreshStartedAt = 0;
+  let hiddenDirty = false;
+  let hiddenForceProbe = false;
+  let hiddenBypassEtag = false;
   let disposed = false;
+
+  const initSyncSnap = opts.state?.sync.peek() ?? null;
+  const syncTracker = createTasksSyncTracker(initSyncSnap);
 
   const flushPendingWaiters = (): void => {
     if (pendingWaiters.length === 0) return;
@@ -661,160 +799,329 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
     for (const resolve of waiters) resolve();
   };
 
-  const refresh = async (forceProbe = false): Promise<void> => {
+  const clearCachedSummary = (): void => {
+    cachedRaw = undefined; cachedEtag = null; cachedScopeKey = null; fetchedScopeKey = null;
+  };
+  const resetScheduled = (): void => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+    timerForceProbe = false; timerBypassEtag = false;
+    hiddenDirty = false; hiddenForceProbe = false; hiddenBypassEtag = false;
+  };
+
+  const seedFromPeek = (scope: TasksCacheScope, cache: TasksOfflineCacheLike | null, storeId?: string): boolean => {
+    const hit = peekTasksPage(opts.client, cache, tasksSummaryCacheKey(storeId), scope);
+    if (!hit) return false;
+    const parsed = parseTasksSummaryPayload(hit.raw);
+    if (!parsed) return false;
+    cachedRaw = hit.raw;
+    cachedEtag = hit.etag;
+    cachedScopeKey = scope.partitionKey;
+    summary.value = parsed;
+    return true;
+  };
+
+  const releaseLease = opts.client
+    ? acquireTasksCacheLease(opts.client, 'watcher', {
+        scope: getScope(initSyncSnap?.storeId),
+        onWipe: (reason) => {
+          if (reason !== 'auth' && reason !== 'purge') return;
+          resetScheduled();
+          pendingRefresh = false; pendingForceProbe = false; pendingBypassEtag = false;
+          flushPendingWaiters();
+          inFlight?.abort();
+          inFlight = null; inFlightPromise = null; inFlightScopeKey = null; inFlightScope = null;
+          clearCachedSummary();
+          summary.value = null;
+          syncTracker.markFetchFailed();
+        },
+      })
+    : null;
+
+  if (summary.peek() === null && !isTasksSyncAuthRequired(initSyncSnap)) {
+    const initCache = getCache();
+    seedFromPeek(getScope(initSyncSnap?.storeId, initCache), initCache, initSyncSnap?.storeId);
+  }
+
+  const runRefresh = async (
+    forceProbe = false,
+    rOpts: { readonly trailing?: boolean; readonly bypassEtag?: boolean } = {},
+  ): Promise<void> => {
     if (disposed || ac.signal.aborted || !opts.client) return;
     if (endpointMissing && !forceProbe) return;
+    const client = opts.client;
     const initSync = opts.state?.sync.peek();
-    const storeKey = (initSync?.storeId ?? '').trim();
+    const cache = getCache();
+    if (isTasksSyncAuthRequired(initSync)) { clearTasksMemoryCache(client, 'auth', cache); return; }
+    const scope = getScope(initSync?.storeId, cache);
+    syncTasksCacheScope(client, scope, { fromWatcher: true });
+    const scopeKey = scope.partitionKey;
+    if (cachedScopeKey !== null && cachedScopeKey !== scopeKey) {
+      clearCachedSummary();
+      summary.value = null;
+    }
     const offline = initSync?.phase === 'offline';
-    if (inFlight && !inFlight.signal.aborted && inFlightStoreKey === storeKey && !offline) {
+    const curSeq = initSync?.lastSeq ?? 0;
+    const curMutGen = getTasksMutationGen(client);
+    if (inFlight && !inFlight.signal.aborted && inFlightScopeKey === scopeKey && !offline) {
+      const wantTrailing = Boolean(rOpts.trailing || rOpts.bypassEtag || pendingRefresh)
+        || curSeq !== inFlightSeq
+        || curMutGen !== inFlightMutGen;
+      if (!wantTrailing && inFlightPromise) return inFlightPromise;
       pendingRefresh = true;
       if (forceProbe) pendingForceProbe = true;
+      if (rOpts.bypassEtag) pendingBypassEtag = true;
       return new Promise<void>((resolve) => { pendingWaiters.push(resolve); });
     }
     if (inFlight) {
       pendingRefresh = false;
       pendingForceProbe = false;
+      pendingBypassEtag = false;
       flushPendingWaiters();
       inFlight.abort();
     }
+    lastRefreshStartedAt = Date.now();
+    hiddenDirty = false;
+    hiddenForceProbe = false;
+    hiddenBypassEtag = false;
     const reqAc = new AbortController();
     inFlight = reqAc;
-    inFlightStoreKey = storeKey;
+    inFlightScopeKey = scopeKey;
+    inFlightScope = scope;
+    inFlightSeq = curSeq;
+    inFlightMutGen = curMutGen;
     const onAcAbort = (): void => {
       pendingRefresh = false;
       pendingForceProbe = false;
+      pendingBypassEtag = false;
       flushPendingWaiters();
       reqAc.abort();
     };
     ac.signal.addEventListener('abort', onAcAbort, { once: true });
+    const startedEpoch = getTasksCacheEpoch(client);
+    if (!offline) syncTracker.markFetchStarted();
+
+    let resolveReq = (): void => {};
+    inFlightPromise = new Promise<void>((r) => { resolveReq = r; });
     try {
-      const sync = opts.state?.sync.peek();
-      const storeId = sync?.storeId;
-      const cache = getTasksOfflineCache(opts.offlineCache);
+      const storeId = initSync?.storeId;
       const cacheKey = tasksSummaryCacheKey(storeId);
-      if (cache && (summary.peek() === null || sync?.phase === 'offline')) {
-        const hit = await cache.getPage(cacheKey).catch(() => null);
-        if (disposed || reqAc.signal.aborted) return;
-        const cached = hit ? parseTasksSummaryPayload(hit.payload) : null;
-        if (cached) summary.value = cached;
+      let peeked = false;
+      if (summary.peek() === null || cachedScopeKey !== scopeKey) {
+        peeked = seedFromPeek(scope, cache, storeId);
       }
-      if (sync?.phase === 'offline') return;
-      const res = await opts.client.fetch(buildTasksSummaryUrl(storeId), {
-        headers: { accept: 'application/json' },
-        signal: reqAc.signal,
-      });
-      if (disposed || reqAc.signal.aborted) return;
-      if (res.status === 404) {
-        endpointMissing = true;
-        summary.value = null;
-        return;
-      }
-      if (!res.ok) return;
-      endpointMissing = false;
-      const raw = (await res.json()) as JsonValue;
-      const parsed = parseTasksSummaryPayload(raw);
-      if (disposed || reqAc.signal.aborted) return;
-      if (parsed) {
-        summary.value = parsed;
-        if (cache) {
-          void cache.putPage({
-            key: cacheKey,
-            scopeKey: 'snap',
-            kind: 'snap',
-            payload: raw,
-            ...(sync ? { asOfSeq: sync.lastSeq } : {}),
-          }).catch(() => undefined);
+      if (!peeked && cache && (summary.peek() === null || offline)) {
+        const hit = await getTasksPage(cache, cacheKey, scope);
+        if (disposed || reqAc.signal.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+        const cached = hit ? parseTasksSummaryPayload(hit.raw) : null;
+        if (cached && hit) {
+          cachedRaw = hit.raw;
+          cachedEtag = hit.etag;
+          cachedScopeKey = scopeKey;
+          summary.value = cached;
         }
       }
-    } catch {
+      if (offline || opts.state?.sync.peek().phase === 'offline') return;
+      const useEtag = !rOpts.bypassEtag && cachedScopeKey === scopeKey && cachedRaw !== undefined ? cachedEtag : null;
+      const res = await singleFlightTasksGet(client, buildTasksSummaryUrl(storeId), {
+        scope,
+        cache,
+        signal: reqAc.signal,
+        ...(useEtag && cachedRaw !== undefined ? { etag: useEtag, cachedRaw } : {}),
+        ...(rOpts.bypassEtag ? { bypassEtag: true, bypassInFlight: true } : {}),
+      });
+      if (disposed || reqAc.signal.aborted || getTasksCacheEpoch(client) !== startedEpoch) return;
+      endpointMissing = false;
+      fetchedScopeKey = scopeKey;
+      syncTracker.markFetchSucceeded(res.serverSeq);
+      if (res.notModified && cachedRaw !== undefined && res.raw === cachedRaw && summary.peek() !== null) {
+        cachedEtag = res.etag;
+        return;
+      }
+      const parsed = parseTasksSummaryPayload(res.raw);
+      if (parsed) {
+        cachedRaw = res.raw;
+        cachedEtag = res.etag;
+        cachedScopeKey = scopeKey;
+        summary.value = parsed;
+        const curSync = opts.state?.sync.peek();
+        void putTasksPage(client, cache, scope, {
+          key: cacheKey,
+          scopeKey: 'snap',
+          kind: 'snap',
+          raw: res.raw,
+          etag: res.etag,
+          expectedEpoch: startedEpoch,
+          ...(curSync ? { asOfSeq: curSync.lastSeq } : {}),
+        });
+      }
+    } catch (err: unknown) {
+      if (disposed || reqAc.signal.aborted) return;
+      if (err instanceof TaskApiError && err.status === 404) {
+        endpointMissing = true;
+        clearCachedSummary();
+        fetchedScopeKey = scopeKey;
+        summary.value = null;
+        syncTracker.markFetchSucceeded(null);
+        return;
+      }
+      syncTracker.markFetchFailed();
       // Graceful offline/abort fallback: leave last known summary intact and emit zero console errors.
     } finally {
       ac.signal.removeEventListener('abort', onAcAbort);
       if (inFlight === reqAc) {
         inFlight = null;
-        inFlightStoreKey = null;
+        inFlightPromise = null;
+        inFlightScopeKey = null;
+        inFlightScope = null;
         if (pendingRefresh && !disposed && !ac.signal.aborted && !reqAc.signal.aborted) {
           const nextForce = pendingForceProbe;
+          const nextBypass = pendingBypassEtag;
           const waiters = pendingWaiters;
           pendingRefresh = false;
           pendingForceProbe = false;
+          pendingBypassEtag = false;
           pendingWaiters = [];
-          void refresh(nextForce).finally(() => {
+          void runRefresh(nextForce, { bypassEtag: nextBypass }).finally(() => {
             for (const resolve of waiters) resolve();
           });
         } else {
           pendingRefresh = false;
           pendingForceProbe = false;
+          pendingBypassEtag = false;
           flushPendingWaiters();
         }
       }
+      resolveReq();
     }
   };
 
+  const refresh = (forceProbe = false): Promise<void> =>
+    runRefresh(forceProbe, forceProbe ? { trailing: true, bypassEtag: true } : {});
+
   let stopSeq: (() => void) | null = null;
+  let stopDelta: (() => void) | null = null;
   let stopSettings: (() => void) | null = null;
   let stopView: (() => void) | null = null;
   if (opts.client && opts.pollOnSeq !== false) {
-    let lastObservedSeq = -1;
-    let lastObservedStoreId: string | null = null;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleRefresh = (forceProbe = false): void => {
+    let firstSyncRun = true;
+    const isHidden = (): boolean => visDoc?.visibilityState === 'hidden';
+    const scheduleRefresh = (forceProbe = false, respectMinInterval = false, bypassEtag = false): void => {
       if (disposed) return;
-      if (timer !== null) clearTimeout(timer);
+      if (isHidden()) {
+        hiddenDirty = true;
+        if (forceProbe) hiddenForceProbe = true;
+        if (bypassEtag) hiddenBypassEtag = true;
+        return;
+      }
+      if (forceProbe) timerForceProbe = true;
+      if (bypassEtag) timerBypassEtag = true;
+      let delay = 60;
+      if (respectMinInterval && minIntervalMs > 0 && lastRefreshStartedAt > 0) {
+        const remain = minIntervalMs - (Date.now() - lastRefreshStartedAt);
+        if (remain > delay) delay = remain;
+      }
+      if (timer !== null) {
+        if (respectMinInterval && !forceProbe) return;
+        clearTimeout(timer);
+      }
       timer = setTimeout(() => {
         timer = null;
-        void refresh(forceProbe);
-      }, 60);
+        const fp = timerForceProbe;
+        const bp = timerBypassEtag;
+        timerForceProbe = false;
+        timerBypassEtag = false;
+        if (isHidden()) {
+          hiddenDirty = true;
+          if (fp) hiddenForceProbe = true;
+          if (bp) hiddenBypassEtag = true;
+          return;
+        }
+        void runRefresh(fp, { trailing: true, bypassEtag: bp });
+      }, delay);
     };
     if (opts.state?.sync) {
-      let lastObservedPhase = '';
       stopSeq = effect(() => {
         const sync = opts.state!.sync.value;
-        const storeChanged = lastObservedStoreId !== null && sync.storeId !== lastObservedStoreId;
-        const becameLive = sync.phase === 'live' && lastObservedPhase !== 'live' && lastObservedPhase !== '';
-        const firstRun = lastObservedSeq < 0;
-        lastObservedPhase = sync.phase;
-        if (!firstRun && !storeChanged && !becameLive && sync.lastSeq === lastObservedSeq) return;
-        lastObservedSeq = sync.lastSeq;
-        lastObservedStoreId = sync.storeId;
-        if (firstRun) void refresh(false);
-        else if (storeChanged) {
+        if (firstSyncRun) {
+          firstSyncRun = false;
+          if (isTasksSyncAuthRequired(sync)) {
+            clearTasksMemoryCache(opts.client, 'auth', getCache());
+            return;
+          }
+          void runRefresh(false);
+          return;
+        }
+        const decision = syncTracker.observe(sync);
+        if (decision.action === 'none') return;
+        if (decision.action === 'auth_required') {
+          clearTasksMemoryCache(opts.client, 'auth', getCache());
+          return;
+        }
+        if (decision.action === 'store_changed') {
+          resetScheduled();
           endpointMissing = false;
-          void refresh(true);
-        } else scheduleRefresh(false);
+          clearCachedSummary();
+          summary.value = null;
+          void runRefresh(true);
+          return;
+        }
+        if (hasDeltaFilter && !decision.recoveredLive) return;
+        // Reconnected to live (or raw `lastSeq` fallback when no delta stream is attached).
+        scheduleRefresh(false, !decision.recoveredLive);
       });
     } else {
-      void refresh(false);
+      void runRefresh(false);
+    }
+    if (hasDeltaFilter) {
+      stopDelta = opts.subscribeStoreDelta!((ev) => {
+        if (disposed || !isTasksRelevantDelta(ev)) return;
+        scheduleRefresh(false, true);
+      }, ac.signal);
     }
     if (opts.settingsSnapshot) {
       let lastSettingsSig: string | null = null;
       stopSettings = effect(() => {
-        const sig = resolveTasksBadgeSettingsSignature(opts.settingsSnapshot!.value);
+        const snap = opts.settingsSnapshot!.value;
+        // Skip unhydrated null boot snapshots so initial settings hydration does not duplicate summary GETs.
+        if (snap === null || snap === undefined) return;
+        const sig = resolveTasksBadgeSettingsSignature(snap);
         if (lastSettingsSig === null) {
           lastSettingsSig = sig;
           return;
         }
         if (sig === lastSettingsSig) return;
         lastSettingsSig = sig;
-        scheduleRefresh(true);
+        scheduleRefresh(true, false, true);
       });
     }
     if (opts.view) {
-      let lastView = '';
+      let lastView: string | null = null;
       stopView = effect(() => {
         const v = opts.view!.value;
+        if (lastView === null) {
+          lastView = v;
+          return;
+        }
         if (v === lastView) return;
         lastView = v;
-        if (v === 'tasks') void refresh(true);
+        if (v === 'tasks') void runRefresh(endpointMissing, { trailing: false });
       });
     }
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener(TASKS_TOOL_ACCESS_SYNC_EVENT, (ev: Event) => {
+    if (visDoc && typeof visDoc.addEventListener === 'function') {
+      visDoc.addEventListener('visibilitychange', () => {
+        if (disposed || !hiddenDirty || isHidden()) return;
+        const fp = hiddenForceProbe;
+        const bp = hiddenBypassEtag;
+        hiddenDirty = false;
+        hiddenForceProbe = false;
+        hiddenBypassEtag = false;
+        scheduleRefresh(fp, false, bp);
+      }, { signal: ac.signal });
+      visDoc.addEventListener(TASKS_TOOL_ACCESS_SYNC_EVENT, (ev: Event) => {
         const detail = (ev as CustomEvent<{ readonly storeId?: string } | undefined>).detail;
         const curStore = (opts.state?.sync.peek().storeId ?? 'default').trim() || 'default';
         if (detail?.storeId && detail.storeId !== curStore) return;
-        scheduleRefresh(false);
+        scheduleRefresh(false, false);
       }, { signal: ac.signal });
     }
     ac.signal.addEventListener('abort', () => {
@@ -822,10 +1129,12 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
         clearTimeout(timer);
         timer = null;
       }
+      stopDelta?.();
+      stopDelta = null;
     }, { once: true });
   }
 
-  return {
+  const watcher: TasksSummaryWatcher = {
     summary,
     preset,
     config,
@@ -841,14 +1150,40 @@ export function createTasksSummaryWatcher(opts: TasksSummaryWatcherOptions = {})
       stopSeq?.();
       stopSettings?.();
       stopView?.();
-      pendingRefresh = false;
-      pendingForceProbe = false;
+      resetScheduled();
+      pendingRefresh = false; pendingForceProbe = false; pendingBypassEtag = false;
       flushPendingWaiters();
       inFlight?.abort();
+      inFlight = null; inFlightPromise = null; inFlightScopeKey = null; inFlightScope = null;
+      clearCachedSummary();
+      releaseLease?.();
       opts.signal?.removeEventListener('abort', onOuterAbort);
       ac.abort();
     },
   };
+  watcherEnsureMap.set(watcher, async () => {
+    if (disposed || ac.signal.aborted) return summary.peek();
+    const cur = summary.peek();
+    if (cur !== null) return cur;
+    const scope = getScope(opts.state?.sync.peek().storeId);
+    const scopeKey = scope.partitionKey;
+    const matchesFlight = inFlightScopeKey === scopeKey || Boolean(
+      inFlightScope
+      && inFlightScope.viewer === ''
+      && !inFlightScope.hasExplicitPrincipal
+      && !scope.hasExplicitPrincipal
+      && inFlightScope.instanceId === scope.instanceId
+      && inFlightScope.storeId === scope.storeId,
+    );
+    if (inFlight && !inFlight.signal.aborted && matchesFlight && inFlightPromise) {
+      await inFlightPromise;
+      return summary.peek();
+    }
+    if (fetchedScopeKey === scopeKey || endpointMissing) return summary.peek();
+    await runRefresh(false, { trailing: false });
+    return summary.peek();
+  });
+  return watcher;
 }
 
 function readTasksSettingFromSnapshot(snap: unknown, targetPath: string): unknown {
@@ -871,8 +1206,23 @@ function readTasksSettingFromSnapshot(snap: unknown, targetPath: string): unknow
   return undefined;
 }
 
-let latestTasksSummaryWatcher: TasksSummaryWatcher | null = null;
+interface ActiveSummaryWatcherRef {
+  readonly watcher: TasksSummaryWatcher;
+  readonly client: Pick<ImpClient, 'fetch'> | null;
+}
+
+const latestTasksSummaryWatcherSig = signal<ActiveSummaryWatcherRef | null>(null);
 let latestTasksSettingsSnapshot: ReadonlySignal<unknown> | null = null;
+let latestTasksSubscribeDelta: TasksSubscribeStoreDelta | undefined;
+
+function matchSummaryWatcher(
+  ref: ActiveSummaryWatcherRef | null,
+  client: Pick<ImpClient, 'fetch'> | null,
+): TasksSummaryWatcher | null {
+  if (!ref) return null;
+  if (ref.client !== null && client !== null && ref.client !== client) return null;
+  return ref.watcher;
+}
 
 /** Builds and registers the eager `tasks` bottom-nav chrome slot (`order: 30`, `icon: 'check-square'`). */
 export function createTasksNavPlugin(
@@ -880,12 +1230,22 @@ export function createTasksNavPlugin(
   opts: TasksSummaryWatcherOptions = {},
 ): { readonly watcher: TasksSummaryWatcher; readonly dispose: () => void } {
   const settingsSnap = opts.settingsSnapshot ?? wb.settingsSnapshot ?? null;
+  const subDelta = opts.subscribeStoreDelta ?? wb.subscribeStoreDelta;
+  const navDoc = opts.document !== undefined ? opts.document : wb.document;
+  const watcherClient = opts.client ?? wb.client;
+  const watcherViewer = opts.getViewerUserName ?? wb.getViewerUserName;
+  const watcherScope = opts.cacheScope ?? wb.cacheScope;
   const watcher = createTasksSummaryWatcher({
-    ...(opts.client ?? wb.client ? { client: opts.client ?? wb.client } : {}),
+    ...(watcherClient ? { client: watcherClient } : {}),
     ...(opts.state ?? wb.state ? { state: opts.state ?? wb.state } : {}),
+    ...(subDelta ? { subscribeStoreDelta: subDelta } : {}),
+    ...(navDoc !== undefined ? { document: navDoc } : {}),
+    ...(opts.minRefreshIntervalMs !== undefined ? { minRefreshIntervalMs: opts.minRefreshIntervalMs } : {}),
     ...(opts.offlineCache !== undefined || wb.offlineCache !== undefined
       ? { offlineCache: opts.offlineCache !== undefined ? opts.offlineCache : wb.offlineCache }
       : {}),
+    ...(watcherScope ? { cacheScope: watcherScope } : {}),
+    ...(watcherViewer ? { getViewerUserName: watcherViewer } : {}),
     ...(settingsSnap ? { settingsSnapshot: settingsSnap } : {}),
     ...(opts.view ?? wb.view ? { view: opts.view ?? wb.view } : {}),
     ...(opts.initialSummary !== undefined ? { initialSummary: opts.initialSummary } : {}),
@@ -895,21 +1255,29 @@ export function createTasksNavPlugin(
     ...(opts.pollOnSeq !== undefined ? { pollOnSeq: opts.pollOnSeq } : {}),
     ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
   });
-  latestTasksSummaryWatcher = watcher;
+  latestTasksSummaryWatcherSig.value = { watcher, client: watcherClient ?? null };
   latestTasksSettingsSnapshot = settingsSnap;
+  latestTasksSubscribeDelta = subDelta;
 
   const unregister = wb.registerPlugin({
     plugin: 'tasks',
-    chrome: [
+    pageHooks: [
       {
         id: TASKS_NAV_SLOT_ID,
-        plugin: 'tasks',
-        region: 'bottom-nav',
-        order: TASKS_NAV_ORDER,
-        icon: 'check-square',
-        ariaLabel: 'Tasks',
-        action: { kind: 'view', viewId: 'tasks' },
         indicator: watcher.indicator,
+        parseSlashArgs: parseTasksSlashArgs,
+        onUnwindDetail: unwindTasksPageDetail,
+        detailReplyCommandId: 'tasks.reply',
+      },
+    ],
+    slashAliases: [
+      {
+        slash: 'task',
+        title: '/task',
+        commandId: 'tasks.create',
+        description: 'Open task-<id> or quick-create a task',
+        icon: 'plus',
+        parseArgs: parseTaskSlashArgs,
       },
     ],
   });
@@ -917,9 +1285,10 @@ export function createTasksNavPlugin(
   return {
     watcher,
     dispose() {
-      if (latestTasksSummaryWatcher === watcher) {
-        latestTasksSummaryWatcher = null;
+      if (latestTasksSummaryWatcherSig.peek()?.watcher === watcher) {
+        latestTasksSummaryWatcherSig.value = null;
         latestTasksSettingsSnapshot = null;
+        latestTasksSubscribeDelta = undefined;
       }
       unregister();
       watcher.dispose();
@@ -936,6 +1305,7 @@ export interface TasksGoProviderOptions {
 }
 
 export interface TasksRegisterWidgetsHost extends TasksBoardHost {
+  readonly document?: Document;
   readonly view?: ReadonlySignal<string>;
   readonly omniboxConfig?: { readonly enabled?: boolean };
   readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
@@ -1071,35 +1441,245 @@ export function createTasksGoProvider(opts: TasksGoProviderOptions): OmniboxProv
   };
 }
 
-/** Registers `tasks.board` and `tasks.detail` v2 widgets with Workbench. */
+const MAX_TASK_OMNIBOX_ITEMS = 32;
+
+function clipOmniboxTitle(title: string): string {
+  return title.length <= 68 ? title : `${title.slice(0, 67)}\u2026`;
+}
+
+function formatTaskReplyBody(rawBody: string, rawAttachments: unknown): string {
+  const lines: string[] = [];
+  if (rawBody.length > 0) lines.push(rawBody);
+  if (Array.isArray(rawAttachments)) {
+    for (const a of rawAttachments) {
+      if (!isRecord(a)) continue;
+      const blobId = trimTaskField(a, 'blobId');
+      const name = trimTaskField(a, 'name') || blobId;
+      const mime = trimTaskField(a, 'mime');
+      if (!blobId) continue;
+      const url = `/api/blobs/${encodeURIComponent(blobId)}`;
+      lines.push(mime.startsWith('image/') ? `![${name}](${url})` : `[${name}](${url})`);
+    }
+  }
+  return lines.join('\n\n');
+}
+
+/**
+ * Creates the opt-in `tasks.omnibox` provider (`?`) indexing live tasks lazily and
+ * deep-linking selections directly into `/?view=tasks&task=<id>`.
+ */
+export function createTasksOmniboxProvider(opts: TasksGoProviderOptions): OmniboxProvider {
+  if (opts.omniboxConfig?.enabled !== true) {
+    return { id: 'tasks.omnibox', triggers: ['?'], query: () => [] };
+  }
+  const { signal: lifeSig, state } = opts;
+  let tasksQ: ReadonlySignal<QueryResult<TasksStoreNodeLike>> | null = null;
+  let queryAttempted = false;
+  const ensureTasksQuery = (): ReadonlySignal<QueryResult<TasksStoreNodeLike>> | null => {
+    if (queryAttempted || lifeSig.aborted || typeof state?.query !== 'function') return tasksQ;
+    queryAttempted = true;
+    try {
+      tasksQ = state.query({ kind: 'nodes', tags: ['task'] }, { signal: lifeSig });
+    } catch {
+      tasksQ = null;
+    }
+    return tasksQ;
+  };
+  return {
+    id: 'tasks.omnibox',
+    triggers: ['?'],
+    query: ({ query, signal: reqSig }) => {
+      if (reqSig.aborted || lifeSig.aborted) return [];
+      const inTasks = (opts.view?.peek() ?? '').trim().toLowerCase() === 'tasks';
+      const hasQuery = query.trim().length > 0;
+      if (!inTasks && !hasQuery) return [];
+      const q = ensureTasksQuery();
+      if (!q) return [];
+      const rows: Array<{
+        readonly id: string;
+        readonly title: string;
+        readonly status: string;
+        readonly owner: string;
+        readonly ts: number;
+      }> = [];
+      for (const n of q.peek().items) {
+        if (!n || n.deleted) continue;
+        const tags = Array.isArray(n.tags) ? n.tags : [];
+        if (!tags.includes('task') || tags.includes('superseded')) continue;
+        const body = isRecord(n.body) ? n.body : null;
+        const status = (tags.find((t) => t.startsWith('status:'))?.slice(7) || trimTaskField(body, 'status') || 'todo').trim().toLowerCase();
+        if (!hasQuery && (status === 'archived' || status === 'done')) continue;
+        const rawOwner = trimTaskField(body, 'owner') || trimTaskField(body, 'dispatched_worker');
+        const owner = rawOwner.replace(/^(?:agent|human):/i, '');
+        const rawTs = (n as { readonly updated_at?: unknown }).updated_at;
+        const ts = typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : 0;
+        const title = trimTaskField(body, 'title') || trimTaskField(body, 'summary') || n.id;
+        rows.push({ id: n.id, title, status, owner, ts });
+      }
+      const qTokens = hasQuery ? query.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const matchesTokens = (r: { readonly id: string; readonly title: string; readonly status: string; readonly owner: string }): number => {
+        if (qTokens.length === 0) return 0;
+        const hay = `${r.id} ${r.title} ${r.status} ${r.owner} task`.toLowerCase();
+        return qTokens.every((tok) => hay.includes(tok)) ? 1 : 0;
+      };
+      return rows
+        .sort((a, b) => matchesTokens(b) - matchesTokens(a) || b.ts - a.ts || a.id.localeCompare(b.id))
+        .slice(0, MAX_TASK_OMNIBOX_ITEMS)
+        .map((r): OmniboxItem => ({
+          id: `tasks.item:${r.id}`,
+          label: clipOmniboxTitle(r.title),
+          description: [r.id, r.status, r.owner ? `@${r.owner}` : ''].filter(Boolean).join(' \u00b7 '),
+          category: 'Tasks',
+          icon: 'check-square',
+          badge: r.status,
+          keywords: [r.id, r.title, r.status, r.owner, 'task'],
+          updatedMs: r.ts,
+          scoreBoost: r.status === 'needs_decision' ? 80 : (r.status === 'in_progress' || r.status === 'in_review' ? 65 : 35),
+          onSelect: () => {
+            opts.navigate?.({ view: 'tasks', task: r.id });
+          },
+        }));
+    },
+  };
+}
+
+/** Registers `tasks.board` and `tasks.detail` v2 widgets, commands, and omnibox providers with Workbench. */
 export function registerWidgets(registry: WidgetRegistry, host?: TasksRegisterWidgetsHost): void {
-  const summarySignal = host?.summarySignal ?? latestTasksSummaryWatcher?.summary;
-  registerBoardAndDetailWidgets(registry, {
+  const hostClient = host?.client ?? null;
+  if (hostClient && host?.getViewerUserName) {
+    const getter = host.getViewerUserName;
+    clientViewerGetters.set(hostClient, getter);
+    host.signal?.addEventListener('abort', () => {
+      if (clientViewerGetters.get(hostClient) === getter) clientViewerGetters.delete(hostClient);
+    }, { once: true });
+  }
+  if (hostClient && host?.signal) {
+    host.signal.addEventListener('abort', () => {
+      clearTasksMemoryCache(hostClient, 'unmount');
+    }, { once: true });
+  }
+  const peekWatcher = (): TasksSummaryWatcher | null =>
+    matchSummaryWatcher(latestTasksSummaryWatcherSig.peek(), hostClient);
+  const summarySignal = host?.summarySignal ?? computed<TasksSummarySnapshot | null>(
+    () => matchSummaryWatcher(latestTasksSummaryWatcherSig.value, hostClient)?.summary.value ?? null,
+  );
+  const subscribeStoreDelta = host?.subscribeStoreDelta ?? (peekWatcher() ? latestTasksSubscribeDelta : undefined);
+  const mergedHost: TasksBoardHost = {
     ...host,
-    ...(summarySignal ? { summarySignal } : {}),
+    summarySignal,
+    ...(subscribeStoreDelta ? { subscribeStoreDelta } : {}),
     getSetting: host?.getSetting ?? ((path) => {
       const fromSnap = readTasksSettingFromSnapshot(latestTasksSettingsSnapshot?.peek(), path);
       if (fromSnap !== undefined) return fromSnap;
       if (path === 'plugins.tasks.default_tab' || path === 'tasks.default_tab') {
-        return latestTasksSummaryWatcher?.summary.peek()?.defaultTab ?? undefined;
+        return peekWatcher()?.summary.peek()?.defaultTab ?? undefined;
       }
       return undefined;
     }),
-    getSummary: host?.getSummary ?? (() => latestTasksSummaryWatcher?.summary.peek() ?? null),
-    getBadgeCount: host?.getBadgeCount ?? (() => latestTasksSummaryWatcher?.indicator.peek()?.count ?? 0),
+    getSummary: host?.getSummary ?? (() => peekWatcher()?.summary.peek() ?? null),
+    ensureSummary: host?.ensureSummary ?? (() => {
+      const w = peekWatcher();
+      const fn = w ? watcherEnsureMap.get(w) : undefined;
+      return fn ? fn() : null;
+    }),
+    getBadgeCount: host?.getBadgeCount ?? (() => peekWatcher()?.indicator.peek()?.count ?? 0),
     onRefreshSummary: () => {
       host?.onRefreshSummary?.();
-      void latestTasksSummaryWatcher?.refresh(true);
+      void peekWatcher()?.refresh(true);
     },
-  });
+  };
+  registerBoardAndDetailWidgets(registry, mergedHost);
+  if (typeof host?.registerCommand === 'function') {
+    const outbox = isTasksOutboxState(host.state) ? host.state : null;
+    const resolveClient = (): Pick<ImpClient, 'fetch'> => resolveTasksClient(host);
+    const resolveStoreId = (): string | undefined => host.state?.sync?.peek().storeId;
+    host.registerCommand({
+      id: 'tasks.create',
+      title: 'Open or create task',
+      description: 'Open a task by ID (task-<id>) or quick-create a standalone task and open it in Tasks.',
+      category: 'Tasks',
+      icon: 'plus',
+      door: 'two-way',
+      capabilities: ['state.write'],
+      expose: { omnibox: false, webmcp: 'never' },
+      run: async (args: Readonly<Record<string, unknown>>) => {
+        const task = typeof args['task'] === 'string' ? args['task'].trim() : '';
+        if (task) {
+          host.navigate?.({ view: 'tasks', task });
+          return { taskId: task };
+        }
+        const title = typeof args['title'] === 'string' ? args['title'].trim() : '';
+        if (!title) {
+          host.navigate?.({ view: 'tasks' });
+          return null;
+        }
+        const storeId = resolveStoreId();
+        try {
+          const res = await submitTaskCreate({
+            client: resolveClient(),
+            outbox,
+            input: { title },
+            ...(storeId !== undefined ? { storeId } : {}),
+            ...(host.signal ? { signal: host.signal } : {}),
+          });
+          bumpTasksMutationEpoch(mergedHost);
+          if (res.taskId) host.navigate?.({ view: 'tasks', task: res.taskId });
+          return { taskId: res.taskId ?? null, queued: res.queued, clientOpId: res.clientOpId };
+        } catch (err: unknown) {
+          if (host.document) {
+            const msg = err instanceof Error && err.message ? err.message : 'failed';
+            toast({ title: `Could not create task: ${msg}`, tone: 'danger', durationMs: 4500, document: host.document });
+          }
+          throw err;
+        }
+      },
+    }, host.signal);
+    host.registerCommand({
+      id: 'tasks.reply',
+      title: 'Reply to task',
+      description: 'Post a reply to a task discussion thread, creating it lazily on first send.',
+      category: 'Tasks',
+      icon: 'message-circle',
+      door: 'two-way',
+      capabilities: ['state.write'],
+      expose: { omnibox: false, webmcp: 'never' },
+      run: async (args: Readonly<Record<string, unknown>>) => {
+        const taskId = typeof args['taskId'] === 'string' ? args['taskId'].trim() : '';
+        if (!taskId) throw new Error('taskId is required');
+        const rawBody = typeof args['body'] === 'string' ? args['body'].trim() : '';
+        const fullBody = formatTaskReplyBody(rawBody, args['attachments']);
+        if (!fullBody) return null;
+        const clientOpId = typeof args['clientOpId'] === 'string' && args['clientOpId'].trim()
+          ? args['clientOpId'].trim()
+          : undefined;
+        const storeId = resolveStoreId();
+        const res = await submitTaskUpdate({
+          client: resolveClient(),
+          outbox,
+          taskId,
+          input: { reply: fullBody, ...(clientOpId ? { client_op_id: clientOpId } : {}) },
+          ...(storeId !== undefined ? { storeId } : {}),
+          ...(host.signal ? { signal: host.signal } : {}),
+        });
+        bumpTasksMutationEpoch(mergedHost);
+        const replyId = typeof res.data?.['reply_id'] === 'string' ? res.data['reply_id'] : null;
+        const discussionThreadId = typeof res.data?.['discussion_thread_id'] === 'string'
+          ? res.data['discussion_thread_id']
+          : null;
+        return { taskId, queued: res.queued, clientOpId: res.clientOpId, replyId, discussionThreadId };
+      },
+    }, host.signal);
+  }
   if (host?.registerOmniboxProvider && host.signal && host.omniboxConfig?.enabled === true) {
-    host.registerOmniboxProvider(createTasksGoProvider({
+    const provOpts: TasksGoProviderOptions = {
       signal: host.signal,
       omniboxConfig: host.omniboxConfig,
       ...(host.view ? { view: host.view } : {}),
       ...(host.state ? { state: host.state } : {}),
       ...(host.navigate ? { navigate: host.navigate } : {}),
-    }), host.signal);
+    };
+    host.registerOmniboxProvider(createTasksGoProvider(provOpts), host.signal);
+    host.registerOmniboxProvider(createTasksOmniboxProvider(provOpts), host.signal);
   }
 }
 

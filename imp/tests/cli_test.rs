@@ -932,10 +932,16 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut guard2 = common::ChildProcessGroup::spawn(cmd2, true).unwrap();
+    let (_, _, mut lead2_stderr) = guard2.take_std_pipes();
     let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Ok(Some(st)) = guard2.try_wait() {
-            panic!("lead2 exited early: {st}");
+            let mut err = String::new();
+            if let Some(mut se) = lead2_stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err);
+            }
+            panic!("lead2 exited early ({st}): {err}");
         }
         let r = common::http::raw_http(addr, "GET", "/api/state", &[], None).await;
         if r.status == 200 {

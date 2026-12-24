@@ -356,12 +356,14 @@ async fn direct_ui_oop_discovery_tables_permissions_and_widget_action() {
     let plug_dir = cfg_dir.join("plugins/board");
     let disabled_dir = cfg_dir.join("plugins/off");
     std::fs::create_dir_all(plug_dir.join("assets")).unwrap();
+    std::fs::create_dir_all(plug_dir.join("ui/dist")).unwrap();
     std::fs::create_dir_all(plug_dir.join("layouts")).unwrap();
     std::fs::create_dir_all(&disabled_dir).unwrap();
 
+    std::fs::write(plug_dir.join("assets/board.html"), "<div>Board</div>").unwrap();
     std::fs::write(
-        plug_dir.join("assets/board.html"),
-        "<div>Board</div><script>window.IMP_WIDGET.onUpdate(()=>{});</script>",
+        plug_dir.join("ui/dist/board.js"),
+        "const b = await window.impFrame.ready; b.onSync(() => {}); b.notifyReady();\n",
     )
     .unwrap();
     std::fs::write(plug_dir.join("layouts/board.tmux"), "new-session -n board\n").unwrap();
@@ -497,18 +499,113 @@ enabled = false
         .await;
     assert_eq!(tbl_denied.status, 403);
 
-    // 3. `/widget_frame` exposes Store/SSE/action bridge + inlined tokens + widget.theme while keeping connect-src 'none' CSP.
-    let wf = u.http("GET", "/widget_frame", &auth, None).await;
-    assert_eq!(wf.status, 200);
-    assert!(wf.headers.to_ascii_lowercase().contains("connect-src 'none'"));
+    // 3. Retired `/widget_frame` fails closed (401 unauth, 404 authed); `<imp-frame>`
+    //    (`POST /api/frame` -> single-use `GET /api/frame/{cap}`) exposes `window.impFrame`,
+    //    versioned theme CSS, and cap-scoped CORS plugin assets under strict CSP.
+    for retired_wf in ["/widget_frame", "/widget_frame/foo"] {
+        assert_eq!(u.http("GET", retired_wf, &[], None).await.status, 401);
+        let wf = u.http("GET", retired_wf, &auth, None).await;
+        assert_eq!(wf.status, 404);
+        assert!(!wf.body().contains("<!doctype html>"));
+    }
+    let board_sha = impromptu_ui::asset_pack::compute_plugin_assets_hash(&plug_dir)
+        .expect("board plugin asset hash");
+    let origin = format!("http://{}", u.addr);
+    let mint_body = json!({
+        "title": "Board Panel",
+        "srcUrl": format!("/plugin-assets/board/{board_sha}/ui/dist/board.js"),
+        "srcHtml": "<div>Board</div>",
+    })
+    .to_string();
+    let mint = u
+        .http(
+            "POST",
+            "/api/frame",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("Content-Type", "application/json"),
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            Some(&mint_body),
+        )
+        .await;
+    assert_eq!(mint.status, 201, "POST /api/frame: {}", mint.body());
+    let mint_json: Value = serde_json::from_slice(&mint.bytes).unwrap();
+    let frame_url = mint_json["url"].as_str().expect("frame url");
+    let frame_hdrs = [
+        ("Sec-Fetch-Dest", "iframe"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let fr = u.http("GET", frame_url, &frame_hdrs, None).await;
+    assert_eq!(fr.status, 200, "GET {frame_url}: {}", fr.body());
+    assert_eq!(u.http("GET", frame_url, &frame_hdrs, None).await.status, 404);
+    let fr_csp = fr
+        .headers
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-security-policy")
+                .then(|| v.trim())
+        })
+        .expect("frame CSP header");
     assert!(
-        wf.body().contains("store(action, params)")
-            && wf.body().contains("onUpdate(")
-            && wf.body().contains("widget.store_rpc")
-            && wf.body().contains("imp-tokens-css")
-            && wf.body().contains("widget.theme")
-            && wf.body().contains("--imp-accent")
+        fr_csp.contains("default-src 'none'")
+            && fr_csp.contains("connect-src 'none'")
+            && fr_csp.contains("sandbox allow-scripts")
+            && fr_csp.contains(&format!("frame-ancestors {origin}"))
+            && !fr_csp.contains("blob:")
+            && !fr_csp.contains("unsafe-inline"),
+        "csp={fr_csp}"
     );
+    let fr_body = fr.body();
+    assert!(
+        fr_body.contains("Object.defineProperty(win,'impFrame'")
+            && fr_body.contains("frame.state")
+            && fr_body.contains("frame.dispatch")
+            && fr_body.contains("host.theme")
+            && fr_body.contains("host.sync")
+            && fr_body.contains("onTheme:")
+            && fr_body.contains("onSync:"),
+        "frame body missing impFrame bridge"
+    );
+    let mod_marker = "<script type=\"module\" src=\"";
+    let mod_start = fr_body.find(mod_marker).expect("module src") + mod_marker.len();
+    let mod_end = mod_start + fr_body[mod_start..].find('"').expect("module src end");
+    let mod_src = &fr_body[mod_start..mod_end];
+    let cap_prefix = mod_src
+        .strip_suffix("ui/dist/board.js")
+        .expect("cap-scoped board.js suffix");
+    let asset_cap = cap_prefix
+        .strip_prefix(&format!("{origin}/plugin-assets/board/{board_sha}/"))
+        .expect("cap-scoped board prefix")
+        .trim_end_matches('/');
+    assert!(impromptu_ui::frame::is_hex128(asset_cap), "cap={asset_cap}");
+    assert!(fr_csp.contains(cap_prefix), "csp={fr_csp}");
+    let cap_asset = u
+        .http(
+            "GET",
+            &format!("/plugin-assets/board/{board_sha}/{asset_cap}/ui/dist/board.js"),
+            &[("Origin", "null")],
+            None,
+        )
+        .await;
+    assert_eq!(cap_asset.status, 200);
+    assert!(cap_asset
+        .headers
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin: *"));
+    assert!(cap_asset.body().contains("window.impFrame.ready"));
+    let css_marker = "<link rel=\"stylesheet\" href=\"";
+    let css_start = fr_body.find(css_marker).expect("theme.css link") + css_marker.len();
+    let css_end = css_start + fr_body[css_start..].find('"').expect("theme.css link end");
+    let css_path = fr_body[css_start..css_end]
+        .strip_prefix(&origin)
+        .expect("same-origin theme.css");
+    let theme_css = u.http("GET", css_path, &[("Origin", "null")], None).await;
+    assert_eq!(theme_css.status, 200);
+    assert!(theme_css.body().contains("--imp-accent"));
 
     // 3b. Direct widget Store RPC (`POST /api/plugins/widgets/{plugin}/{kind}/store`) enforces permissions.
     let st_put_ok = u

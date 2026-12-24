@@ -736,6 +736,103 @@ function renderTransitionsSection(
   return sec;
 }
 
+/** Result of `slotGuardrailsSignature`, separating structural DOM state from ticking slot ages. */
+export interface SlotGuardrailsSignature {
+  /** Data-level fingerprint of all rendered slot-panel DOM except ticking `slot-compact-age` text. */
+  readonly sig: string;
+  /** Per-slot `[bucketKey, ageText]` pairs in rendered `sortSharedSlotBuckets` order. */
+  readonly ages: ReadonlyArray<readonly [string, string]>;
+}
+
+/**
+ * Computes a zero-DOM, zero-`JSON.stringify` fingerprint matching every rendered field of
+ * `renderSlotGuardrailsPanel`. Ticking `slot-compact-age` text is returned separately (with its
+ * presence recorded in `sig`) so callers can patch age labels in place via
+ * `patchSlotGuardrailsAges` without rebuilding slot cards or recreating `<imp-tabs>`.
+ */
+export function slotGuardrailsSignature(
+  snapshot: QuotaSnapshot,
+  buckets: readonly ProjectedBucket[],
+  window: QuotaWindowId,
+): SlotGuardrailsSignature {
+  const slots = sortSharedSlotBuckets(buckets);
+  if (slots.length === 0) return { sig: `${window}\0empty`, ages: [] };
+
+  const entries = slots.map((bucket) => {
+    const evals = evaluateSlotMetrics(bucket, window);
+    const liveEvals = window === '5m' ? evals : evaluateSlotMetrics(bucket, '5m');
+    const enf = summarizeGuardrailEnforcement(bucket, liveEvals);
+    return { bucket, evals, enf };
+  });
+
+  let limiting: { readonly bucketKey: string; readonly metricKey: string; readonly pct: number } | null = null;
+  for (const { bucket, evals } of entries) {
+    if (bucket.isStale) continue;
+    for (const ev of evals) {
+      if (ev.pctOfLevel === null || ev.state === 'unavailable' || ev.state === 'stale') continue;
+      if (!limiting || ev.pctOfLevel > limiting.pct) {
+        limiting = { bucketKey: bucket.bucketKey, metricKey: ev.key, pct: ev.pctOfLevel };
+      }
+    }
+  }
+
+  const range = resolveSlotWindowRange(slots, window);
+  const rangeText = range ? formatSlotWindowRange(range.startMs, range.endMs) : null;
+  const hasFloor = rangeText ? entries.some((e) => e.evals.some((ev) => ev.floorDominates)) : false;
+  const parts: string[] = [
+    `${window}\x01${rangeText ? `${rangeText.label}\x02${rangeText.title}\x02${hasFloor ? 1 : 0}` : ''}\x01${limiting ? `${limiting.bucketKey}\x02${limiting.metricKey}` : ''}`,
+  ];
+  const ages: Array<readonly [string, string]> = [];
+
+  for (const { bucket, evals, enf } of entries) {
+    const ep = bucket.slotDetail?.endpointDisplay || bucket.slotDetail?.endpoint || '';
+    const peak = pickPeakEval(evals);
+    const hasPeak = peak !== null && peak.pctOfLevel !== null;
+    const isHardEnf = enf.state === 'blocked' || enf.state === 'throttled';
+    const staleBadgeTitle = !isHardEnf && !hasPeak && bucket.isStale ? bucket.freshnessText : '';
+    const ageText = bucket.freshnessText && bucket.freshnessText !== MISSING_VALUE ? bucket.freshnessText : '';
+    ages.push([bucket.bucketKey, ageText]);
+    const peakSig = hasPeak
+      ? `${peak.key}\x02${peak.pctOfLevelText}\x02${peak.shortLabel}\x02${peak.label}\x02${peak.tone}\x02${peak.shareText}\x02${peak.levelText}`
+      : '';
+    parts.push(
+      `S\x01${bucket.bucketKey}\x01${bucket.displayName}\x01${bucket.isStale ? 1 : 0}\x01${ep}\x01${enf.state}\x01${enf.label}\x01${enf.detail}\x01${enf.allowedLevelText}\x01${enf.sourceLabel}\x01${peakSig}\x01${staleBadgeTitle}\x01${bucket.guardrail?.endpointOverloaded ? 1 : 0}\x01${bucket.poolOverloadIdle ? 1 : 0}\x01${ageText ? 1 : 0}`,
+    );
+    for (const ev of evals) {
+      const barPct = ev.pctOfLevel !== null && ev.pctOfLevel > 0 ? Math.min(100, Math.max(0, ev.pctOfLevel)) : '';
+      parts.push(
+        `M\x01${ev.key}\x01${ev.state}\x01${ev.tone}\x01${ev.label}\x01${ev.shortLabel}\x01${ev.unit}\x01${ev.poolRate !== null ? formatCompactRate(ev.poolRate) : ''}\x01${ev.effectiveCeiling !== null ? formatCompactRate(ev.effectiveCeiling) : ''}\x01${ev.floorDominates ? 1 : 0}\x01${ev.levelText}\x01${ev.mineRate !== null ? formatCompactRate(ev.mineRate) : ''}\x01${ev.pctOfLevel !== null ? `1:${ev.pctOfLevelText}` : '0'}\x01${barPct}`,
+      );
+    }
+  }
+
+  const transitions = collectGuardrailTransitions(slots, snapshot.usage, snapshot.nowMs, 4);
+  if (transitions.some((t) => t.kind === 'blocked' || t.kind === 'throttled' || t.kind === 'cooldown')) {
+    for (const ev of transitions) {
+      const age = ev.tsMs >= snapshot.nowMs ? 'active' : formatRelativeTime(ev.tsMs, { now: snapshot.nowMs });
+      parts.push(`T\x01${ev.kind}\x01${ev.bucketKey}\x01${ev.badge}\x01${ev.tone}\x01${ev.slotLabel}\x01${ev.summary}\x01${age}`);
+    }
+  }
+  return { sig: parts.join('\n'), ages };
+}
+
+/** Updates rendered `slot-compact-age` labels in place when `slotGuardrailsSignature.sig` matches. */
+export function patchSlotGuardrailsAges(
+  root: ParentNode,
+  ages: ReadonlyArray<readonly [string, string]>,
+): void {
+  const cards = root.querySelectorAll<HTMLElement>('[data-part="slot-card"]');
+  for (let i = 0; i < cards.length && i < ages.length; i += 1) {
+    const [bucketKey, ageText] = ages[i]!;
+    const card = cards[i]!;
+    if (!ageText || card.dataset['bucketKey'] !== bucketKey) continue;
+    const ageEl = card.querySelector<HTMLElement>('[data-part="slot-compact-age"]');
+    if (!ageEl || ageEl.textContent === ageText) continue;
+    ageEl.textContent = ageText;
+    ageEl.title = `Updated ${ageText}`;
+  }
+}
+
 /** Renders the compact Shared slots panel for the Quota `Slots` tab. */
 export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardrailsOptions): HTMLElement {
   const wrap = el(doc, 'div', 'slot-guardrails-panel');

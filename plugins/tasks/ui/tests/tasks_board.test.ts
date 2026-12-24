@@ -1,4 +1,4 @@
-// Unit + Light-DOM interaction tests for `tasks.board` & `tasks.detail` (`specs/tasks.md` §§7, 10.1 M2.2, 11.3).
+// Unit + Light-DOM interaction tests for `tasks.board` & `tasks.detail` (`specs/tasks.md`).
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
@@ -46,6 +46,9 @@ class FakeEvent {
   isComposing = false;
   repeat = false;
   button: number | undefined;
+  pointerType: string | undefined;
+  isPrimary: boolean | undefined;
+  relatedTarget: FakeElement | null = null;
   metaKey = false;
   ctrlKey = false;
   shiftKey = false;
@@ -65,6 +68,9 @@ class FakeEvent {
     this.isComposing = Boolean(init['isComposing']);
     this.repeat = Boolean(init['repeat']);
     if (typeof init['button'] === 'number') this.button = init['button'];
+    if (typeof init['pointerType'] === 'string') this.pointerType = init['pointerType'];
+    if (typeof init['isPrimary'] === 'boolean') this.isPrimary = init['isPrimary'];
+    if (init['relatedTarget'] instanceof FakeElement) this.relatedTarget = init['relatedTarget'];
     this.metaKey = Boolean(init['metaKey']);
     this.ctrlKey = Boolean(init['ctrlKey']);
     this.shiftKey = Boolean(init['shiftKey']);
@@ -399,10 +405,13 @@ class FakeElement {
 
 class FakeDocument {
   activeElement: FakeElement | null = null;
+  hidden = false;
+  visibilityState: 'visible' | 'hidden' = 'visible';
   readonly body: FakeElement;
   readonly documentElement: FakeElement;
   defaultView: {
     innerWidth: number;
+    navigator?: { onLine?: boolean; connection?: Record<string, unknown> | null };
     addEventListener: (type: string, fn: () => void, opts?: { signal?: AbortSignal }) => void;
     removeEventListener: (type: string, fn: () => void) => void;
   } | null = null;
@@ -449,6 +458,8 @@ class FakeDocument {
   }
 }
 
+// Eagerly initialize Node's lazy MessageEvent before stubbing globalThis.Event so BroadcastChannel works.
+void globalThis.MessageEvent;
 const currentFakeDoc = new FakeDocument();
 Object.assign(globalThis, {
   document: currentFakeDoc,
@@ -952,9 +963,11 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
   it('5b. task-172 regression: tasks.detail single bounded scroller, SSE preserveDom, scrollTop stability & task-switch reset', async () => {
     const css = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8');
     const detailRule = /\.imp-tasks-detail\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    assert.match(detailRule, /flex:\s*1\s+1\s+0%/);
     assert.match(detailRule, /overflow-y:\s*auto\b/);
-    assert.match(detailRule, /overflow-x:\s*clip\b/);
+    assert.match(detailRule, /overflow-x:\s*hidden\b/);
     assert.match(detailRule, /min-block-size:\s*0\b/);
+    assert.match(detailRule, /max-block-size:\s*100%/);
     assert.match(detailRule, /overscroll-behavior:\s*contain\b/);
     assert.match(detailRule, /-webkit-overflow-scrolling:\s*touch\b/);
     assert.match(detailRule, /touch-action:\s*pan-y\b/);
@@ -962,6 +975,14 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const drawerRule = /\.imp-tasks-inline-drawer\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     assert.doesNotMatch(drawerRule, /overflow-y:\s*(?:auto|scroll)\b/, 'avoid nested scroller around .imp-tasks-detail');
     assert.match(drawerRule, /min-block-size:\s*0\b/);
+    const hostDrawerRule = /imp-drawer\.imp-tasks-detail-drawer\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    assert.match(hostDrawerRule, /flex:\s*1\s+1\s+0%/);
+    assert.match(hostDrawerRule, /overflow:\s*clip\b/);
+    assert.match(hostDrawerRule, /overscroll-behavior:\s*auto\b/);
+    assert.match(hostDrawerRule, /touch-action:\s*auto\b/);
+    assert.match(hostDrawerRule, /contain:\s*none\b/);
+    const mobileCloseRule = /\[data-mobile-detail='true'\]\s+\.imp-tasks-detail\s+\[data-action='close-detail'\]\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
+    assert.match(mobileCloseRule, /display:\s*none\b/);
 
     const baseTs = Date.now() - 60_000;
     let t1Version = 1;
@@ -1010,6 +1031,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(shell.tabIndex, 0, 'keyboard-focusable scroll container');
 
     const replaceArities: number[] = [];
+    const removedChildren: FakeElement[] = [];
     const origReplace = shell.replaceChildren.bind(shell);
     shell.replaceChildren = (...nodes: FakeElement[]) => {
       replaceArities.push(nodes.length);
@@ -1017,11 +1039,20 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       // Simulate a browser clamping scrollTop to 0 during child replacement.
       shell.scrollTop = 0;
     };
+    const origRemove = shell.removeChild.bind(shell);
+    shell.removeChild = (node: FakeElement) => {
+      removedChildren.push(node);
+      const out = origRemove(node);
+      // Simulate a browser clamping scrollTop to 0 while swapping the detail body.
+      shell.scrollTop = 0;
+      return out;
+    };
 
     const head1 = shell.querySelector('.imp-tasks-detail-head');
     const body1 = shell.querySelector('.imp-tasks-detail-body');
+    const footer1 = shell.querySelector('.imp-tasks-detail-footer');
     const hist1 = shell.querySelector('.imp-tasks-collapsible');
-    assert.ok(head1 && body1 && hist1);
+    assert.ok(head1 && body1 && footer1 && hist1);
     hist1.open = true;
     shell.scrollTop = 420;
 
@@ -1043,12 +1074,15 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(hist1.open, true);
     assert.ok(shell.textContent.includes('5m ago'), 'relative age updated in place');
 
-    // Changed SSE refresh swaps atomically (never 0-arg wipe) and restores scrollTop + open <details>.
+    // Changed SSE refresh swaps only body in place (head/footer stay connected) and restores scrollTop + open <details>.
     t1Version = 2;
     t1Active = 'Updated step';
     syncSig.value = { state: 'live', lastSeq: 3, pendingOps: 0, storeId: 'default', lastError: null };
     await new Promise((r) => setTimeout(r, 240));
-    assert.deepEqual(replaceArities, [3], 'changed payload swaps head/body/footer atomically once');
+    assert.deepEqual(replaceArities, [], 'changed same-task payload must not wipe shell via replaceChildren');
+    assert.deepEqual(removedChildren, [body1], 'only prior body is removed; head and footer stay connected');
+    assert.equal(shell.querySelector('.imp-tasks-detail-head'), head1);
+    assert.equal(shell.querySelector('.imp-tasks-detail-footer'), footer1);
     assert.ok(shell.textContent.includes('Updated step'));
     assert.equal(shell.scrollTop, 420, 'scrollTop preserved across same-task SSE update');
     assert.equal(shell.querySelector('.imp-tasks-collapsible')?.open, true, 'history <details> stays open');
@@ -1074,6 +1108,178 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(shell.scrollTop, 0);
 
     ac.abort();
+  });
+
+  it('5c. task-fw-f09431b91a41eb29: tasks.detail filters heartbeat SSE, scopes actor sig, defers mid-touch swaps, uses passive pointerdown & tags close-detail', async () => {
+    const baseTs = Date.now() - 60_000;
+    let ver = 1;
+    let active = 'Step 1';
+    let failNext = false;
+    let fetches = 0;
+    let serverSeq = 10;
+    let deltaListener: ((ev: Record<string, unknown>) => void) | null = null;
+    const actorsSig = reactive.signal<{ items: Array<{ id: string; tags: string[]; body: Record<string, unknown> }> }>({
+      items: [{ id: 'agent:alice', tags: ['actor', 'agent'], body: {} }],
+    });
+    const makePayload = (id: string) => ({
+      ok: true,
+      store_id: 'default',
+      task: {
+        id,
+        title: `Task ${id}`,
+        description: 'Ping @alice and [docs](https://example.com)',
+        status: 'in_progress',
+        priority: 1,
+        active_form: id === 't-d1' ? active : 'Other',
+        tags: ['ui'],
+        version: id === 't-d1' ? ver : 1,
+        updated_at: baseTs,
+      },
+      discussion_thread_id: 'th-d1',
+      activity_thread_id: 'act-d1',
+      ancestors: [],
+      children: [],
+      origins: [],
+      prerequisites: [],
+      readiness: { ready: true, unblocks_count: 0 },
+      timeline: [],
+      thread: [],
+    });
+    const pointerOpts: Array<{ type: string; passive: boolean | undefined }> = [];
+    const origAdd = FakeElement.prototype.addEventListener;
+    FakeElement.prototype.addEventListener = function (
+      this: FakeElement,
+      type: string,
+      fn: (ev: FakeEvent) => void,
+      opts?: { once?: boolean; signal?: AbortSignal; passive?: boolean },
+    ): void {
+      if (type === 'pointerdown' || type === 'pointerup') {
+        pointerOpts.push({ type, passive: opts?.passive });
+      }
+      origAdd.call(this, type, fn, opts);
+    };
+    const { ctx, paramsSig, syncSig, ac } = makeCtx({ task: 't-d1' });
+    syncSig.value = { phase: 'live', lastSeq: 10, pendingCount: 0, storeId: 'default' };
+    const hostEl = currentFakeDoc.createElement('div') as unknown as HTMLElement;
+    const mockClient = {
+      fetch: async (url: string) => {
+        fetches += 1;
+        if (failNext) {
+          return new Response(JSON.stringify({ error: 'boom' }), { status: 500 });
+        }
+        const id = url.includes('/t-d2') ? 't-d2' : 't-d1';
+        return new Response(JSON.stringify(makePayload(id)), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            etag: `W/"u:${serverSeq}:v:h${ver}"`,
+          },
+        });
+      },
+    };
+    let handle: ReturnType<typeof tasksMod.mountTasksDetail>;
+    try {
+      handle = tasksMod.mountTasksDetail(hostEl, ctx, {
+        client: mockClient,
+        minRefreshIntervalMs: 0,
+        state: {
+          sync: syncSig as never,
+          query: (spec: { anyTags?: readonly string[] }) =>
+            (spec.anyTags?.includes('actor') ? actorsSig : reactive.signal({ items: [] })) as never,
+        },
+        subscribeStoreDelta: (fn: (ev: never) => void) => {
+          deltaListener = fn as unknown as (ev: Record<string, unknown>) => void;
+          return () => { deltaListener = null; };
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      FakeElement.prototype.addEventListener = origAdd;
+    }
+
+    const shell = (hostEl as unknown as FakeElement).querySelector('.imp-tasks-detail')!;
+    assert.ok(shell);
+    assert.equal(fetches, 1, 'initial load fetches once');
+    assert.ok(pointerOpts.length > 0 && pointerOpts.every((o) => o.passive === true), `expected passive pointer listeners, got ${JSON.stringify(pointerOpts)}`);
+    assert.ok(shell.querySelector('[data-action="close-detail"]'), 'header close tagged');
+
+    // Heartbeat SSE + unrelated chat message + seq bump ahead of serverSeq fire 0 reloads.
+    serverSeq = 10;
+    for (let i = 1; i <= 5; i += 1) {
+      deltaListener?.({
+        kind: 'delta',
+        lastSeq: 10 + i,
+        ops: [
+          { kind: 'put_node', node: { id: `agent:worker-${i}`, tags: ['actor', 'agent', 'task:t-d1'], body: {} } },
+          { kind: 'put_node', node: { id: `msg-other-${i}`, tags: ['message'], body: { thread_id: 'th-other', text: 'hi' } } },
+        ],
+      });
+      syncSig.value = { phase: 'live', lastSeq: 10 + i, pendingCount: 0, storeId: 'default' };
+    }
+    await new Promise((r) => setTimeout(r, 240));
+    assert.equal(fetches, 1, 'heartbeat and unrelated message deltas must not reload tasks.detail');
+
+    // Unrelated actor joining/leaving must not rebuild the detail body DOM.
+    const bodyBeforeActor = shell.querySelector('.imp-tasks-detail-body');
+    actorsSig.value = {
+      items: [
+        { id: 'agent:alice', tags: ['actor', 'agent'], body: {} },
+        { id: 'agent:worker-unrelated-99', tags: ['actor', 'agent'], body: {} },
+      ],
+    };
+    assert.equal(shell.querySelector('.imp-tasks-detail-body'), bodyBeforeActor, 'unrelated actor churn keeps body DOM');
+
+    // Message targeting the open task's discussion thread reloads once (no heartbeat-driven pendingReload loop).
+    deltaListener?.({
+      kind: 'delta',
+      lastSeq: 16,
+      ops: [{ kind: 'put_node', node: { id: 'msg-rel-1', tags: ['message'], body: { thread_id: 'th-d1', text: 'update' } } }],
+    });
+    syncSig.value = { phase: 'live', lastSeq: 16, pendingCount: 0, storeId: 'default' };
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(fetches, 2, 'active-thread message reloads once without looping on stale serverSeq');
+
+    // Offline -> live recovery reloads even without a delta event.
+    syncSig.value = { phase: 'offline', lastSeq: 16, pendingCount: 0, storeId: 'default' };
+    syncSig.value = { phase: 'live', lastSeq: 17, pendingCount: 0, storeId: 'default' };
+    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(fetches, 3, 'recoveredLive triggers detail reload');
+
+    // Active touch gesture defers same-task DOM swap (including multi-touch) and flushes on final touchend.
+    shell.scrollTop = 310;
+    const bodyBeforeTouch = shell.querySelector('.imp-tasks-detail-body');
+    shell.dispatchEvent(new FakeEvent('touchstart', { bubbles: true }));
+    ver = 2;
+    active = 'Step 2';
+    await handle.refresh();
+    assert.equal(shell.querySelector('.imp-tasks-detail-body'), bodyBeforeTouch, 'body swap deferred during touch');
+    assert.equal(shell.textContent.includes('Step 1'), true);
+    const partialEnd = new FakeEvent('touchend', { bubbles: true }) as FakeEvent & { touches?: unknown[] };
+    partialEnd.touches = [{ identifier: 2 }];
+    shell.dispatchEvent(partialEnd);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(shell.querySelector('.imp-tasks-detail-body'), bodyBeforeTouch, 'still deferred while a finger remains');
+    const finalEnd = new FakeEvent('touchend', { bubbles: true }) as FakeEvent & { touches?: unknown[] };
+    finalEnd.touches = [];
+    shell.dispatchEvent(finalEnd);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(shell.textContent.includes('Step 2'), true, 'deferred update flushes on touchend');
+    assert.equal(shell.scrollTop, 310, 'scrollTop preserved after deferred flush');
+
+    // Error and offline-uncached Close buttons also carry data-action="close-detail" (and task switch renders during touch).
+    shell.dispatchEvent(new FakeEvent('touchstart', { bubbles: true }));
+    failNext = true;
+    paramsSig.value = { task: 't-d2' };
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(shell.querySelector('.imp-tasks-error')?.querySelector('[data-action="close-detail"]'), 'error close tagged');
+    shell.dispatchEvent(new FakeEvent('touchcancel', { bubbles: true }));
+    syncSig.value = { phase: 'offline', lastSeq: 17, pendingCount: 0, storeId: 'default' };
+    paramsSig.value = { task: 't-d3' };
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(shell.querySelector('imp-state-card')?.querySelector('[data-action="close-detail"]'), 'offline close tagged');
+
+    ac.abort();
+    assert.equal(deltaListener, null, 'dispose unsubscribes delta listener');
   });
 
   it('6. registerWidgets registers both tasks.board and tasks.detail in WidgetRegistry', () => {
@@ -2471,6 +2677,39 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(patches.length, 2);
     assert.equal(patches[1]?.['priority'], 2);
     assert.equal(patches[1]?.['expected_version'], 6);
+
+    // IME / Shift+Escape never close detail; closed focused <imp-select> DOES close detail on Escape.
+    detailShell.dispatchEvent(Object.assign(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }), { keyCode: 229 }));
+    detailShell.dispatchEvent(Object.assign(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }), { isComposing: true }));
+    detailShell.dispatchEvent(Object.assign(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }), { shiftKey: true }));
+    assert.equal(closedCount, 0, 'IME and Shift+Escape must not close task detail');
+    statusSel.focus();
+    assert.equal(statusSel.open, false);
+    statusSel.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(closedCount, 1, 'Escape on closed focused <imp-select> closes task detail');
+
+    // Inline title edit cancels on first Escape without closing detail; second Escape closes detail.
+    const titleEl = fakeDetail.querySelector('.imp-tasks-detail-title')!;
+    titleEl.dispatchEvent(new FakeEvent('dblclick', { bubbles: true }));
+    const editInp = fakeDetail.querySelector('input[aria-label="Edit task title"]')!;
+    assert.ok(editInp, 'dblclick opens inline title editor');
+    editInp.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(fakeDetail.querySelector('input[aria-label="Edit task title"]'), null, 'first Escape cancels title edit');
+    assert.equal(closedCount, 1, 'canceling title edit must not close detail');
+    detailShell.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(closedCount, 2, 'second Escape closes detail');
+
+    // Non-empty detail input blurs on first Escape (preserving text); empty input closes detail immediately.
+    const depInp = fakeDetail.querySelector('input')!;
+    depInp.value = 'task-99';
+    depInp.focus();
+    depInp.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(closedCount, 2, 'first Escape on non-empty input does not close detail');
+    assert.equal(depInp.value, 'task-99', 'first Escape preserves typed input value');
+    depInp.value = '';
+    depInp.focus();
+    depInp.dispatchEvent(new FakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    assert.equal(closedCount, 3, 'Escape on empty detail input closes detail');
     dCtx.ac.abort();
   });
 
@@ -3678,15 +3917,21 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       ['triage:fw-b-coord'],
     );
 
-    // Per-card busy disables only fw-b-coord while fw-b-ext can still fire and reload on 409.
-    expandedCard.querySelector('[data-action="defer"]')!.click();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-coord"]')!.querySelector('[data-action="accept"]')!.disabled), true);
+    // Optimistic 0ms dismiss removes only fw-b-coord (even across sibling 409 reload) while fw-b-ext stays active.
+    const deferCoordBtn = expandedCard.querySelector('[data-action="defer"]')!;
+    deferCoordBtn.click();
+    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-coord"]')), false, 'fw-b-coord disappears at 0ms before POST settles');
     assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.disabled), false);
+    // Double-firing the detached button while in flight is ignored.
+    deferCoordBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(posts.filter((p) => p.path.endsWith('/fw-b-coord')).length, 1);
 
     fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.click();
+    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-ext"]')), false, 'fw-b-ext disappears at 0ms before 409 settles');
     await new Promise((r) => setTimeout(r, 40));
     assert.ok(fakeHost.querySelector('.imp-tasks-banner')?.textContent.includes('Item updated'));
+    assert.equal(Boolean(fakeHost.querySelector('[data-triage-id="fw-b-coord"]')), false, 'sibling 409 reload must not resurrect in-flight fw-b-coord');
     // Retry uses refreshed rev-ext-2.
     fakeHost.querySelector('[data-triage-id="fw-b-ext"]')!.querySelector('[data-action="accept"]')!.click();
     await new Promise((r) => setTimeout(r, 30));
@@ -3846,16 +4091,16 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(replyDec.getAttribute('aria-expanded'), 'false');
     assert.equal(decCard0.querySelector('input'), null);
 
-    // 2. Click 1-tap Retry on card A: immediate t=0ms loading on Retry only, sibling cards stay enabled.
+    // 2. Click 1-tap Retry on card A: dismisses from Needs You at 0ms, sibling cards stay intact & enabled.
     const retryA = btnByAction(cardA, 'retry');
     retryA.click();
-    assert.equal(contentReplaces, 0, 'starting mutation must not wipe contentEl');
     assert.equal(pendingPatches.length, 1);
-    assert.equal(isLoading(retryA), true, 'clicked Retry shows loading immediately');
-    assert.equal(Boolean(retryA.disabled), false, 'loading button stays loading (not disabled-dimmed)');
-    assert.equal(Boolean(btnByAction(cardA, 'defer').disabled), true);
-    assert.equal(Boolean(btnByAction(cardA, 'park').disabled), true);
-    assert.equal(Boolean(btnByAction(cardA, 'inspect').disabled), false, 'Details stays clickable');
+    assert.equal(
+      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]'),
+      null,
+      'retry_capped task leaves Needs You synchronously at 0ms before PATCH settles',
+    );
+    assert.equal(hostEl.querySelector('[data-task-id="t-cap-b"]'), cardB, 'sibling card DOM preserved');
     for (const other of [cardB, triageCard, propCard, inboxCard, decCard0]) {
       for (const b of other.querySelectorAll('imp-button')) {
         assert.equal(Boolean(b.disabled), false, `sibling button ${b.textContent} must stay enabled`);
@@ -3865,14 +4110,17 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
 
     // Clicking the options row (e.g. pointer-events:none click-through on disabled button) must not open drawer.
     const navsBefore = dispatches.length;
-    cardA.querySelector('.imp-tasks-options-row')!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }));
+    cardB.querySelector('.imp-tasks-options-row')!.dispatchEvent(new FakeEvent('click', { bubbles: true, cancelable: true }));
     assert.equal(dispatches.length, navsBefore, 'action row click must not open task drawer');
 
-    // Mid-flight SSE refresh with changed unrelated task keeps A busy and all siblings enabled.
+    // Mid-flight SSE refresh with changed unrelated task keeps A hidden and all siblings enabled.
     serverTasks = serverTasks.map((t) => (t.id === 't-dec' ? { ...t, updated_at: now - 1_000 } : t));
     await board.refresh();
-    const cardAAfter = hostEl.querySelector('[data-task-id="t-cap-a"]')!;
-    assert.equal(isLoading(btnByAction(cardAAfter, 'retry')), true);
+    assert.equal(
+      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]'),
+      null,
+      'mid-flight refresh must not resurrect pending retried task',
+    );
     assert.equal(Boolean(btnByAction(hostEl.querySelector('[data-task-id="t-cap-b"]')!, 'retry').disabled), false);
     assert.equal(Boolean(btnByText(hostEl.querySelector('[data-triage-id="tr-1"]')!, 'Accept').disabled), false);
 
@@ -3958,7 +4206,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(Boolean(btnByAction(cardA409, 'park').disabled), false);
     assert.ok(getCount > getsBefore409, '409 triggers reload');
 
-    // 5. Inline reply draft stays intact and panel stays open on 500 error.
+    // 5. Inline reply dismisses at 0ms; draft stays intact and panel re-opens on 500 rollback.
     const decCard = hostEl.querySelector('[data-task-id="t-dec"]')!;
     btnByAction(decCard, 'decide').click();
     const inp = decCard.querySelector('input')!;
@@ -3966,8 +4214,11 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     inp.dispatchEvent(new FakeEvent('input', { bubbles: true }));
     btnByText(decCard, 'Send').click();
     const patchDec = pendingPatches.at(-1)!;
-    assert.equal(isLoading(btnByText(decCard, 'Send')), true);
-    assert.equal(Boolean(inp.disabled), true);
+    assert.equal(
+      hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-dec"]'),
+      null,
+      'decision reply dismisses card synchronously at 0ms',
+    );
     patchDec.resolve(jsonRes({ ok: false, error: 'server boom' }, 500));
     await new Promise((r) => setTimeout(r, 15));
     const inpAfter = hostEl.querySelector('[data-task-id="t-dec"]')!.querySelector('input')!;
@@ -3976,12 +4227,20 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(Boolean(inpAfter.disabled), false);
     assert.equal(isLoading(btnByText(hostEl.querySelector('[data-task-id="t-dec"]')!, 'Send')), false);
 
-    // 6. conflict_peeled is NOT optimistically hidden on 200; single GET (no self-cancel) after mutation.
+    // 6. conflict_peeled stays visible with scoped in-place loading (0 contentEl wipe); single GET after mutation.
     holdGets = true;
     const getsBeforePeel = getCount;
     const abortsBeforePeel = abortedGets;
+    const replacesBeforePeel = contentReplaces;
     const peelCard = hostEl.querySelector('[data-task-id="t-peel"]')!;
-    btnByAction(peelCard, 'retry').click();
+    const retryPeel = btnByAction(peelCard, 'retry');
+    retryPeel.click();
+    assert.equal(contentReplaces, replacesBeforePeel, 'in-place conflict_peeled Retry must not wipe contentEl');
+    assert.equal(isLoading(retryPeel), true, 'clicked Retry shows loading immediately');
+    assert.equal(Boolean(retryPeel.disabled), false, 'loading button stays loading (not disabled-dimmed)');
+    assert.equal(Boolean(btnByAction(peelCard, 'defer').disabled), true);
+    assert.equal(Boolean(btnByAction(peelCard, 'park').disabled), true);
+    assert.equal(Boolean(btnByAction(peelCard, 'inspect').disabled), false, 'Details stays clickable');
     pendingPatches.at(-1)!.resolve(jsonRes({ ok: true, store_id: 'default', node_version: 2 }));
     await new Promise((r) => setTimeout(r, 15));
     assert.ok(
@@ -3995,7 +4254,7 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(getCount - getsBeforePeel, 1, 'no redundant trailing GET from self-bumped epoch');
     holdGets = false;
 
-    // 7. Store switch while PATCH on default is in flight: stale 200 cannot touch secondary or its busy token.
+    // 7. Store switch while PATCH on default is in flight: stale 200 cannot touch secondary or its overlay/token.
     btnByAction(hostEl.querySelector('[data-task-id="t-cap-a"]')!, 'retry').click();
     const staleDefaultPatch = pendingPatches.at(-1)!;
     syncSig.value = { ...syncSig.peek(), storeId: 'secondary', lastSeq: 0 };
@@ -4003,13 +4262,13 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     const secCard = hostEl.querySelector('[data-task-id="t-cap-a"]')!;
     assert.equal(isLoading(btnByAction(secCard, 'retry')), false, 'secondary card starts clean');
     assert.equal(Boolean(btnByAction(secCard, 'defer').disabled), false, 'secondary card starts unlocked');
-    btnByAction(secCard, 'retry').click();
-    const secPatch = pendingPatches.at(-1)!;
     staleDefaultPatch.resolve(jsonRes({ ok: true, store_id: 'default', node_version: 2 }));
     await new Promise((r) => setTimeout(r, 15));
     const secCardStill = hostEl.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="t-cap-a"]')!;
     assert.ok(secCardStill, 'stale default PATCH must not dismiss secondary task');
-    assert.equal(isLoading(btnByAction(secCardStill, 'retry')), true, 'stale default PATCH must not clear secondary token');
+    btnByAction(secCardStill, 'retry').click();
+    const secPatch = pendingPatches.at(-1)!;
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-cap-a"]') ?? null, null);
     secPatch.resolve(jsonRes({ ok: true, store_id: 'secondary', node_version: 11 }));
     await new Promise((r) => setTimeout(r, 15));
 
@@ -4105,5 +4364,2633 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal(changes, 1);
     reader.dispose();
     rAc.abort();
+  });
+
+  it('M2.3: lazy 0:1 discussion, SSE preserveDom, 1:N scoping, origins stub, collapsed Activity, and mobile non-autofocus', async () => {
+    const now = Date.now() - 30_000;
+    const prevView = currentFakeDoc.defaultView;
+    currentFakeDoc.defaultView = {
+      ...prevView,
+      innerWidth: 443,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      matchMedia: (q: string) => ({
+        matches: q.includes('coarse') || q.includes('hover: none'),
+        media: q,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    } as typeof prevView;
+    try {
+      let threadId: string | null = null;
+      let sharedThread = false;
+      let taskVersion = 1;
+      let threadMsgs: Array<Record<string, unknown>> = [];
+      let origins: Array<Record<string, unknown>> = [];
+      let originMsgId: string | null = null;
+      let activityThreadId: string | null = null;
+      let activityMsgs: Array<Record<string, unknown>> = [];
+      const writes: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+      const targetEvents: Array<{ taskId: string; threadId: string | null }> = [];
+      const navs: Array<Record<string, unknown>> = [];
+
+      const client = {
+        fetch: async (url: string, init?: RequestInit) => {
+          const method = init?.method ?? 'GET';
+          if (method !== 'GET') {
+            const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+            writes.push({ url, method, body });
+            if (method === 'PATCH' && typeof body['reply'] === 'string') {
+              const mid = `msg-${threadMsgs.length + 1}`;
+              if (!threadId) {
+                threadId = mid;
+                taskVersion += 1;
+              }
+              threadMsgs = [
+                ...threadMsgs,
+                { id: mid, author: 'human:owner', body: body['reply'], thread_id: threadId, node_id: 't-m23', waiting_on: [], created_at: now + 1000 },
+              ];
+              return new Response(JSON.stringify({ ok: true, reply_id: mid, discussion_thread_id: threadId, task: { id: 't-m23', version: taskVersion } }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+          }
+          return new Response(JSON.stringify({
+            ok: true,
+            store_id: 'default',
+            task: {
+              id: 't-m23',
+              title: 'Lazy thread task',
+              status: 'in_progress',
+              priority: 2,
+              channel: 'ops',
+              version: taskVersion,
+              updated_at: now,
+              tags: ['ui'],
+              origin_message_id: originMsgId,
+              discussion_thread_id: threadId,
+              activity_thread_id: activityThreadId,
+              origins,
+            },
+            ancestors: [],
+            children: [],
+            origins,
+            prerequisites: [],
+            thread_id: threadId,
+            discussion_thread_id: threadId,
+            thread_channel: threadId ? 'main' : 'ops',
+            shared_thread: sharedThread,
+            thread: threadMsgs,
+            activity_thread_id: activityThreadId,
+            activity_thread: activityMsgs,
+            readiness: { ready: true, unblocks_count: 0 },
+            timeline: [{ id: 'ev-1', kind: 'task.created', actor: 'agent:lead', ts: now }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      };
+
+      currentFakeDoc.activeElement = null;
+      const hostEl = document.createElement('div') as unknown as FakeElement;
+      hostEl.addEventListener(tasksMod.WORKBENCH_TASK_TARGET_EVENT, (ev) => {
+        const d = ev.detail as { taskId: string; threadId: string | null };
+        targetEvents.push({ taskId: d.taskId, threadId: d.threadId });
+      });
+      const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', task: 't-m23' });
+      const handle = tasksMod.mountTasksDetail(hostEl as unknown as HTMLElement, ctx, {
+        client,
+        navigate: (next) => navs.push(next),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Opening a 0:1 task creates zero writes/threads and never autofocuses on mobile.
+      assert.equal(writes.length, 0, 'opening 0:1 task must not create an empty thread');
+      assert.equal(currentFakeDoc.activeElement, null, 'mobile open must not autofocus editable input');
+      const threadSec = hostEl.querySelector('[data-part="thread"]')!;
+      assert.ok(threadSec, 'inline Discussion section always mounts for 0:1 tasks');
+      assert.equal(threadSec.querySelector('[data-part="thread-empty"]')?.hidden, false);
+      assert.equal(threadSec.querySelector('[data-action="open-thread-chat"]')?.hidden, true);
+      assert.equal(threadSec.querySelector('[data-action="toggle-thread-scope"]')?.hidden, true);
+      assert.deepEqual(targetEvents.at(-1), { taskId: 't-m23', threadId: null });
+
+      // Activity trail starts collapsed with count + latest event kind.
+      const actEl = hostEl.querySelector('[data-part="activity"]')!;
+      assert.equal(actEl.open, false, 'Activity trail collapsed by default');
+      assert.ok(actEl.querySelector('summary')?.textContent.includes('Activity (1)'));
+
+      // First send posts reply without expected_version, lazily creates thread, and blurs on mobile.
+      const replyInput = threadSec.querySelector('[data-part="thread-reply"]')!;
+      replyInput.focus();
+      replyInput.value = 'Kick off discussion';
+      threadSec.querySelector('form')!.requestSubmit();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0]!.method, 'PATCH');
+      assert.equal(writes[0]!.body['reply'], 'Kick off discussion');
+      assert.equal(writes[0]!.body['expected_version'], undefined);
+      assert.equal(replyInput.value, '');
+      assert.equal(currentFakeDoc.activeElement, null, 'mobile send blurs thread reply input');
+      assert.deepEqual(targetEvents.at(-1), { taskId: 't-m23', threadId: 'msg-1' });
+      const openChatBtn = threadSec.querySelector('[data-action="open-thread-chat"]')!;
+      assert.equal(openChatBtn.hidden, false);
+      openChatBtn.click();
+      assert.deepEqual(navs.at(-1), { view: 'chat', channel: 'main', thread: 'msg-1' });
+
+      // Incoming unscoped Chat reply over SSE stays visible in 0:1/1:1 thread and preserves DOM + draft + scroll.
+      const shellEl = hostEl.querySelector('.imp-tasks-detail')!;
+      const headBefore = shellEl.children[0];
+      const bodyBefore = shellEl.children[1];
+      const row1Before = threadSec.querySelector('[data-msg-id="msg-1"]')!;
+      let replaceCount = 0;
+      const origReplace = shellEl.replaceChildren.bind(shellEl);
+      shellEl.replaceChildren = (...nodes: FakeElement[]) => {
+        replaceCount += 1;
+        origReplace(...nodes);
+      };
+      shellEl.scrollTop = 140;
+      replyInput.value = 'unsent draft';
+      threadMsgs = [
+        ...threadMsgs,
+        { id: 'msg-2', author: 'agent:lead', body: 'Reply from Chat', thread_id: 'msg-1', node_id: null, waiting_on: [], created_at: now + 2000 },
+      ];
+      syncSig.value = { ...syncSig.peek(), lastSeq: 2 };
+      await new Promise((r) => setTimeout(r, 240));
+      assert.equal(replaceCount, 0, 'SSE thread delta must not replace detail shell DOM');
+      assert.equal(shellEl.children[0], headBefore);
+      assert.equal(shellEl.children[1], bodyBefore);
+      assert.equal(threadSec.querySelector('[data-msg-id="msg-1"]'), row1Before, 'existing message row preserved');
+      assert.ok(threadSec.querySelector('[data-msg-id="msg-2"]'), 'unscoped Chat reply shown in 1:1 thread');
+      assert.equal(replyInput.value, 'unsent draft', 'unsent draft preserved across SSE update');
+      assert.equal(shellEl.scrollTop, 140, 'scroll offset preserved');
+
+      // 1:N shared thread scopes to node_id === task.id + origin; Show full thread toggles all;
+      // N:1 origins render primary + "Also linked from" + calm deleted-origin stub; activity_thread stays collapsed.
+      taskVersion += 1;
+      sharedThread = true;
+      originMsgId = 'msg-orig';
+      origins = [
+        { handle: 'node:msg-gone', id: 'msg-gone', exists: false, deleted: true },
+        { handle: 'node:msg-orig', id: 'msg-orig', exists: true, deleted: false, title: 'Original ask', channel: 'main', thread_id: 'msg-1', text: 'Please split this.' },
+      ];
+      threadMsgs = [
+        { id: 'msg-orig', author: 'human:alice', body: 'Please split this.', thread_id: 'msg-1', node_id: null, waiting_on: [], created_at: now },
+        ...threadMsgs,
+        { id: 'msg-3', author: 'agent:w2', body: 'Sibling task note', thread_id: 'msg-1', node_id: 't-other', waiting_on: [], created_at: now + 3000 },
+      ];
+      activityThreadId = 'act-1';
+      activityMsgs = [
+        { id: 'act-m1', author: 'agent:w1', body: 'Internal worker log', thread_id: 'act-1', node_id: 't-m23', waiting_on: [], created_at: now + 500 },
+      ];
+      await handle.refresh();
+      const shownScoped = threadSec.querySelectorAll('.imp-tasks-thread-msg').map((el) => el.dataset['msgId']);
+      assert.deepEqual(shownScoped, ['msg-orig', 'msg-1']);
+      assert.equal(threadSec.querySelector('[data-msg-id="msg-1"]')?.dataset['scoped'], 'true');
+      const scopeBtn = threadSec.querySelector('[data-action="toggle-thread-scope"]')!;
+      assert.equal(scopeBtn.hidden, false);
+      assert.equal(scopeBtn.textContent, 'Show full thread (4)');
+      scopeBtn.click();
+      assert.deepEqual(
+        threadSec.querySelectorAll('.imp-tasks-thread-msg').map((el) => el.dataset['msgId']),
+        ['msg-orig', 'msg-1', 'msg-2', 'msg-3'],
+      );
+      assert.equal(scopeBtn.textContent, 'Scope to task');
+
+      const originRows = hostEl.querySelectorAll('.imp-tasks-origin-row');
+      assert.equal(originRows[0]?.dataset['originId'], 'msg-orig');
+      assert.equal(originRows[0]?.dataset['primary'], 'true');
+      assert.equal(hostEl.querySelector('[data-part="origins-also-linked"]')?.textContent, 'Also linked from');
+      assert.equal(originRows[1]?.querySelector('[data-part="origin-stub"]')?.textContent, 'Origin message deleted');
+
+      const act2 = hostEl.querySelector('[data-part="activity"]')!;
+      assert.equal(act2.open, false);
+      assert.ok(act2.querySelector('summary')?.textContent.includes('Activity (2)'));
+      assert.equal(act2.querySelector('[data-part="activity-msg"]')?.dataset['msgId'], 'act-m1');
+      assert.ok(act2.querySelector('[data-part="activity-thread-link"]'));
+
+      // Offline reply queue skips coalescing and uses additive mergePolicy when expected_version is omitted.
+      const queued: Array<Record<string, unknown>> = [];
+      const fakeOutbox = {
+        sync: reactive.signal({ phase: 'offline', lastSeq: 2, storeId: 'default' }),
+        outbox: reactive.signal([]),
+        enqueue: async (tx: Record<string, unknown>) => { queued.push(tx); return { ...tx, status: 'queued' }; },
+      };
+      await tasksMod.submitTaskUpdate({
+        client,
+        outbox: fakeOutbox as never,
+        taskId: 't-m23',
+        input: { reply: 'Offline note' },
+      });
+      assert.equal(queued[0]?.['coalesceKey'], undefined);
+      assert.equal(queued[0]?.['mergePolicy'], 'additive');
+
+      handle.dispose();
+      assert.deepEqual(targetEvents.at(-1), { taskId: '', threadId: null });
+      ac.abort();
+    } finally {
+      currentFakeDoc.defaultView = prevView;
+    }
+  });
+
+  it('M2.3: renders and resolves 3-part decision cards across Global Needs You and tasks.detail', async () => {
+    const now = Date.now() - 10_000;
+    const decTask = {
+      id: 't-3p',
+      title: 'Pick storage format',
+      status: 'needs_decision',
+      priority: 1,
+      version: 3,
+      updated_at: now,
+      tags: ['tasks'],
+      attention_reason: 'decision',
+      attention: {
+        reason: 'decision',
+        ask: 'Schema change affects rollback.',
+        unblocks_count: 2,
+        since_ms: now,
+        inline_actions: ['decide', 'defer'],
+      },
+      waiting_on: [{ kind: 'human', id: 'alice', target: 'human:alice' }],
+      decision: {
+        id: 'dec-3p',
+        kind: 'choice',
+        question: 'Schema change affects rollback.',
+        why_blocked: 'Schema change affects rollback.',
+        options: ['Keep v1', 'Adopt v2'],
+        recommendation: 'Adopt v2 — preserves forward compatibility',
+        decider: 'human:alice',
+        requested_by: 'agent:worker-1',
+        requested_at_ms: now,
+        resume_status: 'in_progress',
+      },
+    };
+    const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const client = {
+      fetch: async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          posts.push({ url, body });
+          return new Response(JSON.stringify({ ok: true, task: { ...decTask, status: 'in_progress', decision: null, version: 4 } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/tasks/summary')) {
+          return new Response(JSON.stringify({ ok: true, count: 1, hidden: false, preset: 'needs_you', tone: 'warn', cap: 99, total: 1 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/api/tasks/t-3p')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            store_id: 'default',
+            task: decTask,
+            ancestors: [],
+            children: [],
+            origins: [],
+            prerequisites: [],
+            readiness: { ready: true, unblocks_count: 2 },
+            timeline: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          store_id: 'default',
+          tasks: [decTask],
+          proposals: [],
+          triage_items: [],
+          inbox_items: [],
+          total: 1,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    };
+
+    // Board: Global -> Needs You -> Decision card shows Why blocked + Recommendation (no duplicate
+    // question row when identical) and highlights the matched option while keeping exact button text.
+    const boardEl = document.createElement('div') as unknown as FakeElement;
+    const bCtx = makeCtx({ view: 'tasks', tab: 'global' });
+    const board = tasksMod.mountTasksBoard(boardEl as unknown as HTMLElement, bCtx.ctx, { client });
+    await new Promise((r) => setTimeout(r, 25));
+    const bPkt = boardEl.querySelector('[data-part="decision-packet"]')!;
+    assert.ok(bPkt, 'board renders structured 3-part decision packet');
+    assert.ok(bPkt.querySelector('[data-part="decision-why-blocked"]')?.textContent.includes('Schema change affects rollback.'));
+    assert.equal(bPkt.querySelector('[data-part="decision-question"]'), null, 'identical question not duplicated');
+    assert.ok(bPkt.querySelector('[data-part="decision-recommendation"]')?.textContent.includes('Adopt v2'));
+    const bOpt0 = boardEl.querySelector('[data-action="option:0"]')!;
+    const bOpt1 = boardEl.querySelector('[data-action="option:1"]')!;
+    const btnVariant = (el: FakeElement | undefined): string | null =>
+      (el as unknown as { variant?: string } | undefined)?.variant ?? el?.getAttribute('variant') ?? null;
+    assert.equal(bOpt0.textContent, 'Keep v1');
+    assert.equal(btnVariant(bOpt0), 'secondary');
+    assert.equal(bOpt0.dataset['recommended'], undefined);
+    assert.equal(bOpt1.textContent, 'Adopt v2');
+    assert.equal(btnVariant(bOpt1), 'primary');
+    assert.equal(bOpt1.dataset['recommended'], 'true');
+    bOpt1.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(posts[0]?.url, '/api/tasks/t-3p/decide');
+    assert.equal(posts[0]?.body['action'], 'resolve');
+    assert.equal(posts[0]?.body['decision_id'], 'dec-3p');
+    assert.equal(posts[0]?.body['answer'], 'Adopt v2');
+    board.dispose();
+    bCtx.ac.abort();
+
+    // Detail: embedded 3-part packet, decider metadata, recommended option, and free-form reply resolve.
+    const detEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(detEl);
+    const dCtx = makeCtx({ view: 'tasks', task: 't-3p' });
+    const det = tasksMod.mountTasksDetail(detEl as unknown as HTMLElement, dCtx.ctx, { client });
+    await new Promise((r) => setTimeout(r, 25));
+    const dPkt = detEl.querySelector('[data-part="decision-packet"]')!;
+    assert.equal(dPkt.dataset['embedded'], 'true');
+    assert.ok(dPkt.querySelector('.imp-tasks-decision-question'));
+    assert.ok(dPkt.querySelector('[data-part="decision-recommendation"]')?.textContent.includes('forward compatibility'));
+    assert.ok(detEl.querySelector('.imp-tasks-decision-meta')?.textContent.includes('alice'));
+    const dOpts = detEl.querySelector('[data-part="decision-options"]')!.children;
+    assert.equal(btnVariant(dOpts[0]), 'secondary');
+    assert.equal(btnVariant(dOpts[1]), 'primary');
+    assert.equal(dOpts[1]?.dataset['recommended'], 'true');
+    const decInput = detEl.querySelector('[data-part="decision-reply"]')!;
+    decInput.value = 'Adopt v2 after snapshot';
+    decInput.parentNode!.requestSubmit();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(posts[1]?.url, '/api/tasks/t-3p/decide');
+    assert.equal(posts[1]?.body['answer'], 'Adopt v2 after snapshot');
+    assert.equal(detEl.querySelector('[data-part="decision-reply"]')?.value, '');
+    det.dispose();
+    detEl.remove();
+    dCtx.ac.abort();
+
+    // Ambiguous / unmatched recommendation falls back to -1; distinct question stays separate.
+    assert.equal(tasksMod.matchRecommendedOptionIndex(['Ship', 'Ship'], 'Ship'), -1);
+    assert.equal(tasksMod.matchRecommendedOptionIndex(['Ship', 'Hold'], 'Wait for metrics'), -1);
+    const distinct = tasksMod.resolveTaskDecisionCard({
+      question: 'Which option?',
+      why_blocked: 'Quota exhausted.',
+      options: ['A', 'B'],
+      recommendation: 'B: lower cost',
+    });
+    assert.equal(distinct.recommendedIndex, 1);
+    assert.equal(distinct.structured, true);
+  });
+
+  it('isTasksRelevantDelta ignores agent heartbeats, plain messages, and quota churn while firing on task mutations', async () => {
+    const detailMod = await import('../tasks_detail.ts');
+    type TasksDelta = Parameters<typeof detailMod.isTasksRelevantDelta>[0];
+    const check = (ev: Record<string, unknown>): boolean =>
+      detailMod.isTasksRelevantDelta(ev as unknown as TasksDelta);
+    for (let i = 0; i < 25; i++) {
+      const noise = {
+        kind: 'delta',
+        lastSeq: 100 + i,
+        ops: [
+          {
+            kind: 'put_node',
+            node: { id: `agent:w${i % 5}`, tags: ['actor', 'agent', 'busy', 'waiting:agent:pm-1', 'task:task-9'], body: { heartbeat_ms: i }, version: i + 1, created_at: 1, updated_at: i, deleted: false },
+          },
+          {
+            kind: 'put_node',
+            node: { id: `msg-${i}`, tags: ['message', 'channel:general'], body: { text: 'hello' }, version: 1, created_at: 1, updated_at: i, deleted: false },
+          },
+          { kind: 'patch_node', id: `agent:w${i % 5}`, patch: { heartbeat_ms: i }, version: i + 2, updated_at: i },
+          { kind: 'set_tags', id: `agent:w${i % 5}`, tags: ['busy'], version: i + 3, updated_at: i },
+          { kind: 'table_put', row: { table: 'usage_events', pk: `u-${i}`, fields: {} } },
+          { kind: 'table_patch', table: 'quota_snapshots', pk: `q-${i}`, fields: {} },
+          { kind: 'emit_event', eventKind: 'quota.updated', target: 'models' },
+        ],
+      };
+      assert.equal(check(noise), false);
+    }
+
+    // Real task mutations, dependency/claim edges, flywheel/merge-train nodes, task events, and resync -> true.
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 200,
+        ops: [{
+          kind: 'put_node',
+          node: { id: 'task-42', tags: ['task', 'status:in_progress'], body: { title: 'Ship fix' }, version: 1, created_at: 1, updated_at: 200, deleted: false },
+        }],
+      }),
+      true,
+    );
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 201,
+        ops: [{ kind: 'set_tags', id: 'task-42', tags: ['status:in_review'], version: 2, updated_at: 201 }],
+      }),
+      true,
+    );
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 202,
+        ops: [{ kind: 'put_edge', edge: { src: 'agent:w1', dst: 'task-42', kind: 'working_on', created_at: 202 } }],
+      }),
+      true,
+    );
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 203,
+        ops: [{ kind: 'emit_event', eventKind: 'task.updated', target: 'task-42' }],
+      }),
+      true,
+    );
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 204,
+        ops: [{
+          kind: 'put_node',
+          node: { id: 'msg-wait-1', tags: ['message', 'waiting:human:owner'], body: { text: 'Need sign-off' }, version: 1, created_at: 1, updated_at: 204, deleted: false },
+        }],
+      }),
+      true,
+    );
+    assert.equal(
+      check({
+        kind: 'delta',
+        lastSeq: 205,
+        ops: [{
+          kind: 'put_node',
+          node: { id: 'msg-attn-1', tags: ['message', 'attention:blocked'], body: { text: 'Blocked' }, version: 1, created_at: 1, updated_at: 205, deleted: false },
+        }],
+      }),
+      true,
+    );
+    assert.equal(check({ kind: 'resync', reason: 'reconnect' }), true);
+  });
+
+  const makeS4bCache = (instanceId: string): import('../tasks_offline.js').TasksOfflineCacheLike => {
+    const pages = new Map<string, { payload: import('@imp/core/state').JsonValue; stale?: boolean }>();
+    const partition = { instanceId, principalHash: 'ph-alice', storeId: 'default', dbName: `imp-ui-v2:${instanceId}:ph-alice:default` };
+    const read = (k: string) => { const h = pages.get(k); return h ? { payload: h.payload as never, ...(h.stale ? { stale: true } : {}) } : null; };
+    return {
+      partition,
+      peekPage: (k, o) => ((o?.instanceId && o.instanceId !== partition.instanceId) || (o?.principalHash && o.principalHash !== partition.principalHash) || (o?.storeId && o.storeId !== partition.storeId)) ? null : read(k),
+      getPage: async (k) => read(k),
+      putPage: async (i) => { pages.set(i.key, { payload: i.payload, ...(i.stale ? { stale: true } : {}) }); return true; },
+      deletePage: async (k) => { pages.delete(k); },
+      handleAuthRequired: async () => { pages.clear(); },
+    };
+  };
+
+  it('S4b: frame-0 peekPage SWR, 4-way 0-120ms quiet->skeleton, filtered-only Clear filters & ETag/304 across Tasks views', async () => {
+    const now = Date.now() - 15_000;
+    const cache = makeS4bCache('inst-s4b');
+    const scope = tasksMod.resolveTasksCacheScope({ cache, storeId: 'default', viewer: 'alice' });
+    const tDec = {
+      id: 't-s4b-dec', title: 'Approve cache contract', status: 'needs_decision', priority: 1, owner: 'agent:w1',
+      version: 2, updated_at: now, tags: ['tasks'], attention_reason: 'decision',
+      attention: { reason: 'decision', ask: 'Ship SWR?', unblocks_count: 1, since_ms: now, inline_actions: ['decide'] },
+    };
+    const tExp = { id: 't-s4b-exp', title: 'Explore stream root', status: 'in_progress', priority: 1, owner: 'agent:w2', is_container: true, children_ids: ['t-s4b-exp-1'], version: 1, updated_at: now, tags: ['tasks'] };
+    const tExpChild = { id: 't-s4b-exp-1', parent_id: 't-s4b-exp', title: 'Explore child leaf', status: 'in_progress', priority: 2, owner: 'agent:w2', version: 1, updated_at: now, tags: ['tasks'] };
+    const gfk = tasksMod.tasksListFilterKey(false, 'default'), efk = `${gfk}&mode=explore&completed=0`;
+    const putList = (fk: string, list: import('@imp/core/state').JsonValue[], etag: string) => tasksMod.putTasksPage(null, cache, scope, {
+      key: tasksMod.tasksListPageKey(fk, 500, null), scopeKey: tasksMod.tasksListScopeKey(fk), kind: 'tasks', etag,
+      raw: { ok: true, store_id: 'default', tasks: list, proposals: [], triage_items: [], inbox_items: [], total: list.length },
+    });
+    await tasksMod.putTasksPage(null, cache, scope, {
+      key: tasksMod.tasksSummaryCacheKey('default'), scopeKey: 'snap', kind: 'snap', etag: 'W/"tasks:alice:sum1"',
+      raw: { ok: true, count: 1, hidden: false, preset: 'needs_you', default_tab: 'global', total: 1 },
+    });
+    await putList(gfk, [tDec], 'W/"tasks:alice:g1"');
+    await putList(efk, [tExp, tExpChild], 'W/"tasks:alice:e1"');
+
+    // 1) Warm frame-0 mount across global, attention, needs_you, all, and explore (0 flashes, ETag/304).
+    const warmReqs: Array<{ url: string; inm: string | null }> = [];
+    const warmClient = {
+      async fetch(url: string, init?: RequestInit) {
+        const inm = new Headers(init?.headers).get('if-none-match');
+        warmReqs.push({ url, inm });
+        await new Promise((r) => setTimeout(r, 15));
+        if (inm) return new Response(null, { status: 304, headers: { etag: inm } });
+        throw new Error(`expected conditional If-None-Match on ${url}`);
+      },
+    };
+    const origCreate = currentFakeDoc.createElement.bind(currentFakeDoc);
+    let createdStateCards = 0;
+    let createdSkeletons = 0;
+    currentFakeDoc.createElement = (tag: string) => {
+      if (tag === 'imp-state-card') createdStateCards += 1;
+      if (tag === 'imp-skeleton') createdSkeletons += 1;
+      return origCreate(tag);
+    };
+    try {
+      for (const initParams of [
+        { view: 'tasks', tab: 'global' },
+        { view: 'tasks', tab: 'attention' },
+        { view: 'tasks', tab: 'global', filter: 'needs_you' },
+        { view: 'tasks', tab: 'global', status: 'all', scope: 'all' },
+        { view: 'tasks', tab: 'explore' },
+      ]) {
+        const el = currentFakeDoc.createElement('div');
+        const c = makeCtx(initParams);
+        const b = tasksMod.mountTasksBoard(el as unknown as HTMLElement, c.ctx, {
+          client: warmClient,
+          offlineCache: cache,
+          getViewerUserName: () => 'alice',
+        });
+        const sh = el.querySelector('.imp-tasks-shell')!;
+        assert.equal(sh.dataset['loadState'], 'content', `frame-0 content for ${JSON.stringify(initParams)}`);
+        const expected = initParams.tab === 'explore' ? 'Explore stream root' : 'Approve cache contract';
+        assert.ok(el.textContent.includes(expected), `frame-0 row visible for ${JSON.stringify(initParams)}`);
+        assert.equal(el.textContent.includes('Loading tasks'), false);
+        assert.equal(el.querySelector('imp-state-card'), null);
+        assert.equal(el.querySelector('imp-skeleton'), null);
+        const firstCard = el.querySelector('article') ?? el.querySelector('.imp-tasks-workstream');
+        assert.ok(firstCard, 'expected rendered card or workstream on frame 0');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(el.querySelector('article') ?? el.querySelector('.imp-tasks-workstream'), firstCard, '304 preserves frame-0 DOM');
+        if (initParams.filter === 'needs_you') {
+          // Warm needs_you -> explore transition paints Explore synchronously on frame 0 with 0 flash.
+          b.setTab('explore');
+          assert.equal(sh.dataset['loadState'], 'content');
+          assert.ok(el.textContent.includes('Explore stream root'));
+          assert.equal(el.querySelector('imp-state-card'), null);
+          assert.equal(el.querySelector('imp-skeleton'), null);
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        b.dispose();
+        c.ac.abort();
+      }
+      assert.equal(createdStateCards, 0, 'zero transient imp-state-card created during warm mounts/switches');
+      assert.equal(createdSkeletons, 0, 'zero transient imp-skeleton created during warm mounts/switches');
+      assert.ok(warmReqs.some((r) => r.url.includes('view=all') && r.inm === 'W/"tasks:alice:g1"'));
+      assert.ok(warmReqs.some((r) => r.url.includes('view=explore') && r.inm === 'W/"tasks:alice:e1"'));
+    } finally {
+      currentFakeDoc.createElement = origCreate;
+    }
+
+    // 2) Cold uncached filtered load stays quiet for 0-120ms (no empty card, no Clear filters), then shows skeleton.
+    let resolveCold: ((r: Response) => void) | null = null;
+    const emptyList = { ok: true, store_id: 'default', tasks: [], proposals: [], triage_items: [], inbox_items: [], total: 0 };
+    const coldClient = {
+      fetch(url: string) {
+        if (url.includes('/summary')) {
+          return Promise.resolve(new Response(JSON.stringify({ ok: true, count: 0, default_tab: 'global' }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          }));
+        }
+        if (resolveCold === null) {
+          return new Promise<Response>((res) => { resolveCold = res; });
+        }
+        return Promise.resolve(new Response(JSON.stringify(emptyList), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        }));
+      },
+    };
+    const coldEl = currentFakeDoc.createElement('div');
+    const coldCtx = makeCtx({ view: 'tasks', tab: 'global', q: 'missing-needle' });
+    const coldBoard = tasksMod.mountTasksBoard(coldEl as unknown as HTMLElement, coldCtx.ctx, {
+      client: coldClient,
+      offlineCache: null,
+    });
+    const coldShell = coldEl.querySelector('.imp-tasks-shell')!;
+    const clearBtns = () => coldEl.querySelectorAll('imp-button').filter((b) => /clear filter/i.test(b.textContent));
+    assert.equal(coldShell.dataset['loadState'], 'quiet');
+    assert.equal(coldEl.querySelector('imp-skeleton'), null, 'no skeleton at frame 0');
+    assert.equal(coldEl.querySelector('imp-state-card'), null, 'no empty card at frame 0');
+    assert.equal(clearBtns().length, 0, 'no Clear filters while cold-loading');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(coldShell.dataset['loadState'], 'quiet', 'still quiet at 60ms');
+    assert.equal(coldEl.querySelector('imp-skeleton'), null);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(coldShell.dataset['loadState'], 'skeleton', 'skeleton shown after >=120ms');
+    assert.ok(coldEl.querySelectorAll('imp-skeleton').length >= 1);
+    assert.equal(coldEl.querySelector('imp-state-card'), null);
+
+    // Resolve empty while filtered -> empty_filtered with Clear filters.
+    resolveCold!(new Response(JSON.stringify(emptyList), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coldShell.dataset['loadState'], 'empty_filtered');
+    assert.equal(clearBtns().length, 1);
+
+    // Empty / whitespace / 'all' / Explore 'completed' filters -> genuine empty, zero Clear filters.
+    for (const p of [
+      { view: 'tasks', tab: 'global' },
+      { view: 'tasks', tab: 'global', q: '   ', status: 'all', scope: 'all', filter: '' },
+      { view: 'tasks', tab: 'explore' },
+      { view: 'tasks', tab: 'explore', q: '  ', status: 'all', scope: 'all', filter: 'completed' },
+    ]) {
+      coldCtx.paramsSig.value = p;
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(coldShell.dataset['loadState'], 'empty', `genuine empty for ${JSON.stringify(p)}`);
+      assert.equal(clearBtns().length, 0, `no Clear filters for ${JSON.stringify(p)}`);
+    }
+    // Explore with active non-empty filter shows Clear filters.
+    coldCtx.paramsSig.value = { view: 'tasks', tab: 'explore', filter: 'needs_you' };
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(coldShell.dataset['loadState'], 'empty_filtered');
+    assert.ok(clearBtns().length >= 1);
+    coldBoard.dispose();
+    coldCtx.ac.abort();
+  });
+
+  it('S4b: board-row seeding, 8-item LRU, version/optimistic/draft safety, 0 dup deep-link GETs & scoped wipe', async () => {
+    const { purgeInstance } = await import('@imp/core/idb');
+    const now = Date.now() - 20_000;
+    const mkRow = (id: string, version: number, extra: Record<string, unknown> = {}) => ({
+      id, title: `Title ${id} v${version}`, summary: `Summary ${id}`, status: 'in_progress',
+      priority: 1, owner: 'agent:worker-1', channel: 'main', version, updated_at: now, tags: ['ui'], ...extra,
+    });
+    const mkDetailJson = (id: string, version: number, storeId = 'default', extra: Record<string, unknown> = {}) => ({
+      ok: true, store_id: storeId, children: [], origins: [], prerequisites: [],
+      task: mkRow(id, version, { description: `Full description ${id} v${version}`, ...extra }),
+      ancestors: id === 't-1' ? [mkRow('t-parent', 1, { is_container: true })] : [],
+      discussion_thread_id: `th-${id}`, thread_id: `th-${id}`, readiness: { ready: true, unblocks_count: 0 },
+      thread: [{ id: `m-${id}`, author: 'agent:lead', body: `Note for ${id}`, thread_id: `th-${id}`, node_id: null, waiting_on: [], created_at: now }],
+      timeline: [{ id: `ev-${id}`, kind: 'task.created', actor: 'agent:lead', ts: now }],
+    });
+
+    // 1) Deep-link /?view=tasks&task=t-1 in Workbench batch() order fires exactly 1 GET each (summary, list, detail).
+    const sync = reactive.signal({
+      storeId: 'default', phase: 'hydrating' as 'hydrating' | 'live' | 'reconnecting' | 'offline', lastSeq: 0,
+      pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null, lastSyncedAt: null as number | null, authRequired: false,
+    });
+    const view = reactive.signal('tasks');
+    const settingsSnapshot = reactive.signal<unknown>(null);
+    const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
+    const hostState = { sync, outbox: outboxSig, enqueue: async (tx: import('@imp/core/state').MutateInput) => ({ ...tx, status: 'queued' }) as never };
+    const cache = makeS4bCache('inst-dl');
+
+    const getLog: Array<{ url: string; inm: string | null; signal?: AbortSignal }> = [];
+    const heldDetails = new Map<string, Array<(r: Response) => void>>();
+    let holdDetailIds = new Set<string>();
+    let return401 = false;
+    let detailVerOverride: Record<string, number> = {};
+    const json = (body: unknown, etag?: string, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', ...(etag ? { etag } : {}) },
+      });
+    const client = {
+      fetch(url: string, init?: RequestInit) {
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET') return Promise.resolve(json({ ok: true, node_version: 5 }));
+        const inm = new Headers(init?.headers).get('if-none-match');
+        getLog.push({ url, inm, ...(init?.signal ? { signal: init.signal } : {}) });
+        if (return401) return Promise.resolve(json({ error: 'expired' }, undefined, 401));
+        if (url.includes('/api/tasks/summary')) {
+          const et = 'W/"tasks:alice:s1"';
+          if (inm === et) return Promise.resolve(new Response(null, { status: 304, headers: { etag: et } }));
+          return Promise.resolve(json({ ok: true, count: 2, default_tab: 'global', preset: 'in_progress', in_progress_count: 2 }, et));
+        }
+        const m = /^\/api\/tasks\/([^?]+)/.exec(url);
+        if (m?.[1]) {
+          const id = decodeURIComponent(m[1]);
+          if (holdDetailIds.has(id)) {
+            return new Promise<Response>((res) => {
+              const q = heldDetails.get(id) ?? [];
+              q.push(res);
+              heldDetails.set(id, q);
+            });
+          }
+          const ver = detailVerOverride[id] ?? 2;
+          const et = `W/"uid1:10:alice:0000000${ver}"`;
+          if (inm === et) return Promise.resolve(new Response(null, { status: 304, headers: { etag: et } }));
+          const sid = url.includes('store_id=sec') ? 'sec' : 'default';
+          return Promise.resolve(json(mkDetailJson(id, ver, sid), et));
+        }
+        const et = 'W/"tasks:alice:l1"';
+        if (inm === et) return Promise.resolve(new Response(null, { status: 304, headers: { etag: et } }));
+        return Promise.resolve(json({
+          ok: true,
+          store_id: url.includes('store_id=sec') ? 'sec' : 'default',
+          tasks: [
+            mkRow('t-parent', 1, { is_container: true, children_ids: ['t-1'] }),
+            mkRow('t-1', 2, { parent_id: 't-parent', parent_title: 'Title t-parent v1' }),
+            mkRow('t-2', 3, { parent_id: 't-parent', parent_title: 'Title t-parent v1', owner: 'agent:worker-2' }),
+          ],
+          proposals: [],
+          triage_items: [],
+          inbox_items: [],
+          total: 3,
+        }, et));
+      },
+    };
+
+    const factories = new Map<string, (root: HTMLElement, ctx: import('@imp/core/widgets').WidgetContext) => void>();
+    const fakeReg = {
+      register(manifest: { kind: string }, opts: { factory: (root: HTMLElement, ctx: import('@imp/core/widgets').WidgetContext) => void }) {
+        factories.set(manifest.kind, opts.factory);
+        return () => {};
+      },
+    };
+    const pluginAc = new AbortController();
+    const wbShell = currentFakeDoc.createElement('div');
+    wbShell.dataset['widget'] = 'workbench.shell';
+    const boardSlot = currentFakeDoc.createElement('div');
+    boardSlot.dataset['widgetSlot'] = 'tasks.board';
+    const detailSlot = currentFakeDoc.createElement('div');
+    detailSlot.dataset['widgetSlot'] = 'tasks.detail';
+    wbShell.append(boardSlot, detailSlot);
+    currentFakeDoc.body.appendChild(wbShell);
+
+    const bCtx = makeCtx({ view: 'tasks', task: 't-1', selfId: 'alice' });
+    const dCtx = makeCtx({ view: 'tasks', task: 't-1', selfId: 'alice' });
+    let navDispose: () => void = () => {};
+    reactive.batch(() => {
+      tasksMod.registerWidgets(fakeReg as never, {
+        signal: pluginAc.signal,
+        client,
+        state: hostState as never,
+        offlineCache: cache,
+        navigate: (next) => {
+          const merged = { ...bCtx.paramsSig.peek(), ...next };
+          bCtx.paramsSig.value = merged;
+          dCtx.paramsSig.value = merged;
+        },
+      });
+      const nav = tasksMod.createTasksNavPlugin({
+        client,
+        state: { sync },
+        offlineCache: cache,
+        settingsSnapshot,
+        view,
+        registerPlugin: () => () => {},
+      });
+      navDispose = nav.dispose;
+    });
+    factories.get('tasks.board')!(boardSlot as unknown as HTMLElement, bCtx.ctx);
+    factories.get('tasks.detail')!(detailSlot as unknown as HTMLElement, dCtx.ctx);
+    // Simulate boot SSE status + hello + initial settings hydration.
+    sync.value = { ...sync.value, phase: 'live', lastSeq: 0, lastSyncedAt: null };
+    sync.value = { ...sync.value, phase: 'live', lastSeq: 10, lastSyncedAt: 1000 };
+    settingsSnapshot.value = { sections: [{ id: 'tasks', fields: [{ path: 'plugins.tasks.badge.preset', effectiveValue: 'in_progress' }] }] };
+    await new Promise((r) => setTimeout(r, 230));
+
+    const sumGets = getLog.filter((g) => g.url === '/api/tasks/summary');
+    const listGets = getLog.filter((g) => g.url.startsWith('/api/tasks?'));
+    const detGets = getLog.filter((g) => g.url === '/api/tasks/t-1');
+    assert.equal(sumGets.length, 1, `expected 1 summary GET, got ${sumGets.length}`);
+    assert.equal(listGets.length, 1, `expected 1 list GET, got ${listGets.length}`);
+    assert.equal(detGets.length, 1, `expected 1 detail GET, got ${detGets.length}`);
+
+    // 2) Type inline discussion draft on t-1, then click board row t-2 (cold detail, held) -> frame-0 board-row seed!
+    const detShell = detailSlot.querySelector('.imp-tasks-detail')!;
+    const replyInp = detailSlot.querySelector('[data-part="thread-reply"]')!;
+    replyInp.value = 'draft for t-1';
+
+    holdDetailIds = new Set(['t-2']);
+    const t2TitleBtn = boardSlot.querySelector('[data-task-id="t-2"]')!.querySelector('.imp-tasks-card-title-btn')!;
+    t2TitleBtn.click();
+    assert.equal(detShell.dataset['loadState'], 'content', 'seeded detail renders content on frame 0');
+    assert.equal(detShell.dataset['seeded'], 'true');
+    assert.ok(detShell.textContent.includes('Title t-2 v3'));
+    assert.ok(detShell.textContent.includes('Summary t-2'));
+    assert.ok(detShell.textContent.includes('worker-2'));
+    assert.ok(detShell.textContent.includes('Title t-parent v1'), 'ancestor breadcrumb seeded on frame 0');
+    assert.equal(detShell.textContent.includes('Fetching task details'), false);
+    assert.equal(detShell.querySelector('imp-skeleton'), null, 'seed skeleton stays quiet at frame 0');
+    assert.equal(replyInp.value, '', 't-2 starts with clean draft');
+    replyInp.value = 'draft for t-2';
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.ok(
+      detShell.querySelectorAll('.imp-tasks-detail-seed-slot').some((s) => !s.hidden && s.querySelector('imp-skeleton') !== null),
+      'delayed seed skeleton after >=120ms',
+    );
+
+    // Join a shared single-flight caller on t-2, then switch back to t-1: shared caller must NOT be aborted!
+    const scopeAlice = tasksMod.resolveTasksCacheScope({ client, cache, storeId: 'default', viewer: 'alice' });
+    const t2CallsBefore = getLog.filter((g) => g.url === '/api/tasks/t-2').length;
+    const sharedT2 = tasksMod.requestTaskDetail(client, 't-2', 'default', undefined, { scope: scopeAlice, cache });
+    assert.equal(getLog.filter((g) => g.url === '/api/tasks/t-2').length, t2CallsBefore, 'shared caller joins in-flight t-2 GET');
+
+    // Warm revisit t-1 paints full detail + restores draft on frame 0 with 0 flash and sends If-None-Match.
+    dCtx.paramsSig.value = { view: 'tasks', task: 't-1', selfId: 'alice' };
+    assert.equal(detShell.dataset['loadState'], 'content');
+    assert.equal(detShell.dataset['seeded'], undefined);
+    assert.ok(detShell.textContent.includes('Full description t-1 v2'));
+    assert.ok(detShell.textContent.includes('Note for t-1'));
+    assert.equal(detShell.querySelector('imp-skeleton'), null);
+    assert.equal(detShell.textContent.includes('Fetching task details'), false);
+    assert.equal(replyInp.value, 'draft for t-1', 't-1 inline discussion draft restored');
+
+    // Resolve t-2 for shared caller: succeeds cleanly and does not clobber t-1.
+    heldDetails.get('t-2')!.shift()!(json(mkDetailJson('t-2', 3), 'W/"uid1:10:alice:00000003"'));
+    const sharedRes = await sharedT2;
+    assert.equal(sharedRes.parsed.task.id, 't-2');
+    assert.ok(detShell.textContent.includes('Full description t-1 v2'));
+    await new Promise((r) => setTimeout(r, 20));
+    const t1Reval = getLog.filter((g) => g.url === '/api/tasks/t-1').at(-1);
+    assert.equal(t1Reval?.inm, 'W/"uid1:10:alice:00000002"');
+
+    // 3) Version & optimistic safety: stale v1 server/seed response never overwrites t-2 v3 seed, draft, or outbox overlay.
+    holdDetailIds = new Set();
+    detailVerOverride = { 't-2': 1 };
+    dCtx.paramsSig.value = { view: 'tasks', task: 't-2', selfId: 'alice' };
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(detShell.textContent.includes('Title t-2 v3'), 'stale v1 response must not overwrite v3 board seed');
+    assert.equal(replyInp.value, 'draft for t-2', 't-2 draft preserved across seed->full hydration');
+    outboxSig.value = [{
+      clientOpId: 'op-opt-1',
+      storeId: 'default',
+      status: 'queued',
+      attempts: 0,
+      createdAt: now + 5000,
+      ops: [],
+      action: { kind: 'task.update', payload: { id: 't-2', body: { title: 'Optimistic t-2', status: 'done' } } },
+    } as unknown as import('@imp/core/state').OutboxEntry];
+    assert.ok(detShell.textContent.includes('Optimistic t-2'), 'outbox overlay wins over seed/L1');
+    assert.ok(detShell.textContent.includes('Note for t-2'), 'outbox overlay preserves discussion thread');
+    outboxSig.value = [];
+
+    // 4) Principal (selfId) switch clears 8-item LRU & rendered detail synchronously (zero cross-tenant bleed).
+    assert.ok(tasksMod.getTasksDetailLruKeys(client, scopeAlice).includes('t-1'));
+    holdDetailIds = new Set(['t-1']);
+    bCtx.paramsSig.value = { view: 'tasks', task: 't-1', selfId: 'bob' };
+    dCtx.paramsSig.value = { view: 'tasks', task: 't-1', selfId: 'bob' };
+    assert.deepEqual(tasksMod.getTasksDetailLruKeys(client), [], 'viewer switch wipes LRU synchronously');
+    assert.equal(detShell.textContent.includes('Full description t-1 v2'), false, 'no cross-tenant detail bleed');
+    assert.equal(replyInp.value, '', 'no cross-tenant draft bleed');
+    await new Promise((r) => setTimeout(r, 10));
+    heldDetails.get('t-1')?.shift()?.(json(mkDetailJson('t-1', 2), 'W/"uid1:10:bob:00000002"'));
+    await new Promise((r) => setTimeout(r, 25));
+    holdDetailIds = new Set();
+
+    // 5) Store switch clears LRU synchronously.
+    sync.value = { ...sync.value, storeId: 'sec', lastSeq: 1 };
+    assert.deepEqual(tasksMod.getTasksDetailLruKeys(client), [], 'store switch wipes LRU synchronously');
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 6) HTTP 401 wipes LRU, board, and detail synchronously.
+    assert.ok(tasksMod.getTasksDetailLruKeys(client).length >= 1);
+    return401 = true;
+    dCtx.paramsSig.value = { view: 'tasks', task: 't-9', selfId: 'bob' };
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(tasksMod.getTasksDetailLruKeys(client), [], '401 wipes LRU');
+    assert.equal(detShell.dataset['loadState'], 'error');
+    assert.equal(boardSlot.querySelector('.imp-tasks-shell')?.dataset['loadState'], 'error');
+    return401 = false;
+
+    // 7) Sign-out purgeInstance wipes synchronously; teardown cleans up.
+    const purgeP = purgeInstance('inst-dl', { indexedDB: null, localStorage: null, sessionStorage: null });
+    assert.deepEqual(tasksMod.getTasksDetailLruKeys(client), []);
+    await purgeP;
+    dCtx.ac.abort();
+    bCtx.ac.abort();
+    navDispose();
+    pluginAc.abort();
+    wbShell.remove();
+  });
+
+  it('S6b: retires rebuildDataSig and diffs every feed, same-version enrichment & outbox overlay in O(N)', () => {
+    for (const file of ['tasks_board.ts', 'tasks_model.ts', 'tasks_views.ts']) {
+      const src = readFileSync(resolve(TASKS_UI, file), 'utf8');
+      assert.equal(/\brebuildDataSig\b/.test(src), false, `${file}: rebuildDataSig retired`);
+      assert.equal(/\bJSON\.stringify\b/.test(src), false, `${file}: zero JSON.stringify`);
+    }
+    const badRe = new RegExp('@' + 'ts-|:\\s*any\\b|\\bas\\s+any\\b|//[^\\n]*\\u00a7');
+    for (const file of ['index.ts', 'tasks_model.ts', 'tasks_offline.ts', 'tasks_views.ts', 'tasks_board.ts', 'tasks_detail.ts']) {
+      const src = readFileSync(resolve(TASKS_UI, file), 'utf8');
+      assert.equal(badRe.test(src), false, `${file}: hygiene clean`);
+    }
+
+    // Structural guard: every tracked interface field in tasks_model.ts is checked by its comparator.
+    const modelSrc = readFileSync(resolve(TASKS_UI, 'tasks_model.ts'), 'utf8');
+    const coverage: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ['TaskRow', ['sameTaskRow', 'sameTaskRowNested']],
+      ['TaskWaitingEntry', ['sameWaitingList']],
+      ['TaskOriginEntry', ['sameOriginEntry']],
+      ['TaskPrereqEntry', ['samePrereqEntry']],
+      ['TaskFrontierItem', ['sameFrontierItem']],
+      ['TaskRollup', ['sameRollup']],
+      ['TaskBlocker', ['sameBlocker']],
+      ['TaskDecision', ['sameDecision']],
+      ['TaskDecisionRecord', ['sameDecisionRecord']],
+      ['TaskStallInfo', ['sameStallInfo']],
+      ['TaskAttention', ['sameAttention']],
+      ['TaskReviewView', ['sameReviewView']],
+      ['TaskDiffStat', ['sameDiffStat']],
+      ['TaskChangeView', ['sameChangeView']],
+      ['TaskEdgesView', ['sameEdgesView']],
+      ['TaskProposalMember', ['sameProposalMember']],
+      ['TaskProposal', ['sameTaskProposal']],
+      ['TaskTriageFinding', ['sameTriageFinding']],
+      ['TaskTriageRelatedTask', ['sameTriageRelatedTask']],
+      ['TaskTriageLink', ['sameTriageLink']],
+      ['TaskTriageContext', ['sameTriageContext']],
+      ['TaskTriageItem', ['sameTaskTriageItem']],
+      ['TaskInboxItem', ['sameTaskInboxItem']],
+      ['TaskPendingApproval', ['sameTaskPendingApproval']],
+      ['CriticalBlockerView', ['sameCriticalBlocker']],
+      ['WorkstreamOriginThread', ['sameOriginThread']],
+      ['WorkstreamView', ['sameWorkstreamView']],
+      ['ResolvedTaskPrincipals', ['sameTaskPrincipalsMap']],
+    ];
+    for (const [iface, fns] of coverage) {
+      const im = new RegExp(`export interface ${iface} \\{([\\s\\S]*?)\\n\\}`).exec(modelSrc);
+      assert.ok(im, `missing interface ${iface}`);
+      const fields = [...im[1]!.matchAll(/^\s*readonly ([a-zA-Z0-9_]+)\??:/gm)].map((m) => m[1]!);
+      assert.ok(fields.length > 0, `${iface} has fields`);
+      const body = fns.map((fn) => {
+        const fm = new RegExp(`(?:export )?function ${fn}\\b[\\s\\S]*?\\n\\}`).exec(modelSrc);
+        assert.ok(fm, `missing comparator ${fn}`);
+        return fm[0];
+      }).join('\n');
+      for (const f of fields) {
+        assert.ok(new RegExp(`\\.${f}\\b`).test(body), `${iface}.${f} missing from ${fns.join('/')}`);
+      }
+    }
+
+    const ts = 1_798_000_000_000;
+    const rawPayload = {
+      ok: true,
+      store_id: 'default',
+      total: 1,
+      dag_epoch: 1,
+      tasks: [{
+        id: 't-1', title: 'Alpha', summary: 'Sum', description: 'Desc', status: 'in_review', priority: 1,
+        owner: 'agent:w1', assignee: 'agent:w1', channel: 'main', active_form: 'Step 1',
+        blocked_kind: 'external', blocked_reason: 'br', parked_reason: 'pr', parked_stage: 'review',
+        circuit_open: false, resolution: null, superseded_by: null,
+        acceptance: ['a1'], steps: ['s1'], file_scopes: ['plugins/tasks/ui/**'],
+        is_container: false, tags: ['ui'], version: 5, updated_at: ts, created_ms: ts,
+        children_ids: ['c1'], depends_on: ['d1'], derived_from: ['node:m1'],
+        origins: [{ handle: 'node:m1', id: 'm1', exists: true, deleted: false, title: 'Orig', channel: 'main' }],
+        prerequisites: [{ id: 'd1', exists: true, deleted: false, title: 'Dep', status: 'in_progress', resolved: false }],
+        rollup: {
+          direct_counts: { todo: 1 }, leaf_counts: { todo: 1, done: 1 }, leaf_done: 1, leaf_total: 2,
+          active_leaves: 1, live: true, own_decision: false, descendant_decisions: 0,
+          frontier: [{ id: 'c1', title: 'Child', status: 'in_progress', active_form: 'Run' }],
+        },
+        blocker: { category: 'waiting', label: 'Waiting', summary: 'Wait CI', dependency_count: 1, circuit_open: false },
+        decision: { id: 'dec-1', kind: 'choice', question: 'Pick?', options: ['A', 'B'], requested_by: 'agent:w1', requested_at_ms: ts },
+        decision_history: [{ id: 'dh-1', kind: 'choice', question: 'Old?', answer: 'A', resolved_by: 'human:alice', resolved_at_ms: ts }],
+        waiting_on: [{ kind: 'human', target: 'human:alice', label: 'alice', since_ms: ts }],
+        descendant_waiting: [{ kind: 'agent', target: 'agent:w2', since_ms: ts }],
+        unblocks_count: 2, attention_reason: 'review',
+        attention: {
+          reason: 'review', ask: 'Please review', unblocks_count: 2, since_ms: ts, stall_kind: 'idle_past_sla',
+          inline_actions: ['approve'],
+          stall: { stage: 'review', cause: 'slow', count: 1, limit: 3, conflict_files: ['a.ts'], actor: 'agent:r1', actor_state: 'idle' },
+        },
+        areas: ['ui'],
+        review: { reviewers: ['human:alice'], round: 1, approvals: 0, required_approvals: 1 },
+        change: { pending_change: 'chg-1', batch_id: 'b1', batch_phase: 'queued', peel_count: 0, conflict_files: ['x.ts'], diff_stat: { additions: 10, deletions: 2, files: 1 } },
+        edges: { parent_id: 'p1', child_ids: ['c1'], depends_on: ['d1'], unblocks: ['u1'], derived_from: ['node:m1'], relates_to: [], assigned_to: ['agent:w1'], review_by: ['human:alice'], working_on: ['agent:w1'] },
+      }],
+      proposals: [{
+        id: 'prop-1', title: 'Group', rule: 'area', score: 0.8, area: 'ui', member_ids: ['t-1'],
+        members: [{ id: 't-1', exists: true, title: 'Alpha', status: 'in_review' }], updated_at: ts, node_version: 2,
+      }],
+      triage_items: [{
+        id: 'tr-1', title: 'Triage', ask: 'Check', source: 'audit', kind: 'finding', author: 'bot',
+        trusted: true, priority: 1, areas: ['ui'], action_path: '/api/triage/tr-1', expected_revision: 'e1', updated_at: ts,
+        context: {
+          automated: true, severity: 'warn', headline: 'H', summary: 'S',
+          findings: [{ summary: 'f1', location: 'a.ts:1', detail: 'd1' }],
+          file_scopes: ['a.ts'],
+          related_tasks: [{ id: 't-1', exists: true, title: 'Alpha', status: 'in_review' }],
+          related_links: [{ label: 'L', view: 'tasks', params: { tab: 'global' } }],
+        },
+      }],
+      inbox_items: [{
+        id: 'ib-1', reason: 'decision', kind: 'prompt', title: 'Confirm', ask: 'Proceed?',
+        options: ['Yes', 'No'], recommendation: 'Yes', requester: 'agent:w1', since_ms: ts, one_way: false,
+      }],
+      pending_approvals: [{
+        id: 'ap-1', node_version: 3, status: 'pending', agent: 'agent:w1', tool: 'run_shell_command',
+        scope: 'net', action: 'net', target: 'example.com', domain: 'example.com', command: 'fetch',
+        reason: 'docs', ttl_secs: 600, task_id: 't-1', task_title: 'Alpha', updated_ms: ts,
+      }],
+      workstreams: [{
+        id: 'ws-1', kind: 'container', title: 'WS', done_count: 1, total_count: 2,
+        leaf_counts: { done: 1, in_review: 1 }, active_agents: ['agent:w1'],
+        critical_blocker: { task_id: 't-1', title: 'Alpha', status: 'in_review', attention_reason: 'review', unblocks_count: 2, chain_len: 1, external: false, missing: false },
+        areas: ['ui'], origin_thread: { id: 'th-1', channel: 'main', title: 'Thread' },
+        completed: false, task_ids: ['t-1'], updated_at: ts, priority: 1,
+      }],
+      completed_workstream_count: 0,
+    };
+    const parseInput = (
+      mut?: (draft: typeof rawPayload) => void,
+      doneOverride?: Record<string, unknown>,
+      pending: ReadonlyMap<string, string> = new Map([['t-1', 'queued']]),
+    ): import('../tasks_model.js').TasksBoardDataInput => {
+      const draft = structuredClone(rawPayload);
+      mut?.(draft);
+      const p = tasksMod.parseTasksListResponse(draft)!;
+      const done = [mkTask({ id: 'd-1', status: 'done', version: 2, updated_at: ts, ...doneOverride })];
+      return {
+        tasks: p.tasks, doneTasks: done, proposals: p.proposals, triageItems: p.triage_items,
+        inboxItems: p.inbox_items, pendingApprovals: p.pending_approvals,
+        workstreams: p.workstreams, completedWorkstreamCount: p.completed_workstream_count,
+        pendingById: pending,
+      };
+    };
+
+    const origStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      const mutablePending = new Map<string, string>([['t-1', 'queued']]);
+      const baseIn = parseInput(undefined, undefined, mutablePending);
+      const r1 = tasksMod.diffTasksBoardRevision(null, baseIn);
+      assert.equal(r1.changed, true);
+      assert.ok(r1.sig.length < 64, `compact sig: ${r1.sig}`);
+      const r2 = tasksMod.diffTasksBoardRevision(r1, parseInput());
+      assert.equal(r2.changed, false);
+      assert.equal(r2.rev, r1.rev);
+      assert.equal(r2.sig, r1.sig);
+      assert.equal(tasksMod.diffTasksBoardRevision(r2, parseInput()), r2, 'reuses frozen unchanged revision');
+
+      type RevKey = 'tasksRev' | 'doneRev' | 'proposalsRev' | 'triageRev' | 'inboxRev' | 'approvalsRev' | 'workstreamsRev' | 'pendingRev';
+      const allRevKeys: readonly RevKey[] = ['tasksRev', 'doneRev', 'proposalsRev', 'triageRev', 'inboxRev', 'approvalsRev', 'workstreamsRev', 'pendingRev'];
+      const expectOnly = (label: string, key: RevKey, nextIn: import('../tasks_model.js').TasksBoardDataInput) => {
+        const rn = tasksMod.diffTasksBoardRevision(r2, nextIn);
+        assert.equal(rn.changed, true, `${label} must trigger change`);
+        assert.notEqual(rn.sig, r2.sig, `${label} must bump sig`);
+        for (const k of allRevKeys) {
+          assert.equal(rn[k], r2[k] + (k === key ? 1 : 0), `${label}: ${k}`);
+        }
+      };
+
+      const taskMuts: ReadonlyArray<readonly [string, (t: (typeof rawPayload)['tasks'][0]) => void]> = [
+        ['title', (t) => { t.title = 'Beta'; }],
+        ['status', (t) => { t.status = 'approved'; }],
+        ['active_form', (t) => { t.active_form = 'Step 2'; }],
+        ['description', (t) => { t.description = 'Desc2'; }],
+        ['tags', (t) => { t.tags = ['ui', 'perf']; }],
+        ['parked_reason', (t) => { t.parked_reason = 'pr2'; }],
+        ['circuit_open', (t) => { t.circuit_open = true; }],
+        ['resolution', (t) => { (t as Record<string, unknown>)['resolution'] = 'duplicate'; }],
+        ['superseded_by', (t) => { (t as Record<string, unknown>)['superseded_by'] = 't-9'; }],
+        ['unblocks_count', (t) => { t.unblocks_count = 3; }],
+        ['attention_reason null', (t) => { (t as Record<string, unknown>)['attention_reason'] = null; }],
+        ['attention_reason absent', (t) => { delete (t as Record<string, unknown>)['attention_reason']; }],
+        ['attention.ask', (t) => { t.attention.ask = 'Updated ask'; }],
+        ['attention.stall.cause', (t) => { t.attention.stall.cause = 'timeout'; }],
+        ['attention.stall.conflict_files', (t) => { t.attention.stall.conflict_files = ['b.ts']; }],
+        ['blocker.summary', (t) => { t.blocker.summary = 'Wait review'; }],
+        ['review.approvals', (t) => { t.review.approvals = 1; }],
+        ['review.round', (t) => { t.review.round = 2; }],
+        ['change.batch_phase', (t) => { t.change.batch_phase = 'verifying'; }],
+        ['change.diff_stat.additions', (t) => { t.change.diff_stat.additions = 11; }],
+        ['change.conflict_files', (t) => { t.change.conflict_files = ['y.ts']; }],
+        ['rollup.leaf_done', (t) => { t.rollup.leaf_done = 2; }],
+        ['rollup.leaf_counts val', (t) => { t.rollup.leaf_counts.done = 2; }],
+        ['rollup.leaf_counts extra', (t) => { (t.rollup.leaf_counts as Record<string, number>)['blocked'] = 1; }],
+        ['rollup.frontier.active_form', (t) => { t.rollup.frontier[0]!.active_form = 'Verify'; }],
+        ['decision.options', (t) => { t.decision.options = ['A', 'C']; }],
+        ['decision_history.answer', (t) => { t.decision_history[0]!.answer = 'B'; }],
+        ['waiting_on.target', (t) => { t.waiting_on[0]!.target = 'human:bob'; }],
+        ['waiting_on.label', (t) => { t.waiting_on[0]!.label = 'Alice'; }],
+        ['waiting_on.since_ms', (t) => { t.waiting_on[0]!.since_ms = ts + 1; }],
+        ['descendant_waiting.target', (t) => { t.descendant_waiting[0]!.target = 'agent:w3'; }],
+        ['edges.working_on', (t) => { t.edges.working_on = ['agent:w9']; }],
+        ['prerequisites.resolved', (t) => { t.prerequisites[0]!.resolved = true; }],
+        ['origins.deleted', (t) => { t.origins[0]!.deleted = true; }],
+      ];
+      for (const [label, fn] of taskMuts) expectOnly(`task.${label}`, 'tasksRev', parseInput((d) => fn(d.tasks[0]!)));
+      const rNullAtt = tasksMod.diffTasksBoardRevision(null, parseInput((d) => { (d.tasks[0] as Record<string, unknown>)['attention_reason'] = null; }));
+      assert.equal(tasksMod.diffTasksBoardRevision(rNullAtt, parseInput((d) => { delete (d.tasks[0] as Record<string, unknown>)['attention_reason']; })).changed, true);
+      expectOnly('done.resolution', 'doneRev', parseInput(undefined, { resolution: 'already_shipped' }));
+      expectOnly('proposal.title', 'proposalsRev', parseInput((d) => { d.proposals[0]!.title = 'Group 2'; }));
+      expectOnly('proposal.score', 'proposalsRev', parseInput((d) => { d.proposals[0]!.score = 0.9; }));
+      expectOnly('proposal.member.status', 'proposalsRev', parseInput((d) => { d.proposals[0]!.members[0]!.status = 'done'; }));
+      expectOnly('triage.expected_revision', 'triageRev', parseInput((d) => { d.triage_items[0]!.expected_revision = 'e2'; }));
+      expectOnly('triage.trusted', 'triageRev', parseInput((d) => { d.triage_items[0]!.trusted = false; }));
+      expectOnly('triage.context.severity', 'triageRev', parseInput((d) => { d.triage_items[0]!.context.severity = 'error'; }));
+      expectOnly('triage.context.finding.detail', 'triageRev', parseInput((d) => { d.triage_items[0]!.context.findings[0]!.detail = 'd2'; }));
+      expectOnly('triage.context.related_task.status', 'triageRev', parseInput((d) => { d.triage_items[0]!.context.related_tasks[0]!.status = 'done'; }));
+      expectOnly('triage.context.link.params', 'triageRev', parseInput((d) => { d.triage_items[0]!.context.related_links[0]!.params.tab = 'explore'; }));
+      expectOnly('inbox.ask', 'inboxRev', parseInput((d) => { d.inbox_items[0]!.ask = 'Now?'; }));
+      expectOnly('inbox.options', 'inboxRev', parseInput((d) => { d.inbox_items[0]!.options = ['Yes']; }));
+      expectOnly('inbox.one_way', 'inboxRev', parseInput((d) => { d.inbox_items[0]!.one_way = true; }));
+      expectOnly('inbox.recommendation', 'inboxRev', parseInput((d) => { d.inbox_items[0]!.recommendation = 'No'; }));
+      expectOnly('approval.status', 'approvalsRev', parseInput((d) => { d.pending_approvals[0]!.status = 'approved'; }));
+      expectOnly('approval.target', 'approvalsRev', parseInput((d) => { d.pending_approvals[0]!.target = 'other.com'; }));
+      expectOnly('approval.ttl_secs', 'approvalsRev', parseInput((d) => { d.pending_approvals[0]!.ttl_secs = 1200; }));
+      expectOnly('approval.command', 'approvalsRev', parseInput((d) => { d.pending_approvals[0]!.command = 'curl'; }));
+      expectOnly('approval.task_title', 'approvalsRev', parseInput((d) => { d.pending_approvals[0]!.task_title = 'Beta'; }));
+      expectOnly('ws.done_count', 'workstreamsRev', parseInput((d) => { d.workstreams[0]!.done_count = 2; }));
+      expectOnly('ws.leaf_counts', 'workstreamsRev', parseInput((d) => { d.workstreams[0]!.leaf_counts.done = 2; }));
+      expectOnly('ws.active_agents', 'workstreamsRev', parseInput((d) => { d.workstreams[0]!.active_agents = ['agent:w2']; }));
+      expectOnly('ws.critical_blocker', 'workstreamsRev', parseInput((d) => { d.workstreams[0]!.critical_blocker.unblocks_count = 4; }));
+      expectOnly('ws.origin_thread', 'workstreamsRev', parseInput((d) => { d.workstreams[0]!.origin_thread.title = 'T2'; }));
+      expectOnly('ws.completedCount 0->1', 'workstreamsRev', parseInput((d) => { d.completed_workstream_count = 1; }));
+      expectOnly('ws.completedCount 0->undef', 'workstreamsRev', { ...baseIn, completedWorkstreamCount: undefined });
+      const rWsEmpty = tasksMod.diffTasksBoardRevision(null, { ...baseIn, workstreams: [] });
+      assert.equal(tasksMod.diffTasksBoardRevision(rWsEmpty, { ...baseIn, workstreams: undefined }).changed, true);
+
+      mutablePending.set('t-1', 'inflight');
+      expectOnly('pending mutate in place', 'pendingRev', { ...baseIn, pendingById: mutablePending });
+      expectOnly('pending flip conflict', 'pendingRev', { ...baseIn, pendingById: new Map([['t-1', 'conflict']]) });
+      expectOnly('pending add', 'pendingRev', { ...baseIn, pendingById: new Map([['t-1', 'queued'], ['t-2', 'queued']]) });
+      expectOnly('pending remove', 'pendingRev', { ...baseIn, pendingById: new Map() });
+
+      const pm1 = new Map([['t-1', { primary: 'a', owner: 'a', worker: 'a', reviewer: 'r', assignee: '', reviewers: ['r'] }]]);
+      const pm2 = new Map([['t-1', { primary: 'a', owner: 'a', worker: 'a', reviewer: 'r', assignee: '', reviewers: ['r'] }]]);
+      const pm3 = new Map([['t-1', { primary: 'a', owner: 'a', worker: 'a', reviewer: 'r', assignee: '', reviewers: ['r', 'r2'] }]]);
+      assert.equal(tasksMod.sameTaskPrincipalsMap(pm1, pm2), true);
+      assert.equal(tasksMod.sameTaskPrincipalsMap(pm1, pm3), false);
+
+      // 1,000-task fresh-parsed diff allocates zero JSON strings and detects last-row/reorder changes.
+      const mk1k = () => Array.from({ length: 1000 }, (_, i) => mkTask({
+        id: `t-${i}`, title: `Task ${i}`, status: 'in_progress', version: 3, updated_at: ts + i,
+        tags: ['ui'], active_form: `Step ${i % 5}`,
+      }));
+      const emptyIn = { doneTasks: [], proposals: [], triageItems: [], inboxItems: [], pendingApprovals: [], workstreams: undefined, completedWorkstreamCount: undefined, pendingById: new Map<string, string>() };
+      const listA = mk1k();
+      const listB = mk1k();
+      const rk1 = tasksMod.diffTasksBoardRevision(null, { ...emptyIn, tasks: listA });
+      assert.equal(tasksMod.diffTasksBoardRevision(rk1, { ...emptyIn, tasks: listB }).changed, false);
+      const listSwap = [...listB];
+      [listSwap[998], listSwap[999]] = [listSwap[999]!, listSwap[998]!];
+      assert.equal(tasksMod.diffTasksBoardRevision(rk1, { ...emptyIn, tasks: listSwap }).changed, true);
+      assert.equal(stringifyCalls, 0, 'zero JSON.stringify calls across all revision diffs');
+    } finally {
+      JSON.stringify = origStringify;
+    }
+  });
+
+  it('S6b: 0-churn SWR, same-version keyed row update, outbox overlay, small-list parity & AbortSignal teardown', async () => {
+    const omniHelpers = await import('@imp/components/omnibox_helpers');
+    const ts = Date.now() - 3.5 * 3_600_000;
+    const origStringify = JSON.stringify;
+    const mkResp = (body: unknown, status = 200, etag?: string) =>
+      new Response(status === 304 ? null : origStringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', ...(etag ? { etag } : {}) },
+      });
+    const sumBody = (n: number) => ({
+      ok: true, store_id: 'default', preset: 'in_progress', count: n, default_tab: 'global',
+      running_count: n, done_30m_count: 0, done_24h_count: 0,
+      stage_counts: { blocked: 0, in_progress: n, in_review: 0, approved: 0, todo: 0, done: 0 },
+    });
+
+    // Small list (<= TASKS_VIRTUAL_THRESHOLD) and empty/filtered-empty: zero vlist/vspacer elements.
+    const smallHost = currentFakeDoc.createElement('div');
+    const smallCtx = makeCtx({ view: 'tasks', tab: 'global' });
+    const smallRows = Array.from({ length: tasksMod.TASKS_VIRTUAL_THRESHOLD }, (_, i) => ({
+      id: `sm-${i}`, title: `Small ${i}`, status: 'in_progress', priority: 2, version: 1, updated_at: ts - i * 1000, attention: null,
+    }));
+    let smallPayload = smallRows;
+    const smallBoard = tasksMod.mountTasksBoard(smallHost as unknown as HTMLElement, smallCtx.ctx, {
+      client: {
+        fetch: async (url: string) => url.includes('/summary')
+          ? mkResp(sumBody(smallPayload.length))
+          : mkResp({ ok: true, store_id: 'default', tasks: smallPayload, total: smallPayload.length, proposals: [], dag_epoch: 1 }),
+      },
+      navigate: (next) => { smallCtx.paramsSig.value = { ...smallCtx.paramsSig.value, ...next }; },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(smallHost.querySelectorAll('.imp-tasks-card').length, 30);
+    assert.equal(smallHost.querySelectorAll('.imp-tasks-vlist').length, 0);
+    assert.equal(smallHost.querySelectorAll('.imp-tasks-vspacer').length, 0);
+    assert.equal(smallHost.textContent.includes('Clear filters'), false);
+    smallCtx.paramsSig.value = { view: 'tasks', tab: 'global', q: 'no-such-task' };
+    assert.equal(smallHost.querySelectorAll('.imp-tasks-vspacer').length, 0);
+    assert.equal(smallHost.textContent.includes('Clear filters'), true);
+    smallPayload = [];
+    smallCtx.paramsSig.value = { view: 'tasks', tab: 'global' };
+    await smallBoard.refresh();
+    assert.equal(smallHost.querySelectorAll('.imp-tasks-vspacer').length, 0);
+    assert.equal(smallHost.textContent.includes('Clear filters'), false);
+    smallCtx.ac.abort();
+
+    // 500-task board with ResizeObserver + JSON.stringify instrumentation.
+    const g = globalThis as Record<string, unknown>;
+    const prevRo = g['ResizeObserver'];
+    let roCreated = 0;
+    let roActive = 0;
+    class FakeRo {
+      private dead = false;
+      constructor(_cb: () => void) { roCreated += 1; }
+      observe(): void { if (!this.dead) roActive += 1; }
+      unobserve(): void {}
+      disconnect(): void { if (!this.dead) { this.dead = true; roActive = Math.max(0, roActive - 1); } }
+    }
+    g['ResizeObserver'] = FakeRo;
+
+    const rows: Array<Record<string, unknown>> = Array.from({ length: 500 }, (_, i) => ({
+      id: `task-${i + 1}`,
+      title: `Task ${i + 1}`,
+      status: i < 450 ? 'in_progress' : 'done',
+      priority: 2,
+      version: 1,
+      updated_at: ts - i * 1000,
+      ...(i >= 450 ? { completed_at_ms: ts - i * 1000 } : {}),
+      active_form: `Working ${i + 1}`,
+      areas: ['ui'],
+      tags: ['area:ui'],
+      attention: null,
+    }));
+    const proposals = [{ id: 'p-1', title: 'Group UI', rule: 'area', score: 0.9, area: 'ui', member_ids: ['task-1'], members: [], updated_at: ts, node_version: 1 }];
+    const triage = [{ id: 'tr-1', title: 'Triage UI', ask: 'Inspect', source: 'audit', kind: 'finding', trusted: true, priority: 2, areas: ['ui'], updated_at: ts }];
+    let etag = 'W/"u:1:alice:00000001"';
+    let allow304 = false;
+    let boardStringify = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      boardStringify += 1;
+      return origStringify(...args);
+    }) as typeof JSON.stringify;
+
+    const wb = currentFakeDoc.createElement('div');
+    wb.dataset['widget'] = 'workbench.shell';
+    const hostEl = currentFakeDoc.createElement('div');
+    const detSlot = currentFakeDoc.createElement('div');
+    detSlot.dataset['widgetSlot'] = 'tasks.detail';
+    wb.append(hostEl, detSlot);
+    currentFakeDoc.body.appendChild(wb);
+    const bCtx = makeCtx({ view: 'tasks', tab: 'global' });
+    const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
+    const client = {
+      fetch: async (url: string, init?: RequestInit) => {
+        const hdrs = new Headers(init?.headers);
+        if (url.includes('/summary')) return mkResp(sumBody(450));
+        if (allow304 && hdrs.get('if-none-match') === etag) return mkResp(null, 304, etag);
+        return mkResp({ ok: true, store_id: 'default', tasks: rows, total: rows.length, proposals, triage_items: triage, dag_epoch: 1 }, 200, etag);
+      },
+    };
+    const navs: Array<Record<string, unknown>> = [];
+    try {
+      const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, bCtx.ctx, {
+        client,
+        getViewerUserName: () => 'alice',
+        state: {
+          sync: bCtx.syncSig as unknown as import('@imp/core/reactive').ReadonlySignal<import('@imp/core/state').SyncStatus>,
+          outbox: outboxSig,
+          enqueue: async () => { throw new Error('unused'); },
+        } as unknown as import('../tasks_detail.js').TasksReadableState,
+        navigate: (next) => {
+          navs.push(next);
+          bCtx.paramsSig.value = { ...bCtx.paramsSig.value, ...next };
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const shell = hostEl.querySelector('.imp-tasks-shell')!;
+      const scrollEl = hostEl.querySelector('.imp-tasks-scroll')!;
+      const countEls = (n: FakeElement): number => 1 + n.children.reduce((s, c) => s + countEls(c), 0);
+      assert.equal(scrollEl.dataset['hasVirtual'], 'true');
+      assert.ok(hostEl.querySelectorAll('.imp-tasks-card').length < 40, 'only window + overscan mounted');
+      assert.ok(countEls(shell) <= 1200, `mounted elements=${countEls(shell)}`);
+      assert.ok(roCreated >= 1 && roActive === 1, `single active ResizeObserver: created=${roCreated} active=${roActive}`);
+
+      // Unchanged 200 & 304 SWR refresh: 0 DOM churn, preserves card identity, focus, selection, scrollTop.
+      const secBefore = hostEl.querySelector('[data-stage="in_progress"]')!;
+      const c1 = hostEl.querySelector('[data-task-id="task-1"]')!;
+      const c2 = hostEl.querySelector('[data-task-id="task-2"]')!;
+      bCtx.paramsSig.value = { view: 'tasks', tab: 'global', task: 'task-1' };
+      c1.focus();
+      scrollEl.scrollTop = 42;
+      let domOps = 0;
+      const origCreate = currentFakeDoc.createElement.bind(currentFakeDoc);
+      const origIns = FakeElement.prototype.insertBefore;
+      const origRem = FakeElement.prototype.removeChild;
+      currentFakeDoc.createElement = (t: string) => { domOps += 1; return origCreate(t); };
+      FakeElement.prototype.insertBefore = function (n, r) { domOps += 1; return origIns.call(this, n, r); };
+      FakeElement.prototype.removeChild = function (n) { domOps += 1; return origRem.call(this, n); };
+      try {
+        await board.refresh(); // 200 identical payload
+        allow304 = true;
+        await board.refresh(); // 304 Not Modified
+      } finally {
+        currentFakeDoc.createElement = origCreate;
+        FakeElement.prototype.insertBefore = origIns;
+        FakeElement.prototype.removeChild = origRem;
+        allow304 = false;
+      }
+      assert.equal(domOps, 0, '0 DOM churn on unchanged 200/304 SWR refresh');
+      assert.equal(hostEl.querySelector('[data-task-id="task-1"]'), c1);
+      assert.equal(c1.classList.contains('is-selected'), true);
+      assert.equal(currentFakeDoc.activeElement, c1);
+      assert.equal(scrollEl.scrollTop, 42);
+
+      // Same-version / same-updated_at enrichment updates only task-1, preserving shell & sibling c2.
+      rows[0] = { ...rows[0]!, active_form: 'Enriched step', unblocks_count: 4 };
+      etag = 'W/"u:2:alice:00000002"';
+      await board.refresh();
+      assert.equal(hostEl.querySelector('[data-stage="in_progress"]'), secBefore);
+      assert.equal(hostEl.querySelector('[data-task-id="task-2"]'), c2, 'sibling card reused');
+      const c1After = hostEl.querySelector('[data-task-id="task-1"]')!;
+      assert.ok(c1After.textContent.includes('Enriched step'));
+      assert.ok(c1After.textContent.includes('4'));
+
+      // Optimistic outbox queued -> conflict -> failed -> cleared invalidates only task-1 immediately.
+      const mkOp = (status: 'queued' | 'conflict' | 'failed') => [{
+        clientOpId: 'op-s6b', storeId: 'default', status, attempts: 0, createdAt: ts + 10, ops: [],
+        action: { kind: 'task.update', payload: { id: 'task-1', body: { title: 'Opt 1' } } },
+      } as unknown as import('@imp/core/state').OutboxEntry];
+      for (const st of ['queued', 'conflict', 'failed'] as const) {
+        outboxSig.value = mkOp(st);
+        const lbl = tasksMod.outboxStatusBadge(st)!.label;
+        assert.ok(hostEl.querySelector('[data-task-id="task-1"]')!.textContent.includes(lbl), `badge ${lbl}`);
+        assert.equal(hostEl.querySelector('[data-task-id="task-2"]'), c2);
+      }
+      outboxSig.value = [];
+      assert.equal(hostEl.querySelector('[data-task-id="task-1"]')!.textContent.includes('Opt 1'), false);
+
+      // PageSearchSource indexes all 500 tasks + 2 peers; jumps to off-screen task-420, collapsed Done task-490 & peers.
+      const src = omniHelpers.findPageSearch(shell as unknown as Element)!;
+      const items = src.getItems();
+      assert.equal(items.length, 502, 'all 500 tasks + proposal + triage indexed');
+      const hit420 = items.find((it) => it.id === 'item:task-420')!;
+      const el420 = await hit420.resolveTarget!() as unknown as FakeElement;
+      assert.equal(el420.dataset['taskId'], 'task-420');
+      assert.equal(el420.dataset['cursor'], 'true');
+      const hit490 = items.find((it) => it.id === 'item:task-490')!;
+      const el490 = await hit490.resolveTarget!() as unknown as FakeElement;
+      assert.equal(el490.dataset['taskId'], 'task-490');
+      assert.equal(hostEl.querySelector('.imp-tasks-achieved')!.open, true, 'Done auto-expanded');
+      const hitProp = items.find((it) => it.id === 'item:p-1')!;
+      assert.equal((await hitProp.resolveTarget!() as unknown as FakeElement).dataset['proposalId'], 'p-1');
+      const hitTr = items.find((it) => it.id === 'item:triage:tr-1')!;
+      assert.equal((await hitTr.resolveTarget!() as unknown as FakeElement).dataset['navKey'], 'triage:tr-1');
+
+      // j/k navigation across virtualized rows + Enter opens drawer with board-row detail seed.
+      await hit420.resolveTarget!();
+      for (let i = 0; i < 3; i += 1) {
+        currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
+      }
+      assert.equal(currentFakeDoc.activeElement?.dataset['taskId'], 'task-423');
+      currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'k', code: 'KeyK', bubbles: true, cancelable: true }));
+      assert.equal(currentFakeDoc.activeElement?.dataset['taskId'], 'task-422');
+      currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      assert.equal(navs.at(-1)?.['task'], 'task-422');
+      const scope = tasksMod.resolveTasksCacheScope({ client, storeId: 'default', viewer: 'alice' });
+      const seed = tasksMod.resolveInitialTaskDetail(client, scope, 'task-422', null);
+      assert.equal(seed?.detail.task.id, 'task-422');
+      assert.equal(seed?.isSeed, true);
+
+      // Hide disconnects ResizeObserver & sets data-pane-hidden; reveal re-attaches; abort tears down all.
+      bCtx.paramsSig.value = { view: 'chat' };
+      assert.equal(shell.dataset['paneHidden'], 'true');
+      assert.equal(roActive, 0, 'observer paused while inactive');
+      bCtx.paramsSig.value = { view: 'tasks', tab: 'global' };
+      assert.equal(shell.dataset['paneHidden'], undefined);
+      assert.equal(roActive, 1, 'observer re-attached on reveal');
+      bCtx.ac.abort();
+      assert.equal(roActive, 0, 'observer disconnected on AbortSignal');
+      assert.equal(scrollEl.listeners.get('scroll')?.length ?? 0, 0, 'scroll listeners removed on AbortSignal');
+      assert.equal(boardStringify, 0, 'zero JSON.stringify calls inside mounted tasks.board');
+    } finally {
+      JSON.stringify = origStringify;
+      if (prevRo === undefined) delete g['ResizeObserver'];
+      else g['ResizeObserver'] = prevRo;
+      bCtx.ac.abort();
+      wb.remove();
+    }
+  });
+
+  it('dismisses triage, triage-task, proposal, and deferred cards at 0ms with in-place toast morphing, stale-GET fencing, rollback, undo, offline, and store-switch safety', async () => {
+    const toastMod = await import('@imp/components/toast');
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    const activeToasts = () =>
+      (currentFakeDoc.querySelectorAll('imp-toast') as unknown as Array<import('@imp/components/toast').ImpToast>)
+        .filter((t) => !t.dismissed);
+    const now = Date.now();
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    const mkTriage = (id: string, title: string, rev: string, prio = 1) => ({
+      id,
+      kind: 'shift_left_ratchet',
+      source: 'shift_left',
+      trusted: true,
+      priority: prio,
+      title,
+      ask: `Review ${title}`,
+      areas: ['ui'],
+      updated_at: now - 30_000,
+      expected_revision: rev,
+      action_path: `/api/flywheel/triage/${encodeURIComponent(id)}`,
+      context: { headline: title, detail: `Detail for ${title}` },
+    });
+    const mkTriageTask = (id: string, title: string, version = 3) =>
+      mkTask({
+        id,
+        title,
+        status: 'todo',
+        priority: 1,
+        version,
+        updated_at: now - 20_000,
+        tags: ['triage', 'waiting:human:alice'],
+        waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 20_000 }],
+        attention_reason: 'triage',
+        attention: { reason: 'triage', ask: `Triage ${title}`, unblocks_count: 0, since_ms: now - 20_000, inline_actions: ['accept', 'reject', 'defer'] },
+      });
+
+    let serverTriage = [
+      mkTriage('flywheel_binding:a', 'Add safety guard', 'rev-a1', 1),
+      mkTriage('flywheel_binding:b', 'Fix flaky timer', 'rev-b1', 1),
+      mkTriage('flywheel_binding:c', 'Already gone item', 'rev-c1', 2),
+    ];
+    let serverTasks = [
+      mkTriageTask('t-tri-1', 'Triage task one', 3),
+      mkTriageTask('t-tri-2', 'Triage task two', 4),
+    ];
+    let serverProposals = [
+      {
+        id: 'prop-opt-1', title: 'Group UI fixes', rule: 'area', score: 0.9, area: 'ui',
+        member_ids: ['t-tri-1'], members: [{ id: 't-tri-1', exists: true, title: 'Triage task one', status: 'todo' }],
+        updated_at: now - 10_000, node_version: 2,
+      },
+      {
+        id: 'prop-opt-2', title: 'Group offline fixes', rule: 'area', score: 0.8, area: 'ui',
+        member_ids: ['t-tri-2'], members: [{ id: 't-tri-2', exists: true, title: 'Triage task two', status: 'todo' }],
+        updated_at: now - 5_000, node_version: 1,
+      },
+    ];
+    const secondaryTriage = [mkTriage('flywheel_binding:a', 'Secondary binding A', 'rev-sec-1', 1)];
+    const payloadFor = (sid: string) => ({
+      ok: true,
+      store_id: sid,
+      tasks: sid === 'secondary' ? [] : serverTasks,
+      total: sid === 'secondary' ? 0 : serverTasks.length,
+      next_cursor_ts: null,
+      next_cursor_id: null,
+      proposals: sid === 'secondary' ? [] : serverProposals,
+      triage_items: sid === 'secondary' ? secondaryTriage : serverTriage,
+      default_defer_ms: 14_400_000,
+      dag_epoch: 1,
+    });
+
+    const pendingWrites: Array<{ method: string; url: string; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
+    const pendingGets: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    let holdGets = false;
+    const summary = tasksMod.parseTasksSummaryPayload({ ok: true, preset: 'in_progress', count: 0, default_tab: 'global' });
+    const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
+    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'global' });
+    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+    const stateWithOutbox = {
+      ...ctx.state,
+      outbox: outboxSig,
+      enqueue: async (tx: { clientOpId?: string; action?: { kind: string; payload: Record<string, unknown> }; ops?: readonly unknown[] }) => {
+        const entry = {
+          clientOpId: tx.clientOpId ?? 'ob-prop-1',
+          createdAt: Date.now(),
+          status: 'queued',
+          attempts: 0,
+          ops: tx.ops ?? [],
+          ...(tx.action ? { action: tx.action } : {}),
+        } as unknown as import('@imp/core/state').OutboxEntry;
+        outboxSig.value = [...outboxSig.peek(), entry];
+        return entry;
+      },
+      registerActionExecutor: () => () => {},
+    };
+    const client = {
+      fetch(url: string, init?: RequestInit) {
+        const u = String(url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET') {
+          const sid = u.includes('store_id=secondary') ? 'secondary' : 'default';
+          if (holdGets) return new Promise<Response>((resolve) => pendingGets.push({ url: u, resolve }));
+          return Promise.resolve(jsonRes(payloadFor(sid)));
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+        return new Promise<Response>((resolve) => pendingWrites.push({ method, url: u, body, resolve }));
+      },
+    };
+
+    const hostEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostEl);
+    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
+      client,
+      state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
+      getSummary: () => summary,
+      getViewerUserName: () => 'alice',
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const triageBucket = () => hostEl.querySelector('[data-bucket="triage"]');
+    const bucketCount = () => triageBucket()?.querySelector('.imp-tasks-bucket-head')?.querySelector('imp-badge')?.textContent ?? '0';
+    const triageCard = (id: string) => hostEl.querySelector(`[data-triage-id="${id}"]`);
+    const nyTaskCard = (id: string) => hostEl.querySelector('[data-part="needs-you"]')?.querySelector(`[data-task-id="${id}"]`) ?? null;
+    const propCard = (id: string) => hostEl.querySelector(`[data-proposal-id="${id}"]`);
+    const offlineMod = await import('../tasks_offline.ts');
+    assert.equal(bucketCount(), '7');
+
+    // 1. Focus handoff + 0ms Accept on triage card A + working toast; stale GET cannot resurrect; 200 morphs same toast with Undo.
+    const cardA = triageCard('flywheel_binding:a')!;
+    const navBefore = hostEl.querySelectorAll('[data-nav-key]').map((el) => el.dataset['navKey']);
+    const idxA = navBefore.indexOf('triage:flywheel_binding:a');
+    const expectedNextKey = navBefore[idxA + 1] ?? navBefore[idxA - 1];
+    const acceptA = cardA.querySelector('[data-action="accept"]')!;
+    acceptA.focus();
+    acceptA.click();
+    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'triage card disappears at 0ms');
+    assert.equal(bucketCount(), '6', 'triage bucket count decrements at 0ms');
+    assert.equal(currentFakeDoc.activeElement?.dataset['navKey'], expectedNextKey, 'focus hands off to adjacent row');
+    const toastA = activeToasts().at(-1);
+    assert.ok(toastA, 'working toast cued synchronously at 0ms');
+    assert.equal(toastA.tone, 'info');
+    assert.equal(toastA.duration, 0);
+    assert.match(toastA.message, /Accepting/i);
+    assert.equal(pendingWrites.length, 1);
+
+    // Concurrent Accept on expanded triage card B gets its own non-clobbered toast; mid-flight refresh updates B's title without resurrecting A or B.
+    triageCard('flywheel_binding:b')!.querySelector('[data-part="triage-toggle"]')!.click();
+    assert.ok(triageCard('flywheel_binding:b')!.querySelector('[data-part="triage-details"]'));
+    triageCard('flywheel_binding:b')!.querySelector('[data-action="accept"]')!.click();
+    assert.equal(Boolean(triageCard('flywheel_binding:b')), false, 'triage card B disappears at 0ms');
+    assert.equal(bucketCount(), '5');
+    const toastB = activeToasts().at(-1)!;
+    assert.equal(toastB !== toastA, true, 'distinct sibling accepts do not share one toast');
+
+    serverTriage = serverTriage.map((it) =>
+      it.id === 'flywheel_binding:b'
+        ? { ...it, title: 'Fix flaky timer (SSE v2)', context: { headline: 'Fix flaky timer (SSE v2)', detail: 'Updated detail' } }
+        : it,
+    );
+    await board.refresh();
+    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'mid-flight GET keeps A hidden');
+    assert.equal(Boolean(triageCard('flywheel_binding:b')), false, 'mid-flight GET keeps B hidden');
+
+    // Start a stale GET before A resolves 200; A stays hidden across stale GET and morphs toastA in place with Undo.
+    holdGets = true;
+    void board.refresh();
+    assert.equal(pendingGets.length, 1);
+    const staleSnap = payloadFor('default');
+    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Aa'))!.resolve(jsonRes({
+      ok: true,
+      receipt: {
+        door: 'two_way',
+        undo: {
+          action: 'reopen',
+          label: 'Undo triage',
+          endpoint: '/api/flywheel/triage/flywheel_binding:a',
+          payload: { action: 'reopen', expected_revision: 'rev-a1' },
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(toastA.message, 'Accepted \u2014 task queued');
+    assert.equal(toastA.tone, 'ok');
+    assert.ok(toastA.duration > 0, 'settled toast arms auto-dismiss timer');
+    assert.equal(toastA.undo, true, 'two-way receipt attaches Undo');
+    assert.equal(toastB.tone, 'info', 'sibling toast B remains working');
+    pendingGets.shift()!.resolve(jsonRes(staleSnap));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(Boolean(triageCard('flywheel_binding:a')), false, 'stale pre-200 GET must not resurrect A');
+    serverTriage = serverTriage.filter((it) => it.id !== 'flywheel_binding:a');
+    pendingGets.shift()!.resolve(jsonRes(payloadFor('default')));
+    await new Promise((r) => setTimeout(r, 15));
+    holdGets = false;
+
+    // 2. B fails with 500: restores from latest SSE snapshot, preserves expanded state, morphs toastB to danger with Retry.
+    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Ab'))!.resolve(jsonRes({ ok: false, error: 'rpc timeout' }, 500));
+    await new Promise((r) => setTimeout(r, 15));
+    const restoredB = triageCard('flywheel_binding:b')!;
+    assert.ok(restoredB, '500 restores triage card B');
+    assert.equal(restoredB.querySelector('[data-part="triage-headline"]')?.textContent, 'Fix flaky timer (SSE v2)');
+    assert.ok(restoredB.querySelector('[data-part="triage-details"]'), '500 preserves expanded state');
+    assert.equal(toastB.tone, 'danger');
+    assert.equal(toastB.action, 'Retry');
+
+    // Undo on A posts reopen to the encoded actionPath and restores A.
+    const writesBeforeUndo = pendingWrites.length;
+    assert.equal(toastA.triggerUndo(), true);
+    assert.equal(pendingWrites.length, writesBeforeUndo + 1);
+    const undoWrite = pendingWrites.at(-1)!;
+    assert.equal(undoWrite.url, '/api/flywheel/triage/flywheel_binding%3Aa');
+    assert.equal(undoWrite.body['action'], 'reopen');
+    assert.equal(undoWrite.body['expected_revision'], 'rev-a1');
+    serverTriage = [mkTriage('flywheel_binding:a', 'Add safety guard', 'rev-a1', 1), ...serverTriage];
+    undoWrite.resolve(jsonRes({ ok: true }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(triageCard('flywheel_binding:a'));
+
+    // 3. C returns 404: stays hidden and reloads cleanly without flashing back.
+    triageCard('flywheel_binding:c')!.querySelector('[data-action="reject"]')!.click();
+    assert.equal(Boolean(triageCard('flywheel_binding:c')), false, 'triage card C disappears at 0ms');
+    serverTriage = serverTriage.filter((it) => it.id !== 'flywheel_binding:c');
+    pendingWrites.find((w) => w.url.includes('flywheel_binding%3Ac'))!.resolve(jsonRes({ ok: false, error: 'not found' }, 404));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(Boolean(triageCard('flywheel_binding:c')), false, '404 keeps triage card C hidden');
+
+    // 4. Triage-task Accept dismisses at 0ms, does NOT poison detail seed/LRU version on 500, and restores with version 3.
+    const scopeAlice = offlineMod.resolveTasksCacheScope({ storeId: 'default', viewer: 'alice' });
+    offlineMod.putTaskDetailLru(client, scopeAlice, offlineMod.buildTaskDetailSeed(serverTasks[0]!, undefined, 'default'));
+    nyTaskCard('t-tri-1')!.querySelector('[data-action="accept"]')!.click();
+    assert.equal(Boolean(nyTaskCard('t-tri-1')), false, 'triage task leaves Needs You at 0ms');
+    const triTaskToast = activeToasts().at(-1)!;
+    assert.equal(triTaskToast.tone, 'info');
+    pendingWrites.find((w) => w.url.endsWith('/api/tasks/t-tri-1'))!.resolve(jsonRes({ ok: false, error: 'db busy' }, 500));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(nyTaskCard('t-tri-1'), '500 restores triage task');
+    assert.equal(triTaskToast.tone, 'danger');
+    assert.equal(
+      offlineMod.resolveInitialTaskDetail(client, scopeAlice, 't-tri-1', null)?.detail.task.version,
+      3,
+      'failed optimistic task patch must not advance L1 detail version',
+    );
+    // Retry Accept succeeds and uses expected_version 3.
+    nyTaskCard('t-tri-1')!.querySelector('[data-action="accept"]')!.click();
+    const triTaskRetry = pendingWrites.at(-1)!;
+    assert.equal(triTaskRetry.body['expected_version'], 3);
+    serverTasks = serverTasks.map((t) =>
+      t.id === 't-tri-1' ? { ...t, version: 4, tags: [], waiting_on: [], attention: null, attention_reason: null } : t,
+    );
+    triTaskRetry.resolve(jsonRes({ ok: true, node_version: 4 }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(Boolean(nyTaskCard('t-tri-1')), false, 'triage task stays gone after 200');
+
+    // 5. Task Defer dismisses at 0ms and restores on 500; proposal Accept restores on 403 and proposal Defer restores on 500.
+    nyTaskCard('t-tri-2')!.querySelector('[data-action="defer"]')!.click();
+    assert.equal(Boolean(nyTaskCard('t-tri-2')), false, 'deferred task leaves Needs You at 0ms');
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'defer failed' }, 500));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(nyTaskCard('t-tri-2'));
+
+    propCard('prop-opt-1')!.querySelector('[data-action="accept"]')!.click();
+    assert.equal(Boolean(propCard('prop-opt-1')), false, 'proposal leaves Needs You at 0ms');
+    const propToast = activeToasts().at(-1)!;
+    assert.equal(propToast.tone, 'info');
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'forbidden' }, 403));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(propCard('prop-opt-1'), '403 restores proposal');
+    assert.equal(propToast.tone, 'danger');
+
+    propCard('prop-opt-1')!.querySelector('[data-action="defer"]')!.click();
+    assert.equal(Boolean(propCard('prop-opt-1')), false, 'deferred proposal leaves Needs You at 0ms');
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'boom' }, 500));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(propCard('prop-opt-1'), '500 restores deferred proposal');
+
+    // 6. Offline: triage item stays put with warn toast (0 POSTs); proposal Accept queues via outbox with "(queued)" toast.
+    syncSig.value = { ...syncSig.peek(), phase: 'offline' };
+    await new Promise((r) => setTimeout(r, 15));
+    const writesBeforeOffline = pendingWrites.length;
+    triageCard('flywheel_binding:b')!.querySelector('[data-action="accept"]')!.click();
+    assert.ok(triageCard('flywheel_binding:b'), 'offline triage does not flash away');
+    assert.equal(pendingWrites.length, writesBeforeOffline);
+    assert.equal(activeToasts().at(-1)?.tone, 'warn');
+
+    propCard('prop-opt-2')!.querySelector('[data-action="accept"]')!.click();
+    assert.equal(Boolean(propCard('prop-opt-2')), false, 'offline proposal hides at 0ms');
+    const offPropToast = activeToasts().at(-1)!;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(offPropToast.message, 'Proposal accepted (queued)');
+    assert.equal(Boolean(propCard('prop-opt-2')), false, 'outbox overlay keeps queued proposal hidden');
+
+    // 7. Store switch clears working toast & isolates stale in-flight triage completion; 401 dismisses working toast.
+    syncSig.value = { ...syncSig.peek(), phase: 'live', lastSeq: 2 };
+    await new Promise((r) => setTimeout(r, 20));
+    triageCard('flywheel_binding:a')!.querySelector('[data-action="accept"]')!.click();
+    const staleWrite = pendingWrites.at(-1)!;
+    const staleToast = activeToasts().at(-1)!;
+    assert.equal(staleToast.duration, 0);
+    syncSig.value = { ...syncSig.peek(), storeId: 'secondary', lastSeq: 0 };
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(staleToast.dismissed, true, 'store switch dismisses persistent working toast');
+    assert.ok(triageCard('flywheel_binding:a'), 'secondary binding starts visible');
+    staleWrite.resolve(jsonRes({ ok: true }));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(triageCard('flywheel_binding:a'), 'stale default 200 must not hide secondary binding');
+
+    triageCard('flywheel_binding:a')!.querySelector('[data-action="accept"]')!.click();
+    const authToast = activeToasts().at(-1)!;
+    pendingWrites.at(-1)!.resolve(jsonRes({ ok: false, error: 'expired' }, 401));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(authToast.dismissed, true, '401 dismisses working toast');
+    assert.equal(hostEl.querySelector('.imp-tasks-shell')?.dataset['loadState'], 'error');
+
+    board.dispose();
+    ac.abort();
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    hostEl.remove();
+  });
+
+  it('S7b: canTasksPrefetch & createTasksDetailPrefetcher enforce gates, 2-way P2 idle, preemption, TTL/seq freshness & sync abort/no-leak wipes', async () => {
+    const { purgeInstance } = await import('@imp/core/idb');
+    const flushMicro = async (n = 8) => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
+    const mkDetailJson = (id: string, version = 1, storeId = 'default') => ({
+      ok: true, store_id: storeId, children: [], ancestors: [], origins: [], prerequisites: [],
+      task: { id, title: `Task ${id}`, description: `Body ${id} v${version}`, status: 'in_progress', priority: 1, version, updated_at: 1_000, tags: [] },
+      discussion_thread_id: `th-${id}`, thread_id: `th-${id}`, readiness: { ready: true, unblocks_count: 0 },
+      thread: [{ id: `m-${id}`, author: 'agent:lead', body: `Msg ${id}`, thread_id: `th-${id}`, node_id: null, waiting_on: [], created_at: 1_000 }],
+      timeline: [],
+    });
+    const mkRes = (body: unknown, status = 200, etag?: string) =>
+      new Response(status === 304 ? null : JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json', ...(etag ? { etag } : {}) },
+      });
+    const mkCache = (instanceId: string, principalHash = 'ph-alice') => {
+      const pages = new Map<string, { payload: import('@imp/core/state').JsonValue; kind: string; scopeKey: string; stale?: boolean }>();
+      let puts = 0;
+      let authWipes = 0;
+      const partition = { instanceId, principalHash, storeId: 'default', dbName: `imp-ui-v2:${instanceId}:${principalHash}:default` };
+      const read = (k: string) => { const h = pages.get(k); return h ? { payload: h.payload as never, ...(h.stale ? { stale: true } : {}) } : null; };
+      const cache: import('../tasks_offline.js').TasksOfflineCacheLike = {
+        partition,
+        peekPage: (k, o) => ((o?.instanceId && o.instanceId !== partition.instanceId) || (o?.principalHash && o.principalHash !== partition.principalHash) || (o?.storeId && o.storeId !== partition.storeId)) ? null : read(k),
+        getPage: async (k) => read(k),
+        putPage: async (i) => { puts += 1; pages.set(i.key, { payload: i.payload, kind: i.kind, scopeKey: i.scopeKey, ...(i.stale ? { stale: true } : {}) }); return true; },
+        deletePage: async (k) => { pages.delete(k); },
+        handleAuthRequired: async () => { authWipes += 1; pages.clear(); },
+      };
+      return { cache, pages, partition, get puts() { return puts; }, get authWipes() { return authWipes; } };
+    };
+    const mkConn = (init: Record<string, unknown> = { saveData: false, effectiveType: '4g' }) => {
+      const fns = new Set<() => void>();
+      return {
+        ...init,
+        addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }) {
+          if (type !== 'change') return;
+          fns.add(fn);
+          opts?.signal?.addEventListener('abort', () => fns.delete(fn), { once: true });
+        },
+        removeEventListener(_type: string, fn: () => void) { fns.delete(fn); },
+        emit() { for (const fn of [...fns]) fn(); },
+      } as import('../tasks_offline.js').TasksNetworkConnectionLike & { saveData?: boolean; effectiveType?: string; emit: () => void };
+    };
+    const mkDocWin = () => {
+      const doc = new FakeDocument();
+      const winFns = new Map<string, Set<() => void>>();
+      const win = {
+        innerWidth: 1440,
+        addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }) {
+          let s = winFns.get(type);
+          if (!s) { s = new Set(); winFns.set(type, s); }
+          s.add(fn);
+          opts?.signal?.addEventListener('abort', () => s!.delete(fn), { once: true });
+        },
+        removeEventListener(type: string, fn: () => void) { winFns.get(type)?.delete(fn); },
+        emit(type: string) { for (const fn of [...(winFns.get(type) ?? [])]) fn(); },
+      };
+      doc.defaultView = win;
+      return { doc, win };
+    };
+
+    // 1) Exhaustive canTasksPrefetch gate matrix.
+    const liveBase: import('../tasks_offline.js').TasksPrefetchGateInput = {
+      doc: { hidden: false, visibilityState: 'visible' },
+      nav: { onLine: true, connection: { saveData: false, effectiveType: '4g' } },
+      sync: { phase: 'live', authRequired: false },
+      el: { isConnected: true, hidden: false, getAttribute: () => null, hasAttribute: () => false },
+    };
+    assert.equal(tasksMod.canTasksPrefetch(liveBase), true);
+    const blockedCases: Array<[string, Partial<import('../tasks_offline.js').TasksPrefetchGateInput>]> = [
+      ['online:false', { online: false }],
+      ['nav.onLine:false', { nav: { onLine: false, connection: { saveData: false, effectiveType: '4g' } } }],
+      ['saveData', { nav: { onLine: true, connection: { saveData: true, effectiveType: '4g' } } }],
+      ['slow-2g', { nav: { onLine: true, connection: { effectiveType: 'slow-2g' } } }],
+      ['2g', { nav: { onLine: true, connection: { effectiveType: '2g' } } }],
+      ['3g', { nav: { onLine: true, connection: { effectiveType: '3g' } } }],
+      ['3G-upper', { nav: { onLine: true, connection: { effectiveType: ' 3G ' } } }],
+      ['type:none', { nav: { onLine: true, connection: { type: 'none' } } }],
+      ['metered', { nav: { onLine: true, connection: { metered: true } } }],
+      ['expensive', { nav: { onLine: true, connection: { expensive: true } } }],
+      ['isExpensive', { nav: { onLine: true, connection: { isExpensive: true } } }],
+      ['isConstrained', { nav: { onLine: true, connection: { isConstrained: true } } }],
+      ['doc.hidden', { doc: { hidden: true, visibilityState: 'visible' } }],
+      ['visibilityState:hidden', { doc: { hidden: false, visibilityState: 'hidden' } }],
+      ['el.disconnected', { el: { isConnected: false } }],
+      ['el.hidden', { el: { isConnected: true, hidden: true } }],
+      ['el.pane-hidden', { el: { isConnected: true, getAttribute: (k) => (k === 'data-pane-hidden' ? 'true' : null) } }],
+      ['el.pane-inactive', { el: { isConnected: true, getAttribute: (k) => (k === 'data-pane-inactive' ? 'true' : null) } }],
+      ['ancestor.pane-hidden', { el: { isConnected: true, parentElement: { getAttribute: (k) => (k === 'data-pane-hidden' ? 'true' : null) } } }],
+      ['sync:hydrating', { sync: { phase: 'hydrating' } }],
+      ['sync:reconnecting', { sync: { phase: 'reconnecting' } }],
+      ['sync:offline', { sync: { phase: 'offline' } }],
+      ['sync:paused_auth', { sync: { phase: 'paused_auth' } }],
+      ['sync:undefined-phase', { sync: { phase: undefined } }],
+      ['sync:authRequired', { sync: { phase: 'live', authRequired: true } }],
+      ['authBlocked', { authBlocked: true }],
+      ['disabled', { disabled: true }],
+      ['paused', { paused: true }],
+    ];
+    for (const [label, patch] of blockedCases) {
+      assert.equal(tasksMod.canTasksPrefetch({ ...liveBase, ...patch }), false, `${label} must block prefetch`);
+    }
+
+    // 2) Bounded 2-way P2 idle top-5, offline_cache persistence, no creep, preemption, TTL/seq/304 & defer/yield.
+    interface ReqRec { url: string; priority?: string; inm: string | null; signal?: AbortSignal; aborted: boolean; resolve: (r: Response) => void }
+    const mkMockClient = () => {
+      const reqs: ReqRec[] = [];
+      let cur = 0;
+      let maxInFlight = 0;
+      const client = {
+        fetch(url: string, init?: RequestInit) {
+          cur += 1;
+          if (cur > maxInFlight) maxInFlight = cur;
+          let done = false;
+          const finish = () => { if (!done) { done = true; cur -= 1; } };
+          return new Promise<Response>((res) => {
+            const rec: ReqRec = {
+              url,
+              ...(init?.priority ? { priority: init.priority } : {}),
+              inm: new Headers(init?.headers).get('if-none-match'),
+              ...(init?.signal ? { signal: init.signal } : {}),
+              aborted: Boolean(init?.signal?.aborted),
+              resolve: (r) => { finish(); res(r); },
+            };
+            init?.signal?.addEventListener('abort', () => { rec.aborted = true; finish(); }, { once: true });
+            reqs.push(rec);
+          });
+        },
+      };
+      return { client, reqs, get maxInFlight() { return maxInFlight; } };
+    };
+
+    const mock = mkMockClient();
+    const oc = mkCache('inst-s7b-1');
+    const { doc, win } = mkDocWin();
+    const pane = doc.createElement('div');
+    doc.body.appendChild(pane);
+    const conn = mkConn();
+    const nav = { onLine: true, connection: conn };
+    const sync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: false });
+    let clock = 100_000;
+    let activeId = 't-open';
+    let primaryLoading = false;
+    let busy = false;
+    let disabled = false;
+    const ac = new AbortController();
+    const hostAc = new AbortController();
+    const scopeA = tasksMod.resolveTasksCacheScope({ client: mock.client, cache: oc.cache, storeId: 'default', viewer: 'alice' });
+    const relLease = tasksMod.acquireTasksCacheLease(mock.client, 'board', { scope: scopeA });
+    const pf = tasksMod.createTasksDetailPrefetcher({
+      client: mock.client,
+      signal: ac.signal,
+      hostSignal: hostAc.signal,
+      doc: doc as unknown as Document,
+      el: pane as unknown as HTMLElement,
+      sync,
+      getCache: () => oc.cache,
+      getScope: (cache, storeId) => tasksMod.resolveTasksCacheScope({ client: mock.client, cache, ...(storeId ? { storeId } : {}), viewer: 'alice' }),
+      getActiveTaskId: () => activeId,
+      isPrimaryLoading: () => primaryLoading,
+      isBusy: () => busy || primaryLoading,
+      isDisabled: () => disabled,
+      getNavigator: () => nav,
+      maxConcurrency: 5, // must clamp to <= 2
+      dwellMs: 40,
+      freshMs: 1_000,
+      navYieldMs: 40,
+      idleFallbackMs: 15,
+      idleTimeoutMs: 40,
+      now: () => clock,
+    });
+
+    // Gate suppression issues 0 GETs across dwell/prefetchNow/scheduleIdle.
+    for (const [apply, restore] of [
+      [() => { nav.onLine = false; }, () => { nav.onLine = true; }],
+      [() => { conn.saveData = true; }, () => { conn.saveData = false; }],
+      [() => { conn.effectiveType = 'slow-2g'; }, () => { conn.effectiveType = '4g'; }],
+      [() => { conn.effectiveType = '2g'; }, () => { conn.effectiveType = '4g'; }],
+      [() => { conn.effectiveType = '3g'; }, () => { conn.effectiveType = '4g'; }],
+      [() => { doc.hidden = true; }, () => { doc.hidden = false; }],
+      [() => { pane.dataset['paneHidden'] = 'true'; }, () => { delete pane.dataset['paneHidden']; }],
+      [() => { disabled = true; }, () => { disabled = false; }],
+    ] as const) {
+      apply();
+      pf.dwell('t-1');
+      assert.equal(pf.prefetchNow('t-1'), false);
+      pf.scheduleIdle(['t-1', 't-2']);
+      assert.equal(pf.pendingDwellCount, 0);
+      assert.equal(pf.queuedCount, 0);
+      restore();
+    }
+    assert.equal(mock.reqs.length, 0, 'all blocked gates issue 0 GETs');
+
+    // Busy defers idle; once clear, top-5 unopened out of 8 warm with maxInFlight <= 2 and priority: 'low'.
+    busy = true;
+    pf.scheduleIdle(['t-open', 't-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7']);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(mock.reqs.length, 0, 'busy defers P2 idle prefetch');
+    busy = false;
+    const waitReqs = async (count: number) => {
+      const dl = Date.now() + 2_000;
+      while (mock.reqs.length < count && Date.now() < dl) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mock.reqs.length, count, `expected ${count} reqs, got ${mock.reqs.map((r) => r.url).join(',')}`);
+    };
+    await waitReqs(2);
+    assert.deepEqual(mock.reqs.map((r) => r.url), ['/api/tasks/t-1', '/api/tasks/t-2']);
+    assert.ok(mock.reqs.every((r) => r.priority === 'low'));
+    assert.equal(pf.activeCount, 2);
+    assert.equal(pf.queuedCount, 3);
+    mock.reqs[0]!.resolve(mkRes(mkDetailJson('t-1'), 200, 'W/"u1:10:alice:0001"'));
+    mock.reqs[1]!.resolve(mkRes(mkDetailJson('t-2'), 200, 'W/"u1:12:alice:0002"')); // serverSeq ahead of syncSeq 10
+    await waitReqs(4);
+    mock.reqs[2]!.resolve(mkRes(mkDetailJson('t-3'), 200, 'W/"u1:10:alice:0003"'));
+    mock.reqs[3]!.resolve(mkRes(mkDetailJson('t-4'), 200, 'W/"u1:10:alice:0004"'));
+    await waitReqs(5);
+    mock.reqs[4]!.resolve(mkRes(mkDetailJson('t-5'), 200, 'W/"u1:10:alice:0005"'));
+    await flushMicro();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(mock.maxInFlight, 2, 'maxConcurrency strictly clamped to 2');
+    assert.deepEqual(mock.reqs.map((r) => r.url), ['/api/tasks/t-1', '/api/tasks/t-2', '/api/tasks/t-3', '/api/tasks/t-4', '/api/tasks/t-5']);
+    assert.equal(oc.pages.get('tasks:detail:t-1')?.kind, 'tasks');
+    assert.equal(oc.pages.get('tasks:detail:t-1')?.scopeKey, 'tasks:detail');
+    assert.equal(oc.puts, 5);
+
+    // Re-scheduling top-5 skips fresh L1 and never creeps to t-6/t-7.
+    pf.scheduleIdle(['t-open', 't-1', 't-2', 't-3', 't-4', 't-5', 't-6', 't-7']);
+    assert.equal(pf.queuedCount, 0);
+    assert.equal(pf.prefetchNow('t-1'), false, 'fresh L1 entry skipped');
+    assert.equal(mock.reqs.length, 5);
+
+    // consumePrefetch returns freshPrefetch once at matching seq; serverSeq ahead covers [10..12], rejects regression/advance.
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 11, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 9, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, undefined);
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-2', oc.cache, 'default', { curSeq: 12, nowMs: clock, freshMs: 1_000 })?.freshPrefetch, true);
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, true);
+    assert.equal(tasksMod.resolveInitialTaskDetail(mock.client, scopeA, 't-1', oc.cache, 'default', { curSeq: 10, nowMs: clock, freshMs: 1_000, consumePrefetch: true })?.freshPrefetch, undefined);
+    assert.equal(pf.prefetchNow('t-1'), false, 'consumed L1 entry stays fresh against duplicate prefetch');
+
+    // TTL expiry revalidates with If-None-Match; 304 avoids duplicate offline_cache putPage.
+    clock += 1_001;
+    assert.equal(pf.prefetchNow('t-1'), true);
+    assert.equal(mock.reqs[5]!.inm, 'W/"u1:10:alice:0001"');
+    mock.reqs[5]!.resolve(mkRes(null, 304, 'W/"u1:10:alice:0001"'));
+    await flushMicro();
+    assert.equal(oc.puts, 5, '304 on already-persisted detail skips redundant putPage');
+    // Seq advance also invalidates freshness (t-1 asOfSeq 10 -> stale at 11; t-2 asOfSeq 12 expired by TTL).
+    sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false };
+    assert.equal(pf.prefetchNow('t-1'), true);
+    assert.equal(mock.reqs[6]!.inm, 'W/"u1:10:alice:0001"');
+    mock.reqs[6]!.resolve(mkRes(null, 304, 'W/"u1:11:alice:0001"'));
+    await flushMicro();
+    // Mutation generation invalidates freshness + drops ETag.
+    tasksMod.invalidateTasksClientEtags(mock.client);
+    assert.equal(pf.prefetchNow('t-1'), true);
+    assert.equal(mock.reqs[7]!.inm, null, 'invalidated ETag not resurrected from offline_cache');
+    mock.reqs[7]!.resolve(mkRes(mkDetailJson('t-1', 2), 200, 'W/"u1:11:alice:0009"'));
+    await flushMicro();
+
+    // 0ms prefetchNow preempts queued & in-flight idle work when at maxConcurrency = 2; yieldToNavigation keeps keepKey.
+    pf.scheduleIdle(['t-6', 't-7', 't-8']);
+    await waitReqs(10);
+    assert.equal(pf.prefetchNow('t-urgent'), true);
+    assert.equal(mock.reqs.length, 11);
+    assert.equal(mock.reqs[10]!.url, '/api/tasks/t-urgent');
+    assert.equal(mock.reqs[9]!.aborted, true, 'newest idle slot preempted for 0ms pointerdown');
+    assert.equal(mock.maxInFlight, 2);
+    pf.yieldToNavigation({ keepKey: 't-urgent', ms: 40 });
+    assert.equal(mock.reqs[8]!.aborted, true, 'unrelated in-flight prefetch aborted on navigation');
+    assert.equal(mock.reqs[10]!.aborted, false, 'keepKey stays alive across navigation');
+    mock.reqs[10]!.resolve(mkRes(mkDetailJson('t-urgent'), 200, 'W/"u1:11:alice:000a"'));
+    await flushMicro();
+    pf.cancelAll();
+    clock += 50;
+
+    // Primary board load defers dwell intentQ; leaving drops queued item; resume() launches remaining item.
+    primaryLoading = true;
+    pf.dwell('t-drop', 'pointer');
+    pf.dwell('t-keep', 'focus');
+    await new Promise((r) => setTimeout(r, 65));
+    assert.equal(mock.reqs.length, 11, 'dwell deferred during primary board load');
+    assert.equal(pf.queuedCount, 2);
+    pf.cancelDwell('pointer', 't-drop');
+    assert.equal(pf.queuedCount, 1);
+    primaryLoading = false;
+    pf.resume();
+    assert.equal(mock.reqs.length, 12);
+    assert.equal(mock.reqs[11]!.url, '/api/tasks/t-keep');
+    pf.cancelAll();
+
+    // 3) Transition aborts + late-response no-leak checks (connection, visibility, offline, pagehide, sync, store, principal, 401, BC, plugin disable, unmount).
+    const assertAbortNoLeak = async (id: string, trigger: () => void | Promise<void>, restore?: () => void | Promise<void>) => {
+      const putsBefore = oc.puts;
+      assert.equal(pf.prefetchNow(id), true, `expected ${id} prefetch to start`);
+      const rec = mock.reqs.at(-1)!;
+      assert.equal(rec.aborted, false);
+      await trigger();
+      assert.equal(rec.aborted, true, `${id} must abort on transition`);
+      assert.equal(pf.activeCount, 0);
+      assert.equal(pf.queuedCount, 0);
+      rec.resolve(mkRes(mkDetailJson(id, 9), 200, 'W/"u1:11:alice:9999"'));
+      await flushMicro();
+      assert.equal(tasksMod.getTasksDetailLruKeys(mock.client).includes(id), false, `${id} late response must not leak to L1`);
+      assert.equal(oc.puts, putsBefore, `${id} late response must not leak to offline_cache`);
+      if (restore) await restore();
+    };
+
+    await assertAbortNoLeak('t-ab-sd', () => { conn.saveData = true; conn.emit(); }, () => { conn.saveData = false; });
+    await assertAbortNoLeak('t-ab-2g', () => { conn.effectiveType = '2g'; conn.emit(); }, () => { conn.effectiveType = '4g'; });
+    await assertAbortNoLeak('t-ab-3g', () => { conn.effectiveType = '3g'; conn.emit(); }, () => { conn.effectiveType = '4g'; });
+    await assertAbortNoLeak('t-ab-vis', () => { doc.hidden = true; doc.dispatchEvent(new FakeEvent('visibilitychange')); }, () => { doc.hidden = false; });
+    await assertAbortNoLeak('t-ab-off', () => { win.emit('offline'); });
+    await assertAbortNoLeak('t-ab-ph', () => { win.emit('pagehide'); });
+    await assertAbortNoLeak('t-ab-sync-off', () => { sync.value = { storeId: 'default', phase: 'offline', lastSeq: 11, authRequired: false }; }, () => { sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false }; });
+    await assertAbortNoLeak('t-ab-store', () => { sync.value = { storeId: 'sec', phase: 'live', lastSeq: 1, authRequired: false }; }, () => { sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false }; });
+    await assertAbortNoLeak('t-ab-prin', () => {
+      tasksMod.syncTasksCacheScope(mock.client, tasksMod.resolveTasksCacheScope({ client: mock.client, scope: { instanceId: 'inst-s7b-1', principalHash: 'ph-bob', storeId: 'default' }, viewer: 'bob' }));
+    }, () => { pf.syncScope(); });
+    await assertAbortNoLeak('t-ab-inst', () => {
+      tasksMod.syncTasksCacheScope(mock.client, tasksMod.resolveTasksCacheScope({ client: mock.client, scope: { instanceId: 'inst-s7b-other', principalHash: 'ph-alice', storeId: 'default' }, viewer: 'alice' }));
+    }, () => { pf.syncScope(); });
+    await assertAbortNoLeak('t-ab-auth-sync', () => {
+      sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: true };
+    }, () => {
+      sync.value = { storeId: 'default', phase: 'live', lastSeq: 11, authRequired: false };
+    });
+    assert.ok(oc.authWipes >= 1, 'authRequired wiped host offlineCache');
+
+    // HTTP 401 on one prefetch aborts sibling prefetch, wipes L1 + offlineCache, blocks further prefetch until foreground 200.
+    const wipesBefore401 = oc.authWipes;
+    const putsBefore401 = oc.puts;
+    assert.equal(pf.prefetchNow('t-401-a'), true);
+    assert.equal(pf.prefetchNow('t-401-b'), true);
+    const r401a = mock.reqs.at(-2)!;
+    const r401b = mock.reqs.at(-1)!;
+    r401a.resolve(mkRes({ error: 'expired' }, 401));
+    await flushMicro();
+    assert.equal(r401b.aborted, true, '401 aborts sibling in-flight prefetch');
+    assert.equal(oc.authWipes, wipesBefore401 + 1);
+    assert.equal(pf.prefetchNow('t-after-401'), false, '401 blocks subsequent prefetches');
+    r401b.resolve(mkRes(mkDetailJson('t-401-b', 1), 200));
+    await flushMicro();
+    assert.deepEqual(tasksMod.getTasksDetailLruKeys(mock.client), []);
+    assert.equal(oc.puts, putsBefore401);
+    // Foreground 200 clears auth block after re-auth.
+    const fgP = tasksMod.singleFlightTasksGet(mock.client, '/api/tasks/summary', { scope: scopeA });
+    mock.reqs.at(-1)!.resolve(mkRes({ ok: true }));
+    await fgP;
+    assert.equal(pf.canPrefetch(), true);
+
+    // purgeInstance + BroadcastChannel (imp-ui-v2:purge & imp-ui-v2:cache-purge) abort matching instance only.
+    const sibClient = mkMockClient();
+    const sibScope = tasksMod.resolveTasksCacheScope({ client: sibClient.client, scope: { instanceId: 'inst-s7b-sib', principalHash: 'ph-alice', storeId: 'default' }, viewer: 'alice' });
+    const sibAc = new AbortController();
+    const sibPf = tasksMod.createTasksDetailPrefetcher({
+      client: sibClient.client, signal: sibAc.signal, doc: doc as unknown as Document,
+      getScope: () => sibScope, getNavigator: () => nav,
+    });
+    assert.equal(sibPf.prefetchNow('t-sib'), true);
+    const sibReq = sibClient.reqs[0]!;
+
+    await assertAbortNoLeak('t-ab-purge', () => {
+      void purgeInstance('inst-s7b-1', { indexedDB: null, localStorage: null, sessionStorage: null });
+    });
+    assert.equal(sibReq.aborted, false, 'sibling instance untouched by purgeInstance');
+
+    for (const [id, chan, msg] of [
+      ['t-ab-bc-purge', 'imp-ui-v2:purge', { instanceId: 'inst-s7b-1' }],
+      ['t-ab-bc-cache', 'imp-ui-v2:cache-purge', { dbName: oc.partition.dbName, instanceId: 'inst-s7b-1' }],
+    ] as const) {
+      await assertAbortNoLeak(id, async () => {
+        const bc = new BroadcastChannel(chan);
+        bc.postMessage(msg);
+        bc.close();
+        const dl = Date.now() + 1_000;
+        while (pf.activeCount > 0 && Date.now() < dl) await new Promise((r) => setTimeout(r, 5));
+      });
+      assert.equal(sibReq.aborted, false, `sibling instance untouched by ${chan}`);
+    }
+
+    // Plugin disable (hostSignal) & AbortSignal unmount synchronously abort.
+    await assertAbortNoLeak('t-ab-disable', () => { hostAc.abort(); });
+    assert.equal(pf.prefetchNow('t-post-disable'), false);
+    sibAc.abort();
+    assert.equal(sibReq.aborted, true, 'AbortSignal unmount aborts in-flight prefetch');
+    activeId = '';
+    ac.abort();
+    relLease();
+  });
+
+  it('S7b: mounted board & detail handle 10+ row virtualized sweep, 80ms dwell, action exclusion, 0ms pointerdown coalescing & P2 idle needs_you', async (t) => {
+    const flushMicro = async () => {
+      await new Promise<void>((r) => setImmediate(r));
+      await new Promise<void>((r) => setImmediate(r));
+    };
+    const baseNow = 1_700_000_000_000;
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow });
+    const toastMod = await import('@imp/components/toast');
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    const prevView = currentFakeDoc.defaultView;
+    const winFns = new Map<string, Set<() => void>>();
+    const conn = { saveData: false, effectiveType: '4g', addEventListener() {}, removeEventListener() {} };
+    const nav = { onLine: true, connection: conn };
+    currentFakeDoc.defaultView = {
+      innerWidth: 1440,
+      navigator: nav,
+      addEventListener(type, fn, opts) {
+        let s = winFns.get(type);
+        if (!s) { s = new Set(); winFns.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => s!.delete(fn), { once: true });
+      },
+      removeEventListener(type, fn) { winFns.get(type)?.delete(fn); },
+    };
+
+    const mkRow = (id: string, i: number, extra: Record<string, unknown> = {}) => ({
+      id, title: `Row ${id}`, summary: `Sum ${id}`, status: 'in_progress', priority: 1,
+      owner: 'agent:w1', channel: 'main', version: 2, updated_at: baseNow - i * 1_000, tags: ['ui'], ...extra,
+    });
+    const mkDetail = (id: string, extra: Record<string, unknown> = {}) => ({
+      ok: true, store_id: 'default', children: [], ancestors: [], origins: [], prerequisites: [],
+      task: mkRow(id, 1, { description: `Full body for ${id}`, ...extra }),
+      discussion_thread_id: `th-${id}`, thread_id: `th-${id}`, readiness: { ready: true, unblocks_count: 0 },
+      thread: [{ id: `m-${id}`, author: 'agent:lead', body: `Thread note ${id}`, thread_id: `th-${id}`, node_id: null, waiting_on: [], created_at: baseNow - 500 }],
+      timeline: [],
+    });
+    const jsonRes = (body: unknown, etag?: string) =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', ...(etag ? { etag } : {}) } });
+
+    // 1) Virtualized 45-row board (> 30 threshold): fast pointer & j/k sweeps, touch ignore, 80ms hover/j dwell, 0ms pointerdown coalescing.
+    const rows = Array.from({ length: 45 }, (_, i) => mkRow(`t-${i + 1}`, i + 1, i === 0 ? { title: 'Ping @agent:lead on row 1' } : {}));
+    const baseCache = makeS4bCache('inst-s7b-board');
+    let holdGetPage: (() => void) | null = null;
+    let slowGetPageFor = '';
+    const cache: import('../tasks_offline.js').TasksOfflineCacheLike = {
+      ...baseCache,
+      getPage: async (k) => {
+        if (slowGetPageFor && k.endsWith(slowGetPageFor)) {
+          await new Promise<void>((r) => { holdGetPage = r; });
+        }
+        return baseCache.getPage(k);
+      },
+    };
+    const detReqs: Array<{ id: string; priority?: string; aborted: boolean; resolve: (r: Response) => void }> = [];
+    const client = {
+      fetch(url: string, init?: RequestInit) {
+        const m = /^\/api\/tasks\/([^?]+)/.exec(url);
+        if (m?.[1] && m[1] !== 'summary') {
+          const id = decodeURIComponent(m[1]);
+          return new Promise<Response>((resolve) => {
+            const rec = { id, ...(init?.priority ? { priority: init.priority } : {}), aborted: false, resolve };
+            init?.signal?.addEventListener('abort', () => { rec.aborted = true; }, { once: true });
+            detReqs.push(rec);
+          });
+        }
+        if (url.includes('/summary')) return Promise.resolve(jsonRes({ ok: true, count: 45, default_tab: 'global', preset: 'in_progress' }));
+        return Promise.resolve(jsonRes({ ok: true, store_id: 'default', tasks: rows, total: rows.length, proposals: [], triage_items: [], inbox_items: [] }));
+      },
+    };
+
+    const wb = currentFakeDoc.createElement('div');
+    wb.dataset['widget'] = 'workbench.shell';
+    const bSlot = currentFakeDoc.createElement('div');
+    bSlot.dataset['widgetSlot'] = 'tasks.board';
+    const dSlot = currentFakeDoc.createElement('div');
+    dSlot.dataset['widgetSlot'] = 'tasks.detail';
+    wb.append(bSlot, dSlot);
+    currentFakeDoc.body.appendChild(wb);
+    const sync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', lastSeq: 5, authRequired: false });
+    const bCtx = makeCtx({ view: 'tasks', tab: 'global', selfId: 'alice' });
+    const dCtx = makeCtx({ view: 'tasks', tab: 'global', selfId: 'alice' });
+    const navigate = (next: Readonly<Record<string, unknown>>) => {
+      const merged = { ...bCtx.paramsSig.peek(), ...next };
+      bCtx.paramsSig.value = merged;
+      dCtx.paramsSig.value = merged;
+    };
+    const pluginAc = new AbortController();
+    const board = tasksMod.mountTasksBoard(bSlot as unknown as HTMLElement, bCtx.ctx, {
+      client, signal: pluginAc.signal, state: { sync } as never, offlineCache: cache, navigate,
+    });
+    const detail = tasksMod.mountTasksDetail(dSlot as unknown as HTMLElement, dCtx.ctx, {
+      client, signal: pluginAc.signal, state: { sync } as never, offlineCache: cache, navigate,
+    });
+
+    try {
+      await flushMicro();
+      const scrollEl = bSlot.querySelector('.imp-tasks-scroll')!;
+      const contentEl = bSlot.querySelector('.imp-tasks-content')!;
+      const detShell = dSlot.querySelector('.imp-tasks-detail')!;
+      assert.equal(scrollEl.dataset['hasVirtual'], 'true', '45 rows activate S6b virtualization');
+
+      // Pointer sweep across 12 virtualized rows with 40ms (< 80ms) dwell each -> 0 GETs.
+      const mounted = contentEl.querySelectorAll('.imp-tasks-card');
+      assert.ok(mounted.length >= 10, `expected >= 10 mounted rows, got ${mounted.length}`);
+      for (let i = 0; i < 12; i += 1) {
+        const card = mounted[i % mounted.length]!;
+        const next = mounted[(i + 1) % mounted.length]!;
+        card.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        t.mock.timers.tick(40);
+        card.dispatchEvent(new FakeEvent('pointerout', { bubbles: true, relatedTarget: i === 11 ? null : next }));
+      }
+      contentEl.dispatchEvent(new FakeEvent('pointerleave', { bubbles: false }));
+      t.mock.timers.tick(200);
+      assert.equal(detReqs.length, 0, '12-row < 80ms pointer sweep fires 0 GETs');
+
+      // Touch pointerover ignored; inline <a> inside title button ignored; secondary/modifier pointerdown ignored.
+      const row1 = contentEl.querySelector('[data-task-id="t-1"]')!;
+      row1.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'touch' }));
+      t.mock.timers.tick(150);
+      const titleLink = row1.querySelector('.imp-tasks-card-title-btn')!.querySelector('a')!;
+      assert.ok(titleLink, 'expected inline @mention anchor in row 1 title');
+      titleLink.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      t.mock.timers.tick(150);
+      titleLink.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      row1.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 2 }));
+      row1.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0, isPrimary: false }));
+      row1.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0, metaKey: true }));
+      assert.equal(detReqs.length, 0, 'touch hover, inline link & non-primary pointerdown fire 0 GETs');
+
+      // Fast j sweep across 35 virtualized rows (past index 30) at 40ms each -> 0 GETs; then focusout cancels last.
+      for (let i = 0; i < 35; i += 1) {
+        currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
+        t.mock.timers.tick(40);
+      }
+      assert.equal(detReqs.length, 0, '35-row < 80ms j sweep fires 0 GETs');
+      const curRow = currentFakeDoc.activeElement!;
+      assert.ok(curRow.dataset['taskId'], 'cursor landed on virtualized task row');
+      curRow.dispatchEvent(new FakeEvent('focusout', { bubbles: true }));
+      t.mock.timers.tick(200);
+      assert.equal(detReqs.length, 0, 'focusout before 80ms cancels j dwell');
+
+      // >= 80ms hover dwell (79ms = 0, 80ms = 1) -> frame-0 open with 0 skeleton & 0 duplicate GET.
+      const hoverCard = contentEl.querySelectorAll('.imp-tasks-card')[0]!;
+      const hoverId = hoverCard.dataset['taskId']!;
+      hoverCard.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+      t.mock.timers.tick(79);
+      assert.equal(detReqs.length, 0, '79ms hover stays quiet');
+      t.mock.timers.tick(1);
+      assert.equal(detReqs.length, 1, '80ms hover triggers 1 GET');
+      assert.equal(detReqs[0]!.id, hoverId);
+      assert.equal(detReqs[0]!.priority, 'low');
+      detReqs[0]!.resolve(jsonRes(mkDetail(hoverId), 'W/"u1:5:alice:0001"'));
+      await flushMicro();
+      hoverCard.click();
+      assert.equal(detShell.dataset['loadState'], 'content');
+      assert.equal(detShell.dataset['seeded'], undefined);
+      assert.ok(detShell.textContent.includes(`Full body for ${hoverId}`));
+      assert.ok(detShell.textContent.includes(`Thread note ${hoverId}`));
+      assert.equal(detShell.querySelector('imp-skeleton'), null);
+      await flushMicro();
+      assert.equal(detReqs.filter((r) => r.id === hoverId).length, 1, '0 duplicate GET on prefetched click');
+      t.mock.timers.tick(250); // clear nav yield window
+
+      // >= 80ms j/k dwell -> 1 GET -> Enter opens on frame 0 with 0 duplicate GET.
+      currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'j', code: 'KeyJ', bubbles: true, cancelable: true }));
+      const jkId = currentFakeDoc.activeElement!.dataset['taskId']!;
+      assert.notEqual(jkId, hoverId);
+      t.mock.timers.tick(79);
+      assert.equal(detReqs.filter((r) => r.id === jkId).length, 0);
+      t.mock.timers.tick(1);
+      assert.equal(detReqs.filter((r) => r.id === jkId).length, 1);
+      detReqs.at(-1)!.resolve(jsonRes(mkDetail(jkId), 'W/"u1:5:alice:0002"'));
+      await flushMicro();
+      currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+      assert.equal(detShell.dataset['loadState'], 'content');
+      assert.equal(detShell.dataset['seeded'], undefined);
+      assert.ok(detShell.textContent.includes(`Full body for ${jkId}`));
+      assert.equal(detShell.querySelector('imp-skeleton'), null);
+      await flushMicro();
+      assert.equal(detReqs.filter((r) => r.id === jkId).length, 1, '0 duplicate GET on prefetched Enter');
+
+      // 0ms primary pointerdown on title button + immediate click joins exact same GET even while IDB getPage is slow.
+      const pdCard = contentEl.querySelectorAll('.imp-tasks-card').find((c) => c.dataset['taskId'] !== hoverId && c.dataset['taskId'] !== jkId)!;
+      const pdId = pdCard.dataset['taskId']!;
+      const pdTitle = pdCard.querySelector('.imp-tasks-card-title-btn')!;
+      slowGetPageFor = pdId;
+      pdTitle.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'touch', isPrimary: true }));
+      assert.equal(detReqs.filter((r) => r.id === pdId).length, 1, '0ms primary touch pointerdown warms immediately');
+      const pdReq = detReqs.at(-1)!;
+      assert.equal(pdReq.priority, 'low');
+      pdTitle.click();
+      await flushMicro();
+      assert.equal(detReqs.filter((r) => r.id === pdId).length, 1, 'click joins in-flight pointerdown GET');
+      assert.equal(pdReq.aborted, false, '0 abort-and-refetch on click-through');
+      pdReq.resolve(jsonRes(mkDetail(pdId), 'W/"u1:5:alice:0003"'));
+      await flushMicro();
+      assert.ok(detShell.textContent.includes(`Full body for ${pdId}`), 'detail renders without waiting on slow IDB');
+      assert.equal(detReqs.filter((r) => r.id === pdId).length, 1);
+      (holdGetPage as (() => void) | null)?.();
+      slowGetPageFor = '';
+
+      // Plugin disable (host.signal) synchronously aborts in-flight board prefetch.
+      const disCard = contentEl.querySelectorAll('.imp-tasks-card').find((c) => ![hoverId, jkId, pdId].includes(c.dataset['taskId']!))!;
+      disCard.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      const disReq = detReqs.at(-1)!;
+      assert.equal(disReq.id, disCard.dataset['taskId']);
+      pluginAc.abort();
+      assert.equal(disReq.aborted, true, 'plugin disable aborts in-flight board prefetch synchronously');
+
+      // AbortSignal unmount cleans up all delegated intent & scroll listeners.
+      bCtx.ac.abort();
+      dCtx.ac.abort();
+      for (const ev of ['pointerover', 'pointerout', 'pointerleave', 'pointerdown', 'focusin', 'focusout']) {
+        assert.equal(contentEl.listeners.get(ev)?.length ?? 0, 0, `${ev} listener removed on unmount`);
+      }
+      assert.equal(scrollEl.listeners.get('scroll')?.length ?? 0, 0);
+
+      // 2) Needs You board: action-button exclusion + 0ms optimistic dismiss, scroll/keydown idle defer, top-5 P2 idle (<=2), view-hide abort.
+      const nyTasks = Array.from({ length: 7 }, (_, i) => mkRow(`ny-${i + 1}`, i + 1, {
+        status: 'todo',
+        attention_reason: 'triage',
+        attention: { reason: 'triage', ask: `Triage ${i + 1}`, unblocks_count: 10 - i, since_ms: baseNow - (10 - i) * 1_000, inline_actions: ['accept', 'defer'] },
+      }));
+      const nyReqs: Array<{ id: string; priority?: string; aborted: boolean; resolve: (r: Response) => void }> = [];
+      let nyCur = 0;
+      let nyMax = 0;
+      const nyWrites: Array<{ url: string; resolve: (r: Response) => void }> = [];
+      const nyClient = {
+        fetch(url: string, init?: RequestInit) {
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method !== 'GET') return new Promise<Response>((resolve) => nyWrites.push({ url, resolve }));
+          const m = /^\/api\/tasks\/([^?]+)/.exec(url);
+          if (m?.[1] && m[1] !== 'summary') {
+            nyCur += 1;
+            if (nyCur > nyMax) nyMax = nyCur;
+            let done = false;
+            const end = () => { if (!done) { done = true; nyCur -= 1; } };
+            return new Promise<Response>((res) => {
+              const rec = { id: decodeURIComponent(m[1]!), ...(init?.priority ? { priority: init.priority } : {}), aborted: false, resolve: (r: Response) => { end(); res(r); } };
+              init?.signal?.addEventListener('abort', () => { rec.aborted = true; end(); }, { once: true });
+              nyReqs.push(rec);
+            });
+          }
+          if (url.includes('/summary')) return Promise.resolve(jsonRes({ ok: true, count: 7, default_tab: 'global', preset: 'needs_you' }));
+          return Promise.resolve(jsonRes({
+            ok: true, store_id: 'default', tasks: nyTasks, total: 7, proposals: [], inbox_items: [],
+            triage_items: [{ id: 'tr-s7b', kind: 'feedback', source: 'user', trusted: true, priority: 1, title: 'Triage item', ask: 'Accept?', areas: ['ui'], updated_at: baseNow, expected_revision: 'r1', action_path: '/api/flywheel/triage/tr-s7b' }],
+          }));
+        },
+      };
+      const nyHost = currentFakeDoc.createElement('div');
+      currentFakeDoc.body.appendChild(nyHost);
+      const nySync = reactive.signal<import('../tasks_offline.js').TasksSyncSnapshot>({ storeId: 'default', phase: 'live', lastSeq: 1, authRequired: false });
+      const nyCtx = makeCtx({ view: 'tasks', tab: 'global', selfId: 'alice' });
+      const nyBoard = tasksMod.mountTasksBoard(nyHost as unknown as HTMLElement, nyCtx.ctx, {
+        client: nyClient, state: { sync: nySync } as never, offlineCache: null,
+      });
+      await flushMicro();
+      const nyScroll = nyHost.querySelector('.imp-tasks-scroll')!;
+      const nyCard1 = nyHost.querySelector('[data-task-id="ny-1"]')!;
+      const menuEl = currentFakeDoc.createElement('div');
+      menuEl.setAttribute('role', 'menu');
+      nyCard1.appendChild(menuEl);
+      const acceptBtn = nyCard1.querySelector('[data-action="accept"]')!;
+      const deferBtn = nyCard1.querySelector('[data-action="defer"]')!;
+      const trAccept = nyHost.querySelector('[data-triage-id="tr-s7b"]')!.querySelector('[data-action="accept"]')!;
+      // Hover (100ms) & pointerdown on Accept/Defer/menu/triage buttons (keeping idle deferred via scroll) -> 0 GETs.
+      for (const ctrl of [acceptBtn, deferBtn, menuEl, trAccept]) {
+        nyScroll.dispatchEvent(new FakeEvent('scroll'));
+        ctrl.dispatchEvent(new FakeEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        t.mock.timers.tick(100);
+        ctrl.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      }
+      assert.equal(nyReqs.length, 0, 'inline Accept/Defer/menu/triage controls fire 0 prefetches & scroll defers idle');
+
+      // Keydown burst continues deferring P2 idle.
+      for (let i = 0; i < 3; i += 1) {
+        currentFakeDoc.dispatchEvent(new FakeEvent('keydown', { key: 'Shift', bubbles: true }));
+        t.mock.timers.tick(150);
+      }
+      assert.equal(nyReqs.length, 0, 'keydown burst defers P2 idle');
+
+      // Let idle settle (200ms defer, then nested 250ms P2 fallback): warms top-5 with maxInFlight <= 2.
+      t.mock.timers.tick(200);
+      t.mock.timers.tick(300);
+      assert.equal(nyReqs.length, 2);
+      nyReqs[0]!.resolve(jsonRes(mkDetail(nyReqs[0]!.id)));
+      nyReqs[1]!.resolve(jsonRes(mkDetail(nyReqs[1]!.id)));
+      await flushMicro();
+      t.mock.timers.tick(300);
+      assert.equal(nyReqs.length, 4);
+      // Switching away to chat sets data-pane-hidden='true' and synchronously aborts in-flight + queued idle work.
+      nyCtx.paramsSig.value = { view: 'chat', selfId: 'alice' };
+      assert.equal(nyHost.querySelector('.imp-tasks-shell')!.dataset['paneHidden'], 'true');
+      assert.equal(nyReqs[2]!.aborted, true);
+      assert.equal(nyReqs[3]!.aborted, true);
+      t.mock.timers.tick(600);
+      assert.equal(nyReqs.length, 4, '0 prefetches while pane is hidden');
+      assert.equal(nyMax, 2);
+
+      // Return to tasks, finish remaining 3 of top-5 (total unique = 5, never 6 or 7).
+      nyCtx.paramsSig.value = { view: 'tasks', tab: 'global', selfId: 'alice' };
+      t.mock.timers.tick(200);
+      t.mock.timers.tick(300);
+      assert.equal(nyReqs.length, 6);
+      nyReqs[4]!.resolve(jsonRes(mkDetail(nyReqs[4]!.id)));
+      nyReqs[5]!.resolve(jsonRes(mkDetail(nyReqs[5]!.id)));
+      await flushMicro();
+      t.mock.timers.tick(300);
+      assert.equal(nyReqs.length, 7);
+      nyReqs[6]!.resolve(jsonRes(mkDetail(nyReqs[6]!.id)));
+      await flushMicro();
+      t.mock.timers.tick(500);
+      assert.equal(new Set(nyReqs.map((r) => r.id)).size, 5, 'only top-5 needs_you tasks warmed');
+      assert.equal(nyMax, 2);
+
+      // 0ms optimistic dismiss on unprefetched ny-7 Accept still works with 0 detail GET.
+      const nyCard7 = nyHost.querySelector('[data-task-id="ny-7"]')!;
+      const acc7 = nyCard7.querySelector('[data-action="accept"]')!;
+      acc7.dispatchEvent(new FakeEvent('pointerdown', { bubbles: true, button: 0 }));
+      acc7.click();
+      assert.equal(nyHost.querySelector('[data-part="needs-you"]')!.querySelector('[data-task-id="ny-7"]'), null, '0ms optimistic dismiss intact');
+      assert.equal(nyReqs.some((r) => r.id === 'ny-7'), false, '0 spurious ny-7 detail GET');
+      assert.equal(nyWrites.length, 1);
+
+      nyBoard.dispose();
+      nyCtx.ac.abort();
+      nyHost.remove();
+    } finally {
+      board.dispose();
+      detail.dispose();
+      bCtx.ac.abort();
+      dCtx.ac.abort();
+      pluginAc.abort();
+      wb.remove();
+      toastMod.clearToasts(currentFakeDoc as unknown as Document);
+      currentFakeDoc.defaultView = prevView;
+      t.mock.timers.reset();
+    }
+  });
+
+  it('task-353: 0ms optimistic approvals, inbox, review, offline decision (queued), imp-triage-sync, and tasks.detail mutations', async () => {
+    const toastMod = await import('@imp/components/toast');
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    const activeToasts = () =>
+      (currentFakeDoc.querySelectorAll('imp-toast') as unknown as Array<import('@imp/components/toast').ImpToast>)
+        .filter((t) => !t.dismissed);
+    const now = Date.now();
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    let serverTasks = [
+      mkTask({
+        id: 't-rev-1', title: 'Review patch', status: 'in_review', priority: 1, version: 3, updated_at: now - 5000,
+        review: { reviewers: ['human:alice'], round: 1, approvals: 0, required_approvals: 1 },
+        waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 5000 }],
+        attention_reason: 'review',
+        attention: { reason: 'review', ask: 'Approve patch?', unblocks_count: 0, since_ms: now - 5000, inline_actions: ['approve', 'decide', 'defer'] },
+      }),
+      mkTask({
+        id: 't-dec-1', title: 'Pick mode', status: 'needs_decision', priority: 1, version: 2, updated_at: now - 4000,
+        decision: { id: 'dec-1', question: 'Ship now?', options: ['Yes', 'No'], resume_status: 'in_progress' },
+        waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 4000 }],
+        attention_reason: 'decision',
+        attention: { reason: 'decision', ask: 'Ship now?', options: ['Yes', 'No'], unblocks_count: 0, since_ms: now - 4000, inline_actions: ['decide', 'defer'] },
+      }),
+      mkTask({
+        id: 't-tri-d', title: 'Drawer triage', status: 'todo', priority: 1, version: 4, updated_at: now - 3000,
+        tags: ['triage'],
+        waiting_on: [{ kind: 'human', target: 'human:alice', since_ms: now - 3000 }],
+        attention_reason: 'triage',
+        attention: { reason: 'triage', ask: 'Accept?', unblocks_count: 0, since_ms: now - 3000, inline_actions: ['accept', 'reject', 'defer'] },
+      }),
+    ];
+    let serverApprovals = [{
+      id: 'ap-1', node_version: 1, kind: 'tool_access_request', inbox_kind: 'tool_access_request', status: 'pending',
+      agent: 'agent:w1', tool: 'run_shell_command', scope: 'net:example.com', action: 'net', target: 'example.com',
+      domain: 'example.com', command: 'curl https://example.com', reason: 'Fetch spec', ttl_secs: 1800,
+      task_id: null, task_title: null, updated_ms: now - 2000,
+    }];
+    let serverInbox = [
+      { id: 'ib-1', reason: 'decision', kind: 'question', title: 'Pick lane', ask: 'Fast?', options: ['Fast', 'Safe'], one_way: false, updated_at: now - 1500 },
+      { id: 'el-1', reason: 'decision', kind: 'elevation_request', title: 'Elevate', ask: 'Need admin', one_way: true, updated_at: now - 1000 },
+    ];
+    let serverTriage = [{
+      id: 'fw-sync-1', kind: 'health_finding', source: 'health', trusted: true, priority: 2,
+      title: 'Sync me', ask: 'Fix', areas: ['ui'], updated_at: now - 900,
+      expected_revision: 'rs-1', action_path: '/api/flywheel/triage/fw-sync-1',
+    }];
+    const writes: Array<{ url: string; body: Record<string, unknown>; resolve: (r: Response) => void }> = [];
+    let listGets = 0, detailGets = 0;
+    const outboxSig = reactive.signal<readonly import('@imp/core/state').OutboxEntry[]>([]);
+    const { ctx, ac, syncSig } = makeCtx({ view: 'tasks', tab: 'global' });
+    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+    const stateWithOutbox = {
+      ...ctx.state,
+      outbox: outboxSig,
+      enqueue: async (tx: { clientOpId?: string; action?: { kind: string; payload: Record<string, unknown> }; ops?: readonly unknown[] }) => {
+        const entry = {
+          clientOpId: tx.clientOpId ?? 'ob-dec-1', createdAt: Date.now(), status: 'queued', attempts: 0,
+          ops: tx.ops ?? [], ...(tx.action ? { action: tx.action } : {}),
+        } as unknown as import('@imp/core/state').OutboxEntry;
+        outboxSig.value = [...outboxSig.peek(), entry];
+        return entry;
+      },
+      registerActionExecutor: () => () => {},
+    };
+    const client = {
+      fetch(url: string, init?: RequestInit) {
+        const u = String(url), method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && u.startsWith('/api/tasks/t-tri-d')) {
+          detailGets++;
+          return Promise.resolve(jsonRes({
+            ok: true, store_id: 'default', task: serverTasks.find((t) => t.id === 't-tri-d'),
+            ancestors: [], children: [], unblocks: [], relates_to: [], readiness: { ready: true, unblocks_count: 0 },
+            reviews: [], thread_id: 'th-d', thread: [], timeline: [],
+          }));
+        }
+        if (method === 'GET') {
+          listGets++;
+          return Promise.resolve(jsonRes({
+            ok: true, store_id: 'default', tasks: serverTasks, total: serverTasks.length,
+            next_cursor_ts: null, next_cursor_id: null, proposals: [], triage_items: serverTriage,
+            inbox_items: serverInbox, pending_approvals: serverApprovals,
+            pending_tool_access_count: serverApprovals.length, default_defer_ms: 14_400_000, dag_epoch: 1,
+          }));
+        }
+        const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+        return new Promise<Response>((resolve) => writes.push({ url: u, body, resolve }));
+      },
+    };
+    const syncEvents: string[] = [];
+    const onSync = (ev: Event) => {
+      const d = (ev as CustomEvent<{ kind?: string; id?: string }>).detail;
+      if (d?.id === 'fw-sync-1') syncEvents.push(String(d.kind));
+    };
+    (currentFakeDoc as unknown as Document).addEventListener('imp-triage-sync', onSync);
+
+    const hostEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(hostEl);
+    const summary = tasksMod.parseTasksSummaryPayload({ ok: true, preset: 'in_progress', count: 0, default_tab: 'global' });
+    const board = tasksMod.mountTasksBoard(hostEl as unknown as HTMLElement, ctx, {
+      client,
+      state: stateWithOutbox as unknown as import('../tasks_offline.ts').TasksOutboxState,
+      getSummary: () => summary,
+      getViewerUserName: () => 'alice',
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 1. Approval: 0ms dismiss + working toast -> 500 rollback + danger + Retry.
+    hostEl.querySelector('[data-approval-id="ap-1"]')!.querySelector('[data-decision="allow_once"]')!.click();
+    assert.equal(hostEl.querySelector('[data-approval-id="ap-1"]'), null);
+    const apToast = activeToasts().at(-1)!;
+    assert.equal(apToast.tone, 'info');
+    assert.equal(apToast.duration, 0);
+    writes.shift()!.resolve(jsonRes({ ok: false, error: 'net down' }, 500));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(hostEl.querySelector('[data-approval-id="ap-1"]'));
+    assert.equal(apToast.tone, 'danger');
+    assert.equal(apToast.action, 'Retry');
+
+    // 2. Inbox two-way: 0ms dismiss -> 409 rollback + warn + reload; then 200 ok.
+    hostEl.querySelector('[data-inbox-id="ib-1"]')!.querySelector('[data-action="option:0"]')!.click();
+    assert.equal(hostEl.querySelector('[data-inbox-id="ib-1"]'), null);
+    const ibToast = activeToasts().at(-1)!;
+    assert.equal(ibToast.tone, 'info');
+    const lg0 = listGets;
+    writes.shift()!.resolve(jsonRes({ ok: false, error: 'stale inbox' }, 409));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(hostEl.querySelector('[data-inbox-id="ib-1"]'));
+    assert.equal(ibToast.tone, 'warn');
+    assert.ok(listGets > lg0);
+
+    // 3. Review Approve: 0ms dismiss from Needs You -> 409 rollback + warn.
+    hostEl.querySelector('[data-task-id="t-rev-1"]')!.querySelector('[data-action="approve"]')!.click();
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-rev-1"]') ?? null, null);
+    const revToast = activeToasts().at(-1)!;
+    assert.equal(revToast.tone, 'info');
+    writes.shift()!.resolve(jsonRes({ ok: false, error: 'cas' }, 409));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-rev-1"]'));
+    assert.equal(revToast.tone, 'warn');
+
+    // 4. imp-triage-sync fires pending -> rollback on 500, and pending -> resolved on 200.
+    hostEl.querySelector('[data-triage-id="fw-sync-1"]')!.querySelector('[data-action="accept"]')!.click();
+    assert.deepEqual(syncEvents, ['pending']);
+    writes.shift()!.resolve(jsonRes({ ok: false, error: 'boom' }, 500));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(syncEvents, ['pending', 'rollback']);
+    serverTriage = [];
+    hostEl.querySelector('[data-triage-id="fw-sync-1"]')!.querySelector('[data-action="accept"]')!.click();
+    writes.shift()!.resolve(jsonRes({ ok: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(syncEvents, ['pending', 'rollback', 'pending', 'resolved']);
+
+    // 5. Offline: approval & one-way inbox fail closed (E_OFFLINE_ONE_WAY); decision queues with (queued).
+    syncSig.value = { ...syncSig.peek(), phase: 'offline' } as typeof syncSig.value;
+    await new Promise((r) => setTimeout(r, 15));
+    const wBefore = writes.length;
+    hostEl.querySelector('[data-approval-id="ap-1"]')!.querySelector('[data-decision="allow_once"]')!.click();
+    assert.ok(hostEl.querySelector('[data-approval-id="ap-1"]'));
+    assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
+    hostEl.querySelector('[data-inbox-id="el-1"]')!.querySelector('[data-action="approve"]')!.click();
+    assert.ok(hostEl.querySelector('[data-inbox-id="el-1"]'));
+    assert.match(activeToasts().at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
+    assert.equal(writes.length, wBefore);
+    hostEl.querySelector('[data-task-id="t-dec-1"]')!.querySelector('[data-action="option:0"]')!.click();
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-dec-1"]') ?? null, null);
+    const decToast = activeToasts().at(-1)!;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(decToast.message, 'Decision sent for t-dec-1 (queued)');
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-task-id="t-dec-1"]') ?? null, null);
+
+    // 6. tasks.detail in-drawer triage Accept: 0ms overlay + working toast -> 409 rollback + warn + reload.
+    syncSig.value = { ...syncSig.peek(), phase: 'live' } as typeof syncSig.value;
+    const detEl = currentFakeDoc.createElement('div');
+    currentFakeDoc.body.appendChild(detEl);
+    const dCtx = makeCtx({ view: 'tasks', task: 't-tri-d' });
+    const det = tasksMod.mountTasksDetail(detEl as unknown as HTMLElement, dCtx.ctx, { client, getViewerUserName: () => 'alice' });
+    await new Promise((r) => setTimeout(r, 25));
+    const findAccept = () => detEl.querySelectorAll('imp-button').find((b) => b.textContent.trim() === 'Accept') ?? null;
+    assert.ok(findAccept(), 'detail Accept button present');
+    findAccept()!.click();
+    assert.equal(findAccept(), null, 'detail Accept clears triage banner at 0ms');
+    const detToast = activeToasts().at(-1)!;
+    assert.equal(detToast.tone, 'info');
+    const dg0 = detailGets;
+    writes.at(-1)!.resolve(jsonRes({ ok: false, error: 'version mismatch' }, 409));
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(findAccept(), '409 restores detail Accept button');
+    assert.equal(detToast.tone, 'warn');
+    assert.ok(detailGets > dg0, '409 reloads detail');
+
+    (currentFakeDoc as unknown as Document).removeEventListener('imp-triage-sync', onSync);
+    det.dispose(); dCtx.ac.abort(); detEl.remove();
+    board.dispose(); ac.abort();
+    toastMod.clearToasts(currentFakeDoc as unknown as Document);
+    hostEl.remove();
   });
 });

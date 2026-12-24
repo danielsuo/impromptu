@@ -9,34 +9,19 @@ import '@imp/components/button';
 import type { ButtonVariant, ImpButton } from '@imp/components/button';
 import '@imp/components/callout';
 import type { CalloutTone, ImpCallout } from '@imp/components/callout';
-import '@imp/components/chip';
-import type { ImpChip } from '@imp/components/chip';
 import { confirmGate } from '@imp/components/confirm_gate';
 import '@imp/components/dialog';
 import type { ImpDialog } from '@imp/components/dialog';
-import '@imp/components/drawer';
-import type { ImpDrawer } from '@imp/components/drawer';
-import '@imp/components/feed';
-import type { ImpFeed } from '@imp/components/feed';
 import '@imp/components/field';
 import type { ImpField } from '@imp/components/field';
 import '@imp/components/icon';
 import type { IconName, ImpIcon } from '@imp/components/icon';
 import '@imp/components/input';
 import type { ImpInput, InputValueDetail } from '@imp/components/input';
-import '@imp/components/list';
-import type { ImpList, ListActivateDetail } from '@imp/components/list';
 import '@imp/components/menu';
 import type { ImpMenu, MenuItem } from '@imp/components/menu';
-import '@imp/components/message';
-import type { ImpMessage } from '@imp/components/message';
-import '@imp/components/omnibox';
-import type { ImpOmnibox, OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
-import { clearOmniboxPersistence, setOmniboxPersistenceHost } from '@imp/components/omnibox_helpers';
 import '@imp/components/pane';
 import type { ImpPane } from '@imp/components/pane';
-import '@imp/components/popover';
-import type { ImpPopover } from '@imp/components/popover';
 import '@imp/components/row';
 import type { ImpRow } from '@imp/components/row';
 import '@imp/components/select';
@@ -49,6 +34,7 @@ import type { ImpSwitch, SwitchChangeDetail } from '@imp/components/switch';
 import '@imp/components/textarea';
 import type { ImpTextarea, TextareaValueDetail } from '@imp/components/textarea';
 import { formatRelativeTime } from '@imp/core/format';
+import { getWebStorage } from '@imp/core/idb';
 import {
   BUILTIN_THEME_IDS,
   DEFAULT_COLOR_SCHEME,
@@ -61,13 +47,11 @@ import {
 } from '@imp/theme';
 
 import {
-  type DemoTab,
   type StatusCardState,
   type ZoneAController,
   type ZoneAState,
   type ZoneAView,
 } from './controller.js';
-import type { DemoAgent, DemoMessage, DemoSnapshot, DemoTask, DemoTaskPriority, DemoTaskStatus } from './demo.js';
 import {
   APP_MAX_PROTO,
   APP_MIN_PROTO,
@@ -100,8 +84,6 @@ const LOGO_GLYPH_DOT_X = '28';
 const LOGO_GLYPH_DOT_Y = '12';
 const LOGO_GLYPH_DOT_SIZE = '8';
 const LOGO_GLYPH_DOT_RX = '1.25';
-const RAIL_MEDIA = '(min-width: 600px)';
-const SPLIT_MEDIA = '(min-width: 900px)';
 
 const STATUS_TONE: Readonly<Record<InstanceStatus, BadgeTone>> = {
   Connected: 'ok',
@@ -111,33 +93,6 @@ const STATUS_TONE: Readonly<Record<InstanceStatus, BadgeTone>> = {
   'Update needed': 'warn',
   'Identity changed': 'danger',
 };
-
-const TASK_STATUS_LABEL: Readonly<Record<DemoTaskStatus, string>> = {
-  todo: 'To do',
-  in_progress: 'In progress',
-  in_review: 'In review',
-  done: 'Done',
-};
-
-const TASK_STATUS_TONE: Readonly<Record<DemoTaskStatus, BadgeTone>> = {
-  todo: 'neutral',
-  in_progress: 'accent',
-  in_review: 'info',
-  done: 'ok',
-};
-
-const TASK_STATUS_OPTIONS: readonly SelectOption[] = [
-  { value: 'todo', label: 'To do' },
-  { value: 'in_progress', label: 'In progress' },
-  { value: 'in_review', label: 'In review' },
-  { value: 'done', label: 'Done' },
-];
-
-const TASK_PRIORITY_OPTIONS: readonly SelectOption[] = [
-  { value: '1', label: 'P1' },
-  { value: '2', label: 'P2' },
-  { value: '3', label: 'P3' },
-];
 
 const SCHEME_OPTIONS: readonly SelectOption[] = [
   { value: 'system', label: 'System default' },
@@ -152,12 +107,6 @@ function buildThemePresetOptions(): readonly SelectOption[] {
 }
 
 const SWATCH_HUES = ['accent', 'info', 'ok', 'warn', 'literal', 'syntax', 'danger'] as const;
-
-type TaskFilter = 'all' | DemoTaskStatus;
-
-type ThreadFeedItem =
-  | { readonly kind: 'message'; readonly id: string; readonly msg: DemoMessage }
-  | { readonly kind: 'divider'; readonly id: string; readonly count: number };
 
 interface BreadcrumbItem {
   readonly label: string;
@@ -524,26 +473,9 @@ function shortVersion(v: string): string {
   return v.length > 10 ? v.slice(0, 8) : v;
 }
 
-function replyLabel(count: number): string {
-  return count === 1 ? '1 reply' : `${count} replies`;
-}
-
-function statusPillTone(label: string): BadgeTone {
-  if (label.startsWith('Done')) return 'ok';
-  if (label.startsWith('In review')) return 'info';
-  return 'accent';
-}
-
-function agentRoleTone(role: string): BadgeTone {
-  const rk = role.toLowerCase();
-  if (rk.includes('lead')) return 'accent';
-  if (rk.includes('review') || rk.includes('audit')) return 'info';
-  return 'neutral';
-}
-
 function hasStoredThemePreset(): boolean {
   try {
-    return globalThis.localStorage?.getItem(THEME_STORAGE_KEY) !== null;
+    return (getWebStorage('local')?.getItem(THEME_STORAGE_KEY) ?? null) !== null;
   } catch {
     return false;
   }
@@ -557,9 +489,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   const now = opts.now ?? Date.now;
   const ac = new AbortController();
   opts.signal?.addEventListener('abort', () => ac.abort(), { once: true });
-
-  // Keep <imp-omnibox> drafts and frecency strictly in memory (zero Tier 1/2/3 localStorage I/O).
-  setOmniboxPersistenceHost({ persist: false });
 
   root.classList.add('imp-za');
   const shell = doc.createElement('imp-shell');
@@ -588,16 +517,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   let prevView: ZoneAView | null = null;
   let suppressRender = false;
   let showQrPaste = false;
-  let showTaskFilter = false;
-  let demoTaskFilter: TaskFilter = 'all';
-  let demoSelectedTaskId: string | null = null;
-  let demoSelectedAgentId: string | null = null;
-  const demoDrafts = new Map<string, string>();
-
-  const railMq = win?.matchMedia?.(RAIL_MEDIA) ?? null;
-  const splitMq = win?.matchMedia?.(SPLIT_MEDIA) ?? null;
-  const isRailMode = (): boolean => (railMq ? railMq.matches : (win?.innerWidth ?? 0) >= 600);
-  const isSplitMode = (): boolean => (splitMq ? splitMq.matches : (win?.innerWidth ?? 0) >= 900);
 
   function syncThemeColorMeta(schemePref?: ThemePref): void {
     const scheme = schemePref ?? appliedScheme ?? controller.state.registry.prefs.theme;
@@ -618,15 +537,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     // Tier 2 InstanceRegistry.prefs.theme is the single source of truth for color scheme.
     setTheme({ scheme: pref }, { persist: false });
     syncThemeColorMeta(pref);
-  }
-
-  function clearDemoLocalState(): void {
-    showTaskFilter = false;
-    demoTaskFilter = 'all';
-    demoSelectedTaskId = null;
-    demoSelectedAgentId = null;
-    demoDrafts.clear();
-    clearOmniboxPersistence();
   }
 
   function mutateDraftQuietly(fn: () => void): void {
@@ -784,115 +694,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     menu.addEventListener('imp-close', () => menu.remove());
     overlayHost.appendChild(menu);
     menu.show(anchor);
-  }
-
-  function openNewTaskDialog(): void {
-    closeOverlays();
-    const dlg = doc.createElement('imp-dialog') as ImpDialog;
-    dlg.setAttribute('size', 'sm');
-    dlg.setAttribute('title', 'New demo task');
-    dlg.setAttribute('description', 'Stored only in memory for this offline demo session.');
-    let titleDraft = '';
-    let prioDraft: DemoTaskPriority = 2;
-    const close = (): void => {
-      dlg.open = false;
-      dlg.remove();
-    };
-    const submit = (): void => {
-      const clean = titleDraft.trim();
-      if (!clean) {
-        titleField.setAttribute('error', 'Enter a task title.');
-        return;
-      }
-      close();
-      void controller.createDemoTask(clean, prioDraft);
-    };
-    const titleInp = input(doc, {
-      value: '',
-      placeholder: 'Add a demo task…',
-      maxlength: 160,
-      testId: 'demo-task-input',
-      onInput: (v) => {
-        titleDraft = v;
-        if (v.trim()) titleField.removeAttribute('error');
-      },
-      onEnter: submit,
-    });
-    const titleField = field(doc, 'Title', titleInp, { required: true });
-    const prioSel = selectControl(doc, {
-      options: TASK_PRIORITY_OPTIONS,
-      value: String(prioDraft),
-      ariaLabel: 'Task priority',
-      testId: 'demo-task-priority',
-      onChange: (v) => {
-        prioDraft = v === '1' ? 1 : v === '3' ? 3 : 2;
-      },
-    });
-    const body = el(doc, 'div', 'imp-za-dialog-body');
-    body.append(titleField, field(doc, 'Priority', prioSel));
-    const actions = el(doc, 'div', 'imp-za-dialog-actions');
-    actions.dataset['slot'] = 'actions';
-    actions.append(
-      button(doc, 'Cancel', close, { variant: 'ghost' }),
-      button(doc, 'Add task', submit, { variant: 'primary', leadingIcon: 'plus', testId: 'demo-add-task-btn' }),
-    );
-    dlg.append(body, actions);
-    dlg.addEventListener('imp-close', () => dlg.remove());
-    overlayHost.appendChild(dlg);
-    dlg.open = true;
-  }
-
-  function resetDemo(): void {
-    closeOverlays();
-    clearDemoLocalState();
-    void controller.resetDemo();
-  }
-
-  function exitDemo(): void {
-    closeOverlays();
-    clearDemoLocalState();
-    controller.exitDemo();
-  }
-
-  function openChannelsDrawer(snapshot: DemoSnapshot, activeChannel: string): void {
-    closeOverlays();
-    const drawer = doc.createElement('imp-drawer') as ImpDrawer;
-    drawer.side = 'start';
-    drawer.setAttribute('size', 'sm');
-    drawer.setAttribute('title', 'Channels');
-    drawer.dataset['testid'] = 'demo-channels-drawer';
-
-    const list = el(doc, 'div', 'imp-za-drawer-list');
-    for (const ch of snapshot.channels) {
-      const row = doc.createElement('imp-row') as ImpRow;
-      row.title = `#${ch.name}`;
-      row.subtitle = ch.topic;
-      row.interactive = true;
-      row.selected = ch.name === activeChannel;
-      row.dataset['testid'] = `demo-channel-${ch.name}`;
-      const count = snapshot.messages.filter((m) => m.channel === ch.name && m.threadId === null).length;
-      const trail = el(doc, 'span', 'imp-za-tabular', String(count));
-      trail.dataset['slot'] = 'trailing';
-      row.appendChild(trail);
-      row.addEventListener('imp-action', () => {
-        drawer.open = false;
-        drawer.remove();
-        if (controller.state.demo?.tab !== 'channels') controller.setDemoTab('channels');
-        controller.setDemoChannel(ch.name);
-      });
-      list.appendChild(row);
-    }
-
-    const footer = el(doc, 'div', 'imp-za-drawer-footer');
-    footer.dataset['slot'] = 'footer';
-    footer.append(
-      button(doc, 'Reset Demo', resetDemo, { variant: 'ghost', leadingIcon: 'refresh-cw' }),
-      button(doc, 'Exit to Servers', exitDemo, { variant: 'outline', leadingIcon: 'arrow-left' }),
-    );
-    drawer.append(list, footer);
-    drawer.addEventListener('imp-close', () => drawer.remove());
-    overlayHost.appendChild(drawer);
-    drawer.show();
   }
 
   function renderTopbar(crumbs: readonly BreadcrumbItem[], trailing: readonly HTMLElement[] = []): HTMLElement {
@@ -1779,6 +1580,111 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       settingRow('Device lock', 'app.biometric_lock', 'Prompt for biometrics before opening paired servers.', [bioSw], prefs.biometric_lock),
     );
 
+    const bundleCat = category(doc, 'Web UI & Demo Workspace');
+    bundleCat.appendChild(
+      sectionHead(
+        doc,
+        'Live UI updates & demo Store',
+        'Verified Impromptu Web UI asset bundles with instant fallback to the app-bundled UI, plus the sample SQLite Store.',
+      ),
+    );
+    const uiStatus = state.uiBundle;
+    const isHot = uiStatus?.activeSource === 'hot_reload';
+    const sourceBadge = badge(
+      doc,
+      isHot ? 'Live update' : 'Bundled',
+      isHot ? 'accent' : 'neutral',
+      { dot: true, size: 'sm' },
+    );
+    sourceBadge.dataset['testid'] = 'settings-ui-bundle-source';
+    const versionText = el(
+      doc,
+      'span',
+      'imp-za-tabular',
+      uiStatus
+        ? isHot
+          ? `${uiStatus.activeVersion} (bundled ${uiStatus.bundledVersion})`
+          : uiStatus.bundledVersion
+        : 'bundled',
+    );
+    versionText.dataset['testid'] = 'settings-ui-bundle-version';
+
+    const bundleActions = el(doc, 'div', 'imp-za-btn-row');
+    bundleActions.append(
+      button(
+        doc,
+        state.uiBundleBusy ? 'Checking…' : 'Check for UI update',
+        () => void controller.checkUiBundle(),
+        {
+          variant: 'outline',
+          leadingIcon: 'refresh-cw',
+          disabled: state.uiBundleBusy || Boolean(uiStatus?.pinnedToBundled),
+          testId: 'settings-ui-bundle-check',
+        },
+      ),
+      button(
+        doc,
+        'Reset cached UI',
+        () => void controller.resetUiBundle(),
+        {
+          variant: 'ghost',
+          disabled: state.uiBundleBusy || !isHot,
+          testId: 'settings-ui-bundle-reset',
+        },
+      ),
+    );
+
+    const pinSw = doc.createElement('imp-switch') as ImpSwitch;
+    pinSw.checked = uiStatus?.pinnedToBundled ?? false;
+    pinSw.disabled = state.uiBundleBusy;
+    pinSw.dataset['testid'] = 'settings-ui-bundle-pin';
+    pinSw.appendChild(doc.createTextNode('Pin to app-bundled UI'));
+    pinSw.addEventListener('imp-change', (ev) => {
+      const checked = (ev as CustomEvent<SwitchChangeDetail>).detail?.checked ?? pinSw.checked;
+      void controller.setUiBundlePinned(checked);
+    });
+
+    const demoActions = el(doc, 'div', 'imp-za-btn-row');
+    demoActions.append(
+      button(doc, 'Open Demo', () => void controller.enterDemo(), {
+        variant: 'outline',
+        disabled: state.demoSession.busy,
+        testId: 'settings-open-demo',
+      }),
+      button(doc, 'Reset Demo Store', () => void controller.resetDemo(), {
+        variant: 'ghost',
+        leadingIcon: 'refresh-cw',
+        disabled: state.demoSession.busy,
+        testId: 'settings-reset-demo',
+      }),
+    );
+
+    bundleCat.append(
+      settingRow(
+        'Active UI bundle',
+        'ui.bundle',
+        uiStatus?.lastError
+          ? `Last check kept current UI: ${uiStatus.lastError}`
+          : 'Auto-synced with every app update; SHA-256 verified before activation.',
+        [sourceBadge, versionText, bundleActions],
+        isHot,
+      ),
+      settingRow(
+        'Pin bundled UI',
+        'ui.bundle.pin_bundled',
+        'Disable live UI hot-reloads and always serve the version shipped in the app binary.',
+        [pinSw],
+        Boolean(uiStatus?.pinnedToBundled),
+      ),
+      settingRow(
+        'Sample workspace',
+        'demo.store',
+        'Opens the full Impromptu Web UI backed by the local seeded demo.sqlite Store.',
+        [demoActions],
+        false,
+      ),
+    );
+
     const aboutCat = category(doc, 'About', 'info');
     const dl = el(doc, 'dl', 'imp-za-kv');
     dl.append(
@@ -1797,677 +1703,18 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     );
     aboutCat.append(dl, reportRow);
 
+    const noticeEl = renderNotice(state);
     return {
       topbar,
-      main: [scrollPane(doc, 'zone-a.settings', 'Settings', [appCat, aboutCat], false)],
-    };
-  }
-
-  function renderDemoMessage(msg: DemoMessage, allowReply: boolean): HTMLElement {
-    const wrap = el(doc, 'div', 'imp-za-entry');
-    wrap.dataset['messageId'] = msg.id;
-    const im = doc.createElement('imp-message') as ImpMessage;
-    im.author = msg.author;
-    if (msg.authorKind === 'agent') im.authorBadge = 'Agent';
-    im.timestamp = msg.createdAt;
-    im.body = msg.text;
-
-    if (allowReply) {
-      const actions = el(doc, 'div', 'imp-za-entry-actions');
-      actions.dataset['slot'] = 'actions';
-      const replyBtn = el(
-        doc,
-        'button',
-        'imp-za-entry-reply',
-        msg.replyCount > 0 ? replyLabel(msg.replyCount) : 'Reply',
-      );
-      replyBtn.type = 'button';
-      replyBtn.dataset['hasReplies'] = msg.replyCount > 0 ? 'true' : 'false';
-      replyBtn.dataset['testid'] = `demo-open-thread-${msg.id}`;
-      replyBtn.setAttribute(
-        'aria-label',
-        msg.replyCount > 0 ? `Open thread (${replyLabel(msg.replyCount)})` : `Reply to ${msg.author}`,
-      );
-      replyBtn.addEventListener('click', () => controller.setDemoThread(msg.id));
-      actions.appendChild(replyBtn);
-      im.appendChild(actions);
-    }
-
-    if (msg.statusLabel) {
-      const att = el(doc, 'div');
-      att.dataset['slot'] = 'attachments';
-      att.appendChild(
-        badge(doc, msg.statusLabel, statusPillTone(msg.statusLabel), {
-          dot: true,
-          size: 'sm',
-          className: 'imp-za-status-pill',
-          truncate: true,
-        }),
-      );
-      im.appendChild(att);
-    }
-
-    wrap.appendChild(im);
-    return wrap;
-  }
-
-  function renderDemoMenuControl(): [HTMLElement, HTMLElement] {
-    const trigger = el(doc, 'button', 'imp-za-demo-trigger');
-    trigger.type = 'button';
-    trigger.dataset['testid'] = 'demo-menu-btn';
-    trigger.setAttribute('aria-label', 'Demo workspace menu');
-    trigger.setAttribute('aria-haspopup', 'dialog');
-    trigger.append(
-      badge(doc, 'Demo', 'info', { dot: true, size: 'sm' }),
-      icon(doc, 'chevron-down', 'sm'),
-    );
-
-    const pop = doc.createElement('imp-popover') as ImpPopover;
-    pop.className = 'imp-za-demo-popover';
-    pop.placement = 'bottom-end';
-    pop.anchor = trigger;
-    pop.dataset['testid'] = 'demo-menu-popover';
-
-    const body = el(doc, 'div', 'imp-za-demo-pop-body');
-    body.append(
-      el(doc, 'p', 'imp-za-demo-pop-title', 'Offline demo · In-memory'),
-      el(
-        doc,
-        'p',
-        'imp-za-demo-pop-desc',
-        'Sample channels, tasks, and agents run locally with zero network calls or saved data.',
-      ),
-    );
-    const actions = el(doc, 'div', 'imp-za-demo-pop-actions');
-    actions.append(
-      button(doc, 'Reset Demo', () => {
-        pop.hide();
-        resetDemo();
-      }, { variant: 'ghost', leadingIcon: 'refresh-cw', testId: 'reset-demo-btn' }),
-      button(doc, 'Exit to Servers', () => {
-        pop.hide();
-        exitDemo();
-      }, { variant: 'outline', leadingIcon: 'arrow-left', testId: 'exit-demo-btn' }),
-    );
-    body.appendChild(actions);
-    pop.appendChild(body);
-    return [trigger, pop];
-  }
-
-  function buildDemoProviders(snapshot: DemoSnapshot, activeChannel: string): readonly OmniboxProvider[] {
-    return [
-      {
-        id: 'demo.mentions',
-        triggers: ['@'],
-        query: (): readonly OmniboxItem[] =>
-          snapshot.agents.map((a) => ({
-            id: `agent:${a.id}`,
-            label: `@${a.name}`,
-            description: a.summary,
-            badge: a.role,
-            category: 'Agents',
-            insertText: `@${a.name} `,
-          })),
-      },
-      {
-        id: 'demo.commands',
-        triggers: ['/'],
-        query: (): readonly OmniboxItem[] => [
-          { id: 'cmd:task', label: 'New task', description: 'Create an offline demo task', category: 'Demo', onSelect: () => openNewTaskDialog() },
-          { id: 'cmd:channels', label: 'Switch channel', description: 'Open the channels drawer', category: 'Demo', onSelect: () => openChannelsDrawer(snapshot, activeChannel) },
-          { id: 'cmd:chat', label: 'Go to Chat', category: 'Navigate', onSelect: () => controller.setDemoTab('channels') },
-          { id: 'cmd:tasks', label: 'Go to Tasks', category: 'Navigate', onSelect: () => controller.setDemoTab('tasks') },
-          { id: 'cmd:agents', label: 'Go to Agents', category: 'Navigate', onSelect: () => controller.setDemoTab('agents') },
-          { id: 'cmd:reset', label: 'Reset Demo', description: 'Restore initial sample data', category: 'Demo', onSelect: resetDemo },
-          { id: 'cmd:exit', label: 'Exit to Servers', description: 'Leave the offline demo', category: 'Demo', onSelect: exitDemo },
-        ],
-      },
-      {
-        id: 'demo.jump',
-        triggers: ['?'],
-        query: (): readonly OmniboxItem[] => [
-          ...snapshot.channels.map((c) => ({
-            id: `ch:${c.name}`,
-            label: `#${c.name}`,
-            description: c.topic,
-            category: 'Channels',
-            onSelect: () => {
-              controller.setDemoTab('channels');
-              controller.setDemoChannel(c.name);
-            },
-          })),
-          ...snapshot.tasks.map((t) => ({
-            id: `task:${t.id}`,
-            label: t.title,
-            description: t.summary,
-            badge: TASK_STATUS_LABEL[t.status],
-            category: 'Tasks',
-            onSelect: () => {
-              demoSelectedTaskId = t.id;
-              controller.setDemoTab('tasks');
-            },
-          })),
-          ...snapshot.agents.map((a) => ({
-            id: `jump-agent:${a.id}`,
-            label: `@${a.name}`,
-            description: a.lastNote ?? a.summary,
-            badge: a.role,
-            category: 'Agents',
-            onSelect: () => {
-              demoSelectedAgentId = a.id;
-              controller.setDemoTab('agents');
-            },
-          })),
-        ],
-      },
-    ];
-  }
-
-  function renderSplitHeader(title: string, count: string | null, onClose: () => void, closeLabel: string): HTMLElement {
-    const head = el(doc, 'div', 'imp-za-split-header');
-    const left = el(doc, 'div', 'imp-za-split-title');
-    left.appendChild(el(doc, 'span', undefined, title));
-    if (count) left.appendChild(el(doc, 'span', 'imp-za-split-count', count));
-    head.append(left, iconBtn(doc, 'x', closeLabel, onClose));
-    return head;
-  }
-
-  function renderDemoTaskDetail(task: DemoTask, split: boolean): ImpPane {
-    const pane = makePane(doc, 'zone-a.demo.task-detail', task.title, split ? 'imp-za-pane imp-za-pane-split' : 'imp-za-pane');
-    if (split) {
-      pane.appendChild(
-        renderSplitHeader(task.id, TASK_STATUS_LABEL[task.status], () => {
-          demoSelectedTaskId = null;
-          render(controller.state);
-        }, 'Close task detail'),
-      );
-    }
-    const scroller = el(doc, 'div', 'imp-za-scroll');
-    const body = el(doc, 'div', 'imp-za-detail-body');
-    body.dataset['testid'] = 'demo-task-detail';
-
-    const badges = el(doc, 'div', 'imp-za-badges');
-    badges.append(
-      badge(doc, TASK_STATUS_LABEL[task.status], TASK_STATUS_TONE[task.status], { size: 'sm' }),
-      badge(doc, `P${task.priority}`, task.priority === 1 ? 'warn' : 'neutral', { variant: 'outline', size: 'sm' }),
-      el(doc, 'span', 'imp-za-task-channel', task.channel),
-      badge(doc, `@${task.assignee}`, 'info', { variant: 'outline', size: 'sm' }),
-    );
-    const stSel = selectControl(doc, {
-      options: TASK_STATUS_OPTIONS,
-      value: task.status,
-      ariaLabel: `Status for ${task.title}`,
-      testId: `demo-task-status-${task.id}`,
-      onChange: (v) => void controller.setDemoTaskStatus(task.id, v as DemoTaskStatus),
-    });
-    const dl = el(doc, 'dl', 'imp-za-kv');
-    dl.append(
-      ...kvRow(doc, 'Task ID', task.id, true),
-      ...kvRow(doc, 'Channel', `#${task.channel}`, true),
-      ...kvRow(doc, 'Assignee', `@${task.assignee}`, true),
-      ...kvRow(doc, 'Priority', `P${task.priority}`, true),
-      ...kvRow(doc, 'Updated', formatRelativeTime(task.updatedAt, { now: now() })),
-    );
-    body.append(
-      sectionHead(doc, task.title, null),
-      badges,
-      el(doc, 'p', 'imp-za-detail-prose', task.summary),
-      field(doc, 'Status', stSel),
-      dl,
-    );
-    scroller.appendChild(body);
-    pane.appendChild(scroller);
-    return pane;
-  }
-
-  function renderDemoAgentDetail(agent: DemoAgent, snapshot: DemoSnapshot, split: boolean): ImpPane {
-    const pane = makePane(doc, 'zone-a.demo.agent-detail', `@${agent.name}`, split ? 'imp-za-pane imp-za-pane-split' : 'imp-za-pane');
-    if (split) {
-      pane.appendChild(
-        renderSplitHeader(`@${agent.name}`, agent.role, () => {
-          demoSelectedAgentId = null;
-          render(controller.state);
-        }, 'Close agent detail'),
-      );
-    }
-    const scroller = el(doc, 'div', 'imp-za-scroll');
-    const body = el(doc, 'div', 'imp-za-detail-body');
-    body.dataset['testid'] = 'demo-agent-detail';
-
-    const head = el(doc, 'div', 'imp-za-agent-detail-head');
-    const titles = el(doc, 'div', 'imp-za-setting-info');
-    const titleLine = el(doc, 'div', 'imp-za-badges');
-    titleLine.append(
-      el(doc, 'h1', 'imp-za-sec-title', `@${agent.name}`),
-      badge(doc, agent.role, agentRoleTone(agent.role), { size: 'sm', className: 'imp-za-agent-role' }),
-      badge(doc, agent.status === 'active' ? 'Active' : 'Idle', agent.status === 'active' ? 'ok' : 'neutral', {
-        dot: true,
-        size: 'sm',
-      }),
-    );
-    titles.append(titleLine, el(doc, 'span', 'imp-za-setting-key', agent.model));
-    head.append(avatar(doc, agent.name, 'md'), titles);
-
-    const noteSec = el(doc, 'section', 'imp-za-tasks-section');
-    noteSec.appendChild(el(doc, 'h2', 'imp-za-tasks-label', 'Latest note'));
-    const noteEl = el(
-      doc,
-      'p',
-      'imp-za-agent-note',
-      agent.lastNote ?? `No steering notes yet. Use the prompt below to steer @${agent.name}.`,
-    );
-    noteEl.dataset['testid'] = 'demo-agent-note';
-    noteSec.appendChild(noteEl);
-
-    const assigned = snapshot.tasks.filter((t) => t.assignee === agent.name);
-    const taskSec = el(doc, 'section', 'imp-za-tasks-section');
-    taskSec.appendChild(el(doc, 'h2', 'imp-za-tasks-label', `Assigned tasks (${assigned.length})`));
-    const taskList = el(doc, 'div', 'imp-za-drawer-list');
-    for (const t of assigned) {
-      const row = doc.createElement('imp-row') as ImpRow;
-      row.title = t.title;
-      row.subtitle = `${t.id} · #${t.channel}`;
-      row.interactive = true;
-      const b = badge(doc, TASK_STATUS_LABEL[t.status], TASK_STATUS_TONE[t.status], { size: 'sm' });
-      b.dataset['slot'] = 'trailing';
-      row.appendChild(b);
-      row.addEventListener('imp-action', () => {
-        demoSelectedTaskId = t.id;
-        controller.setDemoTab('tasks');
-      });
-      taskList.appendChild(row);
-    }
-    taskSec.appendChild(taskList);
-
-    body.append(head, el(doc, 'p', 'imp-za-detail-prose', agent.summary), noteSec, taskSec);
-    scroller.appendChild(body);
-    pane.appendChild(scroller);
-    return pane;
-  }
-
-  function renderDemo(state: ZoneAState): ViewFrame {
-    const demo = state.demo;
-    if (!demo) {
-      return { topbar: renderTopbar([{ label: 'Demo' }]), main: [] };
-    }
-    const { snapshot } = demo;
-    const rail = isRailMode();
-    const split = isSplitMode();
-    const [demoTrigger, demoPopover] = renderDemoMenuControl();
-
-    const selectedTask = demoSelectedTaskId
-      ? snapshot.tasks.find((t) => t.id === demoSelectedTaskId) ?? null
-      : null;
-    const selectedAgent = demoSelectedAgentId
-      ? snapshot.agents.find((a) => a.id === demoSelectedAgentId) ?? null
-      : null;
-
-    let crumbs: BreadcrumbItem[];
-    const trailing: HTMLElement[] = [];
-    const mainPanes: HTMLElement[] = [];
-    let onBack: (() => void) | null = null;
-    let draftKey = `ch:${demo.activeChannel}`;
-    let placeholder = 'Message · ? · / · @';
-    let onSubmit: (text: string) => void = (text) => void controller.postDemoMessage(text);
-
-    if (demo.tab === 'channels') {
-      const rootMsg = demo.activeThreadId
-        ? snapshot.messages.find((m) => m.id === demo.activeThreadId) ?? null
-        : null;
-      const replies = rootMsg
-        ? snapshot.messages.filter((m) => m.threadId === rootMsg.id)
-        : [];
-
-      if (rootMsg) {
-        onBack = () => controller.setDemoThread(null);
-        draftKey = `th:${rootMsg.id}`;
-        placeholder = 'Reply · ? · / · @';
-        crumbs = [
-          {
-            label: 'Chat',
-            ariaLabel: 'Switch channel',
-            testId: 'demo-channels-btn',
-            onPress: () => openChannelsDrawer(snapshot, demo.activeChannel),
-          },
-          {
-            label: demo.activeChannel,
-            testId: 'demo-thread-back',
-            onPress: () => controller.setDemoThread(null),
-          },
-          { label: 'Thread' },
-        ];
-      } else {
-        crumbs = [
-          { label: 'Chat' },
-          {
-            label: demo.activeChannel,
-            chevron: true,
-            ariaLabel: `Channel ${demo.activeChannel}, switch channel`,
-            testId: 'demo-channels-btn',
-            onPress: () => openChannelsDrawer(snapshot, demo.activeChannel),
-          },
-        ];
-      }
-
-      if (!rootMsg || split) {
-        const feedPane = makePane(doc, 'zone-a.demo.feed', `#${demo.activeChannel} messages`);
-        const feed = doc.createElement('imp-feed') as ImpFeed<DemoMessage>;
-        feed.className = 'imp-za-feed';
-        feed.setAttribute('pin', 'bottom');
-        feed.dataset['testid'] = 'demo-messages';
-        feed.itemKey = (m) => m.id;
-        feed.renderItem = (m) => renderDemoMessage(m, true);
-        feed.items = snapshot.messages.filter((m) => m.channel === demo.activeChannel && m.threadId === null);
-        feedPane.appendChild(feed);
-        mainPanes.push(feedPane);
-      }
-
-      if (rootMsg) {
-        const threadPane = makePane(
+      main: [
+        scrollPane(
           doc,
-          'zone-a.demo.thread',
-          'Thread',
-          split ? 'imp-za-pane imp-za-pane-split' : 'imp-za-pane',
-        );
-        if (split) {
-          threadPane.appendChild(
-            renderSplitHeader('Thread', replyLabel(replies.length), () => controller.setDemoThread(null), 'Close thread'),
-          );
-        }
-        const tFeed = doc.createElement('imp-feed') as ImpFeed<ThreadFeedItem>;
-        tFeed.className = 'imp-za-feed';
-        tFeed.setAttribute('pin', 'bottom');
-        tFeed.dataset['testid'] = 'demo-thread';
-        tFeed.itemKey = (it) => it.id;
-        tFeed.renderItem = (it) =>
-          it.kind === 'divider'
-            ? el(doc, 'div', 'imp-za-replies-divider', replyLabel(it.count))
-            : renderDemoMessage(it.msg, false);
-        const items: ThreadFeedItem[] = [
-          { kind: 'message', id: rootMsg.id, msg: rootMsg },
-          { kind: 'divider', id: `div-${rootMsg.id}`, count: replies.length },
-          ...replies.map((msg): ThreadFeedItem => ({ kind: 'message', id: msg.id, msg })),
-        ];
-        tFeed.items = items;
-        threadPane.appendChild(tFeed);
-        mainPanes.push(threadPane);
-      }
-    } else if (demo.tab === 'tasks') {
-      draftKey = 'tasks:new';
-      placeholder = 'New task · ? · / · @';
-      onSubmit = (text) => void controller.createDemoTask(text, 2);
-
-      if (selectedTask) {
-        onBack = () => {
-          demoSelectedTaskId = null;
-          render(controller.state);
-        };
-        crumbs = [
-          { label: 'Tasks', testId: 'demo-task-back', onPress: onBack },
-          { label: selectedTask.id },
-        ];
-      } else {
-        crumbs = [{ label: 'Tasks' }];
-      }
-
-      if (!selectedTask || split) {
-        trailing.push(
-          iconBtn(
-            doc,
-            'filter',
-            'Filter tasks',
-            () => {
-              showTaskFilter = !showTaskFilter;
-              render(controller.state);
-            },
-            { testId: 'demo-task-filter-btn', pressed: showTaskFilter || demoTaskFilter !== 'all' },
-          ),
-        );
-      }
-      trailing.push(iconBtn(doc, 'plus', 'New task', openNewTaskDialog, { testId: 'demo-new-task-btn' }));
-
-      if (!selectedTask || split) {
-        const pane = makePane(doc, 'zone-a.demo.tasks', 'Tasks');
-        if (showTaskFilter) {
-          const bar = el(doc, 'div', 'imp-za-filter-bar');
-          bar.dataset['testid'] = 'demo-task-filters';
-          const filters: readonly { readonly id: TaskFilter; readonly label: string }[] = [
-            { id: 'all', label: 'All' },
-            { id: 'in_progress', label: 'In progress' },
-            { id: 'in_review', label: 'In review' },
-            { id: 'todo', label: 'To do' },
-            { id: 'done', label: 'Done' },
-          ];
-          for (const f of filters) {
-            const chip = doc.createElement('imp-chip') as ImpChip;
-            chip.value = f.id;
-            chip.selected = demoTaskFilter === f.id;
-            chip.dataset['testid'] = `demo-filter-${f.id}`;
-            chip.textContent = f.label;
-            chip.addEventListener('imp-change', () => {
-              demoTaskFilter = demoTaskFilter === f.id && f.id !== 'all' ? 'all' : f.id;
-              render(controller.state);
-            });
-            bar.appendChild(chip);
-          }
-          pane.appendChild(bar);
-        }
-
-        const filtered = demoTaskFilter === 'all'
-          ? snapshot.tasks
-          : snapshot.tasks.filter((t) => t.status === demoTaskFilter);
-        const live = filtered.filter((t) => t.status !== 'done');
-        const done = filtered.filter((t) => t.status === 'done');
-
-        const scroller = el(doc, 'div', 'imp-za-scroll');
-        const body = el(doc, 'div', 'imp-za-body');
-        body.dataset['testid'] = 'demo-tasks';
-
-        const makeSection = (heading: string, items: readonly DemoTask[]): HTMLElement => {
-          const sec = el(doc, 'section', 'imp-za-tasks-section');
-          sec.appendChild(el(doc, 'h2', 'imp-za-tasks-label', `${heading} (${items.length})`));
-          for (const task of items) {
-            const item = el(doc, 'button', 'imp-za-task-item');
-            item.type = 'button';
-            item.dataset['testid'] = `demo-task-${task.id}`;
-            if (selectedTask?.id === task.id) item.dataset['selected'] = 'true';
-            const meta = el(doc, 'span', 'imp-za-badges');
-            meta.append(
-              badge(doc, TASK_STATUS_LABEL[task.status], TASK_STATUS_TONE[task.status], { size: 'sm' }),
-              badge(doc, `P${task.priority}`, task.priority === 1 ? 'warn' : 'neutral', { variant: 'outline', size: 'sm' }),
-              el(doc, 'span', 'imp-za-task-channel', task.channel),
-              badge(doc, `@${task.assignee}`, 'info', { variant: 'outline', size: 'sm' }),
-            );
-            item.append(
-              el(doc, 'span', 'imp-za-task-title', task.title),
-              meta,
-              el(doc, 'span', 'imp-za-task-summary', task.summary),
-            );
-            item.addEventListener('click', () => {
-              demoSelectedTaskId = task.id;
-              render(controller.state);
-            });
-            sec.appendChild(item);
-          }
-          return sec;
-        };
-
-        if (filtered.length === 0) {
-          const empty = doc.createElement('imp-state-card') as ImpStateCard;
-          empty.setAttribute('kind', 'empty');
-          empty.setAttribute('title', 'No matching tasks');
-          empty.setAttribute('description', 'Clear the status filter or add a new demo task.');
-          body.appendChild(empty);
-        } else {
-          if (live.length > 0) body.appendChild(makeSection('Live', live));
-          if (done.length > 0) body.appendChild(makeSection('Done', done));
-        }
-        scroller.appendChild(body);
-        pane.appendChild(scroller);
-        mainPanes.push(pane);
-      }
-
-      if (selectedTask) {
-        mainPanes.push(renderDemoTaskDetail(selectedTask, split));
-      }
-    } else {
-      if (selectedAgent) {
-        onBack = () => {
-          demoSelectedAgentId = null;
-          render(controller.state);
-        };
-        draftKey = `ag:${selectedAgent.id}`;
-        placeholder = `Steer @${selectedAgent.name} · ? · / · @`;
-        onSubmit = (text) => void controller.steerDemoAgent(selectedAgent.id, text);
-        crumbs = [
-          { label: 'Agents', testId: 'demo-agent-back', onPress: onBack },
-          { label: `@${selectedAgent.name}` },
-        ];
-      } else {
-        crumbs = [{ label: 'Agents' }];
-        onSubmit = (text) => {
-          const m = /^@([a-z0-9_-]+)\s+(.+)$/is.exec(text);
-          const target = m ? snapshot.agents.find((a) => a.name.toLowerCase() === m[1]!.toLowerCase()) : undefined;
-          if (target && m?.[2]) {
-            void controller.steerDemoAgent(target.id, m[2]);
-            return;
-          }
-          controller.setDemoTab('channels');
-          void controller.postDemoMessage(text);
-        };
-      }
-
-      if (!selectedAgent || split) {
-        const pane = makePane(doc, 'zone-a.demo.agents', 'Agents');
-        const list = doc.createElement('imp-list') as ImpList<DemoAgent>;
-        list.className = 'imp-za-agents-list';
-        list.selection = 'none';
-        list.estimateSize = 60;
-        list.dataset['testid'] = 'demo-agents';
-        list.setAttribute('aria-label', 'Demo agents');
-        list.itemKey = (a) => a.id;
-        list.renderItem = (agent) => {
-          const row = doc.createElement('imp-row') as ImpRow;
-          row.className = 'imp-za-agent-row';
-          row.interactive = true;
-          row.selected = selectedAgent?.id === agent.id;
-          row.dataset['testid'] = `demo-agent-${agent.id}`;
-          const av = avatar(doc, agent.name, 'sm');
-          av.dataset['slot'] = 'leading';
-          const main = el(doc, 'div', 'imp-za-agent-main');
-          const attrs = el(doc, 'div', 'imp-za-agent-attrs');
-          attrs.append(
-            el(doc, 'span', 'imp-za-agent-id', `@${agent.name}`),
-            badge(doc, agent.role, agentRoleTone(agent.role), { size: 'sm', className: 'imp-za-agent-role' }),
-            el(doc, 'span', 'imp-za-agent-model', agent.model),
-          );
-          const work = el(doc, 'div', 'imp-za-agent-work');
-          const dot = el(doc, 'span', 'imp-za-agent-dot');
-          dot.dataset['status'] = agent.status;
-          dot.setAttribute('aria-hidden', 'true');
-          work.append(dot, el(doc, 'span', 'imp-za-agent-work-text', agent.lastNote ?? 'Idle'));
-          main.append(attrs, work);
-          row.append(av, main);
-          return row;
-        };
-        list.items = snapshot.agents;
-        list.addEventListener('imp-activate', (ev) => {
-          const item = (ev as CustomEvent<ListActivateDetail<DemoAgent>>).detail?.item;
-          if (item) {
-            demoSelectedAgentId = item.id;
-            render(controller.state);
-          }
-        });
-        pane.appendChild(list);
-        mainPanes.push(pane);
-      }
-
-      if (selectedAgent) {
-        mainPanes.push(renderDemoAgentDetail(selectedAgent, snapshot, split));
-      }
-    }
-
-    trailing.push(demoTrigger, demoPopover);
-    const topbar = renderTopbar(crumbs, trailing);
-
-    // Unified Workbench-style navigation (bottom grid < 600px, vertical start rail >= 600px).
-    const liveTaskCount = snapshot.tasks.filter((t) => t.status !== 'done').length;
-    const activeAgentCount = snapshot.agents.filter((a) => a.status === 'active').length;
-    const switchTab = (tab: DemoTab): void => {
-      if (tab === demo.tab) {
-        if (tab === 'channels' && demo.activeThreadId) controller.setDemoThread(null);
-        else if (tab === 'tasks' && demoSelectedTaskId) {
-          demoSelectedTaskId = null;
-          render(controller.state);
-        } else if (tab === 'agents' && demoSelectedAgentId) {
-          demoSelectedAgentId = null;
-          render(controller.state);
-        }
-        return;
-      }
-      controller.setDemoTab(tab);
-    };
-
-    const nav = el(doc, 'nav', 'imp-za-nav');
-    nav.setAttribute('aria-label', 'Demo navigation');
-    nav.dataset['orientation'] = rail ? 'vertical' : 'horizontal';
-    nav.dataset['testid'] = 'demo-nav';
-    if (!rail) nav.dataset['hideOnKb'] = '';
-    nav.append(
-      iconBtn(doc, 'arrow-left', 'Back', () => onBack?.(), {
-        disabled: onBack === null,
-        testId: 'demo-nav-back',
-      }),
-      iconBtn(doc, 'message-circle', 'Chat', () => switchTab('channels'), {
-        active: demo.tab === 'channels',
-        testId: 'demo-nav-channels',
-      }),
-      iconBtn(doc, 'check-square', 'Tasks', () => switchTab('tasks'), {
-        active: demo.tab === 'tasks',
-        count: liveTaskCount,
-        testId: 'demo-nav-tasks',
-      }),
-      iconBtn(doc, 'cat', 'Agents', () => switchTab('agents'), {
-        active: demo.tab === 'agents',
-        count: activeAgentCount,
-        testId: 'demo-nav-agents',
-      }),
-    );
-
-    const box = doc.createElement('imp-omnibox') as ImpOmnibox;
-    box.mode = 'dock';
-    box.placeholder = placeholder;
-    box.setAttribute('aria-label', placeholder);
-    box.dataset['testid'] = 'demo-omnibox';
-    box.providers = buildDemoProviders(snapshot, demo.activeChannel);
-    box.value = demoDrafts.get(draftKey) ?? '';
-    box.addEventListener('imp-input', (ev) => {
-      const val = (ev as CustomEvent<{ readonly value: string }>).detail?.value ?? box.value;
-      if (val) demoDrafts.set(draftKey, val);
-      else demoDrafts.delete(draftKey);
-    });
-    box.addEventListener('imp-action', (ev) => {
-      const detail = (ev as CustomEvent<{ readonly id: string; readonly value?: string }>).detail;
-      if (detail?.id !== 'submit') return;
-      const text = (detail.value ?? box.value).trim();
-      if (!text) return;
-      demoDrafts.delete(draftKey);
-      onSubmit(text);
-    });
-
-    const omniHost = el(doc, 'div', 'imp-za-omnibox-host');
-    omniHost.appendChild(box);
-
-    const bottombar = el(doc, 'div', 'imp-za-bottombar');
-    bottombar.dataset['navMode'] = rail ? 'rail' : 'bottom';
-    bottombar.appendChild(omniHost);
-    if (!rail) bottombar.appendChild(nav);
-
-    return {
-      topbar,
-      main: mainPanes,
-      rail: rail ? nav : null,
-      bottombar,
+          'zone-a.settings',
+          'Settings',
+          [...(noticeEl ? [noticeEl] : []), appCat, bundleCat, aboutCat],
+          false,
+        ),
+      ],
     };
   }
 
@@ -2519,15 +1766,14 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     if (suppressRender || ac.signal.aborted) return;
     if (prevView !== null && prevView !== state.view) {
       closeOverlays();
-      if (prevView === 'demo') clearDemoLocalState();
     }
     prevView = state.view;
     syncTheme(state.registry.prefs.theme);
     root.dataset['zoneAView'] = state.view;
-    if (state.view === 'demo' && state.demo) {
-      root.dataset['demoTab'] = state.demo.tab;
+    if (state.demoSession.active) {
+      root.dataset['demoActive'] = '1';
     } else {
-      delete root.dataset['demoTab'];
+      delete root.dataset['demoActive'];
     }
 
     let frame: ViewFrame;
@@ -2553,9 +1799,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       case 'settings':
         frame = renderSettings(state);
         break;
-      case 'demo':
-        frame = renderDemo(state);
-        break;
     }
 
     topbarSlot.replaceChildren(frame.topbar);
@@ -2576,11 +1819,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     }
   }
 
-  const onMediaChange = (): void => {
-    if (controller.state.view === 'demo') render(controller.state);
-  };
-  railMq?.addEventListener('change', onMediaChange, { signal: ac.signal });
-  splitMq?.addEventListener('change', onMediaChange, { signal: ac.signal });
   const unsubTheme = onThemeChange(() => syncThemeColorMeta());
 
   const unsub = controller.subscribe(render);
@@ -2590,8 +1828,6 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     unsub();
     unsubTheme();
     ac.abort();
-    clearOmniboxPersistence();
-    setOmniboxPersistenceHost({ persist: true });
     closeOverlays();
     root.replaceChildren();
   };

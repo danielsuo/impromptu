@@ -144,7 +144,7 @@ if [[ -n "${IMP_CMD}" ]]; then
   fi
   "${IMP_CMD}" plugin check "${PLUGIN_DIR}" --strict ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
   "${IMP_CMD}" plugin compat "${PLUGIN_DIR}" ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
-  if [[ -d "${PLUGIN_DIR}/ui/dist" ]]; then
+  if [[ -d "${PLUGIN_DIR}/ui/dist" ]] && grep -q '^\[\[widgets\]\]' "${PLUGIN_DIR}/plugin.toml"; then
     "${IMP_CMD}" ui check "${PLUGIN_DIR}" --strict
   fi
 elif [[ "${REQUIRE_IMP:-0}" == "1" ]]; then

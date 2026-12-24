@@ -2,7 +2,7 @@
 title: External App Host Contract
 status: landed
 summary: Typed boundaries for external hosts composing Impromptu cleanly.
-updated: 2026-12-22
+updated: 2026-12-23
 ---
 
 # Impromptu External App Host Contract
@@ -32,7 +32,7 @@ boundaries:
 | **Agent Execution** | `impromptu_turn::run_single_turn_prompt`, `imp run`, `imp emit`, `imp serve` | One bounded turn/session per call or persistent `keep_alive` actor; host owns durable workflow state. |
 | **Plugin & Tool Extensions** | `plugin.toml` + `core::rpc` v1 NDJSON (`[plugins].paths`) | Supervised child processes; default-deny `[capabilities]` and explicit table ACLs. |
 | **Shared State & HTTP+SSE** | `plugins/store/` SQLite WAL, `imp ui`, `/api/*`, `/api/events` | Host reads/commits `nodes`, `edges`, `events`, `windows`, `artifacts`, `blobs`; `Tape` stays separate for traces. |
-| **UI Extensions (Tiers 1–3)** | `[windows].paths`, `ViewSpec`, `ui_construct`, `/widget_frame`, `@imp/*` | Declarative Tier 1/2 surfaces require zero JS; Tier 3 iframes run under strict CSP (`default-src 'none'`). |
+| **UI Extensions (Tiers 1–3)** | `[windows].paths`, `ViewSpec`, `ui_construct`, `<imp-frame>` (`/api/frame`), `@imp/*` | Declarative Tier 1/2 surfaces require zero JS; Tier 3 iframes run under strict CSP (`default-src 'none'`). |
 
 <!-- mdformat on -->
 
@@ -135,7 +135,7 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
 --------------------------------------------------------------------------------
 
-## 5. Three-Tier UI Extension & `/widget_frame` Contract
+## 5. Three-Tier UI Extension & `<imp-frame>` Contract
 
 Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
 
@@ -151,16 +151,24 @@ Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
     `innerHTML`. Servers validate payloads via `surface_verify` before SSE
     broadcast (`ui/skills/ui-construct/SKILL.md`:
     `shell -> skeleton -> controls -> live`).
-3.  **Tier 3 — Sandboxed Plugin Widgets (`[[widgets]]` & `/widget_frame`)**:
-    -   `mode = "iframe"` renders inside `/widget_frame` (`ui/src/sse.rs`) under
-        strict CSP (`default-src 'none'`, `connect-src 'none'`,
-        `URL.createObjectURL` sealed after ESM mount), auto-injects
-        `tokens.css`, syncs theme updates (`widget.theme`), and exposes
-        `window.IMP_WIDGET` (`action`, `confirmOneWay`, `emit`, `store`,
-        `table`, `getState`, `setState`, `onTheme`, `onUpdate`).
-    -   `mode = "module"` loads TypeScript-compiled ES2022 modules (`dist/*.js`)
-        importing the 5-module `@imp/*` SDK
-        (`@imp/{tokens.css,components, motion,store,doors}` — see
+3.  **Tier 3 — Sandboxed Plugin Blocks (`[[ui.blocks]]` & `<imp-frame>`)**:
+    -   `imp.frame@1` (and legacy `[[widgets]]` adapted read-only as sandboxed
+        blocks; `specs/blocks.md` §7.1) renders inside `<imp-frame>` via
+        `POST /api/frame` -> single-use `GET /api/frame/{cap}`
+        (`ui/src/frame.rs`) under strict `blob:`-free CSP (`default-src 'none'`,
+        `connect-src 'none'`, `sandbox allow-scripts`, per-request nonce,
+        `frame-ancestors <origin>`, and zero `'unsafe-inline'` on the `imp`
+        profile), links versioned `theme.css`, serves cap-scoped CORS assets
+        (`/plugin-assets/<plugin>/<sha16>/<cap>/` and
+        `/user-assets/<sha16>/<cap>/`), syncs theme/state over a private
+        `MessageChannel` (`host.theme`, `host.sync`), and exposes frozen
+        `window.impFrame` (`ready`, `notifyReady`, `dispatch`, `state`, `open`,
+        `setSelection`, `registerTools`, `resize`, `escapeFocus`, `reportError`,
+        `onTheme`, `onSync`, `onParams`, `onAvailability`, `onMessage`;
+        `one-way` confirmation stays strictly host-mediated via `dispatch`).
+    -   `imp.module@1` (first-party `trust = "first-party"` plugins only) loads
+        TypeScript-compiled ES2022 modules (`ui/dist/*.js`) importing
+        `@imp/{theme,core,components}` (see
         `plugins/flywheel/skills/flywheel/references/ui-architecture.md`).
 
 --------------------------------------------------------------------------------

@@ -1,0 +1,41 @@
+@layer widgets {
+  .{{KEBAB}}-page {
+    min-inline-size: 0;
+    container-type: inline-size;
+    display: grid;
+    align-content: start;
+    gap: var(--imp-space-2);
+    padding: var(--imp-space-3);
+    background: var(--imp-surface-2);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-sans);
+  }
+
+  .{{KEBAB}}-page__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    padding-block-end: var(--imp-space-2);
+    border-block-end: var(--imp-border-width) solid var(--imp-border);
+  }
+
+  .{{KEBAB}}-page__title {
+    margin: 0;
+    font-size: 1rem;
+  }
+
+  .{{KEBAB}}-page__query {
+    padding-block: 0;
+    padding-inline: var(--imp-space-2);
+    border-radius: var(--imp-radius-sm);
+    background: var(--imp-accent-soft);
+    color: var(--imp-accent-text);
+    font-family: var(--imp-font-mono);
+  }
+
+  .{{KEBAB}}-page__body {
+    margin: 0;
+    color: var(--imp-fg-muted);
+  }
+}

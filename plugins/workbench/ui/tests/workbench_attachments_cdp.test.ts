@@ -185,6 +185,28 @@ interface StoredMockBlob {
   mime: string;
   data: Buffer;
   createdMs: number;
+  width?: number;
+  height?: number;
+  thumb320?: Buffer;
+  thumbMime?: string;
+}
+
+interface BlobReqLog {
+  method: string;
+  id: string;
+  w: string | null;
+  storeId: string | null;
+  status: number;
+  bytes: number;
+  ifNoneMatch: string | null;
+}
+
+function makePaddedPng(r: number, g: number, b: number, size: number, padBytes: number): Buffer {
+  const base = makeSolidPng(r, g, b, size);
+  const iendOffset = base.length - 12;
+  const pad = Buffer.alloc(padBytes + 4, 0x41);
+  pad.write('pad\0', 0, 'ascii');
+  return Buffer.concat([base.subarray(0, iendOffset), pngChunk('tEXt', pad), base.subarray(iendOffset)]);
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -252,7 +274,18 @@ ${wbCss}
     import { mountSpeech2Text } from '/repo/plugins/speech2text/ui/dist/index.js';
     const { mountWorkbench, createMemoryUrlDriver } = wbMod;
 
-    // Track object URLs to assert zero leaked blob: previews on close/cancel/remove/send/dispose.
+    const connParam = new URLSearchParams(location.search).get('conn');
+    if (connParam === 'saveData' || connParam === '2g' || connParam === 'slow-2g' || connParam === '4g') {
+      const fakeConn = connParam === 'saveData'
+        ? { saveData: true, effectiveType: '4g' }
+        : { saveData: false, effectiveType: connParam };
+      Object.defineProperty(navigator, 'connection', { configurable: true, get: () => fakeConn });
+    }
+    window.__setFakeConnection = (conn) => {
+      Object.defineProperty(navigator, 'connection', { configurable: true, get: () => conn });
+    };
+    window.__sentAttachments = [];
+    // Track object URLs to assert bounded warm LRU and zero leaked blob: previews on wipe/dispose.
     const liveObjectUrls = new Set();
     let createdObjectUrls = 0;
     const origCreate = URL.createObjectURL.bind(URL);
@@ -301,6 +334,84 @@ ${wbCss}
       url: createMemoryUrlDriver('/?view=quota'),
       connectEvents: true,
       loadPlugins: true,
+      initialPages: [
+        {
+          id: 'chat',
+          plugin: 'swarm',
+          title: 'Chat',
+          icon: 'message-circle',
+          nav: 'primary',
+          navOrder: 20,
+          defaultPriority: 10,
+          layout: 'split',
+          widget: 'swarm.feed',
+          detailWidget: 'swarm.thread',
+          detailParam: 'thread',
+          params: ['channel', 'thread', 'q', 'filter'],
+          scopeParam: 'channel',
+          filterParams: ['q', 'filter'],
+          unwindParams: ['thread'],
+          slash: 'chat',
+        },
+        {
+          id: 'agents',
+          plugin: 'swarm',
+          title: 'Agents',
+          icon: 'cat',
+          nav: 'primary',
+          navOrder: 40,
+          defaultPriority: 40,
+          widget: 'swarm.agents',
+          params: ['agent', 'human', 'focus', 'status', 'q'],
+          slash: 'agents',
+        },
+        {
+          id: 'quota',
+          plugin: 'models',
+          title: 'Quota',
+          icon: 'gauge',
+          nav: 'primary',
+          navOrder: 50,
+          defaultPriority: 50,
+          widget: 'models.quota',
+          params: ['tab', 'window', 'focus', 'q'],
+          slash: 'quota',
+        },
+      ],
+      initialPlugins: [
+        {
+          plugin: 'swarm',
+          composer: {
+            commandId: 'swarm.message.send',
+            targetPageId: 'chat',
+            detailParam: 'thread',
+            supportsAttachments: true,
+          },
+          commands: [
+            {
+              id: 'swarm.message.send',
+              title: 'Send message',
+              description: 'Send a message via durable outbox.',
+              category: 'Chat',
+              door: 'two-way',
+              capabilities: [],
+              expose: { omnibox: false },
+              run: async (args) => {
+                const body = typeof args['body'] === 'string' ? args['body'] : '';
+                const mentions = Array.isArray(args['mentions']) ? args['mentions'] : [];
+                const attachments = Array.isArray(args['attachments']) ? args['attachments'] : [];
+                const replyTo = typeof args['replyTo'] === 'string' ? args['replyTo'].trim() : '';
+                const target = replyTo
+                  ? Object.freeze({ kind: 'thread', threadId: replyTo, shortId: wbMod.formatThreadShortId(replyTo) })
+                  : Object.freeze({ kind: 'omni' });
+                if (!body.trim() && attachments.length === 0) return null;
+                window.__sentAttachments.push(attachments.map((a) => ({ ...a })));
+                return wbMod.enqueueReplySend(wb.state, { target, body, mentions, attachments });
+              },
+            },
+          ],
+        },
+      ],
     });
     const s2t = mountSpeech2Text(wb);
     window.__wb = wb;
@@ -329,6 +440,15 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
   let peakBlobUploads = 0;
   let remoteAttachmentCalls = 0;
   let recentRequests = 0;
+  let recent200s = 0;
+  let recent304s = 0;
+  let failNextRecentStatus = 0;
+  let activeStoreUid = 'cdp-store-1';
+  let holdVideoGets = false;
+  let activeVideoGets = 0;
+  let peakVideoGets = 0;
+  const heldVideoGets: Array<() => void> = [];
+  const blobRequests: BlobReqLog[] = [];
   const failBlobOnce = new Set<string>();
   const abortedBlobUploads: string[] = [];
   const uploadedBlobNames: string[] = [];
@@ -341,9 +461,15 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
   const sseClients = new Set<ServerResponse>();
   const pageErrors: string[] = [];
 
-  const seedBlob = (filename: string, mime: string, data: Buffer, createdMs: number): StoredMockBlob => {
+  const seedBlob = (
+    filename: string,
+    mime: string,
+    data: Buffer,
+    createdMs: number,
+    extra?: Pick<StoredMockBlob, 'width' | 'height' | 'thumb320' | 'thumbMime'>,
+  ): StoredMockBlob => {
     const id = sha256Hex(data);
-    const rec: StoredMockBlob = { id, filename, mime, data, createdMs };
+    const rec: StoredMockBlob = { id, filename, mime, data, createdMs, ...extra };
     mockBlobs.set(id, rec);
     if (!mockRecentIds.includes(id)) mockRecentIds.push(id);
     return rec;
@@ -492,7 +618,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
           connection: 'keep-alive',
         });
         res.write(`event: hello\ndata: ${JSON.stringify({
-          store_uid: 'cdp-store-1',
+          store_uid: activeStoreUid,
           schema_version: 1,
           head_seq: sseSeq,
           events_floor_seq: 0,
@@ -524,24 +650,60 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
         if (holdRecents) {
           await new Promise<void>((resolve) => heldRecents.push(resolve));
         }
+        if (failNextRecentStatus !== 0) {
+          const st = failNextRecentStatus;
+          failNextRecentStatus = 0;
+          sendJson(res, st, { ok: false, error: `Simulated ${st}` });
+          return;
+        }
         const limit = Math.max(1, Math.min(40, Number(url.searchParams.get('limit') ?? 16) || 16));
+        const storeId = url.searchParams.get('store_id') ?? url.searchParams.get('store') ?? 'default';
         const items = mockRecentIds
           .map((id) => mockBlobs.get(id))
           .filter((b): b is StoredMockBlob => Boolean(b))
           .sort((a, b) => b.createdMs - a.createdMs || a.id.localeCompare(b.id))
           .slice(0, limit)
-          .map((b) => ({
-            id: b.id,
-            blobId: b.id,
-            url: `/api/blobs/${b.id}`,
-            filename: b.filename,
-            mime_type: b.mime,
-            size_bytes: b.data.length,
-            created_ms: b.createdMs,
-            is_image: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(b.mime),
-            is_video: ['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg'].includes(b.mime),
-          }));
-        sendJson(res, 200, { ok: true, store_id: 'default', items: [...extraRecentPayloads, ...items] });
+          .map((b) => {
+            const isImg = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(b.mime);
+            return {
+              id: b.id,
+              blobId: b.id,
+              url: `/api/blobs/${b.id}`,
+              ...(isImg && b.width && b.height ? {
+                ...(b.width > 320 ? { thumb_url: `/api/blobs/${b.id}?w=320` } : {}),
+                width: b.width,
+                height: b.height,
+              } : {}),
+              filename: b.filename,
+              mime_type: b.mime,
+              size_bytes: b.data.length,
+              created_ms: b.createdMs,
+              is_image: isImg,
+              is_video: ['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg'].includes(b.mime),
+            };
+          });
+        const body = Buffer.from(JSON.stringify({ ok: true, store_id: storeId, items: [...extraRecentPayloads, ...items] }));
+        const viewer = `${String(req.headers['cookie'] ?? '')}|${String(req.headers['authorization'] ?? '')}`;
+        const etag = `W/"recents:${sha256Hex(Buffer.from(`${activeStoreUid}|${storeId}|${viewer}|${body.toString('utf8')}`)).slice(0, 16)}"`;
+        const inm = String(req.headers['if-none-match'] ?? '').trim();
+        const baseHdrs = {
+          'cache-control': 'private, no-cache',
+          vary: 'Accept-Encoding, Cookie, Authorization',
+          etag,
+        };
+        if (inm && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === etag.replace(/^W\//, ''))) {
+          recent304s += 1;
+          res.writeHead(304, baseHdrs);
+          res.end();
+          return;
+        }
+        recent200s += 1;
+        res.writeHead(200, {
+          ...baseHdrs,
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': String(body.length),
+        });
+        res.end(body);
         return;
       }
       if (p === '/api/blobs' && req.method === 'POST') {
@@ -600,8 +762,12 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       if (p.startsWith('/api/blobs/') && (req.method === 'GET' || req.method === 'HEAD')) {
         remoteAttachmentCalls += 1;
         const id = p.slice('/api/blobs/'.length);
+        const w = url.searchParams.get('w');
+        const storeId = url.searchParams.get('store_id') ?? url.searchParams.get('store');
+        const inm = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : null;
         const rec = mockBlobs.get(id);
         if (!rec) {
+          blobRequests.push({ method: req.method, id, w, storeId, status: 404, bytes: 0, ifNoneMatch: inm });
           if (req.method === 'HEAD') {
             res.writeHead(404, { 'cache-control': 'no-store' });
             res.end();
@@ -610,19 +776,43 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
           }
           return;
         }
+        const isVid = rec.mime.startsWith('video/');
+        if (isVid && req.method === 'GET') {
+          activeVideoGets += 1;
+          peakVideoGets = Math.max(peakVideoGets, activeVideoGets);
+          if (holdVideoGets) {
+            await new Promise<void>((resolve) => {
+              heldVideoGets.push(resolve);
+              res.once('close', resolve);
+            });
+          }
+          activeVideoGets = Math.max(0, activeVideoGets - 1);
+          if (res.destroyed) return;
+        }
         const safeImg = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(rec.mime);
+        const useThumb = safeImg && w === '320' && rec.thumb320 !== undefined;
+        const payload = useThumb ? rec.thumb320! : rec.data;
+        const payloadMime = useThumb ? (rec.thumbMime ?? rec.mime) : rec.mime;
+        const etag = `"${sha256Hex(payload)}"`;
+        const notMod = Boolean(inm && inm.split(',').some((t) => t.trim().replace(/^W\//, '') === etag));
         const headers: Record<string, string> = {
           'x-content-type-options': 'nosniff',
           'cache-control': 'private, max-age=31536000, immutable',
-          'content-length': String(rec.data.length),
-          'content-type': safeImg ? rec.mime : 'application/octet-stream',
+          etag,
+          ...(notMod ? {} : {
+            'content-length': String(payload.length),
+            'content-type': safeImg ? payloadMime : 'application/octet-stream',
+          }),
           ...(safeImg ? {} : {
             'content-disposition': 'attachment; filename="download"',
             'content-security-policy': 'sandbox',
           }),
         };
-        res.writeHead(200, headers);
-        res.end(req.method === 'HEAD' ? undefined : rec.data);
+        const status = notMod ? 304 : 200;
+        const sentBytes = req.method === 'HEAD' || notMod ? 0 : payload.length;
+        blobRequests.push({ method: req.method, id, w, storeId, status, bytes: sentBytes, ifNoneMatch: inm });
+        res.writeHead(status, headers);
+        res.end(req.method === 'HEAD' || notMod ? undefined : payload);
         return;
       }
       if (p === '/api/attachments/sources') {
@@ -839,6 +1029,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
   after(async () => {
     while (heldUploads.length > 0) heldUploads.shift()!.release();
     while (heldRecents.length > 0) heldRecents.shift()!.call(undefined);
+    while (heldVideoGets.length > 0) heldVideoGets.shift()!.call(undefined);
     for (const c of sseClients) c.end();
     sseClients.clear();
     cdp?.close();
@@ -1689,16 +1880,27 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
       document.querySelector('[data-part="attach"]').click();
       const p = document.querySelector('[data-part="attach-picker"]');
       const cs = getComputedStyle(p);
+      const tiles = Array.from(document.querySelectorAll('[data-part="attach-recent"]')).map((t) => {
+        const tc = getComputedStyle(t);
+        return { dur: tc.transitionDuration, delay: tc.transitionDelay };
+      });
       return {
         state: p.dataset.state,
         prop: cs.transitionProperty,
         dur: cs.transitionDuration,
+        tiles,
       };
-    })()`)) as { state: string; prop: string; dur: string };
+    })()`)) as { state: string; prop: string; dur: string; tiles: Array<{ dur: string; delay: string }> };
     assert.ok(motionOpen.state === 'entering' || motionOpen.state === 'open', `state=${motionOpen.state}`);
     assert.equal(motionOpen.prop, 'opacity, transform');
-    const enterMs = parseFloat(motionOpen.dur) * (motionOpen.dur.endsWith('ms') ? 1 : 1000);
+    const toMs = (v: string): number => parseFloat(v) * (v.endsWith('ms') ? 1 : 1000);
+    const enterMs = toMs(motionOpen.dur);
     assert.ok(enterMs > 0 && enterMs < 250, `expected 0 < enterMs < 250, got ${motionOpen.dur}`);
+    assert.ok(motionOpen.tiles.length > 0, 'expected tiles during full-motion open');
+    for (const tile of motionOpen.tiles) {
+      assert.equal(toMs(tile.delay), 0, `tile stagger must be 0ms, got ${tile.delay}`);
+      assert.ok(toMs(tile.dur) + toMs(tile.delay) <= enterMs, `tile transition (${tile.dur}+${tile.delay}) lags popover (${motionOpen.dur})`);
+    }
     await waitFor('document.querySelector(\'[data-part="attach-picker"]\')?.dataset.state === "open"', 'motion settled open');
 
     const motionExit = (await evalJs(`(() => {
@@ -2103,7 +2305,7 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     // Draft-switch pinning: start upload on thread t-1, switch to omni before it completes.
     holdBlobUploads = true;
     heldUploads.length = 0;
-    await evalJs('window.__wb.setParams({ thread: "msg-t1" })');
+    await evalJs('window.__wb.setParams({ view: "chat", thread: "msg-t1" })');
     const pinFile = join(tmpDir, 'pinned_t1.txt');
     writeFileSync(pinFile, 'belongs-to-t1');
     await setInputFiles('[data-part="attach-file-input"]', [pinFile]);
@@ -2275,7 +2477,9 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     await clearAllChips();
     const urlsBeforeSignOut = (await evalJs('window.__objUrls()')) as { live: number; created: number };
     assert.ok(urlsBeforeSignOut.created > 0, 'expected objectURLs to have been exercised');
-    assert.equal(urlsBeforeSignOut.live, 0, `leaked objectURLs after close/clear: ${JSON.stringify(urlsBeforeSignOut)}`);
+    assert.ok(urlsBeforeSignOut.live <= 12, `warm preview LRU exceeded cap: ${JSON.stringify(urlsBeforeSignOut)}`);
+    const urlsAfterMemWarn = (await evalJs('(() => { window.__wb.offlineCache.handleMemoryWarning(); return window.__objUrls(); })()')) as { live: number; created: number };
+    assert.equal(urlsAfterMemWarn.live, 0, `leaked objectURLs after close/clear + memory warning: ${JSON.stringify(urlsAfterMemWarn)}`);
 
     await evalJs('window.__wb.signOut({ navigate: false })');
     const afterSignOut = (await evalJs(`(async () => {
@@ -2287,6 +2491,416 @@ describe('plugins/workbench/ui — omnibox attachment paperclip & source picker 
     })()`)) as { impDbs: string[]; urls: { live: number; created: number } };
     assert.deepEqual(afterSignOut.impDbs, [], 'purgeInstance wiped default instance IDB including cached recents');
     assert.equal(afterSignOut.urls.live, 0, 'zero leaked objectURLs after signOut');
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+  });
+
+  it('8. renders warm tray on frame 0 with ?w=320 thumbs, 0-refetch LRU, ETag/304, bounded video, gated prefetch, and <=100ms wipes', async () => {
+    mockBlobs.clear();
+    mockRecentIds = [];
+    extraRecentPayloads = [];
+    activeSources = [FS_SOURCE];
+    disabledPlugins = [];
+    activeStoreUid = 'cdp-store-fast-1';
+    const ts = 1_800_000_000_000;
+    const bigFull = makePaddedPng(30, 120, 210, 48, 256 * 1024);
+    const bigThumb = makeSolidPng(30, 120, 210, 24);
+    const bigImg = seedBlob('hero.png', 'image/png', bigFull, ts + 600, {
+      width: 1440,
+      height: 900,
+      thumb320: bigThumb,
+    });
+    const smallImg = seedBlob('tiny.png', 'image/png', makeSolidPng(200, 80, 40, 20), ts + 500, {
+      width: 20,
+      height: 20,
+    });
+    const hugeVid = seedBlob('movie.mp4', 'video/mp4', Buffer.alloc(600 * 1024, 0x55), ts + 400);
+    const smallVidA = seedBlob('a.mp4', 'video/mp4', Buffer.from('tiny-vid-a'), ts + 300);
+    const smallVidB = seedBlob('b.mp4', 'video/mp4', Buffer.from('tiny-vid-b'), ts + 200);
+
+    const navigateFresh = async (query: string): Promise<void> => {
+      await cdp.send('Page.navigate', { url: `${baseUrl}/${query}` });
+      await waitFor('window.__ready === true && !document.querySelector(\'[data-part="attach"]\')?.hidden', `ready ${query}`);
+    };
+
+    // (a) P2-idle and pointerdown prefetch stay suppressed under saveData and 2g.
+    await setViewport(1440, 900, 1, false);
+    for (const mode of ['saveData', '2g']) {
+      recentRequests = 0;
+      blobRequests.length = 0;
+      await navigateFresh(`?conn=${mode}`);
+      await new Promise((r) => setTimeout(r, 300));
+      await evalJs(`document.querySelector('[data-part="attach"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'touch' }))`);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(recentRequests, 0, `expected 0 speculative recent prefetches on ${mode}`);
+      assert.equal(blobRequests.length, 0, `expected 0 speculative blob prefetches on ${mode}`);
+    }
+
+    // (b) On 4g, P2-idle warms recents + ?w=320 thumb (never full-res hero.png, never videos).
+    recentRequests = 0;
+    recent200s = 0;
+    recent304s = 0;
+    blobRequests.length = 0;
+    await navigateFresh('?conn=4g');
+    await evalJs('document.documentElement.dataset.motion = "reduce"');
+    await waitUntil(() => recentRequests >= 1, 'P2-idle recents prefetch');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]')?.dataset.hasMedia === 'true'`,
+      'P2-idle warmed hero.png thumbnail',
+    );
+    const heroGets = blobRequests.filter((r) => r.id === bigImg.id && r.method === 'GET');
+    assert.equal(heroGets.length, 1);
+    assert.equal(heroGets[0]!.w, '320');
+    assert.equal(heroGets[0]!.bytes, bigThumb.length);
+    assert.ok(heroGets[0]!.bytes * 100 < bigFull.length, `thumb ${heroGets[0]!.bytes}B vs full ${bigFull.length}B`);
+    assert.equal(
+      blobRequests.filter((r) => r.id === hugeVid.id || r.id === smallVidA.id || r.id === smallVidB.id).length,
+      0,
+      'P2-idle must never prefetch videos',
+    );
+    const smallGets = blobRequests.filter((r) => r.id === smallImg.id && r.method === 'GET');
+    assert.ok(smallGets.every((r) => r.w === null), 'image <= 320px skips ?w=320');
+
+    // (c) Open tray: frame-0 warm hero.png already decoded; hugeVid (>512 KiB) gets 0 fetches;
+    //     small uncached videos run with concurrency <= 1; recents revalidation gets 304.
+    holdVideoGets = true;
+    peakVideoGets = 0;
+    const r304Before = recent304s;
+    const r200Before = recent200s;
+    const desktopOpen = (await evalJs(`(() => {
+      const t0 = performance.now();
+      document.querySelector('[data-part="attach"]').click();
+      const dt = performance.now() - t0;
+      const tile = document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]');
+      const img = tile?.querySelector('img');
+      window.__heroImg = img;
+      return {
+        dt,
+        tiles: document.querySelectorAll('[data-part="attach-recent"]').length,
+        hasMedia: tile?.dataset.hasMedia ?? '',
+        src: img?.getAttribute('src') ?? '',
+        complete: Boolean(img?.complete),
+      };
+    })()`)) as { dt: number; tiles: number; hasMedia: string; src: string; complete: boolean };
+    assert.equal(desktopOpen.tiles, 5);
+    assert.equal(desktopOpen.hasMedia, 'true', 'hero.png decoded on frame 0');
+    assert.equal(desktopOpen.complete, true);
+    assert.ok(desktopOpen.src.startsWith('blob:'));
+    await waitUntil(() => recent304s > r304Before, 'ETag/304 on /api/attachments/recent');
+    assert.equal(recent200s, r200Before, 'unchanged recents served 304 without 200 body');
+    await waitUntil(() => heldVideoGets.length === 1, 'first small video GET started');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(peakVideoGets, 1, 'uncached video preview concurrency capped at 1');
+    holdVideoGets = false;
+    while (heldVideoGets.length > 0) heldVideoGets.shift()!();
+    await waitUntil(
+      () => blobRequests.filter((r) => r.id === smallVidA.id || r.id === smallVidB.id).length === 2,
+      'both small video GETs finished sequentially',
+    );
+    assert.equal(peakVideoGets, 1);
+    assert.equal(blobRequests.filter((r) => r.id === hugeVid.id).length, 0, 'huge uncached video never fetched eagerly');
+
+    // (d) Warm close -> reopen (desktop + mobile): 0 blob re-fetches, 0 new objectURLs, same <img> element,
+    //     plus 0ms pointerdown coalesces with click into 1 conditional 304.
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close warm desktop tray');
+    const blobsBeforeReopen = blobRequests.length;
+    const urlsBeforeReopen = (await evalJs('window.__objUrls()')) as { live: number; created: number };
+    assert.ok(urlsBeforeReopen.live >= 1 && urlsBeforeReopen.live <= 12, `warm LRU live=${urlsBeforeReopen.live}`);
+    const reqsBeforeTap = recentRequests;
+    await evalJs(`document.querySelector('[data-part="attach"]').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'touch' }))`);
+    await waitUntil(() => recentRequests === reqsBeforeTap + 1, '0ms pointerdown fired recents refresh');
+    const reopenDesktop = (await evalJs(`(() => {
+      const t0 = performance.now();
+      document.querySelector('[data-part="attach"]').click();
+      const dt = performance.now() - t0;
+      const img = document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"] img');
+      return { dt, sameImg: img === window.__heroImg, src: img?.getAttribute('src') ?? '', urls: window.__objUrls() };
+    })()`)) as { dt: number; sameImg: boolean; src: string; urls: { live: number; created: number } };
+    assert.equal(reopenDesktop.sameImg, true, 'warm <img> element preserved across close/reopen');
+    assert.equal(reopenDesktop.src, desktopOpen.src, 'warm blob: URL preserved across close/reopen');
+    assert.equal(reopenDesktop.urls.created, urlsBeforeReopen.created, '0 new objectURLs on warm reopen');
+    assert.ok(reopenDesktop.dt <= 16, `desktop warm reopen ${reopenDesktop.dt.toFixed(2)}ms > 16ms`);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(recentRequests, reqsBeforeTap + 1, 'pointerdown + click coalesced into 1 recents request');
+    assert.equal(blobRequests.length, blobsBeforeReopen, '0 blob re-fetches on warm close->reopen');
+
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before mobile reopen');
+    await setViewport(443, 862, 2, true);
+    const reopenMobile = (await evalJs(`(() => {
+      const t0 = performance.now();
+      document.querySelector('[data-part="attach"]').click();
+      const dt = performance.now() - t0;
+      const img = document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"] img');
+      return { dt, sameImg: img === window.__heroImg, hasMedia: img?.parentElement?.dataset.hasMedia ?? '' };
+    })()`)) as { dt: number; sameImg: boolean; hasMedia: string };
+    assert.equal(reopenMobile.sameImg, true);
+    assert.equal(reopenMobile.hasMedia, 'true');
+    assert.ok(reopenMobile.dt <= 32, `mobile warm reopen ${reopenMobile.dt.toFixed(2)}ms > 32ms`);
+    assert.equal(blobRequests.length, blobsBeforeReopen, '0 blob re-fetches on mobile warm reopen');
+
+    // (e) Offline parity: thumbnail-only hero.png stays offline-disabled (full-res uncached),
+    //     while full-res-cached tiny.png and offline-staged image stay enabled & attach with 0 network.
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before offline parity');
+    await evalJs('window.__wb.setOnline(false)');
+    await new Promise((r) => setTimeout(r, 60));
+    const stagedBytes = makeSolidPng(12, 200, 120, 18);
+    const stagedId = sha256Hex(stagedBytes);
+    const stagedPath = join(tmpDir, 'staged_fast.png');
+    writeFileSync(stagedPath, stagedBytes);
+    const callsBeforeOff = remoteAttachmentCalls;
+    await setInputFiles('[data-part="attach-camera-input"]', [stagedPath]);
+    await waitFor(
+      `document.querySelector('[data-part="attachment-chip"][data-blob-id="${stagedId}"]')?.dataset.state === 'ready'`,
+      'staged image ready offline',
+    );
+    // Keep staged blob pinned on another draft so removing from active draft keeps it in recents for re-attach.
+    await evalJs(`window.__wb.offlineCache.addBlobPin('${stagedId}', 'draft:thread:keep')`);
+    await clearAllChips();
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${stagedId}"]')?.dataset.hasMedia === 'true'`,
+      'staged recent preview rendered offline',
+    );
+    const offStates = (await evalJs(`(() => ({
+      heroDisabled: document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]')?.disabled,
+      tinyDisabled: document.querySelector('[data-part="attach-recent"][data-blob-id="${smallImg.id}"]')?.disabled,
+      stagedDisabled: document.querySelector('[data-part="attach-recent"][data-blob-id="${stagedId}"]')?.disabled,
+    }))()`)) as { heroDisabled: boolean; tinyDisabled: boolean; stagedDisabled: boolean };
+    assert.deepEqual(offStates, { heroDisabled: true, tinyDisabled: false, stagedDisabled: false });
+    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${stagedId}"]').click()`);
+    await waitFor(
+      `document.querySelector('[data-part="attachment-chip"][data-blob-id="${stagedId}"]')?.dataset.state === 'ready'`,
+      'staged recent re-attached offline',
+    );
+    assert.equal(remoteAttachmentCalls, callsBeforeOff, '0 network for offline staged preview + re-attach');
+    await clearAllChips();
+    await evalJs(`window.__wb.offlineCache.releaseBlobPin('${stagedId}', 'draft:thread:keep')`);
+
+    // (f) Back online: selecting thumbnail-previewed hero.png verifies full-res HEAD and sends exact
+    //     original blobId/name/mime/size (never thumbnail bytes or ?w=320 URL).
+    await evalJs('window.__wb.setOnline(true)');
+    await setViewport(1440, 900, 1, false);
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'tray closed before send');
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]')?.disabled === false`,
+      'hero.png enabled online',
+    );
+    const repliesBefore = replies.length;
+    await evalJs(`document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]').click()`);
+    await waitFor(
+      `document.querySelector('[data-part="attachment-chip"][data-blob-id="${bigImg.id}"]')?.dataset.state === 'ready'`,
+      'hero.png chip verified',
+    );
+    assert.ok(
+      blobRequests.some((r) => r.id === bigImg.id && r.method === 'HEAD' && r.w === null && r.status === 200),
+      'verifyRecent issued HEAD on full-res blobId',
+    );
+    assert.equal(
+      blobRequests.filter((r) => r.id === bigImg.id && r.method === 'GET' && r.w === null).length,
+      0,
+      'never downloaded full-res hero.png for tray or chip preview',
+    );
+    await evalJs(`(() => {
+      const box = document.querySelector('#workbench-omnibox');
+      box.value = 'send hero';
+      box.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-part="send"]').click();
+    })()`);
+    await waitUntil(() => replies.length === repliesBefore + 1, 'hero reply sent');
+    const lastSent = (await evalJs('window.__sentAttachments.at(-1)')) as Array<Record<string, unknown>>;
+    assert.deepEqual(lastSent, [{
+      blobId: bigImg.id,
+      name: 'hero.png',
+      mime: 'image/png',
+      size: bigFull.length,
+    }]);
+    const sentBody = String(replies[replies.length - 1]!['body'] ?? '');
+    assert.ok(sentBody.includes(`/api/blobs/${bigImg.id})`), `expected full-res URL in ${sentBody}`);
+
+    // (g) Sync peekPage frame-0 hydration after resetAttachmentRecents() while network fetch is held.
+    await waitFor('window.__wb.offlineCache.peekPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY) !== null', 'L1 snap populated');
+    holdRecents = true;
+    const peekOpen = (await evalJs(`(() => {
+      window.__wb.omnibox.resetAttachmentRecents();
+      const cleared = document.querySelectorAll('[data-part="attach-recent"]').length;
+      const t0 = performance.now();
+      document.querySelector('[data-part="attach"]').click();
+      return {
+        cleared,
+        dt: performance.now() - t0,
+        tiles: document.querySelectorAll('[data-part="attach-recent"]').length,
+      };
+    })()`)) as { cleared: number; dt: number; tiles: number };
+    assert.equal(peekOpen.cleared, 0);
+    assert.ok(peekOpen.tiles >= 5, `expected sync peekPage hydration, got ${peekOpen.tiles}`);
+    holdRecents = false;
+    while (heldRecents.length > 0) heldRecents.shift()!();
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${bigImg.id}"]')?.dataset.hasMedia === 'true'`,
+      'hero preview reloaded from IDB',
+    );
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before wipes');
+
+    // (h) Warm preview LRU cap (<= 12) + synchronous revocation on memory warning, 401,
+    //     BroadcastChannel purge, store_changed SSE, and destroy() (all <= 100 ms).
+    for (let i = 0; i < 14; i++) {
+      seedBlob(`lru_${i}.png`, 'image/png', makeSolidPng(10 + i * 10, 60, 180, 16), ts + 1000 + i, {
+        width: 800,
+        height: 600,
+        thumb320: makeSolidPng(10 + i * 10, 60, 180, 12),
+      });
+    }
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"][data-media-kind="image"]\').length >= 14', '14+ image tiles');
+    await evalJs(`(async () => {
+      const r = document.querySelector('[data-part="attach-recents"]');
+      for (const frac of [0, 0.5, 1]) {
+        r.scrollLeft = Math.round(r.scrollWidth * frac);
+        await new Promise((res) => setTimeout(res, 60));
+      }
+      r.scrollLeft = 0;
+    })()`);
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"][data-has-media="true"]\').length >= 16', 'all 16 image previews loaded');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close to trim warm LRU');
+    const afterLruTrim = (await evalJs('window.__objUrls().live')) as number;
+    assert.ok(afterLruTrim > 0 && afterLruTrim <= 12, `expected 1..12 warm previews, got ${afterLruTrim}`);
+
+    const memWarn = (await evalJs(`(() => {
+      const t0 = performance.now();
+      window.__wbMod.notifyOfflineCacheMemoryWarning();
+      return { dt: performance.now() - t0, live: window.__objUrls().live };
+    })()`)) as { dt: number; live: number };
+    assert.equal(memWarn.live, 0, 'memory warning revokes warm previews synchronously');
+    assert.ok(memWarn.dt <= 100);
+
+    // Re-warm from IDB (0 new blob GETs), then verify 401 on /api/attachments/recent wipes <= 100 ms.
+    const blobsBeforeIdbWarm = blobRequests.length;
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"][data-has-media="true"]\').length >= 4', 're-warmed after mem warning');
+    assert.equal(blobRequests.length, blobsBeforeIdbWarm, 're-warmed from IDB with 0 network');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before 401');
+    failNextRecentStatus = 401;
+    const wipe401 = (await evalJs(`(async () => {
+      const t0 = performance.now();
+      document.querySelector('[data-part="attach"]').click();
+      while (performance.now() - t0 < 500) {
+        if (
+          window.__objUrls().live === 0
+          && document.querySelectorAll('[data-part="attach-recent"]').length === 0
+          && window.__wb.offlineCache.peekPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY) === null
+        ) break;
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      return {
+        dt: performance.now() - t0,
+        live: window.__objUrls().live,
+        tiles: document.querySelectorAll('[data-part="attach-recent"]').length,
+        peek: window.__wb.offlineCache.peekPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY),
+      };
+    })()`)) as { dt: number; live: number; tiles: number; peek: unknown };
+    assert.equal(wipe401.live, 0);
+    assert.equal(wipe401.tiles, 0);
+    assert.equal(wipe401.peek, null);
+    assert.ok(wipe401.dt <= 100, `401 wipe took ${wipe401.dt.toFixed(2)}ms > 100ms`);
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close after 401');
+
+    // Re-open after 401: thumbnail HTTP revalidation uses If-None-Match -> 304; then test BroadcastChannel purge.
+    const thumb304Before = blobRequests.filter((r) => r.w === '320' && r.status === 304).length;
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"][data-has-media="true"]\').length >= 4', 'reloaded after 401');
+    assert.ok(
+      blobRequests.filter((r) => r.w === '320' && r.status === 304).length > thumb304Before,
+      'thumbnail revalidation returned 304 via If-None-Match',
+    );
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before BC purge');
+    const wipeBc = (await evalJs(`(async () => {
+      const part = window.__wb.offlineCache.partition;
+      const t0 = performance.now();
+      const bc = new BroadcastChannel('imp-ui-v2:cache-purge');
+      bc.postMessage({ dbName: part.dbName, instanceId: part.instanceId });
+      while (performance.now() - t0 < 500) {
+        if (
+          window.__objUrls().live === 0
+          && document.querySelectorAll('[data-part="attach-recent"]').length === 0
+          && window.__wb.offlineCache.peekPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY) === null
+        ) break;
+        await new Promise((r) => setTimeout(r, 2));
+      }
+      bc.close();
+      return {
+        dt: performance.now() - t0,
+        live: window.__objUrls().live,
+        tiles: document.querySelectorAll('[data-part="attach-recent"]').length,
+        peek: window.__wb.offlineCache.peekPage(window.__wbMod.RECENT_ATTACHMENTS_SNAP_KEY),
+      };
+    })()`)) as { dt: number; live: number; tiles: number; peek: unknown };
+    assert.equal(wipeBc.live, 0);
+    assert.equal(wipeBc.tiles, 0);
+    assert.equal(wipeBc.peek, null);
+    assert.ok(wipeBc.dt <= 100, `BroadcastChannel wipe took ${wipeBc.dt.toFixed(2)}ms > 100ms`);
+
+    // Re-warm, then emit SSE store_changed -> revokes warm previews & clears old-store recents immediately.
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor('document.querySelectorAll(\'[data-part="attach-recent"][data-has-media="true"]\').length >= 4', 'reloaded before store switch');
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before store switch');
+    activeStoreUid = 'cdp-store-fast-2';
+    mockBlobs.clear();
+    mockRecentIds = [];
+    const store2Img = seedBlob('store2.png', 'image/png', makeSolidPng(220, 200, 30, 20), ts + 9000, {
+      width: 640,
+      height: 480,
+      thumb320: makeSolidPng(220, 200, 30, 12),
+    });
+    const resyncFrame = `event: resync\ndata: ${JSON.stringify({
+      store_id: 'default',
+      reason: 'store_changed',
+      store_uid: activeStoreUid,
+      schema_version: 1,
+      head_seq: ++sseSeq,
+    })}\n\n`;
+    holdRecents = true;
+    for (const c of sseClients) c.write(resyncFrame);
+    await waitFor(
+      'window.__objUrls().live === 0 && document.querySelectorAll(\'[data-part="attach-recent"]\').length === 0',
+      'store_changed wiped warm previews & recents',
+    );
+    holdRecents = false;
+    while (heldRecents.length > 0) heldRecents.shift()!();
+    await evalJs('document.querySelector(\'[data-part="attach"]\').click()');
+    await waitFor(
+      `document.querySelector('[data-part="attach-recent"][data-blob-id="${store2Img.id}"]')?.dataset.hasMedia === 'true'`,
+      'store2 preview loaded',
+    );
+    assert.equal(await evalJs('document.querySelectorAll(\'[data-part="attach-recent"]\').length'), 1);
+
+    // Shell destroy revokes all remaining warm previews synchronously.
+    await pressKey('Escape');
+    await waitFor('document.querySelector(\'[data-part="attach-picker"]\').hidden', 'close before destroy');
+    const afterDestroy = (await evalJs('(() => { window.__wb.destroy(); return window.__objUrls().live; })()')) as number;
+    assert.equal(afterDestroy, 0, 'destroy revokes warm previews synchronously');
+    console.log(JSON.stringify({
+      attachPerf: {
+        thumbBytes: bigThumb.length,
+        fullBytes: bigFull.length,
+        desktopFirstWarmOpenMs: Number(desktopOpen.dt.toFixed(2)),
+        desktopReopenMs: Number(reopenDesktop.dt.toFixed(2)),
+        mobileReopenMs: Number(reopenMobile.dt.toFixed(2)),
+        peekOpenMs: Number(peekOpen.dt.toFixed(2)),
+        afterLruTrim,
+        memWarnMs: Number(memWarn.dt.toFixed(2)),
+        wipe401Ms: Number(wipe401.dt.toFixed(2)),
+        wipeBcMs: Number(wipeBc.dt.toFixed(2)),
+      },
+    }));
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
   });
 });

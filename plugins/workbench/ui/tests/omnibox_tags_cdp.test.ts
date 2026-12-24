@@ -369,7 +369,7 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     await waitFor(
       `window.__impWorkbench?.settingsSnapshot.peek()
         && ['workbench.omnibox.tags', 'workbench.omnibox.go', 'swarm.omnibox.go'].every((id) => window.__impWorkbench.omnibox.element.providers.some((p) => p.id === id))
-        && document.querySelector('#pane-feed [data-imp-page-search]')
+        && document.querySelector('#pane-chat [data-imp-page-search]')
         && document.querySelector('.swarm-channel-row[data-channel="ops"]')`,
       'workbench + tag provider + chat search source ready',
     );
@@ -514,9 +514,9 @@ describe('omnibox # view-scoped tag trigger (real-server CDP, task-317)', { skip
     // 5. Split Chat thread (desktop) + scope switch + mobile thread scoping.
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: ${JSON.stringify(rootId)} });`);
     await waitFor(
-      `document.querySelector('#pane-thread [data-imp-page-search]')
+      `document.querySelector('#pane-chat-detail [data-imp-page-search]')
         && window.__impWorkbench.omnibox.target.peek().kind === 'thread'
-        && document.querySelector('#pane-thread imp-feed:not([hidden])')`,
+        && document.querySelector('#pane-chat-detail imp-feed:not([hidden])')`,
       'split thread mounted & targeted',
     );
     await waitFor(`(() => {

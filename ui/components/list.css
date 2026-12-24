@@ -23,6 +23,7 @@
       touch-action: pan-y;
       scrollbar-gutter: stable;
       scroll-padding-block-end: var(--imp-reserve-bottom, 0px);
+      contain: layout style;
     }
 
     :scope[hidden] {
@@ -41,6 +42,7 @@
       box-sizing: border-box;
       inline-size: 100%;
       max-inline-size: 100%;
+      contain: layout style;
     }
 
     :scope > [data-list-managed]:not(imp-row) {

@@ -4368,6 +4368,11 @@
               "description": "Direct child with data-slot=\"empty\" (0-reparent)."
             }
           ],
+          "cssParts": [
+            {
+              "name": "embed-placeholder"
+            }
+          ],
           "custom": {
             "stylesheet": "ui/components/feed.css",
             "cssLayer": "components",
@@ -9373,6 +9378,24 @@
                 "text": "PaneChrome"
               },
               "fieldName": "chrome"
+            },
+            {
+              "name": "hidden",
+              "type": {
+                "text": "string"
+              }
+            },
+            {
+              "name": "data-pane-inactive",
+              "type": {
+                "text": "string"
+              }
+            },
+            {
+              "name": "data-detail-hidden",
+              "type": {
+                "text": "string"
+              }
             }
           ],
           "members": [
@@ -15497,6 +15520,14 @@
           "name": "clearToasts",
           "declaration": {
             "name": "clearToasts",
+            "module": "ui/components/toast.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "createWorkingToasts",
+          "declaration": {
+            "name": "createWorkingToasts",
             "module": "ui/components/toast.js"
           }
         },

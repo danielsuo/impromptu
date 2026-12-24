@@ -1,22 +1,35 @@
 // Cursor-based older-message history client & scope-isolated pager over GET /api/feed.
 
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
+import {
+  SWARM_DETAIL_LRU_MAX,
+  type SwarmCachePartition,
+  cacheMatchesStore,
+  createScopedLru,
+  resolveSwarmPartition,
+} from './channel_mute.js';
 import type { GraphMessage, ReplySummary } from './graph.js';
 import {
   type FeedCursor,
+  type HistoryLruEntry,
   type HistoryPageResult,
   type HistoryScope,
   type SwarmHistoryApiClient,
   type SwarmOfflineCacheLike,
+  applyPeekedPage,
   canRunInitialBackfill,
   createHttpHistoryApi,
   getSharedOfflineCache,
   historyScopeKey,
   isAbortError,
   isFin,
+  isMismatchedChannelPage,
   isOfflineUncachedErr,
+  mergeRevalidatedEdges,
+  mergeRevalidatedNodes,
+  sameReplySummary,
   shouldAutoReadCachedHistory,
 } from './history_cache.js';
 import {
@@ -31,18 +44,42 @@ import {
   isThreadReplyUnread,
 } from './message_status.js';
 import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
-import { addUnreadMessage, addUnreadReplies, countUnreadSummaryEntries, getUnreadMentions } from './mentions.js';
+import {
+  addUnreadMessage,
+  addUnreadReplies,
+  clearHydratedThreads,
+  consumeFreshWarmThread,
+  countUnreadSummaryEntries,
+  getUnreadMentions,
+  lookupHydratedNode,
+  lookupHydratedThreadChannel,
+  peekWarmThread,
+  recordHydratedThread,
+  retainWarmThreadLru,
+} from './mentions.js';
 import { normalizeUserHandle } from './tokens.js';
 
 export {
+  clearHydratedThreads,
+  lookupHydratedNode,
+  lookupHydratedThreadChannel,
+  recordHydratedThread,
+};
+
+export {
+  type BindClientImageOptions,
   type FeedCursor,
   type HistoryPageRequest,
   type HistoryPageResult,
+  type HistoryPeekHit,
   type HistoryScope,
+  SWARM_BLOB_IO_ROOT_MARGIN,
   type SwarmHistoryApiClient,
   type SwarmOfflineCacheLike,
   bindClientImage,
+  bindHistoryScopeGuard,
   buildFeedPageUrl,
+  canShowWarmChannel,
   createHttpHistoryApi,
   createOfflineOlderNote,
   getSharedOfflineCache,
@@ -85,6 +122,12 @@ export interface HistoryPagerOptions {
   /** Max sequential pages fetched in one `loadMore()` call while bridging already-loaded live items. */
   readonly maxBridgePages?: number;
   readonly getKnownNodes?: () => readonly NodeRecord[];
+  readonly lruMax?: number;
+  readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
+  readonly getViewer?: () => string;
+  readonly getSeq?: () => number | undefined;
+  readonly warmBus?: object;
+  readonly isAuthBlocked?: () => boolean;
   readonly signal: AbortSignal;
 }
 
@@ -92,10 +135,15 @@ export interface HistoryPager {
   readonly api: SwarmHistoryApiClient;
   readonly state: ReadonlySignal<HistorySnapshot>;
   readonly hasCache: boolean;
+  readonly lruSize: number;
   setScope(scope: HistoryScope | null): void;
   /** Marks a brand-new scope as authoritatively empty (`hasMore: false`, `fetched: true`) to skip redundant backfill. */
   seedEmpty(scope: HistoryScope): void;
+  /** Seeds a prefetched head page into this pager's bounded L1 LRU without disturbing the active scope. */
+  seedPage(scope: HistoryScope, page: HistoryPageResult): void;
   loadMore(opts?: { readonly cacheOnly?: boolean }): Promise<boolean>;
+  revalidate(): Promise<boolean>;
+  wipe(reseed?: boolean): void;
   reset(): void;
 }
 
@@ -259,10 +307,10 @@ export function resolveFeedHydration(inp: FeedHydrationInput): FeedHydrationStat
   const paging = wantBackfill || Boolean(snap?.loading);
   const pagingInit = paging
     && (!stalled || (isOffline && inp.hasCache && !hasHist))
-    && ((!hasHist && (freshChannel || rowCount === 0)) || channelCount === 0);
+    && rowCount === 0
+    && (!hasHist || channelCount === 0);
   const knownEmptyScope = Boolean(snap?.fetched && snap.hasMore === false && channelCount === 0);
-  const pendingQuery = !stalled && !knownEmptyScope && !hasHist && !complete
-    && (inp.totalCount === 0 || (freshChannel && short));
+  const pendingQuery = !stalled && !knownEmptyScope && !hasHist && !complete && rowCount === 0;
   const isHydrating = resolvingChannel || pendingQuery || pagingInit;
   const retainRendered = isHydrating && !resolvingChannel && !hasFilter && !freshChannel && inp.hasRenderedRows;
   const isOfflineEmpty = !isHydrating && channelCount === 0 && !knownEmptyScope && isOffline;
@@ -272,37 +320,6 @@ export function resolveFeedHydration(inp: FeedHydrationInput): FeedHydrationStat
   const offlineOlder = showFeed && isOffline && Boolean(snap?.offlineUncached);
   const hasMore = showFeed && !offlineOlder && resolveHistoryHasMore(snap, inp.queryHasMore, inp.queryNextCursor);
   return { isOffline, wantBackfill, isHydrating, isOfflineEmpty, isEmpty, showLoader, offlineOlder, hasMore };
-}
-
-function sameCursor(a: FeedCursor | null, b: FeedCursor | null): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.beforeTs === b.beforeTs && a.beforeId === b.beforeId;
-}
-
-function sameReplySummary(a: ReplySummary | undefined, b: ReplySummary): boolean {
-  if (!a) return false;
-  if (
-    a.count !== b.count
-    || a.lastReplyAt !== b.lastReplyAt
-    || a.lastReplyId !== b.lastReplyId
-    || Boolean(a.repliesTruncated) !== Boolean(b.repliesTruncated)
-  ) return false;
-  if (a.authors.length !== b.authors.length) return false;
-  for (let i = 0; i < a.authors.length; i++) if (a.authors[i] !== b.authors[i]) return false;
-  const ar = a.replies;
-  const br = b.replies;
-  if (ar === br) return true;
-  if (!ar || !br || ar.length !== br.length) return false;
-  for (let i = 0; i < ar.length; i++) {
-    const x = ar[i]!, y = br[i]!;
-    if (x.id !== y.id || x.seq !== y.seq || x.author !== y.author) return false;
-    const xm = x.mentions, ym = y.mentions;
-    if (xm === ym) continue;
-    if (!xm || !ym || xm.length !== ym.length) return false;
-    for (let j = 0; j < xm.length; j++) if (xm[j] !== ym[j]) return false;
-  }
-  return true;
 }
 
 function emptySnapshot(scopeKey: string, knownEmpty = false): HistorySnapshot {
@@ -372,49 +389,146 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     ...(opts.client ? { client: opts.client } : {}),
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
     ...(opts.isOnline ? { isOnline: opts.isOnline } : {}),
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
   });
-  const hasCache = (): boolean =>
-    opts.cache !== undefined ? opts.cache !== null : (!opts.api && getSharedOfflineCache() !== null);
+  const cacheOf = (): SwarmOfflineCacheLike | null =>
+    opts.cache !== undefined ? opts.cache : (opts.api ? null : getSharedOfflineCache());
+  const hasCache = (): boolean => cacheOf() !== null;
+  const isOnline = (): boolean => opts.isOnline ? opts.isOnline() : globalThis.navigator?.onLine !== false;
+  const isBlocked = (): boolean => opts.isAuthBlocked?.() === true;
   const pageSize = Math.max(1, Math.min(100, Math.trunc(opts.pageSize ?? DEFAULT_HISTORY_PAGE_SIZE)));
   const maxBridge = Math.max(1, Math.trunc(opts.maxBridgePages ?? DEFAULT_MAX_BRIDGE_PAGES));
   const state = signal<HistorySnapshot>(emptySnapshot(''));
   let scope: HistoryScope | null = null;
   let scopeKey = '';
   let gen = 0;
-  let reqAc: AbortController | null = null;
+  let scopeAc = new AbortController();
   let inflight: Promise<boolean> | null = null;
+  let revalInflight: Promise<boolean> | null = null;
+  let needsReval = false;
 
+  const partOf = (sc: HistoryScope | null) => {
+    const c = cacheOf(), ov = opts.getPartition?.(), s = sc?.storeId?.trim();
+    return { c, part: resolveSwarmPartition(c, s || 'default', s && ov ? { ...ov, storeId: s } : ov), v: opts.getViewer?.() ?? '' };
+  };
+  const peekFor = (sc: HistoryScope, cursor: FeedCursor | null) => {
+    if (isBlocked() || !api.peekPage) return null;
+    const { c, part } = partOf(sc);
+    if (c && (!cacheMatchesStore(c, part.storeId)
+      || (c.partition && (c.partition.instanceId !== part.instanceId || c.partition.principalHash !== part.principalHash)))) {
+      return null;
+    }
+    const hit = api.peekPage({ scope: sc, cursor, limit: pageSize });
+    return hit && !hit.page.notFound && !isMismatchedChannelPage(sc, hit.page) ? hit : null;
+  };
   const cancelInflight = (): void => {
     gen += 1;
     inflight = null;
-    if (reqAc) {
-      const prev = reqAc;
-      reqAc = null;
-      prev.abort();
-    }
+    revalInflight = null;
+    needsReval = false;
+    const prev = scopeAc;
+    scopeAc = new AbortController();
+    prev.abort();
   };
 
   const seededEmpty = new Set<string>();
+  const clearState = (): void => {
+    const cur = state.peek();
+    if (cur.scopeKey !== scopeKey || cur.nodes.length || cur.edges.length || cur.fetched || cur.loading || cur.error || cur.notFound || cur.offlineUncached) {
+      state.value = emptySnapshot(scopeKey);
+    }
+  };
+  const lru = createScopedLru<HistoryLruEntry<HistorySnapshot>>({
+    max: opts.lruMax ?? SWARM_DETAIL_LRU_MAX,
+    signal: opts.signal,
+    onWipe: () => { cancelInflight(); seededEmpty.clear(); clearState(); },
+  });
+  const saveLru = (sc: HistoryScope, key: string, snap: HistorySnapshot, hit?: { readonly cacheKey: string; readonly payloadRef: object } | null): void => {
+    if (opts.signal.aborted || isBlocked() || !snap.fetched || snap.notFound || snap.error) return;
+    const { c, part, v } = partOf(sc);
+    const meta = hit ?? peekFor(sc, null);
+    const clean = snap.loading ? Object.freeze({ ...snap, loading: false }) : snap;
+    lru.set(key, { snap: clean, ...(meta ? { cacheKey: meta.cacheKey, payloadRef: meta.payloadRef } : {}) }, part, v, c);
+  };
+  const seedWarm = (sc: HistoryScope, key: string): HistorySnapshot | null => {
+    if (opts.signal.aborted || isBlocked()) return null;
+    const { c, part, v } = partOf(sc);
+    const cached = lru.get(key, part, v, c);
+    const warm = peekFor(sc, null);
+    if (cached) {
+      if (cached.cacheKey && !warm) { lru.delete(key); return null; }
+      if ((!warm && !cached.cacheKey) || (warm && cached.payloadRef === warm.payloadRef)) return cached.snap;
+    }
+    const busWarm = !warm && sc.kind === 'thread' ? peekWarmThread(opts.warmBus, key, part, v, c, warm) : null;
+    const page = warm?.page ?? busWarm?.page;
+    if (!page) return null;
+    const { snap } = applyPeekedPage(emptySnapshot(key), page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+    saveLru(sc, key, snap, warm);
+    return snap;
+  };
+  const seedPage = (sc: HistoryScope, page: HistoryPageResult): void => {
+    const key = historyScopeKey(sc);
+    if (!key || key === scopeKey || opts.signal.aborted || isBlocked() || page.notFound || isMismatchedChannelPage(sc, page)) return;
+    if (scope && partOf(sc).part.storeId !== partOf(scope).part.storeId) return;
+    const { snap } = applyPeekedPage(emptySnapshot(key), page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+    saveLru(sc, key, snap);
+  };
+  if (opts.warmBus) retainWarmThreadLru(opts.warmBus, opts.signal, seedPage);
+  const queueReval = (myGen: number): void => {
+    needsReval = true;
+    queueMicrotask(() => { if (myGen === gen && !opts.signal.aborted && isOnline()) void revalidate(); });
+  };
 
   const reset = (): void => {
     cancelInflight();
-    if (scopeKey) seededEmpty.delete(scopeKey);
+    if (scopeKey) { seededEmpty.delete(scopeKey); lru.delete(scopeKey); }
     state.value = emptySnapshot(scopeKey);
+  };
+
+  const wipe = (reseed = false): void => {
+    cancelInflight();
+    lru.clear();
+    seededEmpty.clear();
+    if (reseed && scope && scopeKey) {
+      const warm = seedWarm(scope, scopeKey);
+      if (warm) { state.value = warm; queueReval(gen); return; }
+    }
+    clearState();
   };
 
   const setScope = (next: HistoryScope | null): void => {
     const nextKey = historyScopeKey(next);
-    if (nextKey === scopeKey) return;
+    if (nextKey === scopeKey) {
+      if (scope) {
+        const { c, part, v } = partOf(scope);
+        if (lru.syncPartition(part, v, c)) wipe(true);
+      }
+      return;
+    }
     scope = next && nextKey ? next : null;
     scopeKey = scope ? nextKey : '';
     cancelInflight();
-    const knownEmpty = Boolean(scopeKey && seededEmpty.delete(scopeKey));
-    state.value = emptySnapshot(scopeKey, knownEmpty);
+    if (scopeKey && seededEmpty.delete(scopeKey)) {
+      lru.delete(scopeKey);
+      state.value = emptySnapshot(scopeKey, true);
+      return;
+    }
+    const warm = scope && scopeKey ? seedWarm(scope, scopeKey) : null;
+    state.value = warm ?? emptySnapshot(scopeKey);
+    if (warm && scope) {
+      let skip = false;
+      if (opts.warmBus && scope.kind === 'thread') {
+        const { c, part, v } = partOf(scope);
+        skip = consumeFreshWarmThread(opts.warmBus, scopeKey, part, v, c, opts.getSeq?.(), peekFor(scope, null));
+      }
+      if (!skip) queueReval(gen);
+    }
   };
 
   const seedEmpty = (next: HistoryScope): void => {
     const nextKey = historyScopeKey(next);
     if (!nextKey) return;
+    lru.delete(nextKey);
     if (nextKey === scopeKey) {
       cancelInflight();
       seededEmpty.delete(nextKey);
@@ -424,194 +538,143 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     seededEmpty.add(nextKey);
   };
 
-  opts.signal.addEventListener('abort', cancelInflight, { once: true });
+  opts.signal.addEventListener('abort', () => { cancelInflight(); seededEmpty.clear(); }, { once: true });
 
-  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult): void => {
-    if (myGen !== gen || opts.signal.aborted || page.notFound) return;
-    if (
-      myScope.kind === 'channel'
-      && page.channel
-      && page.channel.trim().toLowerCase() !== myScope.channel.trim().toLowerCase()
-    ) return;
+  const applyRevalidated = (myGen: number, myScope: HistoryScope, myKey: string, page: HistoryPageResult): boolean => {
+    if (myGen !== gen || opts.signal.aborted || isBlocked() || page.notFound || isMismatchedChannelPage(myScope, page)) return false;
     const cur = state.peek();
-    if (cur.scopeKey !== myKey) return;
+    if (cur.scopeKey !== myKey) return false;
     const incoming = page.root ? [page.root, ...page.items] : page.items;
-    const nextNodes = mergeHistoryNodes(cur.nodes, incoming);
-    const nextEdges = mergeHistoryEdges(cur.edges, page.edges);
-    const summaryMap = new Map<string, ReplySummary>(cur.replySummaries);
-    let sumChanged = false;
+    const nextNodes = mergeRevalidatedNodes(cur.nodes, incoming, opts.getKnownNodes?.());
+    const nextEdges = mergeRevalidatedEdges(cur.edges, page.edges);
+    let sums = cur.replySummaries;
     if (page.replySummaries) {
-      for (const [id, sum] of page.replySummaries) {
-        if (!sameReplySummary(summaryMap.get(id), sum)) { summaryMap.set(id, sum); sumChanged = true; }
-      }
+      const sm = new Map(sums);
+      let ch = false;
+      for (const [id, sum] of page.replySummaries) if (!sameReplySummary(sm.get(id), sum)) { sm.set(id, sum); ch = true; }
+      if (ch) sums = sm;
     }
-    const derivedMap = new Map<string, readonly DerivedWorkRef[]>(cur.derivedGoals ?? []);
-    let derChanged = false;
+    let der = cur.derivedGoals;
     if (page.derivedGoals) {
-      for (const [mid, list] of page.derivedGoals) {
-        if (JSON.stringify(derivedMap.get(mid)) !== JSON.stringify(list)) { derivedMap.set(mid, list); derChanged = true; }
-      }
+      const dm = new Map(der ?? []);
+      let ch = false;
+      for (const [mid, list] of page.derivedGoals) if (JSON.stringify(dm.get(mid)) !== JSON.stringify(list)) { dm.set(mid, list); ch = true; }
+      if (ch && dm.size > 0) der = dm;
     }
-    if (nextNodes === cur.nodes && nextEdges === cur.edges && !sumChanged && !derChanged) return;
-    state.value = Object.freeze({
+    const orig = page.threadOrigins !== undefined && JSON.stringify(cur.threadOrigins) !== JSON.stringify(page.threadOrigins)
+      ? page.threadOrigins : cur.threadOrigins;
+    const rid = cur.rootId || page.rootId || page.root?.id;
+    const chn = cur.channel || page.channel;
+    const addMore = cur.cursor === null && cur.hasMore === false && page.hasMore && page.nextCursor !== null;
+    if (nextNodes === cur.nodes && nextEdges === cur.edges && sums === cur.replySummaries && der === cur.derivedGoals
+      && orig === cur.threadOrigins && rid === cur.rootId && chn === cur.channel && !addMore) {
+      saveLru(myScope, myKey, cur);
+      return false;
+    }
+    const next: HistorySnapshot = Object.freeze({
       ...cur,
       nodes: nextNodes,
       edges: nextEdges,
-      replySummaries: sumChanged ? summaryMap : cur.replySummaries,
-      ...(derChanged && derivedMap.size > 0 ? { derivedGoals: derivedMap } : {}),
+      replySummaries: sums,
+      ...(addMore ? { hasMore: true, cursor: page.nextCursor } : {}),
+      ...(rid ? { rootId: rid } : {}),
+      ...(chn ? { channel: chn } : {}),
+      ...(der && der.size > 0 ? { derivedGoals: der } : {}),
+      ...(orig && orig.length > 0 ? { threadOrigins: orig } : {}),
     });
+    state.value = next;
+    saveLru(myScope, myKey, next);
+    return true;
+  };
+
+  const revalidate = (): Promise<boolean> => {
+    if (opts.signal.aborted || !scope || !needsReval || !isOnline() || isBlocked()) return Promise.resolve(false);
+    if (revalInflight) return revalInflight;
+    needsReval = false;
+    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc;
+    const run = Promise.resolve().then(() => api.fetchPage({
+      scope: myScope,
+      cursor: null,
+      limit: pageSize,
+      signal: ac.signal,
+      onRevalidated: (fresh) => { applyRevalidated(myGen, myScope, myKey, fresh); },
+    })).then(
+      (page) => applyRevalidated(myGen, myScope, myKey, page),
+      () => false,
+    ).finally(() => { if (revalInflight === run) revalInflight = null; });
+    revalInflight = run;
+    return run;
   };
 
   const loadMore = (loadOpts?: { readonly cacheOnly?: boolean }): Promise<boolean> => {
     if (opts.signal.aborted || !scope) return Promise.resolve(false);
     if (inflight) return inflight;
-    const snap = state.peek();
+    let snap = state.peek();
     if (snap.hasMore === false) return Promise.resolve(false);
 
-    const myGen = gen;
-    const myScope = scope;
-    const myKey = scopeKey;
+    const myGen = gen, myScope = scope, myKey = scopeKey, ac = scopeAc;
     const cacheOnly = loadOpts?.cacheOnly === true;
-    const ac = new AbortController();
-    reqAc = ac;
+    const onRevalidated = (fresh: HistoryPageResult): void => { applyRevalidated(myGen, myScope, myKey, fresh); };
+    let added = 0, hop = 0;
+    while (hop < maxBridge) {
+      const warmCur = snap.cursor;
+      const warm = peekFor(myScope, warmCur);
+      if (!warm) break;
+      const r = applyPeekedPage(snap, warm.page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+      snap = r.snap;
+      added += r.added;
+      hop += 1;
+      if (!cacheOnly && isOnline() && (warmCur === null || warm.stale)) {
+        if (warmCur === null) needsReval = false;
+        void Promise.resolve().then(() => api.fetchPage({
+          scope: myScope, cursor: warmCur, limit: pageSize, signal: ac.signal, onRevalidated,
+        })).then((p) => { applyRevalidated(myGen, myScope, myKey, p); }, () => undefined);
+      }
+      if (added > 0 || snap.hasMore === false) break;
+    }
+    if (hop > 0) {
+      state.value = snap;
+      saveLru(myScope, myKey, snap);
+      if (added > 0 || snap.hasMore === false || hop >= maxBridge) return Promise.resolve(added > 0);
+    }
+
     state.value = Object.freeze({ ...snap, loading: true, error: false, offlineUncached: false });
 
     const run = (async (): Promise<boolean> => {
       try {
-        const liveById = new Map<string, NodeRecord>();
-        for (const n of opts.getKnownNodes?.() ?? EMPTY_NODES) liveById.set(n.id, n);
-        const nodeMap = new Map<string, NodeRecord>();
-        for (const n of snap.nodes) nodeMap.set(n.id, n);
-        const edgeMap = new Map<string, EdgeRecord>();
-        for (const e of snap.edges) edgeMap.set(`${e.src}\0${e.kind}\0${e.dst}`, e);
-        const summaryMap = new Map<string, ReplySummary>(snap.replySummaries);
-        let nodesChanged = false;
-        let edgesChanged = false;
-        let summariesChanged = false;
-
-        let cursor = snap.cursor;
-        let hasMore = true;
-        let notFound = false;
-        let rootId = snap.rootId;
-        let channel = snap.channel;
-        const derivedMap = new Map<string, readonly DerivedWorkRef[]>(snap.derivedGoals ?? []);
-        let derivedChanged = false;
-        let threadOrigins = snap.threadOrigins;
-        let added = 0;
-        for (let hop = 0; hop < maxBridge; hop++) {
+        let acc = snap;
+        let skipLru = false;
+        for (; hop < maxBridge; hop++) {
           const page = await awaitWithAbort(
             Promise.resolve().then(() => api.fetchPage({
               scope: myScope,
-              cursor,
+              cursor: acc.cursor,
               limit: pageSize,
               signal: ac.signal,
               ...(cacheOnly ? { cacheOnly: true } : {}),
-              onRevalidated: (fresh) => applyRevalidated(myGen, myScope, myKey, fresh),
+              onRevalidated,
             })),
             ac.signal,
           );
           if (!page || myGen !== gen || ac.signal.aborted || opts.signal.aborted) return false;
-          for (const n of opts.getKnownNodes?.() ?? EMPTY_NODES) liveById.set(n.id, n);
-          if (page.notFound) {
-            notFound = true;
-            hasMore = false;
-            cursor = null;
+          if (page.notFound || isMismatchedChannelPage(myScope, page)) {
+            skipLru = true;
+            acc = Object.freeze({ ...acc, cursor: null, hasMore: false, fetched: true, loading: false, error: false, offlineUncached: false, notFound: Boolean(page.notFound) });
             break;
           }
-          if (
-            myScope.kind === 'channel'
-            && page.channel
-            && page.channel.trim().toLowerCase() !== myScope.channel.trim().toLowerCase()
-          ) {
-            // Server fell back an unrecognized/unpropagated channel (e.g. to `main`); never ingest its posts.
-            hasMore = false;
-            cursor = null;
-            break;
-          }
-          if (!rootId && (page.rootId || page.root?.id)) rootId = page.rootId || page.root?.id;
-          if (!channel && page.channel) channel = page.channel;
-          const ingest = (n: NodeRecord): void => {
-            const live = liveById.get(n.id);
-            if (live?.deleted) return;
-            const prev = nodeMap.get(n.id);
-            if (!prev && !live) added += 1;
-            const best = live && live.version > n.version ? live : n;
-            if (!prev || best.version > prev.version) {
-              nodeMap.set(n.id, best);
-              nodesChanged = true;
-            }
-          };
-          if (page.root) ingest(page.root);
-          for (const n of page.items) ingest(n);
-          for (const e of page.edges) {
-            const k = `${e.src}\0${e.kind}\0${e.dst}`;
-            if (!edgeMap.has(k)) {
-              edgeMap.set(k, e);
-              edgesChanged = true;
-            }
-          }
-          if (page.replySummaries) {
-            for (const [id, sum] of page.replySummaries) {
-              if (!sameReplySummary(summaryMap.get(id), sum)) {
-                summaryMap.set(id, sum);
-                summariesChanged = true;
-              }
-            }
-          }
-          if (page.derivedGoals && page.derivedGoals.size > 0) {
-            for (const [mid, list] of page.derivedGoals) {
-              const prev = derivedMap.get(mid);
-              if (prev !== list && JSON.stringify(prev) !== JSON.stringify(list)) {
-                derivedMap.set(mid, list);
-                derivedChanged = true;
-              }
-            }
-          }
-          if (page.threadOrigins !== undefined && JSON.stringify(threadOrigins) !== JSON.stringify(page.threadOrigins)) {
-            threadOrigins = page.threadOrigins;
-          }
-          const nextCur = page.hasMore ? page.nextCursor : null;
-          if (!nextCur || sameCursor(cursor, nextCur)) {
-            hasMore = false;
-            cursor = null;
-            break;
-          }
-          cursor = nextCur;
-          hasMore = true;
-          if (added > 0) break;
+          const r = applyPeekedPage(acc, page, opts.getKnownNodes?.() ?? EMPTY_NODES);
+          acc = r.snap;
+          added += r.added;
+          if (!acc.hasMore || added > 0) break;
         }
 
         if (myGen !== gen || ac.signal.aborted || opts.signal.aborted) return false;
-        const nextNodes = nodesChanged
-          ? (nodeMap.size > 0 ? Object.freeze(Array.from(nodeMap.values())) : EMPTY_NODES)
-          : snap.nodes;
-        const nextEdges = edgesChanged
-          ? (edgeMap.size > 0 ? Object.freeze(Array.from(edgeMap.values())) : EMPTY_EDGES)
-          : snap.edges;
-        const nextSummaries = summariesChanged
-          ? (summaryMap.size > 0 ? summaryMap : EMPTY_REPLY_SUMMARIES)
-          : snap.replySummaries;
-        const nextDerived = derivedChanged
-          ? (derivedMap.size > 0 ? derivedMap : undefined)
-          : snap.derivedGoals;
-        batch(() => {
-          state.value = Object.freeze({
-            scopeKey: myKey,
-            nodes: nextNodes,
-            edges: nextEdges,
-            replySummaries: nextSummaries,
-            cursor,
-            hasMore,
-            fetched: true,
-            loading: false,
-            error: false,
-            notFound,
-            ...(rootId ? { rootId } : {}),
-            ...(channel ? { channel } : {}),
-            ...(nextDerived && nextDerived.size > 0 ? { derivedGoals: nextDerived } : {}),
-            ...(threadOrigins && threadOrigins.length > 0 ? { threadOrigins } : {}),
-          });
-        });
+        const latest = state.peek();
+        if (latest.scopeKey === myKey && latest.nodes !== snap.nodes) {
+          acc = Object.freeze({ ...acc, nodes: mergeRevalidatedNodes(acc.nodes, latest.nodes, opts.getKnownNodes?.()) });
+        }
+        batch(() => { state.value = acc; });
+        if (!skipLru) saveLru(myScope, myKey, acc);
         return added > 0;
       } catch (err) {
         if (myGen !== gen || ac.signal.aborted || opts.signal.aborted || isAbortError(err)) return false;
@@ -623,10 +686,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         state.value = Object.freeze({ ...cur, loading: false, error: true });
         throw err;
       } finally {
-        if (myGen === gen) {
-          inflight = null;
-          reqAc = null;
-        }
+        if (myGen === gen) inflight = null;
       }
     })();
 
@@ -634,46 +694,12 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     return run;
   };
 
-  return { api, state, get hasCache() { return hasCache(); }, setScope, seedEmpty, loadMore, reset };
-}
-
-interface HydratedThreadCache {
-  readonly nodes: Map<string, NodeRecord>;
-  readonly channels: Map<string, string>;
-}
-
-const MAX_HYDRATED_NODES = 512;
-const MAX_HYDRATED_CHANNELS = 128;
-const hydratedByBus = new WeakMap<object, HydratedThreadCache>();
-
-/** Caches remotely hydrated thread nodes and resolved channel on the shared swarm bus. */
-export function recordHydratedThread(
-  bus: object,
-  requestedId: string,
-  rootId: string,
-  channel: string,
-  nodes: readonly NodeRecord[],
-): void {
-  let cache = hydratedByBus.get(bus);
-  if (!cache) {
-    cache = { nodes: new Map(), channels: new Map() };
-    hydratedByBus.set(bus, cache);
-  }
-  if (cache.nodes.size > MAX_HYDRATED_NODES) cache.nodes.clear();
-  for (const n of nodes) cache.nodes.set(n.id, n);
-  if (cache.channels.size > MAX_HYDRATED_CHANNELS) cache.channels.clear();
-  if (rootId) cache.channels.set(rootId, channel);
-  if (requestedId && requestedId !== rootId) cache.channels.set(requestedId, channel);
-}
-
-/** Looks up a previously hydrated thread node outside the default Store query window. */
-export function lookupHydratedNode(bus: object, id: string): NodeRecord | undefined {
-  return hydratedByBus.get(bus)?.nodes.get(id);
-}
-
-/** Looks up the owning channel for a previously hydrated thread ID. */
-export function lookupHydratedThreadChannel(bus: object, id: string): string | undefined {
-  return hydratedByBus.get(bus)?.channels.get(id);
+  return {
+    api, state,
+    get hasCache() { return hasCache(); },
+    get lruSize() { return lru.size; },
+    setScope, seedEmpty, seedPage, loadMore, revalidate, wipe, reset,
+  };
 }
 
 // Unified persisted per-channel + per-thread unread tracking

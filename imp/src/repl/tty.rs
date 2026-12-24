@@ -38,6 +38,63 @@ impl<T: TermOps> Drop for RawModeGuard<T> {
     }
 }
 
+/// Prompts on stderr and reads a single secret line from an interactive TTY with terminal echo
+/// disabled via an RAII `termios` guard (always restoring the original mode on return or drop).
+pub(crate) fn prompt_secret_tty(prompt: &str) -> Result<impromptu_services::secrets::SecretInput, String> {
+    use std::io::{BufRead, IsTerminal};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err(
+            "stdin is not a TTY; pipe the secret via `--stdin` (never pass secrets in CLI argv)"
+                .into(),
+        );
+    }
+    #[cfg(unix)]
+    struct NoEchoOps;
+    #[cfg(unix)]
+    impl TermOps for NoEchoOps {
+        type Saved = nix::sys::termios::Termios;
+        fn enter_raw(&self) -> Result<Self::Saved, String> {
+            use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+            use std::os::fd::AsFd;
+            let orig = tcgetattr(std::io::stdin().as_fd())
+                .map_err(|e| format!("read terminal settings: {e}"))?;
+            let mut next = orig.clone();
+            next.local_flags.remove(LocalFlags::ECHO);
+            next.local_flags.insert(LocalFlags::ECHONL);
+            tcsetattr(std::io::stdin().as_fd(), SetArg::TCSANOW, &next)
+                .map_err(|e| format!("disable terminal echo: {e}"))?;
+            Ok(orig)
+        }
+        fn restore(&self, saved: &Self::Saved) -> Result<(), String> {
+            use nix::sys::termios::{SetArg, tcsetattr};
+            use std::os::fd::AsFd;
+            tcsetattr(std::io::stdin().as_fd(), SetArg::TCSANOW, saved)
+                .map_err(|e| format!("restore terminal echo: {e}"))
+        }
+    }
+    #[cfg(not(unix))]
+    return Err("interactive hidden TTY prompt requires Unix termios; use `--stdin`".into());
+
+    #[cfg(unix)]
+    {
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "{prompt}").map_err(|e| e.to_string())?;
+        stderr.flush().map_err(|e| e.to_string())?;
+        drop(stderr);
+        let _guard = RawModeGuard::enter(NoEchoOps)?;
+        let mut buf = impromptu_services::secrets::SecretInput::new(String::new());
+        stdin
+            .lock()
+            .read_line(&mut buf)
+            .map_err(|e| format!("read secret from TTY: {e}"))?;
+        while buf.ends_with('\n') || buf.ends_with('\r') {
+            buf.pop();
+        }
+        Ok(buf)
+    }
+}
+
 /// Saved Unix terminal mode returned by [`enter_raw_stdin`].
 #[cfg(unix)]
 #[derive(Clone, Debug)]

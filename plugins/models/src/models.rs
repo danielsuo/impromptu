@@ -246,21 +246,10 @@ fn infer_tier(v: &Value, no_limit: bool, metering: Option<&str>, scope: Option<&
         .unwrap_or_else(|| "standard".into())
 }
 
-pub fn status_means_unavailable(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "exhausted"
-            | "429_exhausted"
-            | "dead"
-            | "error"
-            | "unavailable"
-            | "no_access"
-            | "non_agent"
-            | "excluded"
-            | "deprecated"
-            | "unsupported"
-    )
-}
+pub use crate::wire::{
+    status_means_unavailable, CatalogSourceLink, ModelContextTier, RegisteredModelOption,
+    MODEL_OBJECT_KIND,
+};
 
 /// Derived effective health of a persisted `Model` row at `now_ms`, resolving both active
 /// cooldowns (`cooldown_until > now_ms`) and expired `429_exhausted` cooldowns
@@ -763,75 +752,6 @@ pub fn record_model_status(
         Ok(rec)
     })?;
     Ok(())
-}
-
-/// Canonical `[[objects]]` `kind` value used by any plugin that registers selectable models.
-pub const MODEL_OBJECT_KIND: &str = "model";
-
-fn default_option_available() -> bool {
-    true
-}
-
-/// Context pricing/window tier entry exposed on [`RegisteredModelOption`] (`GET /api/models/catalog`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelContextTier {
-    pub tier: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_input_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cutoff_tokens: Option<u64>,
-}
-
-/// Safe HTTP(S) provenance link exposed on [`RegisteredModelOption`] (`GET /api/models/catalog`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CatalogSourceLink {
-    pub label: String,
-    pub url: String,
-}
-
-/// Vendor-neutral model option contributed by any enabled plugin (e.g. `plugins/models` via the
-/// `models` Store table, or any plugin declaring `[[objects]] kind = "model"` or `[[models]]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegisteredModelOption {
-    pub id: String,
-    pub label: String,
-    pub source_plugin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tier: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(default = "default_option_available")]
-    pub available: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub effective_bucket_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub context_tiers: Vec<ModelContextTier>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub surface: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_limit: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cooldown_until: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_shorthand: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub in_config: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub source_links: Vec<CatalogSourceLink>,
 }
 
 fn non_empty_trimmed(v: Option<&Value>) -> Option<String> {

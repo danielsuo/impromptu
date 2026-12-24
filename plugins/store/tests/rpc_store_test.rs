@@ -5346,5 +5346,774 @@ async fn session_scoped_tools_call_preserves_store_hooks_before_and_after_plugin
     shutdown.cancel();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_sqlite_wal_reader_pool_concurrent_reads_readonly_promotion_and_memory_isolation() {
+    use impromptu_store::rpc::{
+        StoreCloseParams, StoreCloseResult, StoreCommitParams, StoreOpenSiblingParams,
+        StoreOpenSiblingResult, StoreReadParams, StoreTaggedPageParams, METHOD_STORE_CLOSE,
+        METHOD_STORE_COMMIT, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_READ,
+        METHOD_STORE_TAGGED_PAGE,
+    };
+    use impromptu_store::{
+        open_sqlite_store, Caller, CommitResult, NodePutReq, SharedStoreOpener, StoreRead,
+        StoreReadResult, TaggedPageQuery,
+    };
 
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("rpc_pool.db");
+    let missing_path = dir.path().join("never_created.db");
 
+    // Seed an existing WAL store before opening read-only over RPC.
+    {
+        let seed = open_sqlite_store(&db_path).unwrap();
+        let owner = Caller::new("human:owner");
+        seed.node_put(
+            &owner,
+            NodePutReq {
+                id: Some("seed-1".into()),
+                tags: vec!["feed".into()],
+                body: json!({ "n": 0 }),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+    }
+
+    let opener: Arc<dyn StoreServerOpener> = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry("store", Some("0.1.0"), opener, shutdown.clone()).unwrap();
+    let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(c_io);
+    let (sr, sw) = tokio::io::split(s_io);
+    let server_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(server_shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(5)).await.unwrap();
+
+    // 1. `read_only: true` on missing file fails closed without creating a file on disk.
+    assert!(peer
+        .call_typed::<_, StoreOpenResult>(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: missing_path.to_string_lossy().into_owned(),
+                read_only: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_err());
+    assert!(!missing_path.exists());
+
+    // 2. `":memory:"` shares one in-memory SQLite backend (`path: None`) across concurrent opens
+    //    on the same `SharedStoreOpener` (enforcing read-only per session), while
+    //    `file:...?mode=memory` stays isolated per open without sharing via the file cache
+    //    (`"memory"` / `"memory://"` isolation is also covered in `store_proto_test`).
+    let mem_ro: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: ":memory:".into(),
+                read_only: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mem_rw: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: ":memory:".into(), ..Default::default() },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(mem_ro.path.is_none() && mem_rw.path.is_none());
+    assert!(peer
+        .call_typed::<_, CommitResult>(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: mem_ro.store_id.clone(),
+                caller: Some("human:owner".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some("mem-ro-denied".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                }],
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_err());
+    let _: CommitResult = peer
+        .call_typed(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: mem_rw.store_id.clone(),
+                caller: Some("human:owner".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some("shared-mem".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                    body: json!({ "shared": true }),
+                }],
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let got_shared: StoreReadResult = peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: mem_ro.store_id.clone(),
+                req: StoreRead::Node { id: "shared-mem".into() },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(got_shared, StoreReadResult::Node(Some(_))));
+
+    let mem_a: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: "file:s1a_rpc_mem?mode=memory".into(),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mem_b: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: "file:s1a_rpc_mem?mode=memory".into(),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(mem_a.path.is_none() && mem_b.path.is_none());
+    let _: CommitResult = peer
+        .call_typed(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: mem_a.store_id.clone(),
+                caller: Some("human:owner".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some("only-a".into()),
+                    tags: vec!["note".into()],
+                    owner: "human:owner".into(),
+                    body: json!({ "a": true }),
+                }],
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let got_a: StoreReadResult = peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: mem_a.store_id.clone(),
+                req: StoreRead::Node { id: "only-a".into() },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let got_b: StoreReadResult = peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: mem_b.store_id.clone(),
+                req: StoreRead::Node { id: "only-a".into() },
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(got_a, StoreReadResult::Node(Some(_))));
+    assert_eq!(got_b, StoreReadResult::Node(None));
+
+    // 3. `read_only: true` open followed by writable open promotes cleanly; `mode=ro` URI forces
+    //    read-only even when `read_only: false` is passed.
+    let ro_first: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                read_only: true,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let rw_open: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                read_only: false,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let ro_uri_open: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: format!("file:{}?mode=ro", db_path.display()),
+                read_only: false,
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(peer
+        .call_typed::<_, CommitResult>(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: ro_uri_open.store_id.clone(),
+                caller: Some("human:owner".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some("ro-uri-write".into()),
+                    tags: vec!["feed".into()],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                }],
+                ..Default::default()
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .is_err());
+
+    // 4. Concurrent RPC reads (`StoreRead::Snapshot`, `Nodes`, `EventsSince`, `tagged_page`) +
+    //    attached sibling store + continuous commits with strict immediate read-your-writes.
+    let sib_res: StoreOpenSiblingResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN_SIBLING,
+            &StoreOpenSiblingParams {
+                store_id: rw_open.store_id.clone(),
+                filename: "aux.db".into(),
+            },
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let sib_id = sib_res.opened.expect("sibling opened").store_id;
+
+    let mut tasks = Vec::new();
+    for reader_idx in 0..8usize {
+        let rpeer = peer.clone();
+        let sid = if reader_idx.is_multiple_of(2) {
+            rw_open.store_id.clone()
+        } else {
+            ro_first.store_id.clone()
+        };
+        let aux_id = sib_id.clone();
+        tasks.push(tokio::spawn(async move {
+            for iter in 0..20usize {
+                let res: StoreReadResult = rpeer
+                    .call_typed(
+                        METHOD_STORE_READ,
+                        &StoreReadParams {
+                            store_id: sid.clone(),
+                            req: StoreRead::Snapshot {
+                                reads: vec![
+                                    StoreRead::HeadSeq,
+                                    StoreRead::Nodes {
+                                        owner: None,
+                                        tags: vec!["feed".into()],
+                                        any_tags: vec![],
+                                        exclude_tags: vec![],
+                                        limit: Some(20),
+                                    },
+                                    StoreRead::EventsSince { since_seq: 0, limit: Some(20) },
+                                ],
+                            },
+                        },
+                        Some(Duration::from_secs(5)),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(matches!(res, StoreReadResult::Snapshot(s) if s.seq >= 1));
+                if iter.is_multiple_of(5) {
+                    let page: impromptu_store::TaggedPageResult = rpeer
+                        .call_typed(
+                            METHOD_STORE_TAGGED_PAGE,
+                            &StoreTaggedPageParams {
+                                store_id: sid.clone(),
+                                req: TaggedPageQuery {
+                                    tag: "feed".into(),
+                                    limit: Some(10),
+                                    ..Default::default()
+                                },
+                            },
+                            Some(Duration::from_secs(5)),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!page.items.is_empty());
+                    let aux_read: StoreReadResult = rpeer
+                        .call_typed(
+                            METHOD_STORE_READ,
+                            &StoreReadParams {
+                                store_id: aux_id.clone(),
+                                req: StoreRead::Node { id: "seed-1".into() },
+                            },
+                            Some(Duration::from_secs(5)),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(aux_read, StoreReadResult::Node(None));
+                }
+            }
+        }));
+    }
+
+    for i in 1..=30u64 {
+        let id = format!("rpc-{i}");
+        let _: CommitResult = peer
+            .call_typed(
+                METHOD_STORE_COMMIT,
+                &StoreCommitParams {
+                    store_id: rw_open.store_id.clone(),
+                    caller: Some("human:owner".into()),
+                    preconditions: vec![],
+                    ops: vec![CommitOp::PutNode {
+                        id: Some(id.clone()),
+                        tags: vec!["feed".into()],
+                        owner: "human:owner".into(),
+                        body: json!({ "n": i }),
+                    }],
+                    ..Default::default()
+                },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap();
+        for sid in [&rw_open.store_id, &ro_first.store_id, &ro_uri_open.store_id] {
+            let r: StoreReadResult = peer
+                .call_typed(
+                    METHOD_STORE_READ,
+                    &StoreReadParams {
+                        store_id: sid.clone(),
+                        req: StoreRead::Node { id: id.clone() },
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(r, StoreReadResult::Node(Some(_))));
+        }
+    }
+
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    for sid in [
+        mem_ro.store_id,
+        mem_rw.store_id,
+        mem_a.store_id,
+        mem_b.store_id,
+        ro_first.store_id,
+        ro_uri_open.store_id,
+        sib_id,
+        rw_open.store_id,
+    ] {
+        let closed: StoreCloseResult = peer
+            .call_typed(
+                METHOD_STORE_CLOSE,
+                &StoreCloseParams { store_id: sid },
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(closed.closed);
+    }
+
+    shutdown.cancel();
+    drop(peer);
+    server_task.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_unix_rpc_multiplexes_handles_pushes_ro_sibling_and_isolates_tokens() {
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{
+        mint_store_auth_token, socket_admin_token_path, write_admin_token_file, Caller, NodePutReq,
+        RpcStoreBackend, RpcStoreOpener, Store, StoreOpener as _, StoreTarget,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pooled.db");
+    let sock_path = dir.path().join("pooled.sock");
+    let secret = [0x42u8; 32];
+    write_admin_token_file(&socket_admin_token_path(&sock_path), &secret).unwrap();
+    let ro_tok = mint_store_auth_token(&secret, None, "agent:w2").unwrap();
+    let w1 = Caller::new("agent:w1");
+
+    // Seed the SQLite store in WAL mode so read-only sibling opens attach cleanly, including an
+    // agent:w1-private note to assert cross-token principal isolation on the shared pool.
+    {
+        let seed = impromptu_store::open_sqlite_store(&db_path).unwrap();
+        seed.node_put(
+            &w1,
+            NodePutReq {
+                id: Some("seed".into()),
+                tags: vec!["task".into()],
+                body: json!({"n": 0}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+        seed.node_put(
+            &w1,
+            NodePutReq {
+                id: Some("note:w1-secret".into()),
+                tags: vec!["note".into(), "visibility:owner_only".into()],
+                body: json!({"secret": "only-owner"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    }
+
+    fn spawn_server(
+        sock: std::path::PathBuf,
+        db: std::path::PathBuf,
+        sec: [u8; 32],
+        accepted: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+    ) -> (tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>) {
+        let auth = StoreServerAuth::with_secret(sec, None)
+            .with_primary_target(db.to_string_lossy().into_owned());
+        let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+        let sd = tokio_util::sync::CancellationToken::new();
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let sd_srv = sd.clone();
+        let task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    () = sd_srv.cancelled() => break,
+                    acc = listener.accept() => {
+                        let Ok((stream, _)) = acc else { break };
+                        accepted.fetch_add(1, Ordering::AcqRel);
+                        active.fetch_add(1, Ordering::AcqRel);
+                        let active_c = Arc::clone(&active);
+                        let conn_sd = sd_srv.child_token();
+                        let conn_sd_wait = conn_sd.clone();
+                        let r = build_store_registry_with_auth(
+                            "store",
+                            Some("0.1.0"),
+                            opener.clone(),
+                            auth.clone(),
+                            conn_sd,
+                        )
+                        .unwrap();
+                        conns.push(tokio::spawn(async move {
+                            let (sr, sw) = stream.into_split();
+                            RpcPeer::serve(BufReader::new(sr), sw, r, Some(conn_sd_wait)).await;
+                            active_c.fetch_sub(1, Ordering::AcqRel);
+                        }));
+                    }
+                }
+            }
+            for c in conns {
+                let _ = c.await;
+            }
+        });
+        (sd, task)
+    }
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let (sd1, srv1) = spawn_server(
+        sock_path.clone(),
+        db_path.clone(),
+        secret,
+        Arc::clone(&accepted),
+        Arc::clone(&active),
+    );
+
+    // 1. 8 `RpcStoreOpener` handles sharing `(sock, token)` across default + scoped opens
+    //    multiplex onto 1 physical UDS socket, and a read-only sibling handle receives immediate
+    //    live push notifications via `sibling_hooks` when a RW handle commits.
+    let sock_c = sock_path.clone();
+    let db_c = db_path.clone();
+    let db_str = db_path.to_string_lossy().into_owned();
+    let accepted_c = Arc::clone(&accepted);
+    let w1_c = w1.clone();
+    let (rw_keep, scoped_keep) = tokio::task::spawn_blocking(move || {
+        let target = StoreTarget::Sqlite(db_c);
+        let mut stores = Vec::new();
+        for i in 0..8 {
+            let opener = RpcStoreOpener::default().with_store_socket(&sock_c);
+            let s = if i % 2 == 0 {
+                opener.open(&target).unwrap()
+            } else {
+                opener.open_with_params(&target, Some("tasks"), None).unwrap()
+            };
+            stores.push(s);
+        }
+        assert_eq!(
+            accepted_c.load(Ordering::Acquire),
+            1,
+            "8 RpcStoreOpener handles (default + scoped) must share 1 pooled UDS connection"
+        );
+
+        // Open a read-only handle (with `agent:w2` token) and verify:
+        // (a) instant (<150ms) `sibling_hooks` live push wake when RW commits (even with WAL poll disabled/slow),
+        // (b) strict read-only write rejection and `self_only` principal isolation.
+        let ro_store = Store::from_backend(Arc::new(
+            RpcStoreBackend::connect_unix_with_token(
+                &sock_c,
+                Some(ro_tok),
+                StoreOpenParams {
+                    target: db_str.clone(),
+                    read_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        assert_eq!(
+            accepted_c.load(Ordering::Acquire),
+            2,
+            "distinct read-only token handle uses its own UDS connection"
+        );
+        assert!(
+            ro_store.node_get("note:w1-secret").is_err(),
+            "agent:w2 token must not read owner_only node"
+        );
+        let mut ro_rx = ro_store.subscribe_all().unwrap();
+        let mut pooled_rx = stores[1].subscribe_all().unwrap();
+        // Flush `store/watch` setup on both sockets before committing.
+        assert!(ro_store.node_get("seed").unwrap().is_some());
+        assert!(stores[1].node_get("seed").unwrap().is_some());
+        let t_commit = std::time::Instant::now();
+        let committed = stores[0]
+            .node_put(
+                &w1_c,
+                NodePutReq {
+                    id: Some("live-1".into()),
+                    tags: vec!["task".into()],
+                    body: json!({"ok": true}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        let mut saw_ro = false;
+        let mut saw_pooled = false;
+        while t_commit.elapsed() < Duration::from_secs(2) && !(saw_ro && saw_pooled) {
+            if let Some(ev) = ro_rx.try_recv() {
+                if ev.head_seq >= committed.version {
+                    saw_ro = true;
+                }
+            }
+            if let Some(ev) = pooled_rx.try_recv() {
+                if ev.head_seq >= committed.version {
+                    saw_pooled = true;
+                }
+            }
+            if !(saw_ro && saw_pooled) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(saw_ro, "RO sibling watch must receive RW commit via sibling_hooks");
+        assert!(saw_pooled, "pooled sibling watch must receive RW commit");
+        assert_eq!(ro_store.node_get("live-1").unwrap().unwrap().body["ok"], json!(true));
+        for s in &stores {
+            assert_eq!(s.node_get("live-1").unwrap().unwrap().body["ok"], json!(true));
+        }
+        assert!(
+            ro_store
+                .node_put(
+                    &Caller::new("agent:w2"),
+                    NodePutReq {
+                        id: Some("ro-denied".into()),
+                        tags: vec!["task".into()],
+                        body: json!({}),
+                        expected_version: None,
+                    },
+                )
+                .is_err(),
+            "read-only handle must reject writes"
+        );
+        drop(ro_rx);
+        drop(ro_store);
+
+        // 2. `with_isolated_driver()` opens its own dedicated connection and drops cleanly.
+        let iso = RpcStoreOpener::default()
+            .with_store_socket(&sock_c)
+            .with_isolated_driver()
+            .open(&target)
+            .unwrap();
+        assert_eq!(
+            accepted_c.load(Ordering::Acquire),
+            3,
+            "with_isolated_driver() must open a dedicated non-pooled UDS connection"
+        );
+        assert_eq!(iso.node_get("live-1").unwrap().unwrap().body["ok"], json!(true));
+
+        // 2b. `open_sibling` works across both pooled and isolated connections (exercising
+        //     `SharedStoreOpener::sibling_hooks`) without opening extra UDS sockets, and
+        //     `cancel_reconnect()` on one pooled sibling/handle does not cancel surviving peers.
+        let sib_pooled = Store::from_backend(
+            stores[0].backend().open_sibling("telemetry.db").unwrap().expect("pooled sibling"),
+        );
+        let sib_iso = Store::from_backend(
+            iso.backend().open_sibling("telemetry.db").unwrap().expect("isolated sibling"),
+        );
+        sib_pooled
+            .node_put(
+                &Caller::new("agent:w1"),
+                NodePutReq {
+                    id: Some("sib-1".into()),
+                    tags: vec!["metric".into()],
+                    body: json!({"v": 7}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(sib_iso.node_get("sib-1").unwrap().unwrap().body["v"], json!(7));
+        assert_eq!(accepted_c.load(Ordering::Acquire), 3, "open_sibling must reuse existing UDS");
+        sib_pooled.backend().cancel_reconnect();
+        assert!(
+            sib_pooled.backend().open_sibling("other.db").is_err(),
+            "stopped pooled lease must reject open_sibling"
+        );
+        drop(sib_pooled);
+        drop(sib_iso);
+        drop(iso);
+
+        // 3. Cancelling reconnect on one pooled handle and dropping 6 of 8 pooled handles +
+        //    subscriber preserves the single shared connection and surviving peers' reconnect.
+        drop(pooled_rx);
+        let rw_keep = stores.remove(0);
+        let scoped_keep = stores.remove(0);
+        stores[0].backend().cancel_reconnect();
+        drop(stores);
+        assert_eq!(
+            rw_keep.node_get("seed").unwrap().unwrap().body["n"],
+            json!(0),
+            "remaining pooled handles stay healthy after sibling handles drop"
+        );
+        assert_eq!(scoped_keep.node_get("seed").unwrap().unwrap().body["n"], json!(0));
+        (rw_keep, scoped_keep)
+    })
+    .await
+    .unwrap();
+
+    // Dropping `b_other` closes its isolated connection while `(rw_keep, ro_keep)` hold 1 socket.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active.load(Ordering::Acquire) != 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(active.load(Ordering::Acquire), 1, "dropped token connection must exit cleanly");
+
+    // 3. Restart the UDS server in place; surviving handles transparently reconnect onto 1 socket.
+    sd1.cancel();
+    srv1.await.unwrap();
+    let accepted2 = Arc::new(AtomicUsize::new(0));
+    let active2 = Arc::new(AtomicUsize::new(0));
+    let (sd2, srv2) = spawn_server(
+        sock_path.clone(),
+        db_path.clone(),
+        secret,
+        Arc::clone(&accepted2),
+        Arc::clone(&active2),
+    );
+
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if rw_keep
+                .node_put(
+                    &w1,
+                    NodePutReq {
+                        id: Some("after-restart".into()),
+                        tags: vec!["task".into()],
+                        body: json!({"v": 2}),
+                        expected_version: None,
+                    },
+                )
+                .is_ok()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "pooled handle did not reconnect");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(scoped_keep.node_get("after-restart").unwrap().unwrap().body["v"], json!(2));
+        assert_eq!(
+            accepted2.load(Ordering::Acquire),
+            1,
+            "surviving same-token handles must share 1 reconnected UDS socket"
+        );
+        drop(rw_keep);
+        drop(scoped_keep);
+    })
+    .await
+    .unwrap();
+
+    // 4. Dropping the last handle shuts down the pooled driver cleanly with 0 leaked sockets.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active2.load(Ordering::Acquire) != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(active2.load(Ordering::Acquire), 0, "all pooled UDS connections must close on drop");
+
+    sd2.cancel();
+    srv2.await.unwrap();
+}

@@ -64,11 +64,12 @@ out-of-process (OOP) plugins:
 
 | Stanza | Fields | Runtime & Validation Semantics |
 |---|---|---|
-| **`[setup]`** | `require_any_binary: bool` (default `false`), `docs_url?: String` (HTTPS) | Optional top-level setup settings. When `require_any_binary = true`, at least one `[[setup.requires_binaries]]` entry MUST be installed and satisfy `min_version` / `identity_match`, even when individual entries set `optional = true` (used by multi-preset plugins such as `plugins/acp` so a fresh enable with zero preset CLIs installed evaluates to `NeedsBinary` rather than falling through to `NeedsAuth`). |
+| **`[setup]`** | `require_any_binary: bool` (default `false`), `docs_url?: String` (HTTPS), `last_verified?: String` (`YYYY-MM-DD`), `update_instructions?: String` (`1..=1024` bytes) | Top-level setup and onboarding metadata (`deny_unknown_fields`). When `require_any_binary = true`, at least one `[[setup.requires_binaries]]` entry MUST be installed and satisfy `min_version` / `identity_match`, even when individual entries set `optional = true` (used by multi-preset plugins such as `plugins/acp` so a fresh enable with zero preset CLIs installed evaluates to `NeedsBinary` rather than falling through to `NeedsAuth`). For harness provider plugins (`[contracts]` `agent_runtime` or `model_provider`), `docs_url`, `last_verified` (fresh within `<= 90` UTC days), and `update_instructions` are required (§2.4). |
+| **`[[setup.steps]]`** | `id: String` (unique plugin ident, `<= 64`), `kind: "detect" \| "install" \| "auth" \| "secret" \| "verify"`, `title: String` (`1..=128` bytes), `body: String` (`1..=1024` bytes), `url?: String` (HTTPS), `url_label?: String` (`1..=64` bytes, requires `url`), `secret_key?: String` (must match a declared `[[setup.secrets]].key`), `optional: bool` (default `false`) | Ordered simplest-happy-path onboarding flow (at most 12 steps, `deny_unknown_fields`), served as the single source of truth over `GET /api/plugins/setup` and `imp plugin setup <id>`. Evaluated into `SetupStepStatus` (`complete \| skipped \| action_required \| optional \| pending`) plus `can_override` and non-secret `detail`. |
 | **`[[setup.requires_binaries]]`** | `name: String`, `binary: String`, `config_key?: String` (e.g. `"binary_path"`), `version_args: Vec<String>` (default `["--version"]`), `version_regex?: String`, `identity_match?: String` (regex rejecting PATH collisions such as a non-OpenAI `codex`), `min_version?: String` (SemVer), `optional: bool` (default `false`), `any_of?: String` (named group requiring `>= 1` present member), `docs_url?: String` (HTTPS), `install.<os>?: Vec<InstallRecipe>`, `uninstall.<os>?: Vec<InstallRecipe>`, `manual_uninstall_instructions?: String` (`<os>` in `macos \| linux \| windows`) | **Probe (`DoorClass::Read`):** Resolves `[plugins.<id>].<config_key>` override or `PATH`, executes direct `argv` (`version_args`, no shell, `<= 3s` timeout, scrubbed env), checks `identity_match` then `version_regex` against `min_version`. **Install / Uninstall (`DoorClass::OneWay`):** Never auto-runs on `plugin enable`, `plugin add`, or startup; always requires explicit human confirmation after previewing the exact command, package manager, and `docs_url` (plus `[Copy command]`; fails closed with `E_OFFLINE_ONE_WAY` when offline). |
 | **`InstallRecipe`** *(element of `install.<os>` / `uninstall.<os>`)* | `id: String` (`^[a-z][a-z0-9_-]{0,31}$`), `label?: String` (required on `install`), `manager?: String` (`"brew" \| "npm" \| "winget" \| "apt" \| "dnf" \| "pacman" \| "cargo" \| "pipx" \| "uv" \| "script"`), `cmd?: Vec<String>`, `shell?: String`, `requires_bin?: String`, `docs_url?: String` (HTTPS) | `cmd` and `shell` are strictly mutually exclusive (exactly one required). Direct package-manager `cmd` recipes rank ahead of `shell` recipes whenever `requires_bin` is on `PATH`. Every `install.<os>` recipe `id` MUST have a matching `uninstall.<os>` recipe `id` or non-empty `manual_uninstall_instructions`. |
 | **`[setup.auth]`** | `label: String`, `probe_cmd?: Vec<String>`, `probe_rpc?: String` (e.g. `"agent_runtime/auth_status"`), `probe_format: "exit_code" \| "json"` (default `"exit_code"`), `ok_json_path?: String` (required when `probe_format = "json"` and exit code alone is insufficient), `login_cmd?: Vec<String>`, `device_login_cmd?: Vec<String>`, `logout_cmd?: Vec<String>`, `satisfies_secrets: Vec<String>` (default `[]`), `docs_url?: String` (HTTPS), `help?: String` | `probe_cmd` and `probe_rpc` are mutually exclusive (exactly one required); probes run non-interactively (`<= 3s`, zero browser launches, scrubbed env). Models **"OAuth login OR API key"** symmetrically: a passing auth probe satisfies every secret in `satisfies_secrets` declared with `required = "unless_auth"`; conversely, a present valid `"unless_auth"` secret satisfies `[setup.auth]` without forcing OAuth. Remote/headless sessions prefer `device_login_cmd` and stream the verification URL and one-time code. |
-| **`[[setup.secrets]]`** | `key: String` (`^[A-Z][A-Z0-9_]{1,63}$`), `label: String`, `required: true \| false \| "unless_auth"` (default `true`), `inject_env?: String` (`^[A-Z][A-Z0-9_]{1,63}$`, defaults to `key`; `argv` injection forbidden), `help?: String`, `console_url?: String` (HTTPS), `placeholder?: String` (non-secret prefix hint, e.g. `"sk-ant-..."`), `shared: bool` (default `true`), `validate?: SecretValidateSpec` (`{ kind: "http_get" \| "rpc" \| "auth_probe", url?: String, header?: String, method?: String }`) | Enumerates every secret a plugin may receive. Optional `validate` executes on `[Save & Verify]` and `imp secret test <KEY>` with `<= 5s` timeout, mapping `401`/`403` to `PluginSetupState::Error` with literal-redacted diagnostics and recording `last_verified_ok` metadata. |
+| **`[[setup.secrets]]`** | `key: String` (`^[A-Z][A-Z0-9_]{1,63}$`), `label?: String`, `env_var?: String` (`^[A-Z][A-Z0-9_]{1,63}$`, defaults to `key`; `argv` injection forbidden), `optional: bool` (default `false`), `description?: String`, `help_url?: String` (canonical HTTPS API-key console URL), `placeholder?: String` (`1..=64` bytes, e.g. `"sk-ant-..."`), `key_prefix?: String` (`1..=24` printable non-space ASCII chars, no `"..."`), `format_hint?: String` (`1..=256` bytes), `find_instructions?: String` (`1..=1024` bytes), `update_instructions?: String` (`1..=1024` bytes), `shared_with: Vec<String>` (default `[]`), `validate?: SetupValidateSpec` (`{ kind: "http_get" \| "rpc" \| "auth_probe", url?: String, header?: String, extra_headers?: BTreeMap<String, String>, method?: String }`) | Enumerates every secret a plugin may receive (`deny_unknown_fields`). `key_prefix` + `format_hint` drive advisory, zero-echo pre-validation (`check_secret_format_hint`) without ever logging, echoing, or passing raw secrets via `argv`. `validate` specifies the declarative live verification probe (`http_get` requires HTTPS `url` + `header` as `Name` or `Name: Scheme` and forbids `method` or `extra_headers` overriding `header`; `rpc` requires `method` only; `auth_probe` requires `[setup.auth]` and no `url`/`header`/`extra_headers`/`method`). |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->
@@ -105,12 +106,18 @@ out-of-process (OOP) plugins:
    prompting `require_any_binary = true` unless the binaries are genuinely
    auxiliary accelerators.
 4. **Secret key, URL & interpolation hygiene:** Reject duplicate `key` or
-   `inject_env` entries, `required = "unless_auth"` when `[setup.auth]` is
-   absent or omits `key` from `satisfies_secrets`, `satisfies_secrets` naming
-   undeclared keys, non-HTTPS `docs_url` / `console_url` / `validate.url`,
-   `placeholder` values that look like full live credentials (`len > 24` with
-   high-entropy suffix), and any `$KEY` / `${KEY}` / `{{KEY}}` secret
-   interpolation inside `cmd`, `args`, `shell`, or `validate.url`.
+   `env_var` entries, `satisfies_secrets` or `steps[].secret_key` naming
+   undeclared keys, non-HTTPS `docs_url` / `help_url` / `steps[].url` /
+   `validate.url`, malformed `last_verified` dates (must be a strict Gregorian
+   `YYYY-MM-DD` in `1970..=9999`), invalid `key_prefix` / `validate` specs,
+   and any `$KEY` / `${KEY}` / `%KEY%` / `{{KEY}}` secret interpolation inside
+   `cmd`, `args`, `shell`, `validate.*`, `help_url`, `docs_url`, or onboarding
+   instruction strings.
+5. **Harness provider default-OFF & onboarding completeness:** Every plugin
+   declaring `[contracts]` `agent_runtime` or `model_provider` MUST satisfy
+   `audit_provider_onboarding` (§2.4), enforced deterministically by
+   `imp/tests/settings_schema_parity_test.rs` and `verifiers/doctor.sh`
+   (hard-fail category `provider-onboarding`).
 
 Receipt file format (`state_dir()/setup_receipts.json`, zero secrets):
 
@@ -189,11 +196,13 @@ help = "Sign in with your Claude subscription, or store ANTHROPIC_API_KEY for me
 [[setup.secrets]]
 key = "ANTHROPIC_API_KEY"
 label = "Anthropic API Key"
-required = "unless_auth"
+env_var = "ANTHROPIC_API_KEY"
+optional = true
 placeholder = "sk-ant-..."
-shared = true
-console_url = "https://console.anthropic.com/settings/keys"
-help = "Optional when signed in via `claude auth login`; required for direct Anthropic API billing."
+key_prefix = "sk-ant-"
+shared_with = ["models"]
+help_url = "https://platform.claude.com/keys/api-keys"
+description = "Optional when signed in via `claude auth login`; required for direct Anthropic API billing."
 
 [config_schema]
 type = "object"
@@ -269,11 +278,13 @@ help = "Sign in with ChatGPT, or store OPENAI_API_KEY for API-metered usage."
 [[setup.secrets]]
 key = "OPENAI_API_KEY"
 label = "OpenAI API Key"
-required = "unless_auth"
+env_var = "OPENAI_API_KEY"
+optional = true
 placeholder = "sk-..."
-shared = true
-console_url = "https://platform.openai.com/api-keys"
-help = "Optional when signed in with `codex login`; required for headless API-key billing."
+key_prefix = "sk-"
+shared_with = ["models"]
+help_url = "https://platform.openai.com/api-keys"
+description = "Optional when signed in with `codex login`; required for headless API-key billing."
 ```
 
 #### Example C — `plugins/acp/plugin.toml` (Multi-preset `require_any_binary = true`)
@@ -345,11 +356,12 @@ help = "Authenticate inside your selected ACP CLI (`agy`, `gemini`, or `opencode
 [[setup.secrets]]
 key = "GEMINI_API_KEY"
 label = "Gemini API Key"
-required = "unless_auth"
+optional = true
 placeholder = "AIza..."
-shared = true
-console_url = "https://aistudio.google.com/apikey"
-help = "Shared with the peer `gemini` model provider plugin when granted."
+key_prefix = "AIza"
+shared_with = ["gemini", "models"]
+help_url = "https://aistudio.google.com/apikey"
+description = "Shared with the peer `gemini` model provider plugin when granted."
 ```
 
 #### Example D — Plain API-Only Model Provider (`ModelDecl.schemes`, Zero Binaries)
@@ -378,13 +390,94 @@ schemes = ["openai"]
 [[setup.secrets]]
 key = "OPENAI_API_KEY"
 label = "OpenAI API Key"
-required = true
+optional = false
 placeholder = "sk-..."
-shared = true
-console_url = "https://platform.openai.com/api-keys"
-help = "Used by native `imp` turns calling `openai:*` models; merges quota bucket with `codex` via key_fp8 when sharing a key."
+key_prefix = "sk-"
+shared_with = ["codex", "models"]
+help_url = "https://platform.openai.com/api-keys"
+description = "Used by native `imp` turns calling `openai:*` models; merges quota bucket with `codex` via key_fp8 when sharing a key."
 validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
 ```
+
+### 2.4 Harness Provider Onboarding Contract & Freshness Audit
+
+Harness provider plugins are identified structurally by declaring
+`agent_runtime` or `model_provider` in `[contracts]`
+(`PROVIDER_CONTRACTS` in `plugins/services/src/plugin_setup/onboarding.rs`).
+L1 coordinator plugins (`plugins/agents`, `plugins/models`) omit those
+provider contracts and remain enabled by default. (For live, authoritative
+onboarding text and URLs, read each provider's `plugin.toml` directly; the
+snippets in §2.3 are abbreviated schema illustrations.)
+
+1. **Off by default (`default_enabled = false`):** Every harness provider
+   manifest MUST explicitly declare `default_enabled = false` at the top level
+   and on every `[[groups]]` entry. Disabled providers are not spawned or
+   probed during `PluginHost` startup, produce zero `setup_required` Inbox
+   cards, and report zero `imp doctor` issues. User config
+   (`[plugins.<id>] enabled = true`) overrides the default without mutating
+   the reported manifest `default_enabled`. Disabling a provider never deletes
+   stored `SecretStore` keys; rotating a key via
+   `PUT /api/plugins/{id}/secrets` or `imp secret set <KEY> --plugin <id>`
+   overwrites atomically with no server restart.
+2. **Single source of truth:** Each provider's `[setup]` MUST declare
+   `docs_url`, `last_verified`, `update_instructions`, and ordered
+   `[[setup.steps]]` starting with `kind = "detect"` (auto-detect existing
+   CLI, OAuth session, or env/vault/keychain key first), including
+   `kind = "verify"`, and including `install`, `auth`, and `secret` whenever
+   `requires_binaries`, `auth`, or `secrets` are declared. Every
+   `[[setup.secrets]]` entry MUST declare `help_url` (official HTTPS console
+   URL), `key_prefix`, `format_hint`, `find_instructions`,
+   `update_instructions`, and `validate`. Production Rust/TS/JS/HTML code MUST
+   NOT hardcode duplicate provider console URLs or verbatim onboarding copy
+   outside `plugin.toml`.
+3. **API & CLI projection:** `GET /api/plugins/setup` (and
+   `imp plugin setup <id>` in text and `--json` modes) returns
+   `PluginSetupReport` with `default_enabled`, `is_harness_provider`,
+   enriched `secrets[]` (`label`, `key_prefix`, `format_hint`,
+   `find_instructions`, `update_instructions`, `validate`,
+   `satisfied_by_auth`, `can_override`), and `onboarding:
+   SetupOnboardingReport`:
+   - `freshness`: `{ status: "fresh" | "stale" | "future" | "missing" |
+     "invalid", last_verified, age_days, max_age_days: 90, stale }`.
+   - `auto_detected`: `{ already_authenticated, binaries_ready,
+     detected_binaries, sources, detected_secret_keys, can_override_key }`,
+     where `sources` lists `cli_auth | keychain | vault | environment` (never
+     secret bytes). When `already_authenticated` is `true`, UI/CLI flows skip
+     key creation (`secret` step becomes `complete` or `skipped`) while
+     keeping "Update / override key" available whenever `can_override_key` is
+     `true` (set when the manifest declares at least one secret and either
+     `already_authenticated` is `true` or `detected_secret_keys` is non-empty,
+     so fresh unconfigured providers stay `false`).
+   - `steps[]`: each declared step plus computed `status`, `can_override`, and
+     non-secret `detail`.
+   - `PUT /api/plugins/{id}/secrets` (and `imp secret set`) runs
+     `check_secret_format_hint` and returns an optional advisory
+     `format_warning` when a value contains whitespace or misses `key_prefix`
+     — never rejecting custom/enterprise keys and never echoing any byte,
+     prefix, suffix, or length of the submitted secret.
+   - Semantic onboarding validation (`validate_setup_onboarding` in
+     `plugins/services/src/plugin_setup/onboarding.rs`, complementing
+     `core`'s `deny_unknown_fields` schema and `validate_manifest_setup`)
+     runs during discovery (`append_discovery_contract_checks`),
+     `evaluate_plugin_setup` (failing closed with `PluginSetupState::Error`
+     and `onboarding: None` so unvalidated URLs/steps are never served), and
+     `audit_provider_onboarding`.
+   - Note for API-only `plugins/gemini`: `GEMINI_API_KEY` is declared with
+     `optional = false` so enabling `gemini` without a stored or ambient
+     `GEMINI_API_KEY` surfaces `needs_secret` in `PluginHost` rather than
+     falsely reporting `ready`. Caveat: `PluginHost` checks only the declared
+     `GEMINI_API_KEY` slot, so it still gates `gemini` with
+     `[setup:needs_secret]` even when `GOOGLE_API_KEY`,
+     `[gemini].api_key_env`, `[gemini].api_key`, or
+     `[gemini].allow_unauthenticated = true` is configured instead.
+4. **90-day freshness SLA:** `last_verified` is compared against UTC today
+   (allowing `+1` day forward tolerance for timezone skew). Stamps older than
+   `90` days are flagged `stale` and fail `audit_provider_onboarding`,
+   `imp/tests/settings_schema_parity_test.rs`, and `verifiers/doctor.sh`
+   (downstream overlay manifests are checked by the downstream doctor). To
+   refresh a stamp, re-verify the official console/docs URLs, CLI auth
+   commands, and key prefix against primary sources before bumping
+   `last_verified`.
 
 ## 3. Three-Tier `SecretStore` & Seven Hard Security Invariants
 
@@ -417,7 +510,7 @@ per-plugin lookup precedence:
 3. **Tier 3 — Read-Only Ambient Environment (`std::env::var`):** Consulted only
    when neither keychain nor vault holds a matching entry and the plugin
    declares `<KEY>` in `[[setup.secrets]]`. Never persisted or copied into the
-   vault/keychain; reported as `backend = "env"`.
+   vault/keychain; reported as `backend = "environment"`.
 
 **Resolution order for `(plugin_id, key)`:**
 `plugin:<plugin_id>/<KEY>` (keychain, then vault) -> `global/<KEY>` where
@@ -627,7 +720,7 @@ Example `GET /api/plugins/setup` payload (metadata-only, zero secrets):
           "present": false,
           "backend": null,
           "granted_plugins": [],
-          "console_url": "https://console.anthropic.com/settings/keys",
+          "help_url": "https://platform.claude.com/keys/api-keys",
           "updated_ms": null,
           "last_verified_ok": null
         }

@@ -13513,3 +13513,919 @@ async fn merge_train_timeout_shrink_retains_fresh_candidate_under_baseline_red_w
     assert_eq!(b5.submitted.len() + b6.submitted.len(), 3);
 }
 
+#[tokio::test]
+async fn m2_1_mid_batch_pause_train_finishes_safe_checkpoint_on_submit_and_promote() {
+    use impromptu_flywheel::control::{
+        apply_train_follow_up, handle_control_rpc, ControlAction, ControlReq, DoorClass, TrainLane,
+    };
+
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    let empty_ledger = BTreeMap::new();
+
+    // Two overlapping approved tasks so Wave 1 submits `t-sub-1` and Wave 2 would submit `t-sub-2`,
+    // plus an already-submitted `t-prom-1` (rev 201).
+    put_flywheel_task(
+        &store,
+        "t-prom-1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 201, "file_scopes": ["core/**"] }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-sub-1",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "901", "file_scopes": ["ui/**"], "created_at": 100 }),
+    );
+    put_flywheel_task(
+        &store,
+        "t-sub-2",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "pending_cl": "902", "file_scopes": ["ui/**"], "created_at": 200 }),
+    );
+
+    let sub_entered = Arc::new(tokio::sync::Notify::new());
+    let sub_release = Arc::new(tokio::sync::Notify::new());
+    let prom_entered = Arc::new(tokio::sync::Notify::new());
+    let prom_release = Arc::new(tokio::sync::Notify::new());
+
+    let inner = MockTrainHarness {
+        submit_barrier: Some(("t-sub-1".into(), sub_entered.clone(), sub_release.clone())),
+        canary_entered: Some((209, prom_entered.clone(), prom_release.clone())),
+        ..Default::default()
+    };
+    inner.submit_results.lock().unwrap().insert(
+        "t-sub-1".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 205,
+            receipt: json!({ "submitted_cl": 205 }),
+        },
+    );
+    inner.submit_results.lock().unwrap().insert(
+        "t-sub-2".into(),
+        SubmitOutcome::Submitted {
+            submitted_cl: 209,
+            receipt: json!({ "submitted_cl": 209 }),
+        },
+    );
+    let harness = Arc::new(inner);
+    let train = PromoteTrain::with_runners(
+        store.clone(),
+        Caller::new("human:owner"),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+        harness.clone(),
+        harness.clone(),
+    );
+
+    let ctl = |action: ControlAction, lane: TrainLane, reason: Option<&str>, op: &str| {
+        let mut req: ControlReq = serde_json::from_value(json!({
+            "action": action.as_str(),
+            "lane": lane.as_str(),
+            "reason": reason,
+            "client_op_id": op,
+            "caller_principal": "human:owner",
+        }))
+        .unwrap();
+        req.http_envelope = true;
+        let (resp, fu) = handle_control_rpc(
+            &store,
+            &Caller::new("human:owner"),
+            true,
+            &cfg,
+            &req,
+            &empty_ledger,
+        )
+        .unwrap();
+        apply_train_follow_up(&train, &fu);
+        resp
+    };
+
+    // 1. Mid-batch `pause_train(lane="submit")`: while `t-sub-1` is actively submitting, operator
+    //    pauses the Submit lane. `t-sub-1` finishes its atomic submit cleanly, `t-sub-2` is NOT
+    //    started, `paused: true` is preserved on `STATE_MERGE_TRAIN_KEY` without clobbering, and a
+    //    subsequent `run_submit_once()` is a safe no-op until `resume_train(lane="submit")`.
+    let sub_train = train.clone();
+    let sub_fut = tokio::spawn(async move { sub_train.run_submit_once().await });
+    tokio::time::timeout(Duration::from_secs(5), sub_entered.notified())
+        .await
+        .expect("t-sub-1 entered submit");
+
+    let sub_pause = ctl(
+        ControlAction::PauseTrain,
+        TrainLane::Submit,
+        Some("freeze submit mid-batch"),
+        "op-mid-sub-pause",
+    );
+    assert_eq!(sub_pause.receipt.door, DoorClass::TwoWay);
+    assert!(train.is_submit_paused().unwrap());
+
+    sub_release.notify_one();
+    let sub1 = sub_fut.await.unwrap().unwrap();
+    assert_eq!(sub1.submitted, vec![("t-sub-1".to_string(), 205)]);
+    assert_eq!(
+        harness.submit_calls.lock().unwrap().as_slice(),
+        &["t-sub-1".to_string()],
+        "paused submit lane must not start Wave 2 (t-sub-2)"
+    );
+    assert!(train.is_submit_paused().unwrap(), "checkpoint must preserve paused=true");
+    let eff_merge = train.effective_merge_train_state().unwrap();
+    assert!(eff_merge.paused);
+    assert_eq!(eff_merge.pause_reason.as_deref(), Some("freeze submit mid-batch"));
+    assert_eq!(eff_merge.paused_by.as_deref(), Some("human:owner"));
+
+    // Next tick refuses to submit while paused.
+    let sub_while_paused = train.run_submit_once().await.unwrap();
+    assert!(sub_while_paused.submitted.is_empty());
+    assert!(store.node_get("t-sub-2").unwrap().unwrap().body.get("submitted_cl").is_none());
+
+    // Resuming Submit lane cleanly drains `t-sub-2`.
+    let sub_resume = ctl(
+        ControlAction::ResumeTrain,
+        TrainLane::Submit,
+        None,
+        "op-mid-sub-resume",
+    );
+    assert_eq!(sub_resume.receipt.door, DoorClass::TwoWay);
+    assert!(!train.is_submit_paused().unwrap());
+    let sub2 = train.run_submit_once().await.unwrap();
+    assert_eq!(sub2.submitted, vec![("t-sub-2".to_string(), 209)]);
+
+    // 2. Mid-batch `pause_train(lane="promote")`: while tip rev 209 is actively in canary (with a
+    //    newer submitted batch `t-prom-2` @ rev 220 queued right behind it), operator pauses the
+    //    Promote lane. Rev 209 finishes its atomic promote & checkpoint (`last_promoted_rev == 209`),
+    //    `paused: true` is preserved via `merge_control_from`, and rev 220 is NOT started until
+    //    `resume_train(lane="promote")`.
+    let prom_train = train.clone();
+    let prom_fut = tokio::spawn(async move { prom_train.run_promote_once().await });
+    tokio::time::timeout(Duration::from_secs(5), prom_entered.notified())
+        .await
+        .expect("rev 209 entered canary");
+
+    put_flywheel_task(
+        &store,
+        "t-prom-2",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({ "submitted_cl": 220, "file_scopes": ["plugins/flywheel/**"] }),
+    );
+    let prom_pause = ctl(
+        ControlAction::PauseTrain,
+        TrainLane::Promote,
+        Some("hold promote after active batch"),
+        "op-mid-prom-pause",
+    );
+    assert_eq!(prom_pause.receipt.door, DoorClass::TwoWay);
+    assert!(train.is_promote_paused().unwrap());
+
+    prom_release.notify_one();
+    let out1 = prom_fut.await.unwrap().unwrap();
+    match out1 {
+        PromoteStepOutcome::Promoted {
+            target_rev,
+            max_binary_cl,
+            tier,
+            mut closed_tasks,
+        } => {
+            closed_tasks.sort();
+            assert_eq!(target_rev, 209);
+            assert_eq!(max_binary_cl, 209);
+            assert_eq!(tier, BatchTier::Binary);
+            assert_eq!(closed_tasks, vec!["t-prom-1", "t-sub-1", "t-sub-2"]);
+        }
+        other => panic!("expected Promoted(209), got {other:?}"),
+    }
+    assert!(train.is_promote_paused().unwrap(), "promote checkpoint must not clobber paused=true");
+    let (pst, _) = train.load_state().unwrap();
+    assert_eq!(pst.last_promoted_rev, 209);
+    assert!(pst.paused);
+    assert_eq!(pst.pause_reason.as_deref(), Some("hold promote after active batch"));
+    assert_eq!(pst.paused_by.as_deref(), Some("human:owner"));
+    assert!(store.node_get("t-prom-1").unwrap().unwrap().has_tag("status:done"));
+    assert!(store.node_get("t-prom-2").unwrap().unwrap().has_tag("status:approved"));
+
+    // Next promote tick refuses to advance past 209 while paused.
+    let paused_out = train.run_promote_once().await.unwrap();
+    assert_eq!(paused_out, PromoteStepOutcome::Idle);
+    assert_eq!(train.load_state().unwrap().0.last_promoted_rev, 209);
+
+    // Resuming Promote lane cleanly promotes queued rev 220 (`t-prom-2`) to `last_promoted_rev == 220`.
+    let prom_resume = ctl(
+        ControlAction::ResumeTrain,
+        TrainLane::Promote,
+        None,
+        "op-mid-prom-resume",
+    );
+    assert_eq!(prom_resume.receipt.door, DoorClass::TwoWay);
+    assert!(!train.is_promote_paused().unwrap());
+    let out2 = train.run_promote_once().await.unwrap();
+    assert_eq!(
+        out2,
+        PromoteStepOutcome::Promoted {
+            target_rev: 220,
+            max_binary_cl: 220,
+            tier: BatchTier::Binary,
+            closed_tasks: vec!["t-prom-2".to_string()],
+        }
+    );
+    assert_eq!(train.load_state().unwrap().0.last_promoted_rev, 220);
+}
+
+#[test]
+fn m2_1_direct_rpc_and_before_commit_guard_reject_non_human_unpark_epoch_forgery() {
+    use impromptu_flywheel::control::{handle_control_rpc, ControlError, ControlReq};
+
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    let empty_ledger = BTreeMap::new();
+
+    put_flywheel_task(
+        &store,
+        "t-guard-1",
+        "imp::flywheel",
+        "blocked",
+        &["parked", "circuit-open"],
+        json!({
+            "parked": true,
+            "parked_stage": "dispatch",
+            "parked_reason": "max failures",
+            "blocked_kind": "parked",
+        }),
+    );
+
+    // 1. Direct `handle_control_rpc` rejects non-human callers even if invoked outside HTTP relay.
+    let unpark_req: ControlReq = serde_json::from_value(json!({
+        "action": "unpark_task",
+        "task_id": "t-guard-1",
+        "client_op_id": "op-agent-direct",
+    }))
+    .unwrap();
+    for bad_caller in ["agent:worker1", "agent:lead", "flywheel"] {
+        let err = handle_control_rpc(
+            &store,
+            &Caller::new(bad_caller),
+            false,
+            &cfg,
+            &unpark_req,
+            &empty_ledger,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ControlError::PermissionDenied(_)), "{bad_caller}: {err:?}");
+    }
+    // Even with `is_trusted_host = true`, a non-human `caller_principal` is rejected (403).
+    let mut forged_host_req = unpark_req.clone();
+    forged_host_req.caller_principal = Some("agent:worker1".into());
+    let err = handle_control_rpc(
+        &store,
+        &Caller::new("human:owner"),
+        true,
+        &cfg,
+        &forged_host_req,
+        &empty_ledger,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ControlError::PermissionDenied(_)), "{err:?}");
+
+    // 2. Direct `Store.node_put` from `agent:worker1` or `agent:lead` attempting to forge
+    //    `unpark_epoch`, `unpark_by`, `unpark_at_ms`, or `last_unpark` is blocked by the
+    //    `store.commit.before` guard (`specs/flywheel.md` §3.3, Edge Case #8).
+    for (agent, forged_field, forged_val) in [
+        ("agent:worker1", "unpark_epoch", json!(1)),
+        ("agent:lead", "unpark_epoch", json!(2)),
+        ("agent:worker1", "unpark_by", json!("human:owner")),
+        ("agent:worker1", "unpark_at_ms", json!(123_456)),
+        ("agent:worker1", "last_unpark", json!({"unpark_by": "human:owner"})),
+    ] {
+        let cur = store.node_get("t-guard-1").unwrap().unwrap();
+        let mut body = cur.body.clone();
+        body[forged_field] = forged_val;
+        let res = store.node_put(
+            &Caller::new(agent),
+            NodePutReq {
+                id: Some("t-guard-1".into()),
+                tags: cur.tags.clone(),
+                body,
+                expected_version: Some(cur.version),
+            },
+        );
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("permission denied")),
+            "{agent} forging {forged_field} must fail with permission denied, got: {res:?}"
+        );
+    }
+
+    // 3. Verified `human:owner` unparks cleanly (`unpark_epoch = 1`), and a subsequent legitimate
+    //    `agent:worker1` status update that preserves the human `unpark_*` fields succeeds while an
+    //    attempt to bump `unpark_epoch` to 2 or clear it is still rejected.
+    let (ok, _) = handle_control_rpc(
+        &store,
+        &Caller::new("human:owner"),
+        false,
+        &cfg,
+        &unpark_req,
+        &empty_ledger,
+    )
+    .unwrap();
+    assert!(ok.ok);
+    let after = store.node_get("t-guard-1").unwrap().unwrap();
+    assert_eq!(after.body["unpark_epoch"], 1);
+    assert_eq!(after.body["unpark_by"], "human:owner");
+
+    let mut legit_body = after.body.clone();
+    legit_body["status"] = json!("in_progress");
+    legit_body["owner"] = json!("agent:worker1");
+    let mut legit_tags: Vec<String> = after
+        .tags
+        .iter()
+        .filter(|t| !t.starts_with("status:"))
+        .cloned()
+        .collect();
+    legit_tags.push("status:in_progress".into());
+    let claimed = store
+        .node_put(
+            &Caller::new("agent:worker1"),
+            NodePutReq {
+                id: Some("t-guard-1".into()),
+                tags: legit_tags.clone(),
+                body: legit_body.clone(),
+                expected_version: Some(after.version),
+            },
+        )
+        .expect("agent claim preserving existing unpark_epoch must succeed");
+
+    let mut bump_body = legit_body;
+    bump_body["unpark_epoch"] = json!(2);
+    let bump_err = store
+        .node_put(
+            &Caller::new("agent:worker1"),
+            NodePutReq {
+                id: Some("t-guard-1".into()),
+                tags: legit_tags,
+                body: bump_body,
+                expected_version: Some(claimed.version),
+            },
+        )
+        .unwrap_err();
+    assert!(bump_err.contains("permission denied"), "{bump_err}");
+}
+
+#[test]
+fn store_principal_promote_train_preserves_concurrent_owner_pause_and_rev() {
+    use impromptu_flywheel::control::{handle_control_rpc, ControlReq};
+    use impromptu_flywheel::{
+        MergeTrainState, PromoteTrain, PromoteTrainState, STATE_PROMOTE_TRAIN_KEY,
+    };
+    use impromptu_store::format_state_node_id;
+
+    let cfg = train_test_cfg();
+    let store = store_with_flywheel(cfg.clone());
+    let empty_ledger = BTreeMap::new();
+    let train = PromoteTrain::new(
+        store.clone(),
+        Caller::store(),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+    );
+
+    // 1. Daemon (`store` principal) starts an in-flight batch at rev 100 (unpaused, control_seq=0).
+    let initial = PromoteTrainState {
+        last_promoted_rev: 100,
+        updated_at_ms: 1_000,
+        ..Default::default()
+    };
+    let ver1 = train.save_state(&initial, 0).unwrap();
+
+    let initial_mt = MergeTrainState {
+        next_batch_seq: 3,
+        updated_at_ms: 1_000,
+        ..Default::default()
+    };
+    let mt_ver1 = train.save_merge_train_state(&initial_mt, 0).unwrap();
+
+    // 2. Operator (`human:owner`) pauses both lanes while daemon holds stale in-flight snapshots.
+    let pause: ControlReq = serde_json::from_value(json!({
+        "action": "pause_train",
+        "lane": "both",
+        "reason": "deploy freeze",
+        "caller_principal": "human:owner",
+    }))
+    .unwrap();
+    let (pause_resp, _) = handle_control_rpc(
+        &store,
+        &Caller::new("human:owner"),
+        true,
+        &cfg,
+        &pause,
+        &empty_ledger,
+    )
+    .unwrap();
+    assert!(pause_resp.ok);
+
+    // 3. Daemon completes its in-flight batch at rev 400 and checkpoints `state:store:*`:
+    //    MUST preserve `paused=true` + `pause_reason` + `control_seq` on `state:store:*`.
+    let mut finished = initial;
+    finished.last_promoted_rev = 400;
+    finished.last_promoted_binary_rev = 400;
+    finished.updated_at_ms = 2_000;
+    let _ver2 = train.save_state(&finished, ver1).unwrap();
+
+    let mut finished_mt = initial_mt;
+    finished_mt.next_batch_seq = 4;
+    finished_mt.updated_at_ms = 2_000;
+    let _mt_ver2 = train.save_merge_train_state(&finished_mt, mt_ver1).unwrap();
+
+    let store_pt: PromoteTrainState = serde_json::from_value(
+        store
+            .node_get(&format_state_node_id("store", STATE_PROMOTE_TRAIN_KEY).unwrap())
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert!(store_pt.paused, "concurrent owner pause must survive store checkpoint");
+    assert_eq!(store_pt.pause_reason.as_deref(), Some("deploy freeze"));
+    assert_eq!(store_pt.last_promoted_rev, 400);
+    assert!(train.is_promote_paused().unwrap());
+    assert!(train.is_submit_paused().unwrap());
+
+    let eff_mt = train.effective_merge_train_state().unwrap();
+    assert!(eff_mt.paused);
+    assert_eq!(eff_mt.next_batch_seq, 4);
+
+    // 4. Subsequent operator `resume_train` on `state:human:owner:*` preserves rev 400 & seq 4.
+    let resume: ControlReq = serde_json::from_value(json!({
+        "action": "resume_train",
+        "lane": "both",
+        "caller_principal": "human:owner",
+    }))
+    .unwrap();
+    let (resume_resp, _) = handle_control_rpc(
+        &store,
+        &Caller::new("human:owner"),
+        true,
+        &cfg,
+        &resume,
+        &empty_ledger,
+    )
+    .unwrap();
+    assert!(resume_resp.ok);
+    let owner_pt: PromoteTrainState = serde_json::from_value(
+        store
+            .node_get(&format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap())
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert!(!owner_pt.paused);
+    assert_eq!(
+        owner_pt.last_promoted_rev, 400,
+        "owner train control must never regress newer daemon last_promoted_rev"
+    );
+    assert!(!train.is_promote_paused().unwrap());
+    assert!(!train.is_submit_paused().unwrap());
+}
+
+#[test]
+fn r2_train_merge_preserves_refailed_culprit_and_backoff_non_owner_operators_and_deleted_state_cas()
+{
+    use impromptu_flywheel::control::{handle_control_rpc, ControlReq};
+    use impromptu_flywheel::executor::ImpromptuExecutor;
+    use impromptu_flywheel::{
+        BatchTier, LandingGate, MergeTrainCoordinator, MergeTrainState, PromoteTrain,
+        PromoteTrainState, ShellIntegrationWorkspaceOps, STATE_MERGE_TRAIN_KEY,
+        STATE_PROMOTE_TRAIN_KEY,
+    };
+    use impromptu_store::{format_state_node_id, ProtectedWrites};
+    use impromptu_swarm::{configure_swarm_store, swarm_protected_writes_rules};
+
+    let cfg = train_test_cfg();
+    let empty_ledger = BTreeMap::new();
+
+    // Build a policy-enforced Store registering BOTH `ProtectedWrites` (enforcing
+    // `check_state_namespace` + `pinned_tags = ["human:*"]`) and `LandingGate`
+    // (enforcing `store:before_write` landing gate).
+    let policy_store = {
+        let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+        let mut hooks_ctx = Context::new();
+        hooks_ctx
+            .install(&ProtectedWrites::default().with_rules(swarm_protected_writes_rules()))
+            .unwrap();
+        hooks_ctx.install(&LandingGate::new(cfg.clone())).unwrap();
+        let hooks = StoreHooks::new("default", backend.clone(), hooks_ctx).unwrap();
+        let s = Store::from_backend_unhooked(backend).with_hooks(hooks);
+        configure_swarm_store(&s);
+        s
+    };
+
+    // --- P1-3a: Re-failed overridden culprit rev R survives concurrent `pause_train`. ---
+    let train = PromoteTrain::new(
+        policy_store.clone(),
+        Caller::store(),
+        Arc::new(std::sync::RwLock::new(cfg.clone())),
+    );
+    let mut s0 = PromoteTrainState {
+        last_promoted_rev: 700,
+        blocked_culprit_cl: Some(777),
+        blocked_batch_tip: Some(777),
+        blocked_culprit_tier: Some(BatchTier::Binary),
+        updated_at_ms: 1_000,
+        ..Default::default()
+    };
+    s0.failed_revs.insert(777, "canary_gate_failed".into());
+    let pv1 = train.save_state(&s0, 0).unwrap();
+
+    // Override culprit 777 via canonical `human:owner` control state (control_seq=1, override_seq=1).
+    let kick_override: ControlReq = serde_json::from_value(json!({
+        "action": "kick_train",
+        "lane": "promote",
+        "override_culprit_rev": 777,
+        "reason": "suspected infra flake",
+    }))
+    .unwrap();
+    handle_control_rpc(
+        &policy_store,
+        &Caller::new("human:owner"),
+        false,
+        &cfg,
+        &kick_override,
+        &empty_ledger,
+    )
+    .unwrap();
+
+    // Daemon absorbs override (override_culprit_seq=1), re-runs rev 777, and 777 fails AGAIN.
+    let owner_after_override: PromoteTrainState = serde_json::from_value(
+        policy_store
+            .node_get(&format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap())
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    assert_eq!(owner_after_override.overridden_culprit_rev, Some(777));
+    assert_eq!(owner_after_override.override_culprit_seq, 1);
+    assert!(owner_after_override.blocked_culprit_cl.is_none());
+
+    let mut refailed = owner_after_override.clone();
+    refailed.blocked_culprit_cl = Some(777);
+    refailed.blocked_batch_tip = Some(777);
+    refailed.blocked_culprit_tier = Some(BatchTier::Binary);
+    refailed
+        .failed_revs
+        .insert(777, "canary_gate_failed_again".into());
+    refailed.updated_at_ms = 2_000;
+
+    // Before daemon saves `refailed`, operator concurrently issues `pause_train(promote)`
+    // (bumping `control_seq` to 2 with stale `overridden_culprit_rev = Some(777)` and `blocked = None`).
+    let pause_promote: ControlReq = serde_json::from_value(json!({
+        "action": "pause_train",
+        "lane": "promote",
+        "reason": "hold while investigating 777",
+    }))
+    .unwrap();
+    handle_control_rpc(
+        &policy_store,
+        &Caller::new("human:owner"),
+        false,
+        &cfg,
+        &pause_promote,
+        &empty_ledger,
+    )
+    .unwrap();
+
+    // Daemon finishes saving `refailed`: MUST keep BOTH `paused = true` AND fresh culprit block 777!
+    let _pv2 = train.save_state(&refailed, pv1).unwrap();
+    let saved_pt = train.load_state().unwrap().0;
+    assert!(saved_pt.paused, "concurrent pause_train must be preserved");
+    assert_eq!(
+        saved_pt.blocked_culprit_cl,
+        Some(777),
+        "fresh culprit re-failure on 777 must NOT be wiped by stale overridden_culprit_rev"
+    );
+    assert!(
+        saved_pt.failed_revs.contains_key(&777),
+        "fresh failed_revs[777] must survive concurrent pause_train"
+    );
+
+    // --- P1-3b: Fresh submit backoff after an earlier kick survives concurrent pause/resume,
+    //     and same-millisecond failure after kick retains backoff in `run_submit_once`. ---
+    let mt0 = MergeTrainState {
+        last_error: Some("initial flake".into()),
+        last_error_at_ms: Some(1_000),
+        backoff_until_ms: Some(61_000),
+        consecutive_errors: 1,
+        updated_at_ms: 1_000,
+        ..Default::default()
+    };
+    let mv1 = train.save_merge_train_state(&mt0, 0).unwrap();
+
+    let kick_submit: ControlReq = serde_json::from_value(json!({
+        "action": "kick_train",
+        "lane": "submit",
+    }))
+    .unwrap();
+    handle_control_rpc(
+        &policy_store,
+        &Caller::new("human:owner"),
+        false,
+        &cfg,
+        &kick_submit,
+        &empty_ledger,
+    )
+    .unwrap();
+    let owner_after_kick: MergeTrainState = serde_json::from_value(
+        policy_store
+            .node_get(&format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY).unwrap())
+            .unwrap()
+            .unwrap()
+            .body,
+    )
+    .unwrap();
+    let k0 = owner_after_kick.kick_requested_at_ms.unwrap();
+    assert!(owner_after_kick.backoff_until_ms.is_none());
+
+    // Daemon runs after kick and hits a NEW failure in the exact same millisecond `k0`.
+    let new_backoff_until = k0 + 120_000;
+    let failed_after_kick = MergeTrainState {
+        last_error: Some("new failure after kick".into()),
+        last_error_at_ms: Some(k0),
+        consecutive_errors: 1,
+        backoff_until_ms: Some(new_backoff_until),
+        kick_requested_at_ms: Some(k0),
+        control_seq: owner_after_kick.control_seq,
+        updated_at_ms: k0,
+        ..Default::default()
+    };
+    // Concurrent pause + resume on submit lane bumps `control_seq` while `kick_requested_at_ms == Some(k0)`
+    // and `backoff_until_ms == None`.
+    for act in ["pause_train", "resume_train"] {
+        let r: ControlReq =
+            serde_json::from_value(json!({ "action": act, "lane": "submit" })).unwrap();
+        handle_control_rpc(
+            &policy_store,
+            &Caller::new("human:owner"),
+            false,
+            &cfg,
+            &r,
+            &empty_ledger,
+        )
+        .unwrap();
+    }
+    let mv2 = train
+        .save_merge_train_state(&failed_after_kick, mv1)
+        .unwrap();
+    let saved_mt = train.load_merge_train_state().unwrap().0;
+    assert!(!saved_mt.paused);
+    assert_eq!(
+        saved_mt.backoff_until_ms,
+        Some(new_backoff_until),
+        "new submit backoff must survive concurrent pause/resume after earlier kick"
+    );
+    // Sync owner node's control_seq and verify `run_submit_once` honors same-ms (`err_ms == kick_ms`) backoff.
+    put_flywheel_task(
+        &policy_store,
+        "t-backoff-hold",
+        "imp::flywheel",
+        "approved",
+        &[],
+        json!({
+            "title": "Held by same-ms backoff",
+            "status": "approved",
+            "pending_cl": 91234,
+            "required_approvals": 0,
+        }),
+    );
+    let _ = mv2;
+    let coord = MergeTrainCoordinator::new(&train, Arc::new(ShellIntegrationWorkspaceOps));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rep = rt.block_on(coord.run_submit_once(&cfg)).unwrap();
+    assert!(
+        rep.submitted.is_empty(),
+        "same-ms failure after kick must stay in backoff"
+    );
+
+    // --- P1-4a: Trusted store host + non-owner admin `human:ops` `reset_breaker(unpark_canary_tasks: true)`
+    //     commits canary task unpark under `human:ops` (passing `LandingGate` + `ProtectedWrites`). ---
+    put_flywheel_task(
+        &policy_store,
+        "t-canary-ops",
+        "imp::flywheel",
+        "blocked",
+        &["parked", "circuit-open"],
+        json!({
+            "title": "Canary-parked for human:ops",
+            "status": "blocked",
+            "blocked_kind": "parked",
+            "parked": true,
+            "parked_stage": "canary",
+            "parked_reason": "canary failed",
+            "canary_failures": 2,
+        }),
+    );
+    let reset_ops: ControlReq = serde_json::from_value(json!({
+        "action": "reset_breaker",
+        "unpark_canary_tasks": true,
+        "reason": "canary restored by ops",
+        "caller_principal": "human:ops",
+    }))
+    .unwrap();
+    let (reset_resp, _) = handle_control_rpc(
+        &policy_store,
+        &Caller::new("human:owner"),
+        true,
+        &cfg,
+        &reset_ops,
+        &empty_ledger,
+    )
+    .expect("human:ops reset_breaker(unpark_canary_tasks: true) via store host must succeed");
+    assert!(reset_resp.ok);
+    assert_eq!(reset_resp.receipt.actor, "human:ops");
+    let unparked_canary = policy_store.node_get("t-canary-ops").unwrap().unwrap();
+    assert!(!unparked_canary.tags.iter().any(|t| t == "parked"));
+    assert_eq!(unparked_canary.body["unpark_by"], "human:ops");
+    assert_eq!(unparked_canary.body["unpark_epoch"], 1);
+
+    // --- P1-4b: Direct in-proc non-owner `human:ops` (`is_trusted_host = false`) on a
+    //     `ProtectedWrites` policy-enforced Store succeeds for `exec_train_control` & dispatch. ---
+    for direct_req in [
+        json!({ "action": "pause_train", "lane": "both", "reason": "ops direct pause" }),
+        json!({ "action": "resume_train", "lane": "both" }),
+        json!({ "action": "pause_dispatch", "reason": "ops direct dispatch pause" }),
+        json!({ "action": "resume_dispatch" }),
+    ] {
+        let parsed: ControlReq = serde_json::from_value(direct_req.clone()).unwrap();
+        let (resp, _) = handle_control_rpc(
+            &policy_store,
+            &Caller::new("human:ops"),
+            false,
+            &cfg,
+            &parsed,
+            &empty_ledger,
+        )
+        .unwrap_or_else(|e| panic!("direct human:ops failed on {direct_req}: {e:?}"));
+        assert_eq!(resp.receipt.actor, "human:ops");
+    }
+
+    // --- P1-4c: Soft-deleted state nodes (`deleted = true`, `version >= 2`) do not wedge CAS. ---
+    let pause_state_id =
+        format_state_node_id("human:owner", "swarm.task_dispatch.pause").unwrap();
+    let mt_state_id = format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY).unwrap();
+    let pt_state_id = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY).unwrap();
+    for sid in [&pause_state_id, &mt_state_id, &pt_state_id] {
+        let cur = policy_store.node_get(sid).unwrap().unwrap();
+        assert!(cur.version >= 1);
+        policy_store
+            .node_delete(&Caller::new("human:owner"), sid, Some(cur.version))
+            .unwrap();
+        assert!(policy_store.node_get(sid).unwrap().is_none());
+    }
+    for revive_req in [
+        json!({ "action": "pause_dispatch", "reason": "revive after delete" }),
+        json!({ "action": "pause_train", "lane": "both", "reason": "revive train after delete" }),
+    ] {
+        let parsed: ControlReq = serde_json::from_value(revive_req.clone()).unwrap();
+        let (resp, _) = handle_control_rpc(
+            &policy_store,
+            &Caller::new("human:owner"),
+            false,
+            &cfg,
+            &parsed,
+            &empty_ledger,
+        )
+        .unwrap_or_else(|e| panic!("revive after soft-delete wedged on {revive_req}: {e:?}"));
+        assert!(resp.ok);
+    }
+    for sid in [&pause_state_id, &mt_state_id, &pt_state_id] {
+        let revived = policy_store.node_get(sid).unwrap().unwrap();
+        assert!(!revived.deleted, "{sid} must be revived");
+    }
+
+    // --- P3-2: Local task with single-L `"status:canceled"` / `"canceled"` is revived on re-dispatch. ---
+    let executor = ImpromptuExecutor::new("impromptu");
+    let item = impromptu_flywheel::SourceItem {
+        source_name: "health:test".into(),
+        source_item_id: "canceled-revive-1".into(),
+        dedup_key: "health:test:canceled-revive-1".into(),
+        item_kind: impromptu_flywheel::SourceItemKind::Custom("health_finding".into()),
+        author: "health:test".into(),
+        trusted_author: true,
+        title: "Revive single-L canceled".into(),
+        body: "body".into(),
+        url: None,
+        labels: vec!["health".into()],
+        file_scopes: vec![],
+        revision_fingerprint: "sha256:rev1".into(),
+        head_sha: None,
+        snapshot_id: None,
+        priority: 2,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+        metadata: json!({}),
+    };
+    let b = impromptu_flywheel::FlywheelBinding::from_source_item(
+        &item,
+        impromptu_flywheel::TriageState::Accepted {
+            accepted_by: "human:owner".into(),
+            accepted_at: 1_000,
+            accepted_revision: "sha256:rev1".into(),
+        },
+        Some("local"),
+        1_000,
+    );
+    use impromptu_flywheel::FlywheelExecutor;
+    let d1 = rt
+        .block_on(executor.dispatch(&policy_store, &Caller::new("human:owner"), &b))
+        .unwrap();
+    let cur_task = policy_store.node_get(&d1.execution_id).unwrap().unwrap();
+    policy_store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(d1.execution_id.clone()),
+                tags: vec!["task".into(), "status:canceled".into()],
+                body: json!({ "title": "canceled", "status": "canceled" }),
+                expected_version: Some(cur_task.version),
+            },
+        )
+        .unwrap();
+    let d2 = rt
+        .block_on(executor.dispatch(&policy_store, &Caller::new("human:owner"), &b))
+        .unwrap();
+    assert_eq!(d2.execution_id, d1.execution_id);
+    let revived_task = policy_store.node_get(&d2.execution_id).unwrap().unwrap();
+    assert!(
+        revived_task.tags.iter().any(|t| t == "status:todo"),
+        "single-L canceled task must revive to status:todo: {:?}",
+        revived_task.tags
+    );
+}
+
+#[test]
+fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
+    let assets = impromptu_flywheel::embedded_ui_assets();
+    let find = |path: &str| -> &[u8] {
+        assets
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, b)| *b)
+            .unwrap_or_else(|| panic!("missing embedded asset {path}"))
+    };
+
+    for required in [
+        "ui/glance.view.json",
+        "plugin.toml",
+        "ui/dist/flywheel_glance_render.js",
+        "ui/dist/flywheel_health_render.js",
+        "ui/dist/flywheel_offline.js",
+        "ui/dist/flywheel_render.js",
+        "ui/dist/index.js",
+        "ui/flywheel.css",
+    ] {
+        assert!(!find(required).is_empty(), "empty embedded asset {required}");
+    }
+
+    let glance: serde_json::Value =
+        serde_json::from_slice(find("ui/glance.view.json")).expect("parse glance.view.json");
+    assert_eq!(glance["v"], json!(1));
+    assert_eq!(glance["id"], json!("flywheel-dashboard-glance"));
+    assert_eq!(glance["layout"], json!("stack"));
+    assert_eq!(glance["params"]["item_title_privacy"]["default"], json!("redact_locked"));
+    assert_eq!(glance["params"]["locked"]["default"], json!(true));
+    assert_eq!(glance["params"]["attention_summary"]["default"], json!("Unlock to view items"));
+    let atoms = glance["atoms"].as_array().expect("atoms array");
+    let atom_ids: Vec<&str> = atoms.iter().filter_map(|a| a["id"].as_str()).collect();
+    assert_eq!(
+        atom_ids,
+        vec![
+            "verdict",
+            "needs_you_count",
+            "in_flight",
+            "landed_24h",
+            "breaker_state",
+            "live_promoted_rev",
+            "attention_items",
+        ]
+    );
+    for atom in atoms {
+        let tmpl = atom["template"].as_str().expect("atom template string");
+        assert!(!tmpl.trim().is_empty(), "empty template in {atom}");
+        assert!(!tmpl.contains("{{"), "uninterpolated template placeholder in {atom}");
+    }
+
+    let manifest_raw = std::str::from_utf8(find("plugin.toml")).expect("utf8 plugin.toml");
+    assert!(manifest_raw.contains("offline = \"interactive\""));
+    assert!(manifest_raw.contains("paradigm = \"imp.view@1\""));
+    assert!(manifest_raw.contains("display_modes = [\"inline\", \"glance\"]"));
+    assert!(manifest_raw.contains("size_slots = [\"sm\", \"md\"]"));
+    assert!(manifest_raw.contains("optional_features = [\"redact_locked\"]"));
+    assert!(manifest_raw.contains("spec_ref = \"ui/glance.view.json\""));
+}
+

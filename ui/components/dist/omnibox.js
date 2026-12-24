@@ -567,7 +567,8 @@ export class ImpOmnibox extends HTMLElement {
     _evalTrigger(keepCursor = false) {
         if (!this._input || !this.isConnected || this._composing)
             return;
-        const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, m = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
+        const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, rawMatch = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
+        const m = rawMatch ?? (!srch && this.dataset['bareQuery'] === 'true' && this._value.trim().length > 0 && !this._value.includes('\n') && !this._value.trimStart().startsWith('@') ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null);
         if (!m || mKey(m) === this._dismissed || m.trigger === this._dismissed) {
             this._closePopup();
             return;

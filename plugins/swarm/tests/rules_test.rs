@@ -5704,7 +5704,7 @@ model = "beta-high"
     //        concurrency-only saturation without `kv_cache_util_pct`;
     //    (c) `Unmetered` with and without explicit `reason` returns `(None, None)`.
     use impromptu_swarm::SpareQuotaProfileRow;
-    use impromptu_turn::quota_contract::{
+    use impromptu_models::wire::{
         CapabilityValue, DerivationKind, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness,
         QuotaConstraint, QuotaPoolKind, QuotaProfile, SharingScope, UnavailableReason,
         UnmeteredReason,

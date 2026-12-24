@@ -11,8 +11,8 @@ use crate::edges::{
     EDGE_KIND_DERIVED_FROM, EDGE_KIND_STEP_OF, EDGE_KIND_SUBTASK_OF, MAIN_CHANNEL, TAG_GOAL,
     TAG_TASK,
 };
-use crate::goal_pm::{
-    actor_bound_node_refs, goal_origin_thread_id, is_goal_terminal_node, is_pm_instance_principal,
+use crate::task_shepherd::{
+    actor_bound_node_refs, task_origin_thread_id, is_shepherd_terminal_node, is_pm_instance_principal,
     is_pm_shepherd_actor_sync, node_declared_pm_owner, parent_child_ids,
     resolve_active_pm_for_node_sync,
 };
@@ -561,7 +561,7 @@ fn is_goal_waiting_for_viewer(
     matches_viewer: &impl Fn(&WaitTargetView) -> bool,
 ) -> bool {
     if !is_pure_goal_node(node)
-        || is_goal_terminal_node(node)
+        || is_shepherd_terminal_node(node)
         || node_should_clear_waits(&node.tags, &node.body)
     {
         return false;
@@ -674,7 +674,7 @@ pub fn patch_legacy_goal(
     let mut posted_human_reply = false;
     let mut reply_id = None;
     if let Some(text) = reply_body {
-        let thread_id = goal_origin_thread_id(&goal)
+        let thread_id = task_origin_thread_id(&goal)
             .filter(|tid| store.node_get(tid).ok().flatten().is_some_and(|n| !n.deleted));
         let out = reply_in_store(
             store,

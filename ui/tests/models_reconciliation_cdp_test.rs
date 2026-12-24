@@ -555,7 +555,8 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                         if last:
                             return last
                         await asyncio.sleep(0.05)
-                    raise AssertionError(f"{msg} (last={last!r})")
+                    href = await ev("location.href")
+                    raise AssertionError(f"{msg} (last={last!r}, href={href!r})")
 
                 await call("Runtime.enable")
                 await call("Page.enable")
@@ -569,10 +570,12 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                 assert "layout=" not in (await ev("location.href")), await ev("location.href")
                 assert "Primary Prod Pool A" in snap["text"]
 
-                # 2. Stale `/?layout=mvp&view=quota&tab=slots&window=1h#s1` strips `layout=mvp` via replaceState.
+                # 2. Stale `/?layout=mvp&view=quota&tab=slots&window=1h#s1` strips `layout=mvp` and
+                # elides redundant default `view=quota` via replaceState (this fixture mounts only
+                # workbench `settings` [1000] and models `quota` [50]; specs/workbench.md §7.3 #2-#3).
                 await call("Page.navigate", {"url": f"{base_url}/?layout=mvp&view=quota&tab=slots&window=1h#s1"})
                 await wait_for(
-                    f"(() => {{ const s = {FIND_VIEW_JS}; return s && location.pathname === '/' && !location.search.includes('layout=') && location.search.includes('view=quota') && location.search.includes('tab=slots') && location.search.includes('window=1h') && location.hash === '#s1'; }})()",
+                    f"(() => {{ const s = {FIND_VIEW_JS}; const p = window.__impWorkbench?.params?.value; return s && location.pathname === '/' && location.search === '?tab=slots&window=1h' && location.hash === '#s1' && p?.view === 'quota' && p?.tab === 'slots' && p?.window === '1h'; }})()",
                     "stale ?layout=mvp deep link did not canonicalize",
                 )
 
@@ -1485,6 +1488,18 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     new MutationObserver(check).observe(view, { attributes: True if False else true, attributeFilter: ['data-state'] });
                     new MutationObserver(check).observe(content, { attributes: true, attributeFilter: ['hidden'] });
                 })()""".replace("True if False else true", "true"))
+
+                # Offline cache must be seeded with the SSR `imp-schema-version` fence before the
+                # first checkpoint so `syncStoreFence()` never wipes `snap:quota_summary` as stale v1.
+                cache_sv = await wait_for("cached snap:quota_summary schemaVersion", lambda: ev("""(() => {
+                    const oc = globalThis[Symbol.for('imp.offlineCache.v1')];
+                    const pk = oc?.peekPage?.('snap:quota_summary');
+                    const meta = Number(document.querySelector('meta[name="imp-schema-version"]')?.content || 0);
+                    return pk ? { meta, pkSv: pk.schemaVersion } : null;
+                })()"""))
+                assert cache_sv["meta"] > 1 and cache_sv["pkSv"] == cache_sv["meta"], (
+                    f"snap:quota_summary schemaVersion must match SSR imp-schema-version: {cache_sv}"
+                )
 
                 # Phase 1: background SSE `quota.updated` streams in without reload or button click.
                 with open(phase_file, "w") as f:

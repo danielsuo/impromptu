@@ -66,6 +66,21 @@ impl LandingGate {
             if proj.deleted || !is_task_or_legacy_goal(&proj.tags) {
                 continue;
             }
+            if !is_human_principal(caller_principal) {
+                for field in ["unpark_epoch", "unpark_at_ms", "unpark_by", "last_unpark"] {
+                    let prev_val = if proj.existed {
+                        proj.prev_body.get(field).filter(|v| !v.is_null())
+                    } else {
+                        None
+                    };
+                    let next_val = proj.body.get(field).filter(|v| !v.is_null());
+                    if prev_val != next_val {
+                        return Err(format!(
+                            "permission denied: principal '{caller_principal}' cannot mutate '{field}' on task '{node_id}' (human principal required)"
+                        ));
+                    }
+                }
+            }
             let task_id = node_id;
             let in_scope_now = self.config.is_task_in_scope(&proj.tags, &proj.body);
             let in_scope_prev = proj.existed
@@ -544,6 +559,27 @@ pub(crate) fn extract_pending_token(body: &Value) -> Option<String> {
 pub(crate) fn extract_submitted_token(body: &Value) -> Option<String> {
     select_change_field(body, "submitted_change", "submitted_cl")
         .and_then(|(_, v)| extract_change_value_token(v))
+}
+
+const MAX_EXACT_F64_INT: f64 = (1_i64 << 53) as f64;
+
+/// Parses a strictly positive epoch-millisecond timestamp from a JSON integer or an exact
+/// integral float (`<= 2^53`), rejecting `<= 0`, fractional, non-finite, and non-numeric values.
+pub(crate) fn parse_pos_ts_ms(val: Option<&Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(ts) = v.as_i64() {
+        return (ts > 0).then_some(ts);
+    }
+    let f = v.as_f64()?;
+    (f.is_finite() && f > 0.0 && f <= MAX_EXACT_F64_INT && f.fract() == 0.0).then_some(f as i64)
+}
+
+/// Extracts a task body's positive creation timestamp (`created_ms`, falling back to `created_at`
+/// and `created_at_ms`).
+pub(crate) fn extract_task_created_ms(body: &Value) -> Option<i64> {
+    ["created_ms", "created_at", "created_at_ms"]
+        .into_iter()
+        .find_map(|key| parse_pos_ts_ms(body.get(key)))
 }
 
 /// Like [`extract_pending_token`], except a malformed `pending_change` never masks a legacy

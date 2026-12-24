@@ -6,7 +6,9 @@ use crate::config::FlywheelConfig;
 use crate::landing_gate::{has_tag, is_task_or_legacy_goal};
 use crate::PLUGIN_NAME;
 use impromptu_core::{Context, Func, Input, Output, Plugin, StateFn};
-use impromptu_store::backend::{epoch_now_ms, is_store_principal, normalize_tags, OMITTED_ACTOR};
+use impromptu_store::backend::{
+    epoch_now_ms, is_store_principal, normalize_tags, TagExclusion, TaggedPageQuery, OMITTED_ACTOR,
+};
 use impromptu_store::{
     Caller, CommitError, CommitOp, Edge, Handle, Node, NodeQuery, Precondition, Store,
     StoreAfterCommit, EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
@@ -1126,31 +1128,44 @@ pub(crate) fn collect_all_nodes_by_tag(
     tag: &str,
     out: &mut BTreeMap<String, Node>,
 ) -> Result<(), String> {
-    let mut cursor: Option<(i64, String)> = None;
+    collect_nodes_by_tag_with_exclusion(store, tag, TagExclusion::default(), out)
+}
+
+/// Cursor-paginates every live node carrying `tag` (minus `exclusion`) via single-RPC
+/// [`Store::query_tagged_page`] batches instead of `O(N)` per-node `store/read(Node)` roundtrips.
+pub(crate) fn collect_nodes_by_tag_with_exclusion(
+    store: &Store,
+    tag: &str,
+    exclusion: TagExclusion,
+    out: &mut BTreeMap<String, Node>,
+) -> Result<(), String> {
+    let mut before_ts: Option<i64> = None;
+    let mut before_id: Option<String> = None;
     loop {
-        let (before_ts, before_id) = match cursor.as_ref() {
-            Some((ts, id)) => (Some(*ts), Some(id.as_str())),
-            None => (None, None),
-        };
-        let batch = store.tag_entries_page(tag, before_ts, before_id, Some(PAGE_LIMIT))?;
-        let count = batch.len();
-        for entry in &batch {
-            if out.contains_key(&entry.node_id) {
-                continue;
-            }
-            if let Some(node) = store.node_get(&entry.node_id)? {
-                if !node.deleted {
-                    out.insert(node.id.clone(), node);
-                }
+        let page = store.query_tagged_page(&TaggedPageQuery {
+            tag: tag.to_string(),
+            exclusion: exclusion.clone(),
+            before_ts,
+            before_id: before_id.clone(),
+            limit: Some(PAGE_LIMIT),
+            ..Default::default()
+        })?;
+        for item in page.items {
+            if !item.node.deleted {
+                out.entry(item.node.id.clone()).or_insert(item.node);
             }
         }
-        if count < PAGE_LIMIT {
+        if page.exhausted {
             break;
         }
-        if let Some(last) = batch.last() {
-            cursor = Some((last.created_at, last.node_id.clone()));
-        } else {
-            break;
+        match (page.next_before_ts, page.next_before_id) {
+            (Some(ts), Some(id))
+                if !(before_ts == Some(ts) && before_id.as_deref() == Some(id.as_str())) =>
+            {
+                before_ts = Some(ts);
+                before_id = Some(id);
+            }
+            _ => break,
         }
     }
     Ok(())
@@ -1341,4 +1356,152 @@ pub fn sync_store_channel(
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod batch_tag_scan_tests {
+    use super::*;
+    use impromptu_store::backend::{
+        CommitError, CommitOp, CommitResult, Handle, Precondition, StoreBackend, StoreRead,
+        StoreReadResult, StoreSubscription, TableSchema, TaggedPageResult,
+    };
+    use impromptu_store::{in_memory_store, NodePutReq};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        inner: Arc<dyn StoreBackend>,
+        read_calls: Arc<AtomicUsize>,
+        node_read_calls: Arc<AtomicUsize>,
+        tagged_page_calls: Arc<AtomicUsize>,
+    }
+
+    impl StoreBackend for CountingBackend {
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            if matches!(req, StoreRead::Node { .. }) {
+                self.node_read_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.read(req)
+        }
+        fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+            self.tagged_page_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.query_tagged_page(req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    #[test]
+    fn collect_nodes_by_tag_with_exclusion_paginates_without_per_node_reads() {
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let node_read_calls = Arc::new(AtomicUsize::new(0));
+        let tagged_page_calls = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(CountingBackend {
+            inner: in_memory_store().backend().clone(),
+            read_calls: Arc::clone(&read_calls),
+            node_read_calls: Arc::clone(&node_read_calls),
+            tagged_page_calls: Arc::clone(&tagged_page_calls),
+        });
+        let store: Store = Store::from_backend(backend);
+        let owner = Caller::new("human:owner");
+        // Insert > PAGE_LIMIT (500) live approved tasks plus done/archived/deleted tasks.
+        for i in 0..540 {
+            store
+                .node_put(
+                    &owner,
+                    NodePutReq {
+                        id: Some(format!("task-live-{i:04}")),
+                        tags: vec!["task".into(), "status:approved".into(), "flywheel".into()],
+                        body: json!({"title": format!("T{i}")}),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        }
+        for i in 0..25 {
+            store
+                .node_put(
+                    &owner,
+                    NodePutReq {
+                        id: Some(format!("task-done-{i:02}")),
+                        tags: vec!["task".into(), "status:approved".into(), "status:done".into()],
+                        body: json!({}),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            store
+                .node_put(
+                    &owner,
+                    NodePutReq {
+                        id: Some(format!("task-arch-{i:02}")),
+                        tags: vec!["task".into(), "status:approved".into(), "archived".into()],
+                        body: json!({}),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some("task-deleted".into()),
+                    tags: vec!["task".into(), "status:approved".into()],
+                    body: json!({}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store.node_delete(&owner, "task-deleted", None).unwrap();
+
+        read_calls.store(0, Ordering::Relaxed);
+        node_read_calls.store(0, Ordering::Relaxed);
+        tagged_page_calls.store(0, Ordering::Relaxed);
+        let mut out = BTreeMap::new();
+        collect_nodes_by_tag_with_exclusion(
+            &store,
+            "status:approved",
+            TagExclusion {
+                exclude_tags: vec!["status:done".to_string(), "archived".to_string()],
+                ..Default::default()
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(out.len(), 540);
+        assert!(out.keys().all(|k| k.starts_with("task-live-")));
+        assert_eq!(
+            node_read_calls.load(Ordering::Relaxed),
+            0,
+            "batched query_tagged_page scan must issue zero per-node StoreRead::Node calls"
+        );
+        assert_eq!(
+            read_calls.load(Ordering::Relaxed),
+            0,
+            "batched query_tagged_page scan must issue zero StoreBackend::read calls"
+        );
+        let pages = tagged_page_calls.load(Ordering::Relaxed);
+        assert!(
+            (2..=4).contains(&pages),
+            "expected paginated query_tagged_page calls (2..=4) for 540 live nodes, got {pages}"
+        );
+    }
 }

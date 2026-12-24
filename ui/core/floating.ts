@@ -67,136 +67,133 @@ type Al = 'center' | 'start' | 'end';
 interface Host extends Element { readonly safeWorkRect?: DOMRectReadOnly | { readonly value: DOMRectReadOnly } }
 
 const OPP: Record<LS, LS> = { top: 'bottom', bottom: 'top', start: 'end', end: 'start' },
-  SEL = '[data-safe-work-rect]', TO = '--imp-transform-origin', INF = Infinity,
-  mx = Math.max, mn = Math.min, fl = Math.floor, F = Number.isFinite, pf = parseFloat,
-  mkR = (x: number, y: number, W: number, H: number): DOMRectReadOnly => {
-    let w = mx(0, W), h = mx(0, H);
-    if (typeof DOMRectReadOnly === 'function') return new DOMRectReadOnly(x, y, w, h);
-    let r = { x, y, width: w, height: h, top: y, right: x + w, bottom: y + h, left: x };
-    return { ...r, toJSON: () => ({ ...r }) };
+  mx = Math.max, mn = Math.min,
+  mkR = (x: number, y: number, r: number, s: number): DOMRectReadOnly => {
+    let e = mx(0, r), t = mx(0, s);
+    if (typeof DOMRectReadOnly === 'function') return new DOMRectReadOnly(x, y, e, t);
+    let n = { x, y, width: e, height: t, top: y, right: x + e, bottom: y + t, left: x };
+    return { ...n, toJSON: () => ({ ...n }) };
   },
-  clp = (v: number, a: number, b: number): number => b <= a ? a : mn(b, mx(a, v)),
-  rh = (v: number): number => Math.round(v * 2) / 2 || 0,
-  phys = (s: LS, rtl: boolean): PhysicalSide => s === 'start' ? (rtl ? 'right' : 'left') : s === 'end' ? (rtl ? 'left' : 'right') : s,
-  isV = (s: PhysicalSide): boolean => s === 'top' || s === 'bottom',
-  isR = (v: unknown): v is DOMRectReadOnly => !!v && typeof v === 'object' && ['left', 'top', 'width', 'height'].every((k) => typeof (v as Record<string, unknown>)[k] === 'number'),
-  pPx = (r: string): number => { if (!r) return INF; let n = r.endsWith('px') ? pf(r) : -1; return F(n) ? n : -1; },
-  ms = (el: HTMLElement): { width: number; height: number } => {
-    let width = el.offsetWidth, height = el.offsetHeight;
-    if (width > 0 || height > 0) return { width, height };
-    let r = el.getBoundingClientRect();
+  clp = (n: number, e: number, t: number): number => t <= e ? e : mn(t, mx(e, n)),
+  rh = (e: number): number => Math.round(e * 2) / 2 || 0,
+  phys = (e: LS, t: boolean): PhysicalSide => e === 'start' ? (t ? 'right' : 'left') : e === 'end' ? (t ? 'left' : 'right') : e,
+  isR = (e: unknown): e is DOMRectReadOnly => !!e && typeof e === 'object' && ['left', 'top', 'width', 'height'].every((t) => typeof (e as Record<string, unknown>)[t] === 'number'),
+  pPx = (e: string): number => { if (!e) return Infinity; let t = e.endsWith('px') ? parseFloat(e) : -1; return Number.isFinite(t) ? t : -1; },
+  ms = (e: HTMLElement): { width: number; height: number } => {
+    let t = e.offsetWidth, n = e.offsetHeight;
+    if (t > 0 || n > 0) return { width: t, height: n };
+    let r = e.getBoundingClientRect();
     return { width: r.width, height: r.height };
-  },
-  on = (t: EventTarget | null | undefined, e: string, fn: (ev: Event) => void, o: AddEventListenerOptions): void => { t?.addEventListener(e, fn, o); };
+  };
 
 /**
  * Resolves the active `safeWorkRect` from an enclosing `[data-safe-work-rect]` host or `visualViewport`
  * minus `--imp-reserve-{top,bottom,start,end}`, `--imp-inset-{top,right,bottom,left}`, and `--imp-inset-kb`.
  */
 export function resolveSafeWorkRect(ctx?: Element | null): DOMRectReadOnly {
-  let d = ctx?.ownerDocument ?? (typeof document !== 'undefined' ? document : null),
-    w = d?.defaultView ?? (typeof window !== 'undefined' ? window : null);
-  if (!d || !w) return mkR(0, 0, 0, 0);
-  let sh = (ctx?.closest?.(SEL) ?? d.querySelector(SEL)) as Host | null, h = sh?.safeWorkRect;
-  if (isR(h)) return h;
-  if (h && typeof h === 'object' && isR(h.value)) return h.value;
-  let vv = w.visualViewport, vL = vv?.offsetLeft ?? 0, vT = vv?.offsetTop ?? 0,
-    vR = vL + (vv?.width ?? w.innerWidth), vB = vT + (vv?.height ?? w.innerHeight),
-    st = w.getComputedStyle(sh ?? d.documentElement), rtl = st.direction === 'rtl',
-    px = (k: string): number => { let n = pf(st.getPropertyValue('--imp-' + k)); return F(n) && n > 0 ? n : 0; },
-    rs = px('reserve-start'), re = px('reserve-end'),
-    kb = mx(0, px('inset-kb') - mx(0, w.innerHeight - vB)),
-    l = vL + mx(rtl ? re : rs, px('inset-left')), t = vT + mx(px('reserve-top'), px('inset-top'));
-  return mkR(l, t, vR - mx(rtl ? rs : re, px('inset-right')) - l, vB - mx(px('reserve-bottom'), px('inset-bottom')) - kb - t);
+  let n = ctx?.ownerDocument ?? (typeof document !== 'undefined' ? document : null),
+    e = n?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+  if (!n || !e) return mkR(0, 0, 0, 0);
+  let s = (ctx?.closest?.('[data-safe-work-rect]') ?? n.querySelector('[data-safe-work-rect]')) as Host | null, t = s?.safeWorkRect;
+  if (isR(t)) return t;
+  if (t && typeof t === 'object' && isR(t.value)) return t.value;
+  let r = e.visualViewport, a = r?.offsetLeft ?? 0, o = r?.offsetTop ?? 0,
+    b = a + (r?.width ?? e.innerWidth), i = o + (r?.height ?? e.innerHeight),
+    c = e.getComputedStyle(s ?? n.documentElement), l = c.direction === 'rtl',
+    px = (t: string): number => { let e = parseFloat(c.getPropertyValue('--imp-' + t)); return Number.isFinite(e) && e > 0 ? e : 0; },
+    d = px('reserve-start'), u = px('reserve-end'),
+    f = mx(0, px('inset-kb') - mx(0, e.innerHeight - i)),
+    p = a + mx(l ? u : d, px('inset-left')), m = o + mx(px('reserve-top'), px('inset-top'));
+  return mkR(p, m, b - mx(l ? d : u, px('inset-right')) - p, i - mx(px('reserve-bottom'), px('inset-bottom')) - f - m);
 }
 
 /** Pure deterministic Top-Layer placement solver (flip, shift, clamp, arrow, `--imp-transform-origin`). */
 export function computeFloatingPosition(i: ComputeFloatingInput): FloatingPosition {
-  let { anchorRect: a, safeRect: s, arrowSize: ar, floatingSize: fs } = i,
-    off = i.offset ?? 6, sh = i.shift ?? !0, rtl = i.rtl ?? !1, rp = mx(0, i.padding ?? 8),
-    px = s.width >= rp * 2 ? rp : 0, py = s.height >= rp * 2 ? rp : 0,
-    x0 = s.left + px, x1 = s.right - px, y0 = s.top + py, y1 = s.bottom - py,
-    iw = mx(0, x1 - x0), ih = mx(0, y1 - y0),
-    [ls, al = 'center'] = (i.placement ?? 'bottom-start').split('-') as [LS, Al?],
-    sp: Record<PhysicalSide, number> = { top: a.top - off - y0, bottom: y1 - a.bottom - off, left: a.left - off - x0, right: x1 - a.right - off },
-    side = phys(ls, rtl), vt = isV(side), fw = mx(0, fs.width), fh = mx(0, fs.height);
-  if ((i.flip ?? !0) && (vt ? fh : fw) > sp[side]) {
-    let o = OPP[ls], op = phys(o, rtl);
-    if (sp[op] > sp[side]) { ls = o; side = op; }
+  let { anchorRect: e, safeRect: n, arrowSize: d, floatingSize: x } = i,
+    s = i.offset ?? 6, u = i.shift ?? !0, f = i.rtl ?? !1, p = mx(0, i.padding ?? 8),
+    z = n.width >= p * 2 ? p : 0, q = n.height >= p * 2 ? p : 0,
+    g = n.left + z, v = n.right - z, h = n.top + q, k = n.bottom - q,
+    j = mx(0, v - g), ee = mx(0, k - h),
+    [l, c = 'center'] = (i.placement ?? 'bottom-start').split('-') as [LS, Al?],
+    m: Record<PhysicalSide, number> = { top: e.top - s - h, bottom: k - e.bottom - s, left: e.left - s - g, right: v - e.right - s },
+    t = phys(l, f), r = t === 'top' || t === 'bottom', et = mx(0, x.width), en = mx(0, x.height);
+  if ((i.flip ?? !0) && (r ? en : et) > m[t]) {
+    let e = OPP[l], n = phys(e, f);
+    if (m[n] > m[t]) { l = e; t = n; }
   }
-  let ch = sp[side], mw = !vt && ch > 0 ? mn(iw, ch) : iw, mh = vt && ch > 0 ? mn(ih, ch) : ih,
-    ew = mn(fw, mw), eh = mn(fh, mh),
-    rx = vt ? (al === 'center' ? a.left + (a.width - ew) * 0.5 : (al === 'start') !== rtl ? a.left : a.right - ew) : side === 'right' ? a.right + off : a.left - off - ew,
-    ry = vt ? (side === 'bottom' ? a.bottom + off : a.top - off - eh) : al === 'start' ? a.top : al === 'end' ? a.bottom - eh : a.top + (a.height - eh) * 0.5,
-    x = clp(rx, sh ? x0 : s.left, (sh ? x1 : s.right) - ew),
-    y = clp(ry, sh ? y0 : s.top, (sh ? y1 : s.bottom) - eh),
-    cx = a.left + a.width * 0.5, cy = a.top + a.height * 0.5,
-    ox = vt ? clp(cx - x, 0, ew) : side === 'right' ? 0 : ew,
-    oy = vt ? (side === 'bottom' ? 0 : eh) : clp(cy - y, 0, eh),
-    ap = (c: number, st: number, n: number, r: number): number => { let z = mx(0, r), p = mn(8, mx(0, (n - z) * 0.5)); return rh(clp(c - st - z * 0.5, p, n - z - p)); };
+  let b = m[t], er = !r && b > 0 ? mn(j, b) : j, es = r && b > 0 ? mn(ee, b) : ee,
+    a = mn(et, er), o = mn(en, es),
+    ei = r ? (c === 'center' ? e.left + (e.width - a) * 0.5 : (c === 'start') !== f ? e.left : e.right - a) : t === 'right' ? e.right + s : e.left - s - a,
+    ec = r ? (t === 'bottom' ? e.bottom + s : e.top - s - o) : c === 'start' ? e.top : c === 'end' ? e.bottom - o : e.top + (e.height - o) * 0.5,
+    w = clp(ei, u ? g : n.left, (u ? v : n.right) - a),
+    y = clp(ec, u ? h : n.top, (u ? k : n.bottom) - o),
+    ea = e.left + e.width * 0.5, eo = e.top + e.height * 0.5,
+    el = r ? clp(ea - w, 0, a) : t === 'right' ? 0 : a,
+    ed = r ? (t === 'bottom' ? 0 : o) : clp(eo - y, 0, o),
+    ap = (r: number, s: number, n: number, a: number): number => { let e = mx(0, a), t = mn(8, mx(0, (n - e) * 0.5)); return rh(clp(r - s - e * 0.5, t, n - e - t)); };
   return {
-    x: rh(x), y: rh(y), placement: al === 'center' ? ls : `${ls}-${al}`, side,
-    maxWidth: mx(0, fl(mw)), maxHeight: mx(0, fl(mh)),
-    transformOrigin: `${rh(ox)}px ${rh(oy)}px`,
-    arrowX: ar && vt ? ap(cx, x, ew, ar.width) : null,
-    arrowY: ar && !vt ? ap(cy, y, eh, ar.height) : null,
+    x: rh(w), y: rh(y), placement: c === 'center' ? l : `${l}-${c}`, side: t,
+    maxWidth: mx(0, Math.floor(er)), maxHeight: mx(0, Math.floor(es)),
+    transformOrigin: `${rh(el)}px ${rh(ed)}px`,
+    arrowX: d && r ? ap(ea, w, a, d.width) : null,
+    arrowY: d && !r ? ap(eo, y, o, d.height) : null,
   };
 }
 
 /** Positions a Top-Layer `popover="manual"` surface against `anchor` and keeps it live until `signal` aborts. */
 export function attachFloating(a: HTMLElement, f: HTMLElement, o: FloatingOptions): { update(): void } {
-  let { signal: sig, arrow: ar } = o;
-  if (sig.aborted) return { update: () => {} };
-  let d = f.ownerDocument, w = d.defaultView, s = f.style, ds = f.dataset, raf: number | null = null,
-    set = (k: 'left' | 'top' | 'maxInlineSize' | 'maxBlockSize' | 'inlineSize', v: number): void => { let t = v + 'px'; if (s[k] !== t) s[k] = t; },
+  let { signal: s, arrow: i } = o;
+  if (s.aborted) return { update: () => {} };
+  let l = f.ownerDocument, n = l.defaultView, t = f.style, c = f.dataset, e: number | null = null,
+    set = (n: 'left' | 'top' | 'maxInlineSize' | 'maxBlockSize' | 'inlineSize', r: number): void => { let e = r + 'px'; if (t[n] !== e) t[n] = e; },
     update = (): void => {
-      if (sig.aborted || !a.isConnected || !f.isConnected) return;
-      let sr = o.safeRect ? o.safeRect() : resolveSafeWorkRect(a),
-        rc = a.getBoundingClientRect(), dr = w?.getComputedStyle?.(a).direction,
-        rtl = dr === 'rtl' || (dr !== 'ltr' && a.closest('[dir]')?.getAttribute('dir') === 'rtl');
-      if (o.matchWidth) set('inlineSize', rh(mn(rc.width, mx(0, sr.width - (sr.width >= 16 ? 16 : 0)))));
-      let as = ar ? ms(ar) : undefined,
-        slv = (floatingSize: { readonly width: number; readonly height: number }) => computeFloatingPosition({ ...o, anchorRect: rc, floatingSize, safeRect: sr, rtl, ...(as ? { arrowSize: as } : {}) }),
-        pw = pPx(s.maxInlineSize), ph = pPx(s.maxBlockSize), sz = ms(f), p = slv(sz),
-        sv: [Element, number, number][] = [];
-      if (pw < INF || ph < INF) {
-        let pb = slv({ width: INF, height: INF }), fp = pb.side !== p.side, vt = isV(p.side),
-          nw = pw < INF && (mx(p.maxWidth, pb.maxWidth) > pw || (!vt && fp)),
-          nh = ph < INF && sz.height >= ph - 1 && (mx(p.maxHeight, pb.maxHeight) > ph || (vt && fp));
-        if (nw || nh) {
-          for (let e of [f, ...f.querySelectorAll('*')]) if (e.scrollTop || e.scrollLeft) sv.push([e, e.scrollTop, e.scrollLeft]);
-          if (nw) s.maxInlineSize = '';
-          if (nh) s.maxBlockSize = '';
-          p = slv(ms(f));
+      if (s.aborted || !a.isConnected || !f.isConnected) return;
+      let l = o.safeRect ? o.safeRect() : resolveSafeWorkRect(a),
+        p = a.getBoundingClientRect(), m = n?.getComputedStyle?.(a).direction,
+        rtl = m === 'rtl' || (m !== 'ltr' && a.closest('[dir]')?.getAttribute('dir') === 'rtl');
+      if (o.matchWidth) set('inlineSize', rh(mn(p.width, mx(0, l.width - (l.width >= 16 ? 16 : 0)))));
+      let b = i ? ms(i) : undefined,
+        d = (floatingSize: { readonly width: number; readonly height: number }) => computeFloatingPosition({ ...o, anchorRect: p, floatingSize, safeRect: l, rtl, ...(b ? { arrowSize: b } : {}) }),
+        u = pPx(t.maxInlineSize), r = pPx(t.maxBlockSize), g = ms(f), e = d(g),
+        v: [Element, number, number][] = [];
+      if (u < Infinity || r < Infinity) {
+        let n = d({ width: Infinity, height: Infinity }), s = n.side !== e.side, a = e.side === 'top' || e.side === 'bottom',
+          o = u < Infinity && (mx(e.maxWidth, n.maxWidth) > u || (!a && s)),
+          i = r < Infinity && g.height >= r - 1 && (mx(e.maxHeight, n.maxHeight) > r || (a && s));
+        if (o || i) {
+          for (let e of [f, ...f.querySelectorAll('*')]) if (e.scrollTop || e.scrollLeft) v.push([e, e.scrollTop, e.scrollLeft]);
+          if (o) t.maxInlineSize = '';
+          if (i) t.maxBlockSize = '';
+          e = d(ms(f));
         }
       }
-      set('left', p.x); set('top', p.y); set('maxInlineSize', p.maxWidth); set('maxBlockSize', p.maxHeight);
-      if (s.getPropertyValue(TO) !== p.transformOrigin) s.setProperty(TO, p.transformOrigin);
-      if (ds.placement !== p.placement) ds.placement = p.placement;
-      if (ds.side !== p.side) ds.side = p.side;
-      for (let [e, t, l] of sv) { if (e.scrollTop !== t) e.scrollTop = t; if (e.scrollLeft !== l) e.scrollLeft = l; }
-      if (ar) {
-        let st = ar.style;
-        st.position = 'absolute';
-        st.left = p.arrowX !== null ? p.arrowX + 'px' : '';
-        st.top = p.arrowY !== null ? p.arrowY + 'px' : '';
-        ar.dataset.side = p.side;
+      set('left', e.x); set('top', e.y); set('maxInlineSize', e.maxWidth); set('maxBlockSize', e.maxHeight);
+      if (t.getPropertyValue('--imp-transform-origin') !== e.transformOrigin) t.setProperty('--imp-transform-origin', e.transformOrigin);
+      if (c.placement !== e.placement) c.placement = e.placement;
+      if (c.side !== e.side) c.side = e.side;
+      for (let [e, t, n] of v) { if (e.scrollTop !== t) e.scrollTop = t; if (e.scrollLeft !== n) e.scrollLeft = n; }
+      if (i) {
+        let t = i.style;
+        t.position = 'absolute';
+        t.left = e.arrowX !== null ? e.arrowX + 'px' : '';
+        t.top = e.arrowY !== null ? e.arrowY + 'px' : '';
+        i.dataset.side = e.side;
       }
     },
     sch = (): void => {
-      if (sig.aborted || raf !== null) return;
-      if (w?.requestAnimationFrame) raf = w.requestAnimationFrame(() => { raf = null; update(); });
+      if (s.aborted || e !== null) return;
+      if (n?.requestAnimationFrame) e = n.requestAnimationFrame(() => { e = null; update(); });
       else update();
     },
-    ro = typeof ResizeObserver === 'function' ? new ResizeObserver(sch) : null;
-  s.position = 'fixed'; s.inset = 'auto'; s.margin = '0';
-  if (ro) { ro.observe(a); ro.observe(f); let sh = a.closest(SEL); if (sh) ro.observe(sh); }
-  if (w) {
-    let po = { passive: !0, signal: sig }, vv = w.visualViewport;
-    on(w, 'scroll', (e) => { let t = e.target, n = t as Node | null; if (t === d || t === w || (n?.nodeType && n !== a && !f.contains(n) && n.contains(a))) sch(); }, { capture: !0, ...po });
-    on(w, 'resize', sch, po); on(vv, 'resize', sch, po); on(vv, 'scroll', sch, po);
+    r = typeof ResizeObserver === 'function' ? new ResizeObserver(sch) : null;
+  t.position = 'fixed'; t.inset = 'auto'; t.margin = '0';
+  if (r) { r.observe(a); r.observe(f); let e = a.closest('[data-safe-work-rect]'); if (e) r.observe(e); }
+  if (n) {
+    let e = { passive: !0, signal: s }, t = n.visualViewport;
+    n.addEventListener('scroll', (r) => { let t = r.target, e = t as Node | null; if (t === l || t === n || (e?.nodeType && e !== a && !f.contains(e) && e.contains(a))) sch(); }, { capture: !0, ...e });
+    n.addEventListener('resize', sch, e); t?.addEventListener('resize', sch, e); t?.addEventListener('scroll', sch, e);
   }
-  on(sig, 'abort', () => { if (raf !== null) w?.cancelAnimationFrame?.(raf); raf = null; ro?.disconnect(); ro = null; }, { once: !0 });
+  s.addEventListener('abort', () => { if (e !== null) n?.cancelAnimationFrame?.(e); e = null; r?.disconnect(); r = null; }, { once: !0 });
   update();
   return { update };
 }

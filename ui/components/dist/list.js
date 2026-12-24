@@ -2,10 +2,11 @@
 // @generated
 // Cohort-S Component #83: <imp-list> — keyed Fenwick-virtualized 1D list w/ roving ARIA & itemKey WebMCP (ui/SPEC.md §§5.1, 7.3 #83).
 import { attachDrivable } from '../core/drivable.js';
+import { ensureFocusVisible } from '../core/focus.js';
 import { createVirtualizer } from '../core/virtual.js';
 import { emitEvent, moveChild } from './element.js';
 import { defineRow } from './row.js';
-import { attachKeyboardScrollAnchor } from './scroll_helpers.js';
+import { attachKeyboardScrollAnchor, attachVisibleListVirtualizer, isInInactivePane } from './scroll_helpers.js';
 export const IMP_LIST_TAG = 'imp-list';
 const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {
 });
@@ -109,26 +110,12 @@ export class ImpList extends BaseEl {
         this.prepend(this.#lead);
         this.append(this.#trail);
         this.#virt = createVirtualizer({ count: this.#items.length, estimateSize: this.estimateSize, keyFor: (i) => this.#keys[i] ?? String(i), overscan: 4, signal: ac.signal });
-        if (typeof ResizeObserver !== 'undefined')
-            this.#ro = new ResizeObserver((es) => {
-                if (ac.signal.aborted || !this.#virt || this.#rendering)
-                    return;
-                let dirty = false;
-                for (const e of es) {
-                    const k = this.#elKey.get(e.target), h = e.target.offsetHeight;
-                    if (k !== undefined && Number.isFinite(h) && h > 0) {
-                        const d = this.#virt.measureKey(k, h);
-                        if (d)
-                            this.scrollTop += d;
-                        dirty = true;
-                    }
-                }
-                if (dirty)
-                    this.#spacers(this.#virt.range());
-            });
+        this.#ro = attachVisibleListVirtualizer(this, this.#virt, {
+            keyOf: (t) => this.#elKey.get(t), isRendering: () => this.#rendering,
+            paint: (r) => this.#paint(r), syncSpacers: (b, a) => this.#spacers(b, a), signal: ac.signal,
+        });
         this.#rebuild(false);
         attachKeyboardScrollAnchor(this, { signal: ac.signal });
-        this.#virt.attach(this, { axis: 'y', signal: ac.signal, onChange: (r) => this.#paint(r) });
         this.addEventListener('keydown', (e) => this.#onKey(e), { signal: ac.signal });
         this.addEventListener('click', (e) => this.#onClick(e, false), { signal: ac.signal });
         this.addEventListener('dblclick', (e) => this.#onClick(e, true), { signal: ac.signal });
@@ -155,21 +142,28 @@ export class ImpList extends BaseEl {
     scrollToIndex(index, align = 'nearest') {
         if (!this.#virt || !this.#items.length)
             return 0;
-        if (this.#virt.viewportSize <= 0)
-            this.#virt.setViewport(this.scrollTop, this.clientHeight || this.estimateSize * 8);
+        if (this.#virt.viewportSize <= 0) {
+            const hid = isInInactivePane(this);
+            this.#virt.setViewport(hid ? this.#virt.scrollOffset : this.scrollTop, (hid ? 0 : this.clientHeight) || this.estimateSize * 8);
+        }
         return this.#jumpTop(this.#virt.scrollToIndex(Math.max(0, Math.min(this.#items.length - 1, Math.trunc(index))), { align }));
     }
-    #jumpTop(top) { this.scrollTop = top; if (this.#virt) {
-        this.#virt.setViewport(top, this.clientHeight || this.#virt.viewportSize);
-        this.#paint(this.#virt.range());
+    #jumpTop(top) { if (this.#ro)
+        this.#ro.jump(top);
+    else {
+        this.scrollTop = top;
+        if (this.#virt) {
+            this.#virt.setViewport(top, this.clientHeight || this.#virt.viewportSize);
+            this.#paint(this.#virt.range());
+        }
     } return top; }
     #clearRows() { for (const el of this.#rows.values()) {
         this.#ro?.unobserve(el);
         el.remove();
     } this.#rows.clear(); }
-    #spacers(r) { if (this.#lead)
-        this.#lead.style.blockSize = `${Math.max(0, r.offsetBefore)}px`; if (this.#trail)
-        this.#trail.style.blockSize = `${Math.max(0, r.offsetAfter)}px`; }
+    #spacers(b, a) { if (this.#lead)
+        this.#lead.style.blockSize = `${Math.max(0, b)}px`; if (this.#trail)
+        this.#trail.style.blockSize = `${Math.max(0, a)}px`; }
     #scan(from, step) { for (let i = from; i >= 0 && i < this.#items.length; i += step)
         if (!isDis(this.#items[i]))
             return i; return -1; }
@@ -214,8 +208,12 @@ export class ImpList extends BaseEl {
             this.removeAttribute('aria-busy');
         this.toggleAttribute('data-empty', !this.#items.length);
         this.#virt.setItems({ count: this.#items.length, keyFor: (i) => this.#keys[i] ?? String(i), estimateSize: this.estimateSize });
-        this.#virt.setViewport(this.scrollTop, this.clientHeight);
-        this.#paint(this.#virt.range());
+        if (this.#ro)
+            this.#ro.rebuild();
+        else {
+            this.#virt.setViewport(this.scrollTop, this.clientHeight);
+            this.#paint(this.#virt.range());
+        }
         if (bump)
             this.#drv?.bumpEpoch();
     }
@@ -238,13 +236,29 @@ export class ImpList extends BaseEl {
                 let el = this.#rows.get(k), refocus = false, sub = -1;
                 const m = el && this.#renderItem ? this.#meta.get(el) : undefined;
                 if (el && this.#renderItem && (!m || m.item !== item || m.idx !== idx || m.sel !== isSel || m.act !== isAct || m.dis !== dis)) {
-                    sub = ae && ae !== el && el.contains(ae) ? [...el.querySelectorAll(NESTED)].indexOf(ae) : -1;
-                    refocus = Boolean(ae && el.contains(ae));
-                    this.#ro?.unobserve(el);
-                    el.remove();
-                    el = undefined;
+                    const hadFocus = Boolean(ae && el.contains(ae));
+                    const prevSub = hadFocus && ae !== el ? [...el.querySelectorAll(NESTED)].indexOf(ae) : -1;
+                    const next = this.#renderItem(item, idx, st);
+                    if (next === el) {
+                        this.#meta.set(el, { item, idx, sel: isSel, act: isAct, dis });
+                        if (hadFocus && ae !== el && !el.contains(ae)) {
+                            sub = prevSub;
+                            refocus = true;
+                        }
+                    }
+                    else {
+                        sub = prevSub;
+                        refocus = hadFocus;
+                        this.#ro?.unobserve(el);
+                        el.remove();
+                        el = next;
+                        this.#meta.set(el, { item, idx, sel: isSel, act: isAct, dis });
+                        this.#elKey.set(el, k);
+                        this.#rows.set(k, el);
+                        this.#ro?.observe(el);
+                    }
                 }
-                if (!el) {
+                else if (!el) {
                     el = this.#renderItem ? this.#renderItem(item, idx, st) : syncRow(doc.createElement('imp-row'), item, st);
                     if (this.#renderItem)
                         this.#meta.set(el, { item, idx, sel: isSel, act: isAct, dis });
@@ -254,23 +268,32 @@ export class ImpList extends BaseEl {
                 }
                 else if (!this.#renderItem)
                     syncRow(el, item, st);
-                el.id = `${this.#uid}-${idx}`;
-                el.dataset['key'] = k;
-                el.setAttribute('data-list-managed', '');
-                el.setAttribute('role', isBox ? 'option' : 'listitem');
-                el.setAttribute('aria-posinset', String(idx + 1));
-                el.setAttribute('aria-setsize', setSize);
+                const setA = (n, v) => { if (el.getAttribute(n) !== v)
+                    el.setAttribute(n, v); };
+                const nid = `${this.#uid}-${idx}`;
+                if (el.id !== nid)
+                    el.id = nid;
+                if (el.dataset['key'] !== k)
+                    el.dataset['key'] = k;
+                setA('data-list-managed', '');
+                setA('role', isBox ? 'option' : 'listitem');
+                setA('aria-posinset', String(idx + 1));
+                setA('aria-setsize', setSize);
                 if (isBox)
-                    el.setAttribute('aria-selected', isSel ? 'true' : 'false');
-                else
+                    setA('aria-selected', isSel ? 'true' : 'false');
+                else if (el.hasAttribute('aria-selected'))
                     el.removeAttribute('aria-selected');
-                el.toggleAttribute('data-selected', isSel);
-                el.toggleAttribute('data-active', isAct);
+                if (el.hasAttribute('data-selected') !== isSel)
+                    el.toggleAttribute('data-selected', isSel);
+                if (el.hasAttribute('data-active') !== isAct)
+                    el.toggleAttribute('data-active', isAct);
                 if (dis)
-                    el.setAttribute('aria-disabled', 'true');
-                else
+                    setA('aria-disabled', 'true');
+                else if (el.hasAttribute('aria-disabled'))
                     el.removeAttribute('aria-disabled');
-                el.tabIndex = !lDis && !dis && isAct ? 0 : -1;
+                const ti = !lDis && !dis && isAct ? 0 : -1;
+                if (el.tabIndex !== ti)
+                    el.tabIndex = ti;
                 moveChild(this, el, cursor);
                 cursor = el;
                 if (refocus && !dis)
@@ -288,7 +311,7 @@ export class ImpList extends BaseEl {
             this.tabIndex = !lDis && this.#items.length > 0 && !actIn ? 0 : -1;
             if (lost && !lDis && this.#items.length)
                 ((actIn && this.#active !== null ? this.#rows.get(this.#active) : undefined) ?? this).focus({ preventScroll: true });
-            this.#spacers(r);
+            this.#spacers(r.offsetBefore, r.offsetAfter);
         }
         finally {
             this.#rendering = false;
@@ -297,7 +320,11 @@ export class ImpList extends BaseEl {
     #focusAt(i) { const k = this.#keys[i]; if (k !== undefined) {
         this.#active = k;
         this.scrollToIndex(i, 'nearest');
-        this.#rows.get(k)?.focus({ preventScroll: true });
+        const r = this.#rows.get(k);
+        if (r) {
+            r.focus({ preventScroll: true });
+            ensureFocusVisible(r);
+        }
         this.#drv?.bumpEpoch();
     } }
     #setSel(keys, emit, pivot) {

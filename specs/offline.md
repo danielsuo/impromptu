@@ -135,7 +135,7 @@ by M1–M3.
     `buildEventsUrl`, `probeAuthStatus`) or `direct` `EventSource`, calls
     `POST /api/read`, `POST /api/commit`, and `GET /api/ops/{client_op_id}`
     (`probeOp`), and validates IDs with `isValidClientOpId`
-    (`/^(?!\.\.?$)[\w.:-]{1,128}$/`). `ui/core/client.ts` (`ImpClient`,
+    (`/^(?!\.\.?$)[\w.:-]{1,128}$/`). `ui/core/host/client.ts` (`ImpClient`,
     [`mobile-native.md`](mobile-native.md) §3.2) has **not** landed yet; M1–M3
     accept an optional `ImpClient` (using `resolveUrl`, `fetch`, `openSse`, and
     `fetchBlobObjectUrl`) and default to injected `fetch` + `baseUrl` until it
@@ -456,19 +456,21 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
         non-loopback HTTP);
     2.  running inside bundled native Zone A (`capacitor://localhost` or
         `https://appassets.androidplatform.net`);
-    3.  `hot_reload_watching` is true (`imp-hot-reload="1"`), so live dev edits
-        are never pinned.
+    3.  `hot_reload_watching` is true (`imp-hot-reload="1"`), unless the caller
+        explicitly opts into `ui_version`-pinned hot-reload rollover via
+        `allowHotReload: true` (native Zone A origins stay strictly skipped).
 -   **Path & response rules:** Strip `<base_path>` before matching `DENY_RE`
-    (`api`, `auth`, `widget_frame`, `healthz`, `readyz`, `sw.js`, `.well-known`)
-    and `IMM_RE` (`/assets/<sha16>/` and `/plugin-assets/<plugin>/<sha16>/`).
-    Remove `manifest.webmanifest` from `DENY_RE` and allow it only when
-    `okRes()` passes. Permit `Cache-Control: private` **exclusively** for
-    same-origin `<base_path>/plugin-assets/<plugin>/<sha16>/*` (still rejecting
-    `no-store`, `Set-Cookie`, `Vary: *`, redirects, non-200, and
-    non-`basic`/`default` responses), stored strictly inside
-    `imp-sw-v2:<instanceId>:ver:<uiVersion>`. Drop the separate unbounded `imm`
-    bucket; every cached asset belongs to a version bucket (or is pruned with it
-    on `sweep()`).
+    (`api`, `auth`, `widget_frame`, `healthz`, `readyz`, `sw.js`, `.well-known`;
+    retired `widget_frame` stays deny-listed fail-closed for older servers per
+    `specs/blocks.md` §9.1(3)) and `IMM_RE` (`/assets/<sha16>/` and
+    `/plugin-assets/<plugin>/<sha16>/`). Remove `manifest.webmanifest` from
+    `DENY_RE` and allow it only when `okRes()` passes. Permit
+    `Cache-Control: private` **exclusively** for same-origin
+    `<base_path>/plugin-assets/<plugin>/<sha16>/*` (still rejecting `no-store`,
+    `Set-Cookie`, `Vary: *`, redirects, non-200, and non-`basic`/`default`
+    responses), stored strictly inside `imp-sw-v2:<instanceId>:ver:<uiVersion>`.
+    Drop the separate unbounded `imm` bucket; every cached asset belongs to a
+    version bucket (or is pruned with it on `sweep()`).
 -   **Atomic `PRECACHE_VERSION`:** Fetch with bounded concurrency (6 in flight).
     For content-hashed `/assets/<sha16>/*` and
     `/plugin-assets/<plugin>/<sha16>/*`, copy an existing matching `Response`
@@ -480,15 +482,29 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
     the prior `active` bucket untouched. On SW `init()`, delete any `ver:*`
     bucket lacking a valid sentinel, and restore `active` and `staged` from
     `state` (never promoting `staged` silently over a live pinned tab).
--   **Zero mixed-version bundles:** Each open client stays pinned to the
-    `uiVersion` it booted with (`pins: Map<clientId, uiVersion>`). If a newer
-    `ui_version` arrives via SSE `hello` or `GET /api/version`, `shell.ts`
-    triggers `PRECACHE_VERSION`; while any live client is pinned to an older
-    version, the new bucket stays `staged` and broadcasts `UPDATE_READY`
-    (lighting the existing topbar refresh pip). `sweep()` retains `active`,
-    `staged`, and every version in `pins` (pruned via `clients.matchAll()` and
-    `RELEASE_CLIENT` on `pagehide`), deleting all older buckets.
--   **0-RTT navigation & auth safety:**
+-   **Zero mixed-version bundles & hot-reload rollover:** Each open client stays
+    pinned to the `uiVersion` it booted with (`pins: Map<clientId, uiVersion>`,
+    re-asserted via `PIN_CLIENT` across `/sw.js` `controllerchange` upgrades).
+    If a newer `ui_version` arrives via SSE `hello` or `GET /api/version`
+    (including rapid `v1 -> v2 -> v3` hot-reload rebuilds when registered with
+    `allowHotReload: true`), the client triggers `PRECACHE_VERSION` (reusing
+    unchanged hashed assets from `staged`/`active` and dropping out-of-order
+    stale precaches); while any live client is pinned to an older ready version,
+    the newest bucket stays `staged` and broadcasts `UPDATE_READY` (lighting the
+    existing topbar refresh pip). `sweep()` retains `active`, `staged`, and
+    every version in `pins` (pruned via `clients.matchAll()` and
+    `RELEASE_CLIENT` on `pagehide`), deleting superseded and unpinned buckets.
+    If storage pressure evicts a pinned client's bucket or immutable chunk and
+    the network returns `404`, `/sw.js` never substitutes a chunk from a newer
+    `ver:*` bucket (and never recreates a sentinel-less zombie bucket); instead
+    it sends a targeted `VERSION_MISS`
+    (`{ uiVersion, url, activeVersion, stagedVersion }`, deduplicated per
+    `(clientId, uiVersion)`) to that client (`onVersionMiss`) so the shell can
+    perform a single clean reload with zero mixed-version ESM imports.
+-   **0-RTT navigation, `navigationPreload` & auth safety:**
+    -   On `activate`, enable `registration.navigationPreload` (when supported)
+        in parallel with `clients.claim()` + `sweep()` so cold/miss navigations
+        overlap SW startup in a single network hop.
     -   Bypass SW (network-only) when `req.url` carries a `token` query param
         (`/?token=` login exchange), `Authorization`, or `Range`, or after the
         SW receives `AUTH_EXPIRED` (until the next `PRECACHE_VERSION`).
@@ -496,7 +512,12 @@ Icons (bare / stale `?v=`)     | `no-cache`                             | No
         `staged -> active` (updating its sentinel) and pin `resultingClientId`
         to `active`. Serve the cached `shell.html` immediately (0-RTT, even on
         cold reload in airplane mode or stalled networks) when `active` is
-        ready. If no `active` bucket exists, fetch from the network; **never**
+        ready, settling and cancelling any unused `FetchEvent.preloadResponse`
+        body without unhandled rejections. On uncached/evicted miss, consume a
+        valid in-flight `preloadResponse` from the same purge epoch directly
+        (falling back to `fetch(req)` when `preloadResponse` resolves
+        `undefined`, rejects, lacks `navigationPreload`, or predates a
+        `PURGE_AUTH` / `AUTH_EXPIRED` / `CLEAR_CACHES` epoch bump); **never**
         fall back to a cached shell when the network returns `401` or `403`
         (return the server login/error response directly).
     -   Once the 0-RTT shell boots, `StoreTransport` connects to `/api/events`
@@ -538,7 +559,7 @@ lifecycle, Tier 2 schema, and `ImpHost` bridge in
     initial paint + Phase 1 hydration (`>= 1.5 s` idle). Every URL must pass a
     strict same-origin `(pairedOrigin, base_path)` allowlist (`shell_url`,
     `/assets/<sha16>/ui/*`, `/plugin-assets/<plugin>/<sha16>/*`, and themed
-    `?v=<logo_v>` icon paths; never `/api/*`, `/auth/*`, `/sw.js`,
+    `?v=<logo_v>` icon paths; never `/api/*`, `/auth/*`, `/sw.js`, retired
     `/widget_frame`, `/manifest.webmanifest`, or cross-origin URLs).
 -   **Atomic `ui_version` staging & commit (zero mixed-version boot):**
     1.  Query `PlatformAdapter.offline.getWarmPolicy()`. Skip if
@@ -610,13 +631,25 @@ lifecycle, Tier 2 schema, and `ImpHost` bridge in
     icon does **not** tear down the app: it renders an inline offline state
     (icons fail silently) and sends `status: 'needs_rewarm'` to repair on the
     next online session.
--   **Online launch & reconnect:** Online launch verifies the handshake,
-    refreshes `imp_ui_session`, loads `<base_url>/` with
-    `.useProtocolCachePolicy`, and warms if `ui_version` changed, `needs_rewarm`
-    is set, or `>= 24 h` elapsed. When a cold-offline-booted `InstanceView`
-    regains connectivity, native re-verifies the handshake and silently
-    refreshes `imp_ui_session` first; Zone B then reopens SSE with its saved
-    cursor vector, probes/drains the outbox (§5.3), and stages any newer
+-   **Online launch & reconnect:** Cold, un-stamped, latched, or blocked online
+    launches verify the handshake, refresh `imp_ui_session`, load `<base_url>/`
+    with `.useProtocolCachePolicy`, and warm if `ui_version` changed,
+    `needs_rewarm` is set, or `>= 24 h` elapsed. On native iOS, an unblocked,
+    unlatched pairing whose `offline_shell` matches native-stamped
+    `(instance_id, principal_hash)` mounts warmed Zone B immediately in parallel
+    with `probeServer` + `ensureSession` under a monotonic `bootGeneration`
+    ([`mobile-native.md`](mobile-native.md) §3.3): success injects the minted
+    session cookie before disarming `offlineBootGuard`, delivering any buffered
+    deep link once, and firing `lifecycle.onNetworkChange(true)` (zero reload;
+    marking `needs_rewarm` when `ui_version` advances); transient
+    offline/DNS/timeout/`5xx` keeps warmed Zone B visible with zero wipe;
+    confirmed online `401` exits to `Re-pair required` clearing only HTTP cache
+    + `offline_shell`; and `deviceRevoked` or `identityMismatch` (changed
+    `instance_id` or `principalHash`) tears down Zone B and wipes the scoped
+    `WKWebsiteDataStore` in `<= 100 ms`. When a cold-offline-booted
+    `InstanceView` regains connectivity, native re-verifies the handshake and
+    silently refreshes `imp_ui_session` first; Zone B then reopens SSE with its
+    saved cursor vector, probes/drains the outbox (§5.3), and stages any newer
     `ui_version` in the background without force-reloading mid-drain or
     mid-edit.
 -   **Per-server size budget & warm throttling (incl. `[[stack]]` overlays):**
@@ -655,12 +688,12 @@ lifecycle, Tier 2 schema, and `ImpHost` bridge in
 Extend `ui/core/idb.ts` from 5 to 8 object stores:
 
 Store           | KeyPath  | Indexes  | Evictable? | Budget (per partition)
---------------- | -------- | -------- | ---------- | ----------------------
+--------------- | -------- | -------- | ---------- | -------------------------
 `meta`          | `key`    | —        | Step 4     | `<= 64 KiB`
 `boot_snapshot` | `viewId` | —        | Yes        | 5 views, 512 KiB each
 `records`       | `key`    | `c`, `t` | Unpinned   | 10,000 / 25 MiB
 `pages`         | `key`    | `s`, `t` | Unpinned   | 256 / 16 MiB
-`blobs`         | `id`     | `p`, `t` | `p === 0`  | 256 / 64 MiB (cache)
+`blobs`         | `id`     | `p`, `t` | `p === 0`  | 256 / 64 MiB (32 MiB mob)
 `outbox`        | `order`  | —        | **Never**  | 10,000 / 16 MiB cap
 `drafts`        | `key`    | —        | **Never**  | 64 targets, 64 KiB ea.
 `local`         | `key`    | —        | **Never**  | `<= 1 MiB` prefs/read
@@ -669,7 +702,7 @@ Index keys: `c = collection`, `s = scopeKey`, `t = touchedAt` (epoch ms),
 `p = pinned` (`0 | 1` numeric so every IndexedDB engine indexes it). Pinned
 staged blobs (`p === 1`) use a separate **enqueue-time** cap of `64` entries /
 `32 MiB` and are never LRU-evicted. Total evictable ceiling is `~107.5 MiB` per
-partition.
+partition on desktop (`~75.5 MiB` on mobile with the `32 MiB` remote-blob cap).
 
 ```ts
 export interface PersistedMetaV2 extends PersistedMeta {
@@ -723,14 +756,18 @@ export interface CachedBlobRecord {
     `rs.clear()` until Phase 2 finishes, so a fast-booted tab cannot wipe cached
     records belonging to other views.
 3.  **Snapshot packing & cadence:** Before calling `encodeBootSnapshot`, rank
-    entries for `viewId` (active-view entities first, newest `updated_at` first,
-    plus their incident `edges` and required `rows`, e.g., `models` and
-    `quota_buckets` for `quota`, `channel` + `actor` + newest messages +
-    `message_reactions` for `chat`) so the `524_288`-byte binary-search cutoff
-    keeps a coherent view. Save checkpoints and the active view's
-    `boot_snapshot` on `P2` with `checkpointDebounceMs = 1_500` (replacing
-    `shell.ts`'s `60_000`), and flush on `pagehide` and
-    `visibilitychange -> hidden` (required for mobile suspension).
+    entries for `viewId` and the active channel/thread (`rankBootSnapshot` in
+    `plugins/workbench/ui/offline_cache.ts`: active-channel/thread and
+    active-view entities first, newest `updated_at` first, outranking inactive
+    channels within `MAX_BOOT_SNAPSHOT_BYTES = 524_288`, plus their incident
+    `edges` and required `rows`, e.g., `models` and `quota_buckets` for `quota`,
+    `channel` + `actor` + active-channel messages + `message_reactions` for
+    `chat`) so the `524_288`-byte cutoff keeps a coherent view. Save checkpoints
+    and the active view's `boot_snapshot` on `P2` with
+    `checkpointDebounceMs = 1_500` (replacing `shell.ts`'s `60_000`), and flush
+    the ranked `boot_snapshot` idempotently on `pagehide` and
+    `visibilitychange -> hidden` (required for mobile suspension), detaching
+    both listeners cleanly on teardown.
 4.  **`schemaVersion` & `lastTxSeq` invariants:** Do not hardcode
     `schemaVersion = 1` when hydrating offline; adopt `meta.schemaVersion` (or
     `<meta name="imp-schema-version">` when present from a live SSR shell) and
@@ -794,6 +831,23 @@ Canonical keys inside `pages` (where `<cur>` is `head` or
     `/api/settings/raw`), `snap:themes`, `snap:channels`, `snap:role_pools`,
     `snap:models_catalog`, and `snap:tasks_summary`.
 
+**Synchronous L1 mirror & O(1) LRU index (`plugins/workbench/ui/offline_cache.ts`):**
+Each `createOfflineCache` handle maintains a synchronous in-memory L1 page
+mirror (`peekPage`) and O(1) insertion-ordered page/blob LRU metadata indexes
+strictly scoped to its validated `(instanceId, principalHash, storeId)`
+partition (zero shared cross-partition maps and zero full-store `st.getAll()`
+scans on page/blob writes, eviction, stale-marking, or deleted-node stripping).
+`peekPage` rejects mismatched scope tuples, stale entries when
+`allowStale === false`, expired `maxAgeMs`, and mismatched
+`(storeUid, schemaVersion)` fences without resurrecting deleted or evicted
+keys. Sign-out (`performInstanceSignOut`), confirmed `401` / auth-required
+(`handleAuthRequired`), store reset or `schemaVersion` bump (`syncStoreFence`),
+and cross-tab `BroadcastChannel` purges clear L1 + scoped remote caches
+synchronously within `<= 100 ms` while preserving `outbox`, `drafts`, and
+`staged` (`pinned === 1`) blobs; `QuotaExceededError` runs the §4.2
+remote-cache-only eviction cascade, sets `storageDegraded`, and keeps cold or
+browser-evicted (e.g., Safari ITP) partitions readable and re-hydratable.
+
 **Per-scope & freshness rules:** Cap each `scopeKey` at `16` pages so scrolling
 one large channel cannot evict all other channels and threads. On read: emit the
 cached page immediately (updating `touchedAt`), and when `phase === 'live'`
@@ -814,8 +868,24 @@ after an offline reload. Never cache `404` or `5xx` responses as offline hits
     ref-counted `URL.createObjectURL(blob)` (revoked when the last subscriber
     unmounts/aborts). On miss while online, fetch `GET /api/blobs/{id}`, store
     in `blobs` (`state: 'cached', pinned: 0`) if `size <= 8 MiB`, and run LRU
-    eviction over `pinned === 0` entries to stay within `256` entries /
-    `64 MiB`. On miss while offline, reject with `E_OFFLINE_UNCACHED`.
+    eviction over `pinned === 0` (`state !== 'staged'`) entries to stay within
+    `256` entries / `64 MiB` on desktop (`MAX_CACHED_BLOBS_BYTES`) or `32 MiB`
+    on mobile (`MAX_MOBILE_CACHED_BLOBS_BYTES`, auto-detected in
+    `createOfflineCache` when `maxBlobsBytes` is omitted; `outbox`, `drafts`,
+    and `staged` blobs are never evicted). On miss while offline, reject with
+    `E_OFFLINE_UNCACHED`.
+-   Memory warnings: on native iOS
+    `UIApplication.didReceiveMemoryWarningNotification` ->
+    `window.ImpHost.lifecycle.onMemoryWarning` ->
+    `PlatformAdapter.lifecycle.onMemoryWarning` (`ui/core/host/platform.ts`) ->
+    `attachNativePlatformBridge` -> `OfflineCache.handleMemoryWarning()`
+    (`revokeOffscreenBlobUrls()`), revoke active off-screen/unreferenced and
+    unpinned `blob:` object URLs without deleting cached IDB records, preserving
+    visible, actively playing, pinned, and `staged` blobs. Connected off-screen
+    `<img>` elements clear `src` and re-acquire a fresh `blob:` URL via
+    `IntersectionObserver` on scroll-back (or directly on the next
+    `acquireBlobUrl()` call); stale `release()` calls on revoked leases are
+    no-ops.
 -   Safety: serve inline `blob:` URLs only for `is_safe_inline_image` MIME types
     (`image/png`, `image/jpeg`, `image/webp`, `image/gif`). Wrap all other blobs
     as `application/octet-stream` for `<a download>` only; never open untrusted
@@ -1282,6 +1352,51 @@ Add a client-rendered `Offline & Storage` section to `workbench.settings`
     4.  **Exit:** Navigate to `<base_path>/` (online: server login wall;
         offline: minimal in-memory "Signed out. Connect to sign in again." card
         with zero cached data remaining on disk).
+
+### 6.4 Path-Encoded Execution Zones & Storage/Network Boundaries
+
+Offline and worker isolation is encoded directly in file paths and enforced at
+compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
+`[execution-zone]`, shared with downstream stack verifiers):
+
+-   **DOM-free worker zone (`ui/core/tsconfig.sw.json`):** `ui/core/sw.ts`,
+    `ui/core/**/*.sw.ts`, `ui/core/**/*.worker.ts`, and
+    `ui/core/host/sse_worker.ts` compile under `lib: ["ES2022", "WebWorker"]`
+    and `types: []` (zero `DOM` lib) via `ui/scripts/build_frontend.sh`, which
+    fails closed if `tsconfig.sw.json` is missing or any `DOM`/`window` API
+    leaks in. `*.sw.ts` / `*.worker.ts` files are forbidden outside `ui/core/`,
+    may import only worker or `*.pure` modules inside `ui/core/`, and may not be
+    imported directly by main-thread UI (first-party host callers use the
+    `@imp/core/host/sw` facade; only `ui/core/host/` imports
+    `ui/core/host/sse_worker.ts`).
+-   **Host-only core zone (`ui/core/host/`):** `client.ts`, `platform.ts`,
+    `store.ts`, `sse_worker.ts`, `sw.ts`, and `webmcp_server.ts` live under flat
+    `ui/core/host/` (`<= 1` subdirectory under `ui/core/`).
+    `ui/src/frame.rs::is_frame_excluded_core_asset` withholds `ui/core/host/*`,
+    `ui/core/sw.js`, and `*.{host,sw,worker}.{js,mjs}` from sandboxed frame
+    importmaps, `srcUrl`, `ui/src/surface_verify.rs`, and wildcard CORS
+    (`Cross-Origin-Resource-Policy: same-origin` in `ui/src/asset_pack.rs`).
+    Frame-safe `ui/core/` shares `SyncTransport` contracts via zero-runtime
+    `ui/core/transports/types.d.ts` and may not import `ui/core/host/*` or call
+    `fetch`, `EventSource`, `Worker`, `SharedWorker`, `WebSocket`,
+    `XMLHttpRequest`, `sendBeacon`, `serviceWorker`, or `ImpHost`.
+-   **Single storage/network boundary & zero import-time side effects:**
+    `ui/components/`, `plugins/*/ui/`, `mobile/{src,zone-a}/`, and downstream
+    `**/ui/` enforce `0` bare `fetch(`, `0` raw
+    `localStorage`/`sessionStorage`/`indexedDB` (routing through
+    `getWebStorage` / `getIdbFactory` in `@imp/core/idb`), `0` raw
+    `new EventSource` (routing through `ImpClient.openSse`), `0` cross-plugin
+    `plugins/<a>/ui -> plugins/<b>/ui` imports, and `0` unguarded top-level
+    DOM/network/timer/worker side effects (including IIFEs and `static {}`
+    blocks; `ui/core/` also forbids top-level network/timer/worker spawns).
+    Exactly two zero-import pre-core bootstrap files carry pinned,
+    subtraction-only caps in `OSS_PRE_CORE_RAW_API_CAPS` (and fail if they ever
+    add a static import): Layer-1 `ui/theme/theme.ts` (`localStorage: 5`,
+    preserving zero-import `@imp/theme` and zero-FOUC `imp:theme` bootstrap) and
+    standalone `ui/shell/shell_boot.ts` (`fetch: 1`, `localStorage: 1`,
+    `sessionStorage: 2`, `indexedDB: 2`, `ImpHost: 1`, kept outside `ui/core/`
+    and `ui/dist/boot.js` for boot/core gzip budgets). See
+    [`mobile-native.md`](mobile-native.md) §4.4 for Zone A / Zone B rules.
 
 ## 7. Must-Handle Edge Cases
 

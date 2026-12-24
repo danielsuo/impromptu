@@ -57,7 +57,8 @@ pub use backend::{
     StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount,
     TagExclusion, TaggedPageItem, TaggedPageQuery, TaggedPageResult, DEFAULT_AGENT_PRINCIPAL,
     DEFAULT_HUMAN_ID, DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_POLL_MS, MAX_CLIENT_OP_ID_LEN,
-    MAX_SNAPSHOT_READS, MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN, OMITTED_ACTOR,
+    MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS, MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN,
+    OMITTED_ACTOR,
     OP_DEDUPE_MAX_OUTCOME_BYTES, OP_DEDUPE_MAX_ROWS, OP_DEDUPE_PRUNE_BATCH, OP_DEDUPE_TTL_MS,
     STORE_PRINCIPAL,
 };
@@ -92,7 +93,8 @@ pub use plugin_bridge::{
 pub use policy::{
     format_state_node_id, generate_store_secret, hmac_sha256, host_protected_writes_rules,
     is_authorized_self_target_caller, is_store_secret_env, mint_delegated_tag_token,
-    mint_delegated_tag_token_with_rules, mint_store_auth_token, normalize_auth_scope,
+    mint_delegated_tag_token_with_rules, mint_store_auth_token, node_has_visibility_marker,
+    normalize_auth_scope,
     parse_actor_state_node_id, read_admin_token_env, read_admin_token_file,
     socket_admin_token_path, verify_delegated_tag_token, verify_delegated_tag_token_with_rules,
     verify_store_auth_token, write_admin_token_file, ProtectedWrites, ProtectedWritesRules,

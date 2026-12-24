@@ -1,6 +1,8 @@
 /target/
 /mobile/dist/
 /mobile/www/
+/mobile/bundle/
+/mobile/rust/target/
 Cargo.lock
 .DS_Store
 *.swp

@@ -1166,3 +1166,78 @@ export function createAgentRowList(
 
   return { expanded, update, reset };
 }
+
+const ROSTER_ROW_ACT =
+  '[data-action="agent-menu"],[data-action="open-model-quota"],[data-action="jump-agent-chat"],[data-action="change-agent-model"]';
+
+/** Callbacks dispatched by the single delegated listener set on `swarm.agents`'s `<imp-list>`. */
+export interface RosterRowActionHandlers {
+  readonly onMenu: (key: string, btn: HTMLElement) => void;
+  readonly onQuota: (model: string) => void;
+  readonly onJumpChat: (key: string) => void;
+  readonly onModelChange: (key: string, sel: HTMLElement, ev: Event) => void;
+}
+
+/**
+ * Binds one delegated listener set on `list` before connect so row controls intercept
+ * `pointerdown`/`dblclick`/`keydown`/`click`/`imp-change` prior to `<imp-list>`'s own
+ * listeners, leaving `pointerup`/`pointermove`/`pointercancel` free for `attachPress`.
+ */
+export function bindRosterRowActions(
+  list: HTMLElement,
+  signal: AbortSignal,
+  handlers: RosterRowActionHandlers,
+): void {
+  const hitAct = (ev: Event): HTMLElement | null =>
+    (ev.target as Element | null)?.closest?.(ROSTER_ROW_ACT) ?? null;
+  const keyFor = (el: Element): string | undefined =>
+    el.closest<HTMLElement>('[data-key]')?.dataset['key'];
+  list.addEventListener('pointerdown', (ev) => {
+    const a = hitAct(ev)?.dataset['action'];
+    if (a === 'agent-menu' || a === 'open-model-quota') ev.stopImmediatePropagation();
+  }, { passive: true, signal });
+  list.addEventListener('dblclick', (ev) => {
+    if (hitAct(ev)) ev.stopImmediatePropagation();
+  }, { signal });
+  list.addEventListener('keydown', (ev) => {
+    const h = hitAct(ev);
+    if (!h) return;
+    const a = h.dataset['action'];
+    const k = ev.key;
+    if (a === 'change-agent-model') {
+      const open = Boolean((h as HTMLElement & { open?: boolean }).open);
+      if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Enter' || k === ' ' || (k === 'Escape' && open)) {
+        ev.stopImmediatePropagation();
+      }
+    } else if (k === 'Enter' || k === ' ') {
+      ev.stopImmediatePropagation();
+      if (a === 'jump-agent-chat' && ev.target === h) {
+        ev.preventDefault();
+        const key = keyFor(h);
+        if (key) handlers.onJumpChat(key);
+      }
+    }
+  }, { signal });
+  list.addEventListener('click', (ev) => {
+    const h = hitAct(ev);
+    if (!h) return;
+    ev.stopImmediatePropagation();
+    const a = h.dataset['action'];
+    if (a === 'open-model-quota') {
+      const m = h.dataset['model'];
+      if (m) handlers.onQuota(m);
+      return;
+    }
+    const key = keyFor(h);
+    if (!key) return;
+    if (a === 'agent-menu') handlers.onMenu(key, h);
+    else if (a === 'jump-agent-chat') handlers.onJumpChat(key);
+  }, { signal });
+  list.addEventListener('imp-change', (ev) => {
+    const h = hitAct(ev);
+    if (h?.dataset['action'] !== 'change-agent-model') return;
+    ev.stopImmediatePropagation();
+    const key = keyFor(h);
+    if (key) handlers.onModelChange(key, h, ev);
+  }, { signal });
+}

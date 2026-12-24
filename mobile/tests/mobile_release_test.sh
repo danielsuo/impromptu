@@ -271,37 +271,110 @@ det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --
 assert_eq "detect substantive Signing.xcconfig edit" "ios" "$(json_get "${det}" mobile_targets)"
 git -C "${STAMP_DIR}" reset -q --hard "${c3}"
 
-# Path matrix + multi-commit range.
+# Path matrix: mobile_targets | ui_bundle_touched | ios_delivery.
 prev="${c3}"
 for case_spec in \
-  "plugins/store/src/lib.rs|" \
-  "plugins/workbench/ui/topbar.ts|" \
-  "ui/src/server.rs|" \
-  "ui/tests/invariants.test.ts|" \
-  "mobile/README.md|" \
-  "mobile/tests/zone_a.test.ts|" \
-  "mobile/ios/App/Main.swift|ios" \
-  ".github/workflows/ios.yml|ios" \
-  "mobile/android/app/Main.kt|android" \
-  ".github/workflows/android.yml|android" \
-  "mobile/src/app.ts|android,ios" \
-  "mobile/scripts/sync_web.sh|android,ios" \
-  "mobile/scripts/sync_theme.py|android,ios" \
-  "mobile/tsconfig.json|android,ios" \
-  "ui/theme/theme.ts|android,ios" \
-  "ui/theme/themes/terminal-one-dark.css|android,ios" \
-  "ui/components/button.ts|android,ios" \
-  "ui/core/format.ts|android,ios" \
-  "ui/scripts/build_frontend.sh|android,ios"; do
-  IFS='|' read -r rel want <<<"${case_spec}"
+  "core/src/rpc.rs|false|none|" \
+  "plugins/feed/src/lib.rs|false|none|" \
+  "plugins/store/src/lib.rs|true|native-ios|ios" \
+  "plugins/store/ui/dist/index.js|true|ui-only|" \
+  "store/src/lib.rs|true|native-ios|ios" \
+  "plugins/workbench/ui/topbar.ts|true|ui-only|" \
+  "plugins/workbench/plugin.toml|true|ui-only|" \
+  "plugins/workbench/ui/topbar.test.ts|false|none|" \
+  "ui/src/server.rs|true|native-ios|ios" \
+  "ui/Cargo.toml|true|native-ios|ios" \
+  "ui/embedded_assets/src/lib.rs|true|native-ios|ios" \
+  "ui/shell/main.ts|true|ui-only|" \
+  "ui/index.html|true|ui-only|" \
+  "ui/theme.css|true|ui-only|" \
+  "ui/tests/invariants.test.ts|false|none|" \
+  "mobile/README.md|false|none|" \
+  "mobile/tests/zone_a.test.ts|false|none|" \
+  "mobile/tests/ota_bundle_publish_test.sh|false|none|" \
+  ".github/workflows/ui-bundle.yml|true|ui-only|" \
+  "mobile/ios/App/Main.swift|true|native-ios|ios" \
+  ".github/workflows/ios.yml|true|native-ios|ios" \
+  "mobile/android/app/Main.kt|false|none|android" \
+  ".github/workflows/android.yml|false|none|android" \
+  "mobile/src/app.ts|true|native-ios|android,ios" \
+  "mobile/rust/src/lib.rs|true|native-ios|android,ios" \
+  "mobile/scripts/sync_web.sh|true|native-ios|android,ios" \
+  "mobile/scripts/sync_bundle.sh|true|native-ios|android,ios" \
+  "mobile/scripts/publish_ota_bundle.sh|true|native-ios|android,ios" \
+  "mobile/scripts/sync_theme.py|true|native-ios|android,ios" \
+  "mobile/tsconfig.json|true|native-ios|android,ios" \
+  "ui/theme/theme.ts|true|ui-only|android" \
+  "ui/theme/themes/terminal-one-dark.css|true|ui-only|android" \
+  "ui/components/button.ts|true|ui-only|android" \
+  "ui/core/format.ts|true|ui-only|android" \
+  "ui/scripts/build_frontend.sh|true|ui-only|android"; do
+  IFS='|' read -r rel want_ui want_delivery want <<<"${case_spec}"
   mkdir -p "$(dirname "${STAMP_DIR}/${rel}")"
   printf 'touch %s\n' "${rel}" > "${STAMP_DIR}/${rel}"
   git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "touch ${rel}"
   cur="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
   det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${prev}" --after "${cur}")"
-  assert_eq "detect path ${rel}" "${want}" "$(json_get "${det}" mobile_targets)"
+  assert_eq "detect path ${rel} mobile_targets" "${want}" "$(json_get "${det}" mobile_targets)"
+  assert_eq "detect path ${rel} ui_bundle_touched" "${want_ui}" "$(json_get "${det}" ui_bundle_touched)"
+  assert_eq "detect path ${rel} ios_delivery" "${want_delivery}" "$(json_get "${det}" ios_delivery)"
   prev="${cur}"
 done
+
+# OTA min_app_version tracks the most recent native-iOS lockstep version across ui-only patch bumps
+# and advances fail-closed on native/store/ui-server commits (plus mobile/rust/Cargo.toml lockstep).
+mkdir -p "${STAMP_DIR}/mobile/rust"
+cur_lock_ver="$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${STAMP_DIR}" --source cargo)"
+cat > "${STAMP_DIR}/mobile/rust/Cargo.toml" <<TOML
+[package]
+name = "impromptu_mobile"
+version.workspace = true
+
+[workspace]
+resolver = "2"
+
+[workspace.package]
+version = "${cur_lock_ver}"
+edition = "2021"
+TOML
+printf 'native anchor\n' > "${STAMP_DIR}/mobile/ios/App/Main.swift"
+res_nat1="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+nat1_ver="$(json_get "${res_nat1}" version)"
+assert_eq "native stamp ios_delivery=native-ios" "native-ios" "$(json_get "${res_nat1}" ios_delivery)"
+assert_eq "native stamp syncs mobile/rust/Cargo.toml" "${nat1_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" check-sync --root "${STAMP_DIR}")"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "native ${nat1_ver}"
+c_nat1="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+
+printf 'ui only 1\n' > "${STAMP_DIR}/ui/shell/main.ts"
+res_ui1="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+assert_eq "ui-only 1 skips ios TestFlight rebuild" "" "$(json_get "${res_ui1}" mobile_targets)"
+assert_eq "ui-only 1 flags ui_bundle_touched=true" "true" "$(json_get "${res_ui1}" ui_bundle_touched)"
+assert_eq "ui-only 1 sets ios_delivery=ui-only" "ui-only" "$(json_get "${res_ui1}" ios_delivery)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "ui only 1"
+c_ui1="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_ui1="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_nat1}" --after "${c_ui1}")"
+assert_eq "ui-only 1 keeps ota_min_app_version at last native version" "${nat1_ver}" "$(json_get "${det_ui1}" ota_min_app_version)"
+assert_eq "ota-min-version CLI matches detect-changes" "${nat1_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui1}")"
+
+printf 'store schema change\n' > "${STAMP_DIR}/plugins/store/src/lib.rs"
+res_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
+nat2_ver="$(json_get "${res_nat2}" version)"
+assert_eq "store change triggers both ios TestFlight + OTA" "ios" "$(json_get "${res_nat2}" mobile_targets)"
+assert_eq "store change sets ios_delivery=native-ios" "native-ios" "$(json_get "${res_nat2}" ios_delivery)"
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "store ${nat2_ver}"
+c_nat2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+det_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_ui1}" --after "${c_nat2}")"
+assert_eq "store change advances ota_min_app_version fail-closed" "${nat2_ver}" "$(json_get "${det_nat2}" ota_min_app_version)"
+
+printf 'plugin ui only 2\n' > "${STAMP_DIR}/plugins/workbench/ui/topbar.ts"
+"${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD >/dev/null
+git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "plugin ui only 2"
+c_ui2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
+assert_eq "subsequent plugin ui-only keeps ota_min_app_version at store native version" "${nat2_ver}" \
+  "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui2}")"
+prev="${c_ui2}"
 
 # Multi-commit: iOS commit followed by core-only commit still reports ios.
 printf 'ios2\n' > "${STAMP_DIR}/mobile/ios/App/Main.swift"
@@ -590,16 +663,21 @@ for py_cand in "${PYTHON_BIN}" /usr/bin/python3; do
   fi
 done
 if [[ -n "${YAML_PY}" ]]; then
-  "${YAML_PY}" - "${REPO_ROOT}/.github/workflows/ios.yml" "${REPO_ROOT}/.github/workflows/android.yml" <<'PY'
+  "${YAML_PY}" - \
+    "${REPO_ROOT}/.github/workflows/ios.yml" \
+    "${REPO_ROOT}/.github/workflows/android.yml" \
+    "${REPO_ROOT}/.github/workflows/ui-bundle.yml" <<'PY'
 import pathlib, re, subprocess, sys, yaml
 
 sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 specs = [
-    (pathlib.Path(sys.argv[1]), "testflight", "ios_touched"),
-    (pathlib.Path(sys.argv[2]), "play-internal", "android_touched"),
+    (pathlib.Path(sys.argv[1]), "build-and-test", "testflight", "ios_touched"),
+    (pathlib.Path(sys.argv[2]), "build-and-test", "play-internal", "android_touched"),
+    (pathlib.Path(sys.argv[3]), "build-and-verify", "deploy-pages", "ui_bundle_touched"),
 ]
-for path, rel_job, touched in specs:
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+for path, build_job, rel_job, touched in specs:
+    raw_text = path.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw_text)
     assert isinstance(doc, dict), f"{path}: root must be mapping"
     triggers = doc.get("on", doc.get(True))
     assert set(triggers.keys()) == {"push", "pull_request", "workflow_dispatch"}, triggers.keys()
@@ -608,12 +686,24 @@ for path, rel_job, touched in specs:
     assert doc["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
     assert "github.run_id" in doc["concurrency"]["group"]
     jobs = doc["jobs"]
-    assert {"changes", "build-and-test", rel_job} <= set(jobs.keys())
+    assert {"changes", build_job, rel_job} <= set(jobs.keys())
     for jname, job in jobs.items():
-        assert job["permissions"] == {"contents": "read"}, f"{path}:{jname}"
-        if jname in ("build-and-test", rel_job):
-            assert job["concurrency"]["cancel-in-progress"] is False, f"{path}:{jname}"
-            assert f"needs.changes.outputs.{touched} == 'true'" in job["if"], f"{path}:{jname}"
+        if rel_job == "deploy-pages" and jname == "deploy-pages":
+            assert job["permissions"] == {"pages": "write", "id-token": "write"}, f"{path}:{jname}"
+            assert job["environment"]["name"] == "github-pages"
+            assert "github.event_name != 'pull_request'" in job["if"]
+            assert "needs.build-and-verify.outputs.signed == 'true'" in job["if"]
+        else:
+            assert job["permissions"] == {"contents": "read"}, f"{path}:{jname}"
+        if jname in (build_job, rel_job):
+            expected_cancel = (
+                "${{ github.event_name == 'pull_request' }}"
+                if (rel_job == "deploy-pages" and jname == build_job)
+                else False
+            )
+            assert job["concurrency"]["cancel-in-progress"] == expected_cancel, f"{path}:{jname}"
+            if jname == build_job or rel_job != "deploy-pages":
+                assert f"needs.changes.outputs.{touched} == 'true'" in job["if"], f"{path}:{jname}"
         for idx, step in enumerate(job.get("steps", [])):
             if "uses" in step:
                 assert sha_re.fullmatch(step["uses"]), f"{path}:{jname}[{idx}] {step['uses']}"
@@ -624,11 +714,30 @@ for path, rel_job, touched in specs:
                 assert "${{" not in script, f"{path}:{jname}[{idx}] inline expression"
                 proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
                 assert proc.returncode == 0, f"{path}:{jname}[{idx}] bash -n: {proc.stderr}"
-    assert "has_gradlew == 'true'" in jobs[rel_job]["if"] or rel_job == "testflight"
+    if rel_job == "testflight":
+        assert "aarch64-apple-ios-sim" in raw_text, "ios.yml must install simulator Rust target"
+        assert "aarch64-apple-ios" in raw_text, "ios.yml must install device Rust target"
+        assert "IMP_UI_BUNDLE_MANIFEST_URL" in raw_text
+        assert "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" in raw_text
+        assert "demo.sqlite" in raw_text and "ui-bundle-manifest.json" in raw_text
+    elif rel_job == "deploy-pages":
+        # Single-origin GitHub Pages only (never GitHub Releases 302 redirects).
+        assert "releases/download" not in raw_text and "gh release upload" not in raw_text
+        assert "publish_ota_bundle.sh" in raw_text
+        assert "IMP_UI_BUNDLE_ED25519_PRIVATE_KEY" in raw_text
+        assert "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" in raw_text
+        assert "--max-redirs 0" in raw_text
+        assert "variable IMP_UI_BUNDLE_PUBLIC_KEY_HEX is missing" in raw_text
+        assert "secret IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is missing" in raw_text
+    else:
+        assert "has_gradlew == 'true'" in jobs[rel_job]["if"]
 PY
-  pass "ios.yml and android.yml YAML schema, triggers, SHA pins, permissions, concurrency, and bash -n"
+  pass "ios.yml, android.yml, and ui-bundle.yml YAML schema, SHA pins, permissions, concurrency, and bash -n"
 else
-  "${PYTHON_BIN}" - "${REPO_ROOT}/.github/workflows/ios.yml" "${REPO_ROOT}/.github/workflows/android.yml" <<'PY'
+  "${PYTHON_BIN}" - \
+    "${REPO_ROOT}/.github/workflows/ios.yml" \
+    "${REPO_ROOT}/.github/workflows/android.yml" \
+    "${REPO_ROOT}/.github/workflows/ui-bundle.yml" <<'PY'
 import pathlib, re, subprocess, sys
 sha_re = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 for raw_p in sys.argv[1:]:
@@ -663,8 +772,25 @@ for raw_p in sys.argv[1:]:
             in_run, run_ind = True, ind
     flush()
 PY
-  pass "ios.yml and android.yml SHA pins, zero inline \${{}}, and bash -n (PyYAML unavailable)"
+  pass "ios.yml, android.yml, and ui-bundle.yml SHA pins, zero inline \${{}}, and bash -n (PyYAML unavailable)"
 fi
+
+"${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+expected = "https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json"
+xcconfig = (root / "mobile/ios/Config/Signing.xcconfig").read_text(encoding="utf-8")
+m_xc = re.search(r"^IMP_UI_BUNDLE_MANIFEST_URL\s*=\s*(\S+)\s*$", xcconfig, re.M)
+assert m_xc, "missing IMP_UI_BUNDLE_MANIFEST_URL in Signing.xcconfig"
+assert m_xc.group(1).replace("$(IMP_URL_SCHEME_SEP)", ":/") == expected, m_xc.group(1)
+swift = (root / "mobile/ios/Sources/ImpromptuIOSCore/Constants.swift").read_text(encoding="utf-8")
+m_sw = re.search(r'defaultUIBundleManifestURL\s*=\s*"([^"]+)"', swift)
+assert m_sw and m_sw.group(1) == expected, m_sw
+ts = (root / "mobile/src/ui_bundle.ts").read_text(encoding="utf-8")
+m_ts = re.search(r"DEFAULT_UI_BUNDLE_MANIFEST_URL\s*=\s*'([^']+)'", ts)
+assert m_ts and m_ts.group(1) == expected, m_ts
+PY
+pass "default OTA manifest URL matches across Signing.xcconfig, Constants.swift, and ui_bundle.ts (no 301 github.io origin)"
 
 echo "=== [mobile_release_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if (( FAIL_COUNT > 0 )); then

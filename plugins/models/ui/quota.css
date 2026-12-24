@@ -1480,6 +1480,51 @@
       display: contents;
     }
 
+    :scope[data-dock-pending='true'] > imp-drawer {
+      display: none;
+    }
+
+    :scope[data-pane-docked='true'] {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+
+    :scope[data-pane-docked='true'] > imp-drawer[pin='docked'] {
+      flex: 1 1 auto;
+      box-sizing: border-box;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      block-size: 100%;
+      max-block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding-block: var(--imp-space-3) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+      padding-inline: var(--imp-space-4);
+      scroll-padding-block-end: calc(var(--imp-space-4) + var(--imp-reserve-bottom, 0px));
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      z-index: auto;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+    }
+
+    :scope[data-pane-docked='true'] > imp-drawer[pin='docked'] > .imp-drawer-edge {
+      display: none;
+    }
+
+    :scope[data-pane-docked='true'] > imp-drawer[pin='docked'] > .imp-drawer-head {
+      justify-content: flex-end;
+    }
+
     [data-part='drawer-header'] {
       display: flex;
       flex-direction: column;
@@ -1800,7 +1845,7 @@
     }
 
     @media (max-width: 47.99rem) {
-      :scope[data-mobile-docked='true'] > imp-drawer[pin='docked'] {
+      :scope[data-mobile-docked='true'][data-pane-docked='false'] > imp-drawer[pin='docked'] {
         inline-size: 100%;
         max-inline-size: 100%;
         max-block-size: none;
@@ -1809,6 +1854,10 @@
         border-radius: 0;
         background: transparent;
         overflow: visible;
+      }
+
+      :scope[data-mobile-docked='true'][data-pane-docked='true'] > imp-drawer[pin='docked'] {
+        padding-block-start: var(--imp-space-2);
       }
 
       :scope[data-mobile-docked='true'] > imp-drawer[pin='docked'] > .imp-drawer-head,

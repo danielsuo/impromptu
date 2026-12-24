@@ -45,12 +45,12 @@ async fn store_nodes_events_liveness_and_workers() {
         "node.put sse",
     )
     .await;
-    assert!(!u
-        .store
-        .events_since(0, None)
-        .unwrap()
-        .iter()
-        .any(|e| e.kind == "node.put" && e.payload.get("body").is_some()));
+    assert!(u.store.events_since(0, None).unwrap().iter().any(|e| {
+        e.kind == "node.put"
+            && e.payload["id"] == "task-1"
+            && e.payload["body"]["title"] == "Build UI"
+            && e.payload.get("body_omitted").is_none()
+    }));
     u.pm(
         "/api/nodes/task-1/reply",
         r#"{"message":"Follow-up","target":"role:chat"}"#,
@@ -2298,7 +2298,7 @@ async fn models_catalog_exposes_effective_buckets_context_tiers_etag_304_and_gzi
         .unwrap();
     assert_eq!(full_m["source_links"].as_array().map(Vec::len), Some(2));
     let h1 = r1.headers.to_ascii_lowercase();
-    assert!(h1.contains("cache-control: no-cache"), "headers:\n{}", r1.headers);
+    assert!(h1.contains("cache-control: private, no-cache"), "headers:\n{}", r1.headers);
     assert!(h1.contains("vary:") && h1.contains("accept-encoding"), "headers:\n{}", r1.headers);
     let etag1 = extract_etag(&r1.headers);
     let v1: Value = serde_json::from_slice(&r1.bytes).unwrap();

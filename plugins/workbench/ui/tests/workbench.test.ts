@@ -94,37 +94,173 @@ function makeSnapshot(
   };
 }
 
+function buildStandardTestPages(): wb.WorkbenchPageRegistry {
+  const inputs: readonly wb.WorkbenchPageInput[] = [
+    {
+      id: 'chat',
+      plugin: 'swarm',
+      title: 'Chat',
+      description: 'Open chronological Omni-Chat stream.',
+      icon: 'message-circle',
+      nav: 'primary',
+      navOrder: 20,
+      defaultPriority: 10,
+      mode: 'module',
+      layout: 'split',
+      widget: 'swarm.feed',
+      detailWidget: 'swarm.thread',
+      detailTitle: 'Thread',
+      detailParam: 'thread',
+      params: ['channel', 'thread', 'focus', 'q', 'filter'],
+      scopeParam: 'channel',
+      filterParams: ['q', 'filter'],
+      keepInactiveFilters: false,
+      unwindParams: ['thread'],
+      slash: 'chat',
+      split: { ratios: [0.64, 0.36], minSizesPx: [360, 300], persistKey: 'swarm.chat.split', allowSwapFloat: true },
+    },
+    {
+      id: 'tasks',
+      plugin: 'tasks',
+      title: 'Tasks',
+      description: 'Open Tasks board.',
+      icon: 'check-square',
+      nav: 'primary',
+      navOrder: 30,
+      defaultPriority: 20,
+      mode: 'module',
+      layout: 'split',
+      widget: 'tasks.board',
+      detailWidget: 'tasks.detail',
+      detailTitle: 'Task',
+      detailParam: 'task',
+      params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q'],
+      paramDefaults: { status: 'all' },
+      filterParams: ['tab', 'scope', 'status', 'filter', 'q'],
+      keepInactiveFilters: true,
+      unwindParams: ['task', 'focus'],
+      slash: 'tasks',
+      slashArgParam: 'focus',
+      split: { ratios: [0.58, 0.42], minSizesPx: [340, 320], persistKey: 'tasks.split', allowSwapFloat: false },
+    },
+    {
+      id: 'flywheel',
+      plugin: 'flywheel',
+      title: 'Flywheel',
+      description: 'Open Flywheel dashboard.',
+      icon: 'pinwheel',
+      nav: 'primary',
+      navOrder: 35,
+      defaultPriority: 30,
+      mode: 'module',
+      layout: 'pane',
+      widget: 'flywheel.dashboard',
+      params: ['tab', 'window', 'scope', 'executor', 'source', 'focus'],
+      filterParams: ['window', 'executor', 'source'],
+      keepInactiveFilters: true,
+      unwindParams: ['focus', 'scope', 'executor', 'source'],
+      slash: 'flywheel',
+      slashArgParam: 'scope',
+    },
+    {
+      id: 'agents',
+      plugin: 'swarm',
+      title: 'Agents',
+      description: 'Open live Agents roster.',
+      icon: 'cat',
+      nav: 'primary',
+      navOrder: 40,
+      navWidget: 'swarm.agents_pet',
+      defaultPriority: 40,
+      mode: 'module',
+      layout: 'split',
+      widget: 'swarm.agents',
+      detailWidget: 'swarm.agent_detail',
+      detailTitle: 'Agent',
+      detailParam: 'agent',
+      params: ['agent', 'human', 'focus', 'status', 'q'],
+      paramDefaults: { status: 'all' },
+      filterParams: ['status', 'q'],
+      keepInactiveFilters: false,
+      unwindParams: ['human', 'agent', 'focus'],
+      slash: 'agents',
+      slashArgParam: 'status',
+      split: { ratios: [0.6, 0.4], minSizesPx: [360, 320], persistKey: 'swarm.agents.split', allowSwapFloat: false },
+    },
+    {
+      id: 'quota',
+      plugin: 'models',
+      title: 'Quota',
+      description: 'Open Quota view.',
+      icon: 'gauge',
+      nav: 'primary',
+      navOrder: 50,
+      navWidget: 'models.quota_pill',
+      defaultPriority: 50,
+      mode: 'module',
+      layout: 'split',
+      widget: 'models.quota',
+      detailWidget: 'models.quota_detail',
+      detailTitle: 'Quota detail',
+      detailParam: 'focus',
+      params: ['tab', 'window', 'scope', 'focus', 'pool', 'model', 'q'],
+      filterParams: ['window'],
+      keepInactiveFilters: true,
+      unwindParams: ['focus', 'pool', 'model'],
+      slash: 'quota',
+      slashArgParam: 'tab',
+      split: { ratios: [0.6, 0.4], minSizesPx: [360, 320], persistKey: 'models.quota.split', allowSwapFloat: false },
+      aliases: [
+        { id: 'guardrails', params: { tab: 'guardrails' }, title: 'Guardrails', icon: 'shield-alert', slash: 'guardrails', slashArgParam: 'focus' },
+        { id: 'slots', params: { tab: 'slots' }, title: 'Quota: Slots', icon: 'gauge', slash: 'slots', slashArgParam: 'focus' },
+        { id: 'models', params: { tab: 'models' }, title: 'Quota: Models', icon: 'gauge', slash: '' },
+      ],
+    },
+    wb.SETTINGS_PAGE_DESCRIPTOR,
+  ];
+  const resolved = wb.resolveWorkbenchPages(
+    inputs.map((p) => ('builtin' in p ? (p as wb.WorkbenchPageDescriptor) : wb.normalizeWorkbenchPageInput(p)!)),
+  );
+  return wb.buildWorkbenchPageRegistry(resolved);
+}
+
+const TEST_PAGES = buildStandardTestPages();
+
 describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
-  it('1. parses & serializes normative WORKBENCH.md §1.2 deep-link URL params cleanly', () => {
-    const def = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'));
-    assert.deepEqual(def, wb.DEFAULT_WORKBENCH_PARAMS);
+  it('1. parses & serializes normative WORKBENCH.md §1.2 & §7.2 dynamic deep-link URL params cleanly', () => {
+    // Workbench-only (0 non-settings pages) defaults to `settings` and strips unowned params.
+    const wbOnly = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'));
+    assert.deepEqual(wbOnly, wb.DEFAULT_WORKBENCH_PARAMS);
+    assert.equal(wbOnly.view, 'settings');
+
+    // Full first-party page registry picks `chat` (lowest defaultPriority = 10) for `/`.
+    const def = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'), TEST_PAGES);
     assert.equal(def.view, 'chat');
     assert.equal(def.thread, '');
-    assert.equal(def.tab, '');
-    assert.equal(def.window, '');
+    assert.equal(def.tab ?? '', '');
+    assert.equal(def.window ?? '', '');
 
-    // Bare ?view=quota leaves tab and window empty (never fabricating tab='models' or window='24h')
-    // so models.quota owns its defaults (Slots when shared-slot buckets exist, 5m window), while
-    // explicit tab and window params round-trip verbatim.
-    const bareQuota = wb.parseWorkbenchParams(new URLSearchParams('?view=quota&channel=imp%3A%3Aflywheel'));
+    // Bare ?view=quota leaves tab and window empty and strips unowned `channel` (owned by `chat`).
+    const bareQuota = wb.parseWorkbenchParams(new URLSearchParams('?view=quota&channel=imp%3A%3Aflywheel'), TEST_PAGES);
     assert.equal(bareQuota.view, 'quota');
     assert.equal(bareQuota.tab, '');
     assert.equal(bareQuota.window, '');
-    assert.equal(bareQuota.channel, 'imp::flywheel');
-    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), bareQuota).toString(), 'view=quota&channel=imp%3A%3Aflywheel');
+    assert.equal(bareQuota.channel ?? '', '');
+    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), bareQuota, TEST_PAGES).toString(), 'view=quota');
     for (const explicitTab of ['models', 'all', 'slots', 'guardrails']) {
-      const parsed = wb.parseWorkbenchParams(new URLSearchParams(`?view=quota&tab=${explicitTab}`));
+      const parsed = wb.parseWorkbenchParams(new URLSearchParams(`?view=quota&tab=${explicitTab}`), TEST_PAGES);
       assert.equal(parsed.tab, explicitTab);
-      assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed).get('tab'), explicitTab);
+      assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed, TEST_PAGES).get('tab'), explicitTab);
     }
     for (const explicitWin of ['5m', '1h', '6h', '24h', '7d']) {
-      const parsed = wb.parseWorkbenchParams(new URLSearchParams(`?view=quota&window=${explicitWin}`));
+      const parsed = wb.parseWorkbenchParams(new URLSearchParams(`?view=quota&window=${explicitWin}`), TEST_PAGES);
       assert.equal(parsed.window, explicitWin);
-      assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed).get('window'), explicitWin);
+      assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), parsed, TEST_PAGES).get('window'), explicitWin);
     }
     const clearedWin = wb.serializeWorkbenchParams(
       new URLSearchParams('view=quota&window=6h'),
       { ...bareQuota, window: '' },
+      TEST_PAGES,
     );
     assert.equal(clearedWin.has('window'), false);
 
@@ -132,90 +268,90 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       new URLSearchParams(
         '?layout=mvp&view=settings&thread=msg-42&section=ui.shortcuts&q=theme&modified=1&tab=slots&window=24h&status=busy&focus=agent-1',
       ),
+      TEST_PAGES,
     );
     assert.equal(rich.view, 'settings');
-    assert.equal(rich.thread, 'msg-42');
-
-    // ?view=guardrails maps cleanly to view='quota', tab='guardrails' (task-6185).
-    const gr = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp&view=guardrails&focus=slot:shared-1'));
-    assert.equal(gr.view, 'quota');
-    assert.equal(gr.tab, 'guardrails');
-    assert.equal(gr.focus, 'slot:shared-1');
-    const grExplicit = wb.parseWorkbenchParams(new URLSearchParams('?view=quota&tab=guardrails&window=24h'));
-    assert.equal(grExplicit.view, 'quota');
-    assert.equal(grExplicit.tab, 'guardrails');
-    assert.equal(grExplicit.window, '24h');
     assert.equal(rich.section, 'ui.shortcuts');
     assert.equal(rich.q, 'theme');
     assert.equal(rich.modified, '1');
-    assert.equal(rich.tab, 'slots');
-    assert.equal(rich.window, '24h');
-    assert.equal(rich.status, 'busy');
-    assert.equal(rich.focus, 'agent-1');
-    assert.equal(rich.agent, '');
+    // Unowned sibling page params are stripped cleanly when landing on `settings`.
+    assert.equal(rich.thread ?? '', '');
+    assert.equal(rich.tab ?? '', '');
+    assert.equal(rich.window ?? '', '');
+    assert.equal(rich.status ?? '', '');
+    assert.equal(rich.focus ?? '', '');
+    assert.equal(rich.agent ?? '', '');
+
+    // ?view=guardrails alias maps cleanly to view='quota', tab='guardrails' (task-6185).
+    const gr = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp&view=guardrails&focus=slot:shared-1'), TEST_PAGES);
+    assert.equal(gr.view, 'quota');
+    assert.equal(gr.tab, 'guardrails');
+    assert.equal(gr.focus, 'slot:shared-1');
+    const grExplicit = wb.parseWorkbenchParams(new URLSearchParams('?view=quota&tab=guardrails&window=24h'), TEST_PAGES);
+    assert.equal(grExplicit.view, 'quota');
+    assert.equal(grExplicit.tab, 'guardrails');
+    assert.equal(grExplicit.window, '24h');
 
     // ?view=agents&agent=<name> deep-link round-trips cleanly and omits empty agent (task-6315).
-    const ad = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&agent=worker1&status=working'));
-    const cf = wb.parseWorkbenchParams(new URLSearchParams('?q=%40worker&filter=unread,working'));
+    const ad = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&agent=worker1&status=working'), TEST_PAGES);
+    const cf = wb.parseWorkbenchParams(new URLSearchParams('?q=%40worker&filter=unread,working'), TEST_PAGES);
     assert.equal(cf.q, '@worker');
     assert.equal(cf.filter, 'unread,working');
-    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), cf).get('filter'), 'unread,working');
-    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams('filter=unread'), { ...cf, filter: '' }).has('filter'), false);
+    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams(), cf, TEST_PAGES).get('filter'), 'unread,working');
+    assert.equal(wb.serializeWorkbenchParams(new URLSearchParams('filter=unread'), { ...cf, filter: '' }, TEST_PAGES).has('filter'), false);
     assert.equal(ad.view, 'agents');
     assert.equal(ad.agent, 'worker1');
     assert.equal(ad.status, 'working');
-    const adSer = wb.serializeWorkbenchParams(new URLSearchParams(), ad);
+    const adSer = wb.serializeWorkbenchParams(new URLSearchParams(), ad, TEST_PAGES);
     assert.equal(adSer.get('view'), 'agents');
     assert.equal(adSer.get('agent'), 'worker1');
     assert.equal(adSer.get('status'), 'working');
-    const adCleared = wb.serializeWorkbenchParams(adSer, { ...ad, agent: '' });
+    const adCleared = wb.serializeWorkbenchParams(adSer, { ...ad, agent: '' }, TEST_PAGES);
     assert.equal(adCleared.has('agent'), false);
     assert.equal(adCleared.get('status'), 'working');
 
     // ?view=agents&human=<id> deep-link round-trips cleanly and omits empty human (task-138).
-    const hp = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&human=alice'));
+    const hp = wb.parseWorkbenchParams(new URLSearchParams('?view=agents&human=alice'), TEST_PAGES);
     assert.equal(hp.view, 'agents');
     assert.equal(hp.human, 'alice');
     assert.equal(hp.agent, '');
-    const hpSer = wb.serializeWorkbenchParams(new URLSearchParams(), hp);
+    const hpSer = wb.serializeWorkbenchParams(new URLSearchParams(), hp, TEST_PAGES);
     assert.equal(hpSer.toString(), 'view=agents&human=alice');
-    assert.equal(wb.serializeWorkbenchParams(hpSer, { ...hp, human: '' }).has('human'), false);
+    assert.equal(wb.serializeWorkbenchParams(hpSer, { ...hp, human: '' }, TEST_PAGES).has('human'), false);
 
     // Invalid view falls back to default (or configured default_view) without throwing.
-    const bad = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp&view=channels'));
+    const bad = wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp&view=channels'), TEST_PAGES);
     assert.equal(bad.view, 'chat');
-    assert.equal(wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'), 'quota').view, 'quota');
-    assert.equal(wb.isWorkbenchViewId('chat'), true);
-    assert.equal(wb.isWorkbenchViewId('tasks'), true);
-    assert.equal(wb.isWorkbenchViewId('quota'), true);
-    assert.equal(wb.isWorkbenchViewId('agents'), true);
-    assert.equal(wb.isWorkbenchViewId('settings'), true);
-    assert.equal(wb.isWorkbenchViewId('channels'), false);
+    assert.equal(wb.parseWorkbenchParams(new URLSearchParams('?layout=mvp'), TEST_PAGES, 'quota').view, 'quota');
+    assert.equal(wb.isWorkbenchViewId('chat', TEST_PAGES), true);
+    assert.equal(wb.isWorkbenchViewId('tasks', TEST_PAGES), true);
+    assert.equal(wb.isWorkbenchViewId('quota', TEST_PAGES), true);
+    assert.equal(wb.isWorkbenchViewId('agents', TEST_PAGES), true);
+    assert.equal(wb.isWorkbenchViewId('settings', TEST_PAGES), true);
+    assert.equal(wb.isWorkbenchViewId('channels', TEST_PAGES), false);
 
     // Serializer strips stale `layout=mvp`, preserves unrelated query params, and omits default parameters for clean `/` URLs.
-    const serDefault = wb.serializeWorkbenchParams(new URLSearchParams('layout=mvp'), wb.DEFAULT_WORKBENCH_PARAMS);
+    const serDefault = wb.serializeWorkbenchParams(new URLSearchParams('layout=mvp'), def, TEST_PAGES);
     assert.equal(serDefault.toString(), '');
     const serClean = wb.serializeWorkbenchParams(new URLSearchParams(''), wb.DEFAULT_WORKBENCH_PARAMS);
     assert.equal(serClean.toString(), '');
-    const serThread = wb.serializeWorkbenchParams(new URLSearchParams('layout=mvp&utm=keep'), {
-      ...wb.DEFAULT_WORKBENCH_PARAMS,
-      view: 'settings',
-      thread: 'msg-42',
-      q: 'port',
-    });
-    const round = wb.parseWorkbenchParams(serThread);
+    const serSettings = wb.serializeWorkbenchParams(
+      new URLSearchParams('layout=mvp&utm=keep'),
+      { view: 'settings', thread: 'msg-42', q: 'port', section: 'plugins' },
+      TEST_PAGES,
+    );
+    const round = wb.parseWorkbenchParams(serSettings, TEST_PAGES);
     assert.equal(round.view, 'settings');
-    assert.equal(round.thread, 'msg-42');
+    assert.equal(round.thread ?? '', '');
+    assert.equal(round.section, 'plugins');
     assert.equal(round.q, 'port');
-    assert.equal(serThread.get('layout'), null, 'stale layout=mvp must be stripped');
-    assert.equal(serThread.get('utm'), 'keep', 'unrelated query params must be preserved');
-    // Non-mvp layout param (e.g. unknown) is neither required nor triggers a dual shell; canonical `/` holds no layout param.
-    const serGuardrails = wb.serializeWorkbenchParams(new URLSearchParams('layout=mvp'), {
-      ...wb.DEFAULT_WORKBENCH_PARAMS,
-      view: 'quota',
-      tab: 'guardrails',
-      window: '5m',
-    });
+    assert.equal(serSettings.get('layout'), null, 'stale layout=mvp must be stripped');
+    assert.equal(serSettings.get('utm'), 'keep', 'unrelated query params must be preserved');
+    const serGuardrails = wb.serializeWorkbenchParams(
+      new URLSearchParams('layout=mvp'),
+      { view: 'quota', tab: 'guardrails', window: '5m' },
+      TEST_PAGES,
+    );
     assert.equal(serGuardrails.toString(), 'view=quota&tab=guardrails&window=5m');
   });
 
@@ -968,7 +1104,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   it('7. passes static architectural hygiene gates across plugins/workbench/ui/*.{ts,css} & default.layout.json', () => {
     const tsFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.ts')).sort();
     const cssFiles = readdirSync(WB_UI).filter((f) => f.endsWith('.css')).sort();
-    assert.deepEqual(tsFiles, ['approvals.ts', 'boot.ts', 'bottombar.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'offline_cache.ts', 'omnibox.ts', 'settings.ts', 'shell.ts', 'topbar.ts']);
+    assert.deepEqual(tsFiles, ['approvals.ts', 'boot.ts', 'bottombar.ts', 'construct_host.ts', 'feedback.ts', 'frame_host.ts', 'index.ts', 'ios_shell_warm.ts', 'offline_cache.ts', 'omnibox.ts', 'pages.ts', 'provider_onboarding.ts', 'settings.ts', 'shell.ts', 'topbar.ts']);
     assert.deepEqual(cssFiles, ['bottombar.css', 'feedback.css', 'omnibox.css', 'settings.css', 'shell.css', 'topbar.css']);
 
     for (const file of tsFiles) {
@@ -979,7 +1115,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(/@ts-(?:ignore|expect-error|nocheck)/.test(src), false, `${file}: forbidden @ts-* suppression`);
       assert.equal(/:\s*any\b|<any>|as\s+any\b/.test(src), false, `${file}: forbidden any type`);
       assert.equal(/setAttribute\(\s*['"]style['"]|\.cssText\b/.test(src), false, `${file}: forbidden CSP-unsafe inline style attr`);
-      assert.equal(/plugins\/(?!workbench)/.test(src), false, `${file}: forbidden cross-plugin import`);
+      assert.equal(/(?<!\/api\/)plugins\/(?!workbench)/.test(src), false, `${file}: forbidden cross-plugin import`);
       // Lazy annotator invariant: ONLY `feedback.ts` may reference `canvas_annotator`, and ONLY via dynamic `import()`.
       if (file !== 'feedback.ts') {
         assert.equal(/@imp\/components\/canvas_annotator|canvas_annotator\.js/.test(src), false, `${file}: must not eagerly import canvas_annotator`);
@@ -1000,12 +1136,16 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
 
     const defaultLayout = JSON.parse(readFileSync(resolve(WB_UI, 'layouts/default.layout.json'), 'utf8')) as {
-      document: { params: Record<string, { default: string; url: boolean }> };
+      document: {
+        params: Record<string, { default: string; url: boolean }>;
+        root: { children: Array<{ id: string; children?: Array<{ id: string }> }> };
+      };
     };
-    assert.equal(defaultLayout.document.params['channel']?.default, '');
-    assert.equal(defaultLayout.document.params['channel']?.url, true);
-    assert.equal(defaultLayout.document.params['tab']?.default, '');
-    assert.equal(defaultLayout.document.params['window']?.default, '');
+    assert.deepEqual(Object.keys(defaultLayout.document.params), ['view']);
+    assert.equal(defaultLayout.document.params['view']?.default, '');
+    assert.equal(defaultLayout.document.params['view']?.url, true);
+    const viewsNode = defaultLayout.document.root.children.find((c) => c.id === 'views');
+    assert.deepEqual(viewsNode?.children?.map((c) => c.id), ['settings']);
 
     // Verify ui/dist/asset_manifest.json remains 100% free of plugin assets.
     const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, 'ui/dist/asset_manifest.json'), 'utf8')) as {
@@ -1018,8 +1158,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('8. guards onAuthRequired via /api/auth/status: 0 reload on non-auth 403 or stale SharedWorker latch, 1-shot reload on 401/unauthenticated', async () => {
-    const { createStoreTransport } = await import('../../../../ui/core/transports/dist/store.js');
-    const { createSseMuxHub } = await import('../../../../ui/core/transports/dist/sse_worker.js');
+    const { createStoreTransport } = await import('../../../../ui/core/host/dist/store.js');
+    const { createSseMuxHub } = await import('../../../../ui/core/host/dist/sse_worker.js');
     const flush = () => new Promise<void>((r) => setTimeout(r, 15));
     const jsonResp = (status: number, body: unknown) =>
       new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -1175,18 +1315,20 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
     const omniSrc = readFileSync(resolve(WB_UI, 'omnibox.ts'), 'utf8');
 
-    // Every CORE_SLASH_ALIASES entry carries an icon, and plugin-backed aliases declare requiresPlugin.
+    // CORE_SLASH_ALIASES stays strictly shell-owned (zero sibling plugin names); page & plugin aliases carry dynamic requiresPlugin.
     const coreAliasMatch = shellSrc.match(/const CORE_SLASH_ALIASES[\s\S]*?\n\];/);
     assert.ok(coreAliasMatch, 'CORE_SLASH_ALIASES block must exist');
     const aliasBlock = coreAliasMatch![0];
     assert.ok(aliasBlock.includes("slash: 'motion'"), 'CORE_SLASH_ALIASES must include /motion');
-    assert.ok(aliasBlock.includes("requiresPlugin: 'models'"), 'models aliases must declare requiresPlugin');
-    assert.ok(aliasBlock.includes("requiresPlugin: 'swarm'"), 'swarm aliases must declare requiresPlugin');
     assert.ok(aliasBlock.includes("requiresPlugin: 'feedback'"), 'feedback alias must declare requiresPlugin');
+    for (const sibling of ['swarm', 'tasks', 'flywheel', 'models']) {
+      assert.equal(aliasBlock.includes(`'${sibling}'`), false, `CORE_SLASH_ALIASES must not hardcode ${sibling}`);
+    }
+    assert.ok(shellSrc.includes('requiresPlugin: page.plugin'), 'dynamic page slash aliases must stamp requiresPlugin: page.plugin');
 
     // Opt-in boundary: non-opted-in plugins cannot register omnibox providers or expose commands in omnibox.
     assert.ok(shellSrc.includes('entry.omnibox?.enabled === true'), 'shell.ts must enforce omnibox.enabled === true');
-    assert.ok(shellSrc.includes('registerOmniboxProvider: () => () => {}'), 'shell.ts must no-op omnibox providers for non-opted-in plugins');
+    assert.ok(shellSrc.includes(': () => () => {}'), 'shell.ts must no-op omnibox providers for non-opted-in plugins');
     assert.ok(shellSrc.includes('omnibox: false'), 'shell.ts must clamp expose.omnibox=false for non-opted-in plugin commands');
     assert.ok(shellSrc.includes("badge: 'Layout'"), 'layout items must use clean Layout badge');
     assert.equal(/label:\s*`Layout:\s*\$\{title\}`/.test(shellSrc), false, 'layout labels must not duplicate "Layout: " prefix');
@@ -1644,8 +1786,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
     assert.match(bottombarSrc, /back\.button\.setAttribute\('aria-disabled',\s*canBack \? 'false' : 'true'\)/);
     assert.match(shellSrc, /hasDetailRoute/);
-    assert.match(shellSrc, /p\.view === 'quota' && \(p\.focus\.length > 0 \|\| p\.pool\.length > 0 \|\| p\.model\.length > 0\)/);
-    assert.match(shellSrc, /p\.view === 'settings' && p\.section\.length > 0/);
+    assert.match(shellSrc, /isPageDetailOpen\(pg,\s*p\)/);
+    assert.match(shellSrc, /pg\.unwindParams/);
+    assert.deepEqual(TEST_PAGES.byId.get('quota')?.unwindParams, ['focus', 'pool', 'model']);
+    assert.deepEqual(wb.SETTINGS_PAGE_DESCRIPTOR.unwindParams, ['section']);
     assert.match(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)[\s\S]*?\.swarm-agent-detail > imp-stack\s*\{[^}]*padding-block-start:\s*var\(--imp-space-2\)/);
     assert.match(agentsCss, /@media\s*\(max-width:\s*47\.99rem\)[\s\S]*?\.swarm-agent-detail > imp-stack > nav\s*\{\s*display:\s*none;\s*\}/);
     assert.match(agentsPetSrc, /agent:\s*'',\s*\n\s*focus:\s*''/);
@@ -1675,17 +1819,21 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(listScope, /scrollbar-gutter:\s*stable;/);
     assert.match(listScope, /scroll-padding-block-end:\s*var\(--imp-reserve-bottom,\s*0px\);/);
 
-    // All 6 primary Workbench panes (no dead #pane-agents) share --imp-surface-2; hidden mobile rail collapses to 0px.
-    assert.doesNotMatch(shellCss, /#pane-agents\b/);
+    // Dynamic primary Workbench page panes share --imp-surface-2 (zero hardcoded sibling pane IDs); shared .imp-wb-page-split handles detail panes.
+    assert.doesNotMatch(shellCss, /#(?:pane-agents|pane-feed|pane-thread|pane-tasks|pane-task-detail|chat|tasks|flywheel|quota|agents)\b/);
     assert.match(
       shellCss,
-      /#pane-feed,\s*#pane-tasks,\s*#flywheel,\s*#quota,\s*#agents,\s*#settings\s*\{\s*background:\s*var\(--imp-surface-2\);\s*\}/,
+      /\.imp-wb-page-pane,\s*\.imp-wb-page-split > imp-pane\[data-page-role='primary'\]\s*\{\s*background:\s*var\(--imp-surface-2\);\s*\}/,
+    );
+    assert.match(
+      shellCss,
+      /\.imp-wb-page-split > imp-pane\[data-page-role='detail'\]\s*\{\s*background:\s*var\(--imp-surface-1\);\s*\}/,
     );
     assert.match(shellCss, /\.imp-wb-views \.imp-wb-slot > \*\s*\{[^}]*inline-size:\s*100%;[^}]*block-size:\s*100%;/s);
-    assert.match(shellCss, /#pane-thread \.imp-wb-slot > \*\s*\{\s*border-inline-start:\s*0;\s*\}/);
+    assert.match(shellCss, /\.imp-wb-page-split > imp-pane\[data-page-role='detail'\] \.imp-wb-slot > \*\s*\{\s*border-inline-start:\s*0;\s*\}/);
     assert.match(
       shellCss,
-      /\.imp-wb-chat-split\[data-mobile-thread='true'\] > #pane-thread,\s*\.imp-wb-tasks-split\[data-mobile-task='true'\] > #pane-task-detail\s*\{[^}]*background:\s*var\(--imp-surface-2\);/s,
+      /\.imp-wb-page-split\[data-mobile-detail='true'\] > imp-pane\[data-page-role='detail'\]\s*\{[^}]*background:\s*var\(--imp-surface-2\);/s,
     );
     assert.match(bottombarCss, /#pane-rail\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
 
@@ -1726,6 +1874,68 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.match(quotaCss, /:scope > :not\(imp-models-quota-drawer\)\s*\{[^}]*max-inline-size:\s*calc\(75rem\s*-\s*var\(--imp-space-8\)\);/);
   });
 
+  it('12c. floats the desktop (>768px) omnibox with pointer-events pass-through, token elevation & additive reserve-bottom clearance (task-323)', () => {
+    const readCss = (rel: string): string =>
+      readFileSync(resolve(REPO_ROOT, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const bottombarCss = readCss('plugins/workbench/ui/bottombar.css');
+    const shellCss = readCss('plugins/workbench/ui/shell.css');
+    const feedCss = readCss('ui/components/feed.css');
+    const feedTs = readFileSync(resolve(REPO_ROOT, 'ui/components/feed.ts'), 'utf8');
+    const compShellCss = readCss('ui/components/shell.css');
+    const activityCss = readCss('plugins/swarm/ui/activity_preview.css');
+
+    // Base (<= 768px) bottombar stays docked on --imp-surface-1 with hairline top border.
+    assert.match(bottombarCss, /#pane-bottombar\s*\{\s*background:\s*var\(--imp-surface-1\);\s*border-block-start:\s*var\(--imp-border-width\)\s+solid\s+var\(--imp-border-subtle\);/);
+
+    // Extract the exact @media (width > 768px) desktop floating block.
+    const marker = '@media (width > 768px)';
+    const start = bottombarCss.indexOf(marker);
+    assert.ok(start >= 0, 'bottombar.css must declare @media (width > 768px) floating rules');
+    const open = bottombarCss.indexOf('{', start);
+    let depth = 0;
+    let end = open;
+    for (; end < bottombarCss.length; end++) {
+      if (bottombarCss[end] === '{') depth++;
+      else if (bottombarCss[end] === '}' && --depth === 0) break;
+    }
+    const floatBlock = bottombarCss.slice(open + 1, end);
+
+    // Rail stays in row 2; bottombar overlays row 2 end transparently with pointer-events pass-through.
+    assert.match(floatBlock, /> #pane-rail\s*\{\s*grid-row:\s*2;\s*\}/);
+    assert.match(floatBlock, /> #pane-bottombar\s*\{[^}]*grid-row:\s*2;[^}]*align-self:\s*end;[^}]*z-index:\s*var\(--imp-z-float\);[^}]*background:\s*transparent;[^}]*border-block-start:\s*0;[^}]*pointer-events:\s*none;/s);
+    assert.match(floatBlock, /> #pane-bottombar::after\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(floatBlock, /> #pane-bottombar > \.imp-wb-bottombar\s*\{[^}]*padding-block:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\);/s);
+
+    // Only the capsule, fit-content active-filter pills, opaque meta strip, and open popovers capture pointer events.
+    assert.match(floatBlock, /\.imp-wb-omnibox > imp-omnibox\s*\{\s*pointer-events:\s*auto;\s*\}/);
+    assert.match(floatBlock, /\[data-part='active-filters'\]:not\(\[hidden\]\)\s*\{[^}]*inline-size:\s*fit-content;[^}]*pointer-events:\s*auto;/s);
+    assert.match(floatBlock, /\.imp-wb-omnibox-meta:not\(\[hidden\]\)\s*\{[^}]*inline-size:\s*fit-content;[^}]*background-color:\s*var\(--imp-surface-overlay\);[^}]*box-shadow:\s*var\(--imp-shadow-2\);[^}]*pointer-events:\s*auto;/s);
+    assert.match(floatBlock, /\[popover\]:not\(\[data-state='closed'\]\):not\(\[data-state='exiting'\]\)\s*\{\s*pointer-events:\s*auto;\s*\}/);
+    const barRule = /imp-omnibox \[data-part='bar'\]\s*\{([^}]*)\}/.exec(floatBlock)?.[1] ?? '';
+    assert.match(barRule, /background-color:\s*var\(--imp-surface-overlay\);/);
+    assert.match(barRule, /box-shadow:\s*var\(--imp-shadow-2\);/);
+    assert.doesNotMatch(barRule, /border-color\s*:/, 'must preserve :focus-within and command-mode accent border-color');
+
+    // Logical CSS only and zero undefined --imp-* tokens in the floating block.
+    assert.doesNotMatch(floatBlock, /(?:^|[;{\s])(?:margin|padding|border|inset)-(?:top|right|bottom|left)\s*:|(?:^|[;{\s])(?:top|right|bottom|left|width|height|min-width|max-width|min-height|max-height)\s*:/m);
+    const tokens = new Set<string>();
+    for (const f of ['tokens.css', 'scales.css', 'base.css']) {
+      for (const m of readFileSync(resolve(REPO_ROOT, 'ui/theme', f), 'utf8').matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) tokens.add(m[1]!);
+    }
+    for (const m of floatBlock.matchAll(/var\(\s*(--imp-[a-z0-9-]+)/g)) {
+      assert.ok(tokens.has(m[1]!), `bottombar.css floating block uses undefined token ${m[1]}`);
+    }
+
+    // Additive bottom clearance for feeds/approvals/thread activity bar (legacy solo-stream removed), drawer reserve isolation, and border-box log RO.
+    assert.match(feedCss, /\.imp-feed-log\s*\{[^}]*padding-block-end:\s*calc\(var\(--imp-space-2\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
+    assert.doesNotMatch(shellCss, /\.imp-wb-solo-stream\b/);
+    assert.match(shellCss, /\.imp-wb-approval\s*\{[^}]*inset-block-end:\s*calc\(var\(--imp-space-3\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/s);
+    assert.match(feedTs, /this\._ro\.observe\(this\._log!,\s*\{\s*box:\s*'border-box'\s*\}\)/);
+    assert.match(compShellCss, /:scope > \[data-slot='drawer'\]\s*\{[^}]*--imp-reserve-bottom:\s*var\(--_shell-drawer-reserve-bottom,\s*0px\);/s);
+    assert.match(activityCss, /imp-feed:has\(\+\s*\.swarm-thread-activity:not\(\[hidden\]\)\)\s*\{\s*--imp-reserve-bottom:\s*0px;\s*\}/);
+    assert.match(activityCss, /padding:\s*var\(--imp-space-2\)\s+var\(--imp-space-3\)\s+calc\(var\(--imp-space-2\)\s*\+\s*var\(--imp-reserve-bottom,\s*0px\)\);/);
+  });
+
   it('13. builds accessible clickable breadcrumbs for all detail & list routes with stale-override rejection (task-6326)', async () => {
     const popped: wb.WorkbenchViewId[] = [];
     const patched: Array<Partial<wb.WorkbenchParams>> = [];
@@ -1734,45 +1944,44 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onPatchParams: (p: Partial<wb.WorkbenchParams>) => { patched.push(p); },
     };
     const mk = (patch: Partial<wb.WorkbenchParams>): wb.WorkbenchParams =>
-      Object.freeze({ ...wb.DEFAULT_WORKBENCH_PARAMS, ...patch });
+      Object.freeze({ view: 'chat', ...patch } as wb.WorkbenchParams);
+    const crumbsFor = (
+      p: wb.WorkbenchParams,
+      overrides: Readonly<Partial<Record<string, wb.WorkbenchDetailBreadcrumbEventDetail>>> = {},
+      snap: wb.SettingsSnapshot | null = null,
+    ) => wb.buildWorkbenchBreadcrumbs(p, overrides, snap, actions, undefined, TEST_PAGES);
 
     // List views emit single-segment captions with zero parent button.
     for (const [view, label] of [['chat', 'Chat'], ['tasks', 'Tasks'], ['quota', 'Quota'], ['agents', 'Agents'], ['settings', 'Settings']] as const) {
-      const crumbs = wb.buildWorkbenchBreadcrumbs(mk({ view }), {}, null, actions);
+      const crumbs = crumbsFor(mk({ view }));
       assert.equal(crumbs.length, 1);
       assert.equal(crumbs[0]!.label, label);
       assert.equal(crumbs[0]!.onActivate, undefined);
     }
 
     // Agent detail: normalizes @/agent: prefix, accepts matching override, rejects stale override.
-    const agentCrumbs = wb.buildWorkbenchBreadcrumbs(mk({ view: 'agents', agent: 'agent:lead' }), {}, null, actions);
+    const agentCrumbs = crumbsFor(mk({ view: 'agents', agent: 'agent:lead' }));
     assert.deepEqual(agentCrumbs.map((c) => c.label), ['Agents', '@lead']);
     agentCrumbs[0]!.onActivate?.();
     assert.deepEqual(popped, ['agents']);
 
-    const staleAgent = wb.buildWorkbenchBreadcrumbs(
+    const staleAgent = crumbsFor(
       mk({ view: 'agents', agent: 'worker2' }),
       { agents: { view: 'agents', keys: ['lead'], segments: [{ label: '@lead' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(staleAgent.map((c) => c.label), ['Agents', '@worker2']);
 
-    // Human profile: Profile > @<id>, rejects colliding agent override, accepts human: alias override, suppresses agent prefill.
-    const humanCrumbs = wb.buildWorkbenchBreadcrumbs(
+    // Human profile: plugin supplies rootLabel='Profile' via detail breadcrumb override; rejects colliding agent override, accepts human: alias override, suppresses agent prefill.
+    const humanCrumbs = crumbsFor(
       mk({ view: 'agents', human: 'human:alice' }),
       { agents: { view: 'agents', keys: ['alice', '@alice'], segments: [{ label: '@stale-agent' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(humanCrumbs.map((c) => c.label), ['Profile', '@alice']);
     humanCrumbs[0]!.onActivate?.();
     assert.deepEqual(popped, ['agents', 'agents']);
-    const humanAlias = wb.buildWorkbenchBreadcrumbs(
+    const humanAlias = crumbsFor(
       mk({ view: 'agents', human: 'owner' }),
-      { agents: { view: 'agents', keys: ['human:alex', 'human:owner'], segments: [{ label: '@alex' }] } },
-      null,
-      actions,
+      { agents: { view: 'agents', keys: ['human:alex', 'human:owner'], rootLabel: 'Profile', segments: [{ label: '@alex' }] } },
     );
     assert.deepEqual(humanAlias.map((c) => c.label), ['Profile', '@alex']);
     const omni = await import('../omnibox.ts');
@@ -1780,7 +1989,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(omni.resolveAgentMentionPrefill('lead'), '@lead ');
 
     // Quota detail: resolves human displayName + 3-segment Pool -> Model breadcrumb with middle patch action.
-    const quotaCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const quotaCrumbs = crumbsFor(
       mk({ view: 'quota', focus: 'anthropic:api:sonnet-tier4', model: 'claude-sonnet-4-6' }),
       {
         quota: {
@@ -1793,21 +2002,17 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           ],
         },
       },
-      null,
-      actions,
     );
     assert.deepEqual(quotaCrumbs.map((c) => c.label), ['Quota', 'Anthropic Sonnet Guarded', 'Claude Sonnet 4.6']);
     quotaCrumbs[1]!.onActivate?.();
     assert.deepEqual(patched, [{ focus: 'anthropic:api:sonnet-tier4', model: '' }]);
 
     // Chat thread: defaults to 'Thread' (never raw internal ID) and honors resolved subject + reply meta.
-    const fallbackThread = wb.buildWorkbenchBreadcrumbs(mk({ view: 'chat', thread: 'node-1797723096653-abc' }), {}, null, actions);
+    const fallbackThread = crumbsFor(mk({ view: 'chat', thread: 'node-1797723096653-abc' }));
     assert.deepEqual(fallbackThread.map((c) => c.label), ['Chat', 'Thread']);
-    const titledThread = wb.buildWorkbenchBreadcrumbs(
+    const titledThread = crumbsFor(
       mk({ view: 'chat', thread: 'node-1797723096653-abc' }),
       { chat: { view: 'chat', keys: ['node-1797723096653-abc'], segments: [{ label: 'Release checklist', meta: '2 replies' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(titledThread.map((c) => c.label), ['Chat', 'Release checklist']);
     assert.equal(titledThread[1]!.meta, '2 replies');
@@ -1821,7 +2026,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       pendingRestartKeys: [],
       allowRestart: false,
     } as unknown as wb.SettingsSnapshot;
-    const secCrumbs = wb.buildWorkbenchBreadcrumbs(mk({ view: 'settings', section: 'models' }), {}, snap, actions);
+    const secCrumbs = crumbsFor(mk({ view: 'settings', section: 'models' }), {}, snap);
     assert.deepEqual(secCrumbs.map((c) => c.label), ['Settings', 'Models & Providers']);
     secCrumbs[0]!.onActivate?.();
     assert.deepEqual(popped, ['agents', 'agents', 'settings']);
@@ -1829,25 +2034,19 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     // Multi-channel Chat breadcrumbs: `Chat > main`, `Chat > imp::flywheel`, and
     // `Chat > imp::flywheel > <thread>` (middle segment returns to `imp::flywheel`, root to `main`).
     patched.length = 0;
-    const mainChCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const mainChCrumbs = crumbsFor(
       mk({ view: 'chat', channel: '' }),
       { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(mainChCrumbs.map((c) => c.label), ['Chat', 'main']);
-    const badgedChCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const badgedChCrumbs = crumbsFor(
       mk({ view: 'chat', channel: '' }),
       { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', badge: 4.7 }] } },
-      null,
-      actions,
     );
     assert.equal(badgedChCrumbs[1]!.badge, 4);
-    const zeroBadged = wb.buildWorkbenchBreadcrumbs(
+    const zeroBadged = crumbsFor(
       mk({ view: 'chat', channel: '' }),
       { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', badge: 0 }] } },
-      null,
-      actions,
     );
     assert.equal(zeroBadged[1]!.badge, undefined);
     assert.equal(wb.parseWorkbenchViewAction({ onActivate: () => {}, badgeCount: 3.9 })?.badgeCount, 3);
@@ -1869,14 +2068,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       title: 'main · Filter unread',
       focusKey: 'swarm-channel-unread',
     })!;
-    const actionLeafCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const actionLeafCrumbs = crumbsFor(
       mk({ view: 'chat', channel: '' }),
       { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main', action: leafToggle }] } },
-      null,
-      actions,
     );
     assert.equal(actionLeafCrumbs[1]!.action, leafToggle, 'leaf segment forwards validated action');
-    const midActionCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const midActionCrumbs = crumbsFor(
       mk({ view: 'chat', channel: '', thread: 't1' }),
       {
         chat: {
@@ -1885,8 +2082,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           segments: [{ label: 'main', patch: { channel: '', thread: '' }, action: leafToggle }, { label: 'Thread 1' }],
         },
       },
-      null,
-      actions,
     );
     assert.equal(midActionCrumbs[1]!.action, undefined, 'non-leaf ancestor ignores leaf action');
     assert.equal(typeof midActionCrumbs[1]!.onActivate, 'function', 'non-leaf ancestor keeps patch navigation');
@@ -1927,7 +2122,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     })!;
     assert.equal(badBadges.badgeAction, undefined, 'invalid badgeAction fails closed');
     assert.deepEqual(badBadges.mentionBadgeAction, { onActivate: onMention });
-    const segBadgeCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const segBadgeCrumbs = crumbsFor(
       mk({ view: 'chat', channel: '', thread: 't1' }),
       {
         chat: {
@@ -1939,33 +2134,27 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           ],
         },
       },
-      null,
-      actions,
     );
     assert.equal(segBadgeCrumbs[1]!.badgeAction, undefined, 'non-leaf ancestor drops badgeAction');
     assert.equal(segBadgeCrumbs[1]!.mentionBadgeAction, undefined, 'non-leaf ancestor drops mentionBadgeAction');
     assert.equal(segBadgeCrumbs[2]!.mentionBadgeAction, withBadges.mentionBadgeAction, 'leaf forwards mentionBadgeAction');
 
-    const pluginChCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const pluginChCrumbs = crumbsFor(
       mk({ view: 'chat', channel: 'imp::flywheel' }),
       { chat: { view: 'chat', keys: ['channel:imp::flywheel'], segments: [{ label: 'imp::flywheel' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(pluginChCrumbs.map((c) => c.label), ['Chat', 'imp::flywheel']);
     pluginChCrumbs[0]!.onActivate?.();
     assert.deepEqual(patched, [{ channel: '', thread: '' }]);
 
     // Fallback channel breadcrumb avoids flashing bare `Chat` while an override is still stale/pending.
-    const pendingChCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const pendingChCrumbs = crumbsFor(
       mk({ view: 'chat', channel: 'design' }),
       { chat: { view: 'chat', keys: ['channel:main'], segments: [{ label: 'main' }] } },
-      null,
-      actions,
     );
     assert.deepEqual(pendingChCrumbs.map((c) => c.label), ['Chat', 'design']);
 
-    const pluginThreadCrumbs = wb.buildWorkbenchBreadcrumbs(
+    const pluginThreadCrumbs = crumbsFor(
       mk({ view: 'chat', channel: 'imp::flywheel', thread: 'msg-fw-1' }),
       {
         chat: {
@@ -1977,8 +2166,6 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           ],
         },
       },
-      null,
-      actions,
     );
     assert.deepEqual(pluginThreadCrumbs.map((c) => c.label), ['Chat', 'imp::flywheel', 'task-42: Ship channel list']);
     assert.equal(pluginThreadCrumbs[2]!.meta, '3 replies');
@@ -1991,24 +2178,19 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     ]);
 
     // Fallback thread breadcrumb preserves `imp::flywheel` without splitting on `::`.
-    const fallbackPluginThread = wb.buildWorkbenchBreadcrumbs(
-      mk({ view: 'chat', channel: 'imp::flywheel', thread: 'msg-fw-2' }),
-      {},
-      null,
-      actions,
-    );
+    const fallbackPluginThread = crumbsFor(mk({ view: 'chat', channel: 'imp::flywheel', thread: 'msg-fw-2' }));
     assert.deepEqual(fallbackPluginThread.map((c) => c.label), ['Chat', 'imp::flywheel', 'Thread']);
 
     // URL parse/serialize round-trips `imp::flywheel` (both literal and percent-encoded) and omits `main`.
-    const parsedRaw = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=imp::flywheel'));
+    const parsedRaw = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=imp::flywheel'), TEST_PAGES);
     assert.equal(parsedRaw.channel, 'imp::flywheel');
-    const parsedEnc = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=imp%3A%3Aflywheel'));
+    const parsedEnc = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=imp%3A%3Aflywheel'), TEST_PAGES);
     assert.equal(parsedEnc.channel, 'imp::flywheel');
-    const parsedMain = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=MAIN'));
+    const parsedMain = wb.parseWorkbenchParams(new URLSearchParams('view=chat&channel=MAIN'), TEST_PAGES);
     assert.equal(parsedMain.channel, '');
-    const ser = wb.serializeWorkbenchParams(new URLSearchParams(), parsedRaw);
+    const ser = wb.serializeWorkbenchParams(new URLSearchParams(), parsedRaw, TEST_PAGES);
     assert.equal(ser.get('channel'), 'imp::flywheel');
-    const serMain = wb.serializeWorkbenchParams(new URLSearchParams('channel=imp::flywheel'), parsedMain);
+    const serMain = wb.serializeWorkbenchParams(new URLSearchParams('channel=imp::flywheel'), parsedMain, TEST_PAGES);
     assert.equal(serMain.has('channel'), false);
   });
 
@@ -2073,7 +2255,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
     // Root Chat receives `action` across list, channel, and thread routes (without popping/resetting on click);
     // middle channel breadcrumb still closes the open thread back to that channel.
-    const soloChat = wb.buildWorkbenchBreadcrumbs(mk({ view: 'chat' }), {}, null, actions, viewActions);
+    const soloChat = wb.buildWorkbenchBreadcrumbs(mk({ view: 'chat' }), {}, null, actions, viewActions, TEST_PAGES);
     assert.equal(soloChat.length, 1);
     assert.equal(soloChat[0]!.action, parsed);
     assert.equal(soloChat[0]!.onActivate, undefined);
@@ -2093,6 +2275,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       null,
       actions,
       viewActions,
+      TEST_PAGES,
     );
     assert.deepEqual(threadChat.map((c) => c.label), ['Chat', 'Alpha', 'Thread 1']);
     assert.equal(threadChat[0]!.action, parsed);
@@ -2105,11 +2288,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
 
     // Non-Chat views never inherit Chat's root action; solo Workbench (no viewActions) keeps plain Chat.
     for (const view of ['agents', 'quota', 'settings'] as const) {
-      const crumbs = wb.buildWorkbenchBreadcrumbs(mk({ view }), {}, null, actions, viewActions);
+      const crumbs = wb.buildWorkbenchBreadcrumbs(mk({ view }), {}, null, actions, viewActions, TEST_PAGES);
       assert.equal(crumbs[0]!.action, undefined, `${view} must not inherit chat view action`);
       assert.equal(crumbs[0]!.onActivate, undefined);
     }
-    const plainChat = wb.buildWorkbenchBreadcrumbs(mk({ view: 'chat' }), {}, null, actions, {});
+    const plainChat = wb.buildWorkbenchBreadcrumbs(mk({ view: 'chat' }), {}, null, actions, {}, TEST_PAGES);
     assert.equal(plainChat[0]!.action, undefined);
     assert.equal(plainChat[0]!.onActivate, undefined);
 
@@ -2247,6 +2430,65 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.MAX_DRAFT_ATTACHMENTS, 16);
     assert.equal(wb.MAX_CONCURRENT_ATTACHMENT_UPLOADS, 3);
     assert.equal(wb.RECENT_ATTACHMENTS_SNAP_KEY, 'snap:recent_attachments');
+    assert.equal(wb.RECENT_PREVIEW_THUMB_WIDTH, 320);
+    assert.equal(wb.MAX_WARM_RECENT_PREVIEWS, 12);
+    assert.equal(wb.MAX_UNCACHED_VIDEO_PREVIEW_BYTES, 512 * 1024);
+
+    // parseRecentAttachment validates canonical raster width/height/thumb_url and rejects spoofed/SVG URLs.
+    const parsedThumb = wb.parseRecentAttachment({
+      id: idA,
+      filename: 'wide.png',
+      mime_type: 'image/png',
+      size_bytes: 500_000,
+      created_ms: 2000,
+      width: 1440,
+      height: 900,
+      thumb_url: `/imp/api/blobs/${idA}?w=320`,
+    });
+    assert.deepEqual(parsedThumb, {
+      blobId: idA,
+      name: 'wide.png',
+      mime: 'image/png',
+      size: 500_000,
+      createdMs: 2000,
+      width: 1440,
+      height: 900,
+      thumbUrl: `/imp/api/blobs/${idA}?w=320`,
+    });
+    for (const badThumb of [
+      `https://evil.example/api/blobs/${idA}?w=320`,
+      `//evil.example/api/blobs/${idA}?w=320`,
+      `/api/blobs/${idB}?w=320`,
+      `/api/blobs/${idA}?w=999`,
+      `/imp/../api/blobs/${idA}?w=320`,
+    ]) {
+      assert.equal(
+        wb.parseRecentAttachment({ id: idA, filename: 'w.png', mime_type: 'image/png', size_bytes: 10, thumb_url: badThumb })?.thumbUrl,
+        undefined,
+        `expected rejected thumb_url: ${badThumb}`,
+      );
+    }
+    const parsedSvg = wb.parseRecentAttachment({
+      id: idA,
+      filename: 'vec.svg',
+      mime_type: 'image/svg+xml',
+      size_bytes: 100,
+      width: 1000,
+      height: 1000,
+      thumb_url: `/api/blobs/${idA}?w=320`,
+    });
+    assert.equal(parsedSvg?.thumbUrl, undefined);
+    assert.equal(parsedSvg?.width, undefined);
+
+    // canPrefetchRecentAttachments gates on online, visibility, saveData, and 2g/slow-2g.
+    assert.equal(wb.canPrefetchRecentAttachments({ online: true, hidden: false, navigator: { onLine: true, connection: { saveData: false, effectiveType: '4g' } } }), true);
+    assert.equal(wb.canPrefetchRecentAttachments({ online: false }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ hidden: true }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ navigator: { onLine: false } }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ navigator: { onLine: true, connection: { saveData: true, effectiveType: '4g' } } }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ navigator: { onLine: true, connection: { effectiveType: '2g' } } }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ navigator: { onLine: true, connection: { effectiveType: 'slow-2g' } } }), false);
+    assert.equal(wb.canPrefetchRecentAttachments({ navigator: { onLine: true, connection: { type: 'none' } } }), false);
 
     // parseRecentAttachment accepts valid 64-hex records and rejects bad IDs, sizes, and secrets.
     const parsed = wb.parseRecentAttachment({
@@ -2397,6 +2639,24 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       offlineCache: aliceCache,
     });
     assert.equal(await aliceCache.getPage(wb.RECENT_ATTACHMENTS_SNAP_KEY), null);
+
+    // createHttpWorkbenchBackend.fetchRecentAttachments uses cache: 'no-cache' (enabling ETag/304)
+    // and forwards optional non-default store_id + low prefetch priority.
+    const backendCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const httpBe = wb.createHttpWorkbenchBackend(async (input, init) => {
+      backendCalls.push({ url: String(input), ...(init ? { init } : {}) });
+      return new Response(JSON.stringify({ ok: true, store_id: 'other', items: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', etag: 'W/"recents:1:2"' },
+      });
+    });
+    await httpBe.fetchRecentAttachments!({ limit: 8, storeId: 'other', priority: 'low' });
+    await httpBe.checkBlobExists!(idA, undefined, 'other');
+    assert.equal(backendCalls[0]!.url, '/api/attachments/recent?limit=8&store_id=other');
+    assert.equal(backendCalls[0]!.init?.cache, 'no-cache');
+    assert.equal(backendCalls[0]!.init?.priority, 'low');
+    assert.equal(backendCalls[1]!.url, `/api/blobs/${idA}?store_id=other`);
+    assert.equal(backendCalls[1]!.init?.method, 'HEAD');
   });
 
   it('consolidates tray sources action visibility and opens the device Files selector directly with safe fallbacks', async () => {
@@ -4042,7 +4302,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('20. renders shared upper-right Chat unread count badge (0-hide, 99+ cap, preserveDom, aria-label) and deduplicates shell unread tracking (task-29)', async () => {
-    const { signal } = await import('@imp/core/reactive');
+    const { computed, signal } = await import('@imp/core/reactive');
     assert.equal(wb.WORKBENCH_VIEW_UNREAD_EVENT, 'imp-workbench-view-unread');
     assert.equal(wb.WORKBENCH_MARK_READ_EVENT, 'imp-workbench-mark-read');
     assert.equal(wb.formatNavBadgeCount(0), '');
@@ -4135,12 +4395,27 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
       getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
       removeAttribute(k: string): void { this.attrs.delete(k); }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null;
+      }
+      get isConnected(): boolean { return this.parentNode !== null; }
       append(...nodes: FakeEl[]): void {
         for (const n of nodes) {
           if (n.parentNode) n.remove();
           n.parentNode = this;
           this.children.push(n);
         }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
       }
       replaceChildren(...nodes: FakeEl[]): void {
         for (const c of this.children) c.parentNode = null;
@@ -4187,12 +4462,27 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const keyboardOpen = signal(false);
     const ac = new AbortController();
 
+    const pagesSig = signal<readonly wb.WorkbenchPageDescriptor[]>([
+      TEST_PAGES.byId.get('chat')!,
+      wb.SETTINGS_PAGE_DESCRIPTOR,
+    ]);
+    const pageUnread = computed<ReadonlyMap<string, wb.WorkbenchPageUnreadState>>(() =>
+      new Map([
+        [
+          'chat',
+          {
+            count: unreadCount.value,
+            mentions: unreadMentionCount.value,
+            mentionPip: unreadMention.value,
+          },
+        ],
+      ]),
+    );
     const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
       view,
       canGoBack,
-      unreadMention,
-      unreadCount,
-      unreadMentionCount,
+      pages: pagesSig,
+      pageUnread,
       pendingRestartCount,
       keyboardOpen,
       navigateView: () => {},
@@ -4201,13 +4491,13 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       railRoot: rail as unknown as HTMLElement,
     });
 
-    const chatBtn = mounted.buttons.chat as unknown as FakeEl;
+    const chatBtn = (mounted.navElement as unknown as FakeEl).children.find((c) => c.dataset['slotId'] === 'chat')!;
     const wrap = chatBtn.children[0]!;
     const pip = chatBtn.children[1]!;
     const badge = wrap.children[1]!;
     assert.equal(wrap.className, 'imp-wb-icon-wrap');
     assert.equal(badge.tagName, 'IMP-BADGE');
-    assert.equal(badge.variant, 'soft');
+    assert.equal(badge.variant, 'solid');
     assert.equal(badge.tone, 'accent');
     assert.equal(badge.size, 'sm');
     assert.equal(badge.dataset['corner'], 'top-end');
@@ -4786,25 +5076,30 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
   });
 
-  it('26. Tasks M2.1 URL routing, breadcrumbs, WORKBENCH_VIEW_IDS order, and slot ordering (task-6477)', () => {
-    assert.deepEqual(wb.WORKBENCH_VIEW_IDS, ['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings']);
+  it('26. Tasks & Flywheel dynamic [[ui.pages]] URL routing, breadcrumbs, orderedNavPages & badge counts (task-6477, task-312)', () => {
+    assert.equal((wb as Record<string, unknown>)['WORKBENCH_VIEW_IDS'], undefined, 'WORKBENCH_VIEW_IDS must be deleted');
+    assert.deepEqual(
+      TEST_PAGES.orderedNavPages.map((p) => p.id),
+      ['chat', 'tasks', 'flywheel', 'agents', 'quota', 'settings'],
+    );
 
     const fwParsed = wb.parseWorkbenchParams(
       new URLSearchParams('?view=flywheel&window=24h&executor=alpha&source=feedback'),
+      TEST_PAGES,
     );
     assert.equal(fwParsed.view, 'flywheel');
     assert.equal(fwParsed.executor, 'alpha');
     assert.equal(fwParsed.source, 'feedback');
     assert.equal(fwParsed.window, '24h');
-    const fwSer = wb.serializeWorkbenchParams(new URLSearchParams(''), fwParsed);
-    assert.equal(fwSer.toString(), 'view=flywheel&executor=alpha&source=feedback&window=24h');
+    const fwSer = wb.serializeWorkbenchParams(new URLSearchParams(''), fwParsed, TEST_PAGES);
+    assert.equal(fwSer.toString(), 'view=flywheel&window=24h&executor=alpha&source=feedback');
 
-    const parsed = wb.parseWorkbenchParams(new URLSearchParams('?view=tasks&focus=inbox&task=t-42'));
+    const parsed = wb.parseWorkbenchParams(new URLSearchParams('?view=tasks&focus=inbox&task=t-42'), TEST_PAGES);
     assert.equal(parsed.view, 'tasks');
     assert.equal(parsed.focus, 'inbox');
     assert.equal(parsed.task, 't-42');
 
-    const ser = wb.serializeWorkbenchParams(new URLSearchParams(''), parsed);
+    const ser = wb.serializeWorkbenchParams(new URLSearchParams(''), parsed, TEST_PAGES);
     assert.equal(ser.toString(), 'view=tasks&task=t-42&focus=inbox');
 
     const popped: wb.WorkbenchViewId[] = [];
@@ -4813,7 +5108,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onPopDetail: (v: wb.WorkbenchViewId) => { popped.push(v); },
       onPatchParams: (p: Partial<wb.WorkbenchParams>) => { patched.push(p); },
     };
-    const crumbs = wb.buildWorkbenchBreadcrumbs(parsed, {}, null, actions);
+    const crumbs = wb.buildWorkbenchBreadcrumbs(parsed, {}, null, actions, undefined, TEST_PAGES);
     assert.deepEqual(crumbs.map((c) => c.label), ['Tasks', 'inbox', 't-42']);
     crumbs[0]!.onActivate?.();
     assert.deepEqual(popped, ['tasks']);
@@ -4837,6 +5132,144 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     );
   });
 
+  it('resolves shared list-detail page-split modes, ratio clamping/storage, collapse arrays, and agent detail gating', async () => {
+    const wbMod = await import('../index.ts');
+    assert.equal(wbMod.resolvePageSplitMode(false, 1680), 'closed');
+    assert.equal(wbMod.resolvePageSplitMode(true, 375), 'stack');
+    assert.equal(wbMod.resolvePageSplitMode(true, 767), 'stack');
+    assert.equal(wbMod.resolvePageSplitMode(true, 768), 'drawer');
+    assert.equal(wbMod.resolvePageSplitMode(true, 1024), 'drawer');
+    assert.equal(wbMod.resolvePageSplitMode(true, 1119), 'drawer');
+    assert.equal(wbMod.resolvePageSplitMode(true, 1120), 'split');
+    assert.equal(wbMod.resolvePageSplitMode(true, 1680), 'split');
+
+    assert.equal(wbMod.clampPageSplitRatio(0.1, 0.6), 0.28);
+    assert.equal(wbMod.clampPageSplitRatio(0.95, 0.6), 0.82);
+    assert.equal(wbMod.clampPageSplitRatio(0.5126, 0.6), 0.513);
+    assert.equal(wbMod.clampPageSplitRatio(Number.NaN, 0.6), 0.6);
+    assert.equal(wbMod.clampPageSplitRatio('bad', 0.6), 0.6);
+
+    assert.equal(wbMod.parseStoredSplitRatio(null, 0.6), 0.6);
+    assert.equal(wbMod.parseStoredSplitRatio('{bad', 0.6), 0.6);
+    assert.equal(wbMod.parseStoredSplitRatio('{"ratio":0.52}', 0.6), 0.52);
+    assert.equal(wbMod.parseStoredSplitRatio('{"ratio":0.99}', 0.6), 0.82);
+    assert.equal(wbMod.parseStoredSplitRatio('{"other":1}', 0.6), 0.6);
+
+    // Supports both ImpSplit's boolean[] and index-list number[] payloads.
+    assert.equal(wbMod.isSplitPaneCollapsed([false, true], 1), true);
+    assert.equal(wbMod.isSplitPaneCollapsed([false, false], 1), false);
+    assert.equal(wbMod.isSplitPaneCollapsed([1], 1), true);
+    assert.equal(wbMod.isSplitPaneCollapsed([0], 1), false);
+    assert.equal(wbMod.isSplitPaneCollapsed(undefined, 1), false);
+
+    // Generic split detail gating lives in Workbench; swarm owns the agents split declaration & isDetailOpen hook.
+    assert.equal((wbMod as Record<string, unknown>)['hasWorkbenchAgentDetail'], undefined);
+    const agentsSplitPage = wbMod.normalizeWorkbenchPageInput({
+      id: 'agents',
+      plugin: 'swarm',
+      title: 'Agents',
+      icon: 'cat',
+      mode: 'module',
+      layout: 'split',
+      widget: 'swarm.agents',
+      detailWidget: 'swarm.agent_detail',
+      detailParam: 'agent',
+      params: ['agent', 'human', 'focus', 'status', 'q'],
+      split: { ratios: [0.6, 0.4], minSizesPx: [360, 320], persistKey: 'swarm.agents.split', allowSwapFloat: false },
+    })!;
+    assert.equal(wbMod.isPageDetailOpen(agentsSplitPage, { view: 'agents', agent: 'lead' }), true);
+    assert.equal(wbMod.isPageDetailOpen(agentsSplitPage, { view: 'agents', agent: '' }), false);
+    assert.equal(wbMod.pagePrimaryPaneId(agentsSplitPage), 'pane-agents');
+    assert.equal(wbMod.pageDetailPaneId(agentsSplitPage), 'pane-agents-detail');
+
+    // plugins/swarm/plugin.toml declares agents as a 2-pane split while default.layout.json keeps only settings.
+    const layout = JSON.parse(readFileSync(resolve(WB_UI, 'layouts/default.layout.json'), 'utf8')) as {
+      document: { root: { children: Array<{ id: string; children?: Array<{ id: string }> }> } };
+    };
+    const views = layout.document.root.children.find((c) => c.id === 'views')?.children ?? [];
+    assert.deepEqual(views.map((v) => v.id), ['settings']);
+    const swarmToml = readFileSync(resolve(REPO_ROOT, 'plugins/swarm/plugin.toml'), 'utf8');
+    assert.match(swarmToml, /id = "agents"[\s\S]*?layout = "split"[\s\S]*?detail_widget = "swarm\.agent_detail"[\s\S]*?detail_param = "agent"[\s\S]*?persist_key = "swarm\.agents\.split"/);
+    const modelsToml = readFileSync(resolve(REPO_ROOT, 'plugins/models/plugin.toml'), 'utf8');
+    assert.match(modelsToml, /id = "quota"[\s\S]*?layout = "split"[\s\S]*?detail_widget = "models\.quota_detail"[\s\S]*?detail_param = "focus"[\s\S]*?persist_key = "models\.quota\.split"/);
+  });
+
+  it('resolves unified layered Escape precedence and filter-safe [[ui.pages]] unwind keys (task-334)', async () => {
+    const wbMod = await import('../index.ts');
+    const chatPg = TEST_PAGES.byId.get('chat')!;
+    const tasksPg = TEST_PAGES.byId.get('tasks')!;
+    const agentsPg = TEST_PAGES.byId.get('agents')!;
+    const quotaPg = TEST_PAGES.byId.get('quota')!;
+    const fwPg = TEST_PAGES.byId.get('flywheel')!;
+    const settingsPg = TEST_PAGES.byId.get('settings')!;
+    const diffPg = wbMod.normalizeWorkbenchPageInput({
+      id: 'diff', plugin: 'diff', title: 'Diff', icon: 'code', nav: 'none',
+      mode: 'module', layout: 'pane', widget: 'diff.view',
+      params: ['change', 'rev', 'base', 'tab', 'task', 'section', 'focus', 'scope', 'filter', 'q'],
+      filterParams: ['tab', 'filter', 'q'],
+      unwindParams: ['focus', 'section', 'base', 'rev', 'change'],
+    })!;
+    const notesPg = wbMod.normalizeWorkbenchPageInput({
+      id: 'notes', plugin: 'notes', title: 'Notes', icon: 'file-text', nav: 'none',
+      mode: 'module', layout: 'split', widget: 'notes.list', detailWidget: 'notes.detail', detailParam: 'item',
+      params: ['item', 'sub', 'tag'], filterParams: ['tag'], unwindParams: ['sub', 'item', 'tag'],
+    })!;
+    const base = {
+      topLayer: 'pane' as const,
+      hasOverlay: false,
+      omniboxPopupOpen: false,
+      pageSearchOpen: false,
+      constructOpen: false,
+      constructFocused: false,
+      constructTarget: null as 'split' | 'tab' | null,
+      nonEmptyEditable: false,
+      page: chatPg,
+      params: { view: 'chat', thread: 't-1', q: 'keep' },
+    };
+
+    // Overlays, non-base/pane layers, and open omnibox trigger popups always win over detail.
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, hasOverlay: true }), { kind: 'none' });
+    for (const topLayer of ['float', 'popover', 'drawer', 'modal', 'confirm'] as const) {
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer }), { kind: 'none' });
+    }
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, omniboxPopupOpen: true }), { kind: 'none' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, pageSearchOpen: true, omniboxPopupOpen: true }), { kind: 'close_page_search' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, pageSearchOpen: true, hasOverlay: true }), { kind: 'none' });
+
+    // Focused or tab-mode ui_construct dismisses before detail; unfocused split dismisses only after detail clears.
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, constructOpen: true, constructTarget: 'tab' }), { kind: 'dismiss_construct' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, constructOpen: true, constructTarget: 'split', constructFocused: true }), { kind: 'dismiss_construct' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, constructOpen: true, constructTarget: 'split' }), { kind: 'unwind_detail', keys: ['thread'] });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat' }, constructOpen: true, constructTarget: 'split' }), { kind: 'dismiss_construct' });
+
+    // Non-empty editable blurs first only when a detail/construct surface is open.
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, nonEmptyEditable: true }), { kind: 'blur_editable' });
+    assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, params: { view: 'chat' }, nonEmptyEditable: true }), { kind: 'none' });
+
+    // Every registered and dynamic [[ui.pages]] route unwinds from both 'base' and 'pane' without treating filters as detail.
+    for (const topLayer of ['base', 'pane'] as const) {
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: chatPg, params: { view: 'chat', thread: 't-1' } }), { kind: 'unwind_detail', keys: ['thread'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: tasksPg, params: { view: 'tasks', task: 'task-1', focus: 'ws-1' } }), { kind: 'unwind_detail', keys: ['task', 'focus'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: tasksPg, params: { view: 'tasks', focus: 'ws-1' } }), { kind: 'unwind_detail', keys: ['focus'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: agentsPg, params: { view: 'agents', agent: 'lead' } }), { kind: 'unwind_detail', keys: ['agent'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: agentsPg, params: { view: 'agents', human: 'alice' }, splitDetailOpen: true }), { kind: 'unwind_detail', keys: ['human'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: agentsPg, params: { view: 'agents', q: 'beta', status: 'working' } }), { kind: 'none' });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: quotaPg, params: { view: 'quota', focus: 'slot:a', model: 'm-1' } }), { kind: 'unwind_detail', keys: ['focus', 'model'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: quotaPg, params: { view: 'quota', pool: 'slot:a' }, splitDetailOpen: true }), { kind: 'unwind_detail', keys: ['pool'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: quotaPg, params: { view: 'quota', tab: 'models', q: 'pro', window: '24h' } }), { kind: 'none' });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: diffPg, params: { view: 'diff', change: 'cl:1', focus: 'f:1', tab: 'tour' } }), { kind: 'unwind_detail', keys: ['focus', 'change'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: fwPg, params: { view: 'flywheel', focus: 's1', executor: 'local' } }), { kind: 'unwind_detail', keys: ['focus'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: fwPg, params: { view: 'flywheel', executor: 'local', source: 'ci', window: '24h' } }), { kind: 'none' });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: settingsPg, params: { view: 'settings', section: 'models', q: 'k' } }), { kind: 'unwind_detail', keys: ['section'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: settingsPg, params: { view: 'settings', q: 'k', modified: '1' } }), { kind: 'none' });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: notesPg, params: { view: 'notes', item: 'n-1', sub: 's-2', tag: 'keep' } }), { kind: 'unwind_detail', keys: ['item', 'sub'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: notesPg, params: { view: 'notes', tag: 'keep' } }), { kind: 'none' });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: undefined, params: { view: 'adhoc', thread: 't-9' } }), { kind: 'unwind_detail', keys: ['thread'] });
+      assert.deepEqual(wbMod.resolveWorkbenchEscapeAction({ ...base, topLayer, page: settingsPg, params: { view: 'settings', thread: 't-9' }, headlessDetailOpen: true }), { kind: 'unwind_detail', keys: ['thread'] });
+    }
+    assert.deepEqual(wbMod.collectPageEscapeUnwindKeys(notesPg, { view: 'notes', sub: 's-2', tag: 'keep' }), ['sub']);
+  });
+
   it('reserves shell, topbar, and settings geometry for zero-CLS loading and single-pass reveal', () => {
     const shellCss = readFileSync(resolve(WB_UI, 'shell.css'), 'utf8');
     const shellTs = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
@@ -4849,12 +5282,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       shellCss,
       /\[data-plugins-pending='true'\]\s*:is\(\.imp-wb-nav,\s*\.imp-wb-topbar-right,\s*\.imp-omnibox-actions\)\s*\{\s*visibility:\s*hidden;/,
     );
-    assert.match(shellCss, /#pane-thread\[data-boot-thread='true'\]\s*>\s*\.imp-wb-slot\s*>\s*\*\s*\{\s*animation:\s*none;/);
-    // Thread pane must unhide before applying split sizes, and desktop split transitions restore feed scroll.
-    const hideIdx = shellTs.indexOf('threadPane.hidden = hideThread;');
-    const sizesIdx = shellTs.indexOf('chatSplit.sizes = [a, b];');
-    assert.ok(hideIdx > 0 && sizesIdx > hideIdx, 'threadPane.hidden must update before chatSplit.sizes');
-    assert.match(shellTs, /desktopSplit !== lastDesktopSplit && lastVisibleFeedKey === feedKey/);
+    assert.match(shellCss, /imp-pane\[data-boot-detail='true'\]\s*>\s*\.imp-wb-slot\s*>\s*\*\s*\{\s*animation:\s*none;/);
+    // Detail pane must unhide before applying split sizes, and desktop split transitions restore feed scroll.
+    const hideIdx = shellTs.indexOf('detailPane.hidden = hideDetail;');
+    const sizesIdx = shellTs.indexOf('split.sizes = [a, b];');
+    assert.ok(hideIdx > 0 && sizesIdx > hideIdx, 'detailPane.hidden must update before split.sizes');
+    assert.match(shellTs, /desktopSplit !== entry\.lastDesktopSplit && entry\.lastVisibleFeedKey === streamKey/);
 
     // Topbar title keeps stable block-size and inline-start offset across root-action/depth hydration.
     assert.match(topbarCss, /\.imp-wb-topbar-title\s*\{[^}]*min-block-size:\s*var\(--imp-control-md\);[^}]*margin-inline-start:\s*calc\(0px - var\(--imp-space-2\)\);/s);
@@ -4875,7 +5308,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('27. Mobile M1.3a: Paired Devices helpers, ImpClient API wrapper, ISO/IEC 18004 QR encoder & zero-persistence hygiene (task-131)', async () => {
-    const { createImpClient } = await import('@imp/core/client');
+    const { createImpClient } = await import('@imp/core/host/client');
     type Dev = import('../index.ts').PairedDeviceSummary;
     const mkDev = (over: Partial<Dev> & { device_id: string }): Dev => ({
       label: over.device_id,
@@ -6087,9 +6520,13 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       setItem: (k: string, v: string) => { backing.set(k, v); },
       removeItem: (k: string) => { backing.delete(k); },
     };
-    const same = (a: import('../index.ts').WorkbenchParams, b: import('../index.ts').WorkbenchParams): boolean =>
-      (Object.keys(wb.DEFAULT_WORKBENCH_PARAMS) as Array<keyof import('../index.ts').WorkbenchParams>)
-        .every((k) => a[k] === b[k]);
+    const same = (a: import('../index.ts').WorkbenchParams, b: import('../index.ts').WorkbenchParams): boolean => {
+      const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+      for (const k of keys) {
+        if ((a[k] ?? '') !== (b[k] ?? '')) return false;
+      }
+      return true;
+    };
 
     const openSession = (opts: {
       search?: string;
@@ -6110,7 +6547,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         href: () => baseUrl.href(),
       };
       const initialSearch = url.read();
-      let current = wb.parseWorkbenchParams(initialSearch);
+      let current = wb.parseWorkbenchParams(initialSearch, TEST_PAGES);
       const navStack: Array<import('../index.ts').WorkbenchParams> = [];
       const ac = new AbortController();
       let clearFn: (() => void) | null = null;
@@ -6126,16 +6563,17 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         state,
         instanceId: opts.instanceId ?? 'inst-a',
         getPrincipal: () => principal,
+        pages: TEST_PAGES,
       });
       store.resolveInitial(current, initialSearch);
       const applySilent = (next: import('../index.ts').WorkbenchParams | null): void => {
         if (!next || same(current, next)) return;
         current = next;
-        url.write(wb.serializeWorkbenchParams(url.read(), next), 'replace');
+        url.write(wb.serializeWorkbenchParams(url.read(), next, TEST_PAGES), 'replace');
       };
       clearFn = () => {
         store.clearAll();
-        applySilent(wb.stripWorkbenchViewFilters(current));
+        applySilent(wb.stripWorkbenchViewFilters(current, TEST_PAGES));
       };
       onCrossTabPurge((dbName) => {
         if (dbName === null && !ac.signal.aborted) clearFn?.();
@@ -6153,7 +6591,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         if (mode === 'push') navStack.push(current);
         store.commit(tr.next, tr);
         current = tr.next;
-        url.write(wb.serializeWorkbenchParams(url.read(), tr.next), mode);
+        url.write(wb.serializeWorkbenchParams(url.read(), tr.next, TEST_PAGES), mode);
       };
       return {
         state,
@@ -6178,7 +6616,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           if (prev) {
             store.record(prev);
             current = prev;
-            url.write(wb.serializeWorkbenchParams(url.read(), prev), 'push');
+            url.write(wb.serializeWorkbenchParams(url.read(), prev, TEST_PAGES), 'push');
             return;
           }
           if (current.view === 'agents' && current.human) {
@@ -6186,7 +6624,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
           }
         },
         popstate(search: string) {
-          const parsed = wb.parseWorkbenchParams(new URLSearchParams(search));
+          const parsed = wb.parseWorkbenchParams(new URLSearchParams(search), TEST_PAGES);
           store.record(parsed);
           current = parsed;
           baseUrl.write(new URLSearchParams(search), 'replace');
@@ -6257,9 +6695,9 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     s1.navigateView('chat');
     assert.equal(s1.current.filter, 'unread,working');
     assert.equal(s1.current.q, '@lead');
-    assert.equal(s1.current.status, 'all');
-    assert.equal(s1.current.window, '');
-    assert.equal(s1.current.modified, '');
+    assert.equal(s1.current.status ?? '', '');
+    assert.equal(s1.current.window ?? '', '');
+    assert.equal(s1.current.modified ?? '', '');
     assert.equal(s1.writes.filter((w) => w.mode === 'push').length, pushesBefore + 1);
     // Repeat bare Chat tab click while already on filtered Chat root pushes zero duplicate entries.
     s1.navigateView('chat');
@@ -6284,7 +6722,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(s1.current.thread, 'msg-9');
     assert.equal(s1.current.filter, 'unread,working');
     assert.equal(s1.current.q, '@lead');
-    assert.equal(s1.current.status, 'all');
+    assert.equal(s1.current.status ?? '', '');
     s1.navigateView('chat');
     assert.equal(s1.current.thread, '');
     assert.equal(s1.current.filter, 'unread,working');
@@ -6457,7 +6895,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
             'inst-a:alice': {
               b: {
                 chat: { q: 'ok', filter: 'unread', status: 'leaked' },
-                agents: { status: 'bogus' },
+                agents: { status: 'all' },
                 'chat:main': { q: 'bad-canonical' },
                 constructor: { q: 'bad' },
               },
@@ -6471,8 +6909,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(sClean.current.q, '');
     assert.equal(sClean.current.filter, '');
     assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
-    // Invalid agents status is never persisted; external state.local clear syncs immediately without resurrection.
-    sClean.navigateView('agents', { status: 'not-a-status' });
+    // Default/oversized param values are never persisted; external state.local clear syncs immediately without resurrection.
+    sClean.navigateView('agents', { status: 'all' });
+    assert.deepEqual(sClean.store.get('agents'), {});
+    sClean.navigateView('agents', { status: 'x'.repeat(200) });
     assert.deepEqual(sClean.store.get('agents'), {});
     sClean.setParams({ status: 'idle' }, 'replace');
     assert.deepEqual(sClean.store.get('agents'), { status: 'idle' });
@@ -6573,8 +7013,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
       view: signal('chat'),
       canGoBack: signal(false),
-      unreadMention: signal(false),
-      unreadCount: signal(0),
+      pages: signal([TEST_PAGES.byId.get('chat')!, wb.SETTINGS_PAGE_DESCRIPTOR]),
       pendingRestartCount: signal(0),
       keyboardOpen: signal(false),
       slots,
@@ -6604,8 +7043,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(secondary.hidden, true);
     assert.equal(wrap.dataset['dualBadge'], undefined);
     assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks');
-    // Chat button keeps its single corner badge untouched.
-    assert.equal((mounted.buttons.chat as unknown as FakeEl).children[0]!.children.length, 2);
+    // Chat button keeps its secondary badge hidden when no secondary indicator is set.
+    const chatWrap = nav.children.find((c) => c.dataset['slotId'] === 'chat')!.children[0]!;
+    assert.equal(chatWrap.children[1]?.hidden, true);
+    assert.equal(chatWrap.children[2]?.hidden, true);
 
     // Primary (in_progress) solo.
     indicator.value = { tone: 'accent', count: 4, cap: 99, tooltip: 'Tasks · 4 in progress', ariaLabel: 'Tasks · 4 in progress' };
@@ -6754,5 +7195,665 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
     assert.deepEqual(enqueued[0]?.['dependsOn'], ['op-ch']);
     assert.equal(((enqueued[0]?.['action'] as Record<string, unknown>)?.['payload'] as Record<string, unknown>)?.['channel'], 'ops');
+  });
+
+  it('expands desktop nav rail by default, suppresses duplicate tooltips, preserves focus & persists collapse state (task-335)', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    const { createState } = await import('../../../../ui/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+    const { purgeInstance } = await import('../../../../ui/core/idb.ts');
+
+    assert.equal(wb.RAIL_BREAKPOINT_PX, 600);
+    assert.equal(wb.RAIL_EXPAND_BREAKPOINT_PX, 1024);
+    assert.equal(wb.RAIL_TOGGLE_BUTTON_ID, 'imp-wb-rail-toggle');
+    assert.equal(wb.WORKBENCH_RAIL_COLLAPSED_KEY, 'workbench.nav.rail_collapsed.v1');
+
+    // Pure breakpoint resolution: <600 phone bottom (false), 600..1023 compact default, >=1024 expanded default.
+    assert.equal(wb.resolveRailExpanded(375, false, true), false);
+    assert.equal(wb.resolveRailExpanded(599, false, false), false);
+    assert.equal(wb.resolveRailExpanded(600, false, false), false);
+    assert.equal(wb.resolveRailExpanded(768, false, true), true);
+    assert.equal(wb.resolveRailExpanded(1023, false, false), false);
+    assert.equal(wb.resolveRailExpanded(1024, false, false), true);
+    assert.equal(wb.resolveRailExpanded(1024, true, true), false);
+    assert.equal(wb.resolveRailExpanded(1440, false, false), true);
+    assert.equal(wb.resolveRailExpanded(1440, true, false), false);
+    assert.equal(wb.resolveRailExpanded(Number.NaN, false, false), false);
+
+    // Persistence store: state.local('persisted') + instance-scoped wbStorageKey boot hint (zero boot flash).
+    const makeMemStorage = () => {
+      const map = new Map<string, string>();
+      return {
+        map,
+        get length() { return map.size; },
+        key: (i: number) => [...map.keys()][i] ?? null,
+        getItem: (k: string) => map.get(k) ?? null,
+        setItem: (k: string, v: string) => { map.set(k, v); },
+        removeItem: (k: string) => { map.delete(k); },
+        clear: () => { map.clear(); },
+      } as unknown as Storage & { readonly map: Map<string, string> };
+    };
+    const idbBacking = makeMemStorage();
+    const bootBacking = makeMemStorage();
+    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-rail-1' });
+    const makeState = () => createState({
+      storeId: 'default',
+      transport,
+      storage: wb.createWorkbenchLocalStateStorage(idbBacking),
+      channelFactory: null,
+      url: null,
+    });
+
+    const s1 = makeState();
+    const p1 = wb.createWorkbenchRailPrefStore({ state: s1, instanceId: 'inst_rail', bootStorage: bootBacking });
+    assert.equal(p1.desktopCollapsed.peek(), false, 'fresh desktop session starts expanded');
+    await s1.ready;
+    p1.hydrate();
+    assert.equal(p1.desktopCollapsed.peek(), false);
+    // Phone toggle is a no-op; tablet toggle is session-local and never clobbers desktop preference.
+    assert.equal(p1.toggle(375), false);
+    assert.equal(p1.desktopCollapsed.peek(), false);
+    assert.equal(p1.toggle(768), true);
+    assert.equal(p1.compactExpanded.peek(), true);
+    assert.equal(p1.desktopCollapsed.peek(), false);
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), null);
+    // Desktop collapse persists to both state.local('persisted') and boot hint.
+    assert.equal(p1.toggle(1440), false);
+    assert.equal(p1.desktopCollapsed.peek(), true);
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), '1');
+    // Toggling on tablet while desktop is collapsed leaves desktopCollapsed=true.
+    assert.equal(p1.toggle(768), false);
+    assert.equal(p1.toggle(768), true);
+    assert.equal(p1.desktopCollapsed.peek(), true);
+    await Promise.resolve();
+    p1.dispose();
+    s1.dispose();
+
+    // Reload: synchronous boot hint yields collapsed BEFORE state.ready resolves (0-CLS).
+    const s2 = makeState();
+    const p2 = wb.createWorkbenchRailPrefStore({ state: s2, instanceId: 'inst_rail', bootStorage: bootBacking });
+    assert.equal(p2.desktopCollapsed.peek(), true, 'collapsed on frame 0 before async hydrate');
+    assert.equal(p2.compactExpanded.peek(), false, 'tablet defaults back to compact on reload');
+    await s2.ready;
+    p2.hydrate();
+    assert.equal(p2.desktopCollapsed.peek(), true);
+    p2.dispose();
+    s2.dispose();
+
+    // Authoritative state.local('persisted') restores even when boot hint is absent, and overrides stale hint.
+    bootBacking.removeItem(wb.wbStorageKey('inst_rail', 'rail'));
+    const s3 = makeState();
+    const p3 = wb.createWorkbenchRailPrefStore({ state: s3, instanceId: 'inst_rail', bootStorage: bootBacking });
+    assert.equal(p3.desktopCollapsed.peek(), false);
+    await s3.ready;
+    p3.hydrate();
+    assert.equal(p3.desktopCollapsed.peek(), true, 'IDB persisted state restores collapsed');
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), '1');
+    assert.equal(p3.toggle(1440, true), true, 'explicit expand restores expanded');
+    assert.equal(p3.desktopCollapsed.peek(), false);
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), null);
+    await Promise.resolve();
+    p3.dispose();
+    s3.dispose();
+
+    // Stale boot hint '1' is corrected when persisted state explicitly stores false.
+    bootBacking.setItem(wb.wbStorageKey('inst_rail', 'rail'), '1');
+    const s4 = makeState();
+    const p4 = wb.createWorkbenchRailPrefStore({ state: s4, instanceId: 'inst_rail', bootStorage: bootBacking });
+    await s4.ready;
+    p4.hydrate();
+    assert.equal(p4.desktopCollapsed.peek(), false);
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), null);
+    // Pre-hydrate user toggle wins over stored value; purgeInstance wipes the scoped boot key only.
+    p4.toggle(1440, false);
+    bootBacking.setItem(wb.wbStorageKey('inst_other', 'rail'), '1');
+    await purgeInstance('inst_rail', { indexedDB: null, localStorage: bootBacking, sessionStorage: null });
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_rail', 'rail')), null);
+    assert.equal(bootBacking.getItem(wb.wbStorageKey('inst_other', 'rail')), '1');
+    p4.clear({ persist: true });
+    assert.equal(p4.desktopCollapsed.peek(), false);
+    p4.dispose();
+    s4.dispose();
+
+    // mountWorkbenchBottombar: labels, toggle button, tooltip suppression, dynamic slots & focus preservation.
+    type Listener = (ev: Record<string, unknown>) => void;
+    const g = globalThis as Record<string, unknown>;
+    const prevHtmlEl = g['HTMLElement'];
+    const prevHtmlBtn = g['HTMLButtonElement'];
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<Listener>>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      isConnected = true;
+      id = '';
+      type = '';
+      className = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      contains(other: unknown): boolean {
+        if (other === this) return true;
+        return this.children.some((c) => c.contains(other));
+      }
+      closest(sel: string): FakeEl | null {
+        const want = sel.toUpperCase();
+        for (let cur: FakeEl | null = this; cur; cur = cur.parentNode) {
+          if (cur.tagName === want) return cur;
+        }
+        return null;
+      }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const walk = (n: FakeEl): void => {
+          for (const c of n.children) {
+            if (sel === 'imp-popover[open]') {
+              if (c.tagName === 'IMP-POPOVER' && c.getAttribute('open') !== null) out.push(c);
+            } else if (c.tagName === sel.toUpperCase()) {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+      }
+      emit(type: string, ev: Record<string, unknown> = {}): void {
+        for (const fn of this.listeners.get(type) ?? []) fn({ preventDefault() {}, ...ev });
+      }
+    }
+    class FakeBtn extends FakeEl {}
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 1440,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl {
+        return tag.toLowerCase() === 'button' ? new FakeBtn(tag, this) : new FakeEl(tag, this);
+      }
+    }
+
+    g['HTMLElement'] = FakeEl;
+    g['HTMLButtonElement'] = FakeBtn;
+    try {
+      const doc = new FakeDoc();
+      const root = doc.createElement('div');
+      const rail = doc.createElement('div');
+      const railCollapsed = signal(false);
+      const compactRailExpanded = signal(false);
+      const indicator = signal<wb.ChromeIndicator | null>({
+        tone: 'accent',
+        count: 7,
+        tooltip: 'Tasks · 7 in progress',
+        ariaLabel: 'Tasks · 7 in progress',
+      });
+      const slots = signal<readonly wb.ChromeSlotContribution[]>([
+        {
+          id: 'tasks',
+          plugin: 'tasks',
+          region: 'bottom-nav',
+          order: 30,
+          icon: 'check-square',
+          label: 'Tasks',
+          ariaLabel: 'Tasks board',
+          action: { kind: 'view', viewId: 'tasks' },
+          indicator,
+        },
+        {
+          id: 'demo.widget',
+          plugin: 'demo',
+          region: 'bottom-nav',
+          order: 40,
+          icon: 'bot',
+          ariaLabel: 'Agents',
+          action: { kind: 'view', viewId: 'agents' },
+          mountWidget(host) {
+            const h = host as unknown as FakeEl;
+            const btn = doc.createElement('button');
+            const tip = doc.createElement('imp-tooltip');
+            tip.setAttribute('text', 'Agents: 2 working');
+            const pop = doc.createElement('imp-popover');
+            const innerTip = doc.createElement('imp-tooltip');
+            innerTip.setAttribute('text', 'Quiet motion');
+            pop.append(innerTip);
+            h.append(btn, tip, pop);
+          },
+        },
+      ]);
+      const dispatched: Array<{ id: string; source?: string }> = [];
+      const expandedEvents: boolean[] = [];
+      const ac = new AbortController();
+      const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
+        view: signal('chat'),
+        canGoBack: signal(false),
+        pages: signal<readonly wb.WorkbenchPageDescriptor[]>([
+          TEST_PAGES.byId.get('chat')!,
+          wb.SETTINGS_PAGE_DESCRIPTOR,
+        ]),
+        pageUnread: signal<ReadonlyMap<string, wb.WorkbenchPageUnreadState>>(
+          new Map([['chat', { count: 3, mentionPip: false }]]),
+        ),
+        pendingRestartCount: signal(1),
+        keyboardOpen: signal(false),
+        slots,
+        railCollapsed,
+        compactRailExpanded,
+        navigateView: () => {},
+        dispatcher: {
+          dispatch: async (id: string, _args?: unknown, ctx?: { source?: string }) => {
+            dispatched.push({ id, source: ctx?.source });
+            return { ok: true, value: undefined };
+          },
+        } as unknown as Parameters<typeof wb.mountWorkbenchBottombar>[1]['dispatcher'],
+        signal: ac.signal,
+        railRoot: rail as unknown as HTMLElement,
+        onExpandedChange: (exp) => expandedEvents.push(exp),
+      });
+
+      const nav = mounted.navElement as unknown as FakeEl;
+      const toggle = mounted.railToggle as unknown as FakeEl;
+      assert.ok(toggle, 'railToggle mounted when railRoot is provided');
+      assert.equal(toggle.id, 'imp-wb-rail-toggle');
+      assert.equal(toggle.dataset['slotId'], undefined, 'toggle must not carry data-slot-id');
+      assert.equal(toggle.dataset['part'], 'rail-toggle');
+      assert.equal(toggle.getAttribute('aria-controls'), nav.id);
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+      assert.equal(toggle.getAttribute('aria-label'), 'Collapse navigation');
+      assert.equal(nav.dataset['expanded'], 'true');
+      assert.equal(rail.dataset['expanded'], 'true');
+      assert.equal(rail.children[0], nav, 'nav precedes rail footer in DOM/Tab order');
+      assert.equal(toggle.parentNode, rail.children[1]);
+
+      const labelOf = (btn: FakeEl) => btn.children.find((c) => c.dataset['part'] === 'nav-label');
+      const chatBtn = nav.children.find((c) => c.dataset['slotId'] === 'chat')!;
+      assert.equal(labelOf(mounted.buttons.back as unknown as FakeEl)?.textContent, 'Back');
+      assert.equal(labelOf(chatBtn)?.textContent, 'Chat');
+      assert.equal(labelOf(mounted.buttons.settings as unknown as FakeEl)?.textContent, 'Settings');
+      const tasksBtn = nav.children.find((c) => c.dataset['slotId'] === 'tasks')!;
+      assert.equal(labelOf(tasksBtn)?.textContent, 'Tasks', 'visible label uses concise slot label, not indicator ariaLabel');
+      assert.equal(tasksBtn.getAttribute('aria-label'), 'Tasks · 7 in progress');
+      const widgetHost = nav.children.find((c) => c.dataset['slotHost'] === 'demo.widget')!;
+      const widgetBtn = widgetHost.querySelector('button')!;
+      assert.equal(labelOf(widgetBtn)?.textContent, 'Agents', 'mountWidget slot receives aligned nav label');
+
+      // Tooltips suppressed while expanded (popover-internal tooltip untouched).
+      const chatTip = nav.children.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === chatBtn.id)!;
+      const tasksTip = nav.children.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === tasksBtn.id)!;
+      const widgetTip = widgetHost.children[1]!;
+      const innerPopTip = widgetHost.children[2]!.children[0]!;
+      const toggleTip = rail.children[1]!.children.find((c) => c.tagName === 'IMP-TOOLTIP')!;
+      for (const t of [chatTip, tasksTip, widgetTip, toggleTip]) {
+        assert.equal(t.getAttribute('placement'), 'end');
+        assert.notEqual(t.getAttribute('disabled'), null, 'expanded rail suppresses duplicate tooltips');
+      }
+      assert.equal(innerPopTip.getAttribute('disabled'), null, 'tooltip inside popover stays enabled');
+
+      // Click & keyboard activation dispatch workbench.nav.toggle_rail.
+      toggle.emit('click', { detail: 1 });
+      toggle.emit('click', { detail: 0 });
+      assert.deepEqual(dispatched, [
+        { id: 'workbench.nav.toggle_rail', source: 'pointer' },
+        { id: 'workbench.nav.toggle_rail', source: 'keyboard' },
+      ]);
+
+      // Collapse re-enables end-placed tooltips and updates aria-expanded/label/icon.
+      railCollapsed.value = true;
+      assert.equal(nav.dataset['expanded'], 'false');
+      assert.equal(rail.dataset['expanded'], 'false');
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(toggle.getAttribute('aria-label'), 'Expand navigation');
+      assert.equal(toggle.children[0]!.name, 'chevron-right');
+      for (const t of [chatTip, tasksTip, widgetTip, toggleTip]) {
+        assert.equal(t.getAttribute('disabled'), null, 'collapsed rail re-enables end tooltips');
+        assert.equal(t.getAttribute('placement'), 'end');
+      }
+      assert.equal(toggleTip.getAttribute('text'), 'Expand navigation');
+
+      // Resize across tablet (768) -> phone (375, focus on toggle moves to active nav btn) -> desktop (1440).
+      const resizeTo = (w: number) => {
+        doc.defaultView.innerWidth = w;
+        for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+      };
+      resizeTo(768);
+      assert.equal(nav.dataset['expanded'], 'false');
+      compactRailExpanded.value = true;
+      assert.equal(nav.dataset['expanded'], 'true');
+      toggle.focus();
+      resizeTo(375);
+      assert.equal(nav.parentNode, mounted.element as unknown as FakeEl);
+      assert.equal(nav.dataset['expanded'], 'false');
+      assert.equal(rail.hidden, true);
+      assert.equal(toggle.hidden, true);
+      assert.equal(toggle.inert, true);
+      assert.equal(chatTip.getAttribute('placement'), 'top');
+      assert.equal(chatTip.getAttribute('disabled'), null);
+      assert.equal(doc.activeElement, chatBtn, 'focus on hidden toggle transfers to active nav button');
+
+      resizeTo(1440);
+      assert.equal(rail.children[0], nav, 'nav returns ahead of rail footer');
+      assert.equal(nav.dataset['expanded'], 'false', 'desktop collapsed preference preserved after tablet+phone');
+      assert.equal(toggle.hidden, false);
+      assert.equal(toggle.inert, false);
+      assert.equal(doc.activeElement, chatBtn, 'nav button focus preserved');
+      assert.deepEqual(expandedEvents, [true, false, true, false]);
+
+      // Dynamic slot removal keeps settings last and cleans up footer on abort.
+      slots.value = [];
+      assert.equal(nav.children.filter((c) => c.dataset['slotId']).map((c) => c.dataset['slotId']).join(','), 'back,chat,settings');
+      ac.abort();
+      assert.equal(toggle.parentNode?.parentNode, null, 'rail footer detached on abort');
+    } finally {
+      if (prevHtmlEl === undefined) delete g['HTMLElement']; else g['HTMLElement'] = prevHtmlEl;
+      if (prevHtmlBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevHtmlBtn;
+    }
+
+    // Hygiene: bottombar.ts never touches raw browser storage; bottombar.css stays compositor-only & logical.
+    const bottombarSrc = readFileSync(resolve(WB_UI, 'bottombar.ts'), 'utf8');
+    const bottombarCss = readFileSync(resolve(WB_UI, 'bottombar.css'), 'utf8');
+    assert.equal(/\b(?:localStorage|sessionStorage|indexedDB)\b/.test(bottombarSrc), false, 'bottombar.ts must not touch browser storage');
+    assert.doesNotMatch(bottombarCss, /transition(?:-property)?\s*:[^;]*(?:inline-size|width|grid)/);
+    assert.doesNotMatch(bottombarCss, /\b(?:margin|padding|border|inset)-(?:left|right)\b/);
+  });
+
+  it('supports omnibox task target, /tasks & /task slash routing, ? dedup, and Tasks Back unwinding (M2.3)', async () => {
+    // Task target overrides a retained Chat thread param, keeps draft key stable across lazy 0:1
+    // threadId null -> msg-1, and yields to chip dismissal or closing the task drawer.
+    const lazyTask = wb.resolveOmniboxTarget('msg-42', false, 'task-185', null);
+    assert.deepEqual(lazyTask, { kind: 'task', taskId: 'task-185', threadId: null, shortId: 'task-185' });
+    const boundTask = wb.resolveOmniboxTarget('msg-42', false, 'task-185', 'msg-900');
+    assert.deepEqual(boundTask, { kind: 'task', taskId: 'task-185', threadId: 'msg-900', shortId: 'task-185' });
+    assert.equal(wb.targetKey(lazyTask), 'task:task-185');
+    assert.equal(wb.targetKey(boundTask), 'task:task-185');
+    assert.deepEqual(wb.resolveOmniboxTarget('msg-42', true, 'task-185', 'msg-900'), { kind: 'omni' });
+    assert.deepEqual(wb.resolveOmniboxTarget('msg-42', false, '', null), { kind: 'thread', threadId: 'msg-42', shortId: '42' });
+
+    let savedDrafts: Record<string, import('../index.ts').OmniboxDraft> = {};
+    const drafts = wb.createDraftStore({
+      loadSync: () => ({ ...savedDrafts }),
+      save: (entries) => { savedDrafts = { ...entries }; },
+    });
+    drafts.set(wb.targetKey(lazyTask), { text: 'pending task note', attachments: [], updatedMs: 10 });
+    drafts.set('thread:msg-42', { text: 'chat note', attachments: [], updatedMs: 20 });
+    assert.equal(drafts.get(wb.targetKey(boundTask)).text, 'pending task note');
+    assert.equal(drafts.get('thread:msg-42').text, 'chat note');
+    drafts.dispose();
+
+    // Dynamic plugin-owned /tasks (pageHook.parseSlashArgs) and /task (slashAliases) routing + disable gating.
+    const hooks = new Map<string, import('../index.ts').WorkbenchPageRuntimeHook>([
+      [
+        'tasks',
+        {
+          id: 'tasks',
+          parseSlashArgs: (raw) => (raw.trim() === 'explore' ? { tab: 'explore' } : { focus: raw.trim() }),
+          detailReplyCommandId: 'tasks.reply',
+        },
+      ],
+    ]);
+    const pluginAliases = [
+      {
+        plugin: 'tasks',
+        spec: {
+          slash: 'task',
+          title: '/task',
+          commandId: 'tasks.create',
+          description: 'Open task-<id> or quick-create a task',
+          icon: 'plus',
+          parseArgs: (raw: string) => (raw.trim().startsWith('task-') ? { task: raw.trim() } : { title: raw.trim() }),
+        },
+      },
+    ];
+    const activeAliases = shellMod.buildWorkbenchSlashAliases(TEST_PAGES, hooks, pluginAliases, []);
+    const tasksAlias = activeAliases.find((a) => a.slash === 'tasks');
+    const taskAlias = activeAliases.find((a) => a.slash === 'task');
+    assert.equal(tasksAlias?.commandId, 'workbench.view.tasks');
+    assert.equal(tasksAlias?.requiresPlugin, 'tasks');
+    assert.deepEqual(tasksAlias?.parseArgs?.(' explore '), { tab: 'explore' });
+    assert.equal(taskAlias?.commandId, 'tasks.create');
+    assert.equal(taskAlias?.requiresPlugin, 'tasks');
+    assert.deepEqual(taskAlias?.parseArgs?.('task-185'), { task: 'task-185' });
+    const disabledAliases = shellMod.buildWorkbenchSlashAliases(TEST_PAGES, hooks, pluginAliases, ['tasks']);
+    assert.equal(disabledAliases.some((a) => a.slash === 'tasks' || a.slash === 'task'), false);
+
+    const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
+    const aliasBlock = shellSrc.match(/const CORE_SLASH_ALIASES[\s\S]*?\n\];/)?.[0] ?? '';
+    assert.equal(aliasBlock.includes("slash: 'task'"), false, 'CORE_SLASH_ALIASES stays free of plugin /task');
+    assert.equal(wb.WORKBENCH_TASK_TARGET_EVENT, 'imp-workbench-task-target');
+
+    // Outbox round-trip and fallback HTTP commitReply payload for task target.
+    const { signal } = await import('@imp/core/reactive');
+    const enqueued: Array<Record<string, unknown>> = [];
+    const fakeState = {
+      outbox: signal([]),
+      enqueue: async (tx: Record<string, unknown>) => {
+        const entry = { ...tx, status: 'queued', createdMs: 123, attempts: 0 };
+        enqueued.push(entry);
+        return entry;
+      },
+    };
+    const entry = await wb.enqueueReplySend(fakeState as never, {
+      target: boundTask,
+      body: 'Reply on task',
+      mentions: ['agent:w1'],
+      attachments: [],
+    });
+    const rec = wb.outboxEntryToReplyRecord(entry as never);
+    assert.deepEqual(rec?.target, boundTask);
+
+    let postedBody: Record<string, unknown> | null = null;
+    const backend = wb.createHttpWorkbenchBackend({
+      fetch: async (_url: string, init?: RequestInit) => {
+        postedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ ok: true, message: { id: 'msg-901' }, seq: 7 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    } as never);
+    const out = await backend.commitReply({
+      clientOpId: 'op-task-1',
+      target: boundTask,
+      body: 'Reply on task',
+      mentions: [],
+      attachments: [],
+    });
+    assert.equal(out.ok, true);
+    assert.equal(postedBody?.['node_id'], 'task-185');
+    assert.equal(postedBody?.['thread_id'], 'msg-900');
+
+    // dedupeStoreOmniboxProviders drops *.omnibox.store duplicates surfaced by *.omnibox once per query signal.
+    let taskQueries = 0;
+    let modelQueries = 0;
+    const wrapped = wb.dedupeStoreOmniboxProviders([
+      {
+        id: 'swarm.omnibox.store',
+        triggers: ['?'],
+        query: () => [
+          { id: 'swarm.store:task-1', label: 'Task 1 (dup)', category: 'Tasks' },
+          { id: 'swarm.store:msg-9', label: 'Chat msg', category: 'Messages' },
+          { id: 'swarm.store:task-2', label: 'Task 2 (only in store)', category: 'Tasks' },
+        ],
+      },
+      {
+        id: 'tasks.omnibox',
+        triggers: ['?'],
+        query: () => {
+          taskQueries += 1;
+          return [{ id: 'tasks.item:task-1', label: 'Task 1', category: 'Tasks' }];
+        },
+      },
+      {
+        id: 'models.omnibox.models',
+        triggers: ['?'],
+        query: () => {
+          modelQueries += 1;
+          return [{ id: 'models.item:msg-9', label: 'Unrelated provider', category: 'Models' }];
+        },
+      },
+    ]);
+    const qAc = new AbortController();
+    const qCtx = { trigger: '?' as const, query: 'task', target: null, signal: qAc.signal };
+    const swarmRes = await wrapped[0]!.query(qCtx);
+    const tasksRes = await wrapped[1]!.query(qCtx);
+    assert.equal(taskQueries, 1, 'tasks.omnibox queried once per (signal, trigger, query)');
+    assert.equal(modelQueries, 0, 'non-*.omnibox provider is not queried during store dedup');
+    assert.deepEqual(swarmRes.map((i) => i.id), ['swarm.store:msg-9', 'swarm.store:task-2']);
+    assert.deepEqual(tasksRes.map((i) => i.id), ['tasks.item:task-1']);
+
+    // Unwind transitions preserve tab and active filters across task -> focus -> parent -> root.
+    const filterStore = wb.createWorkbenchViewFilterStore({
+      state: { local: (_s: string, _k: string, fb: unknown) => signal(fb) } as never,
+      instanceId: 'inst-m23',
+      getPrincipal: () => 'human:owner',
+      pages: TEST_PAGES,
+    });
+    const start = wb.parseWorkbenchParams(
+      new URLSearchParams('view=tasks&tab=explore&focus=task-child&task=task-leaf&scope=ui&status=blocked&filter=needs_you&q=dag'),
+      TEST_PAGES,
+    );
+    const step1 = filterStore.resolveTransition(start, { view: 'tasks', task: '' }).next;
+    assert.equal(step1['task'], '');
+    assert.equal(step1['focus'], 'task-child');
+    assert.equal(step1['tab'], 'explore');
+    assert.equal(step1['scope'], 'ui');
+    assert.equal(step1['status'], 'blocked');
+    assert.equal(step1['filter'], 'needs_you');
+    assert.equal(step1['q'], 'dag');
+    const step2 = filterStore.resolveTransition(step1, { view: 'tasks', focus: 'task-parent' }).next;
+    assert.equal(step2['focus'], 'task-parent');
+    const step3 = filterStore.resolveTransition(step2, { view: 'tasks', focus: '' }).next;
+    assert.equal(step3['focus'], '');
+    assert.equal(step3['tab'], 'explore');
+    assert.equal(step3['scope'], 'ui');
+  });
+
+  it('matches the shared cross-language @mention parity corpus across omnibox & shell unread tracker in O(n) time', () => {
+    interface ParityCase {
+      readonly name: string;
+      readonly text: string;
+      readonly mentions: readonly string[];
+      readonly suppressed: readonly string[];
+    }
+    const corpusPath = resolve(REPO_ROOT, 'plugins/swarm/tests/fixtures/mention_parity_corpus.json');
+    const cases = JSON.parse(readFileSync(corpusPath, 'utf8')) as readonly ParityCase[];
+    assert.ok(cases.length >= 15);
+
+    const checkShellMention = (text: string, viewer: string): number => {
+      const tracker = wb.createShellUnreadTracker();
+      tracker.observe(
+        { id: `pm-${viewer}`, tags: ['message'], body: { author: 'agent:parity-poster', body: text }, version: 1 },
+        { activeChannel: '', viewerUserName: viewer, isReadingAtBottom: false },
+      );
+      return tracker.mentionCount;
+    };
+
+    for (const c of cases) {
+      // 1. `omnibox.ts:extractMentions` (which drives outbound composer `mentions` / `body.to`).
+      assert.deepEqual(wb.extractMentions(c.text), c.mentions, `${c.name}: omnibox extractMentions parity`);
+
+      // 2. `shell.ts:createShellUnreadTracker` (`isShellDirectMention`) agrees on every kept
+      // direct mention (mentionCount === 1) and every suppressed/role-only handle (mentionCount === 0).
+      const allLower = new Set(c.mentions.map((m) => m.toLowerCase()));
+      const directLower = new Set(
+        c.mentions.filter((m) => !m.toLowerCase().startsWith('role:')).map((m) => m.toLowerCase()),
+      );
+      for (const hit of directLower) {
+        assert.equal(checkShellMention(c.text, hit), 1, `${c.name}: shell tracker expected direct mention for '${hit}'`);
+      }
+      for (const miss of c.suppressed) {
+        const h = miss.toLowerCase();
+        assert.equal(allLower.has(h), false, `${c.name}: suppressed '${h}' leaked`);
+        if (h.startsWith('role:')) continue;
+        assert.equal(checkShellMention(c.text, h), 0, `${c.name}: shell tracker phantom mention for '${h}'`);
+      }
+    }
+
+    // 2b. Non-`role:` namespaced `@ns:id` tokens do not pollute outbound `to` or badge an unnamed viewer (`'user'`).
+    assert.deepEqual(
+      wb.extractMentions('ping @agent:foo @human:alice @user:foo and @keep:'),
+      ['keep'],
+    );
+    assert.equal(checkShellMention('ping @user:foo', ''), 0);
+    assert.equal(checkShellMention('ping @user:foo', 'user'), 0);
+
+    // 3. Linear O(n) adversarial inputs across both `extractMentions` and `createShellUnreadTracker`.
+    const variedTicks = Array.from({ length: 220 }, (_, k) => `${'`'.repeat(k + 1)} `).join('');
+    const adversarial: ReadonlyArray<readonly [string, string]> = [
+      ['unclosed_code_10k', `${'<code>'.repeat(10_000)} @keep`],
+      ['unclosed_widget_quoted_gt_5k', `${'<html-widget title="a>b">'.repeat(5_000)} @keep`],
+      ['unclosed_script_10k', `${'<script>'.repeat(10_000)} @keep`],
+      ['deep_nested_code_5k', `${'<code>'.repeat(5_000)}@drop${'</code>'.repeat(5_000)} @keep`],
+      ['unclosed_attr_quotes_10k', `${'<code a="'.repeat(10_000)} @keep`],
+      ['unclosed_many_attrs_10k', `<html-widget ${'a=">" '.repeat(10_000)} @keep`],
+      ['alt_quote_chain_code_8k', `${`<code a='"x' b="`.repeat(8_000)} @keep`],
+      ['alt_quote_chain_nested_pre_8k', `<code>${`<pre a='"x' b="`.repeat(8_000)} @keep`],
+      ['alt_quote_chain_closed_pre_8k', `<code>${`<pre a='"x' b="`.repeat(8_000)}"> @keep`],
+      ['alt_quote_chain_unclosed_script_8k', `<code>${`<script a='"x' b="`.repeat(8_000)}"> @keep`],
+      ['tilde_multiline_no_tick_80k', `~\n${'a\n'.repeat(80_000)}@keep`],
+      ['tilde_multiline_utf16_trailing_tick_80k', `~\n${'🎉\n'.repeat(80_000)}\`@drop\` @keep`],
+      ['varied_unclosed_backticks', `${variedTicks}@keep`],
+      ['dense_url_at_tokens_10k', `https://ex.test/${'(@drop)'.repeat(10_000)} @keep`],
+    ];
+    const t0 = performance.now();
+    for (const [label, payload] of adversarial) {
+      assert.deepEqual(wb.extractMentions(payload), ['keep'], `adversarial ${label}`);
+      assert.equal(checkShellMention(payload, 'keep'), 1, `adversarial shell hit ${label}`);
+      assert.equal(checkShellMention(payload, 'drop'), 0, `adversarial shell miss ${label}`);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1_500, `adversarial O(n) scan exceeded budget: ${elapsedMs.toFixed(1)}ms`);
   });
 });

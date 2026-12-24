@@ -8,8 +8,9 @@ import {
   type ShellStateReason,
   type WarmPolicy,
   validateExternalUrl,
-} from '@imp/core/platform';
+} from '@imp/core/host/platform';
 import { type ReadonlySignal, signal } from '@imp/core/reactive';
+import { notifyOfflineCacheMemoryWarning } from './offline_cache';
 
 export const SHELL_WARM_CAPABILITY = 'offline.shell_warm_v1';
 export const AUTH_SESSION_CAPABILITY = 'auth.session_v1';
@@ -44,8 +45,8 @@ const UI_IMM_RE = /^\/assets\/[0-9a-f]{16}\/ui\/(.+)$/;
 const PLUGIN_IMM_RE = /^\/plugin-assets\/([A-Za-z0-9._-]+)\/[0-9a-f]{16}\/(.+)$/;
 const ICON_PATH_RE = /^\/(?:favicon\.svg|icon\.svg|favicon\.ico|icon-192\.png|icon-512\.png|icon-512-maskable\.png|apple-touch-icon\.png)$/;
 const CODE_EXT_RE = /\.(?:js|mjs|css|json)$/i;
-const LAZY_UI_RE = /^components\/canvas_annotator\.(?:css|js)$/;
-const VALID_VIEWS = new Set(['chat', 'tasks', 'flywheel', 'quota', 'agents', 'settings']);
+const LAZY_UI_RE = /^components\/(?:canvas_annotator|diff_view)\.(?:css|js)$/;
+const PAGE_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const UTF8_DEC = new TextDecoder('utf-8');
 
 export type WarmAssetTier = 1 | 2 | 3;
@@ -390,6 +391,7 @@ export function createIosShellWarmer<M extends WarmManifest = WarmManifest>(
   let activeRun: Promise<WarmOutcome> | null = null;
   let activeRunId = 0;
   let warmTimer: TimerHandle | null = null;
+  let pendingForceFetch = false;
   let lastCompletedAtMs: number | null = null;
   let failureCount = 0;
   let nextRetryAtMs = 0;
@@ -417,6 +419,7 @@ export function createIosShellWarmer<M extends WarmManifest = WarmManifest>(
       clearTimer(warmTimer);
       warmTimer = null;
     }
+    pendingForceFetch = false;
   };
 
   const clearQueuedTimer = (): void => {
@@ -846,12 +849,16 @@ export function createIosShellWarmer<M extends WarmManifest = WarmManifest>(
         delay = Math.max(delay, nextRetryAtMs - t);
       }
     }
+    // Preserve a queued resume/version_change forceFetch if a delayed boot-idle schedule lands after it.
+    const forceFetch = sOpts.forceFetch === true || (reason === 'idle' && warmTimer !== null && pendingForceFetch);
     clearWarmTimer();
+    pendingForceFetch = forceFetch;
     warmTimer = setTimer(() => {
       warmTimer = null;
+      pendingForceFetch = false;
       void runNow({
         ...(sOpts.manifest !== undefined ? { manifest: sOpts.manifest } : {}),
-        ...(sOpts.forceFetch !== undefined ? { forceFetch: sOpts.forceFetch } : {}),
+        ...(forceFetch ? { forceFetch: true } : sOpts.forceFetch !== undefined ? { forceFetch: sOpts.forceFetch } : {}),
         ...(sOpts.hintUiVersion !== undefined ? { hintUiVersion: sOpts.hintUiVersion } : {}),
         manual,
       });
@@ -1041,20 +1048,17 @@ export function applySafeInsets(
 }
 
 export interface DeepLinkPatch {
-  readonly view: 'chat' | 'tasks' | 'flywheel' | 'quota' | 'agents' | 'settings';
+  readonly view: string;
   readonly tab?: string;
   readonly channel?: string;
   readonly thread?: string;
 }
 
-/** Validates a native deep-link route into a Workbench param patch matching `parseWorkbenchParams`. */
+/** Validates a native deep-link route into a domain-free Workbench param patch (alias/fallback resolved by page registry). */
 export function resolveDeepLinkPatch(route: DeepLinkRoute): DeepLinkPatch | null {
   if (!route || typeof route.view !== 'string') return null;
-  const rawView = route.view.trim().toLowerCase();
-  if (!ROUTE_TOKEN_RE.test(rawView)) return null;
-  const isGuardrails = rawView === 'guardrails';
-  if (!isGuardrails && !VALID_VIEWS.has(rawView)) return null;
-  const view = (isGuardrails ? 'quota' : rawView) as DeepLinkPatch['view'];
+  const view = route.view.trim().toLowerCase();
+  if (!PAGE_ID_RE.test(view)) return null;
   let channel: string | undefined;
   if (route.channel !== undefined) {
     if (typeof route.channel !== 'string') return null;
@@ -1075,7 +1079,6 @@ export function resolveDeepLinkPatch(route: DeepLinkRoute): DeepLinkPatch | null
   }
   return Object.freeze({
     view,
-    ...(isGuardrails ? { tab: 'guardrails' } : {}),
     ...(channel !== undefined ? { channel } : {}),
     ...(thread !== undefined ? { thread } : {}),
   });
@@ -1125,6 +1128,8 @@ export interface NativePlatformBridgeOptions {
   readonly onDrainOutbox: () => void;
   readonly onResumeWarm: () => void;
   readonly onDeepLink: (patch: DeepLinkPatch) => void;
+  /** Invoked on `platform.lifecycle.onMemoryWarning`; defaults to `notifyOfflineCacheMemoryWarning()`. */
+  readonly onMemoryWarning?: () => void;
   readonly now?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => TimerHandle;
   readonly clearTimer?: (handle: TimerHandle) => void;
@@ -1254,6 +1259,16 @@ export function attachNativePlatformBridge(opts: NativePlatformBridgeOptions): N
       return;
     }
     opts.onDeepLink(patch);
+  }));
+
+  unsubs.push(platform.lifecycle.onMemoryWarning(() => {
+    if (disposed) return;
+    warmer.cancel();
+    if (opts.onMemoryWarning) {
+      opts.onMemoryWarning();
+    } else {
+      notifyOfflineCacheMemoryWarning();
+    }
   }));
 
   const markReady = (): void => {

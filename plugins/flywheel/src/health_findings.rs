@@ -1,0 +1,819 @@
+//! Unbound health finding triage (`POST /api/flywheel/health/findings`, `flywheel/health_findings`).
+//!
+//! Deterministically materializes a `flywheel_binding:<hash>` from one or more active
+//! `flywheel_health_snapshot:<suite_id>` violations and atomically applies the requested human
+//! triage transition (`accept | defer | reject`) with CAS concurrency control and [`ProofReceipt`].
+
+use std::collections::BTreeSet;
+
+use impromptu_store::{epoch_now_ms, Caller, CommitOp, Precondition, Store};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::FlywheelConfig;
+use crate::control::{DoorClass, ProofReceipt};
+use crate::health::{
+    ActiveViolationState, FLYWHEEL_HEALTH_SNAPSHOT_PREFIX, FLYWHEEL_HEALTH_SNAPSHOT_TAG,
+    FlywheelHealthSnapshot, HealthSeverity, HealthViolation,
+};
+use crate::triage::{
+    EVENT_TRACE_FLYWHEEL_TRIAGE, ExecutionPhase, FlywheelBinding, SourceItem, SourceItemKind,
+    TriageAction, TriageAuditEntry, TriageRpcError, TriageState, binding_node_id,
+    load_binding_node, serialize_triage_binding, verify_human_triage_caller,
+};
+
+pub const METHOD_FLYWHEEL_HEALTH_FINDINGS: &str = "flywheel/health_findings";
+const MAX_FINDING_FINGERPRINTS: usize = 256;
+const MAX_FINDING_FILE_SCOPES: usize = 32;
+const MAX_FINDINGS_IN_BODY: usize = 32;
+
+/// Request payload for `POST /api/flywheel/health/findings` (`specs/flywheel.md` §3.1).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct HealthFindingsTriageReq {
+    pub suite_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<String>,
+    pub fingerprints: Vec<String>,
+    pub action: TriageAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+    /// Optional authenticated human caller override (honored only for trusted store-host callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_envelope: bool,
+}
+
+/// Outcome of [`handle_health_findings_triage`].
+#[derive(Clone, Debug)]
+pub struct HealthFindingsTriageOutcome {
+    pub binding: FlywheelBinding,
+    pub created: bool,
+    pub changed: bool,
+    pub snapshot_id: String,
+    pub snapshot_version: u64,
+    pub receipt: ProofReceipt,
+}
+
+impl HealthFindingsTriageOutcome {
+    pub fn into_json(self, config: &FlywheelConfig) -> Value {
+        let now_ms = epoch_now_ms();
+        let item = serialize_triage_binding(&self.binding, config, now_ms);
+        json!({
+            "ok": true,
+            "created": self.created,
+            "changed": self.changed,
+            "binding_id": self.binding.binding_id,
+            "snapshot_id": self.snapshot_id,
+            "snapshot_version": self.snapshot_version,
+            "binding": self.binding,
+            "item": item,
+            "receipt": self.receipt,
+        })
+    }
+}
+
+fn severity_rank(s: HealthSeverity) -> (u8, i64) {
+    match s {
+        HealthSeverity::Error => (3, 1),
+        HealthSeverity::Warning => (2, 2),
+        HealthSeverity::Info => (1, 3),
+    }
+}
+
+fn hex_prefix(bytes: &[u8], byte_len: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(byte_len * 2);
+    for b in bytes.iter().take(byte_len) {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn resolve_human_actor(
+    caller: &Caller,
+    is_store_host: bool,
+    actor_override: Option<&str>,
+) -> Result<String, TriageRpcError> {
+    verify_human_triage_caller(caller, is_store_host, actor_override)
+}
+
+fn validate_executor(
+    config: &FlywheelConfig,
+    raw: Option<&str>,
+) -> Result<(Option<String>, bool), TriageRpcError> {
+    let Some(requested) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    if let Some(found) = config
+        .executors
+        .iter()
+        .find(|e| e.enabled && e.id.eq_ignore_ascii_case(requested))
+    {
+        let is_ext = found.effective_kind().eq_ignore_ascii_case("external");
+        return Ok((Some(found.id.clone()), is_ext));
+    }
+    if config.executors.is_empty() && requested.eq_ignore_ascii_case("impromptu") {
+        return Ok((Some("impromptu".to_string()), false));
+    }
+    Err(TriageRpcError::InvalidParams(format!(
+        "unknown or disabled executor '{requested}'"
+    )))
+}
+
+fn deterministic_findings_hash(suite_id: &str, gate_id: &str, fps: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"flywheel_health_findings:v1\0");
+    h.update(suite_id.as_bytes());
+    h.update(b"\0");
+    h.update(gate_id.as_bytes());
+    for fp in fps {
+        h.update(b"\0");
+        h.update(fp.as_bytes());
+    }
+    hex_prefix(&h.finalize(), 8)
+}
+
+fn build_findings_source_item(
+    config: &FlywheelConfig,
+    snap: &FlywheelHealthSnapshot,
+    snapshot_id: &str,
+    gate_id: &str,
+    matched: &[&ActiveViolationState],
+    sorted_fps: &[String],
+    now_ms: i64,
+) -> SourceItem {
+    let first = matched[0];
+    let count = matched.len();
+    let max_occ = matched.iter().map(|v| v.occurrence.max(1)).max().unwrap_or(1);
+    let max_sev = matched
+        .iter()
+        .map(|v| v.severity)
+        .max_by_key(|s| severity_rank(*s).0)
+        .unwrap_or(HealthSeverity::Warning);
+    let default_priority = severity_rank(max_sev).1;
+    let det_hash = deterministic_findings_hash(&snap.suite_id, gate_id, sorted_fps);
+    let source_name = format!("health:{}", snap.suite_id);
+    let source_item_id = format!("{}:finding:{det_hash}:occ-{max_occ}", snap.suite_id);
+    let dedup_key = format!("health:{}:finding:{det_hash}", snap.suite_id);
+
+    let mut unique_paths = BTreeSet::new();
+    for v in matched {
+        let p = v.path.trim();
+        if !p.is_empty() {
+            unique_paths.insert(p.to_string());
+        }
+    }
+    let file_scopes: Vec<String> = unique_paths
+        .iter()
+        .take(MAX_FINDING_FILE_SCOPES)
+        .cloned()
+        .collect();
+
+    let rule_label = if gate_id.is_empty() { "finding" } else { gate_id };
+    let title = if count == 1 {
+        let loc = match (first.path.trim().is_empty(), first.line) {
+            (false, Some(l)) => format!(" ({}:{l})", first.path.trim()),
+            (false, None) => format!(" ({})", first.path.trim()),
+            (true, _) => String::new(),
+        };
+        format!(
+            "[health:{}/{rule_label}] {}{loc}",
+            snap.suite_id,
+            first.summary.trim()
+        )
+    } else {
+        crate::triage_context::format_grouped_health_title(
+            &snap.suite_id,
+            rule_label,
+            count,
+            &unique_paths,
+            &first.summary,
+        )
+    };
+
+    let mut bullets = Vec::new();
+    for v in matched.iter().take(MAX_FINDINGS_IN_BODY) {
+        let loc = match (v.path.trim().is_empty(), v.line) {
+            (false, Some(l)) => format!(" `{}:{l}` —", v.path.trim()),
+            (false, None) => format!(" `{}` —", v.path.trim()),
+            (true, _) => String::new(),
+        };
+        bullets.push(format!("-{loc} {} (`{}`)", v.summary.trim(), v.fingerprint));
+    }
+    let body = format!(
+        "Suite: `{}` ({})\nGate: `{rule_label}`\nSeverity: `{}`\nFindings: `{count}` (occurrence #{max_occ})\n\n{}",
+        snap.suite_id,
+        snap.kind.as_str(),
+        max_sev.as_str(),
+        bullets.join("\n"),
+    );
+
+    let mut rev_h = Sha256::new();
+    rev_h.update(b"health_findings_rev:v1\0");
+    rev_h.update(source_item_id.as_bytes());
+    rev_h.update(b"\0");
+    rev_h.update(title.as_bytes());
+    rev_h.update(b"\0");
+    rev_h.update(body.as_bytes());
+    let rev_fp = format!("sha256:{}", hex_prefix(&rev_h.finalize(), 12));
+
+    let mut item = SourceItem {
+        source_name: source_name.clone(),
+        source_item_id,
+        dedup_key,
+        item_kind: SourceItemKind::Custom("health_finding".to_string()),
+        author: source_name,
+        trusted_author: true,
+        title,
+        body,
+        url: None,
+        labels: vec![
+            "health".to_string(),
+            format!("suite:{}", snap.suite_id),
+            format!("gate:{rule_label}"),
+            format!("severity:{}", max_sev.as_str()),
+        ],
+        file_scopes,
+        revision_fingerprint: rev_fp,
+        head_sha: snap.last_revision.clone(),
+        snapshot_id: Some(snapshot_id.to_string()),
+        priority: default_priority,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        metadata: json!({
+            "health_suite_id": snap.suite_id,
+            "health_kind": snap.kind.as_str(),
+            "gate_id": rule_label,
+            "rule_id": rule_label,
+            "finding_count": count,
+            "fingerprint": first.fingerprint,
+            "fingerprints": sorted_fps,
+            "occurrence": max_occ,
+            "severity": max_sev.as_str(),
+            "path": first.path,
+            "line": first.line,
+            "materialized_from_findings": true,
+        }),
+    };
+    let suite_cfg = config
+        .health
+        .suites
+        .iter()
+        .find(|s| s.id == snap.suite_id);
+    let owned_violations: Vec<HealthViolation> = matched
+        .iter()
+        .map(|v| HealthViolation {
+            fingerprint: v.fingerprint.clone(),
+            gate_id: v.gate_id.clone(),
+            severity: v.severity,
+            summary: v.summary.clone(),
+            path: v.path.clone(),
+            line: v.line,
+            detail: v.detail.clone(),
+        })
+        .collect();
+    let violation_refs: Vec<&HealthViolation> = owned_violations.iter().collect();
+    crate::triage_context::attach_source_item_context(
+        &mut item,
+        suite_cfg,
+        Some(&violation_refs),
+    );
+    item
+}
+
+fn is_live_nonterminal_binding(b: &FlywheelBinding) -> bool {
+    if b.metadata.get("health_resolved") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    if b.execution_phase.is_terminal() {
+        return false;
+    }
+    !matches!(b.triage_state, TriageState::Rejected { .. })
+}
+
+fn binding_covers_exact_fps(
+    snap: &FlywheelHealthSnapshot,
+    b: &FlywheelBinding,
+    req_fps: &BTreeSet<&str>,
+) -> bool {
+    let open_fps: BTreeSet<&str> = snap
+        .open_violations
+        .iter()
+        .map(|v| v.fingerprint.as_str())
+        .collect();
+    let mut covered: BTreeSet<&str> = snap
+        .open_violations
+        .iter()
+        .filter(|v| v.binding_id.as_deref().map(str::trim) == Some(b.binding_id.as_str()))
+        .map(|v| v.fingerprint.as_str())
+        .collect();
+    if let Some(arr) = b.metadata.get("fingerprints").and_then(Value::as_array) {
+        for fp in arr.iter().filter_map(Value::as_str) {
+            if open_fps.contains(fp) {
+                covered.insert(fp);
+            }
+        }
+    }
+    covered == *req_fps
+}
+
+/// Atomically materializes (or loads existing) `flywheel_binding:<hash>` for the requested active
+/// suite violation fingerprints and applies `accept | defer | reject`.
+pub fn handle_health_findings_triage(
+    store: &Store,
+    caller: &Caller,
+    is_store_host: bool,
+    config: &FlywheelConfig,
+    req: &HealthFindingsTriageReq,
+) -> Result<HealthFindingsTriageOutcome, TriageRpcError> {
+    let actor = resolve_human_actor(caller, is_store_host, req.caller_principal.as_deref())?;
+    let suite_id = req.suite_id.trim();
+    if suite_id.is_empty() {
+        return Err(TriageRpcError::InvalidParams(
+            "suite_id must be non-empty".to_string(),
+        ));
+    }
+    if !matches!(
+        req.action,
+        TriageAction::Accept | TriageAction::Defer | TriageAction::Reject
+    ) {
+        return Err(TriageRpcError::InvalidParams(
+            "health findings action must be 'accept', 'defer', or 'reject'".to_string(),
+        ));
+    }
+    let validated_priority = match req.priority {
+        Some(_) if req.action != TriageAction::Accept => {
+            return Err(TriageRpcError::InvalidParams(
+                "priority is only valid when action is 'accept'".to_string(),
+            ));
+        }
+        Some(p) if !(0..=4).contains(&p) => {
+            return Err(TriageRpcError::InvalidParams(format!(
+                "invalid priority {p}: must be an integer in 0..=4"
+            )));
+        }
+        other => other,
+    };
+    let now_ms = epoch_now_ms();
+    if let Some(until) = req.until_ms {
+        if req.action != TriageAction::Defer {
+            return Err(TriageRpcError::InvalidParams(
+                "until_ms is only valid when action is 'defer'".to_string(),
+            ));
+        }
+        if until <= now_ms {
+            return Err(TriageRpcError::InvalidParams(
+                "until_ms must be in the future".to_string(),
+            ));
+        }
+    }
+    let (requested_exec, exec_is_external) = if req.action == TriageAction::Accept {
+        validate_executor(config, req.executor.as_deref())?
+    } else if req.executor.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(TriageRpcError::InvalidParams(
+            "executor is only valid when action is 'accept'".to_string(),
+        ));
+    } else {
+        (None, false)
+    };
+
+    let mut fp_set = BTreeSet::new();
+    for raw_fp in &req.fingerprints {
+        let trimmed = raw_fp.trim();
+        if !trimmed.is_empty() {
+            fp_set.insert(trimmed.to_string());
+        }
+    }
+    if fp_set.is_empty() {
+        return Err(TriageRpcError::InvalidParams(
+            "fingerprints must contain at least one non-empty violation fingerprint".to_string(),
+        ));
+    }
+    if fp_set.len() > MAX_FINDING_FINGERPRINTS {
+        return Err(TriageRpcError::InvalidParams(format!(
+            "fingerprints exceeds maximum batch size ({MAX_FINDING_FINGERPRINTS})"
+        )));
+    }
+    let sorted_fps: Vec<String> = fp_set.iter().cloned().collect();
+
+    let snapshot_id = format!("{FLYWHEEL_HEALTH_SNAPSHOT_PREFIX}{suite_id}");
+    let snap_node = store
+        .node_get(&snapshot_id)
+        .map_err(TriageRpcError::Internal)?
+        .filter(|n| !n.deleted && n.tags.iter().any(|t| t == FLYWHEEL_HEALTH_SNAPSHOT_TAG))
+        .ok_or_else(|| {
+            TriageRpcError::NotFound(format!("health snapshot '{snapshot_id}' not found"))
+        })?;
+    if let Some(expected_ver) = req.expected_version {
+        if snap_node.version != expected_ver {
+            return Err(TriageRpcError::Conflict(format!(
+                "stale expected_version for '{snapshot_id}': expected {expected_ver}, current {}",
+                snap_node.version
+            )));
+        }
+    }
+    let mut snap: FlywheelHealthSnapshot = serde_json::from_value(snap_node.body.clone())
+        .map_err(|e| TriageRpcError::Internal(format!("decode '{snapshot_id}': {e}")))?;
+
+    let req_gate = req.gate_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut matched_indices = Vec::with_capacity(sorted_fps.len());
+    for fp in &sorted_fps {
+        let idx = snap
+            .open_violations
+            .iter()
+            .position(|v| {
+                v.fingerprint == *fp
+                    && req_gate.is_none_or(|g| v.gate_id.eq_ignore_ascii_case(g))
+            })
+            .ok_or_else(|| {
+                TriageRpcError::NotFound(format!(
+                    "open violation fingerprint '{fp}' not found in '{snapshot_id}'"
+                ))
+            })?;
+        matched_indices.push(idx);
+    }
+
+    let canonical_gate = {
+        let gates: BTreeSet<&str> = matched_indices
+            .iter()
+            .map(|&i| snap.open_violations[i].gate_id.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if gates.len() == 1 {
+            (*gates.iter().next().unwrap_or(&"")).to_string()
+        } else if gates.is_empty() {
+            req_gate.map(str::to_ascii_lowercase).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+
+    // Guard overlapping / strict-subset mutations against existing live non-terminal bindings,
+    // and reuse an existing binding only when all requested violations share it exclusively.
+    let req_fp_set: BTreeSet<&str> = sorted_fps.iter().map(String::as_str).collect();
+    let distinct_bids: BTreeSet<&str> = matched_indices
+        .iter()
+        .filter_map(|&i| snap.open_violations[i].binding_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let all_share_single_bid = distinct_bids.len() == 1
+        && matched_indices.iter().all(|&i| {
+            snap.open_violations[i]
+                .binding_id
+                .as_deref()
+                .map(str::trim)
+                == distinct_bids.iter().next().copied()
+        });
+    let mut shared_existing: Option<(impromptu_store::Node, FlywheelBinding)> = None;
+    for bid in &distinct_bids {
+        let Some((bnode, b)) = load_binding_node(store, bid).map_err(TriageRpcError::Internal)?
+        else {
+            continue;
+        };
+        let exact_cover = all_share_single_bid && binding_covers_exact_fps(&snap, &b, &req_fp_set);
+        if exact_cover {
+            shared_existing = Some((bnode, b));
+        } else if is_live_nonterminal_binding(&b) {
+            return Err(TriageRpcError::Conflict(format!(
+                "requested fingerprints partially overlap live binding '{}' (state '{}'); triage '{}' directly or pass its exact fingerprint set",
+                b.binding_id,
+                b.triage_state.status_str(),
+                b.binding_id
+            )));
+        }
+    }
+
+    let matched_refs: Vec<&ActiveViolationState> = matched_indices
+        .iter()
+        .map(|&i| &snap.open_violations[i])
+        .collect();
+    let item = build_findings_source_item(
+        config,
+        &snap,
+        &snapshot_id,
+        &canonical_gate,
+        &matched_refs,
+        &sorted_fps,
+        now_ms,
+    );
+    let deterministic_bid = binding_node_id(&item.source_name, &item.source_item_id);
+    let existing = match shared_existing {
+        Some(pair) => Some(pair),
+        None => load_binding_node(store, &deterministic_bid).map_err(TriageRpcError::Internal)?,
+    };
+
+    let (mut binding, existing_ver, created) = match existing {
+        Some((bnode, b)) => {
+            let is_auto_resolved =
+                b.metadata.get("health_resolved") == Some(&Value::Bool(true));
+            if b.execution_phase == ExecutionPhase::Landed && !is_auto_resolved {
+                return Err(TriageRpcError::Conflict(format!(
+                    "binding '{}' has already landed",
+                    b.binding_id
+                )));
+            }
+            (b, Some(bnode.version), false)
+        }
+        None => {
+            let b = FlywheelBinding::from_source_item(
+                &item,
+                TriageState::Pending {
+                    re_triage_reason: None,
+                    prior_revision: None,
+                },
+                None,
+                now_ms,
+            );
+            (b, None, true)
+        }
+    };
+
+    let all_linked_to_binding = matched_indices.iter().all(|&i| {
+        snap.open_violations[i].binding_id.as_deref() == Some(binding.binding_id.as_str())
+    });
+    if !created
+        && all_linked_to_binding
+        && req.action == TriageAction::Accept
+        && binding
+            .triage_state
+            .is_accepted_for(&binding.revision_fingerprint)
+        && validated_priority.is_none_or(|p| binding.priority == p)
+        && requested_exec.as_deref().is_none_or(|e| {
+            binding
+                .executor_name
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(e))
+        })
+    {
+        let door = if exec_is_external {
+            DoorClass::OneWay
+        } else {
+            DoorClass::TwoWay
+        };
+        let store_seq = store.head_seq().unwrap_or(0);
+        let op_id = req
+            .client_op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("findings-{store_seq}"));
+        return Ok(HealthFindingsTriageOutcome {
+            binding,
+            created: false,
+            changed: false,
+            snapshot_id,
+            snapshot_version: snap_node.version,
+            receipt: ProofReceipt {
+                op_id,
+                store_seq,
+                door,
+                actor,
+                touched_ids: Vec::new(),
+                undo: None,
+            },
+        });
+    }
+
+    let audit_note = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            req.reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+
+    let action_name = match req.action {
+        TriageAction::Accept => {
+            if let Some(exec_id) = requested_exec {
+                if binding.execution_id.is_none() {
+                    binding.executor_name = Some(exec_id);
+                }
+            }
+            if let Some(prio) = validated_priority {
+                binding.priority = prio;
+                if let Some(meta) = binding.metadata.as_object_mut() {
+                    meta.insert("priority".into(), json!(prio));
+                }
+            }
+            if binding.execution_phase == ExecutionPhase::Cancelled {
+                binding.execution_phase = ExecutionPhase::AwaitingTriage;
+                binding.last_reported_phase = None;
+                binding.execution_id = None;
+            }
+            binding.triage_state = TriageState::Accepted {
+                accepted_by: actor.clone(),
+                accepted_at: now_ms,
+                accepted_revision: binding.revision_fingerprint.clone(),
+            };
+            "accept"
+        }
+        TriageAction::Defer => {
+            binding.triage_state = TriageState::Deferred {
+                deferred_by: actor.clone(),
+                deferred_at: now_ms,
+                until_ms: req.until_ms,
+                reason: req.reason.clone(),
+                deferred_revision: Some(binding.revision_fingerprint.clone()),
+            };
+            "defer"
+        }
+        TriageAction::Reject => {
+            binding.triage_state = TriageState::Rejected {
+                rejected_by: actor.clone(),
+                rejected_at: now_ms,
+                rejected_revision: binding.revision_fingerprint.clone(),
+                reason: req.reason.clone(),
+            };
+            if !binding.execution_phase.is_terminal() {
+                binding.execution_phase = ExecutionPhase::Cancelled;
+            }
+            "reject"
+        }
+        TriageAction::Reopen | TriageAction::List => unreachable!(),
+    };
+
+    let door = match req.action {
+        TriageAction::Accept if exec_is_external => DoorClass::OneWay,
+        TriageAction::Reject
+            if binding.execution_id.is_some()
+                && exec_is_external =>
+        {
+            DoorClass::OneWay
+        }
+        _ => DoorClass::TwoWay,
+    };
+
+    binding.triage_audit.push(TriageAuditEntry {
+        action: action_name.to_string(),
+        actor: actor.clone(),
+        at_ms: now_ms,
+        revision: binding.revision_fingerprint.clone(),
+        executor: binding.executor_name.clone(),
+        note: audit_note.clone(),
+        until_ms: req.until_ms,
+    });
+    binding.updated_at_ms = now_ms;
+
+    let mut snap_changed = false;
+    for &idx in &matched_indices {
+        if snap.open_violations[idx].binding_id.as_deref() != Some(binding.binding_id.as_str()) {
+            snap.open_violations[idx].binding_id = Some(binding.binding_id.clone());
+            snap_changed = true;
+        }
+    }
+
+    let mut preconds = vec![Precondition::NodeVersion {
+        id: snapshot_id.clone(),
+        expected: snap_node.version,
+    }];
+    preconds.push(Precondition::NodeVersion {
+        id: binding.binding_id.clone(),
+        expected: existing_ver.unwrap_or(0),
+    });
+
+    let commit_caller = if is_store_host {
+        Caller::from_external(&actor)
+            .map_err(|e| TriageRpcError::InvalidParams(format!("invalid actor '{actor}': {e}")))?
+    } else {
+        caller.clone()
+    };
+    let binding_body = serde_json::to_value(&binding)
+        .map_err(|e| TriageRpcError::Internal(format!("serialize binding: {e}")))?;
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(binding.binding_id.clone()),
+        tags: binding.node_tags(),
+        owner: commit_caller.principal.clone(),
+        body: binding_body,
+    }];
+    let mut touched_ids = vec![binding.binding_id.clone()];
+    if snap_changed {
+        let snap_body = serde_json::to_value(&snap)
+            .map_err(|e| TriageRpcError::Internal(format!("serialize '{snapshot_id}': {e}")))?;
+        ops.push(CommitOp::PutNode {
+            id: Some(snapshot_id.clone()),
+            tags: snap_node.tags.clone(),
+            owner: snap_node.owner.clone(),
+            body: snap_body,
+        });
+        touched_ids.push(snapshot_id.clone());
+    }
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_TRACE_FLYWHEEL_TRIAGE.to_string(),
+        actor: actor.clone(),
+        target: binding.binding_id.clone(),
+        payload: json!({
+            "action": action_name,
+            "door": door.as_str(),
+            "actor": actor,
+            "source_name": binding.source_name,
+            "source_item_id": binding.source_item_id,
+            "suite_id": suite_id,
+            "gate_id": canonical_gate,
+            "fingerprints": sorted_fps,
+            "created": created,
+            "executor": binding.executor_name,
+            "priority": binding.priority,
+            "until_ms": req.until_ms,
+            "reason": req.reason,
+            "note": req.note,
+            "op_id": req.client_op_id,
+        }),
+    });
+
+    let committed = store
+        .commit_as(&commit_caller, &preconds, &ops)
+        .map_err(|e| match e {
+            impromptu_store::CommitError::PreconditionFailed(msg) => TriageRpcError::Conflict(msg),
+            impromptu_store::CommitError::PermissionDenied(msg) => {
+                TriageRpcError::PermissionDenied(msg)
+            }
+            other => TriageRpcError::Internal(other.to_string()),
+        })?;
+    let next_snap_ver = if snap_changed {
+        snap_node.version + 1
+    } else {
+        snap_node.version
+    };
+    let op_id = req
+        .client_op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("findings-{}", committed.head_seq));
+    let undo = (door == DoorClass::TwoWay).then(|| crate::control::UndoHint {
+        action: "reopen".to_string(),
+        label: "Undo triage".to_string(),
+        endpoint: format!("/api/flywheel/triage/{}", binding.binding_id),
+        payload: json!({
+            "action": "reopen",
+            "expected_revision": binding.revision_fingerprint,
+        }),
+    });
+    let receipt = ProofReceipt {
+        op_id,
+        store_seq: committed.head_seq,
+        door,
+        actor,
+        touched_ids,
+        undo,
+    };
+    Ok(HealthFindingsTriageOutcome {
+        binding,
+        created,
+        changed: true,
+        snapshot_id,
+        snapshot_version: next_snap_ver,
+        receipt,
+    })
+}
+
+/// Structured `409 Conflict` JSON body when `expected_version` on a suite snapshot is stale.
+pub fn build_health_findings_conflict_payload(
+    store: &Store,
+    suite_id: &str,
+    expected_version: Option<u64>,
+    message: &str,
+) -> Value {
+    let snapshot_id = format!("{FLYWHEEL_HEALTH_SNAPSHOT_PREFIX}{}", suite_id.trim());
+    let latest = store
+        .node_get(&snapshot_id)
+        .ok()
+        .flatten()
+        .filter(|n| !n.deleted);
+    let current_version = latest.as_ref().map(|n| n.version);
+    json!({
+        "ok": false,
+        "code": "version_conflict",
+        "error": message,
+        "suite_id": suite_id.trim(),
+        "snapshot_id": snapshot_id,
+        "expected_version": expected_version,
+        "current_version": current_version,
+    })
+}

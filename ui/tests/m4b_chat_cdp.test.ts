@@ -3293,4 +3293,248 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.match(String(res['outsideAll']), /Workbench Header[\s\S]*Only message[\s\S]*Workbench Footer/);
     assert.equal(res['leaked'], 0);
   });
+
+  it('task-6764: <imp-feed> + <imp-scroll> scroll ticks avoid sync measure/mutation FSL, row reparenting & RO loops', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    await cdp.send('Performance.enable');
+    const getLayouts = async (): Promise<{ layouts: number; layoutMs: number; recalcMs: number }> => {
+      const res = await cdp!.send('Performance.getMetrics') as { metrics: Array<{ name: string; value: number }> };
+      const map = new Map(res.metrics.map((m) => [m.name, m.value]));
+      return {
+        layouts: map.get('LayoutCount') ?? 0,
+        layoutMs: (map.get('LayoutDuration') ?? 0) * 1000,
+        recalcMs: (map.get('RecalcStyleDuration') ?? 0) * 1000,
+      };
+    };
+
+    await cdp.eval(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const frames = async (n = 3) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
+      window.__t6764Base = window.__leakSnapshot();
+      const outer = document.createElement('imp-scroll');
+      outer.style.cssText = 'inline-size:640px;block-size:480px;';
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'inline-size:100%;block-size:480px;';
+      feed.hasMore = true;
+      feed.onLoadOlder = async () => {};
+      const heights = [48, 84, 132, 60, 176, 96, 52, 148];
+      feed.renderItem = (it) => {
+        const el = document.createElement('article');
+        el.style.cssText = 'box-sizing:border-box;block-size:' + it.h + 'px;padding:8px 12px;';
+        el.textContent = it.text;
+        return el;
+      };
+      feed.items = Array.from({ length: 400 }, (_, i) => ({
+        id: 'r-' + i,
+        h: heights[i % heights.length],
+        text: 'Row #' + i,
+      }));
+      outer.appendChild(feed);
+      stage.appendChild(outer);
+      await frames(3);
+      window.__t6764 = { outer, feed, sc: feed.scrollerElement };
+    })()`);
+
+    const before = await getLayouts();
+    const res = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const { outer, feed, sc } = window.__t6764;
+      const log = feed.querySelector('[data-part="log"]');
+      const frames = async (n = 2) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
+      const roErrs = [];
+      const onErr = (e) => { if (String(e.message || '').includes('ResizeObserver')) roErrs.push(e.message); };
+      window.addEventListener('error', onErr);
+
+      let inScroll = false, inMoFlush = false;
+      let gbrInScroll = 0, shInMo = 0, shAfterWriteInScroll = 0, wroteInScroll = false, reparents = 0;
+      const origGbr = Element.prototype.getBoundingClientRect;
+      const shDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight');
+      const chDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'clientHeight');
+      const ohDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+      const origInsert = log.insertBefore.bind(log);
+      const origSetAttr = Element.prototype.setAttribute;
+
+      Element.prototype.getBoundingClientRect = function (...a) {
+        if (inScroll) gbrInScroll++;
+        return origGbr.apply(this, a);
+      };
+      Object.defineProperty(Element.prototype, 'scrollHeight', {
+        configurable: true,
+        get() {
+          if (inMoFlush && (this === sc || this === outer)) shInMo++;
+          if (inScroll && wroteInScroll && this === sc) shAfterWriteInScroll++;
+          return shDesc.get.call(this);
+        },
+      });
+      let chAfterWriteInScroll = 0, ohAfterWriteInScroll = 0;
+      Object.defineProperty(Element.prototype, 'clientHeight', {
+        configurable: true,
+        get() {
+          if (inScroll && wroteInScroll && this === sc) chAfterWriteInScroll++;
+          return chDesc.get.call(this);
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+        configurable: true,
+        get() {
+          if (inScroll && wroteInScroll) ohAfterWriteInScroll++;
+          return ohDesc.get.call(this);
+        },
+      });
+      Element.prototype.setAttribute = function (k, v) {
+        if (inScroll && (this === feed || this === sc) && (k === 'pin' || k === 'data-pinned' || k === 'data-load-state')) {
+          wroteInScroll = true;
+        }
+        return origSetAttr.call(this, k, v);
+      };
+      log.insertBefore = function (node, ref) {
+        if (inScroll && node.parentNode === log) reparents++;
+        if (inScroll) wroteInScroll = true;
+        return origInsert(node, ref);
+      };
+
+      const loafs = [];
+      let po = null;
+      if (typeof PerformanceObserver === 'function' && PerformanceObserver.supportedEntryTypes?.includes('long-animation-frame')) {
+        po = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) {
+            const fsl = (e.scripts || []).reduce((s, x) => s + (x.forcedStyleAndLayoutDuration || 0), 0);
+            loafs.push({ dur: e.duration, fsl });
+          }
+        });
+        po.observe({ type: 'long-animation-frame', buffered: false });
+      }
+
+      const tickMs = [];
+      try {
+        // 1. Scroll upward across 15 animation frames (first tick unpins from bottom with has-more chrome visible).
+        const startTop = sc.scrollTop;
+        for (let i = 1; i <= 15; i++) {
+          sc.scrollTop = Math.max(400, sc.scrollTop - 220);
+          wroteInScroll = false;
+          const t0 = performance.now();
+          inScroll = true;
+          sc.dispatchEvent(new Event('scroll'));
+          inScroll = false;
+          tickMs.push(performance.now() - t0);
+          // Flush MutationObserver microtasks queued by _renderWindow and count unpinned scrollHeight reads.
+          inMoFlush = true;
+          await Promise.resolve();
+          await Promise.resolve();
+          inMoFlush = false;
+          await frames(1);
+        }
+        const unpinnedOk = !feed.pinned.value && sc.pin === 'none' && sc.scrollTop < startTop;
+
+        // 2. Verify upward-scroll anchor stability when mounting unmeasured variable-height rows above viewport.
+        await frames(2);
+        const scTop = sc.getBoundingClientRect().top;
+        const vis = [...feed.querySelectorAll('[data-part="item"]')]
+          .find((el) => el.getBoundingClientRect().top >= scTop + 10);
+        const anchorKey = vis?.dataset.key;
+        const anchorRelBefore = vis ? vis.getBoundingClientRect().top - scTop : 0;
+        const stepUp = 180;
+        sc.scrollTop = sc.scrollTop - stepUp;
+        wroteInScroll = false;
+        inScroll = true;
+        sc.dispatchEvent(new Event('scroll'));
+        inScroll = false;
+        await frames(2);
+        const anchorAfter = anchorKey ? feed.querySelector('[data-key="' + anchorKey + '"]') : null;
+        const anchorDrift = anchorAfter
+          ? Math.abs((anchorAfter.getBoundingClientRect().top - sc.getBoundingClientRect().top) - (anchorRelBefore + stepUp))
+          : 9999;
+
+        // 3. Scroll downward across 15 animation frames (must NOT reparent already-mounted rows).
+        for (let i = 1; i <= 15; i++) {
+          sc.scrollTop = Math.min(sc.scrollHeight - sc.clientHeight - 200, sc.scrollTop + 200);
+          wroteInScroll = false;
+          const t0 = performance.now();
+          inScroll = true;
+          sc.dispatchEvent(new Event('scroll'));
+          inScroll = false;
+          tickMs.push(performance.now() - t0);
+          inMoFlush = true;
+          await Promise.resolve();
+          await Promise.resolve();
+          inMoFlush = false;
+          await frames(1);
+        }
+
+        // 4. Same-window micro-scroll performs 0 writes / 0 reads after write.
+        let sameWinInserts = 0;
+        const prevIns = log.insertBefore;
+        log.insertBefore = function (n, r) { sameWinInserts++; return prevIns(n, r); };
+        sc.scrollTop = sc.scrollTop + 3;
+        wroteInScroll = false;
+        inScroll = true;
+        sc.dispatchEvent(new Event('scroll'));
+        inScroll = false;
+        const sameWinWrote = wroteInScroll;
+        log.insertBefore = prevIns;
+
+        // 5. Scroll back to bottom re-pins cleanly and preserves native overscroll-behavior: contain.
+        sc.scrollTop = sc.scrollHeight - sc.clientHeight;
+        sc.dispatchEvent(new Event('scroll'));
+        await frames(3);
+        const repinnedOk = feed.pinned.value && sc.pin === 'bottom' && Math.abs(sc.scrollHeight - sc.clientHeight - sc.scrollTop) <= 2;
+        const overscroll = getComputedStyle(sc).overscrollBehaviorY;
+        const outerOverscroll = getComputedStyle(outer).overscrollBehaviorY;
+
+        tickMs.sort((a, b) => a - b);
+        const p95Ms = tickMs[Math.min(tickMs.length - 1, Math.floor(tickMs.length * 0.95))];
+        const maxLoafFsl = loafs.reduce((m, x) => Math.max(m, x.fsl), 0);
+        return {
+          gbrInScroll, shInMo, shAfterWriteInScroll, chAfterWriteInScroll, ohAfterWriteInScroll,
+          reparents, sameWinInserts, sameWinWrote, unpinnedOk, anchorDrift, repinnedOk,
+          overscroll, outerOverscroll, p95Ms, maxLoafFsl, roErrs,
+        };
+      } finally {
+        po?.disconnect();
+        Element.prototype.getBoundingClientRect = origGbr;
+        Object.defineProperty(Element.prototype, 'scrollHeight', shDesc);
+        Object.defineProperty(Element.prototype, 'clientHeight', chDesc);
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', ohDesc);
+        Element.prototype.setAttribute = origSetAttr;
+        delete log.insertBefore;
+        window.removeEventListener('error', onErr);
+      }
+    })()`);
+    const after = await getLayouts();
+
+    const leak = await cdp.eval<Record<string, number>>(`(async () => {
+      document.getElementById('stage').replaceChildren();
+      delete window.__t6764;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const end = window.__leakSnapshot(), base = window.__t6764Base;
+      delete window.__t6764Base;
+      return { listeners: end.listeners - base.listeners, roTargets: end.roTargets - base.roTargets, rafs: end.rafs - base.rafs };
+    })()`);
+
+    t.diagnostic(
+      `scroll FSL: gbrInScroll=${res['gbrInScroll']} shInMo=${res['shInMo']} ` +
+      `afterWrite(sh=${res['shAfterWriteInScroll']},ch=${res['chAfterWriteInScroll']},oh=${res['ohAfterWriteInScroll']}) ` +
+      `reparents=${res['reparents']} anchorDrift=${Number(res['anchorDrift']).toFixed(2)}px ` +
+      `p95=${Number(res['p95Ms']).toFixed(2)}ms maxLoafFsl=${Number(res['maxLoafFsl']).toFixed(1)}ms ` +
+      `deltaLayouts=${after.layouts - before.layouts} layoutMs=${(after.layoutMs - before.layoutMs).toFixed(1)}`,
+    );
+
+    assert.equal(res['gbrInScroll'], 0, 'scroll ticks must not call getBoundingClientRect() synchronously');
+    assert.equal(res['shInMo'], 0, 'unpinned <imp-scroll> _onMutate must not read scrollHeight');
+    assert.equal(res['shAfterWriteInScroll'], 0, 'no scrollHeight read after write in unpinned scroll tick');
+    assert.equal(res['chAfterWriteInScroll'], 0, 'no clientHeight read after write in unpinned scroll tick');
+    assert.equal(res['ohAfterWriteInScroll'], 0, 'no offsetHeight (_lead) read after write in scroll tick');
+    assert.equal(res['reparents'], 0, 'scrolling down must not reparent already-mounted feed rows');
+    assert.equal(res['sameWinInserts'], 0, 'same-window micro-scroll skips _renderWindow');
+    assert.equal(res['sameWinWrote'], false, 'same-window micro-scroll performs 0 DOM/attr writes');
+    assert.equal(res['unpinnedOk'], true);
+    assert.ok((res['anchorDrift'] as number) <= 1.5, `upward scroll anchor drift ${res['anchorDrift']}px > 1.5px`);
+    assert.equal(res['repinnedOk'], true);
+    assert.equal(res['overscroll'], 'contain');
+    assert.equal(res['outerOverscroll'], 'contain');
+    assert.ok((res['p95Ms'] as number) <= 16.6, `scroll tick p95 ${res['p95Ms']}ms > 16.6ms`);
+    assert.ok((res['maxLoafFsl'] as number) <= 50, `max LoAF FSL ${res['maxLoafFsl']}ms > 50ms`);
+    assert.deepEqual(res['roErrs'], [], 'zero ResizeObserver loop errors');
+    assert.deepEqual(leak, { listeners: 0, roTargets: 0, rafs: 0 });
+  });
 });

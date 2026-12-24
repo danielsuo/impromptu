@@ -11,6 +11,7 @@
       padding-block: var(--imp-space-2);
       padding-inline: var(--imp-space-3);
       border-radius: var(--imp-radius-md);
+      contain: layout style;
       color: var(--imp-fg);
       font-family: var(--imp-font-sans);
     }
@@ -169,7 +170,11 @@
       block-size: 6px;
       border-radius: var(--imp-radius-full);
       background-color: currentColor;
-      animation: imp-message-pulse 1100ms var(--imp-ease-standard) infinite alternate;
+      animation: imp-message-pulse 1100ms var(--imp-ease-standard) 3 alternate;
+    }
+
+    :scope[data-busy='true'] .imp-message-pulse {
+      animation-iteration-count: infinite;
     }
 
     /* Zero-reparent default slot + sanitized <imp-markdown> body column. */

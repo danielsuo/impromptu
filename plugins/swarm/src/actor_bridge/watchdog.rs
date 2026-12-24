@@ -422,9 +422,9 @@ impl ActorBridge {
         let bare_log = bare.to_string();
         let bare_for_route = bare.to_string();
         let res = tokio::task::spawn_blocking(move || {
-            let target = if crate::goal_pm::is_lead_target_sync(&st, &fallback_target) {
+            let target = if crate::task_shepherd::is_lead_target_sync(&st, &fallback_target) {
                 let actor = actor_get(&st, &bare_for_route).ok().flatten();
-                crate::goal_pm::resolve_active_pm_for_actor_sync(
+                crate::task_shepherd::resolve_active_pm_for_actor_sync(
                     &st,
                     &bare_for_route,
                     actor.as_ref(),
@@ -2355,7 +2355,7 @@ impl SwarmCapacityWatchdog {
             NudgeKind::Checkpoint => format!("agent:{assignee}"),
             NudgeKind::Escalate => self.cfg.escalation_target.clone(),
         };
-        let target = crate::goal_pm::resolve_active_pm_for_node_sync(store, &node.id, true)
+        let target = crate::task_shepherd::resolve_active_pm_for_node_sync(store, &node.id, true)
             .ok()
             .flatten()
             .map(|s| s.pm_id)

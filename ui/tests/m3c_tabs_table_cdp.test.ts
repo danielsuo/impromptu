@@ -1378,4 +1378,121 @@ describe('M3-C Flagship Exemplars <imp-tabs> & <imp-table> (real headless Chrome
     assert.equal(leaks.anims, 0, 'leaked WAAPI animations');
     assert.equal(leaks.drivables, 0, 'leaked drivable registrations');
   });
+
+  it('<imp-tabs>: defers sync FSL on mount & while hidden, skips idle getAnimations(), and aligns on RAF/reveal (task-6760)', async () => {
+    const res = await cdp!.evalJson<{
+      mountVis: { rect: number; anim: number; style: number };
+      initTabIdx: number[];
+      afterRafAnim: number;
+      visDelta: number;
+      visHidden: boolean;
+      afterArrowVal: string;
+      afterArrowFocus: string;
+      hiddenCalls: { rect: number; anim: number; style: number };
+      revealHidden: boolean;
+      revealDelta: number;
+      unmountRafs: number;
+      unmountObservers: number;
+    }>(sid, `
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const origRect = Element.prototype.getBoundingClientRect;
+      const origAnim = Element.prototype.getAnimations;
+      const origStyle = window.getComputedStyle;
+      let counts = { rect: 0, anim: 0, style: 0 };
+      let spy = false;
+      Element.prototype.getBoundingClientRect = function (...a) { if (spy) counts.rect++; return origRect.apply(this, a); };
+      Element.prototype.getAnimations = function (...a) { if (spy) counts.anim++; return origAnim.apply(this, a); };
+      window.getComputedStyle = function (...a) { if (spy) counts.style++; return origStyle.apply(this, a); };
+      const twoRaf = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      try {
+        // 1. Visible mount: zero synchronous layout/style/WAAPI reads; exact initial tabIndex.
+        const tabs = document.createElement('imp-tabs');
+        tabs.variant = 'line';
+        tabs.tabs = [
+          { id: 'a', label: '5m' },
+          { id: 'b', label: '1h', disabled: true },
+          { id: 'c', label: '6h' },
+        ];
+        tabs.value = 'a';
+        counts = { rect: 0, anim: 0, style: 0 };
+        spy = true;
+        stage.append(tabs);
+        const mountVis = { ...counts };
+        const initTabIdx = [...tabs.querySelectorAll('[role="tab"]')].map((b) => Number(b.getAttribute('tabindex')));
+        await twoRaf();
+        const afterRafAnim = counts.anim;
+        spy = false;
+        const ind = tabs.querySelector('[data-part="indicator"]');
+        const ir = ind.getBoundingClientRect();
+        const ar = tabs.querySelector('[data-tab-id="a"]').parentElement.querySelector('[data-part="anchor"]').getBoundingClientRect();
+        const visDelta = Math.max(Math.abs(ir.left - ar.left), Math.abs(ir.width - ar.width));
+        const visHidden = Boolean(ind.hidden);
+
+        // First focus + ArrowRight lazily attaches roving focus and skips disabled tab 'b' -> 'c'.
+        const tabA = tabs.querySelector('[data-tab-id="a"]');
+        tabA.focus();
+        tabA.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        const afterArrowVal = tabs.value;
+        const afterArrowFocus = document.activeElement?.dataset?.tabId ?? '';
+        tabs.remove();
+
+        // 2. Hidden mount + value/dir changes: zero FSL even across 2xRAF (ResizeObserver 0x0).
+        const wrap = document.createElement('div');
+        wrap.hidden = true;
+        stage.append(wrap);
+        const htabs = document.createElement('imp-tabs');
+        htabs.variant = 'line';
+        htabs.tabs = [{ id: 'a', label: 'Alpha' }, { id: 'b', label: 'Beta Long' }, { id: 'c', label: 'Gamma' }];
+        htabs.value = 'a';
+        counts = { rect: 0, anim: 0, style: 0 };
+        spy = true;
+        wrap.append(htabs);
+        htabs.value = 'b';
+        htabs.setAttribute('dir', 'rtl');
+        htabs.removeAttribute('dir');
+        await twoRaf();
+        const hiddenCalls = { ...counts };
+        spy = false;
+
+        // Reveal: ResizeObserver places indicator flush over active tab 'b'.
+        wrap.hidden = false;
+        await twoRaf();
+        const hind = htabs.querySelector('[data-part="indicator"]');
+        const hir = hind.getBoundingClientRect();
+        const har = htabs.querySelector('[data-tab-id="b"]').parentElement.querySelector('[data-part="anchor"]').getBoundingClientRect();
+        const revealHidden = Boolean(hind.hidden);
+        const revealDelta = Math.max(Math.abs(hir.left - har.left), Math.abs(hir.width - har.width));
+        wrap.remove();
+
+        // 3. Mount + immediate unmount cancels pending indicator rAF and disconnects observers.
+        const qtabs = document.createElement('imp-tabs');
+        qtabs.tabs = [{ id: 'x', label: 'X' }];
+        qtabs.value = 'x';
+        stage.append(qtabs);
+        qtabs.remove();
+        return {
+          mountVis, initTabIdx, afterRafAnim, visDelta, visHidden,
+          afterArrowVal, afterArrowFocus, hiddenCalls, revealHidden, revealDelta,
+          unmountRafs: window.__AUDIT.rafs(), unmountObservers: window.__AUDIT.observers(),
+        };
+      } finally {
+        Element.prototype.getBoundingClientRect = origRect;
+        Element.prototype.getAnimations = origAnim;
+        window.getComputedStyle = origStyle;
+      }
+    `);
+    assert.deepEqual(res.mountVis, { rect: 0, anim: 0, style: 0 }, 'visible <imp-tabs> mount must cause zero sync FSL');
+    assert.deepEqual(res.initTabIdx, [0, -1, -1], 'initial roving tabindex set before first focus');
+    assert.equal(res.afterRafAnim, 0, 'initial indicator placement must not call getAnimations() without an active glide');
+    assert.equal(res.visHidden, false);
+    assert.ok(res.visDelta <= 1, `visible indicator delta ${res.visDelta}px > 1px`);
+    assert.equal(res.afterArrowVal, 'c');
+    assert.equal(res.afterArrowFocus, 'c');
+    assert.deepEqual(res.hiddenCalls, { rect: 0, anim: 0, style: 0 }, 'hidden <imp-tabs> must cause zero FSL');
+    assert.equal(res.revealHidden, false);
+    assert.ok(res.revealDelta <= 1, `revealed indicator delta ${res.revealDelta}px > 1px`);
+    assert.equal(res.unmountRafs, 0, 'unmount before rAF must cancel pending indicator rAF');
+    assert.equal(res.unmountObservers, 0, 'unmount must disconnect ResizeObserver');
+  });
 });

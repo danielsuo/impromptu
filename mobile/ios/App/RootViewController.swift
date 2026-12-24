@@ -8,20 +8,35 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate {
     private let configuration: AppConfiguration
     private let coordinator: PairingCoordinator
+    private let uiBundleChannelConfig: UIBundleChannelConfig
+    private let uiBundleManager: UIBundleManager
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
     private let escapeButton = UIButton(type: .system)
     private lazy var ssoController = SSOAuthController(presenter: self)
     private var instanceManager: InstanceViewManager!
+    private var demoController: EmbeddedDemoController!
     private var zoneAWebView: WKWebView!
     private var zoneAReady = false
     private var pendingZoneAEvents: [ZoneANativeEvent] = []
     private var pendingIncomingURLs: [URL] = []
+    private struct ActiveOpen {
+        let token: UInt64
+        let pairingId: String
+        let generation: UInt64?
+        let probeTask: Task<OptimisticOpenOutcome, Error>?
+    }
+
     private var keyboardHeight: CGFloat = 0
     private var backgroundedAtUptime: TimeInterval?
+    private var lastMemoryWarningUptime: TimeInterval?
+    private var currentOpenToken: UInt64 = 0
+    private var activeOpen: ActiveOpen?
+    private var lastAutoUIBundleCheckUptime: TimeInterval?
+    private var uiBundleChecksInFlight = 0
 
     init(configuration: AppConfiguration) {
         self.configuration = configuration
@@ -37,11 +52,31 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             registryStore: registryStore,
             partitionManager: partitionManager
         )
+        let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("impromptu-support", isDirectory: true)
+        let bundledUIBundleURL = Bundle.main.resourceURL?
+            .appendingPathComponent(ImpromptuConstants.bundledUIBundleDirectory, isDirectory: true)
+        let channelConfig = UIBundleManager.resolveChannelConfig(infoDictionary: Bundle.main.infoDictionary)
+        self.uiBundleChannelConfig = channelConfig
+        self.uiBundleManager = UIBundleManager(
+            appSupportURL: appSupportURL,
+            bundledURL: bundledUIBundleURL,
+            appVersion: configuration.appVersion,
+            requiredPublicKeyHex: channelConfig.requiredPublicKeyHex,
+            defaultManifestURL: channelConfig.defaultManifestURL
+        )
         super.init(nibName: nil, bundle: nil)
         let manager = InstanceViewManager(coordinator: coordinator, hostContainer: zoneBContainer)
         manager.delegate = self
         self.instanceManager = manager
         partitionManager.attach(manager: manager)
+        let demo = EmbeddedDemoController(
+            appVersion: configuration.appVersion,
+            uiBundleManager: uiBundleManager,
+            hostContainer: zoneBContainer
+        )
+        demo.delegate = self
+        self.demoController = demo
     }
 
     required init?(coder: NSCoder) {
@@ -90,11 +125,25 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         syncInsets()
+        scheduleAutomaticUIBundleCheckIfDue()
     }
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        instanceManager.evictIdleSlots()
+        dispatchMemoryWarning()
+    }
+
+    @objc private func handleMemoryWarningNotification(_ notification: Notification) {
+        dispatchMemoryWarning()
+    }
+
+    private func dispatchMemoryWarning() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastMemoryWarningUptime, now >= last, now - last < 0.05 {
+            return
+        }
+        lastMemoryWarningUptime = now
+        instanceManager.handleMemoryWarning()
     }
 
     // MARK: - Setup
@@ -199,6 +248,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             name: UIResponder.keyboardWillHideNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleMemoryWarningNotification(_:)),
+            name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
+        )
     }
 
     @objc private func handleKeyboardFrameChange(_ notification: Notification) {
@@ -234,6 +289,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func syncInsets() {
         let insets = currentSafeInsets()
         instanceManager.updateInsets(insets)
+        demoController.updateInsets(insets)
         updateZoneAInsets(insets)
     }
 
@@ -274,11 +330,47 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func showZoneA() {
+        cancelActiveOpen(advanceToken: true)
+        let wasDemoActive = demoController.isActive
+        if wasDemoActive {
+            Task { @MainActor [weak self] in
+                await self?.demoController.close()
+            }
+        }
         instanceManager.deactivateActiveSlot()
+        hideZoneBContainer()
+        if wasDemoActive {
+            emitZoneAEvent(.demoExited)
+        }
+    }
+
+    private func hideZoneBContainer() {
         zoneBContainer.isHidden = true
         escapeButton.isHidden = true
         zoneAWebView.accessibilityElementsHidden = false
         updateZoneAInsets(currentSafeInsets())
+    }
+
+    private func cancelActiveOpen(advanceToken: Bool) {
+        if advanceToken {
+            currentOpenToken &+= 1
+        }
+        guard let prior = activeOpen else { return }
+        activeOpen = nil
+        prior.probeTask?.cancel()
+        if let generation = prior.generation {
+            instanceManager.cancelOptimisticBoot(pairingId: prior.pairingId, generation: generation)
+            let pairingId = prior.pairingId
+            Task { [coordinator] in
+                await coordinator.cancelOptimisticOpen(pairingId: pairingId, generation: generation)
+            }
+        }
+    }
+
+    private func clearActiveOpen(token: UInt64) {
+        if activeOpen?.token == token {
+            activeOpen = nil
+        }
     }
 
     private func applyTheme(_ theme: ThemePreference) {
@@ -305,6 +397,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         Task { @MainActor in
             await instanceManager.handleResume(hiddenMs: hiddenMs)
         }
+        scheduleAutomaticUIBundleCheckIfDue()
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -362,7 +455,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                         guard await self.evaluateBiometric(reason: "Unlock Impromptu to open link") else { return }
                     }
                     let outcome = try? await self.openInstance(pairingId: inst.pairingId, mode: .auto, route: route)
-                    if let obj = outcome?.objectValue,
+                    if let outcome,
+                       !outcome.superseded,
+                       let obj = outcome.reply.objectValue,
                        obj["state"]?.stringValue == "fallback",
                        let reason = obj["reason"]?.stringValue,
                        let reg = try? await self.coordinator.currentRegistry() {
@@ -389,6 +484,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func didTapEscapeHatch() {
+        if demoController.isActive {
+            presentDemoEscapeSheet()
+            return
+        }
         guard let pairingId = instanceManager.activePairingId else {
             showZoneA()
             return
@@ -415,6 +514,81 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             self.configurePopover(sheet, sourceView: self.escapeButton)
             self.present(sheet, animated: true)
         }
+    }
+
+    private func presentDemoEscapeSheet() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let bundleStatus = await self.uiBundleManager.status()
+            let sourceLabel = bundleStatus.activeSource == .hotReload ? "Live UI" : "Bundled UI"
+            let sheet = UIAlertController(
+                title: "Demo Workspace",
+                message: "Offline sample SQLite Store · \(sourceLabel) \(bundleStatus.activeVersion)",
+                preferredStyle: .actionSheet
+            )
+            sheet.addAction(UIAlertAction(title: "Reset Demo Store", style: .default) { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    _ = await self.demoController.reset()
+                }
+            })
+            if !bundleStatus.pinnedToBundled {
+                sheet.addAction(UIAlertAction(title: "Check for UI Update", style: .default) { [weak self] _ in
+                    guard let self else { return }
+                    Task { @MainActor in
+                        _ = await self.performUIBundleCheck(manifestURL: nil)
+                    }
+                })
+            }
+            let pinTitle = bundleStatus.pinnedToBundled ? "Allow Live UI Updates" : "Pin to Bundled UI"
+            sheet.addAction(UIAlertAction(title: pinTitle, style: .default) { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor in
+                    if let updated = try? await self.uiBundleManager.setPinnedToBundled(!bundleStatus.pinnedToBundled) {
+                        self.emitZoneAEvent(.uiBundleUpdated(status: updated))
+                        if updated.pinnedToBundled {
+                            await self.demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
+                        }
+                    }
+                }
+            })
+            sheet.addAction(UIAlertAction(title: "Exit Demo to Servers", style: .destructive) { [weak self] _ in
+                self?.showZoneA()
+            })
+            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            self.configurePopover(sheet, sourceView: self.escapeButton)
+            self.present(sheet, animated: true)
+        }
+    }
+
+    private func scheduleAutomaticUIBundleCheckIfDue() {
+        guard uiBundleChannelConfig.autoCheckEnabled, uiBundleChecksInFlight == 0 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastAutoUIBundleCheckUptime,
+           now - last < ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds {
+            return
+        }
+        guard networkMonitor.snapshot().isSatisfied else { return }
+        lastAutoUIBundleCheckUptime = now
+        let targetManifest = uiBundleChannelConfig.defaultManifestURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.performUIBundleCheck(manifestURL: targetManifest)
+        }
+    }
+
+    private func performUIBundleCheck(manifestURL: String?) async -> UIBundleCheckResult {
+        uiBundleChecksInFlight += 1
+        defer { uiBundleChecksInFlight = max(0, uiBundleChecksInFlight - 1) }
+        let result = await uiBundleManager.checkAndApply(
+            manifestURL: manifestURL,
+            armBootWatchdog: false
+        )
+        emitZoneAEvent(.uiBundleUpdated(status: result.status))
+        if result.outcome == .updated, demoController.isActive {
+            await demoController.hotReloadActiveBundle(expectedVersion: result.status.activeVersion)
+        }
+        return result
     }
 
     private func promptEscapeHatchReport(pairingId: String, baseURL: String?) {
@@ -544,7 +718,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return result.toJSONValue()
 
         case let .instanceOpen(pairingId, mode, route):
-            return try await openInstance(pairingId: pairingId, mode: mode, route: route)
+            return try await openInstance(pairingId: pairingId, mode: mode, route: route).reply
 
         case let .instanceDisconnect(pairingId):
             let result = try await coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: true)
@@ -576,6 +750,52 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         case let .biometricUnlock(reason):
             let unlocked = await evaluateBiometric(reason: reason)
             return .object(["unlocked": .bool(unlocked)])
+
+        case .demoOpen:
+            cancelActiveOpen(advanceToken: true)
+            instanceManager.deactivateActiveSlot()
+            let reply = await demoController.open()
+            if reply.objectValue?["state"]?.stringValue == "opened" {
+                demoController.updateInsets(currentSafeInsets())
+                showZoneB()
+            }
+            return reply
+
+        case .demoReset:
+            let wasActive = demoController.isActive
+            let reply = await demoController.reset()
+            if !wasActive && reply.objectValue?["state"]?.stringValue == "opened" {
+                // Keep Zone A visible when reset is triggered from Settings.
+                await demoController.close()
+            }
+            return reply
+
+        case .demoExit:
+            await demoController.close()
+            showZoneA()
+            return .object(["ok": .bool(true)])
+
+        case .uiBundleStatus:
+            return (await uiBundleManager.status()).toJSONValue()
+
+        case let .uiBundleCheck(manifestURL):
+            return (await performUIBundleCheck(manifestURL: manifestURL)).toJSONValue()
+
+        case let .uiBundleSetPinned(pinned):
+            let updated = try await uiBundleManager.setPinnedToBundled(pinned)
+            emitZoneAEvent(.uiBundleUpdated(status: updated))
+            if pinned && demoController.isActive {
+                await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
+            }
+            return updated.toJSONValue()
+
+        case .uiBundleReset:
+            let updated = try await uiBundleManager.resetToBundled()
+            emitZoneAEvent(.uiBundleUpdated(status: updated))
+            if demoController.isActive {
+                await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
+            }
+            return updated.toJSONValue()
         }
     }
 
@@ -583,63 +803,415 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         pairingId: String,
         mode: InstanceOpenMode,
         route: InstanceRoute?
-    ) async throws -> JSONValue {
-        let plan = try await coordinator.prepareOpen(
+    ) async throws -> (reply: JSONValue, superseded: Bool) {
+        cancelActiveOpen(advanceToken: true)
+        let openToken = currentOpenToken
+        let canonical = pairingId.lowercased()
+        activeOpen = ActiveOpen(token: openToken, pairingId: canonical, generation: nil, probeTask: nil)
+        let env = networkMonitor.snapshot()
+
+        let initial = try await coordinator.beginOpen(
             pairingId: pairingId,
             mode: mode,
             route: route,
-            environment: networkMonitor.snapshot()
+            environment: env
         )
-        switch plan {
-        case let .openOnline(instance, serverURL, entryURL, session, registry):
-            await instanceManager.openOnline(
-                instance: instance,
-                serverURL: serverURL,
-                entryURL: entryURL,
-                session: session,
-                route: route
-            )
-            showZoneB()
-            return .object([
-                "state": .string("opened_online"),
-                "registry": registry.toJSONValue(),
-            ])
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
 
-        case let .openOffline(instance, serverURL, shellURL, _, timeoutSeconds, registry):
-            showZoneB()
-            let outcome = await instanceManager.openOffline(
+        switch initial {
+        case let .openOptimistic(instance, serverURL, shellURL, _, _, timeoutSeconds, generation, registry):
+            return try await runOptimisticOpen(
+                openToken: openToken,
                 instance: instance,
                 serverURL: serverURL,
                 shellURL: shellURL,
                 timeoutSeconds: timeoutSeconds,
+                generation: generation,
+                route: route,
+                initialRegistry: registry
+            )
+
+        case let .openOffline(instance, serverURL, shellURL, _, timeoutSeconds, generation, registry):
+            activeOpen = ActiveOpen(token: openToken, pairingId: instance.pairingId, generation: generation, probeTask: nil)
+            return await runOfflineOpen(
+                openToken: openToken,
+                instance: instance,
+                serverURL: serverURL,
+                shellURL: shellURL,
+                timeoutSeconds: timeoutSeconds,
+                generation: generation,
                 registry: registry
             )
-            switch outcome {
-            case .opened:
-                return .object([
-                    "state": .string("opened_offline"),
-                    "registry": registry.toJSONValue(),
-                ])
-            case let .fallback(reason, updatedRegistry):
+
+        case let .awaitOnlineProbe(generation):
+            activeOpen = ActiveOpen(token: openToken, pairingId: canonical, generation: generation, probeTask: nil)
+            let plan = try await coordinator.prepareOpen(
+                pairingId: pairingId,
+                mode: mode,
+                route: route,
+                environment: env,
+                expectedOpenGeneration: generation
+            )
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            switch plan {
+            case let .openOnline(instance, serverURL, entryURL, session, registry):
+                if demoController.isActive {
+                    await demoController.close()
+                    guard openToken == currentOpenToken else {
+                        return await cancelledOpenReply()
+                    }
+                }
+                await recordDefaultUIBundleManifest(for: serverURL)
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+                await instanceManager.openOnline(
+                    instance: instance,
+                    serverURL: serverURL,
+                    entryURL: entryURL,
+                    session: session,
+                    route: route,
+                    isCurrent: { [weak self] in self?.currentOpenToken == openToken }
+                )
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+                clearActiveOpen(token: openToken)
+                showZoneB()
+                return (openedReply(state: "opened_online", registry: registry), false)
+
+            case let .openOffline(instance, serverURL, shellURL, _, timeoutSeconds, registry):
+                let bootGen = await coordinator.currentBootGeneration(pairingId: instance.pairingId)
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+                activeOpen = ActiveOpen(token: openToken, pairingId: instance.pairingId, generation: bootGen, probeTask: nil)
+                return await runOfflineOpen(
+                    openToken: openToken,
+                    instance: instance,
+                    serverURL: serverURL,
+                    shellURL: shellURL,
+                    timeoutSeconds: timeoutSeconds,
+                    generation: bootGen,
+                    registry: registry
+                )
+
+            case let .fallback(reason, registry, revoked):
+                clearActiveOpen(token: openToken)
                 showZoneA()
-                return .object([
-                    "state": .string("fallback"),
-                    "reason": .string(reason.wireValue),
-                    "registry": updatedRegistry.toJSONValue(),
-                ])
+                if revoked {
+                    await emitRegistryUpdated(registry)
+                }
+                return (fallbackReply(reason: reason, registry: registry), false)
             }
 
         case let .fallback(reason, registry, revoked):
+            clearActiveOpen(token: openToken)
             showZoneA()
             if revoked {
                 await emitRegistryUpdated(registry)
             }
-            return .object([
-                "state": .string("fallback"),
-                "reason": .string(reason.wireValue),
-                "registry": registry.toJSONValue(),
-            ])
+            return (fallbackReply(reason: reason, registry: registry), false)
         }
+    }
+
+    private func runOptimisticOpen(
+        openToken: UInt64,
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        shellURL: URL,
+        timeoutSeconds: TimeInterval,
+        generation: UInt64,
+        route: InstanceRoute?,
+        initialRegistry: InstanceRegistry
+    ) async throws -> (reply: JSONValue, superseded: Bool) {
+        activeOpen = ActiveOpen(token: openToken, pairingId: instance.pairingId, generation: generation, probeTask: nil)
+        if demoController.isActive {
+            await demoController.close()
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+        }
+        showZoneB()
+        let mounted = await instanceManager.beginOptimisticOpen(
+            instance: instance,
+            serverURL: serverURL,
+            shellURL: shellURL,
+            timeoutSeconds: timeoutSeconds,
+            generation: generation
+        )
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
+        guard mounted else {
+            showZoneA()
+            return (fallbackReply(reason: .instanceNotFound, registry: initialRegistry), false)
+        }
+
+        let pairingId = instance.pairingId
+        let probeTask = Task<OptimisticOpenOutcome, Error> { [coordinator] in
+            try await coordinator.completeOptimisticOpen(
+                pairingId: pairingId,
+                generation: generation,
+                route: route
+            )
+        }
+        activeOpen = ActiveOpen(token: openToken, pairingId: pairingId, generation: generation, probeTask: probeTask)
+
+        let probeOutcome: OptimisticOpenOutcome
+        do {
+            probeOutcome = try await probeTask.value
+        } catch {
+            if openToken != currentOpenToken || error is CancellationError {
+                return await cancelledOpenReply()
+            }
+            showZoneA()
+            throw error
+        }
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
+
+        switch probeOutcome {
+        case let .promoteOnline(updatedInstance, srv, entryURL, session, promotion, _, updatedRegistry):
+            if case .stale = promotion {
+                return await cancelledOpenReply()
+            }
+            await recordDefaultUIBundleManifest(for: srv)
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            switch promotion {
+            case .stale:
+                return await cancelledOpenReply()
+
+            case let .promoted(bufferedRoutes):
+                return await finishOptimisticPromotion(
+                    openToken: openToken,
+                    instance: updatedInstance,
+                    serverURL: srv,
+                    entryURL: entryURL,
+                    session: session,
+                    generation: generation,
+                    route: route,
+                    bufferedRoutes: bufferedRoutes,
+                    registry: updatedRegistry
+                )
+
+            case .awaitingShellReady:
+                return await finishOptimisticPromotion(
+                    openToken: openToken,
+                    instance: updatedInstance,
+                    serverURL: srv,
+                    entryURL: entryURL,
+                    session: session,
+                    generation: generation,
+                    route: route,
+                    bufferedRoutes: [],
+                    registry: updatedRegistry
+                )
+
+            case .loadOnlineFallback:
+                await instanceManager.openOnline(
+                    instance: updatedInstance,
+                    serverURL: srv,
+                    entryURL: entryURL,
+                    session: session,
+                    route: route,
+                    isCurrent: { [weak self] in self?.currentOpenToken == openToken }
+                )
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+                clearActiveOpen(token: openToken)
+                showZoneB()
+                return (openedReply(state: "opened_online", registry: updatedRegistry), false)
+            }
+
+        case let .stayOffline(latestRegistry):
+            let shellOutcome = await instanceManager.awaitOfflineOpen(
+                pairingId: pairingId,
+                generation: generation
+            )
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            instanceManager.settleOptimisticOffline(pairingId: pairingId, generation: generation)
+            clearActiveOpen(token: openToken)
+            switch shellOutcome {
+            case .opened:
+                return (openedReply(state: "opened_offline", registry: latestRegistry), false)
+            case let .fallback(reason, updatedRegistry):
+                showZoneA()
+                return (fallbackReply(reason: reason, registry: updatedRegistry), false)
+            case .cancelled:
+                return await cancelledOpenReply()
+            }
+
+        case let .abort(reason, updatedRegistry, revoked):
+            clearActiveOpen(token: openToken)
+            instanceManager.destroySlot(pairingId: pairingId)
+            showZoneA()
+            if revoked {
+                await emitRegistryUpdated(updatedRegistry)
+            }
+            return (fallbackReply(reason: reason, registry: updatedRegistry), false)
+
+        case .cancelled:
+            return await cancelledOpenReply()
+        }
+    }
+
+    private func finishOptimisticPromotion(
+        openToken: UInt64,
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        entryURL: URL,
+        session: SessionMintResult?,
+        generation: UInt64,
+        route: InstanceRoute?,
+        bufferedRoutes: [InstanceRoute],
+        registry: InstanceRegistry
+    ) async -> (reply: JSONValue, superseded: Bool) {
+        var injected = false
+        if let session {
+            injected = await instanceManager.injectSessionCookie(
+                session,
+                pairingId: instance.pairingId,
+                generation: generation
+            )
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+        }
+        let shellOutcome = await instanceManager.awaitOfflineOpen(
+            pairingId: instance.pairingId,
+            generation: generation
+        )
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
+        switch shellOutcome {
+        case .opened:
+            let promoted = instanceManager.promoteOptimisticOpen(
+                pairingId: instance.pairingId,
+                generation: generation,
+                bufferedRoutes: bufferedRoutes
+            )
+            if !promoted {
+                await instanceManager.openOnline(
+                    instance: instance,
+                    serverURL: serverURL,
+                    entryURL: entryURL,
+                    session: injected ? nil : session,
+                    route: route,
+                    isCurrent: { [weak self] in self?.currentOpenToken == openToken }
+                )
+                guard openToken == currentOpenToken else {
+                    return await cancelledOpenReply()
+                }
+            }
+            clearActiveOpen(token: openToken)
+            showZoneB()
+            return (openedReply(state: "opened_online", registry: registry), false)
+
+        case .fallback:
+            await instanceManager.openOnline(
+                instance: instance,
+                serverURL: serverURL,
+                entryURL: entryURL,
+                session: injected ? nil : session,
+                route: route,
+                isCurrent: { [weak self] in self?.currentOpenToken == openToken }
+            )
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+            clearActiveOpen(token: openToken)
+            showZoneB()
+            let latest = (try? await coordinator.currentRegistry()) ?? registry
+            return (openedReply(state: "opened_online", registry: latest), false)
+
+        case .cancelled:
+            return await cancelledOpenReply()
+        }
+    }
+
+    private func runOfflineOpen(
+        openToken: UInt64,
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        shellURL: URL,
+        timeoutSeconds: TimeInterval,
+        generation: UInt64?,
+        registry: InstanceRegistry
+    ) async -> (reply: JSONValue, superseded: Bool) {
+        if demoController.isActive {
+            await demoController.close()
+            guard openToken == currentOpenToken else {
+                return await cancelledOpenReply()
+            }
+        }
+        showZoneB()
+        let outcome = await instanceManager.openOffline(
+            instance: instance,
+            serverURL: serverURL,
+            shellURL: shellURL,
+            timeoutSeconds: timeoutSeconds,
+            generation: generation,
+            registry: registry
+        )
+        guard openToken == currentOpenToken else {
+            return await cancelledOpenReply()
+        }
+        clearActiveOpen(token: openToken)
+        switch outcome {
+        case .opened:
+            return (openedReply(state: "opened_offline", registry: registry), false)
+        case let .fallback(reason, updatedRegistry):
+            showZoneA()
+            return (fallbackReply(reason: reason, registry: updatedRegistry), false)
+        case .cancelled:
+            return await cancelledOpenReply()
+        }
+    }
+
+    private func recordDefaultUIBundleManifest(for serverURL: NormalizedServerURL) async {
+        if !uiBundleChannelConfig.autoCheckEnabled,
+           let hostManifest = UIBundleManager.pairedHostManifestURL(serverBaseURL: serverURL.baseURLString) {
+            try? await uiBundleManager.setDefaultManifestURL(hostManifest)
+        }
+    }
+
+    private func openedReply(state: String, registry: InstanceRegistry) -> JSONValue {
+        .object([
+            "state": .string(state),
+            "registry": registry.toJSONValue(),
+        ])
+    }
+
+    private func fallbackReply(reason: FallbackReason, registry: InstanceRegistry) -> JSONValue {
+        .object([
+            "state": .string("fallback"),
+            "reason": .string(reason.wireValue),
+            "registry": registry.toJSONValue(),
+        ])
+    }
+
+    private func cancelledOpenReply() async -> (reply: JSONValue, superseded: Bool) {
+        let registry = (try? await coordinator.currentRegistry()) ?? .empty
+        return (
+            .object([
+                "state": .string("fallback"),
+                "reason": .string("Open request was cancelled."),
+                "registry": registry.toJSONValue(),
+            ]),
+            true
+        )
     }
 
     private func emitRegistryUpdated(_ registry: InstanceRegistry) async {
@@ -730,6 +1302,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         return nil
     }
 
+    // MARK: - EmbeddedDemoControllerDelegate
+
+    func embeddedDemoDidRequestExternalURL(_ url: URL) {
+        guard let safe = NormalizedServerURL.validateExternalURL(url.absoluteString) else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.presentExternalURL(safe)
+        }
+    }
+
+    func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus) {
+        emitZoneAEvent(.uiBundleUpdated(status: status))
+    }
+
     // MARK: - InstanceViewManagerDelegate
 
     func instanceViewManager(_ manager: InstanceViewManager, openExternal url: URL) async -> Bool {
@@ -769,6 +1354,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         showZoneA()
     }
 
+    func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String) {
+        // Hide Zone B immediately when a wipe detaches the active WKWebView without cancelling
+        // the in-flight probe task that is finishing the wipe and reporting its typed abort.
+        if manager.activePairingId == nil && !demoController.isActive {
+            hideZoneBContainer()
+        }
+    }
+
     func instanceViewManager(
         _ manager: InstanceViewManager,
         didFallback pairingId: String,
@@ -776,12 +1369,17 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         registry: InstanceRegistry,
         revoked: Bool
     ) {
-        showZoneA()
+        let key = pairingId.lowercased()
+        let isForeground = !demoController.isActive
+            && (manager.activePairingId == nil || manager.activePairingId == key)
+            && (activeOpen == nil || activeOpen?.pairingId == key)
         if revoked {
             Task { @MainActor in
                 await emitRegistryUpdated(registry)
             }
         }
+        guard isForeground else { return }
+        showZoneA()
         emitZoneAEvent(.instanceFallback(pairingId: pairingId, reason: reason.wireValue, registry: registry))
     }
 

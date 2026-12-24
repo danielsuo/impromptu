@@ -6,6 +6,7 @@ import { attachDrag } from '../core/gesture';
 import { type FloatAnchor, type FloatGeometry, type PanePin, type SafeRect, clampFloatGeometry } from '../core/layout';
 import { attachPress } from '../core/press';
 import { type ReadonlySignal, effect } from '../core/reactive';
+import { type VisibleResizeObserver, createVisibleResizeObserver, isInInactivePane, syncPaneContainment } from './scroll_helpers';
 
 export type PanePinMode = 'docked' | 'auto' | 'float' | PanePin;
 export type PaneChrome = 'quiet' | 'none';
@@ -23,11 +24,11 @@ const parseOffset = (raw: string | null, fb: readonly [number, number]): readonl
 };
 
 export class ImpPane extends HTMLElement {
-  static readonly observedAttributes = ['widget', 'label', 'pin', 'anchor', 'offset', 'width', 'height', 'minimized', 'chrome'];
+  static readonly observedAttributes = ['widget', 'label', 'pin', 'anchor', 'offset', 'width', 'height', 'minimized', 'chrome', 'hidden', 'data-pane-inactive', 'data-detail-hidden'];
   private readonly _uid = `imp-pane-${++paneSeq}`;
   private _offset: readonly [number, number] | null = null; private _appliedOffset: readonly [number, number] = [16, 16];
   private _bar: HTMLDivElement | null = null; private _grab: HTMLButtonElement | null = null; private _dockBtn: HTMLButtonElement | null = null;
-  private _ac: AbortController | null = null; private _ro: ResizeObserver | null = null; private _drivable: DrivableHandle | null = null;
+  private _ac: AbortController | null = null; private _ro: VisibleResizeObserver | null = null; private _drivable: DrivableHandle | null = null;
 
   get widget(): string { return this.getAttribute('widget') ?? ''; }
   set widget(v: string) { if (v) this.setAttribute('widget', v); else this.removeAttribute('widget'); }
@@ -101,9 +102,9 @@ export class ImpPane extends HTMLElement {
     attachPress(this._dockBtn!, { signal: ac.signal, onPress: () => this._emitPin('docked') });
 
     const shell = this.closest('imp-shell') as ShellLike | null;
-    if (shell?.safeWorkRect) effect(() => { this._sync(shell.safeWorkRect!.value); }, { signal: ac.signal });
-    else { shell?.addEventListener('imp-safe-rect-change', (e: Event) => this._sync((e as CustomEvent<{ rect?: DOMRectReadOnly }>).detail?.rect), { signal: ac.signal }); this.ownerDocument.defaultView?.addEventListener('resize', () => this._sync(), { passive: true, signal: ac.signal }); this._sync(); }
-    if (typeof ResizeObserver === 'function' && this._bar) { this._ro = new ResizeObserver(() => { if (this.isFreeFloat) this._sync(); }); this._ro.observe(this._bar); }
+    if (shell?.safeWorkRect) effect(() => { const r = shell.safeWorkRect!.value; if (!isInInactivePane(this) || !this._ro) this._sync(r); }, { signal: ac.signal });
+    else { shell?.addEventListener('imp-safe-rect-change', (e: Event) => { if (!isInInactivePane(this)) this._sync((e as CustomEvent<{ rect?: DOMRectReadOnly }>).detail?.rect); }, { signal: ac.signal }); this.ownerDocument.defaultView?.addEventListener('resize', () => { if (!isInInactivePane(this)) this._sync(); }, { passive: true, signal: ac.signal }); this._sync(); }
+    if (this._bar) { this._ro = createVisibleResizeObserver(this, () => { if (this.isFreeFloat) this._sync(); }, { probe: this._bar, onResume: () => this._sync(), signal: ac.signal }); if (this.isFreeFloat) this._ro.observe(this._bar); } syncPaneContainment(this);
     this._drivable = attachDrivable(this, {
       kind: 'pane', label: () => this.label || this.widget || this.id || 'Pane',
       state: () => ({ widget: this.widget, pin: this.pin, anchor: this.anchor ?? null, floating: this.isFreeFloat || this.isAnchoredFloat, minimized: this.minimized, offset: [...this._appliedOffset] }),
@@ -126,7 +127,7 @@ export class ImpPane extends HTMLElement {
     if (prev === next) return;
     if (name === 'offset') this._offset = next ? parseOffset(next, [0, 0]) : null;
     if (this.isConnected) {
-      this._sync();
+      if (name === 'hidden' || name === 'data-pane-inactive' || name === 'data-detail-hidden') { syncPaneContainment(this); return; } this._sync();
       if (name === 'anchor' || name === 'pin' || name === 'offset' || name === 'width' || name === 'height') (this.closest('imp-shell') as ShellLike | null)?.measure?.();
     }
   }
@@ -143,7 +144,7 @@ export class ImpPane extends HTMLElement {
     if (lbl) { this.setAttribute('aria-label', lbl); if (!this.hasAttribute('role') && this.chrome !== 'none') this.setAttribute('role', 'region'); }
     this.toggleAttribute('data-free-float', free); this.toggleAttribute('data-anchored-float', anch);
     if (this._bar && this._grab && this._dockBtn) {
-      this._bar.hidden = this.chrome === 'none' || anch; this._dockBtn.hidden = !free;
+      this._bar.hidden = this.chrome === 'none' || anch; this._dockBtn.hidden = !free; if (free) this._ro?.observe(this._bar); else this._ro?.unobserve(this._bar);
       const nm = lbl || w || 'pane';
       this._grab.setAttribute('aria-label', free ? `Move ${nm}` : `Float ${nm}`);
       this._dockBtn.setAttribute('aria-label', `Dock ${nm}`);
@@ -162,7 +163,7 @@ export class ImpPane extends HTMLElement {
       if (typeof h === 'number') this.style.setProperty('block-size', `${h}px`);
       this._drivable?.bumpEpoch(); return;
     }
-    if (!free) { clear(); this._drivable?.bumpEpoch(); return; }
+    if (!free || isInInactivePane(this)) { if (!free) clear(); this._drivable?.bumpEpoch(); return; }
 
     const shell = this.closest('imp-shell') as ShellLike | null;
     const safe = explicitSafe ?? shell?.safeWorkRect?.value ?? resolveSafeWorkRect(this);

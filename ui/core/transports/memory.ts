@@ -4,7 +4,7 @@ import type { EdgeRecord, EntityKey, Handle, JsonObject, JsonValue, NodeRecord, 
 import type {
   InboundSyncEvent, OpProbeResult, OpProbeStatus, ReadResultFor, ResyncReason, SyncCursor, SyncDeltaOp,
   SyncTransport, TableFilter, TransportCommitRequest, TransportCommitResult, TransportReadQuery, TransportReadResult,
-} from './store.js';
+} from './types.js';
 
 export interface MemoryFaults {
   latencyMs?: number; offline?: boolean;

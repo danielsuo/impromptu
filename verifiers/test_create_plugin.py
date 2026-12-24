@@ -510,6 +510,69 @@ class CreatePluginSkillTest(unittest.TestCase):
     self.assertIn("destroy(): void", widget_tmpl)
     self.assertNotIn("dispose(", widget_tmpl)
 
+    for tmpl_name in (
+        "page_module.ts.tmpl",
+        "page_module.css.tmpl",
+        "page_frame.ts.tmpl",
+    ):
+      ptxt = (TEMPLATES_DIR / "shared" / tmpl_name).read_text(encoding="utf-8")
+      pused = set(re.findall(r"var\((--imp-[a-z0-9-]+)\)", ptxt))
+      self.assertTrue(pused, f"{tmpl_name} should reference --imp-* tokens")
+      self.assertEqual(
+          pused - defined,
+          set(),
+          f"{tmpl_name} unknown tokens: {pused - defined}",
+      )
+
+    icon_ts = REPO_ROOT / "ui" / "components" / "icon.ts"
+    self.assertTrue(icon_ts.is_file(), f"missing {icon_ts}")
+    icon_txt = icon_ts.read_text(encoding="utf-8")
+    self.assertRegex(
+        icon_txt,
+        rf"(?:^|\s)['\"]?{re.escape(SCAFFOLD.DEFAULT_PAGE_ICON)}['\"]?\s*:\s*\[",
+    )
+
+    pages_rs = (
+        REPO_ROOT
+        / "plugins"
+        / "services"
+        / "src"
+        / "contracts"
+        / "arch_pages.rs"
+    )
+    self.assertTrue(pages_rs.is_file(), f"missing {pages_rs}")
+    pages_txt = pages_rs.read_text(encoding="utf-8")
+    for const_name, expected in (
+        ("SHELL_RESERVED_PAGE_IDS", SCAFFOLD.SHELL_RESERVED_PAGE_IDS),
+        (
+            "SHELL_RESERVED_SLASH_TRIGGERS",
+            SCAFFOLD.SHELL_RESERVED_SLASH_TRIGGERS,
+        ),
+        ("RESERVED_PARAM_KEYS", SCAFFOLD.RESERVED_PAGE_PARAM_KEYS),
+    ):
+      cblock = re.search(
+          rf"pub const {const_name}: &\[&str\] = &\[(.*?)\];", pages_txt, re.S
+      )
+      self.assertIsNotNone(cblock, f"missing {const_name}")
+      assert cblock is not None
+      self.assertEqual(
+          set(expected), set(re.findall(r'"([^"]+)"', cblock.group(1)))
+      )
+    for struct_name, expected in (
+        ("TomlPluginPage", SCAFFOLD.VALID_PAGE_KEYS),
+        ("TomlPluginPageSplit", SCAFFOLD.VALID_PAGE_SPLIT_KEYS),
+        ("TomlPluginPageAlias", SCAFFOLD.VALID_PAGE_ALIAS_KEYS),
+        ("TomlPluginPageSearch", SCAFFOLD.VALID_PAGE_SEARCH_KEYS),
+        ("TomlPluginPageOffline", SCAFFOLD.VALID_PAGE_OFFLINE_KEYS),
+    ):
+      sblock = re.search(
+          rf"struct {struct_name} \{{(.*?)\n\}}", pages_txt, re.S
+      )
+      self.assertIsNotNone(sblock, f"missing {struct_name}")
+      assert sblock is not None
+      fields = set(re.findall(r"^\s*([a-z_]+):", sblock.group(1), re.M))
+      self.assertEqual(set(expected), fields, struct_name)
+
   def test_offline_validator_rejects_bad_contracts(self) -> None:
     """Confirms offline validation rejects drifted manifests and UI sources."""
     opts = SCAFFOLD.parse_options([
@@ -1211,6 +1274,342 @@ class CreatePluginSkillTest(unittest.TestCase):
           check=False,
       )
       self.assertEqual(res.returncode, 0, f"{res.stdout}\n{res.stderr}")
+
+  def test_with_page_matrix_idempotency_validation_and_ts(self) -> None:
+    """Exercises --with-page across flavors/modes, offline errors, and tsc."""
+    if os.environ.get("REQUIRE_IMP") == "1":
+      self.assertIsNotNone(self.imp_bin, "REQUIRE_IMP=1 but imp not found")
+
+    # Default mode follows trust ring: frame for asset/oop, module for inproc.
+    for flavor, expected_mode in (
+        ("asset", "frame"),
+        ("oop", "frame"),
+        ("inproc", "module"),
+    ):
+      opts = SCAFFOLD.parse_options([
+          "my-notes",
+          "--flavor",
+          flavor,
+          "--with-page",
+          "--out",
+          str(self.tmp / f"def_{flavor}"),
+          "--no-imp-check",
+      ])
+      self.assertEqual(opts.page_mode, expected_mode)
+
+    # Reject invalid --with-page CLI combinations.
+    for bad_args in (
+        ["my-notes", "--page-mode", "frame"],
+        ["settings", "--with-page"],
+        ["workbench", "--with-page"],
+        ["prototype", "--with-page"],
+        ["a" * 33, "--with-page"],
+    ):
+      with self.subTest(bad_args=bad_args):
+        with self.assertRaises(SCAFFOLD.ValidationError):
+          SCAFFOLD.parse_options([
+              *bad_args,
+              "--out",
+              str(self.tmp / "bad_cli"),
+              "--no-imp-check",
+          ])
+
+    # Reserved slash verb ("theme") emits `slash = ""` with no slash_arg_param.
+    theme_dir = self.tmp / "theme_page"
+    rc, _, err = _run_cli(
+        [
+            "theme",
+            "--flavor",
+            "asset",
+            "--with-page",
+            "--out",
+            str(theme_dir),
+            "--no-imp-check",
+        ],
+        env_overrides=self._scaffold_env(),
+    )
+    self.assertEqual(rc, 0, err)
+    theme_toml = (theme_dir / "plugin.toml").read_text(encoding="utf-8")
+    self.assertIn('slash = ""', theme_toml)
+    self.assertNotIn("slash_arg_param", theme_toml)
+
+    # Full flavor x page-mode matrix (+ combined --with-ui --with-page).
+    tsc_bin = os.environ.get("TSC_BIN", "").strip() or shutil.which("tsc")
+    node_bin = os.environ.get("NODE_BIN", "").strip() or shutil.which("node")
+    tsc_env = dict(os.environ)
+    if node_bin:
+      tsc_env["PATH"] = (
+          f"{pathlib.Path(node_bin).parent}{os.pathsep}{tsc_env.get('PATH', '')}"
+      )
+    tsc_cmd: list[str] | None = None
+    if tsc_bin:
+      if node_bin and (
+          tsc_bin.endswith(".js") or not os.access(tsc_bin, os.X_OK)
+      ):
+        tsc_cmd = [node_bin, tsc_bin]
+      else:
+        tsc_cmd = [tsc_bin]
+
+    combos = [
+        ("asset", None, "frame", False),
+        ("asset", None, "module", False),
+        ("oop", "sh", "frame", False),
+        ("oop", "sh", "module", False),
+        ("oop", "sh", "frame", True),
+        ("oop", "rust", "frame", False),
+        ("inproc", None, "module", False),
+        ("inproc", None, "frame", False),
+    ]
+    for flavor, lang, mode, with_ui in combos:
+      label = f"pg_{flavor}_{lang or 'na'}_{mode}_ui{int(with_ui)}"
+      with self.subTest(case=label):
+        out_dir = self.tmp / label
+        args = [
+            "my-notes",
+            "--flavor",
+            flavor,
+            "--with-page",
+            "--page-mode",
+            mode,
+            "--out",
+            str(out_dir),
+            "--json",
+        ]
+        if lang:
+          args.extend(["--lang", lang])
+        if with_ui:
+          args.append("--with-ui")
+        rc, out, err = _run_cli(args, env_overrides=self._scaffold_env())
+        self.assertEqual(rc, 0, f"{label}: {err}")
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "created")
+        self.assertEqual(summary["page_mode"], mode)
+        # Idempotent re-run reports unchanged.
+        rc2, out2, err2 = _run_cli(args, env_overrides=self._scaffold_env())
+        self.assertEqual(rc2, 0, f"{label} rerun: {err2}")
+        self.assertEqual(json.loads(out2)["status"], "unchanged")
+
+        raw = (out_dir / "plugin.toml").read_text(encoding="utf-8")
+        if tomllib is not None:
+          parsed = tomllib.loads(raw)
+          self.assertEqual(
+              SCAFFOLD._parse_toml_subset(raw),  # pylint: disable=protected-access
+              parsed,
+              f"TOML fallback drift in {label}",
+          )
+          self.assertIn("widgets", parsed["capabilities"]["allow"])
+          self.assertNotIn("widgets", parsed["ui"])
+          self.assertEqual(parsed["ui"]["blocks"][0]["kind"], "my_notes.page")
+          self.assertEqual(parsed["ui"]["pages"][0]["id"], "my-notes")
+          self.assertEqual(parsed["ui"]["pages"][0]["mode"], mode)
+          self.assertEqual(
+              parsed["ui"]["pages"][0]["icon"], SCAFFOLD.DEFAULT_PAGE_ICON
+          )
+        for p in out_dir.rglob("*"):
+          if p.is_file():
+            self.assertNotIn(p.suffix.lower(), PLAIN_JS_SUFFIXES)
+        if mode == "module":
+          self.assertTrue((out_dir / "ui" / "index.ts").is_file())
+          self.assertTrue((out_dir / "ui" / "my-notes.css").is_file())
+        else:
+          self.assertTrue((out_dir / "ui" / "page.ts").is_file())
+        if self.imp_bin is not None:
+          check_args = ["plugin", "check", str(out_dir), "--strict"]
+          if flavor == "oop" and lang == "sh":
+            check_args.append("--live")
+          self._run_imp(check_args, out_dir)
+          self._run_imp(["plugin", "compat", str(out_dir)], out_dir)
+        if tsc_cmd is not None and label in (
+            "pg_oop_sh_frame_ui0",
+            "pg_oop_sh_frame_ui1",
+            "pg_inproc_na_module_ui0",
+            "pg_asset_na_frame_ui0",
+        ):
+          emit = subprocess.run(
+              [
+                  *tsc_cmd,
+                  "-p",
+                  str(out_dir / "ui" / "tsconfig.json"),
+                  "--noEmit",
+                  "false",
+                  "--outDir",
+                  str(out_dir / "ui" / "dist"),
+              ],
+              env=tsc_env,
+              capture_output=True,
+              text=True,
+              timeout=60,
+              check=False,
+          )
+          self.assertEqual(emit.returncode, 0, f"{emit.stdout}\n{emit.stderr}")
+          if flavor == "asset" or (flavor == "oop" and lang == "sh"):
+            venv = dict(tsc_env)
+            if self.imp_bin is not None:
+              venv["IMP_BIN"] = self.imp_bin
+            vcmd = subprocess.run(
+                [str(out_dir / "verifiers" / "verify.sh")],
+                env=venv,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                vcmd.returncode, 0, f"{vcmd.stdout}\n{vcmd.stderr}"
+            )
+
+    # Offline validator rejects malformed [[ui.pages]] and legacy [ui] keys.
+    mod_opts = SCAFFOLD.parse_options([
+        "my-notes",
+        "--flavor",
+        "inproc",
+        "--with-page",
+        "--page-mode",
+        "module",
+        "--out",
+        str(self.tmp / "off_mod"),
+        "--no-imp-check",
+    ])
+    mod_files = SCAFFOLD.render_scaffold(mod_opts)
+    frm_opts = SCAFFOLD.parse_options([
+        "my-notes",
+        "--flavor",
+        "oop",
+        "--with-page",
+        "--page-mode",
+        "frame",
+        "--out",
+        str(self.tmp / "off_frm"),
+        "--no-imp-check",
+    ])
+    frm_files = SCAFFOLD.render_scaffold(frm_opts)
+
+    def mut(files: list[Any], rel: str, old: str, new: str) -> list[Any]:
+      out = []
+      hit = False
+      for item in files:
+        if item.rel_path == rel:
+          txt = item.content.decode("utf-8")
+          nxt = txt.replace(old, new, 1)
+          hit = nxt != txt
+          out.append(
+              SCAFFOLD.RenderedFile(rel, nxt.encode("utf-8"), item.executable)
+          )
+        else:
+          out.append(item)
+      self.assertTrue(hit, f"{old!r} not found in {rel}")
+      return out
+
+    dup_page_toml = (
+        'focus = true\n\n[[ui.pages]]\nid = "my-notes"\ntitle = "Dup"\n'
+        'icon = "file"\nmode = "frame"\nframe_entry = "ui/dist/page.js"'
+    )
+    bad_offline_toml = (
+        "focus = true\n[ui.pages.offline]\n"
+        "row_budget_pct = 80\nedge_budget_pct = 20"
+    )
+    bad_page_cases = [
+        (
+            mod_opts,
+            "bad id",
+            mut(mod_files, "plugin.toml", 'id = "my-notes"', 'id = "MyNotes"'),
+        ),
+        (
+            mod_opts,
+            "reserved id",
+            mut(mod_files, "plugin.toml", 'id = "my-notes"', 'id = "settings"'),
+        ),
+        (
+            mod_opts,
+            "unknown field",
+            mut(mod_files, "plugin.toml", "focus = true",
+                "focus = true\nextra = 1"),
+        ),
+        (
+            mod_opts,
+            "requires_plugin",
+            mut(mod_files, "plugin.toml", "focus = true",
+                'focus = true\nrequires_plugin = "swarm"'),
+        ),
+        (
+            mod_opts,
+            "unowned widget",
+            mut(mod_files, "plugin.toml", 'widget = "my_notes.page"',
+                'widget = "workbench.settings"'),
+        ),
+        (
+            mod_opts,
+            "legacy widgets",
+            mut(mod_files, "plugin.toml", 'entry = "ui/dist/index.js"',
+                'entry = "ui/dist/index.js"\nwidgets = ["my_notes.page"]'),
+        ),
+        (
+            mod_opts,
+            "reserved slash",
+            mut(mod_files, "plugin.toml", 'slash = "my-notes"',
+                'slash = "theme"'),
+        ),
+        (
+            mod_opts,
+            "reserved param",
+            mut(mod_files, "plugin.toml", 'params = ["q"]',
+                'params = ["q", "token"]'),
+        ),
+        (
+            mod_opts,
+            "unlisted filter",
+            mut(mod_files, "plugin.toml", 'filter_params = ["q"]',
+                'filter_params = ["tab"]'),
+        ),
+        (
+            mod_opts,
+            "priority 1000",
+            mut(mod_files, "plugin.toml", "nav_order = 60",
+                "nav_order = 60\ndefault_priority = 1000"),
+        ),
+        (
+            mod_opts,
+            "css hex",
+            mut(mod_files, "ui/my-notes.css", "var(--imp-fg)", "#ffffff"),
+        ),
+        (
+            mod_opts,
+            "cross-plugin import",
+            mut(mod_files, "ui/index.ts", "export const PAGE_ID",
+                "import '../../swarm/ui/index';\nexport const PAGE_ID"),
+        ),
+        (
+            frm_opts,
+            "missing widgets cap",
+            mut(frm_files, "plugin.toml", ', "widgets"', ""),
+        ),
+        (
+            frm_opts,
+            "frame traversal",
+            mut(frm_files, "plugin.toml", 'frame_entry = "ui/dist/page.js"',
+                'frame_entry = "ui/dist/../page.js"'),
+        ),
+        (
+            frm_opts,
+            "frame nav_widget",
+            mut(frm_files, "plugin.toml", "focus = true",
+                'focus = true\nnav_widget = "my_notes.page"'),
+        ),
+        (
+            frm_opts,
+            "dup page id",
+            mut(frm_files, "plugin.toml", "focus = true", dup_page_toml),
+        ),
+        (
+            frm_opts,
+            "bad offline budget",
+            mut(frm_files, "plugin.toml", "focus = true", bad_offline_toml),
+        ),
+    ]
+    for opts, label, files in bad_page_cases:
+      with self.subTest(bad=label):
+        with self.assertRaises(SCAFFOLD.ValidationError):
+          SCAFFOLD.validate_offline(opts, files)
 
   def test_rust_oop_and_inproc_compile_and_run(self) -> None:
     """Compiles, tests, and probes generated Rust OOP and inproc scaffolds."""

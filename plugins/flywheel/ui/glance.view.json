@@ -1,0 +1,70 @@
+{
+  "v": 1,
+  "id": "flywheel-dashboard-glance",
+  "title": "Flywheel",
+  "layout": "stack",
+  "params": {
+    "verdict": { "type": "string", "default": "Awaiting snapshot" },
+    "needs_you_count": { "type": "number", "default": 0 },
+    "in_flight": { "type": "number", "default": 0 },
+    "landed_24h": { "type": "number", "default": 0 },
+    "breaker_state": { "type": "string", "default": "—" },
+    "live_promoted_rev": { "type": "string", "default": "—" },
+    "attention_summary": { "type": "string", "default": "Unlock to view items" },
+    "item_title_privacy": { "type": "string", "default": "redact_locked" },
+    "locked": { "type": "boolean", "default": true },
+    "size_slot": { "type": "string", "default": "sm" }
+  },
+  "capabilities": ["ui.read", "state.read:flywheel"],
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "verdict",
+      "variant": "heading",
+      "title": "Flywheel status",
+      "template": "Flywheel · Awaiting snapshot"
+    },
+    {
+      "kind": "text",
+      "id": "needs_you_count",
+      "variant": "body",
+      "title": "Needs you",
+      "template": "Needs you: —"
+    },
+    {
+      "kind": "text",
+      "id": "in_flight",
+      "variant": "body",
+      "title": "In flight",
+      "template": "In flight: —"
+    },
+    {
+      "kind": "text",
+      "id": "landed_24h",
+      "variant": "body",
+      "title": "Landed (24h)",
+      "template": "Landed (24h): —"
+    },
+    {
+      "kind": "text",
+      "id": "breaker_state",
+      "variant": "muted",
+      "title": "Breaker",
+      "template": "Breaker: —"
+    },
+    {
+      "kind": "text",
+      "id": "live_promoted_rev",
+      "variant": "muted",
+      "title": "Promoted revision",
+      "template": "Promoted: —"
+    },
+    {
+      "kind": "text",
+      "id": "attention_items",
+      "variant": "muted",
+      "title": "Attention items",
+      "template": "Unlock to view items"
+    }
+  ]
+}

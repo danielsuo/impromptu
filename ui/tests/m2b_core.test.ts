@@ -15,7 +15,7 @@ import { gzipSync } from 'node:zlib';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if (ctx.parentURL?.includes('/ui/core/webmcp/dist/') && spec.startsWith('../') && spec.endsWith('.js')) {
+    if ((ctx.parentURL?.includes('/ui/core/webmcp/dist/') || ctx.parentURL?.includes('/ui/core/host/dist/')) && spec.startsWith('../') && spec.endsWith('.js')) {
       return next(`../../dist/${spec.slice(3)}`, ctx);
     }
     return next(spec, ctx);
@@ -71,7 +71,7 @@ import type { CapabilityManifest, ConfirmIntent } from '../core/doors.ts';
 import type { LayoutDocument, LayoutNode } from '../core/layout.ts';
 import type { JsonObject, JsonValue, Signal, UiDocument, UiState } from '../core/mount.ts';
 import type { ModelContextLike, ModelContextToolDef } from '../core/webmcp/browser.ts';
-import type { ServerDriveReply, ServerRelayTransport, TabPresence } from '../core/webmcp/server.ts';
+import type { ServerDriveReply, ServerRelayTransport, TabPresence } from '../core/host/webmcp_server.ts';
 import type { ResolvedTheme, SandboxFrameRequest } from '../core/widgets.ts';
 
 const {
@@ -91,14 +91,14 @@ const {
   attachServerWebMcp,
   constantTimeEqual,
   mintTabId,
-} = await import('../core/webmcp/dist/server.js');
+} = await import('../core/host/dist/webmcp_server.js');
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const M2B_SOURCES = [
   ['webmcp/registry.ts', 'webmcp/dist/registry.js'],
   ['webmcp/browser.ts', 'webmcp/dist/browser.js'],
-  ['webmcp/server.ts', 'webmcp/dist/server.js'],
+  ['host/webmcp_server.ts', 'host/dist/webmcp_server.js'],
   ['mount.ts', 'dist/mount.js'],
   ['layout.ts', 'dist/layout.js'],
   ['widgets.ts', 'dist/widgets.js'],
@@ -564,7 +564,7 @@ describe('Edge Case #1: webmcp/registry.ts <= 32-tool cap, priority/modal gating
   });
 });
 
-describe('Edge Case #2: webmcp/server.ts reply_nonce, expectEpoch, E_HUMAN_ACTIVE & stopAgentDriving', () => {
+describe('Edge Case #2: host/webmcp_server.ts reply_nonce, expectEpoch, E_HUMAN_ACTIVE & stopAgentDriving', () => {
   it('fails closed on bad/replayed nonce or tab, returns E_STALE_TARGET + snapshot, enforces E_HUMAN_ACTIVE per pane, and emits terminal E_ABORTED on stopAgentDriving', async () => {
     resetFocusState();
     const doc = new FakeDocument();

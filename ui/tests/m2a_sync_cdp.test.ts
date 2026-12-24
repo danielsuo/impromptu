@@ -27,9 +27,11 @@ import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
+const HOST_DIST = resolve(TEST_DIR, '..', 'core', 'host', 'dist');
 const TR_DIST = resolve(TEST_DIR, '..', 'core', 'transports', 'dist');
 const CORE_FILES = new Set(['idb.js', 'sw.js', 'reactive.js', 'queue.js', 'state_ops.js', 'state.js']);
-const TR_FILES = new Set(['sse_worker.js', 'store.js', 'frame.js', 'memory.js']);
+const HOST_FILES = new Set(['sse_worker.js', 'store.js', 'sw.js']);
+const TR_FILES = new Set(['frame.js', 'memory.js']);
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -99,6 +101,9 @@ async function startTestServer(): Promise<TestServer> {
     sseConns: [] as SseConn[],
     sseUrls: [] as string[],
     assetHits: new Map<string, number>(),
+    navHits: [] as Array<{ path: string; preload: string | null }>,
+    evictedVersions: new Set<string>(),
+    navDelayMs: 0,
     nodes: new Map<string, { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number }>(),
     rows: new Map<number, { columns: Record<string, unknown>; version: number }>(),
     ops: new Map<string, { hash: string; status: 'pending' | 'committed' | 'rejected' | 'unknown'; bootId: string; seq?: number; outcome?: unknown; error?: string; result?: unknown }>(),
@@ -158,8 +163,14 @@ async function startTestServer(): Promise<TestServer> {
     const u = new URL(req.url ?? '/', 'http://127.0.0.1');
     const p = u.pathname;
 
-    if (p === '/' || p === '/tab' || p === '/sw-app' || p.startsWith('/sw-app/')) {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+    if (p === '/' || p === '/tab' || p === '/sw-app' || p.startsWith('/sw-app/') || p === '/shell.html') {
+      const preloadHdr = typeof req.headers['service-worker-navigation-preload'] === 'string'
+        ? req.headers['service-worker-navigation-preload']
+        : null;
+      state.navHits.push({ path: `${p}${u.search}`, preload: preloadHdr });
+      if (state.navDelayMs > 0 && p !== '/shell.html') await sleep(state.navDelayMs);
+      const cc = p === '/shell.html' ? 'public, max-age=0, must-revalidate' : 'no-cache';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': cc });
       res.end(`<!doctype html><meta charset="utf-8"><title>M2a CDP ${state.uiVersion}</title><body data-ver="${state.uiVersion}">shell:${state.uiVersion}</body>`);
       return;
     }
@@ -167,6 +178,14 @@ async function startTestServer(): Promise<TestServer> {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' });
       res.end(readFileSync(join(CORE_DIST, 'sw.js')));
       return;
+    }
+    if (p.startsWith('/core/host/')) {
+      const name = p.slice('/core/host/'.length);
+      if (HOST_FILES.has(name)) {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(readFileSync(join(HOST_DIST, name)));
+        return;
+      }
     }
     if (p.startsWith('/core/transports/')) {
       const name = p.slice('/core/transports/'.length);
@@ -186,8 +205,8 @@ async function startTestServer(): Promise<TestServer> {
     }
     if (p.startsWith('/assets/')) {
       state.assetHits.set(p, (state.assetHits.get(p) ?? 0) + 1);
-      if (p.endsWith('/missing.js')) { res.writeHead(404); res.end('missing'); return; }
       const sha = p.split('/')[2] ?? '';
+      if (p.endsWith('/missing.js') || state.evictedVersions.has(sha)) { res.writeHead(404); res.end('missing'); return; }
       res.writeHead(200, {
         'content-type': 'text/javascript; charset=utf-8',
         'cache-control': 'public, max-age=31536000, immutable',
@@ -347,6 +366,9 @@ async function startTestServer(): Promise<TestServer> {
       state.requireAuth = false;
       state.sseUrls.length = 0;
       state.assetHits.clear();
+      state.navHits.length = 0;
+      state.evictedVersions.clear();
+      state.navDelayMs = 0;
       state.nodes.clear();
       state.rows.clear();
       state.ops.clear();
@@ -676,7 +698,7 @@ describe('M2a live headless Chrome CDP suite', () => {
     let tabSafari: { targetId: string; sessionId: string } | null = null;
     try {
       const bootScript = (tabId: string) => `(async () => {
-        const { createStoreTransport } = await import('/core/transports/store.js');
+        const { createStoreTransport } = await import('/core/host/store.js');
         const { createIdbStorage, purgeAll } = await import('/core/idb.js');
         window.__evs = [];
         window.__drives = [];
@@ -802,7 +824,7 @@ describe('M2a live headless Chrome CDP suite', () => {
       tabSafari = await cdp!.openTab(`${srv.baseUrl}/tab`);
       const safariRes = await cdp!.eval<{ mode: string; hasHello: boolean; committedSeq: number; deltaEcho: boolean }>(tabSafari.sessionId, `(async () => {
         delete window.SharedWorker;
-        const { createStoreTransport } = await import('/core/transports/store.js');
+        const { createStoreTransport } = await import('/core/host/store.js');
         const ac = new AbortController();
         const evs = [];
         const tr = createStoreTransport({ tabId: 'safari-tab' });
@@ -1061,6 +1083,149 @@ describe('M2a live headless Chrome CDP suite', () => {
       assert.deepEqual(cdp!.pageErrors.get(tab1.sessionId), []);
       assert.deepEqual(cdp!.pageErrors.get(tab2.sessionId), []);
     } finally {
+      await cdp!.closeTab(tab1.targetId);
+      if (tab2) await cdp!.closeTab(tab2.targetId);
+    }
+  });
+
+  it('sw.ts (S3b): real Chromium navigationPreload 1-hop miss & 0-RTT warm hit, allowHotReload V1->V2->V3 rollover, and evicted-pin VERSION_MISS', async () => {
+    srv.resetState();
+    const V1 = 'aaaa1111aaaa1111';
+    const V2 = 'bbbb2222bbbb2222';
+    const V3 = 'cccc3333cccc3333';
+    srv.uiVersion = V1;
+    const tab1 = await cdp!.openTab(`${srv.baseUrl}/sw-app`);
+    let tab2: { targetId: string; sessionId: string } | null = null;
+    try {
+      // 1. Default hotReload:true stays disabled; explicit allowHotReload:true registers and enables navigationPreload on activate.
+      const setup = await cdp!.eval<{ defaultSupported: boolean; hotSupported: boolean; preloadEnabled: boolean }>(tab1.sessionId, `(async () => {
+        const SW = await import('/core/sw.js');
+        const def = await SW.registerServiceWorker({ scriptUrl: '/sw.js', scope: '/', hotReload: true });
+        window.__updates1 = [];
+        window.__misses1 = [];
+        window.__sw1 = await SW.registerServiceWorker({
+          scriptUrl: '/sw.js',
+          scope: '/',
+          hotReload: true,
+          allowHotReload: true,
+          onUpdateReady: (v) => window.__updates1.push(v),
+          onVersionMiss: (m) => window.__misses1.push(m),
+        });
+        if (!navigator.serviceWorker.controller) {
+          await new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+        }
+        const reg = await navigator.serviceWorker.getRegistration('/');
+        const np = reg?.navigationPreload ? await reg.navigationPreload.getState() : { enabled: false };
+        return { defaultSupported: def.supported, hotSupported: window.__sw1.supported, preloadEnabled: !!np.enabled };
+      })()`);
+      assert.equal(setup.defaultSupported, false);
+      assert.equal(setup.hotSupported, true);
+      assert.equal(setup.preloadEnabled, true, 'activate must enable registration.navigationPreload in Chromium');
+
+      // 2. Uncached navigation consumes FetchEvent.preloadResponse in exactly 1 server hop (with Service-Worker-Navigation-Preload header).
+      srv.navHits.length = 0;
+      tab2 = await cdp!.openTab(`${srv.baseUrl}/sw-app/cold-miss`);
+      const missHits = srv.navHits.filter((h) => h.path === '/sw-app/cold-miss');
+      assert.equal(missHits.length, 1, `expected single 1-hop preloaded nav request, got ${JSON.stringify(missHits)}`);
+      assert.equal(missHits[0]!.preload, 'true', 'expected Service-Worker-Navigation-Preload: true on uncached navigation');
+      assert.equal(await cdp!.eval<string>(tab2.sessionId, `document.body.textContent || ''`), `shell:${V1}`);
+
+      // ?token= navigation and /widget_frame strictly bypass SW (no caching, no preload header leak into cache).
+      const bypassCheck = await cdp!.eval<{ wfStatus: number; keys: string[] }>(tab2.sessionId, `(async () => {
+        const wf = await fetch('/widget_frame');
+        return { wfStatus: wf.status, keys: await caches.keys() };
+      })()`);
+      assert.equal(bypassCheck.wfStatus, 404);
+      assert.deepEqual(bypassCheck.keys, []);
+      await cdp!.closeTab(tab2.targetId);
+      tab2 = null;
+
+      // 3. Precache & pin V1 on tab1, then warm-navigate with artificial server nav delay: 0-RTT cached /shell.html settles
+      //    unused preload cleanly with zero unhandled rejections; rapid hot-reload V1 -> V2 -> V3 stages V3 while keeping V1 pinned.
+      const rollover = await cdp!.eval<{ ok1: boolean; ok2: boolean; ok3: boolean; updates: string[]; keys: string[]; v1Chunk: string }>(tab1.sessionId, `(async () => {
+        const ok1 = await window.__sw1.precache('${V1}', ['/assets/${V1}/ui/boot.js', '/assets/${V1}/ui/chunk.js', '/assets/${V1}/ui/lazy.js'], '/shell.html', true);
+        return { ok1, ok2: false, ok3: false, updates: [], keys: await caches.keys(), v1Chunk: '' };
+      })()`);
+      assert.equal(rollover.ok1, true);
+      assert.deepEqual(rollover.keys, [`imp-sw-v2:default:ver:${V1}`]);
+
+      // Rapid hot-reload rebuilds V2 then V3 while tab1 remains open & pinned on V1.
+      srv.uiVersion = V2;
+      assert.equal(await cdp!.eval<boolean>(tab1.sessionId, `window.__sw1.precache('${V2}', ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/chunk.js'], '/shell.html')`), true);
+      srv.uiVersion = V3;
+      const afterV3 = await cdp!.eval<{ ok3: boolean; updates: string[]; keys: string[]; v1Chunk: string }>(tab1.sessionId, `(async () => {
+        const ok3 = await window.__sw1.precache('${V3}', ['/assets/${V3}/ui/boot.js', '/assets/${V3}/ui/chunk.js'], '/shell.html');
+        await new Promise((r) => setTimeout(r, 25));
+        const m = await import('/assets/${V1}/ui/chunk.js');
+        return { ok3, updates: window.__updates1.slice(), keys: (await caches.keys()).sort(), v1Chunk: m.version };
+      })()`);
+      assert.equal(afterV3.ok3, true);
+      assert.deepEqual(afterV3.updates, [V2, V3]);
+      assert.equal(afterV3.v1Chunk, V1);
+      assert.equal(srv.assetHits.get(`/assets/${V1}/ui/chunk.js`), 1, 'pinned V1 chunk served from cache without network');
+      assert.deepEqual(afterV3.keys, [`imp-sw-v2:default:ver:${V1}`, `imp-sw-v2:default:ver:${V3}`].sort());
+
+      // Tab 2 warm navigation promotes V3 atomically in 0-RTT (while a slow preload is in flight and cancelled cleanly).
+      srv.navDelayMs = 60;
+      const t0 = performance.now();
+      tab2 = await cdp!.openTab(`${srv.baseUrl}/sw-app/warm-v3`);
+      const tab2Body = await cdp!.eval<string>(tab2.sessionId, `(async () => {
+        const SW = await import('/core/sw.js');
+        window.__misses2 = [];
+        window.__sw2 = await SW.registerServiceWorker({
+          scriptUrl: '/sw.js', scope: '/', hotReload: true, allowHotReload: true, uiVersion: '${V3}',
+          onVersionMiss: (m) => window.__misses2.push(m),
+        });
+        const m = await import('/assets/${V3}/ui/boot.js');
+        return (document.body.textContent || '') + '|' + m.version;
+      })()`);
+      assert.equal(tab2Body, `shell:${V3}|${V3}`);
+      assert.ok(performance.now() - t0 < 5_000);
+      srv.navDelayMs = 0;
+      await sleep(80); // Allow any background preload stream to finish/cancel cleanly.
+
+      // 4. Evict tab1's pinned V1 cache bucket and mark V1 404 on server -> lazy V1 import rejects cleanly (zero V3 mix),
+      //    no zombie ver:V1 bucket is recreated, and targeted VERSION_MISS fires on tab1 only (not tab2).
+      srv.evictedVersions.add(V1);
+      const evicted = await cdp!.eval<{ importFailed: boolean; hasV1: boolean; hasV3: boolean; misses: Array<{ uiVersion: string; url: string; activeVersion: string | null; stagedVersion: string | null }> }>(tab1.sessionId, `(async () => {
+        await caches.delete('imp-sw-v2:default:ver:${V1}');
+        let importFailed = false;
+        try { await import('/assets/${V1}/ui/lazy.js?evicted=1'); } catch { importFailed = true; }
+        await new Promise((r) => setTimeout(r, 30));
+        return {
+          importFailed,
+          hasV1: await caches.has('imp-sw-v2:default:ver:${V1}'),
+          hasV3: await caches.has('imp-sw-v2:default:ver:${V3}'),
+          misses: window.__misses1.slice(),
+        };
+      })()`);
+      assert.equal(evicted.importFailed, true);
+      assert.equal(evicted.hasV1, false, 'evicted V1 cache must not resurrect as a zombie bucket');
+      assert.equal(evicted.hasV3, true);
+      assert.equal(evicted.misses.length, 1);
+      assert.equal(evicted.misses[0]!.uiVersion, V1);
+      assert.equal(evicted.misses[0]!.activeVersion, V3);
+      assert.equal(evicted.misses[0]!.stagedVersion, null);
+      assert.match(evicted.misses[0]!.url, new RegExp(`/assets/${V1}/ui/lazy\\.js`));
+      const tab2Misses = await cdp!.eval<number>(tab2.sessionId, `window.__misses2.length`);
+      assert.equal(tab2Misses, 0, 'VERSION_MISS must target only the evicted pinned client');
+
+      // 5. Purge cleanup <= 100 ms + zero page errors across both tabs.
+      const cleaned = await cdp!.eval<{ ms: number; keys: string[] }>(tab1.sessionId, `(async () => {
+        const t = performance.now();
+        await window.__sw1.purgeAuth(true);
+        const ms = performance.now() - t;
+        window.__sw1.dispose();
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+        return { ms, keys: await caches.keys() };
+      })()`);
+      assert.ok(cleaned.ms <= 100, `purgeAuth took ${cleaned.ms.toFixed(2)} ms > 100 ms`);
+      assert.deepEqual(cleaned.keys, []);
+      assert.deepEqual(cdp!.pageErrors.get(tab1.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tab2.sessionId), []);
+    } finally {
+      srv.navDelayMs = 0;
       await cdp!.closeTab(tab1.targetId);
       if (tab2) await cdp!.closeTab(tab2.targetId);
     }

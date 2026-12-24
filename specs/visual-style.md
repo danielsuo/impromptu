@@ -2,14 +2,14 @@
 title: Visual Style, Component Reference & Evaluation Rubric
 status: landed
 summary: Calm operational workbench tokens, component rules, and UI rubric.
-updated: 2026-12-22
+updated: 2026-12-24
 ---
 
 # Impromptu Visual Style, Component Reference & Evaluation Rubric
 
 Authoritative visual design philosophy, token and component specification,
 behavioral interaction floor, and evaluation rubric for Impromptu web surfaces
-(`ui/`, `plugins/*/assets/`, `ViewSpec` presets, and sandboxed `/widget_frame`
+(`ui/`, `plugins/*/assets/`, `ViewSpec` presets, and sandboxed `<imp-frame>`
 embeds). Both human authors and automated visual/UI auditors must evaluate
 against this single reference so aesthetic direction, component usage, and
 defect severity converge to a deterministic fixed point.
@@ -247,10 +247,25 @@ widget:
         transitions collapse to `0.001ms` while keeping synchronous dismiss
         cleanup and color/state cues intact.
 4.  **`0ms` Optimistic Actions & Non-Lossy Recovery**:
-    -   High-confidence submits (`Send Feedback`, message post) dismiss or
-        append synchronously at `0ms`, show a single `aria-live="polite"` toast,
-        and morph that toast in-place (`--ok` / `--bad`) on completion. Never
-        discard unsaved drafts or screenshots on error.
+    -   User actions respond visually on the click frame (`0ms`), even when the
+        backing RPC takes time. Reversible (`two-way`) actions (accept/reject/
+        defer/dismiss triage and proposals, status toggles, `Send Feedback`,
+        message post) dismiss, move, or append synchronously at `0ms` via a
+        non-destructive, generation-fenced overlay (updating counts/badges and
+        handing focus to the adjacent row, without bumping cached `version`
+        before `200`).
+    -   Cue a single working `<imp-toast>` (`@imp/components/toast`,
+        `tone: 'info'`, `durationMs: 0`, `aria-live="polite"`) and morph that
+        same toast in place on settle (`ok`/`neutral` + bounded duration +
+        `Undo` for `two-way` receipts, `(queued)` when outbox-backed, `warn` on
+        `409`, `danger` + `Retry` on retryable failure); dismiss persistent
+        working toasts on `401`, scope switch, or unmount.
+    -   Gate irreversible (`one-way`) actions behind `<imp-confirm-gate>` first
+        (fail closed offline), and show immediate working feedback without
+        faking completion for server-computed outcomes. On failure, drop the
+        overlay to restore the latest server state and never discard unsaved
+        drafts or screenshots (full mechanics:
+        `ui/skills/ui-interactions/SKILL.md` §2).
 
 --------------------------------------------------------------------------------
 
@@ -309,6 +324,31 @@ Evaluate every surface across **four viewport classes** in both **light** and
         and reloads without snapping back; CLS during render or idle SSE ticks
         must stay `<= 0.02`, and idle SSE DOM mutations on `#stage` must stay
         `<= 25` over `900ms`.
+6.  **List-Detail Side Pane on Larger Screens (Canonical Pattern)**:
+    -   Any Workbench collection/list view with a deep-linkable item detail
+        (e.g., Chat `thread`, Tasks `task`, Agents `agent`/`human`, Quota
+        `focus`/`pool`) MUST keep the primary list visible beside a trailing
+        detail side pane on larger screens instead of replacing the list
+        full-page or covering it with a modal overlay — reusing the
+        shell-owned `<imp-split>` / `[[ui.pages]]` `layout = "split"` contract
+        (`.imp-wb-page-split` with `data-page-role="primary" | "detail"`).
+    -   **Responsive bands**: `0 px` (hidden + `inert`, no separator) when
+        closed; docked resizable side-by-side split at `>= 1120 px`
+        (`--imp-surface-2` primary list, `--imp-surface-1` detail pane, single
+        `1 px` `<imp-split>` separator with `border-inline-start: 0` on the
+        slotted child, persisted ratio via `persist_key`); trailing overlay
+        drawer (`min(380px, 85%)`) at `768..1119 px`; full-width stacked detail
+        (`--imp-surface-2`, pane header hidden in favor of the topbar
+        breadcrumb, left-edge swipe-back, roster topbar actions cleared) at
+        `< 768 px`.
+    -   **Interaction parity**: While open at `>= 768 px`, preserve primary list
+        scroll, live updates, topbar actions, and active-row selection
+        (`[data-selected]`); show a concise pane header with title + `×` close
+        button, close in one step on `×` or plain `Escape` from either `'base'`
+        or `'pane'` focus (even after switching between items, preserving active
+        filters/drafts, and strictly yielding first to open overlays, popups,
+        page search, focused/`tab` `ui_construct`, and inline sub-forms), and
+        restore focus to the originating row or trigger.
 
 --------------------------------------------------------------------------------
 

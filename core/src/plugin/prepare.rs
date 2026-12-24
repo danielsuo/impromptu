@@ -481,6 +481,7 @@ pub async fn spawn_register_and_filter(
 ) -> Result<PreparedSpec, String> {
     let (handle, reg_payload) =
         PluginChildHandle::spawn(&spec, agent_id, inbox.clone(), bridges.clone()).await?;
+    spec.scoped_secrets.clear();
     let fail = |why: &'static str, err: String| async {
         match shutdown_timeouts {
             Some((grace, term)) => handle.shutdown_with_timeouts(why, grace, term).await,

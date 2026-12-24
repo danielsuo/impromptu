@@ -8217,8 +8217,8 @@ fn backfill_demotes_pure_dependency_sequencing_park_on_already_linked_blocked_ta
 }
 
 #[tokio::test]
-async fn goal_pm_resolves_legacy_goal_id_children_without_retired_step_of_edge() {
-    use impromptu_swarm::goal_pm::parent_child_ids;
+async fn task_shepherd_resolves_legacy_goal_id_children_without_retired_step_of_edge() {
+    use impromptu_swarm::task_shepherd::parent_child_ids;
     use impromptu_swarm::{resolve_active_pm_for_task_state, resolve_active_pm_for_task_sync};
 
     let store = Arc::new(in_memory_store());

@@ -365,3 +365,335 @@ pub fn theme_decl_from_path(raw: String) -> ThemeDecl {
     let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("theme").to_string();
     ThemeDecl { id, title: None, description: None, entry: raw, mode: ThemeMode::Both }
 }
+
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish", "pwsh", "powershell", "cmd",
+];
+
+fn program_basename_lower(raw: &str) -> String {
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".CMD"))
+        .unwrap_or(base);
+    stem.to_ascii_lowercase()
+}
+
+/// Detects `cmd = ["sh"|"bash"|"zsh"|"/bin/sh"|"/usr/bin/env sh"|"busybox sh"|...]` shell wrappers
+/// so install/uninstall recipes cannot bypass `shell = "..."` badging and validation.
+pub fn is_shell_wrapper_cmd(cmd: &[String]) -> bool {
+    let mut i = 0;
+    while i < cmd.len() {
+        let base = program_basename_lower(&cmd[i]);
+        if base == "env" {
+            i += 1;
+            while i < cmd.len() {
+                let a = cmd[i].trim();
+                if a == "--" {
+                    i += 1;
+                    break;
+                }
+                if a == "-S" || a == "--split-string" {
+                    if let Some(next) = cmd.get(i + 1) {
+                        let toks: Vec<String> =
+                            next.split_whitespace().map(str::to_string).collect();
+                        return is_shell_wrapper_cmd(&toks);
+                    }
+                    return false;
+                }
+                if let Some(rest) = a.strip_prefix("-S") {
+                    let toks: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                    return is_shell_wrapper_cmd(&toks);
+                }
+                if matches!(a, "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') || a.contains('=') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if base == "busybox" && i + 1 < cmd.len() {
+            i += 1;
+            continue;
+        }
+        return SHELL_INTERPRETERS.contains(&base.as_str());
+    }
+    false
+}
+
+pub fn is_strict_https_url(raw: &str) -> bool {
+    let t = raw.trim();
+    let Some(rest) = t.strip_prefix("https://") else { return false };
+    if t.len() > 1024 || t.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('.') && !host.contains('@')
+}
+
+fn is_valid_semver_str(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 { return false; }
+    let (no_build, build) = s.split_once('+').map_or((s, None), |(a, b)| (a, Some(b)));
+    let (core, pre) = no_build.split_once('-').map_or((no_build, None), |(a, b)| (a, Some(b)));
+    let nums: Vec<&str> = core.split('.').collect();
+    if nums.len() != 3 || !nums.iter().all(|p| {
+        !(p.is_empty() || (p.len() > 1 && p.starts_with('0')))
+            && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u64>().is_ok()
+    }) {
+        return false;
+    }
+    let ok_id = |seg: &str, no_lz: bool| {
+        !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !(no_lz && seg.len() > 1 && seg.starts_with('0') && seg.bytes().all(|b| b.is_ascii_digit()))
+    };
+    pre.is_none_or(|p| !p.is_empty() && p.split('.').all(|seg| ok_id(seg, true)))
+        && build.is_none_or(|b| !b.is_empty() && b.split('.').all(|seg| ok_id(seg, false)))
+}
+
+fn is_valid_binary_token(raw: &str) -> bool {
+    let t = raw.trim();
+    (1..=128).contains(&t.len()) && !matches!(t, "." | "..")
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn text_interpolates_secret(text: &str, sv: &str) -> bool {
+    if [format!("${{{sv}"), format!("%{sv}%"), format!("{{{{{sv}}}}}")]
+        .iter()
+        .any(|p| text.contains(p))
+    {
+        return true;
+    }
+    let bare = format!("${sv}");
+    text.match_indices(&bare).any(|(idx, _)| {
+        text.as_bytes().get(idx + bare.len()).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+    })
+}
+
+pub fn check_no_secret_refs(
+    plugin: &str,
+    where_label: &str,
+    items: &[String],
+    secret_vars: &BTreeSet<String>,
+) -> Result<(), String> {
+    for item in items {
+        for sv in secret_vars {
+            if text_interpolates_secret(item, sv) {
+                return Err(format!(
+                    "plugin '{plugin}': {where_label} must not interpolate secret '{sv}' (secrets are injected via scoped post-scrub env only)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_direct_argv(
+    plugin: &str,
+    where_label: &str,
+    argv: &[String],
+    secret_vars: &BTreeSet<String>,
+) -> Result<(), String> {
+    if argv.iter().any(|a| a.trim().is_empty() || a.contains('\0')) {
+        return Err(format!("plugin '{plugin}': {where_label} contains an empty or NUL argument"));
+    }
+    if is_shell_wrapper_cmd(argv) {
+        return Err(format!(
+            "plugin '{plugin}': {where_label} invokes a shell wrapper; use direct argv (or `shell = \"...\"` on install/uninstall recipes)"
+        ));
+    }
+    check_no_secret_refs(plugin, where_label, argv, secret_vars)
+}
+
+macro_rules! setup_ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(format!($($arg)+));
+        }
+    };
+}
+
+fn validate_recipe_list(
+    plugin: &str,
+    bin: &str,
+    kind: &str,
+    os: &str,
+    recipes: &[super::manifest::SetupRecipe],
+    secret_vars: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    for r in recipes {
+        let id = r.id.trim();
+        let loc = format!("binary '{bin}' {kind}.{os} recipe '{}'", r.id);
+        setup_ensure!(is_valid_plugin_ident(id) && id.len() <= 64, "plugin '{plugin}': {loc} invalid id");
+        setup_ensure!(ids.insert(id.to_string()), "plugin '{plugin}': {loc} duplicate recipe id");
+        setup_ensure!(
+            r.cmd.is_empty() == r.shell.is_some(),
+            "plugin '{plugin}': {loc} must specify exactly one of non-empty `cmd` or `shell`"
+        );
+        if !r.cmd.is_empty() {
+            check_direct_argv(plugin, &loc, &r.cmd, secret_vars)?;
+        } else if let Some(sh) = &r.shell {
+            setup_ensure!(!sh.trim().is_empty() && !sh.contains('\0'), "plugin '{plugin}': {loc} empty `shell`");
+            check_no_secret_refs(plugin, &loc, std::slice::from_ref(sh), secret_vars)?;
+        }
+        setup_ensure!(
+            r.requires_bin.as_deref().is_none_or(is_valid_binary_token),
+            "plugin '{plugin}': {loc} invalid requires_bin"
+        );
+        setup_ensure!(
+            r.docs_url.as_deref().is_none_or(is_strict_https_url),
+            "plugin '{plugin}': {loc} docs_url must be https://"
+        );
+    }
+    Ok(ids)
+}
+
+/// Validates `[setup]` strictly at manifest load time (zero silent fallback), including cross-field
+/// checks against `manifest_cmd` and `manifest_env` so declared secrets never touch `argv`/`[env]`.
+pub fn validate_manifest_setup(
+    plugin: &str,
+    setup: &super::manifest::ManifestSetup,
+    manifest_cmd: &[String],
+    manifest_env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    use crate::child::{is_forbidden_secret_env_name, is_valid_secret_env_name};
+    let ok_env = |s: &str| s.trim() == s && is_valid_secret_env_name(s) && !is_forbidden_secret_env_name(s);
+
+    let (mut seen_keys, mut seen_envs, mut secret_vars) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for s in &setup.secrets {
+        let key = s.key.as_str();
+        setup_ensure!(ok_env(key), "plugin '{plugin}': invalid setup secret key '{key}'");
+        setup_ensure!(seen_keys.insert(key.to_string()), "plugin '{plugin}': duplicate setup secret key '{key}'");
+        let env_var = s.env_var.as_deref().unwrap_or(key);
+        setup_ensure!(ok_env(env_var), "plugin '{plugin}': secret '{key}' invalid or forbidden env_var '{env_var}'");
+        setup_ensure!(seen_envs.insert(env_var.to_string()), "plugin '{plugin}': duplicate secret env_var '{env_var}'");
+        secret_vars.extend([key.to_string(), env_var.to_string()]);
+        setup_ensure!(
+            s.help_url.as_deref().is_none_or(is_strict_https_url),
+            "plugin '{plugin}': secret '{key}' help_url must be https://"
+        );
+        setup_ensure!(
+            s.placeholder.as_deref().is_none_or(|p| !p.trim().is_empty() && p.len() <= 64),
+            "plugin '{plugin}': secret '{key}' placeholder must be 1..=64 chars"
+        );
+        let mut shared_seen = BTreeSet::new();
+        for peer in &s.shared_with {
+            setup_ensure!(
+                peer.trim() == peer && is_valid_plugin_ident(peer) && peer != plugin && shared_seen.insert(peer.as_str()),
+                "plugin '{plugin}': secret '{key}' invalid or duplicate shared_with '{peer}'"
+            );
+        }
+        setup_ensure!(
+            !manifest_env.contains_key(key) && !manifest_env.contains_key(env_var),
+            "plugin '{plugin}': plaintext [env] must not set declared setup secret '{key}'/'{env_var}'"
+        );
+    }
+
+    check_no_secret_refs(plugin, "cmd/args", manifest_cmd, &secret_vars)?;
+    for (ek, ev) in manifest_env {
+        check_no_secret_refs(plugin, &format!("env.{ek}"), std::slice::from_ref(ev), &secret_vars)?;
+    }
+    setup_ensure!(
+        !setup.require_any_binary || !setup.requires_binaries.is_empty(),
+        "plugin '{plugin}': setup.require_any_binary = true requires [[setup.requires_binaries]]"
+    );
+
+    let mut seen_bins = BTreeSet::new();
+    for b in &setup.requires_binaries {
+        let (name, bin) = (b.name.trim(), b.effective_binary());
+        setup_ensure!((1..=128).contains(&name.len()), "plugin '{plugin}': requires_binaries.name must be 1..=128 chars");
+        setup_ensure!(is_valid_binary_token(bin), "plugin '{plugin}': setup binary '{bin}' must be a bare executable name");
+        setup_ensure!(seen_bins.insert(bin.to_string()), "plugin '{plugin}': duplicate requires_binaries '{bin}'");
+        setup_ensure!(
+            b.config_key.as_deref().is_none_or(|k| !k.trim().is_empty() && is_valid_plugin_ident(k.trim())),
+            "plugin '{plugin}': binary '{bin}' invalid config_key"
+        );
+        setup_ensure!(
+            b.min_version.as_deref().is_none_or(is_valid_semver_str),
+            "plugin '{plugin}': binary '{bin}' invalid SemVer min_version"
+        );
+        if !b.version_args.is_empty() {
+            check_direct_argv(plugin, &format!("binary '{bin}' version_args"), &b.version_args, &secret_vars)?;
+        }
+        setup_ensure!(
+            b.version_regex.as_deref().is_none_or(|s| !s.trim().is_empty())
+                && b.identity_match.as_deref().is_none_or(|s| !s.trim().is_empty()),
+            "plugin '{plugin}': binary '{bin}' version_regex/identity_match must not be empty"
+        );
+        setup_ensure!(
+            b.any_of.as_deref().is_none_or(|g| g.trim() == g && is_valid_plugin_ident(g)),
+            "plugin '{plugin}': binary '{bin}' invalid any_of group"
+        );
+        setup_ensure!(
+            b.docs_url.as_deref().is_none_or(is_strict_https_url),
+            "plugin '{plugin}': binary '{bin}' docs_url must be https://"
+        );
+        let has_manual = b.manual_uninstall_instructions.as_deref().is_some_and(|s| !s.trim().is_empty());
+        for (os, inst) in b.install.iter_all() {
+            let inst_ids = validate_recipe_list(plugin, bin, "install", os, inst, &secret_vars)?;
+            let uninst_ids = validate_recipe_list(plugin, bin, "uninstall", os, b.uninstall.for_os(os), &secret_vars)?;
+            if !has_manual {
+                if let Some(m) = inst_ids.difference(&uninst_ids).next() {
+                    return Err(format!(
+                        "plugin '{plugin}': binary '{bin}' install.{os} recipe '{m}' requires matching uninstall.{os} recipe or manual_uninstall_instructions"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(auth) = &setup.auth {
+        setup_ensure!(
+            auth.probe_rpc.is_none() || auth.probe_cmd.is_empty(),
+            "plugin '{plugin}': setup.auth cannot set both probe_rpc and probe_cmd"
+        );
+        setup_ensure!(
+            auth.probe_rpc.as_deref().is_none_or(|r| {
+                r.trim() == r && (1..=128).contains(&r.len()) && !r.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            }),
+            "plugin '{plugin}': setup.auth invalid probe_rpc"
+        );
+        setup_ensure!(
+            auth.probe_rpc.is_some() || !auth.probe_cmd.is_empty() || !auth.login_cmd.is_empty(),
+            "plugin '{plugin}': setup.auth must declare probe_rpc, probe_cmd, or login_cmd"
+        );
+        for (lbl, argv) in [
+            ("setup.auth.probe_cmd", &auth.probe_cmd),
+            ("setup.auth.login_cmd", &auth.login_cmd),
+            ("setup.auth.device_login_cmd", &auth.device_login_cmd),
+            ("setup.auth.logout_cmd", &auth.logout_cmd),
+        ] {
+            if !argv.is_empty() {
+                check_direct_argv(plugin, lbl, argv, &secret_vars)?;
+            }
+        }
+        setup_ensure!(
+            auth.ok_json_path.as_deref().is_none_or(|p| !p.trim().is_empty()),
+            "plugin '{plugin}': setup.auth.ok_json_path must not be empty"
+        );
+        setup_ensure!(
+            !(auth.ok_json_path.is_some() && auth.probe_format == Some(super::manifest::SetupAuthProbeFormat::ExitCode)),
+            "plugin '{plugin}': setup.auth.ok_json_path requires probe_format = \"json\""
+        );
+        setup_ensure!(
+            auth.docs_url.as_deref().is_none_or(is_strict_https_url),
+            "plugin '{plugin}': setup.auth.docs_url must be https://"
+        );
+        let mut sat_seen = BTreeSet::new();
+        for sk in &auth.satisfies_secrets {
+            setup_ensure!(
+                seen_keys.contains(sk.as_str()) && sat_seen.insert(sk.as_str()),
+                "plugin '{plugin}': setup.auth.satisfies_secrets undeclared or duplicate secret '{sk}'"
+            );
+        }
+    }
+    Ok(())
+}

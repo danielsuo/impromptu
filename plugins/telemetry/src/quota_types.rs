@@ -3,7 +3,7 @@
 
 use crate::events::{CapabilityValue, UnavailableReason};
 use impromptu_turn::JsonSchema;
-pub use impromptu_turn::{slot_windows_serde, QuotaWindow, DEFAULT_USAGE_WINDOW_MS};
+pub use impromptu_models::wire::{slot_windows_serde, QuotaWindow, DEFAULT_USAGE_WINDOW_MS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

@@ -144,7 +144,7 @@ impl SpawnHandle {
             .hook_state_get(&crate::limits::SpawnLimits::restart_key(&info.principal))
             .and_then(|v| serde_json::from_value::<crate::limits::SpawnRestartState>(v).ok())
             .unwrap_or_default();
-        // `GoalShepherd` children run with `keep_alive = true` so they sleep at zero tokens
+        // `TaskShepherd` children run with `keep_alive = true` so they sleep at zero tokens
         // between Store wakes, while `TaskDispatcher` owns their bounded crash/restart recovery
         // and terminal-goal retirement (avoiding duplicate un-tracked respawns here).
         let dispatcher_managed_shepherd = saved.as_ref().is_some_and(|s| {

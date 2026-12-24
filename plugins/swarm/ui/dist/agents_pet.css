@@ -2,7 +2,7 @@
 @layer widgets {
   @keyframes swarm-cat-bob { 50% { transform: translateY(-1px); } }
   @keyframes swarm-cat-tail { 50% { transform: rotate(6deg); } }
-  @keyframes swarm-cat-blink { 94% { transform: scaleY(1); } 97% { transform: scaleY(0.15); } }
+  @keyframes swarm-cat-blink { 94% { transform: scaleY(1); } 97% { transform: scaleY(.15); } }
   @keyframes swarm-cat-alert { 40% { transform: translateY(-1.5px); } }
   @keyframes swarm-cat-warn { 45% { transform: scale(1.06); } }
   @keyframes swarm-cat-pat-wiggle { 30% { transform: rotate(-6deg); } 65% { transform: rotate(6deg); } }
@@ -156,33 +156,31 @@
 
     /* 120Hz GPU-compositor-only motion on outer HTML/SVG layers (:where keeps specificity below stop rules). */
     :scope:where([data-quiet='false'][data-mood='working']) .swarm-cat-bob {
-      animation: swarm-cat-bob 1.8s var(--imp-ease-standard) infinite;
+      animation: swarm-cat-bob 1.8s var(--imp-ease-standard) 3;
     }
     :scope:where([data-quiet='false'][data-mood='working']) .swarm-cat-tail-layer {
-      animation: swarm-cat-tail 1.8s var(--imp-ease-standard) infinite;
+      animation: swarm-cat-tail 1.8s var(--imp-ease-standard) 3;
       transform-origin: 75% 77.5%;
     }
     :scope:where([data-quiet='false'][data-mood='idle']) .swarm-cat-eyes-layer {
-      animation: swarm-cat-blink 6s var(--imp-ease-standard) infinite;
+      animation: swarm-cat-blink 6s var(--imp-ease-standard);
       transform-origin: 50% 56.5%;
     }
     :scope:where([data-quiet='false'][data-mood='attention'][data-tone='danger']) .swarm-cat-bob {
-      animation: swarm-cat-alert 0.28s var(--imp-ease-standard) 2;
+      animation: swarm-cat-alert .28s var(--imp-ease-standard) 2;
     }
     :scope:where([data-quiet='false'][data-mood='attention'][data-tone='warn']) .swarm-cat-bob {
-      animation: swarm-cat-warn 0.32s var(--imp-ease-standard);
+      animation: swarm-cat-warn .32s var(--imp-ease-standard);
     }
     :scope:where([data-quiet='false'][data-patted='true']) .swarm-cat-bob {
-      animation: swarm-cat-pat-wiggle 0.36s var(--imp-ease-standard);
+      animation: swarm-cat-pat-wiggle .36s var(--imp-ease-standard);
       transform-origin: 50% 60%;
     }
     :scope:where([data-quiet='false'][data-patted='true']) .swarm-cat-spark-layer {
-      animation: swarm-cat-spark 0.4s var(--imp-ease-standard);
+      animation: swarm-cat-spark .4s var(--imp-ease-standard);
     }
 
-    imp-popover:not(:popover-open) :scope :is(.swarm-cat-bob, .swarm-cat-layer),
-    :scope[data-quiet='true'] :is(.swarm-cat-bob, .swarm-cat-layer),
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.swarm-cat-bob, .swarm-cat-layer) {
+    :is(imp-popover:not(:popover-open) :scope, :scope[hidden], :scope[data-quiet='true'], :root:is([data-motion='reduce'], [data-motion='reduced']) :scope) :is(.swarm-cat-bob, .swarm-cat-layer) {
       animation: none;
     }
 

@@ -9,7 +9,7 @@ autotests = false
 
 [features]
 default = []
-store = ["dep:impromptu_knowledge", "dep:impromptu_store", "dep:nix", "dep:pulldown-cmark", "dep:toml_edit"]
+store = ["dep:impromptu_knowledge", "dep:impromptu_models", "dep:impromptu_store", "dep:nix", "dep:pulldown-cmark", "dep:toml_edit"]
 
 [[bin]]
 name = "impromptu-swarm"
@@ -35,8 +35,8 @@ path = "tests/channel_policy_test.rs"
 required-features = ["store"]
 
 [[test]]
-name = "goal_pm_test"
-path = "tests/goal_pm_test.rs"
+name = "task_shepherd_test"
+path = "tests/task_shepherd_test.rs"
 required-features = ["store"]
 
 [[test]]
@@ -125,6 +125,7 @@ async-trait.workspace = true
 globset.workspace = true
 impromptu_core.workspace = true
 impromptu_knowledge = { workspace = true, optional = true }
+impromptu_models = { workspace = true, optional = true }
 impromptu_store = { workspace = true, optional = true }
 nix = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }

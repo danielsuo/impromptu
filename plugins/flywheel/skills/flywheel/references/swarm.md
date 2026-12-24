@@ -79,7 +79,7 @@ Group (`Plugin`)                   | Canonical Owner                            
 `ActorLiveness` (`actor_liveness`) | `plugins/swarm/src/actor_bridge/liveness.rs`             | `store.commit.after`, `cron.tick`: marks stale-heartbeat agent actors offline (`trace.actor_offline`; never expires humans).
 `PathLocks` / `PoolCaps`           | `plugins/swarm/src/{path_locks,pool_caps}.rs`            | Legacy `plugins/swarm/plugin.toml` lease/cap groups (superseded in isolated-workspace pools by `[deploy.*].max_concurrent`, `SpareQuota`, and `MergeTrain`).
 
-### Scoped `pm-task-<id>` Shepherds (`plugins/swarm/src/goal_pm.rs`) `[Live at HEAD]`
+### Scoped `pm-task-<id>` Shepherds (`plugins/swarm/src/task_shepherd.rs`) `[Live at HEAD]`
 
 `goal_upsert` with `owner = "pm:new"` / `"role:pm"` binds scoped
 `agent:pm-task-<id>` (`PoolScope::Goal`, `PoolBinding::GoalShepherd`); focused

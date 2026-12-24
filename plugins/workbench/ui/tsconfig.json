@@ -5,6 +5,7 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
+    "removeComments": true,
     "paths": {
       "@imp/theme": ["../../../ui/theme/index.ts"],
       "@imp/theme/*": ["../../../ui/theme/*"],

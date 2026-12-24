@@ -30,7 +30,7 @@ import {
   purgeAll,
   purgeInstance,
 } from '../core/dist/idb.js';
-import type { SwAckMsg } from '../core/sw.ts';
+import type { SwAckMsg, SwVersionMiss } from '../core/sw.ts';
 import {
   SW_CACHE_PREFIX,
   createSwController,
@@ -52,10 +52,10 @@ import {
   verifyFrameMessage,
 } from '../core/transports/dist/frame.js';
 import { createMemoryTransport } from '../core/transports/dist/memory.js';
-import type { EventSourceLike, MuxPort, SseClientMsg, SseWorkerMsg } from '../core/transports/sse_worker.ts';
-import { buildEventsUrl, createSseMuxHub, formatCursorVector, probeAuthStatus } from '../core/transports/dist/sse_worker.js';
-import type { InboundSyncEvent, SyncCursor, SyncTransport, TransportCommitRequest, TransportReadQuery } from '../core/transports/store.ts';
-import { createStoreTransport, isValidClientOpId, sqlLike } from '../core/transports/dist/store.js';
+import type { EventSourceLike, MuxPort, SseClientMsg, SseWorkerMsg } from '../core/host/sse_worker.ts';
+import { buildEventsUrl, createSseMuxHub, formatCursorVector, probeAuthStatus } from '../core/host/dist/sse_worker.js';
+import type { InboundSyncEvent, SyncCursor, SyncTransport, TransportCommitRequest, TransportReadQuery } from '../core/host/store.ts';
+import { createStoreTransport, isValidClientOpId, sqlLike } from '../core/host/dist/store.js';
 
 const CORE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'core');
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -302,8 +302,8 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
     const files = [
       'idb.ts',
       'sw.ts',
-      'transports/sse_worker.ts',
-      'transports/store.ts',
+      'host/sse_worker.ts',
+      'host/store.ts',
       'transports/frame.ts',
       'transports/memory.ts',
     ];
@@ -311,7 +311,10 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
     for (const rel of files) {
       const src = readFileSync(resolve(CORE_DIR, rel), 'utf8');
       totalLines += src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
-      assert.equal(/:\s*any\b|\bas\s+any\b/.test(src), false, `${rel} must not use any`);
+      assert.equal(/:\s*any\b|\bas\s+any\b|@ts-(?:ignore|expect-error|nocheck)\b/.test(src), false, `${rel} must not use any or @ts-*`);
+      if (rel === 'sw.ts') {
+        assert.equal(/\/\/[^\n]*\u00a7/.test(src), false, 'sw.ts must not contain section-sign in // line comments');
+      }
       assert.equal(/components\//.test(src), false, `${rel} must not import ui/components`);
       assert.equal(/window\.postMessage|globalThis\.postMessage|postMessage\([^)]*['"]\*['"]/.test(src), false, `${rel} must not use window.postMessage`);
       for (const m of src.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
@@ -563,7 +566,7 @@ describe('ui/core/idb.ts', () => {
   });
 });
 
-describe('ui/core/transports/sse_worker.ts', () => {
+describe('ui/core/host/sse_worker.ts', () => {
   it('multiplexes 2 tabs over 1 SSE stream, routes by tabId, survives abrupt close & dead port, and advances cursors monotonically', async () => {
     assert.equal(
       formatCursorVector([
@@ -668,7 +671,7 @@ describe('ui/core/transports/sse_worker.ts', () => {
   });
 });
 
-describe('ui/core/transports/store.ts', () => {
+describe('ui/core/host/store.ts', () => {
   it('matches live /api/{events,read,commit,ops} wire contract, SharedWorker + Safari fallback, silent reconnect, and 401 wipe', async () => {
     assert.equal(sqlLike('helloXworld', 'hello\\_%'), false);
     assert.equal(sqlLike('hello_world', 'hello\\_%'), true);
@@ -703,36 +706,53 @@ describe('ui/core/transports/store.ts', () => {
       };
       if (u.pathname === '/api/read') {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown> | string;
-        if (body === 'SyncMeta') {
-          return new Response(JSON.stringify({ SyncMeta: { store_uid: 'uid-live', schema_version: 2, head_seq: 12, events_floor_seq: 3 } }), { headers: syncHeaders });
-        }
+        const serveOne = (q: Record<string, unknown> | string): { status?: number; result: unknown } => {
+          if (q === 'SyncMeta') {
+            return { result: { SyncMeta: { store_uid: 'uid-live', schema_version: 2, head_seq: 12, events_floor_seq: 3 } } };
+          }
+          if (typeof q === 'object' && 'Nodes' in q) {
+            return { result: { Nodes: [makeNode('n1', 2, { title: 'snap' })] } };
+          }
+          if (typeof q === 'object' && 'TagCounts' in q) {
+            return { result: { TagCounts: [{ tag: 'note', count: 1 }] } };
+          }
+          if (typeof q === 'object' && 'Node' in q) {
+            if (failNodeHydrate) return { status: 503, result: { error: 'db busy' } };
+            const id = (q['Node'] as { id: string }).id;
+            return { result: { Node: makeNode(id, 3, { title: `hydrated:${id}` }) } };
+          }
+          if (typeof q === 'object' && 'TableGet' in q) {
+            const pk = (q['TableGet'] as { pk: Record<string, unknown> }).pk;
+            if ('Text' in pk) return { status: 400, result: { error: 'type mismatch: expected Int' } };
+            const n = pk['Int'] as number;
+            return { result: { TableRow: { columns: { id: { Int: n }, name: { Text: 'alpha' }, done: { Bool: true } }, version: 4 } } };
+          }
+          if (typeof q === 'object' && 'TableQuery' in q) {
+            return {
+              result: {
+                TableRows: [
+                  { columns: { id: { Text: 'r1' }, label: { Text: 'foo_1' } }, version: 1 },
+                  { columns: { id: { Text: 'r2' }, label: { Text: 'bar_2' } }, version: 1 },
+                ],
+              },
+            };
+          }
+          return { status: 400, result: { error: 'unknown read' } };
+        };
         if (typeof body === 'object' && 'Snapshot' in body) {
+          const reads = (body['Snapshot'] as { reads: Array<Record<string, unknown> | string> }).reads;
+          const results: unknown[] = [];
+          for (const q of reads) {
+            const r = serveOne(q);
+            if (r.status && r.status !== 200) return new Response(JSON.stringify(r.result), { status: r.status });
+            results.push(r.result);
+          }
           return new Response(JSON.stringify({
-            Snapshot: {
-              store_uid: 'uid-live', schema_version: 2, seq: 12, events_floor_seq: 3,
-              results: [{ Nodes: [makeNode('n1', 2, { title: 'snap' })] }, { TagCounts: [{ tag: 'note', count: 1 }] }],
-            },
+            Snapshot: { store_uid: 'uid-live', schema_version: 2, seq: 12, events_floor_seq: 3, results },
           }), { headers: syncHeaders });
         }
-        if (typeof body === 'object' && 'Node' in body) {
-          if (failNodeHydrate) return new Response(JSON.stringify({ error: 'db busy' }), { status: 503 });
-          const id = (body['Node'] as { id: string }).id;
-          return new Response(JSON.stringify({ Node: makeNode(id, 3, { title: `hydrated:${id}` }) }), { headers: syncHeaders });
-        }
-        if (typeof body === 'object' && 'TableGet' in body) {
-          const pk = (body['TableGet'] as { pk: Record<string, unknown> }).pk;
-          if ('Text' in pk) return new Response(JSON.stringify({ error: 'type mismatch: expected Int' }), { status: 400 });
-          const n = pk['Int'] as number;
-          return new Response(JSON.stringify({ TableRow: { columns: { id: { Int: n }, name: { Text: 'alpha' }, done: { Bool: true } }, version: 4 } }), { headers: syncHeaders });
-        }
-        if (typeof body === 'object' && 'TableQuery' in body) {
-          return new Response(JSON.stringify({
-            TableRows: [
-              { columns: { id: { Text: 'r1' }, label: { Text: 'foo_1' } }, version: 1 },
-              { columns: { id: { Text: 'r2' }, label: { Text: 'bar_2' } }, version: 1 },
-            ],
-          }), { headers: syncHeaders });
-        }
+        const single = serveOne(body);
+        return new Response(JSON.stringify(single.result), { status: single.status ?? 200, headers: syncHeaders });
       }
       if (u.pathname === '/api/commit') {
         const body = JSON.parse(String(init?.body)) as { client_op_id: string; preconditions: unknown[]; ops: unknown[] };
@@ -1411,6 +1431,431 @@ describe('ui/core/sw.ts', () => {
     await swB.clearCaches();
     assert.deepEqual(await navCaches.keys(), []);
   });
+
+  it('S3b: handles navigationPreload hit/miss/purge races, allowHotReload v1->v2->v3 rollover, and evicted-pin VERSION_MISS', async () => {
+    const origin = 'https://imp.example.test';
+    const navReq = (path: string, headers?: HeadersInit): Request =>
+      Object.defineProperty(new Request(`${origin}${path}`, headers ? { headers } : undefined), 'mode', { value: 'navigate' });
+    const makeStreamResponse = (text: string, onCancel: () => void, status = 200): Response => {
+      const bytes = new TextEncoder().encode(text);
+      let pushed = false;
+      return new Response(new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (!pushed) {
+            pushed = true;
+            c.enqueue(bytes);
+          }
+        },
+        cancel() {
+          onCancel();
+        },
+      }), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' } });
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. navigationPreload: miss consumes preload in 1 hop (no duplicate fetch), undefined/reject/absent fall back
+      //    to fetch(req), 401/403 pass through, warm cache hit returns 0-RTT and cancels/settles unused preload,
+      //    and PURGE_AUTH / AUTH_EXPIRED / CLEAR_CACHES mid-navigation discard pre-epoch preload responses.
+      const caches = makeFakeCaches();
+      let netCalls = 0;
+      const netFetch: typeof fetch = async (input) => {
+        netCalls++;
+        const u = new URL(input instanceof Request ? input.url : String(input));
+        if (u.pathname === '/imp/shell.html') {
+          return new Response('<html>cached-shell-v1</html>', {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' },
+          });
+        }
+        if (u.pathname.startsWith('/imp/assets/')) {
+          return new Response(`export const p = ${JSON.stringify(u.pathname)};`, {
+            status: 200,
+            headers: { 'cache-control': 'public, max-age=31536000, immutable' },
+          });
+        }
+        return new Response(`<html>net:${netCalls}</html>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      };
+      const sw = createSwController({ origin, caches, instanceId: 'inst_pre', basePath: '/imp', fetch: netFetch });
+
+      // Uncached miss consumes valid preloadResponse with 0 fallback fetch(req) calls.
+      const missHit = await sw.handleFetch(
+        navReq('/imp/chat'),
+        '',
+        'c-miss',
+        Promise.resolve(new Response('<html>preloaded-1hop</html>', { status: 200, headers: { 'content-type': 'text/html' } })),
+      );
+      assert.equal(await missHit?.text(), '<html>preloaded-1hop</html>');
+      assert.equal(netCalls, 0);
+      assert.deepEqual(await caches.keys(), []);
+
+      // Uncached 401 preload passes straight through without extra fetch.
+      const auth401 = await sw.handleFetch(
+        navReq('/imp/chat'),
+        '',
+        'c-401',
+        Promise.resolve(new Response('login', { status: 401 })),
+      );
+      assert.equal(auth401?.status, 401);
+      assert.equal(netCalls, 0);
+
+      // Undefined, rejected, and omitted preloadResponse each fall back cleanly to fetch(req).
+      const undefRes = await sw.handleFetch(navReq('/imp/chat'), '', 'c-u', Promise.resolve(undefined));
+      assert.equal(await undefRes?.text(), '<html>net:1</html>');
+      const rejRes = await sw.handleFetch(navReq('/imp/chat'), '', 'c-r', Promise.reject(new TypeError('preload aborted')));
+      assert.equal(await rejRes?.text(), '<html>net:2</html>');
+      const noPreRes = await sw.handleFetch(navReq('/imp/chat'), '', 'c-n');
+      assert.equal(await noPreRes?.text(), '<html>net:3</html>');
+      assert.equal(netCalls, 3);
+
+      // Bypass rules stay strictly enforced with preloadResponse attached (including rejecting preload).
+      for (const p of [
+        '/imp/api/read',
+        '/imp/auth/login',
+        '/imp/widget_frame',
+        '/imp/widget_frame/x',
+        '/imp/.well-known/impromptu',
+        '/imp/healthz',
+        '/imp/readyz',
+        '/imp/sw.js',
+        '/imp/manifest.json',
+        '/imp/?token=login-tok',
+      ]) {
+        assert.equal(sw.handleFetch(navReq(p), '', '', Promise.reject(new Error('bypassed'))), null, `must bypass ${p}`);
+      }
+      assert.equal(sw.handleFetch(navReq('/imp/', { authorization: 'Bearer s' }), '', '', Promise.resolve(undefined)), null);
+      assert.equal(sw.handleFetch(navReq('/imp/', { range: 'bytes=0-4' }), '', '', Promise.resolve(undefined)), null);
+
+      // Warm /shell.html hit returns 0-RTT before a slow preload resolves, cancels the preload body once it arrives,
+      // and swallows a rejected preload with 0 unhandled rejections.
+      const H1 = '1111111111111111';
+      const ack1 = await sw.precache('v1', [`/imp/assets/${H1}/ui/boot.js`], '/imp/shell.html', 'c1');
+      assert.equal(ack1.type === 'PRECACHE_ACK' && ack1.ok && ack1.active, true);
+      const callsAfterPrecache = netCalls;
+      let warmPreCanceled = false;
+      let resolveWarmPre!: (r: Response | undefined) => void;
+      const warmPre = new Promise<Response | undefined>((r) => { resolveWarmPre = r; });
+      const warmNav = await sw.handleFetch(navReq('/imp/tasks'), '', 'c-warm', warmPre);
+      assert.equal(await warmNav?.text(), '<html>cached-shell-v1</html>');
+      assert.equal(netCalls, callsAfterPrecache);
+      resolveWarmPre(makeStreamResponse('<html>unused-preload</html>', () => { warmPreCanceled = true; }));
+      await sleep(10);
+      assert.equal(warmPreCanceled, true, 'unused warm-hit preloadResponse body must be cancelled');
+
+      const warmRejNav = await sw.handleFetch(navReq('/imp/tasks'), '', 'c-warm2', Promise.reject(new Error('preload reset')));
+      assert.equal(await warmRejNav?.text(), '<html>cached-shell-v1</html>');
+      assert.equal(netCalls, callsAfterPrecache);
+
+      // Warm cache-read + PURGE_AUTH mid-navigation: increments epoch before cache match completes, never leaks stale
+      // cached shell bytes, cancels racing preloadResponse, and falls back to fresh post-purge fetch(req).
+      let releaseWarmMatch: (() => void) | null = null;
+      const origHas = caches.has.bind(caches);
+      caches.has = async (name: string): Promise<boolean> => {
+        if (releaseWarmMatch !== null) await new Promise<void>((r) => { releaseWarmMatch = r; });
+        return origHas(name);
+      };
+      releaseWarmMatch = () => {};
+      let warmPurgeCanceled = false;
+      let resolveWarmPurgePre!: (r: Response | undefined) => void;
+      const warmPurgePre = new Promise<Response | undefined>((r) => { resolveWarmPurgePre = r; });
+      const warmBefore = netCalls;
+      const warmRaceP = sw.handleFetch(navReq('/imp/warm-purge'), '', 'c-wp', warmPurgePre)!;
+      await tick();
+      const wpT0 = performance.now();
+      const wpAck = await sw.purgeAuth();
+      assert.equal(wpAck.ok, true);
+      assert.ok(performance.now() - wpT0 <= 100);
+      const unblock = releaseWarmMatch;
+      releaseWarmMatch = null;
+      caches.has = origHas;
+      unblock();
+      resolveWarmPurgePre(makeStreamResponse('<html>stale-pre-logout</html>', () => { warmPurgeCanceled = true; }));
+      const warmRaceRes = await warmRaceP;
+      await sleep(5);
+      assert.equal(warmPurgeCanceled, true);
+      assert.equal(await warmRaceRes.text(), `<html>net:${warmBefore + 1}</html>`);
+      assert.deepEqual(await caches.keys(), []);
+
+      // Miss preload + PURGE_AUTH, CLEAR_CACHES, and AUTH_EXPIRED while preloadResponse is in flight drop & cancel
+      // the pre-epoch preload, never cache stale shell bytes, and finish <= 100 ms.
+      for (const mode of ['purgeAuth', 'clearCaches', 'authExpired'] as const) {
+        let raceCanceled = false;
+        let resolveRace!: (r: Response | undefined) => void;
+        const racePre = new Promise<Response | undefined>((r) => { resolveRace = r; });
+        const beforeCalls = netCalls;
+        const navP = sw.handleFetch(navReq('/imp/race'), '', `c-${mode}`, racePre)!;
+        await tick();
+        const t0 = performance.now();
+        if (mode === 'purgeAuth') await sw.purgeAuth();
+        else if (mode === 'clearCaches') await sw.clearCaches();
+        else await sw.authExpired();
+        const elapsed = performance.now() - t0;
+        assert.ok(elapsed <= 100, `${mode} exceeded 100 ms (${elapsed.toFixed(1)} ms)`);
+        resolveRace(makeStreamResponse('<html>stale-pre-logout</html>', () => { raceCanceled = true; }));
+        const raceRes = await navP;
+        await sleep(5);
+        assert.equal(raceCanceled, true, `${mode} must cancel racing pre-epoch preloadResponse`);
+        assert.equal(await raceRes.text(), `<html>net:${beforeCalls + 1}</html>`);
+        assert.deepEqual(await caches.keys(), []);
+        if (mode === 'authExpired') {
+          assert.equal(sw.handleFetch(navReq('/imp/after-401')), null);
+        }
+      }
+
+      // Non-shell response header guards reject Set-Cookie, Vary: *, private (non-plugin), and no-store (even on plugin).
+      const guardFetch: typeof fetch = async (input) => {
+        const p = new URL(input instanceof Request ? input.url : String(input)).pathname;
+        if (p.endsWith('/shell.html')) return new Response('<html>ok</html>', { status: 200, headers: { 'cache-control': 'public, max-age=0, must-revalidate' } });
+        if (p.endsWith('/cookie.js')) return new Response('x', { status: 200, headers: { 'set-cookie': 's=1', 'cache-control': 'public, max-age=60' } });
+        if (p.endsWith('/vary.js')) return new Response('x', { status: 200, headers: { vary: 'Accept-Encoding, *', 'cache-control': 'public, max-age=60' } });
+        if (p.endsWith('/nostore.js')) return new Response('x', { status: 200, headers: { 'cache-control': 'private, no-store' } });
+        return new Response('x', { status: 200, headers: { 'cache-control': 'private, max-age=31536000, immutable' } });
+      };
+      const guardSw = createSwController({ origin, caches, instanceId: 'inst_guard', fetch: guardFetch });
+      for (const bad of [
+        `/assets/${H1}/ui/cookie.js`,
+        `/assets/${H1}/ui/vary.js`,
+        `/assets/${H1}/ui/priv.js`,
+        `/plugin-assets/workbench/${H1}/ui/nostore.js`,
+      ]) {
+        const r = await guardSw.precache('vbad', [bad], '/shell.html');
+        assert.equal(r.type === 'PRECACHE_ACK' && r.ok, false, `must reject ${bad}`);
+      }
+      assert.deepEqual(await caches.keys(), []);
+
+      // 2. Rapid hot-reload v1 -> v2 -> v3 rollover (+ out-of-order stale precache), per-client pinning,
+      //    shared hashed-asset reuse across staged versions, and evicted-pin targeted VERSION_MISS.
+      const hrCaches = makeFakeCaches();
+      const live = new Set<string>(['tab-1']);
+      const broadcasts: SwAckMsg[] = [];
+      const targeted: Array<{ clientId: string; msg: SwAckMsg }> = [];
+      const hrHits = new Map<string, number>();
+      const V1 = 'aaaa1111aaaa1111';
+      const V2 = 'bbbb2222bbbb2222';
+      const V3 = 'cccc3333cccc3333';
+      const V4 = 'dddd4444dddd4444';
+      const SHARED_V23 = `/plugin-assets/workbench/${V2}/ui/dist/shared.js`;
+      let serverVer = V1;
+      let releaseStale: (() => void) | null = null;
+      const hrFetch: typeof fetch = async (input) => {
+        const p = new URL(input instanceof Request ? input.url : String(input)).pathname;
+        hrHits.set(p, (hrHits.get(p) ?? 0) + 1);
+        if (p === '/shell.html') {
+          return new Response(`<html>build:${serverVer}</html>`, {
+            status: 200,
+            headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=0, must-revalidate' },
+          });
+        }
+        if (p.endsWith('/stale-slow.js')) {
+          await new Promise<void>((r) => { releaseStale = r; });
+          return new Response('export const ver = "stale";', { status: 200, headers: { 'cache-control': 'public, max-age=31536000, immutable' } });
+        }
+        if (p === SHARED_V23 && (serverVer === V2 || serverVer === V3 || serverVer === V4)) {
+          return new Response('export const shared = "v23";', { status: 200, headers: { 'cache-control': 'private, max-age=31536000, immutable' } });
+        }
+        if (p.startsWith(`/assets/${serverVer}/`) || p.startsWith(`/plugin-assets/workbench/${serverVer}/`)) {
+          return new Response(`export const ver = ${JSON.stringify(serverVer)};`, {
+            status: 200,
+            headers: { 'cache-control': p.startsWith('/plugin-assets/') ? 'private, max-age=31536000, immutable' : 'public, max-age=31536000, immutable' },
+          });
+        }
+        return new Response('evicted/old build', { status: 404 });
+      };
+      const hrSw = createSwController({
+        origin,
+        caches: hrCaches,
+        instanceId: 'inst_hr',
+        fetch: hrFetch,
+        listClientIds: async () => [...live],
+        broadcast: (m) => broadcasts.push(m),
+        notifyClient: (clientId, msg) => targeted.push({ clientId, msg }),
+      });
+
+      // Boot & pin tab-1 on V1.
+      assert.deepEqual(
+        await hrSw.precache(V1, [`/assets/${V1}/ui/boot.js`, `/assets/${V1}/ui/lazy.js`], '/shell.html', 'tab-1'),
+        { type: 'PRECACHE_ACK', ok: true, uiVersion: V1, active: true },
+      );
+      // Rapid rollover V1 -> V2 -> V3 while tab-1 stays pinned on V1 (plus an in-flight out-of-order stale build).
+      serverVer = V2;
+      const stalePrecache = hrSw.precache('bbbb1999bbbb1999', [`/assets/${V2}/ui/stale-slow.js`], '/shell.html');
+      await tick();
+      const ackV2 = await hrSw.precache(V2, [`/assets/${V2}/ui/boot.js`, SHARED_V23], '/shell.html');
+      assert.deepEqual(ackV2, { type: 'PRECACHE_ACK', ok: true, uiVersion: V2, active: false });
+      assert.equal(hrSw.activeVersion, V1);
+      assert.equal(hrSw.stagedVersion, V2);
+      assert.equal(hrHits.get(SHARED_V23), 1);
+
+      serverVer = V3;
+      const ackV3 = await hrSw.precache(V3, [`/assets/${V3}/ui/boot.js`, SHARED_V23], '/shell.html');
+      assert.deepEqual(ackV3, { type: 'PRECACHE_ACK', ok: true, uiVersion: V3, active: false });
+      assert.equal(hrSw.activeVersion, V1);
+      assert.equal(hrSw.stagedVersion, V3);
+      assert.equal(hrHits.get(SHARED_V23), 1, 'V3 rollover must reuse unchanged hashed plugin asset from staged V2');
+      // Unpinned V2 is swept immediately while pinned V1 + staged V3 remain.
+      assert.deepEqual((await hrCaches.keys()).sort(), [versionCacheName(V1, 'inst_hr'), versionCacheName(V3, 'inst_hr')].sort());
+
+      // Out-of-order older precache finishing after V3 must NOT overwrite staged V3 or leave a stray cache.
+      releaseStale?.();
+      await stalePrecache;
+      assert.equal(hrSw.activeVersion, V1);
+      assert.equal(hrSw.stagedVersion, V3);
+      assert.deepEqual((await hrCaches.keys()).sort(), [versionCacheName(V1, 'inst_hr'), versionCacheName(V3, 'inst_hr')].sort());
+      assert.deepEqual(
+        broadcasts.filter((m) => m.type === 'UPDATE_READY').map((m) => m.uiVersion),
+        [V2, V3],
+      );
+
+      // Tab 1 still loads pinned V1 chunk (0 network, 0 V3 mixing); Tab 2 navigation promotes V3 atomically.
+      const t1Chunk = await hrSw.handleFetch(new Request(`${origin}/assets/${V1}/ui/lazy.js`), 'tab-1');
+      assert.equal(await t1Chunk?.text(), `export const ver = "${V1}";`);
+      assert.equal(hrHits.get(`/assets/${V1}/ui/lazy.js`), 1);
+
+      live.add('tab-2');
+      const t2Nav = await hrSw.handleFetch(navReq('/'), '', 'tab-2');
+      assert.equal(await t2Nav?.text(), `<html>build:${V3}</html>`);
+      assert.equal(hrSw.activeVersion, V3);
+      assert.equal(hrSw.stagedVersion, null);
+      // Tab 1 cache stays retained until unpinned.
+      assert.equal(await hrCaches.has(versionCacheName(V1, 'inst_hr')), true);
+
+      // Simulate browser quota eviction of V1 cache while tab-1 is still open and requests a lazy V1 chunk:
+      // returns clean 404 (zero V3 mix, zero zombie ver:V1 bucket) and sends one targeted VERSION_MISS to tab-1 only.
+      await hrCaches.delete(versionCacheName(V1, 'inst_hr'));
+      // Non-chunk 404 and single-use sandboxed frame capability 404 do NOT emit false VERSION_MISS.
+      const img404 = await hrSw.handleFetch(new Request(`${origin}/assets/${V1}/ui/icon.png`), 'tab-1');
+      assert.equal(img404?.status, 404);
+      const cap404 = await hrSw.handleFetch(
+        new Request(`${origin}/plugin-assets/workbench/${V1}/0123456789abcdef0123456789abcdef/ui/dist/entry.js`),
+        'tab-1',
+      );
+      assert.equal(cap404?.status, 404);
+      assert.equal(targeted.length, 0);
+
+      const miss1 = await hrSw.handleFetch(new Request(`${origin}/assets/${V1}/ui/lazy.js`), 'tab-1');
+      assert.equal(miss1?.status, 404);
+      const miss2 = await hrSw.handleFetch(new Request(`${origin}/plugin-assets/workbench/${V1}/ui/dist/extra.js`), 'tab-1');
+      assert.equal(miss2?.status, 404);
+      assert.equal(await hrCaches.has(versionCacheName(V1, 'inst_hr')), false, 'must not recreate zombie ver:V1 bucket');
+      assert.deepEqual(targeted, [{
+        clientId: 'tab-1',
+        msg: {
+          type: 'VERSION_MISS',
+          uiVersion: V1,
+          url: `${origin}/assets/${V1}/ui/lazy.js`,
+          activeVersion: V3,
+          stagedVersion: null,
+        },
+      }]);
+      // Tab 2 on V3 is unaffected and serves V3 chunks cleanly; single-chunk eviction inside a live bucket also emits VERSION_MISS.
+      const t2Boot = await hrSw.handleFetch(new Request(`${origin}/assets/${V3}/ui/boot.js`), 'tab-2');
+      assert.equal(await t2Boot?.text(), `export const ver = "${V3}";`);
+      const t2PartialMiss = await hrSw.handleFetch(new Request(`${origin}/assets/${V2}/ui/evicted-chunk.js`), 'tab-2');
+      assert.equal(t2PartialMiss?.status, 404);
+      assert.equal(targeted.length, 2);
+      assert.deepEqual(targeted[1], {
+        clientId: 'tab-2',
+        msg: {
+          type: 'VERSION_MISS',
+          uiVersion: V3,
+          url: `${origin}/assets/${V2}/ui/evicted-chunk.js`,
+          activeVersion: V3,
+          stagedVersion: null,
+        },
+      });
+
+      // Tab 1 reloads cleanly onto V3, then V4 stages and ACTIVATE_VERSION promotes V4 & sweeps V3 once unpinned.
+      const t1Reload = await hrSw.handleFetch(navReq('/'), '', 'tab-1');
+      assert.equal(await t1Reload?.text(), `<html>build:${V3}</html>`);
+      serverVer = V4;
+      const ackV4 = await hrSw.precache(V4, [`/assets/${V4}/ui/boot.js`], '/shell.html');
+      assert.equal(ackV4.type === 'PRECACHE_ACK' && ackV4.ok && !ackV4.active, true);
+      hrSw.releaseClient('tab-1');
+      hrSw.releaseClient('tab-2');
+      assert.deepEqual(await hrSw.activate(V4), { type: 'ACTIVATE_ACK', ok: true, activeVersion: V4 });
+      assert.deepEqual(await hrCaches.keys(), [versionCacheName(V4, 'inst_hr')]);
+
+      // 3. registerServiceWorker hotReload vs allowHotReload + Zone A guard + onVersionMiss & controllerchange re-pin.
+      const sentMsgs: unknown[] = [];
+      const swcListeners = new Map<string, Set<(e: unknown) => void>>();
+      const fakeWorker = {
+        state: 'activated',
+        postMessage(msg: unknown, transfer?: Transferable[]) {
+          sentMsgs.push(msg);
+          const port = transfer?.[0] as MessagePort | undefined;
+          const m = msg as { type?: string; uiVersion?: string };
+          if (port && m.type === 'PRECACHE_VERSION') {
+            port.postMessage({ type: 'PRECACHE_ACK', ok: true, uiVersion: m.uiVersion ?? '', active: true });
+          } else if (port && m.type === 'ACTIVATE_VERSION') {
+            port.postMessage({ type: 'ACTIVATE_ACK', ok: true, activeVersion: m.uiVersion ?? null });
+          }
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as ServiceWorker;
+      let regCount = 0;
+      const hotSwc = {
+        controller: fakeWorker,
+        addEventListener(t: string, fn: (e: unknown) => void) {
+          let s = swcListeners.get(t);
+          if (!s) { s = new Set(); swcListeners.set(t, s); }
+          s.add(fn);
+        },
+        removeEventListener(t: string, fn: (e: unknown) => void) {
+          swcListeners.get(t)?.delete(fn);
+        },
+        async register() {
+          regCount++;
+          return { active: fakeWorker } as unknown as ServiceWorkerRegistration;
+        },
+      } as unknown as ServiceWorkerContainer;
+
+      // Default hotReload: true and explicit allowHotReload: false stay skipped; Zone A stays skipped even with allowHotReload: true.
+      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin, hotReload: true })).supported, false);
+      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin, hotReload: true, allowHotReload: false })).supported, false);
+      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', allowHotReload: true })).supported, false);
+      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', hotReload: true, allowHotReload: true })).supported, false);
+      assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'https://appassets.androidplatform.net', hotReload: true, allowHotReload: true })).supported, false);
+      assert.equal(regCount, 0);
+
+      // Explicit allowHotReload: true registers, pins uiVersion (re-pinning across controllerchange), and delivers onVersionMiss.
+      const seenMisses: SwVersionMiss[] = [];
+      const seenUpdates: string[] = [];
+      const handle = await registerServiceWorker({
+        serviceWorker: hotSwc,
+        caches: hrCaches,
+        origin,
+        hotReload: true,
+        allowHotReload: true,
+        uiVersion: V3,
+        onUpdateReady: (v) => seenUpdates.push(v),
+        onVersionMiss: (m) => seenMisses.push(m),
+      });
+      assert.equal(handle.supported, true);
+      assert.equal(regCount, 1);
+      assert.deepEqual(sentMsgs, [{ type: 'PIN_CLIENT', uiVersion: V3 }]);
+      for (const fn of swcListeners.get('controllerchange') ?? []) fn({});
+      assert.equal(sentMsgs.filter((m) => (m as { type?: string }).type === 'PIN_CLIENT').length, 2);
+      for (const fn of swcListeners.get('message') ?? []) {
+        fn({ data: { type: 'UPDATE_READY', uiVersion: V4 } });
+        fn({ data: { type: 'VERSION_MISS', uiVersion: V3, url: `${origin}/assets/${V3}/ui/lazy.js`, activeVersion: V4, stagedVersion: null } });
+      }
+      assert.deepEqual(seenUpdates, [V4]);
+      assert.deepEqual(seenMisses, [{ uiVersion: V3, url: `${origin}/assets/${V3}/ui/lazy.js`, activeVersion: V4, stagedVersion: null }]);
+      handle.releaseClient();
+      assert.equal((sentMsgs.at(-1) as { type?: string })?.type, 'RELEASE_CLIENT');
+      handle.dispose();
+      assert.equal(swcListeners.get('message')?.size ?? 0, 0);
+      assert.equal(swcListeners.get('controllerchange')?.size ?? 0, 0);
+
+      await sleep(10);
+      assert.deepEqual(unhandled, [], 'expected zero unhandled rejections across navigationPreload & rollover tests');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
 
 describe('M2a cross-module boundary regressions', () => {
@@ -1964,6 +2409,7 @@ describe('M2a cross-module boundary regressions', () => {
       const p1 = tr.read('default', q, a1.signal);
       const p2 = tr.read('default', q, a2.signal);
       const p3 = tr.read('default', q, a3.signal);
+      await Promise.resolve();
       assert.equal(readHits, 1, '3 identical concurrent reads must share 1 HTTP POST /api/read');
 
       // Aborting 1 of 3 callers rejects only that caller without cancelling the shared fetch.
@@ -1981,12 +2427,14 @@ describe('M2a cross-module boundary regressions', () => {
       assert.equal(pendingCommits.length, 1);
       const aMid = new AbortController();
       const pMid = tr.read('default', q, aMid.signal);
+      await Promise.resolve();
       assert.equal(readHits, 2, 'mid-commit read must not coalesce onto pre-commit read #1');
       pendingCommits.shift()!();
       const commitRes = await commitP;
       assert.equal(commitRes.ok, true, 'mock /api/commit must settle ok:true');
       const aPost = new AbortController();
       const pPost = tr.read('default', q, aPost.signal);
+      await Promise.resolve();
       assert.equal(readHits, 3, 'post-commit read must not coalesce onto stale mid-commit read #2');
 
       pending[0]!.resolve(10);
@@ -2011,6 +2459,7 @@ describe('M2a cross-module boundary regressions', () => {
         { kind: 'table', table: 'usage', filters: [{ col: 'model', op: 'like', val: 'beta%' }] },
         sig,
       );
+      await Promise.resolve();
       assert.equal(readHits, 4, 'concurrent table like filters with identical wire body share 1 fetch');
       pending[3]!.resolve(100);
       const [resA, resB] = await Promise.all([likeA, likeB]);
@@ -2029,6 +2478,7 @@ describe('M2a cross-module boundary regressions', () => {
         { kind: 'nodes', tags: ['message'], orderBy: { field: 'updated_at', dir: 'desc' }, limit: 1 },
         sig,
       );
+      await Promise.resolve();
       assert.equal(readHits, 5, 'concurrent nodes orderBy asc vs desc share 1 wire fetch');
       pending[4]!.resolve(101, {
         Nodes: [
@@ -2058,6 +2508,7 @@ describe('M2a cross-module boundary regressions', () => {
 
       const preEvRead = tr.read('default', { kind: 'node', id: 'n-hot' }, sig);
       const otherStoreA = tr.read('aux', { kind: 'node', id: 'n-aux' }, sig);
+      await Promise.resolve();
       assert.equal(readHits, 7);
       // Emit thin node.put (no inline version/body) forcing toOp fetch-back on 'default'.
       liveEs!.emit('store_event', {
@@ -2070,9 +2521,11 @@ describe('M2a cross-module boundary regressions', () => {
         created_at: 200,
       });
       await Promise.resolve();
+      await Promise.resolve();
       assert.equal(readHits, 8, 'SSE event fetch-back must not coalesce onto pre-event in-flight node read');
       // Other store ('aux') generation is unaffected and still coalesces.
       const otherStoreB = tr.read('aux', { kind: 'node', id: 'n-aux' }, sig);
+      await Promise.resolve();
       assert.equal(readHits, 8, 'other storeId in-flight read still coalesces across default store SSE event');
       pending[5]!.resolve(101, { Node: null });
       pending[6]!.resolve(5, { Node: null });
@@ -2095,9 +2548,11 @@ describe('M2a cross-module boundary regressions', () => {
 
       // SSE resync also bumps default store readGen.
       const preResync = tr.read('default', q, sig);
+      await Promise.resolve();
       assert.equal(readHits, 9);
       liveEs!.emit('resync', { store_id: 'default', reason: 'gap_exceeded', store_uid: 'u1', head_seq: 120, schema_version: 1 });
       const postResync = tr.read('default', q, sig);
+      await Promise.resolve();
       assert.equal(readHits, 10, 'post-resync read must not coalesce onto pre-resync in-flight read');
       pending[8]!.resolve(102);
       pending[9]!.resolve(120);
@@ -2111,6 +2566,7 @@ describe('M2a cross-module boundary regressions', () => {
       const b2 = new AbortController();
       const q1 = tr.read('default', q, b1.signal);
       const q2 = tr.read('default', q, b2.signal);
+      await Promise.resolve();
       assert.equal(readHits, 11);
       b1.abort();
       assert.equal(fetchAborts, 0);
@@ -2119,6 +2575,314 @@ describe('M2a cross-module boundary regressions', () => {
       await assert.rejects(q1, (e: Error) => e.name === 'AbortError');
       await assert.rejects(q2, (e: Error) => e.name === 'AbortError');
     } finally {
+      tr.close();
+    }
+  });
+
+  it('13b. S1b: applies <=16 KiB inline node.put in 0 /api/read, batches >16 KiB body_omitted & same-tick reads into Snapshot (<=2 on reconnect), fences stale/deleted versions, preserves echoedOpIds, and enforces frame capability filtering', async () => {
+    const { registerHooks } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const { pathToFileURL } = await import('node:url');
+    const hook = registerHooks({
+      resolve(spec, ctx, next) {
+        if (ctx.parentURL?.startsWith('file:') && spec.startsWith('.')) {
+          const base = dirname(fileURLToPath(ctx.parentURL));
+          const stem = spec.endsWith('.js') ? spec.slice(0, -3) : spec;
+          const tsPath = resolve(base, `${stem}.ts`);
+          if (!existsSync(resolve(base, spec)) && existsSync(tsPath)) return next(pathToFileURL(tsPath).href, ctx);
+        }
+        return next(spec, ctx);
+      },
+    });
+    const { DEFAULT_FRAME_CAPABILITIES, filterFrameSyncEvent } = await import('../components/frame.ts');
+    hook.deregister();
+    const makeExactBody = (bytes: number): Record<string, string> => {
+      const overhead = Buffer.byteLength(JSON.stringify({ d: '' }), 'utf8');
+      const b = { d: 'a'.repeat(bytes - overhead) };
+      assert.equal(Buffer.byteLength(JSON.stringify(b), 'utf8'), bytes);
+      return b;
+    };
+    const exact16k = makeExactBody(16_384);
+    const over16k = makeExactBody(16_385);
+
+    const readLog: Array<{ storeId: string; body: unknown }> = [];
+    const serverNodes = new Map<string, NodeRecord>();
+    let serverSeq = 0;
+    let delayedGate: (() => void) | null = null;
+    const streams: FakeEventSource[] = [];
+
+    const serveSingle = (q: unknown): { status?: number; result: unknown } => {
+      if (q === 'SyncMeta') {
+        return { result: { SyncMeta: { store_uid: 'u-s1b', schema_version: 1, head_seq: serverSeq, events_floor_seq: 0 } } };
+      }
+      if (q && typeof q === 'object') {
+        const o = q as Record<string, unknown>;
+        if ('Node' in o) {
+          const id = (o['Node'] as { id: string }).id;
+          if (id === 'n-denied') return { status: 403, result: { error: 'permission denied: private node' } };
+          return { result: { Node: serverNodes.get(id) ?? null } };
+        }
+        if ('Nodes' in o) return { result: { Nodes: [...serverNodes.values()] } };
+        if ('TagCounts' in o) return { result: { TagCounts: [{ tag: 'note', count: serverNodes.size }] } };
+        if ('Edges' in o) return { result: { Edges: [] } };
+      }
+      return { status: 400, result: { error: 'unsupported' } };
+    };
+
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      baseDelayMs: 10,
+      probeAuth: async () => false,
+      createEventSource: (u) => { const s = new FakeEventSource(u); streams.push(s); return s; },
+      fetch: (async (input, init) => {
+        const u = new URL(String(input), 'http://127.0.0.1');
+        const storeId = u.searchParams.get('store_id') ?? 'default';
+        const body: unknown = JSON.parse(String(init?.body));
+        readLog.push({ storeId, body });
+        const snapSeq = serverSeq;
+        if (delayedGate) {
+          await new Promise<void>((res) => { const prev = delayedGate; delayedGate = () => { prev?.(); res(); }; });
+        }
+        const headers = {
+          'content-type': 'application/json',
+          'x-imp-store-uid': `u-${storeId}`,
+          'x-imp-store-schema-version': '1',
+          'x-imp-store-seq': String(snapSeq),
+          'x-imp-store-floor-seq': '0',
+        };
+        if (body && typeof body === 'object' && 'Snapshot' in body) {
+          const reads = ((body as { Snapshot: { reads: unknown[] } }).Snapshot).reads;
+          assert.ok(reads.length <= 64, `Snapshot chunk exceeded 64: ${reads.length}`);
+          const results: unknown[] = [];
+          for (const q of reads) {
+            const r = serveSingle(q);
+            if (r.status && r.status !== 200) return new Response(JSON.stringify(r.result), { status: r.status, headers });
+            results.push(r.result);
+          }
+          return new Response(JSON.stringify({
+            Snapshot: { store_uid: `u-${storeId}`, schema_version: 1, seq: snapSeq, events_floor_seq: 0, results },
+          }), { status: 200, headers });
+        }
+        const r = serveSingle(body);
+        return new Response(JSON.stringify(r.result), { status: r.status ?? 200, headers });
+      }) as typeof fetch,
+    });
+
+    const ac = new AbortController();
+    try {
+      const evs: InboundSyncEvent[] = [];
+      tr.connectMany(
+        [
+          { storeId: 'default', storeUid: 'u-default', sinceSeq: 0, schemaVersion: 1 },
+          { storeId: 'aux', storeUid: 'u-aux', sinceSeq: 0, schemaVersion: 1 },
+        ],
+        (e) => evs.push(e),
+        ac.signal,
+      );
+      const s0 = streams[0]!;
+      s0.open();
+      s0.emit('hello', {
+        store_id: 'default', store_uid: 'u-default', schema_version: 1, head_seq: 0, events_floor_seq: 0,
+        stores: [
+          { store_id: 'default', store_uid: 'u-default', schema_version: 1, head_seq: 0, events_floor_seq: 0 },
+          { store_id: 'aux', store_uid: 'u-aux', schema_version: 1, head_seq: 0, events_floor_seq: 0 },
+        ],
+      });
+
+      // 1. Small + exact 16,384 B inline node.put (with client_op_id echo + duplicate/out-of-order seq) -> 0 /api/read!
+      s0.emit('store_event', {
+        store_id: 'default', seq: 1, kind: 'node.put', actor: 'human:a', target: 'n-small',
+        payload: { id: 'n-small', tags: ['note'], owner: 'human:a', version: 1, body: { text: 'fast' }, updated_at: 101 },
+        created_at: 100, client_op_id: 'op-inline-1',
+      });
+      s0.emit('store_event', {
+        store_id: 'default', seq: 2, kind: 'node.put', actor: 'human:a', target: 'n-exact',
+        payload: { id: 'n-exact', tags: ['note'], owner: 'human:a', version: 2, body: exact16k, updated_at: 102 },
+        created_at: 102,
+      });
+      // Duplicate seq 2 must be dropped with 0 fetches and 0 duplicate deltas.
+      s0.emit('store_event', {
+        store_id: 'default', seq: 2, kind: 'node.put', actor: 'human:a', target: 'n-exact',
+        payload: { id: 'n-exact', tags: ['note'], owner: 'human:a', version: 1, body: { stale: true }, updated_at: 50 },
+        created_at: 50,
+      });
+      // Even if a higher seq carries a stale inline version (< already-applied version 2), it must never overwrite.
+      s0.emit('store_event', {
+        store_id: 'default', seq: 3, kind: 'node.put', actor: 'human:a', target: 'n-exact',
+        payload: { id: 'n-exact', tags: ['note'], owner: 'human:a', version: 1, body: { stale: true }, updated_at: 50 },
+        created_at: 103,
+      });
+      await sleep(10);
+      assert.equal(readLog.length, 0, '<= 16,384 B inline node.put must apply in 0 /api/read calls');
+      let deltas = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta');
+      assert.equal(deltas.length, 3);
+      assert.deepEqual(deltas[0]!.echoedOpIds, ['op-inline-1']);
+      assert.deepEqual(deltas[0]!.ops, [{
+        kind: 'put_node',
+        node: { id: 'n-small', tags: ['note'], owner: 'human:a', version: 1, body: { text: 'fast' }, updated_at: 101 },
+      }]);
+      assert.equal(deltas[1]!.ops[0]?.kind === 'put_node' && (deltas[1]!.ops[0].node.body['d'] as string).length, exact16k.d.length);
+      assert.deepEqual(deltas[2]!.ops, [], 'stale inline version must be suppressed');
+
+      // Ring 2/3 frame capability & store scoping filter never leaks ungranted inline node.put bodies.
+      const tableOnly = { capabilities: ['state.read'] as const, reads: ['items'], tainted: false };
+      const nodesGranted = { capabilities: ['state.read'] as const, reads: ['nodes'], tainted: false };
+      assert.equal(filterFrameSyncEvent(deltas[0]!, DEFAULT_FRAME_CAPABILITIES, 'default'), null);
+      assert.equal(filterFrameSyncEvent(deltas[0]!, tableOnly, 'default'), null);
+      assert.equal(filterFrameSyncEvent(deltas[0]!, nodesGranted, 'aux'), null);
+      assert.deepEqual(filterFrameSyncEvent(deltas[0]!, nodesGranted, 'default'), deltas[0]!);
+
+      // 2. 50 >16,384 B (16,385 B) `body_omitted: true` node.put events coalesce into exactly 1 Snapshot POST /api/read!
+      for (let i = 0; i < 50; i++) {
+        const id = `n-big-${i}`;
+        serverNodes.set(id, { id, tags: ['blob'], owner: 'human:a', version: 1, body: over16k, updated_at: 200 + i });
+      }
+      serverSeq = 53;
+      for (let i = 0; i < 50; i++) {
+        const id = `n-big-${i}`;
+        s0.emit('store_event', {
+          store_id: 'default', seq: 4 + i, kind: 'node.put', actor: 'human:a', target: id,
+          payload: { id, tags: ['blob'], owner: 'human:a', version: 1, body_omitted: true, updated_at: 200 + i },
+          created_at: 200 + i, ...(i === 49 ? { client_op_id: 'op-big-last' } : {}),
+        });
+      }
+      await sleep(15);
+      assert.equal(readLog.length, 1, '50 body_omitted node.put events must coalesce into 1 Snapshot /api/read');
+      assert.equal(((readLog[0]!.body as { Snapshot: { reads: unknown[] } }).Snapshot).reads.length, 50);
+      deltas = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta');
+      assert.equal(deltas.length, 53);
+      assert.deepEqual(deltas[52]!.echoedOpIds, ['op-big-last']);
+      for (let i = 0; i < 50; i++) {
+        const op = deltas[3 + i]!.ops[0]!;
+        assert.equal(op.kind, 'put_node');
+        if (op.kind === 'put_node') assert.equal(op.node.id, `n-big-${i}`);
+      }
+
+      // 3. Delayed batched Snapshot fence: newer inline node.put (v2) and node.deleted while Snapshot is in flight
+      // must NEVER be overwritten or resurrected by the stale Snapshot response.
+      readLog.length = 0;
+      evs.length = 0;
+      serverNodes.set('n-race-put', { id: 'n-race-put', tags: ['note'], owner: 'human:a', version: 1, body: over16k, updated_at: 300 });
+      serverNodes.set('n-race-del', { id: 'n-race-del', tags: ['note'], owner: 'human:a', version: 1, body: over16k, updated_at: 300 });
+      serverSeq = 55;
+      // Emit omitted puts at seq 54 & 55, hold Snapshot, then emit newer inline put (seq 56, v2) and delete (seq 57, v2).
+      delayedGate = () => {};
+      s0.emit('store_event', {
+        store_id: 'default', seq: 54, kind: 'node.put', actor: 'human:a', target: 'n-race-put',
+        payload: { id: 'n-race-put', tags: ['note'], owner: 'human:a', version: 1, body_omitted: true },
+        created_at: 300, client_op_id: 'op-fenced-put',
+      });
+      s0.emit('store_event', {
+        store_id: 'default', seq: 55, kind: 'node.put', actor: 'human:a', target: 'n-race-del',
+        payload: { id: 'n-race-del', tags: ['note'], owner: 'human:a', version: 1, body_omitted: true },
+        created_at: 301,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(readLog.length, 1, 'in-flight Snapshot started for seq 54 & 55');
+      const resumeSnap = delayedGate;
+      // While Snapshot(seq=55) is suspended, newer inline put (seq 56, v2) and delete (seq 57, v2) arrive!
+      // Keep stale v1 n-race-del in serverNodes until Snapshot responds so the fence drops a live stale body.
+      serverSeq = 57;
+      s0.emit('store_event', {
+        store_id: 'default', seq: 56, kind: 'node.put', actor: 'human:a', target: 'n-race-put',
+        payload: { id: 'n-race-put', tags: ['note'], owner: 'human:a', version: 2, body: { text: 'newer-v2' }, updated_at: 305 },
+        created_at: 305,
+      });
+      s0.emit('store_event', {
+        store_id: 'default', seq: 57, kind: 'node.deleted', actor: 'human:a', target: 'n-race-del',
+        payload: { id: 'n-race-del', version: 2 },
+        created_at: 306,
+      });
+      delayedGate = null;
+      resumeSnap?.();
+      await sleep(15);
+      serverNodes.delete('n-race-del');
+      assert.equal(readLog.length, 1, 'newer inline put + delete added 0 /api/read calls');
+      const applied = new Map<string, NodeRecord>();
+      deltas = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta');
+      assert.deepEqual(deltas.map((d) => d.txSeq), [54, 55, 56, 57]);
+      assert.deepEqual(deltas[0]!.ops, [], 'stale Snapshot result fenced after seq 56 inline put');
+      assert.deepEqual(deltas[0]!.echoedOpIds, ['op-fenced-put'], 'client_op_id echo preserved even when stale op is fenced');
+      assert.deepEqual(deltas[1]!.ops, [], 'stale Snapshot result fenced after seq 57 delete');
+      for (const d of deltas) {
+        for (const op of d.ops) {
+          if (op.kind === 'put_node') applied.set(op.node.id, op.node);
+          if (op.kind === 'delete_node') applied.delete(op.id);
+        }
+      }
+      assert.deepEqual(applied.get('n-race-put')?.body, { text: 'newer-v2' });
+      assert.equal(applied.get('n-race-put')?.version, 2);
+      assert.equal(applied.has('n-race-del'), false);
+
+      // 4. Same-tick concurrent transport.read coalescing: distinct queries batch into 1 Snapshot per storeId
+      // (never mixing default & aux), chunk >64 into ceil(N/64), and isolate per-item 403 without failing siblings.
+      readLog.length = 0;
+      const [mRes, nRes, tRes, eRes, auxRes] = await Promise.all([
+        tr.read('default', { kind: 'sync_meta' }, ac.signal),
+        tr.read('default', { kind: 'node', id: 'n-big-0' }, ac.signal),
+        tr.read('default', { kind: 'tag_counts' }, ac.signal),
+        tr.read('default', { kind: 'edges', nodeId: 'n-big-0', dir: 'out' }, ac.signal),
+        tr.read('aux', { kind: 'node', id: 'aux-missing' }, ac.signal),
+      ]);
+      assert.equal(readLog.length, 2, '1 batched Snapshot on default + 1 single read on aux');
+      assert.equal(readLog[0]!.storeId, 'default');
+      assert.equal(((readLog[0]!.body as { Snapshot: { reads: unknown[] } }).Snapshot).reads.length, 4);
+      assert.equal(readLog[1]!.storeId, 'aux');
+      assert.equal(mRes.asOfSeq, 57);
+      assert.equal(nRes.node?.id, 'n-big-0');
+      assert.equal(tRes.counts['note'], 51);
+      assert.deepEqual(eRes.edges, []);
+      assert.equal(auxRes.node, null);
+
+      // Per-item 403 isolation: Snapshot rejected with 403 falls back individually so permitted sibling resolves.
+      readLog.length = 0;
+      const [okItem, deniedItem] = await Promise.allSettled([
+        tr.read('default', { kind: 'node', id: 'n-big-1' }, ac.signal),
+        tr.read('default', { kind: 'node', id: 'n-denied' }, ac.signal),
+      ]);
+      assert.equal(okItem.status === 'fulfilled' && okItem.value.node?.id, 'n-big-1');
+      assert.equal(deniedItem.status, 'rejected');
+
+      // 5. Reconnect replay burst (mix of 40 inline + 70 body_omitted + 10 legacy omitted):
+      // 40 inline apply in 0 reads and 80 omitted coalesce into 2 Snapshot reads (64 + 16).
+      readLog.length = 0;
+      evs.length = 0;
+      s0.fail();
+      await sleep(40);
+      const s1 = streams[1]!;
+      assert.ok(s1, 'reconnected after SSE drop');
+      s1.open();
+      serverSeq = 200;
+      for (let i = 0; i < 80; i++) {
+        const id = `n-rec-big-${i}`;
+        serverNodes.set(id, { id, tags: ['note'], owner: 'human:a', version: 1, body: over16k, updated_at: 400 + i });
+      }
+      s1.emit('hello', { store_id: 'default', store_uid: 'u-default', schema_version: 1, head_seq: 200, events_floor_seq: 0 });
+      let seq = 58;
+      for (let i = 0; i < 40; i++, seq++) {
+        s1.emit('store_event', {
+          store_id: 'default', seq, kind: 'node.put', actor: 'human:a', target: `n-rec-inl-${i}`,
+          payload: { id: `n-rec-inl-${i}`, tags: ['note'], owner: 'human:a', version: 1, body: { i }, updated_at: 400 + i },
+          created_at: 400 + i,
+        });
+      }
+      for (let i = 0; i < 80; i++, seq++) {
+        s1.emit('store_event', {
+          store_id: 'default', seq, kind: 'node.put', actor: 'human:a', target: `n-rec-big-${i}`,
+          payload: i < 70
+            ? { id: `n-rec-big-${i}`, tags: ['note'], owner: 'human:a', version: 1, body_omitted: true }
+            : { id: `n-rec-big-${i}`, tags: ['note'], owner: 'human:a', version: 1 }, // legacy bodyless event
+          created_at: 500 + i,
+        });
+      }
+      await sleep(20);
+      assert.equal(readLog.length, 2, '120-event reconnect burst (40 inline + 80 omitted) must issue <= 2 Snapshot /api/read calls (64 + 16)');
+      deltas = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta');
+      assert.equal(deltas.length, 120);
+      assert.equal(deltas[119]!.lastSeq, seq - 1);
+    } finally {
+      ac.abort();
       tr.close();
     }
   });

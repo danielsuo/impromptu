@@ -259,7 +259,24 @@ public enum OfflineBootTransition: Equatable, Sendable {
     case fallbackAndClearShell(FallbackReason)
 }
 
-/// Per-`pairing_id` cold-offline boot & single-attempt fallback-latch state machine (§3.3).
+/// Outcome of promoting an optimistic parallel warmed boot once `probeServer` + `ensureSession` pass.
+public enum OptimisticPromotionTransition: Equatable, Sendable {
+    /// Boot generation was superseded or cancelled; ignore without mutating UI.
+    case stale
+    /// Warmed shell is already ready (or reused from a warm online slot): promote in-place with
+    /// zero reload, disarm `offlineBootGuard`, deliver any remaining buffered routes once, and
+    /// resume live sync after cookie injection.
+    case promoted(bufferedRoutes: [InstanceRoute])
+    /// Warmed shell is still loading/awaiting `ready`: finish promotion in-place once `ready`
+    /// arrives for this generation, or fall back to loading `entryURL` online if it fails.
+    case awaitingShellReady
+    /// Warmed shell already failed pre-ready (e.g. cache miss or `version_mismatch`) while the
+    /// parallel probe was in flight: load `entryURL` online cleanly.
+    case loadOnlineFallback
+}
+
+/// Per-`pairing_id` cold-offline & optimistic-parallel boot state machine with generation fencing
+/// and single-attempt fallback latch (§3.3).
 public struct OfflineBootStateMachine: Equatable, Sendable {
     public enum Phase: Equatable, Sendable {
         case idle
@@ -270,6 +287,9 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
     }
 
     public private(set) var phase: Phase = .idle
+    public private(set) var bootGeneration: UInt64 = 0
+    public private(set) var isOptimisticBoot: Bool = false
+    public private(set) var pendingOnlinePromotion: Bool = false
     public private(set) var offlineBootFailed: Bool = false
     public private(set) var postReadyReloadUsed: Bool = false
     public private(set) var bufferedRoutes: [InstanceRoute] = []
@@ -289,7 +309,63 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
         offlineShell: OfflineShellState?,
         hasValidCredentialSlot: Bool,
         credentialRequiresRepair: Bool,
-        route: InstanceRoute? = nil
+        route: InstanceRoute? = nil,
+        expectedInstanceId: String? = nil,
+        expectedPrincipalHash: String? = nil,
+        generation: UInt64? = nil
+    ) -> OfflineBootRouteDecision {
+        beginCachedBoot(
+            serverURL: serverURL,
+            offlineShell: offlineShell,
+            hasValidCredentialSlot: hasValidCredentialSlot,
+            credentialRequiresRepair: credentialRequiresRepair,
+            route: route,
+            expectedInstanceId: expectedInstanceId,
+            expectedPrincipalHash: expectedPrincipalHash,
+            requireStampedIdentity: false,
+            optimistic: false,
+            generation: generation
+        )
+    }
+
+    /// Evaluates whether a saved pairing may mount its warmed Zone B shell immediately in parallel
+    /// with `probeServer` + `ensureSession`. Requires an unblocked, unlatched `offlineShell` whose
+    /// native-stamped `(instanceId, principalHash)` strictly matches the active pairing.
+    public mutating func beginOptimisticBoot(
+        serverURL: NormalizedServerURL,
+        offlineShell: OfflineShellState?,
+        hasValidCredentialSlot: Bool,
+        credentialRequiresRepair: Bool,
+        expectedInstanceId: String,
+        expectedPrincipalHash: String,
+        route: InstanceRoute? = nil,
+        generation: UInt64? = nil
+    ) -> OfflineBootRouteDecision {
+        beginCachedBoot(
+            serverURL: serverURL,
+            offlineShell: offlineShell,
+            hasValidCredentialSlot: hasValidCredentialSlot,
+            credentialRequiresRepair: credentialRequiresRepair,
+            route: route,
+            expectedInstanceId: expectedInstanceId,
+            expectedPrincipalHash: expectedPrincipalHash,
+            requireStampedIdentity: true,
+            optimistic: true,
+            generation: generation
+        )
+    }
+
+    private mutating func beginCachedBoot(
+        serverURL: NormalizedServerURL,
+        offlineShell: OfflineShellState?,
+        hasValidCredentialSlot: Bool,
+        credentialRequiresRepair: Bool,
+        route: InstanceRoute?,
+        expectedInstanceId: String?,
+        expectedPrincipalHash: String?,
+        requireStampedIdentity: Bool,
+        optimistic: Bool,
+        generation: UInt64?
     ) -> OfflineBootRouteDecision {
         guard hasValidCredentialSlot, !credentialRequiresRepair else {
             return .fallback(.authRequired)
@@ -301,6 +377,15 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
             case .updateNeeded: return .fallback(.protocolSkew)
             }
         }
+        if let offlineShell,
+           let expectedInstanceId,
+           let expectedPrincipalHash,
+           offlineShell.conflictsWithIdentity(
+               instanceId: expectedInstanceId,
+               principalHash: expectedPrincipalHash
+           ) {
+            return .fallback(.identityMismatch)
+        }
         if offlineBootFailed {
             return .fallback(.offlineBootLatched)
         }
@@ -308,6 +393,20 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
               let url = serverURL.offlineShellURL(warmedUIVersion: offlineShell.warmedUIVersion) else {
             return .fallback(.offlineNotWarmed)
         }
+        if requireStampedIdentity {
+            guard let expectedInstanceId,
+                  let expectedPrincipalHash,
+                  offlineShell.matchesIdentity(
+                      instanceId: expectedInstanceId,
+                      principalHash: expectedPrincipalHash
+                  ) else {
+                return .fallback(.offlineNotWarmed)
+            }
+        }
+        bootGeneration = generation ?? (bootGeneration &+ 1)
+        isOptimisticBoot = optimistic
+        pendingOnlinePromotion = false
+        bufferedRoutes.removeAll()
         if let route {
             enqueueRoute(route)
         }
@@ -318,6 +417,75 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
             expectedUIVersion: offlineShell.warmedUIVersion,
             timeoutSeconds: ImpromptuConstants.offlineProvisionalTimeoutSeconds
         )
+    }
+
+    /// Marks an already-warm in-memory LRU slot as ready for an optimistic open without reloading,
+    /// draining any buffered deep links once so subsequent promotion never duplicates them.
+    public mutating func markOptimisticWarmSlotReady(generation: UInt64) -> [InstanceRoute]? {
+        guard generation == bootGeneration, isOptimisticBoot else { return nil }
+        switch phase {
+        case let .loadingProvisional(url, expected), let .awaitingReady(url, expected):
+            if pendingOnlinePromotion {
+                phase = .online
+                isOptimisticBoot = false
+                pendingOnlinePromotion = false
+                offlineBootFailed = false
+                postReadyReloadUsed = false
+                blockFlag = nil
+            } else {
+                phase = .readyOffline(url: url, uiVersion: expected)
+            }
+            return drainRoutes()
+        case .readyOffline, .online:
+            return drainRoutes()
+        case .idle:
+            return nil
+        }
+    }
+
+    /// Promotes an optimistic parallel boot after `probeServer` + `ensureSession` verify identity
+    /// and session for `generation`.
+    public mutating func promoteOptimisticToOnline(generation: UInt64) -> OptimisticPromotionTransition {
+        guard generation == bootGeneration, isOptimisticBoot else {
+            return .stale
+        }
+        switch phase {
+        case .readyOffline, .online:
+            phase = .online
+            isOptimisticBoot = false
+            pendingOnlinePromotion = false
+            offlineBootFailed = false
+            postReadyReloadUsed = false
+            blockFlag = nil
+            return .promoted(bufferedRoutes: drainRoutes())
+        case .loadingProvisional, .awaitingReady:
+            pendingOnlinePromotion = true
+            return .awaitingShellReady
+        case .idle:
+            isOptimisticBoot = false
+            pendingOnlinePromotion = false
+            return .loadOnlineFallback
+        }
+    }
+
+    /// Settles an optimistic parallel boot into steady-state offline mode on transient
+    /// offline/DNS/timeout/5xx errors without reloading, blanking, or bumping `bootGeneration`.
+    public mutating func settleOptimisticOffline(generation: UInt64) -> Bool {
+        guard generation == bootGeneration, isOptimisticBoot else { return false }
+        isOptimisticBoot = false
+        pendingOnlinePromotion = false
+        return true
+    }
+
+    /// Cancels an active boot and advances `bootGeneration` so late `reportShellState` or watchdog
+    /// callbacks from the cancelled generation are ignored. Preserves `offlineBootFailed` and `blockFlag`.
+    public mutating func cancelBoot(nextGeneration: UInt64? = nil) {
+        bootGeneration = nextGeneration ?? (bootGeneration &+ 1)
+        phase = .idle
+        isOptimisticBoot = false
+        pendingOnlinePromotion = false
+        postReadyReloadUsed = false
+        bufferedRoutes.removeAll()
     }
 
     /// Buffers a deep link while an offline boot is in progress; returns `true` if buffered.
@@ -340,7 +508,8 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
         }
     }
 
-    public mutating func didFinishNavigation() -> OfflineBootTransition {
+    public mutating func didFinishNavigation(generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
         guard case let .loadingProvisional(url, expected) = phase else {
             return .none
         }
@@ -348,25 +517,30 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
         return .startReadyWatchdog(timeoutSeconds: ImpromptuConstants.offlineReadyWatchdogSeconds)
     }
 
-    public mutating func didFailProvisionalNavigation() -> OfflineBootTransition {
-        failIfPreReady(.offlineCacheMiss)
+    public mutating func didFailProvisionalNavigation(generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
+        return failIfPreReady(.offlineCacheMiss)
     }
 
-    public mutating func didFailNavigation() -> OfflineBootTransition {
-        failIfPreReady(.offlineCacheMiss)
+    public mutating func didFailNavigation(generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
+        return failIfPreReady(.offlineCacheMiss)
     }
 
-    public mutating func provisionalWatchdogFired() -> OfflineBootTransition {
+    public mutating func provisionalWatchdogFired(generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
         guard case .loadingProvisional = phase else { return .none }
         return latchFailure(.offlineWatchdogTimeout)
     }
 
-    public mutating func readyWatchdogFired() -> OfflineBootTransition {
+    public mutating func readyWatchdogFired(generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
         guard case .awaitingReady = phase else { return .none }
         return latchFailure(.offlineWatchdogTimeout)
     }
 
-    public mutating func webContentProcessDidTerminate(isOnline: Bool) -> OfflineBootTransition {
+    public mutating func webContentProcessDidTerminate(isOnline: Bool, generation: UInt64? = nil) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration { return .none }
         switch phase {
         case .loadingProvisional, .awaitingReady:
             return latchFailure(.offlineProcessTerminated)
@@ -393,8 +567,12 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
     public mutating func handleShellState(
         status: ShellStateStatus,
         uiVersion: String?,
-        reason: ShellStateReason?
+        reason: ShellStateReason?,
+        generation: UInt64? = nil
     ) -> OfflineBootTransition {
+        if let generation, generation != bootGeneration {
+            return .none
+        }
         switch status {
         case .ready:
             switch phase {
@@ -402,10 +580,17 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
                 guard uiVersion == expected else {
                     return latchFailure(.offlineVersionMismatch)
                 }
-                phase = .readyOffline(url: url, uiVersion: expected)
-                let routes = bufferedRoutes
-                bufferedRoutes.removeAll()
-                return .revealReady(bufferedRoutes: routes)
+                if pendingOnlinePromotion {
+                    phase = .online
+                    isOptimisticBoot = false
+                    pendingOnlinePromotion = false
+                    offlineBootFailed = false
+                    postReadyReloadUsed = false
+                    blockFlag = nil
+                } else {
+                    phase = .readyOffline(url: url, uiVersion: expected)
+                }
+                return .revealReady(bufferedRoutes: drainRoutes())
             case .idle, .readyOffline, .online:
                 return .none
             }
@@ -433,25 +618,32 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
     }
 
     /// Clears `offlineBootFailed` and blocking flags only after a verified online load or warm.
-    public mutating func markOnlineLoadSucceeded() -> [InstanceRoute] {
+    public mutating func markOnlineLoadSucceeded(nextGeneration: UInt64? = nil) -> [InstanceRoute] {
+        if let nextGeneration {
+            bootGeneration = nextGeneration
+        }
         phase = .online
+        isOptimisticBoot = false
+        pendingOnlinePromotion = false
         offlineBootFailed = false
         postReadyReloadUsed = false
         blockFlag = nil
-        let routes = bufferedRoutes
-        bufferedRoutes.removeAll()
-        return routes
+        return drainRoutes()
     }
 
     public mutating func markWarmSucceeded() {
         offlineBootFailed = false
     }
 
-    public mutating func resetForEviction() {
+    public mutating func resetForEviction(nextGeneration: UInt64? = nil) {
         // Preserve `offlineBootFailed` latch and `blockFlag` across idle WebView eviction.
-        phase = .idle
-        postReadyReloadUsed = false
+        cancelBoot(nextGeneration: nextGeneration)
+    }
+
+    private mutating func drainRoutes() -> [InstanceRoute] {
+        let routes = bufferedRoutes
         bufferedRoutes.removeAll()
+        return routes
     }
 
     private mutating func failIfPreReady(_ reason: FallbackReason) -> OfflineBootTransition {
@@ -461,6 +653,13 @@ public struct OfflineBootStateMachine: Equatable, Sendable {
 
     private mutating func latchFailure(_ reason: FallbackReason) -> OfflineBootTransition {
         phase = .idle
+        // Keep `isOptimisticBoot` & `bootGeneration` intact when a parallel probe is still in
+        // flight so `promoteOptimisticToOnline` returns `.loadOnlineFallback` (while `phase == .idle`
+        // already ignores any late `ready`). Clear `pendingOnlinePromotion` once resolved.
+        if pendingOnlinePromotion {
+            isOptimisticBoot = false
+            pendingOnlinePromotion = false
+        }
         offlineBootFailed = true
         postReadyReloadUsed = false
         bufferedRoutes.removeAll()

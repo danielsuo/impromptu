@@ -89,6 +89,10 @@ pub enum WorkspaceMode {
     None,
 }
 
+fn default_prewarm_ttl_secs() -> u64 {
+    crate::prewarm::DEFAULT_PREWARM_TTL_SECS
+}
+
 /// `[flywheel.workspace]` configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -97,9 +101,15 @@ pub struct WorkspaceFlywheelConfig {
     pub root: Option<String>,
     pub create_cmd: Option<Vec<String>>,
     pub status_cmd: Option<Vec<String>>,
+    pub sync_cmd: Option<Vec<String>>,
     pub remove_cmd: Option<Vec<String>>,
     #[serde(default = "default_stale_ttl_secs")]
     pub stale_ttl_secs: u64,
+    pub prewarm_root: Option<String>,
+    #[serde(default)]
+    pub prewarm_pool_size: u32,
+    #[serde(default = "default_prewarm_ttl_secs")]
+    pub prewarm_ttl_secs: u64,
 }
 
 impl Default for WorkspaceFlywheelConfig {
@@ -109,18 +119,51 @@ impl Default for WorkspaceFlywheelConfig {
             root: None,
             create_cmd: None,
             status_cmd: None,
+            sync_cmd: None,
             remove_cmd: None,
             stale_ttl_secs: DEFAULT_STALE_TTL_SECS,
+            prewarm_root: None,
+            prewarm_pool_size: 0,
+            prewarm_ttl_secs: crate::prewarm::DEFAULT_PREWARM_TTL_SECS,
         }
     }
 }
 
+fn default_receipt_max_age_secs() -> u64 {
+    crate::proof_receipt::DEFAULT_PROOF_RECEIPT_MAX_AGE_SECS
+}
+
 /// `[flywheel.verify]` configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifyConfig {
     pub fast_cmd: Option<Vec<String>>,
     pub test_cmd: Option<Vec<String>>,
+    /// Optional dedicated absolute directory storing content-addressed `TreeDigest`-bound
+    /// `ProofReceipt` JSON files (must not alias or nest inside any workspace root).
+    pub receipt_cache_dir: Option<String>,
+    /// Maximum age (seconds) for reusing a cached `ProofReceipt` (`0` disables reuse/recording).
+    #[serde(default = "default_receipt_max_age_secs")]
+    pub receipt_max_age_secs: u64,
+    /// Optional workspace-relative subtree roots covered by `TreeDigest` (empty defaults to `["."]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tree_digest_roots: Vec<String>,
+    /// Additional environment variable names folded into `tool_env_sha256` (values are never stored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipt_env_keys: Vec<String>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            fast_cmd: None,
+            test_cmd: None,
+            receipt_cache_dir: None,
+            receipt_max_age_secs: crate::proof_receipt::DEFAULT_PROOF_RECEIPT_MAX_AGE_SECS,
+            tree_digest_roots: Vec::new(),
+            receipt_env_keys: Vec::new(),
+        }
+    }
 }
 
 /// `[flywheel.landing]` configuration.
@@ -205,6 +248,38 @@ fn default_plugin_roots() -> Vec<String> {
     vec!["plugins".to_string()]
 }
 
+fn default_ui_overlay_ttl_secs() -> u64 {
+    crate::ui_overlay::DEFAULT_OVERLAY_TTL.as_secs()
+}
+
+fn default_ui_overlay_max_source_lines() -> usize {
+    crate::ui_overlay::MAX_OVERLAY_SOURCE_LINES
+}
+
+/// UI fast-deploy lane mode under `[flywheel.promotion]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFastLaneMode {
+    /// Disabled (all approved flywheel tasks use standard Lane 1 / Lane 2).
+    #[default]
+    Off,
+    /// Option A: VCS-first lock-free `ui-fast` + `diff_stat` + `review_fast_track` + express submit.
+    Express,
+    /// Option B: optimistic live `UiOverlayStack` hot-swap + async VCS draft/review/submit +
+    /// auto-reconcile on `@HEAD` and single-patch revert on failure (conflicts fall back to Option A).
+    Optimistic,
+}
+
+impl UiFastLaneMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Express => "express",
+            Self::Optimistic => "optimistic",
+        }
+    }
+}
+
 /// `[flywheel.promotion]` configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -217,6 +292,15 @@ pub struct PromotionConfig {
     pub diff_range_cmd: Option<Vec<String>>,
     pub docs_verify_cmd: Option<Vec<String>>,
     pub ui_promote_cmd: Option<Vec<String>>,
+    #[serde(default)]
+    pub ui_fast_lane: UiFastLaneMode,
+    pub ui_fast_cmd: Option<Vec<String>>,
+    pub ui_overlay_root: Option<String>,
+    pub ui_overlay_health_url: Option<String>,
+    #[serde(default = "default_ui_overlay_ttl_secs")]
+    pub ui_overlay_ttl_secs: u64,
+    #[serde(default = "default_ui_overlay_max_source_lines")]
+    pub ui_overlay_max_source_lines: usize,
     pub workspace_root: Option<String>,
     #[serde(default = "default_plugin_roots")]
     pub plugin_roots: Vec<String>,
@@ -241,6 +325,12 @@ impl Default for PromotionConfig {
             diff_range_cmd: None,
             docs_verify_cmd: None,
             ui_promote_cmd: None,
+            ui_fast_lane: UiFastLaneMode::Off,
+            ui_fast_cmd: None,
+            ui_overlay_root: None,
+            ui_overlay_health_url: None,
+            ui_overlay_ttl_secs: crate::ui_overlay::DEFAULT_OVERLAY_TTL.as_secs(),
+            ui_overlay_max_source_lines: crate::ui_overlay::MAX_OVERLAY_SOURCE_LINES,
             workspace_root: None,
             plugin_roots: default_plugin_roots(),
             canary_timeout_secs: DEFAULT_CANARY_TIMEOUT_SECS,
@@ -953,7 +1043,11 @@ impl FlywheelConfig {
     /// Returns `true` when `enabled` and at least one landing or promotion command is configured
     /// for the background [`crate::promote_train::PromoteTrain`] engine.
     pub fn has_promote_train_commands(&self) -> bool {
-        self.enabled && (self.landing.submit_cmd.is_some() || self.promotion.has_promote_pipeline())
+        self.enabled
+            && (self.landing.submit_cmd.is_some()
+                || self.promotion.has_promote_pipeline()
+                || self.promotion.ui_fast_lane != UiFastLaneMode::Off
+                || self.workspace.prewarm_pool_size > 0)
     }
 
     /// Returns `true` when `enabled` and at least one enabled source adapter is configured.
@@ -1124,11 +1218,81 @@ impl FlywheelConfig {
             self.workspace.status_cmd.as_ref(),
         )?;
         validate_opt_cmd(
+            "flywheel.workspace.sync_cmd",
+            self.workspace.sync_cmd.as_ref(),
+        )?;
+        validate_opt_cmd(
             "flywheel.workspace.remove_cmd",
             self.workspace.remove_cmd.as_ref(),
         )?;
+        if let Some(ref prewarm_root) = self.workspace.prewarm_root {
+            validate_safe_root_path("flywheel.workspace.prewarm_root", prewarm_root)?;
+            if let Some(ref int_root) = self.landing.integration_workspace_root {
+                if paths_alias_or_nest(prewarm_root, int_root) {
+                    return Err(format!(
+                        "invalid flywheel.workspace.prewarm_root '{prewarm_root}': must not alias or nest inside flywheel.landing.integration_workspace_root '{int_root}'"
+                    ));
+                }
+            }
+            if let Some(ref prom_root) = self.promotion.workspace_root {
+                if paths_alias_or_nest(prewarm_root, prom_root) {
+                    return Err(format!(
+                        "invalid flywheel.workspace.prewarm_root '{prewarm_root}': must not alias or nest inside flywheel.promotion.workspace_root '{prom_root}'"
+                    ));
+                }
+            }
+        }
+        if self.workspace.prewarm_pool_size > crate::prewarm::MAX_PREWARM_POOL_SIZE {
+            return Err(format!(
+                "invalid flywheel.workspace.prewarm_pool_size: must be in 0..={}",
+                crate::prewarm::MAX_PREWARM_POOL_SIZE
+            ));
+        }
+        if self.workspace.prewarm_ttl_secs == 0 {
+            return Err("invalid flywheel.workspace.prewarm_ttl_secs: must be >= 1".to_string());
+        }
         validate_opt_cmd("flywheel.verify.fast_cmd", self.verify.fast_cmd.as_ref())?;
         validate_opt_cmd("flywheel.verify.test_cmd", self.verify.test_cmd.as_ref())?;
+        if let Some(ref cache_dir) = self.verify.receipt_cache_dir {
+            validate_safe_root_path("flywheel.verify.receipt_cache_dir", cache_dir)?;
+            for (label, other) in [
+                ("flywheel.workspace.root", self.workspace.root.as_deref()),
+                (
+                    "flywheel.workspace.prewarm_root",
+                    self.workspace.prewarm_root.as_deref(),
+                ),
+                (
+                    "flywheel.landing.integration_workspace_root",
+                    self.landing.integration_workspace_root.as_deref(),
+                ),
+                (
+                    "flywheel.promotion.workspace_root",
+                    self.promotion.workspace_root.as_deref(),
+                ),
+            ] {
+                if let Some(root) = other {
+                    if paths_alias_or_nest(cache_dir, root) {
+                        return Err(format!(
+                            "invalid flywheel.verify.receipt_cache_dir '{cache_dir}': must not alias or nest inside {label} '{root}'"
+                        ));
+                    }
+                }
+            }
+        }
+        if self.verify.receipt_max_age_secs > crate::proof_receipt::MAX_PROOF_RECEIPT_MAX_AGE_SECS {
+            return Err(format!(
+                "invalid flywheel.verify.receipt_max_age_secs: must be in 0..={}",
+                crate::proof_receipt::MAX_PROOF_RECEIPT_MAX_AGE_SECS
+            ));
+        }
+        for (idx, root) in self.verify.tree_digest_roots.iter().enumerate() {
+            crate::tree_digest::validate_tree_digest_root(root)
+                .map_err(|e| format!("invalid flywheel.verify.tree_digest_roots[{idx}]: {e}"))?;
+        }
+        for (idx, key) in self.verify.receipt_env_keys.iter().enumerate() {
+            crate::proof_receipt::validate_env_key(key)
+                .map_err(|e| format!("invalid flywheel.verify.receipt_env_keys[{idx}]: {e}"))?;
+        }
         validate_opt_cmd(
             "flywheel.landing.upload_draft_cmd",
             self.landing.upload_draft_cmd.as_ref(),
@@ -1249,6 +1413,29 @@ impl FlywheelConfig {
             "flywheel.promotion.ui_promote_cmd",
             self.promotion.ui_promote_cmd.as_ref(),
         )?;
+        validate_opt_cmd(
+            "flywheel.promotion.ui_fast_cmd",
+            self.promotion.ui_fast_cmd.as_ref(),
+        )?;
+        if let Some(ref root) = self.promotion.ui_overlay_root {
+            validate_safe_root_path("flywheel.promotion.ui_overlay_root", root)?;
+        }
+        validate_opt_http_url(
+            "flywheel.promotion.ui_overlay_health_url",
+            self.promotion.ui_overlay_health_url.as_deref(),
+        )?;
+        let max_ttl = crate::ui_overlay::MAX_OVERLAY_TTL.as_secs();
+        if !(1..=max_ttl).contains(&self.promotion.ui_overlay_ttl_secs) {
+            return Err(format!(
+                "invalid flywheel.promotion.ui_overlay_ttl_secs: must be in 1..={max_ttl}"
+            ));
+        }
+        let max_lines = crate::ui_overlay::MAX_OVERLAY_SOURCE_LINES;
+        if !(1..=max_lines).contains(&self.promotion.ui_overlay_max_source_lines) {
+            return Err(format!(
+                "invalid flywheel.promotion.ui_overlay_max_source_lines: must be in 1..={max_lines}"
+            ));
+        }
         if let Some(ref root) = self.promotion.workspace_root {
             validate_safe_root_path("flywheel.promotion.workspace_root", root)?;
         }

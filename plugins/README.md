@@ -106,11 +106,34 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 
 ## 4. Current Plugin Catalog (`plugins/*`)
 
+-   **`acp`** (`plugins/acp/`): Universal Agent Client Protocol (ACP) v1 peer
+    agent runtime (`impromptu-acp`, `inproc` + `oop`, `reqwest`-free,
+    `[contracts] agent_runtime = 1`) over stdio JSON-RPC 2.0 with built-in
+    presets (`agy`, `gemini`, `opencode`, `muse`), custom `[plugins.acp]`
+    profiles, fail-closed permission/elicitation bridging, and `UsageBridge`.
+-   **`agents`** (`plugins/agents/`): Thin L1 substrate coordinator
+    (`impromptu-agents`, `reqwest`-free) and pure-data `impromptu_agents::wire`
+    contract (`[contracts] agent_runtime = 1` + JSON Schema), Plugin-vs-Agent
+    composition, Store session/Tape/Inbox broker, and unified `UsageBridge`.
+-   **`claude`** (`plugins/claude/`): Native Claude Code peer agent runtime
+    (`impromptu-claude`, `distribution = "external-only"`, `[contracts]
+    agent_runtime = 1`) bridging PGID-isolated bidirectional stdio `stream-json`
+    (`control_request`/`control_response`, hooks, skills, subagents, ephemeral
+    `0600` `--mcp-config`, `CLAUDE_CODE_DISABLE_CRON=1`, and disjoint token,
+    `rate_limit_event` 5h/7d, and incremental JSONL transcript usage).
 -   **`codemode`** (`plugins/codemode/`): Opt-in (`default_enabled = false`)
     `plugin.toml` + `CodeMode` (`impromptu-codemode`, `inproc` + `oop`,
     `tools.invoke`) exposing `tool_search` (`read`) and bounded `boa_engine`
     JavaScript `tool_execute` (`two_way`) with only `search(...)` and
     `call(tool_name, args)` bindings routed through `invoke_tool_checked`.
+-   **`codex`** (`plugins/codex/`): Opt-in (`default_enabled = false`,
+    `distribution = "external-only"`, `[contracts] agent_runtime = 1`)
+    `plugin.toml` + `Codex` / `CodexRuntime` (`impromptu-codex`, `reqwest`-free,
+    `inproc` + `oop`) driving pooled `codex app-server` JSON-RPC 2.0 over stdio
+    (`thread/{start,resume,fork,rollback}`, `turn/{start,steer,interrupt}`,
+    interactive approval/question/elicitation relay, non-mutating per-session
+    MCP overrides, `account/rateLimits` quota + shared `OPENAI_API_KEY`
+    `key_fp8` vs isolated `codex:sub:<account>` buckets, and `[setup]`).
 -   **`compaction`** (`plugins/compaction/`): Non-native `plugin.toml`
     `CompactionRuntime` (`impromptu-compaction` NDJSON plugin: `step.start` /
     `step.done` proactive compaction, `model.error` retry + `StatePatch`).
@@ -137,6 +160,10 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `ReadOperations`, `would_refuse`, head+tail spillover, `notify` file watcher
     (`fs_watch`, `fs_unwatch`, `fs_list_watches`), `fs.changed` hot-reload
     events, and `watched_paths` `Store` table sync.
+-   **`gemini`** (`plugins/gemini/`): Peer Gemini Developer API model provider
+    plugin (`impromptu-gemini`, `plugin.toml`, `[contracts] model_provider = 1`)
+    with `GeminiModel`, `GeminiRuntime`, `gemini_discover`, wire codecs, retry
+    handling, and typed `impromptu_models::wire::CatalogDelta` emission.
 -   **`git`** (`plugins/git/`): Store-free `plugin.toml`
     (`distribution = "external-only"`, `[contracts] diff_provider = 1`) + `Git`
     (`impromptu-git`, `inproc` + `oop`) serving `diff_provider/*` and
@@ -167,13 +194,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     (`impromptu-mcp`, `plugin.toml`) connecting `stdio` and Streamable-HTTP
     servers with output-size guards, namespaced `mcp.<server>.<tool>` tools,
     resources/prompts tools, and `mcp.*` server notification events.
--   **`models`** (`plugins/models/`): Single consolidated OSS models plugin
-    (`impromptu-models`, `plugin.toml`) with decoupled `[[groups]]` (`models`,
-    `gemini`, `quota_guard`), `impromptu_models::gemini` (`Gemini`,
-    `GeminiRuntime`, `gemini_discover`), `models` / `quota_profiles`
-    (`Vec<QuotaConstraint>`) / `quota_snapshots` tables, provider quota
-    adapters, virtual-model & `advisor`
-    routing, and the unified `CatalogDelta` applier.
+-   **`models`** (`plugins/models/`): L1 model/quota/usage substrate and
+    provider-neutral catalog plugin (`impromptu-models`, `plugin.toml`, zero
+    `reqwest`) exposing `impromptu_models::wire` (quota, usage, and catalog
+    schemas), decoupled `[[groups]]` (`models`, `quota_guard`), `models` /
+    `quota_profiles` (`Vec<QuotaConstraint>`) / `quota_snapshots` tables,
+    virtual-model & `advisor` routing, and the unified `CatalogDelta` applier.
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
@@ -234,6 +260,13 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `shell_guard`, and `HeadTail` `shell_output` (`ToolPolicy` and `get_input`
     live in `plugins/services/src/policy/mod.rs` and
     `plugins/services/src/input.rs`).
+-   **`views`** (`plugins/views/`): Standalone first-party `plugin.toml`
+    (`distribution = "external-only"`) + `Views` / `ViewsSchemaProvider`
+    (`impromptu-views`, `inproc` + `oop`) owning CAS-versioned `view_class`,
+    `view_revision`, `view_instance`, and `view_record` schemas and tools,
+    `PerTierLayoutDeltas` move/promote, atomic `.view.json` disk mirror sync,
+    Ring 3b/tainted read-only clamping, and 3-phase crash-safe deletion with
+    `.trash/` journal recovery.
 -   **`workbench`** (`plugins/workbench/`): Built-in `plugin.toml`
     (`impromptu-workbench`) and `Workbench` plugin owning the canonical
     Workbench shell (`/`, `plugins/workbench/ui/layouts/default.layout.json`),

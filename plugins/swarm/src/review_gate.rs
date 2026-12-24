@@ -66,9 +66,9 @@ pub const EDGE_WORKING_ON: &str = "working_on";
 pub const EDGE_ASSIGNED_TO: &str = "assigned_to";
 pub const EDGE_SUBTASK_OF: &str = "subtask_of";
 
-const STATUS_IN_REVIEW_NAME: &str = "in_review";
+pub(crate) const STATUS_IN_REVIEW_NAME: &str = "in_review";
 const STATUS_IN_REVIEW_TAG: &str = "status:in_review";
-const STATUS_APPROVED_NAME: &str = "approved";
+pub(crate) const STATUS_APPROVED_NAME: &str = "approved";
 const STATUS_IN_PROGRESS_NAME: &str = "in_progress";
 const STATUS_DONE_NAME: &str = "done";
 const REVIEWER_DISCOVERY_LIMIT: usize = 500;

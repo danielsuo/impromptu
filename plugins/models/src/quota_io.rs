@@ -5,10 +5,8 @@
 use impromptu_store::{
     store_table, Caller, CommitOp, Filter, OrderBy, Store, TableQuery,
 };
-use impromptu_turn::{
-    PoolHealthSignals, QuotaConstraint, QuotaProfile, QuotaSnapshot, RateAxisLimit,
-    RateLimitSource, SharingScope, DEFAULT_QUOTA_STALE_AFTER_MS, QUOTA_SNAPSHOT_RETENTION_MS,
-    QuotaPoolKind,
+use crate::wire::{
+    PoolHealthSignals, QuotaConstraint, QuotaProfile, QuotaSnapshot, QUOTA_SNAPSHOT_RETENTION_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -274,82 +272,4 @@ pub(crate) fn ingest_catalog_quota(
     }
 
     Ok(stats)
-}
-
-fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim())
-        .filter(|v| !v.is_empty())
-}
-
-fn header_f64(headers: &[(String, String)], name: &str) -> Option<f64> {
-    header_get(headers, name)?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
-}
-
-fn parse_reset_header_ms(raw: &str, now_ms: i64) -> Option<i64> {
-    if let Some(delay) = crate::gemini::parse_quota_reset_delay(raw) {
-        return Some(now_ms.saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX)));
-    }
-    let secs = raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)?;
-    if secs > 1_000_000_000.0 {
-        Some((secs * 1000.0).round() as i64)
-    } else {
-        Some(now_ms.saturating_add((secs * 1000.0).round() as i64))
-    }
-}
-
-/// Parses Gemini `x-ratelimit-*` / `retry-after` response headers into a compositional
-/// [`QuotaProfile`] (`RateLimit` axes for `rpm`/`tpm`/`rpd`).
-pub(crate) fn parse_gemini_headers_profile(
-    headers: &[(String, String)],
-    bucket_key: &str,
-    display_name: &str,
-    is_429: bool,
-    now_ms: i64,
-) -> Option<QuotaProfile> {
-    let retry_ms = header_get(headers, "retry-after")
-        .and_then(|r| parse_reset_header_ms(r, now_ms))
-        .map(|at| at.saturating_sub(now_ms).max(1));
-    let mut constraints = Vec::new();
-    for (lim_h, rem_h, rst_h, cid, win_ms) in [
-        ("x-ratelimit-limit-requests", "x-ratelimit-remaining-requests", "x-ratelimit-reset-requests", "rpm", 60_000_i64),
-        ("x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens", "tpm", 60_000_i64),
-        ("x-ratelimit-limit-requests-per-day", "x-ratelimit-remaining-requests-per-day", "x-ratelimit-reset-requests-per-day", "rpd", 86_400_000_i64),
-    ] {
-        let lim = header_f64(headers, lim_h);
-        let rem = header_f64(headers, rem_h);
-        let rst = header_get(headers, rst_h).and_then(|r| parse_reset_header_ms(r, now_ms));
-        if lim.is_some() || rem.is_some() || rst.is_some() {
-            constraints.push(QuotaConstraint::RateLimit {
-                id: cid.into(),
-                window_ms: win_ms,
-                source: RateLimitSource::ResponseHeaders,
-                retry_after_ms: is_429.then_some(retry_ms).flatten(),
-                axes: vec![RateAxisLimit {
-                    unit: cid.into(),
-                    limit: lim.unwrap_or(0.0),
-                    remaining: rem.or_else(|| is_429.then_some(0.0)),
-                    reset_at_ms: rst,
-                    burndown_multiplier: None,
-                }],
-            });
-        }
-    }
-    if constraints.is_empty() {
-        return None;
-    }
-    Some(QuotaProfile {
-        bucket_key: bucket_key.into(),
-        display_name: display_name.into(),
-        pool_kind: QuotaPoolKind::Model,
-        sharing_scope: SharingScope::Isolated,
-        stale_after_ms: DEFAULT_QUOTA_STALE_AFTER_MS,
-        updated_ms: now_ms,
-        errors_429_tracked: true,
-        circuit_open_until_ms: is_429.then(|| retry_ms.map(|d| now_ms.saturating_add(d))).flatten(),
-        constraints,
-        ..Default::default()
-    })
 }

@@ -7,7 +7,7 @@ import { isInOsEdgeGuard } from '../core/gesture.js';
 import { getMotionScale, presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
 import { computed, effect, signal } from '../core/reactive.js';
-import { attachKeyboardScrollAnchor } from './scroll_helpers.js';
+import { attachKeyboardScrollAnchor, createVisibleResizeObserver, isInInactivePane } from './scroll_helpers.js';
 export const BOTTOM_THRESHOLD_PX = 24;
 export const LOAD_MORE_THRESHOLD_PX = 64;
 const PTR_THRESHOLD_PX = 64, PTR_SLOP_PX = 10, BOUNDARY_EPS_PX = 1;
@@ -77,10 +77,21 @@ export class ImpScroll extends HTMLElement {
     get loadingMore() { return this._loadingMore; }
     scrollToOffset(top) {
         this._cancelFollow();
-        const ch = this.clientHeight, wh = this._hidden, max = Math.max(0, this.scrollHeight - ch);
-        this._writeTop(Math.max(0, ch > 0 ? Math.min(max, top) : top));
+        if (isInInactivePane(this)) {
+            this._hidden = true;
+            this._lastTop = Math.max(0, top);
+            this._kb?.sync();
+            if (this._moreBusy)
+                this._moreAnchored = true;
+            return;
+        }
+        const ch = this.clientHeight;
+        const sh = this.scrollHeight;
+        const wh = this._hidden;
+        const max = Math.max(0, sh - ch);
+        this._writeTop(Math.max(0, ch > 0 ? Math.min(max, top) : top), false, ch, sh);
         if (ch > 0 && !wh)
-            this._kb?.noteScroll(this.scrollTop);
+            this._kb?.noteScroll(this._lastTop);
         else {
             if (wh && ch > 0)
                 this._kb?.reset();
@@ -91,22 +102,34 @@ export class ImpScroll extends HTMLElement {
     }
     scrollToBottom(opts) {
         this._cancelFollow();
-        const ch = this.clientHeight, target = Math.max(0, this.scrollHeight - ch);
+        const recs = this._mo?.takeRecords();
+        if (recs?.some((m) => m.type === 'childList' && m.target === this)) {
+            this._ensureMore();
+            if (this.pin === 'bottom')
+                this._ensureJump();
+        }
+        const hid = isInInactivePane(this);
+        const ch = hid ? 0 : this.clientHeight;
+        const sh = hid ? 0 : this.scrollHeight;
+        const target = Math.max(0, sh - ch);
         this._autoScroll = true;
         try {
-            if (opts?.behavior === 'smooth' && getMotionScale(this) > 0 && typeof this.scrollTo === 'function')
+            if (!hid && opts?.behavior === 'smooth' && getMotionScale(this) > 0 && typeof this.scrollTo === 'function')
                 this.scrollTo({ top: target, behavior: 'smooth' });
-            else
+            else if (!hid)
                 this.scrollTop = target;
             this._hidden = ch <= 0;
             this._lastTop = ch > 0 ? this.scrollTop : 0;
             this._lastCh = ch;
-            this._lastH = this.scrollHeight;
+            this._lastH = sh;
         }
         finally {
             this._autoScroll = false;
         }
-        this._kb?.noteScroll(this.scrollTop, true);
+        if (hid)
+            this._kb?.sync();
+        else
+            this._kb?.noteScroll(this._lastTop, true);
         if (this._moreBusy)
             this._moreAnchored = true;
         if (this.loadDir === 'start') {
@@ -117,7 +140,8 @@ export class ImpScroll extends HTMLElement {
             }
         }
         this._setBottom(true, true);
-        this._syncFade();
+        if (!hid)
+            this._syncFade(this._lastTop, Math.max(0, sh - ch - this._lastTop));
     }
     scrollToTop(opts) {
         this._cancelFollow();
@@ -258,7 +282,8 @@ export class ImpScroll extends HTMLElement {
         }
         this._ac?.abort();
         const ac = (this._ac = new AbortController());
-        this._pinned = this.pin === 'bottom' || this._distBottom() <= BOTTOM_THRESHOLD_PX;
+        const hid0 = isInInactivePane(this);
+        this._pinned = this.pin === 'bottom' || hid0 || this._distBottom() <= BOTTOM_THRESHOLD_PX;
         this._pinSig.value = this.pin;
         this._atBottom.value = this._pinned;
         this._unread.value = 0;
@@ -267,15 +292,18 @@ export class ImpScroll extends HTMLElement {
         presence(this._jumpBtn, computed(() => this._pinSig.value === 'bottom' && !this._atBottom.value && this._unread.value > 0), { keepAlive: true, effect, signal: ac.signal });
         attachPress(this._jumpBtn, { signal: ac.signal, onPress: () => this.scrollToBottom() });
         this.addEventListener('scroll', () => this._onScroll(), { passive: true, signal: ac.signal });
+        this.closest?.('imp-shell')?.addEventListener('imp-safe-rect-change', () => { if (this.pin === 'bottom' && this._pinned && !isInInactivePane(this) && this.clientHeight > 0 && (this.scrollHeight !== this._lastH || this._distBottom() > 1))
+            this._pinFlush(); }, { signal: ac.signal });
         this._bindPtr();
         this._bindMorePress();
         this._syncMore();
-        this._hidden = this.clientHeight <= 0;
+        this._hidden = hid0 || this.clientHeight <= 0;
         if (this.pin === 'bottom') {
             this._ensureJump();
-            this._pinFlush();
+            if (!hid0)
+                this._pinFlush();
         }
-        else {
+        else if (!hid0) {
             this._lastTop = this.scrollTop;
             this._lastCh = this.clientHeight;
             this._lastH = this.scrollHeight;
@@ -285,29 +313,27 @@ export class ImpScroll extends HTMLElement {
             this._mo = new MutationObserver((ms) => this._onMutate(ms));
             this._mo.observe(this, { childList: true, subtree: true, characterData: true });
         }
-        if (typeof ResizeObserver === 'function') {
-            this._ro = new ResizeObserver(() => { if (this.clientHeight <= 0) {
-                this._hidden = true;
-                this._kb?.sync();
-                if (this._pinned) {
-                    this._lastTop = 0;
-                    this._lastCh = 0;
-                }
-                return;
-            } const wh = this._hidden; this._hidden = false; if (!wh)
-                this._kb?.sync(); if (this.pin === 'bottom' && this._pinned)
-                this._pinFlush();
-            else {
-                if (wh && this._lastTop > 0 && this.scrollTop === 0)
-                    this.scrollToOffset(this._lastTop);
-                if (this._distBottom() <= BOTTOM_THRESHOLD_PX)
-                    this._setBottom(true, true);
-            } if (wh) {
-                this._kb?.reset();
-                this._kb?.sync();
-            } this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; this._syncFade(); });
-            this._ro.observe(this);
-        }
+        const onHide = () => { this._cancelFollow(); this._hidden = true; this._kb?.sync(); if (this.pin === 'bottom' && this._pinned) {
+            this._lastTop = 0;
+            this._lastCh = 0;
+        } };
+        const onRes = () => { if (isInInactivePane(this) || this.clientHeight <= 0) {
+            onHide();
+            return;
+        } const wh = this._hidden; this._hidden = false; if (!wh)
+            this._kb?.sync(); if (this.pin === 'bottom' && this._pinned)
+            this._pinFlush();
+        else {
+            if (wh && this._lastTop > 0 && this.scrollTop === 0)
+                this.scrollToOffset(this._lastTop);
+            if (this._distBottom() <= BOTTOM_THRESHOLD_PX)
+                this._setBottom(true, true);
+        } if (wh) {
+            this._kb?.reset();
+            this._kb?.sync();
+        } this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; this._syncFade(); };
+        this._ro = createVisibleResizeObserver(this, onRes, { probe: this, onHide, onResume: onRes, signal: ac.signal });
+        this._ro.observe(this);
         this._drivable = attachDrivable(this, {
             kind: 'scroll', label: () => this.getAttribute('aria-label') ?? 'Scroll region',
             state: () => ({ axis: this.axis, pin: this.pin, atBottom: this._atBottom.peek(), unreadCount: this._unread.peek(), refreshing: this._refreshing.peek(), hasMore: this.hasMore, loadDir: this.loadDir, loadingMore: this._loadingMore.peek() }),
@@ -332,7 +358,8 @@ export class ImpScroll extends HTMLElement {
                         return false; await this.loadMore(); return true; } },
             ],
         }, { signal: ac.signal });
-        this._syncFade();
+        if (!hid0)
+            this._syncFade();
     }
     disconnectedCallback() {
         this._cancelFollow();
@@ -359,19 +386,29 @@ export class ImpScroll extends HTMLElement {
         }
         if (name === 'pin') {
             this._pinSig.value = this.pin;
-            this._lastCh = this.clientHeight;
-            this._lastH = this.scrollHeight;
             if (this.pin === 'bottom') {
                 this._ensureJump();
-                if (this._distBottom() <= BOTTOM_THRESHOLD_PX) {
+                if (isInInactivePane(this)) {
+                    this._hidden = true;
                     this._setBottom(true, false);
-                    this._pinFlush();
+                }
+                else {
+                    const ch = this.clientHeight;
+                    const sh = this.scrollHeight;
+                    this._lastCh = ch;
+                    this._lastH = sh;
+                    if (Math.max(0, sh - ch - this.scrollTop) <= BOTTOM_THRESHOLD_PX) {
+                        this._pinFlush(ch, sh);
+                        this._setBottom(true, false);
+                    }
                 }
             }
             else {
                 this._cancelFollow();
-                this._unread.value = 0;
-                this._syncJump();
+                if (this._unread.peek() > 0) {
+                    this._unread.value = 0;
+                    this._syncJump();
+                }
             }
             this._syncMore();
         }
@@ -383,7 +420,8 @@ export class ImpScroll extends HTMLElement {
             this._syncMore();
             this._drivable?.bumpEpoch();
         }
-        this._syncFade();
+        if (!isInInactivePane(this))
+            this._syncFade();
     }
     _distBottom() { return Math.max(0, this.scrollHeight - this.clientHeight - this.scrollTop); }
     _edgeDist() { return this.loadDir === 'start' ? this.scrollTop : this._distBottom(); }
@@ -391,7 +429,9 @@ export class ImpScroll extends HTMLElement {
         cancelAnimationFrame(this._followRaf); this._followRaf = null; }
     _syncJump() { if (this._jumpBtn) {
         const n = this._unread.peek();
-        this._jumpBtn.textContent = n > 0 ? `Jump to latest (${n})` : 'Jump to latest';
+        const t = n > 0 ? `Jump to latest (${n})` : 'Jump to latest';
+        if (this._jumpBtn.textContent !== t)
+            this._jumpBtn.textContent = t;
     } }
     _bindMorePress() {
         this._morePressAc?.abort();
@@ -420,22 +460,29 @@ export class ImpScroll extends HTMLElement {
     _syncMore(anchorStart = true) {
         const hm = this.hasMore, active = this._onLoadMore !== null || hm || this._moreBusy;
         if (!active && !this._moreSeen) {
-            this.removeAttribute('data-load-state');
-            this.removeAttribute('data-loading-more');
+            if (this.hasAttribute('data-load-state'))
+                this.removeAttribute('data-load-state');
+            if (this.hasAttribute('data-loading-more'))
+                this.removeAttribute('data-loading-more');
             return;
         }
         this._moreSeen = true;
-        const dir = this.loadDir, start = dir === 'start';
+        const dir = this.loadDir;
+        const start = dir === 'start';
         const st = this._moreBusy ? 'loading' : !hm ? 'exhausted' : this._moreError ? 'error' : 'idle';
-        this.setAttribute('data-load-state', st);
-        this.toggleAttribute('data-loading-more', this._moreBusy);
-        const show = this._moreBusy || hm, wasShown = Boolean(this._moreEl && !this._moreEl.hidden && this._moreEl.parentElement === this);
-        const stick = this.pin === 'bottom' && this._pinned, keepStart = anchorStart && start && !stick && !this._moreBusy && !this._hidden && this.clientHeight > 0 && this.scrollTop > 0;
+        const show = this._moreBusy || hm;
+        const wasShown = Boolean(this._moreEl && !this._moreEl.hidden && this._moreEl.parentElement === this);
+        const stick = this.pin === 'bottom' && this._pinned;
+        const keepStart = show !== wasShown && anchorStart && start && !stick && !this._moreBusy && !this._hidden && !isInInactivePane(this) && this.clientHeight > 0 && this.scrollTop > 0;
+        const prevH = !show && wasShown && keepStart ? this._moreEl.offsetHeight : 0;
+        if (this.getAttribute('data-load-state') !== st)
+            this.setAttribute('data-load-state', st);
+        if (this.hasAttribute('data-loading-more') !== this._moreBusy)
+            this.toggleAttribute('data-loading-more', this._moreBusy);
         if (!show) {
-            const prevH = wasShown && keepStart ? this._moreEl.offsetHeight : 0;
-            if (this._moreEl)
+            if (this._moreEl && !this._moreEl.hidden)
                 this._moreEl.hidden = true;
-            if (wasShown && !this._moreBusy && this.clientHeight > 0) {
+            if (wasShown && !this._moreBusy && !isInInactivePane(this) && this.clientHeight > 0) {
                 if (stick)
                     this._pinFlush();
                 else if (prevH > 0)
@@ -463,14 +510,22 @@ export class ImpScroll extends HTMLElement {
             this._moreBtn = btn;
             this._bindMorePress();
         }
-        this._moreEl.dataset['dir'] = dir;
-        this._moreEl.hidden = false;
-        this._moreStatus.hidden = !this._moreBusy;
-        this._moreBtn.hidden = this._moreBusy;
-        this._moreLabel.textContent = start ? 'Loading earlier…' : 'Loading more…';
-        this._moreBtn.textContent = this._moreError ? (start ? 'Retry loading earlier' : 'Retry loading more') : (start ? 'Load earlier' : 'Load more');
+        if (this._moreEl.dataset['dir'] !== dir)
+            this._moreEl.dataset['dir'] = dir;
+        if (this._moreEl.hidden)
+            this._moreEl.hidden = false;
+        if (this._moreStatus.hidden !== !this._moreBusy)
+            this._moreStatus.hidden = !this._moreBusy;
+        if (this._moreBtn.hidden !== this._moreBusy)
+            this._moreBtn.hidden = this._moreBusy;
+        const lt = start ? 'Loading earlier…' : 'Loading more…';
+        const bt = this._moreError ? (start ? 'Retry loading earlier' : 'Retry loading more') : (start ? 'Load earlier' : 'Load more');
+        if (this._moreLabel.textContent !== lt)
+            this._moreLabel.textContent = lt;
+        if (this._moreBtn.textContent !== bt)
+            this._moreBtn.textContent = bt;
         this._ensureMore();
-        if (!wasShown && !this._moreBusy && this.clientHeight > 0) {
+        if (!wasShown && !this._moreBusy && !isInInactivePane(this) && this.clientHeight > 0) {
             if (stick)
                 this._pinFlush();
             else if (keepStart && this._moreEl.offsetHeight > 0)
@@ -575,11 +630,11 @@ export class ImpScroll extends HTMLElement {
         return true;
     }
     _onScroll() {
-        const ch = this.clientHeight;
+        const ch = isInInactivePane(this) ? 0 : this.clientHeight;
         if (ch <= 0) {
             this._hidden = true;
             this._kb?.sync();
-            if (this._pinned) {
+            if (this.pin === 'bottom' && this._pinned) {
                 this._lastTop = 0;
                 this._lastCh = 0;
             }
@@ -601,18 +656,24 @@ export class ImpScroll extends HTMLElement {
             this._kb?.sync();
         }
         else if (this._autoScroll || this._kb?.consumeScroll()) {
-            this._lastTop = this.scrollTop;
+            const t = this.scrollTop;
+            const sh = this.scrollHeight;
+            this._lastTop = t;
             this._lastCh = ch;
-            this._lastH = this.scrollHeight;
-            this._syncFade();
+            this._lastH = sh;
+            this._syncFade(t, Math.max(0, sh - ch - t));
             return;
         }
-        const top = this.scrollTop, dist = this._distBottom(), up = top < this._lastTop - 1 && (this._lastCh <= 0 || top + ch < this._lastTop + this._lastCh - 1), down = top > this._lastTop + 1;
+        const top = this.scrollTop;
+        const sh = this.scrollHeight;
+        const dist = Math.max(0, sh - ch - top);
+        const up = top < this._lastTop - 1 && (this._lastCh <= 0 || top + ch < this._lastTop + this._lastCh - 1);
+        const down = top > this._lastTop + 1;
         if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || dist <= BOTTOM_THRESHOLD_PX) {
             this._lastTop = top;
             this._lastCh = ch;
         }
-        this._lastH = this.scrollHeight;
+        this._lastH = sh;
         if (up && dist > BOTTOM_THRESHOLD_PX) {
             this._cancelFollow();
             this._setBottom(false, true);
@@ -633,27 +694,32 @@ export class ImpScroll extends HTMLElement {
             else if (toward && this._moreArmed && !this._moreError)
                 void this.loadMore().catch(() => undefined);
         }
-        this._syncFade();
+        this._syncFade(top, dist);
     }
     _onMutate(ms) {
         if (this._mutating)
             return;
         const pinnedMode = this.pin === 'bottom', hasMoreChrome = Boolean(this._moreEl && !this._moreEl.hidden);
-        if (!pinnedMode && !hasMoreChrome)
+        if (!pinnedMode) {
+            if (hasMoreChrome && ms.some((m) => m.type === 'childList' && m.target === this))
+                this._ensureMore();
             return;
+        }
         const roots = new Set();
-        let added = 0, hit = false;
+        let added = 0;
+        let hit = false;
+        let direct = false;
         for (const m of ms) {
-            if (this._jumpAnchor && (m.target === this._jumpAnchor || this._jumpAnchor.contains(m.target)))
-                continue;
-            if (this._moreEl && (m.target === this._moreEl || this._moreEl.contains(m.target)))
-                continue;
-            hit = true;
-            if (!pinnedMode)
+            if ((this._jumpAnchor && (m.target === this._jumpAnchor || this._jumpAnchor.contains(m.target))) || (this._moreEl && (m.target === this._moreEl || this._moreEl.contains(m.target))))
                 continue;
             let a = m.target;
             while (a && a !== this && !roots.has(a))
                 a = a.parentNode;
+            if (!a)
+                continue;
+            hit = true;
+            if (m.type === 'childList' && m.target === this)
+                direct = true;
             if (m.type === 'childList' && a === this)
                 for (const n of Array.from(m.addedNodes))
                     if (n !== this._jumpAnchor && n !== this._moreEl && n.nodeType === 1) {
@@ -663,32 +729,43 @@ export class ImpScroll extends HTMLElement {
         }
         if (!hit)
             return;
-        if (hasMoreChrome)
-            this._ensureMore();
-        if (!pinnedMode) {
-            this._lastH = this.scrollHeight;
+        if (direct) {
+            if (hasMoreChrome)
+                this._ensureMore();
+            this._ensureJump();
+        }
+        if (this._moreBusy && this.loadDir === 'start')
+            return;
+        if (isInInactivePane(this)) {
+            this._hidden = true;
+            if (!this._pinned && added > 0) {
+                this._unread.value = this._unread.peek() + added;
+                this._syncJump();
+                this._drivable?.bumpEpoch();
+            }
             return;
         }
-        this._ensureJump();
-        if (this._moreBusy && this.loadDir === 'start') {
-            this._lastH = this.scrollHeight;
-            return;
-        }
-        const ch = this.clientHeight, pd = Math.max(0, this._lastH - ch) - this.scrollTop, wasBot = !this._pinned && ch > 0 && this._lastH > 0 && pd >= -1 && pd <= BOTTOM_THRESHOLD_PX;
-        if (this._pinned || wasBot || (ch > 0 && this._distBottom() <= BOTTOM_THRESHOLD_PX)) {
+        const ch = this.clientHeight;
+        const sh = this.scrollHeight;
+        const top = this.scrollTop;
+        const pd = Math.max(0, this._lastH - ch) - top;
+        const wasBot = !this._pinned && ch > 0 && this._lastH > 0 && pd >= -1 && pd <= BOTTOM_THRESHOLD_PX;
+        if (this._pinned || wasBot || (ch > 0 && Math.max(0, sh - ch - top) <= BOTTOM_THRESHOLD_PX)) {
+            this._pinFlush(ch, sh);
             if (!this._pinned)
                 this._setBottom(true, true);
-            this._pinFlush();
-            if (this._followRaf === null && typeof requestAnimationFrame === 'function')
-                this._followRaf = requestAnimationFrame(() => { this._followRaf = null; if (this.isConnected && this.pin === 'bottom' && this._pinned)
+            if (ch > 0 && this._followRaf === null && typeof requestAnimationFrame === 'function')
+                this._followRaf = requestAnimationFrame(() => { this._followRaf = null; if (this.isConnected && !isInInactivePane(this) && this.pin === 'bottom' && this._pinned)
                     this._pinFlush(); });
         }
-        else if (added > 0) {
-            this._unread.value = this._unread.peek() + added;
-            this._syncJump();
-            this._drivable?.bumpEpoch();
+        else {
+            this._lastH = sh;
+            if (added > 0) {
+                this._unread.value = this._unread.peek() + added;
+                this._syncJump();
+                this._drivable?.bumpEpoch();
+            }
         }
-        this._lastH = this.scrollHeight;
     }
     _ensureJump() {
         const a = this._jumpAnchor;
@@ -703,40 +780,41 @@ export class ImpScroll extends HTMLElement {
             this._mutating = false;
         }
     }
-    _writeTop(top, resetHidden = false) {
+    _writeTop(top, resetHidden = false, ch = this.clientHeight, sh = this.scrollHeight) {
         this._autoScroll = true;
+        let cur = 0;
         try {
-            const ch = this.clientHeight;
             this.scrollTop = top;
             if (ch > 0) {
                 this._hidden = false;
-                this._lastTop = this.scrollTop;
+                cur = this._lastTop = this.scrollTop;
                 this._lastCh = ch;
-                this._lastH = this.scrollHeight;
+                this._lastH = sh;
             }
             else {
                 this._hidden = true;
                 if (resetHidden) {
                     this._lastTop = 0;
                     this._lastCh = 0;
-                    this._lastH = this.scrollHeight;
+                    this._lastH = sh;
                 }
             }
         }
         finally {
             this._autoScroll = false;
         }
-        this._syncFade();
+        this._syncFade(cur, Math.max(0, sh - ch - cur));
     }
-    _pinFlush() { this._writeTop(Math.max(0, this.scrollHeight - this.clientHeight), true); if (this.clientHeight > 0)
-        this._kb?.noteScroll(this.scrollTop, true);
+    _pinFlush(ch = this.clientHeight, sh = this.scrollHeight) { this._writeTop(Math.max(0, sh - ch), true, ch, sh); if (ch > 0)
+        this._kb?.noteScroll(this._lastTop, true);
     else
         this._kb?.sync(); }
     _setBottom(next, emit) {
         const changed = next !== this._pinned || next !== this._atBottom.peek();
         this._pinned = next;
-        this.toggleAttribute('data-at-bottom', next);
-        if (next && this._jumpBtn)
+        if (this.hasAttribute('data-at-bottom') !== next)
+            this.toggleAttribute('data-at-bottom', next);
+        if (next && this._jumpBtn && !this._jumpBtn.hidden)
             this._jumpBtn.hidden = true;
         if (next && this._unread.peek() > 0) {
             this._unread.value = 0;
@@ -749,16 +827,21 @@ export class ImpScroll extends HTMLElement {
                 this.dispatchEvent(new CustomEvent('imp-pin-change', { bubbles: true, composed: true, detail: { pinned: next, atBottom: next } }));
         }
     }
-    _syncFade() {
+    _syncFade(top, dist) {
         if (!this.fade) {
-            this.removeAttribute('data-fade-start');
-            this.removeAttribute('data-fade-end');
+            if (this.hasAttribute('data-fade-start'))
+                this.removeAttribute('data-fade-start');
+            if (this.hasAttribute('data-fade-end'))
+                this.removeAttribute('data-fade-end');
             return;
         }
-        const s = this.axis === 'x' ? Math.abs(this.scrollLeft) : this.scrollTop;
-        const e = this.axis === 'x' ? this.scrollWidth - this.clientWidth - Math.abs(this.scrollLeft) : this._distBottom();
-        this.toggleAttribute('data-fade-start', s > 1);
-        this.toggleAttribute('data-fade-end', e > 1);
+        const x = this.axis === 'x';
+        const s = x ? Math.abs(this.scrollLeft) : (top ?? this.scrollTop);
+        const e = x ? this.scrollWidth - this.clientWidth - s : (dist ?? this._distBottom());
+        if (this.hasAttribute('data-fade-start') !== (s > 1))
+            this.toggleAttribute('data-fade-start', s > 1);
+        if (this.hasAttribute('data-fade-end') !== (e > 1))
+            this.toggleAttribute('data-fade-end', e > 1);
     }
 }
 export function defineScroll() {

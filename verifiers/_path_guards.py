@@ -18,8 +18,10 @@ Canonical filename conventions (zero dual aliases):
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
+import posixpath
 import re
 import tomllib
 import types
@@ -826,6 +828,32 @@ def _can_start_ts_regex(prev_tok: str) -> bool:
   return prev_tok[-1] in _TS_REGEX_PREFIX_CHARS
 
 
+_TS_CODE_SPECIAL_RE = re.compile(r"""[/'"`{}]""")
+_TS_CODE_SPECIAL_NOBRACE_RE = re.compile(r"""[/'"`]""")
+_TS_TPL_SPECIAL_RE = re.compile(r"""[\\`]|\$\{""")
+_TS_SQ_END_RE = re.compile(r"""(?:\\.|[^'\\])*'""", re.S)
+_TS_DQ_END_RE = re.compile(r"""(?:\\.|[^"\\])*""" + '"', re.S)
+_TS_IDENT_ASCII = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$"
+)
+_TS_NON_NL_RE = re.compile(r"[^\n]")
+
+
+def _ts_prev_tok(text: str, start: int, end: int) -> str | None:
+  """Returns trailing ASCII ident or non-space char in ``text[start:end]``."""
+  j = end - 1
+  while j >= start and text[j].isspace():
+    j -= 1
+  if j < start:
+    return None
+  if text[j] in _TS_IDENT_ASCII:
+    k = j - 1
+    while k >= start and text[k] in _TS_IDENT_ASCII:
+      k -= 1
+    return text[k + 1 : j + 1]
+  return text[j]
+
+
 def mask_ts(text: str) -> tuple[str, str]:
   """Returns ``(no_comments, no_comments_or_strings)`` keeping lines/offsets.
 
@@ -836,131 +864,156 @@ def mask_ts(text: str) -> tuple[str, str]:
     text: Raw TypeScript source text.
   """
   n = len(text)
-  nc = list(text)
-  ncs = list(text)
+  nc_spans: list[tuple[int, int]] = []
+  ncs_spans: list[tuple[int, int]] = []
 
-  def blank(buf: list[str], a: int, b: int) -> None:
-    for k in range(a, b):
-      if buf[k] != "\n":
-        buf[k] = " "
+  def apply_blanks(spans: list[tuple[int, int]]) -> str:
+    if not spans:
+      return text
+    parts: list[str] = []
+    pos = 0
+    for a, b in spans:
+      if a > pos:
+        parts.append(text[pos:a])
+      seg = text[a:b]
+      if "\n" in seg:
+        parts.append(_TS_NON_NL_RE.sub(" ", seg))
+      else:
+        parts.append(" " * (b - a))
+      pos = b
+    if pos < n:
+      parts.append(text[pos:])
+    return "".join(parts)
 
   def scan_code(i: int, stop_on_rbrace: bool) -> int:
     brace = 0
     prev_tok = ""
+    prev_end = i
+    spec_re = (
+        _TS_CODE_SPECIAL_RE if stop_on_rbrace else _TS_CODE_SPECIAL_NOBRACE_RE
+    )
     while i < n:
-      ch = text[i]
-      if ch.isspace():
-        i += 1
-        continue
-      if ch == "/" and i + 1 < n and text[i + 1] == "/":
-        j = text.find("\n", i + 2)
-        end = n if j == -1 else j
-        blank(nc, i, end)
-        blank(ncs, i, end)
-        i = end
-        continue
-      if ch == "/" and i + 1 < n and text[i + 1] == "*":
-        j = text.find("*/", i + 2)
-        end = n if j == -1 else j + 2
-        blank(nc, i, end)
-        blank(ncs, i, end)
-        i = end
-        continue
-      if ch in ("'", '"'):
-        q = ch
-        j = i + 1
-        while j < n:
-          if text[j] == "\\":
-            j = min(n, j + 2)
-          elif text[j] == q:
+      m = spec_re.search(text, i)
+      if m is None:
+        return n
+      pos = m.start()
+      ch = text[pos]
+      if ch == "/":
+        nxt = text[pos + 1] if pos + 1 < n else ""
+        if nxt == "/":
+          if pos > prev_end:
+            pt = _ts_prev_tok(text, prev_end, pos)
+            if pt is not None:
+              prev_tok = pt
+          j = text.find("\n", pos + 2)
+          end = n if j == -1 else j
+          nc_spans.append((pos, end))
+          ncs_spans.append((pos, end))
+          i = prev_end = end
+          continue
+        if nxt == "*":
+          if pos > prev_end:
+            pt = _ts_prev_tok(text, prev_end, pos)
+            if pt is not None:
+              prev_tok = pt
+          j = text.find("*/", pos + 2)
+          end = n if j == -1 else j + 2
+          nc_spans.append((pos, end))
+          ncs_spans.append((pos, end))
+          i = prev_end = end
+          continue
+        if pos > prev_end:
+          pt = _ts_prev_tok(text, prev_end, pos)
+          if pt is not None:
+            prev_tok = pt
+        if _can_start_ts_regex(prev_tok):
+          j = pos + 1
+          in_cls = False
+          closed = False
+          while j < n:
+            c = text[j]
+            if c == "\n":
+              break
+            if c == "\\":
+              j = min(n, j + 2)
+              continue
+            if c == "[":
+              in_cls = True
+            elif c == "]" and in_cls:
+              in_cls = False
+            elif c == "/" and not in_cls:
+              j += 1
+              closed = True
+              while j < n and text[j].isalpha():
+                j += 1
+              break
             j += 1
-            break
-          else:
-            j += 1
-        blank(ncs, i, j)
+          if closed:
+            nc_spans.append((pos, j))
+            ncs_spans.append((pos, j))
+            prev_tok = "RE"
+            i = prev_end = j
+            continue
+        prev_tok = "/"
+        i = prev_end = pos + 1
+        continue
+      if ch == "'" or ch == '"':
+        q_re = _TS_SQ_END_RE if ch == "'" else _TS_DQ_END_RE
+        sm = q_re.match(text, pos + 1)
+        end = sm.end() if sm is not None else n
+        ncs_spans.append((pos, end))
         prev_tok = "STR"
-        i = j
+        i = prev_end = end
         continue
       if ch == "`":
-        i = scan_template(i)
+        end = scan_template(pos)
         prev_tok = "STR"
+        i = prev_end = end
         continue
-      if ch == "/" and _can_start_ts_regex(prev_tok):
-        j = i + 1
-        in_cls = False
-        closed = False
-        while j < n:
-          c = text[j]
-          if c == "\n":
-            break
-          if c == "\\":
-            j = min(n, j + 2)
-            continue
-          if c == "[":
-            in_cls = True
-          elif c == "]" and in_cls:
-            in_cls = False
-          elif c == "/" and not in_cls:
-            j += 1
-            closed = True
-            while j < n and text[j].isalpha():
-              j += 1
-            break
-          j += 1
-        if closed:
-          blank(nc, i, j)
-          blank(ncs, i, j)
-          prev_tok = "RE"
-          i = j
-          continue
       if ch == "{":
         brace += 1
         prev_tok = "{"
-        i += 1
+        i = prev_end = pos + 1
         continue
       if ch == "}":
         if stop_on_rbrace and brace == 0:
-          return i + 1
+          return pos + 1
         brace = max(0, brace - 1)
         prev_tok = "}"
-        i += 1
+        i = prev_end = pos + 1
         continue
-      if ch.isalnum() or ch in ("_", "$"):
-        j = i + 1
-        while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
-          j += 1
-        prev_tok = text[i:j]
-        i = j
-        continue
-      prev_tok = ch
-      i += 1
     return i
 
   def scan_template(i: int) -> int:
-    # Mask opening backtick in ncs only.
-    blank(ncs, i, i + 1)
+    lit_start = i
     i += 1
     while i < n:
-      c = text[i]
-      if c == "\\":
-        end = min(n, i + 2)
-        blank(ncs, i, end)
-        i = end
-      elif c == "`":
-        blank(ncs, i, i + 1)
-        return i + 1
-      elif c == "$" and i + 1 < n and text[i + 1] == "{":
-        blank(ncs, i, i + 2)
-        i = scan_code(i + 2, stop_on_rbrace=True)
-        if i > 0 and text[i - 1] == "}":
-          blank(ncs, i - 1, i)
+      m = _TS_TPL_SPECIAL_RE.search(text, i)
+      if m is None:
+        ncs_spans.append((lit_start, n))
+        return n
+      pos = m.start()
+      ch = text[pos]
+      if ch == "\\":
+        i = min(n, pos + 2)
+      elif ch == "`":
+        ncs_spans.append((lit_start, pos + 1))
+        return pos + 1
       else:
-        blank(ncs, i, i + 1)
-        i += 1
-    return i
+        # `${` interpolation: mask literal up through `${`, scan inner code.
+        ncs_spans.append((lit_start, pos + 2))
+        end = scan_code(pos + 2, stop_on_rbrace=True)
+        if end > pos + 2 and text[end - 1] == "}":
+          lit_start = end - 1
+        else:
+          lit_start = end
+        i = end
+    if lit_start < n:
+      ncs_spans.append((lit_start, n))
+    return n
 
   scan_code(0, stop_on_rbrace=False)
-  return "".join(nc), "".join(ncs)
+  return apply_blanks(nc_spans), apply_blanks(ncs_spans)
 
 
 _TS_LAYOUT_PROPS = (
@@ -1101,9 +1154,54 @@ _TS_BRACKET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     for names, msg in _TS_BRACKET_GROUPS
 )
 
+_TS_FORBIDDEN_CODE_NEEDLES: tuple[tuple[str, ...], ...] = (
+    ("fetch",),
+    (
+        "XMLHttpRequest",
+        "EventSource",
+        "WebSocket",
+        "sendBeacon",
+        "getDefaultImpClient",
+    ),
+    (
+        "localStorage",
+        "sessionStorage",
+        "indexedDB",
+        "BroadcastChannel",
+        "cookie",
+        "storage",
+        "caches",
+    ),
+    (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "createContextualFragment",
+        "write",
+    ),
+    (
+        "setInterval",
+        "setTimeout",
+        "setImmediate",
+        "requestAnimationFrame",
+        "requestIdleCallback",
+    ),
+    ("Worker",),
+    ("eval", "Function"),
+    _TS_LAYOUT_PROPS,
+)
+
+_TS_FORBIDDEN_IMPORT_NEEDLES = (
+    "@imp/core/host",
+    "@imp/core/sw",
+    "@imp/core/client",
+    "@imp/core/idb",
+    "@imp/core/transports",
+)
+
 _TS_FORBIDDEN_IMPORT_RE = re.compile(
     r"""(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]"""
-    r"""(@imp/core/(?:client|idb|transports(?:/[^'"]*)?)(?:\.js)?)['"]"""
+    r"""(@imp/core/(?:host(?:/[^'"]*)?|sw|client|idb|transports(?:/[^'"]*)?)(?:\.js)?)['"]"""
 )
 
 
@@ -1120,22 +1218,29 @@ def scan_ts_render(rel: str, text: str) -> list[tuple[str, str, str]]:
       seen.add(key)
       findings.append(key)
 
-  for pat, msg in _TS_FORBIDDEN_CODE_PATTERNS:
-    for m in pat.finditer(ncs):
-      emit(m.start(), msg)
-
-  for pat, msg in _TS_BRACKET_PATTERNS:
-    for m in pat.finditer(nc):
-      if ncs[m.start()] == "[":
+  for (pat, msg), needles in zip(
+      _TS_FORBIDDEN_CODE_PATTERNS, _TS_FORBIDDEN_CODE_NEEDLES, strict=True
+  ):
+    if any(k in ncs for k in needles):
+      for m in pat.finditer(ncs):
         emit(m.start(), msg)
 
-  for m in _TS_FORBIDDEN_IMPORT_RE.finditer(nc):
-    if ncs[m.start()] != " ":
-      emit(
-          m.start(),
-          f"forbidden I/O module import `{m.group(1)}` in *_render.ts;"
-          " keep network/storage in controller",
-      )
+  for (pat, msg), (names, _) in zip(
+      _TS_BRACKET_PATTERNS, _TS_BRACKET_GROUPS, strict=True
+  ):
+    if any(k in nc for k in names):
+      for m in pat.finditer(nc):
+        if ncs[m.start()] == "[":
+          emit(m.start(), msg)
+
+  if "@imp/core/" in nc and any(k in nc for k in _TS_FORBIDDEN_IMPORT_NEEDLES):
+    for m in _TS_FORBIDDEN_IMPORT_RE.finditer(nc):
+      if ncs[m.start()] != " ":
+        emit(
+            m.start(),
+            f"forbidden I/O module import `{m.group(1)}` in *_render.ts;"
+            " keep network/storage in controller",
+        )
 
   findings.sort(key=lambda x: (x[0], x[1]))
   return [("sync-render-guard", f"{rel}:{ln}", msg) for ln, msg in findings]
@@ -1197,7 +1302,7 @@ def scan_path_encoded_files(
 COMMIT_BEFORE_TOPIC = "store.commit.before"
 RETIRED_EDGE_WRITE_KINDS = frozenset({"reply_to"})
 
-MAX_OSS_COMMIT_BEFORE_HOOKS = 10  # target: <= 4 pure O(1) commit gates
+MAX_OSS_COMMIT_BEFORE_HOOKS = 8  # target: <= 4 pure O(1) commit gates
 TARGET_OSS_COMMIT_BEFORE_HOOKS = 4
 
 OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = types.MappingProxyType({
@@ -1208,9 +1313,7 @@ OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = types.MappingProxyType({
     "plugins/swarm/src/lib.rs": 1,
     "plugins/swarm/src/review_gate.rs": 1,
     "plugins/swarm/src/path_locks.rs": 1,
-    "plugins/swarm/src/attention_cap.rs": 1,
     "plugins/swarm/src/channel_policy.rs": 1,
-    "plugins/swarm/src/goal_sync.rs": 1,
 })
 
 OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS: Mapping[str, int] = (
@@ -1235,9 +1338,7 @@ OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
     ("plugins/flywheel/plugin.toml", "landing_gate"),
     ("plugins/swarm/plugin.toml", "review_gate"),
     ("plugins/swarm/plugin.toml", "path_locks"),
-    ("plugins/swarm/plugin.toml", "attention_cap"),
     ("plugins/swarm/plugin.toml", "channel_policy"),
-    ("plugins/swarm/plugin.toml", "goal_sync"),
 })
 
 OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS: Mapping[str, int] = (
@@ -2349,6 +2450,24 @@ def _check_ts_edge_obj(
   return "edge write missing canonical non-empty `kind` (Axiom 1)"
 
 
+_TS_WRITES_FAST_RE = re.compile(r"""writes["']?\s*:""")
+
+
+def _has_reply_to_ci(text: str) -> bool:
+  """Exact equivalent of ``"reply_to" in text.lower()`` without eager copy."""
+  if "reply_to" in text or "REPLY_TO" in text:
+    return True
+  # No non-ASCII Unicode codepoint lowercases to any character of "reply_to".
+  if (
+      "y_t" not in text
+      and "Y_T" not in text
+      and "y_T" not in text
+      and "Y_t" not in text
+  ):
+    return False
+  return "reply_to" in text.lower()
+
+
 def _scan_ts_typed_edge_writes_file(
     rel: str,
     text: str,
@@ -2366,70 +2485,81 @@ def _scan_ts_typed_edge_writes_file(
       or "putEdge" in text
   )
   has_writes_marker = "writes" in text and (
-      "reply_to" in text.lower() or any(name in text for name in extra)
+      _has_reply_to_ci(text) or any(name in text for name in extra)
   )
   if not has_edge_marker and not has_writes_marker:
     return [], 0
   no_comments, no_cs = masked if masked is not None else mask_ts(text)
-  bad_consts: dict[str, str] = {
-      "EDGE_REPLY_TO": "reply_to",
-      "LEGACY_EDGE_REPLY_TO": "reply_to",
-      "EDGE_KIND_REPLY_TO": "reply_to",
-  }
-  for name in extra:
-    bad_consts[name] = "reply_to"
-  shadowed: set[str] = set()
-  for cm in _TS_CONST_STR_RE.finditer(no_comments):
-    if no_cs[cm.start(1)] == " ":
-      continue
-    name = cm.group(1)
-    val = next((g for g in cm.groups()[1:] if g is not None), "")
-    if _classify_bad_edge_kind_value(val) is not None:
-      bad_consts[name] = val
-    else:
-      bad_consts.pop(name, None)
-      shadowed.add(name)
-  for vm in _TS_VAR_STR_RE.finditer(no_comments):
-    if no_cs[vm.start(1)] == " ":
-      continue
-    val = next((g for g in vm.groups()[1:] if g is not None), "")
-    if _is_retired_edge_value(val):
-      bad_consts[vm.group(1)] = val
-  for am in _ALIAS_IMPORT_RE.finditer(no_cs):
-    src, dst = am.group(1), am.group(2)
-    if (
-        src in bad_consts
-        and dst not in bad_consts
-        and dst not in shadowed
-        and dst not in _ALIAS_TYPE_KEYWORDS
-    ):
-      bad_consts[dst] = bad_consts[src]
+  bad_consts_cache: dict[str, str] | None = None
+
+  def get_bad_consts() -> dict[str, str]:
+    nonlocal bad_consts_cache
+    if bad_consts_cache is not None:
+      return bad_consts_cache
+    bad_consts: dict[str, str] = {
+        "EDGE_REPLY_TO": "reply_to",
+        "LEGACY_EDGE_REPLY_TO": "reply_to",
+        "EDGE_KIND_REPLY_TO": "reply_to",
+    }
+    for name in extra:
+      bad_consts[name] = "reply_to"
+    shadowed: set[str] = set()
+    for cm in _TS_CONST_STR_RE.finditer(no_comments):
+      if no_cs[cm.start(1)] == " ":
+        continue
+      name = cm.group(1)
+      val = next((g for g in cm.groups()[1:] if g is not None), "")
+      if _classify_bad_edge_kind_value(val) is not None:
+        bad_consts[name] = val
+      else:
+        bad_consts.pop(name, None)
+        shadowed.add(name)
+    for vm in _TS_VAR_STR_RE.finditer(no_comments):
+      if no_cs[vm.start(1)] == " ":
+        continue
+      val = next((g for g in vm.groups()[1:] if g is not None), "")
+      if _is_retired_edge_value(val):
+        bad_consts[vm.group(1)] = val
+    for am in _ALIAS_IMPORT_RE.finditer(no_cs):
+      src, dst = am.group(1), am.group(2)
+      if (
+          src in bad_consts
+          and dst not in bad_consts
+          and dst not in shadowed
+          and dst not in _ALIAS_TYPE_KEYWORDS
+      ):
+        bad_consts[dst] = bad_consts[src]
+    bad_consts_cache = bad_consts
+    return bad_consts
 
   findings: list[tuple[str, str, str]] = []
   put_edge_hits: list[tuple[int, str]] = []
 
   # 1. `{ PutEdge: { src, dst, kind } }` commit op literals.
-  for pm in re.finditer(r"""['"]?PutEdge['"]?\s*:\s*\{""", no_comments):
-    open_b = pm.end() - 1
-    if no_cs[open_b] != "{":
-      continue
-    close_b = _find_matching(no_cs, open_b, "{", "}")
-    if close_b == -1:
-      continue
-    # Skip TypeScript type declarations (`PutEdge: { readonly src: string; ... }`).
-    body = no_comments[open_b + 1 : close_b]
-    if ";" in body or re.search(r"\bsrc\s*:\s*string\b", body):
-      continue
-    reason = _check_ts_edge_obj(body, bad_consts)
-    if reason:
-      if "retired edge kind" in reason:
-        put_edge_hits.append((_line_of(text, pm.start()), f"PutEdge: {reason}"))
-      else:
-        findings.append((
-            "typed-edge-writes",
-            f"{rel}:{_line_of(text, pm.start())}",
-            f"PutEdge: {reason}",
-        ))
+  if "PutEdge" in no_comments:
+    for pm in re.finditer(r"""['"]?PutEdge['"]?\s*:\s*\{""", no_comments):
+      open_b = pm.end() - 1
+      if no_cs[open_b] != "{":
+        continue
+      close_b = _find_matching(no_cs, open_b, "{", "}")
+      if close_b == -1:
+        continue
+      # Skip TS type declarations (`PutEdge: { readonly src: string; ... }`).
+      body = no_comments[open_b + 1 : close_b]
+      if ";" in body or re.search(r"\bsrc\s*:\s*string\b", body):
+        continue
+      reason = _check_ts_edge_obj(body, get_bad_consts())
+      if reason:
+        if "retired edge kind" in reason:
+          put_edge_hits.append(
+              (_line_of(text, pm.start()), f"PutEdge: {reason}")
+          )
+        else:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, pm.start())}",
+              f"PutEdge: {reason}",
+          ))
 
   cap_ts = allowed_legacy_put_edge_ts.get(rel, 0)
   grandfathered = min(len(put_edge_hits), cap_ts)
@@ -2438,127 +2568,139 @@ def _scan_ts_typed_edge_writes_file(
       findings.append(("typed-edge-writes", f"{rel}:{ln}", msg))
 
   # 2. POST `/api/edges` requests carrying inline object literals.
-  for am in re.finditer(r"""['"`]/api/edges(?:\?[^'"`]*)?['"`]""", no_comments):
-    # Inspect enclosing call arguments.
-    call_start = no_cs.rfind("(", max(0, am.start() - 80), am.start())
-    if call_start == -1:
-      continue
-    call_end = _find_matching(no_cs, call_start, "(", ")")
-    if call_end == -1:
-      continue
-    call_body = no_comments[am.end() : call_end]
-    # Skip explicit GET / DELETE requests.
-    if re.search(
-        r"""\bmethod\s*:\s*['"](?:GET|DELETE|HEAD)['"]""", call_body, re.I
+  if "/api/edges" in no_comments:
+    for am in re.finditer(
+        r"""['"`]/api/edges(?:\?[^'"`]*)?['"`]""", no_comments
     ):
-      continue
-    # Check `JSON.stringify({ ... })` or direct second-arg `{ src: ..., dst: ... }`.
-    sm = re.search(r"JSON\s*\.\s*stringify\s*\(\s*\{", call_body)
-    if sm:
-      ob = am.end() + sm.end() - 1
-      cb = _find_matching(no_cs, ob, "{", "}")
-      if cb != -1:
-        reason = _check_ts_edge_obj(no_comments[ob + 1 : cb], bad_consts)
-        if reason:
-          findings.append((
-              "typed-edge-writes",
-              f"{rel}:{_line_of(text, am.start())}",
-              f"POST /api/edges: {reason}",
-          ))
-      continue
-    for om in re.finditer(r"\{", call_body):
-      ob = am.end() + om.start()
-      cb = _find_matching(no_cs, ob, "{", "}")
-      if cb == -1:
+      # Inspect enclosing call arguments.
+      call_start = no_cs.rfind("(", max(0, am.start() - 80), am.start())
+      if call_start == -1:
         continue
-      sub = no_comments[ob + 1 : cb]
-      if re.search(r"""['"]?src['"]?\s*:""", sub) and re.search(
-          r"""['"]?dst['"]?\s*:""", sub
+      call_end = _find_matching(no_cs, call_start, "(", ")")
+      if call_end == -1:
+        continue
+      call_body = no_comments[am.end() : call_end]
+      # Skip explicit GET / DELETE requests.
+      if re.search(
+          r"""\bmethod\s*:\s*['"](?:GET|DELETE|HEAD)['"]""", call_body, re.I
       ):
-        reason = _check_ts_edge_obj(sub, bad_consts)
-        if reason:
-          findings.append((
-              "typed-edge-writes",
-              f"{rel}:{_line_of(text, am.start())}",
-              f"POST /api/edges: {reason}",
-          ))
-        break
+        continue
+      # Check `JSON.stringify({ ... })` or direct `{ src: ..., dst: ... }` arg.
+      sm = re.search(r"JSON\s*\.\s*stringify\s*\(\s*\{", call_body)
+      if sm:
+        ob = am.end() + sm.end() - 1
+        cb = _find_matching(no_cs, ob, "{", "}")
+        if cb != -1:
+          reason = _check_ts_edge_obj(
+              no_comments[ob + 1 : cb], get_bad_consts()
+          )
+          if reason:
+            findings.append((
+                "typed-edge-writes",
+                f"{rel}:{_line_of(text, am.start())}",
+                f"POST /api/edges: {reason}",
+            ))
+        continue
+      for om in re.finditer(r"\{", call_body):
+        ob = am.end() + om.start()
+        cb = _find_matching(no_cs, ob, "{", "}")
+        if cb == -1:
+          continue
+        sub = no_comments[ob + 1 : cb]
+        if re.search(r"""['"]?src['"]?\s*:""", sub) and re.search(
+            r"""['"]?dst['"]?\s*:""", sub
+        ):
+          reason = _check_ts_edge_obj(sub, get_bad_consts())
+          if reason:
+            findings.append((
+                "typed-edge-writes",
+                f"{rel}:{_line_of(text, am.start())}",
+                f"POST /api/edges: {reason}",
+            ))
+          break
 
   # 3. Direct `putEdge(...)` / `edge_put*(...)` calls and tool-arg objects.
-  for tm in re.finditer(
-      r"""['"]edge_put['"]\s*,\s*\{""", no_comments
-  ):
-    ob = tm.end() - 1
-    if no_cs[ob] != "{":
-      continue
-    cb = _find_matching(no_cs, ob, "{", "}")
-    if cb != -1:
-      reason = _check_ts_edge_obj(no_comments[ob + 1 : cb], bad_consts)
+  if "edge_put" in no_comments:
+    for tm in re.finditer(
+        r"""['"]edge_put['"]\s*,\s*\{""", no_comments
+    ):
+      ob = tm.end() - 1
+      if no_cs[ob] != "{":
+        continue
+      cb = _find_matching(no_cs, ob, "{", "}")
+      if cb != -1:
+        reason = _check_ts_edge_obj(
+            no_comments[ob + 1 : cb], get_bad_consts()
+        )
+        if reason:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, tm.start())}",
+              f"edge_put: {reason}",
+          ))
+  if "edge_put" in no_cs or "putEdge" in no_cs:
+    for cm in re.finditer(r"\b(edge_put(?:_\w+)?|putEdge)\s*\(", no_cs):
+      prefix = no_cs[max(0, cm.start() - 16) : cm.start()]
+      if re.search(r"\bfunction\s+$", prefix):
+        continue
+      op = cm.end() - 1
+      cp = _find_matching(no_cs, op, "(", ")")
+      if cp == -1:
+        continue
+      if no_cs[cp + 1 : cp + 16].lstrip().startswith(("{", ":")):
+        continue
+      fn_name = cm.group(1)
+      args: list[tuple[str, str]] = []
+      offset = op + 1
+      for ca in _split_top_level(no_cs[op + 1 : cp]):
+        sa = no_comments[offset : offset + len(ca)]
+        if sa.strip():
+          args.append((ca.strip(), sa.strip()))
+        offset += len(ca) + 1
+      reason: str | None = None
+      if fn_name == "putEdge" and len(args) >= 3:
+        reason = _check_ts_edge_kind_expr(args[2][1], get_bad_consts())
+      else:
+        for ca_s, sa_s in args:
+          if ca_s.startswith("{"):
+            cb = _find_matching(ca_s, 0, "{", "}")
+            if cb != -1:
+              reason = _check_ts_edge_obj(sa_s[1:cb], get_bad_consts())
+          else:
+            reason = _check_ts_edge_kind_expr(
+                sa_s, get_bad_consts(), retired_only=True
+            )
+          if reason:
+            break
       if reason:
         findings.append((
             "typed-edge-writes",
-            f"{rel}:{_line_of(text, tm.start())}",
-            f"edge_put: {reason}",
+            f"{rel}:{_line_of(text, cm.start())}",
+            f"{fn_name}: {reason}",
         ))
-  for cm in re.finditer(r"\b(edge_put(?:_\w+)?|putEdge)\s*\(", no_cs):
-    prefix = no_cs[max(0, cm.start() - 16) : cm.start()]
-    if re.search(r"\bfunction\s+$", prefix):
-      continue
-    op = cm.end() - 1
-    cp = _find_matching(no_cs, op, "(", ")")
-    if cp == -1:
-      continue
-    if no_cs[cp + 1 : cp + 16].lstrip().startswith(("{", ":")):
-      continue
-    fn_name = cm.group(1)
-    args: list[tuple[str, str]] = []
-    offset = op + 1
-    for ca in _split_top_level(no_cs[op + 1 : cp]):
-      sa = no_comments[offset : offset + len(ca)]
-      if sa.strip():
-        args.append((ca.strip(), sa.strip()))
-      offset += len(ca) + 1
-    reason: str | None = None
-    if fn_name == "putEdge" and len(args) >= 3:
-      reason = _check_ts_edge_kind_expr(args[2][1], bad_consts)
-    else:
-      for ca_s, sa_s in args:
-        if ca_s.startswith("{"):
-          cb = _find_matching(ca_s, 0, "{", "}")
-          if cb != -1:
-            reason = _check_ts_edge_obj(sa_s[1:cb], bad_consts)
-        else:
-          reason = _check_ts_edge_kind_expr(
-              sa_s, bad_consts, retired_only=True
-          )
-        if reason:
-          break
-    if reason:
-      findings.append((
-          "typed-edge-writes",
-          f"{rel}:{_line_of(text, cm.start())}",
-          f"{fn_name}: {reason}",
-      ))
 
   # 4. Capability manifest `writes: [...]` declaring retired edge kinds.
-  for wm in _TS_WRITES_ARRAY_RE.finditer(no_comments):
-    open_br = wm.end() - 1
-    if no_cs[open_br] != "[":
-      continue
-    close_br = _find_matching(no_cs, open_br, "[", "]")
-    if close_br == -1:
-      continue
-    offset = open_br + 1
-    for clean_el in _split_top_level(no_cs[open_br + 1 : close_br]):
-      elem = no_comments[offset : offset + len(clean_el)]
-      reason = _check_ts_edge_kind_expr(elem, bad_consts, retired_only=True)
-      if reason:
-        findings.append((
-            "typed-edge-writes",
-            f"{rel}:{_line_of(text, offset)}",
-            f"manifest `writes`: {reason}",
-        ))
-      offset += len(clean_el) + 1
+  if "writes" in no_comments and _TS_WRITES_FAST_RE.search(no_comments):
+    for wm in _TS_WRITES_ARRAY_RE.finditer(no_comments):
+      open_br = wm.end() - 1
+      if no_cs[open_br] != "[":
+        continue
+      close_br = _find_matching(no_cs, open_br, "[", "]")
+      if close_br == -1:
+        continue
+      offset = open_br + 1
+      for clean_el in _split_top_level(no_cs[open_br + 1 : close_br]):
+        elem = no_comments[offset : offset + len(clean_el)]
+        reason = _check_ts_edge_kind_expr(
+            elem, get_bad_consts(), retired_only=True
+        )
+        if reason:
+          findings.append((
+              "typed-edge-writes",
+              f"{rel}:{_line_of(text, offset)}",
+              f"manifest `writes`: {reason}",
+          ))
+        offset += len(clean_el) + 1
 
   return findings, grandfathered
 
@@ -2669,9 +2811,7 @@ def scan_typed_edge_writes_with_stats(
   candidates: list[tuple[str, bool, str]] = []
 
   def _harvest_exports(rel: str, text: str, is_rs: bool, keep: bool) -> None:
-    if "reply_to" not in text.lower() or not _EXPORT_RETIRED_FAST_RE.search(
-        text
-    ):
+    if not _has_reply_to_ci(text) or not _EXPORT_RETIRED_FAST_RE.search(text):
       return
     if is_rs:
       prod_clean, prod_str = mask_rust_prod_pair(text)
@@ -2975,3 +3115,1450 @@ def scan_role_prompt_budgets(
           ),
       ))
   return findings, max_obs_lines, max_obs_tokens
+
+
+# ---------------------------------------------------------------------------
+# R4: Repo-wide path-encoded execution-zone & import-boundary guards.
+# Mirrors ui/src/frame.rs constants 1:1 (checked by scan_core_zone_contracts).
+# ---------------------------------------------------------------------------
+
+HOST_CORE_PREFIX = "ui/core/host/"
+SW_CORE_ENTRY = "ui/core/sw.js"
+FRAME_EXCLUDED_CORE_SUFFIXES: tuple[str, ...] = (".host", ".sw", ".worker")
+
+# Subtraction-only caps strictly for zero-import pre-core bootstrap modules
+# that structurally cannot import ui/core/:
+# - ui/theme/theme.ts: Layer-1 zero-import @imp/theme contract (ui/SPEC.md §1.1)
+#   persisting `imp:theme` for standalone & zero-FOUC SSR bootstrap.
+# - ui/shell/shell_boot.ts: standalone zero-import /shell.html loader kept
+#   outside ui/core/ and ui/dist/boot.js for critical-boot/core gzip budgets.
+OSS_PRE_CORE_RAW_API_CAPS: Mapping[str, Mapping[str, int]] = (
+    types.MappingProxyType({
+        "ui/theme/theme.ts": types.MappingProxyType({"localStorage": 5}),
+        "ui/shell/shell_boot.ts": types.MappingProxyType({
+            "fetch": 1,
+            "localStorage": 1,
+            "sessionStorage": 2,
+            "indexedDB": 2,
+            "ImpHost": 1,
+        }),
+    })
+)
+
+# Host-side <imp-frame> component mints /api/frame capabilities via ImpClient;
+# opaque-origin frames cannot load ui/core/host/client.js (no wildcard CORS,
+# CORP: same-origin).
+_ALLOWED_COMPONENT_HOST_IMPORTS = frozenset({
+    ("ui/components/frame.ts", "ui/core/host/client"),
+})
+
+_ZONE_SKIP_DIRS = SKIP_DIRS | frozenset({"dist", "tests", "www", ".build"})
+_ZONE_TS_EXTS = (".ts", ".tsx", ".mts")
+_STORAGE_NAMES = ("localStorage", "sessionStorage", "indexedDB")
+_DI_STORAGE_RECEIVERS = frozenset({
+    "opts",
+    "options",
+    "o",
+    "cfg",
+    "config",
+    "args",
+    "deps",
+    "params",
+})
+_GLOBAL_RECVS = ("window", "globalThis", "self", "win")
+_GLOBAL_RECV_RE = r"(?:window|globalThis|self|win)"
+_ZONE_IMPORT_RE = re.compile(
+    r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)['"]([^'"]+)['"]"""
+)
+_ZONE_IMPORT_HEAD_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("from", re.compile(r"""from\s*['"]""")),
+    ("import", re.compile(r"""import(?:\s*\(\s*|\s+)['"]""")),
+    ("require", re.compile(r"""require\s*\(\s*['"]""")),
+)
+_ZONE_STATIC_IMPORT_RE = re.compile(
+    r"""(?:\bfrom\s*|\bimport\s+)['"]([^'"]+)['"]"""
+)
+_PLUGIN_UI_RE = re.compile(r"^(?:([^/]+)/)?plugins/([^/]+)/ui(?:/|$)")
+_BARE_FETCH_CALL_RE = re.compile(
+    rf"(?<![.\w$])fetch\s*\(|\b{_GLOBAL_RECV_RE}\s*\??\.\s*fetch\s*\("
+)
+_GLOBAL_FETCH_ALIAS_RE = re.compile(
+    rf"\b{_GLOBAL_RECV_RE}\s*\??\.\s*fetch\s*\??\.\s*(?:bind|call|apply)\s*\("
+)
+_GLOBAL_FETCH_BRACKET_RE = re.compile(
+    rf"""\b{_GLOBAL_RECV_RE}\s*(?:\?\.\s*)?\[\s*['"`]fetch['"`]\s*\]"""
+)
+_FETCH_DESTRUCT_RE = re.compile(
+    rf"\{{[^{{}}]*\bfetch\b[^{{}}]*\}}\s*=\s*{_GLOBAL_RECV_RE}\b"
+)
+_FETCH_WORD_RE = re.compile(r"fetch\b")
+_FETCH_CALL_FAST_RE = re.compile(r"fetch\s*\(")
+_FETCH_ALIAS_FAST_RE = re.compile(
+    r"fetch\s*\??\.\s*(?:bind|call|apply)\s*\("
+)
+_FETCH_BRACKET_FAST_RE = re.compile(r"""fetch['"`]\s*\]""")
+_STORAGE_IDENT_RE = re.compile(r"\b(localStorage|sessionStorage|indexedDB)\b")
+_STORAGE_BRACKET_RE = re.compile(
+    r"""\[\s*['"`](localStorage|sessionStorage|indexedDB)['"`]\s*\]"""
+)
+_STORAGE_DESTRUCT_RE = re.compile(
+    r"\{[^{}]*\b(localStorage|sessionStorage|indexedDB)\b[^{}]*\}\s*=\s*([^;,\n]+)"
+)
+_DI_WINDOW_ALIAS_RE = re.compile(
+    r"\b(?:const|let|var)\s+(?:"
+    + "|".join(sorted(_DI_STORAGE_RECEIVERS))
+    + r")\s*(?::[^=;\n]+)?=\s*(?:window|globalThis|self|win)\b"
+)
+_NEW_EVENT_SOURCE_RE = re.compile(
+    r"\bnew\s+(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*EventSource\b"
+    rf"|\b{_GLOBAL_RECV_RE}\s*\??\.\s*EventSource\b"
+)
+_EVENT_SOURCE_BRACKET_RE = re.compile(r"""\[\s*['"`]EventSource['"`]\s*\]""")
+_FRAME_SAFE_CORE_HOST_API_RE = re.compile(
+    r"(?<![.\w$])fetch\s*\("
+    rf"|\b{_GLOBAL_RECV_RE}\s*\??\.\s*fetch\b"
+    r"|\bnew\s+(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*"
+    r"(?:EventSource|Worker|SharedWorker|WebSocket|XMLHttpRequest)\b"
+    r"|\b(?:sendBeacon|serviceWorker)\b"
+)
+_FRAME_SAFE_CORE_HOST_BRACKET_RE = re.compile(
+    r"""\[\s*['"`](?:fetch|EventSource|Worker|SharedWorker|WebSocket"""
+    r"""|XMLHttpRequest|sendBeacon|serviceWorker)['"`]\s*\]"""
+)
+_ZONE_A_BRIDGE_RE = re.compile(r"\b(Capacitor|impZoneA)\b")
+_ZONE_A_BRIDGE_BRACKET_RE = re.compile(
+    r"""\[\s*['"`](Capacitor|impZoneA)['"`]\s*\]"""
+)
+_IMP_HOST_RE = re.compile(r"\bImpHost\b")
+_IMP_HOST_BRACKET_RE = re.compile(r"""\[\s*['"`]ImpHost['"`]\s*\]""")
+
+_FRAME_SAFE_HOST_NEEDLES = (
+    "fetch",
+    "EventSource",
+    "Worker",
+    "WebSocket",
+    "XMLHttpRequest",
+    "sendBeacon",
+    "serviceWorker",
+)
+_TOP_LEVEL_ALWAYS_BAD_NEEDLES = (
+    "setTimeout",
+    "setInterval",
+    "setImmediate",
+    "requestAnimationFrame",
+    "requestIdleCallback",
+    "queueMicrotask",
+    "fetch",
+    "EventSource",
+    "Worker",
+    "WebSocket",
+    "XMLHttpRequest",
+    "BroadcastChannel",
+    "MutationObserver",
+    "ResizeObserver",
+    "IntersectionObserver",
+)
+_TOP_LEVEL_DOM_NEEDLES = (
+    "customElements",
+    "document",
+    "window",
+    "addEventListener",
+    "removeEventListener",
+)
+_TOP_LEVEL_ALWAYS_BAD_RE = re.compile(
+    r"\b(?:setTimeout|setInterval|setImmediate|requestAnimationFrame"
+    r"|requestIdleCallback|queueMicrotask)\s*\("
+    r"|(?<![A-Za-z0-9_$])fetch\s*\("
+    r"|\bnew\s+(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*"
+    r"(?:EventSource|Worker|SharedWorker|WebSocket|XMLHttpRequest"
+    r"|BroadcastChannel|MutationObserver|ResizeObserver|IntersectionObserver)\s*\("
+)
+_TOP_LEVEL_DOM_RE = re.compile(
+    r"\bcustomElements\s*\??\.\s*define\s*\("
+    r"|(?<![.\w$])(?:document|window)\s*\??\.\s*[A-Za-z_$][\w$]*"
+    r"|\b(?:addEventListener|removeEventListener)\s*\("
+)
+_GUARD_COND_RE = re.compile(
+    r"\btypeof\s+(?:document|window|customElements)\s*!==?\s*(?:['\"]undefined['\"]|$|\s)"
+    r"|\bglobalThis\s*\??\.\s*(?:document|window|customElements)\b"
+)
+_FRAME_RS_HOST_PFX_RE = re.compile(
+    r'\bconst\s+HOST_CORE_PREFIX\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
+)
+_FRAME_RS_SW_ENTRY_RE = re.compile(
+    r'\bconst\s+SW_CORE_ENTRY\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
+)
+_FRAME_RS_SFX_RE = re.compile(
+    r"\bconst\s+FRAME_EXCLUDED_CORE_SUFFIXES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\]\s*;",
+    re.S,
+)
+
+
+def _strip_module_ext(path: str) -> str:
+  for ext in (".d.mts", ".d.ts", ".tsx", ".mts", ".ts", ".mjs", ".js"):
+    if path.endswith(ext):
+      return path[: -len(ext)]
+  return path
+
+
+def is_sw_or_worker_module(rel: str) -> bool:
+  """Returns True for Service Worker and worker execution-zone modules."""
+  stem = _strip_module_ext(rel.replace(os.sep, "/"))
+  sw_stem = _strip_module_ext(SW_CORE_ENTRY)
+  return (
+      stem == sw_stem
+      or stem == "ui/core/host/sse_worker"
+      or stem.endswith((".sw", ".worker"))
+  )
+
+
+def is_host_core_module(rel: str) -> bool:
+  """Returns True for host-only ``ui/core/host/`` or ``*.host`` core modules."""
+  norm = rel.replace(os.sep, "/")
+  stem = _strip_module_ext(norm)
+  return norm.startswith(HOST_CORE_PREFIX) or (
+      norm.startswith("ui/core/") and stem.endswith(".host")
+  )
+
+
+def is_frame_excluded_core_module(rel: str) -> bool:
+  """Mirrors ``ui/src/frame.rs::is_frame_excluded_core_asset``."""
+  norm = rel.replace(os.sep, "/")
+  if not norm.startswith("ui/core/"):
+    return False
+  stem = _strip_module_ext(norm)
+  return (
+      norm.startswith(HOST_CORE_PREFIX)
+      or stem == _strip_module_ext(SW_CORE_ENTRY)
+      or stem.endswith(FRAME_EXCLUDED_CORE_SUFFIXES)
+  )
+
+
+def is_mobile_zone_a_path(rel: str) -> bool:
+  """Returns True for trusted Zone A mobile shell sources."""
+  norm = rel.replace(os.sep, "/")
+  return norm.startswith(("mobile/src/", "mobile/zone-a/"))
+
+
+def is_sandboxed_frame_path(rel: str) -> bool:
+  """Returns True for sandboxed frame-guest / frame-transport TS modules."""
+  norm = rel.replace(os.sep, "/")
+  stem = _strip_module_ext(norm)
+  return (
+      stem == "ui/core/transports/frame"
+      or stem.endswith(".frame")
+      or "/ui/frames/" in f"/{norm}"
+  )
+
+
+def _resolve_ts_spec(importer_rel: str, spec: str) -> str | None:
+  """Resolves a relative or ``@imp/*`` TS specifier to a repo-relative path."""
+  if spec.startswith(("./", "../")):
+    base = posixpath.dirname(importer_rel)
+    return posixpath.normpath(posixpath.join(base, spec))
+  if spec == "@imp/theme":
+    return "ui/theme/index"
+  if spec.startswith("@imp/theme/"):
+    return posixpath.normpath("ui/theme/" + spec[len("@imp/theme/") :])
+  if spec.startswith("@imp/core/"):
+    return posixpath.normpath("ui/core/" + spec[len("@imp/core/") :])
+  if spec.startswith("@imp/components/"):
+    return posixpath.normpath(
+        "ui/components/" + spec[len("@imp/components/") :]
+    )
+  if spec == "@imp/mobile" or spec.startswith("@imp/mobile/"):
+    tail = spec[len("@imp/mobile") :].lstrip("/")
+    return posixpath.normpath(f"mobile/{tail}" if tail else "mobile")
+  if spec.startswith(("mobile/", "plugins/", "ui/")):
+    return posixpath.normpath(spec)
+  return None
+
+
+def _is_zone_ts_file(rel: str, *, include_dts: bool = False) -> bool:
+  """Returns True when ``rel`` is a production TS file in zone-lint scope."""
+  norm = rel.replace(os.sep, "/")
+  parts = norm.split("/")
+  if any(p in _ZONE_SKIP_DIRS for p in parts[:-1]):
+    return False
+  if "/scripts/" in f"/{norm}" or "/tools/" in f"/{norm}":
+    return False
+  if norm.startswith("ui/src/"):
+    return False
+  name = parts[-1]
+  if name.endswith((".test.ts", ".test.tsx", ".test.mts", ".spec.ts")):
+    return False
+  if name.endswith((".d.ts", ".d.mts")):
+    return include_dts and norm.startswith("ui/core/")
+  return name.endswith(_ZONE_TS_EXTS)
+
+
+_DELIM_PAIR_RES: dict[str, re.Pattern[str]] = {
+    "{": re.compile(r"[{}]"),
+    "(": re.compile(r"[()]"),
+    "[": re.compile(r"[\[\]]"),
+}
+_EXPR_DELIM_RE = re.compile(r"[()\[\]{},;]")
+_NON_WS_RE = re.compile(r"\S")
+_TL_TOK_RE = re.compile(
+    r"=>|\b(?:interface|enum|declare|type|function|class|if|typeof)\b|\{"
+)
+_TL_OBJ_TOK_RE = re.compile(
+    r"=>|[A-Za-z_$][\w$]*|\{"
+)
+_STATIC_OR_BRACE_RE = re.compile(r"[{}]|\bstatic\b")
+_TYPE_EXPECT_KW = frozenset({
+    "is",
+    "asserts",
+    "readonly",
+    "keyof",
+    "typeof",
+    "infer",
+    "extends",
+    "new",
+    "unique",
+})
+_OBJ_PREFIX_KW = frozenset({"return", "yield", "await", "default"})
+_OBJ_METHOD_MOD_KW = frozenset({"async", "get", "set"})
+_NON_METHOD_KW = frozenset({
+    "if",
+    "for",
+    "while",
+    "switch",
+    "catch",
+    "with",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "delete",
+    "await",
+    "yield",
+    "new",
+    "case",
+    "else",
+    "do",
+    "try",
+    "finally",
+    "import",
+    "export",
+    "function",
+    "class",
+    "interface",
+    "enum",
+    "declare",
+    "type",
+    "const",
+    "let",
+    "var",
+})
+
+
+def _find_matching_fast(
+    text: str, open_idx: int, open_ch: str, close_ch: str
+) -> int:
+  """Regex-accelerated delimiter matcher on masked code."""
+  pat = _DELIM_PAIR_RES[open_ch]
+  depth = 0
+  for m in pat.finditer(text, open_idx):
+    tok = m.group(0)
+    if tok == open_ch:
+      depth += 1
+    elif tok == close_ch:
+      depth -= 1
+      if depth == 0:
+        return m.start()
+  return -1
+
+
+def _skip_ws(text: str, i: int) -> int:
+  m = _NON_WS_RE.search(text, i)
+  return len(text) if m is None else m.start()
+
+
+def _skip_expr_to_delim(text: str, i: int) -> int:
+  """Advances past a concise arrow body or type alias to `,`, `;`, or closer."""
+  p = b = c = 0
+  for m in _EXPR_DELIM_RE.finditer(text, i):
+    ch = m.group(0)
+    if ch == "(":
+      p += 1
+    elif ch == ")":
+      if p == 0 and b == 0 and c == 0:
+        return m.start()
+      p = max(0, p - 1)
+    elif ch == "[":
+      b += 1
+    elif ch == "]":
+      if p == 0 and b == 0 and c == 0:
+        return m.start()
+      b = max(0, b - 1)
+    elif ch == "{":
+      c += 1
+    elif ch == "}":
+      if p == 0 and b == 0 and c == 0:
+        return m.start()
+      c = max(0, c - 1)
+    elif p == 0 and b == 0 and c == 0:
+      return m.start()
+  return len(text)
+
+
+def _skip_type_params(ncs: str, i: int, end: int) -> int:
+  """Skips `<...>` TS type parameter list starting at `i` (returns -1 if unclosed)."""
+  angle = 0
+  while i < end:
+    ch = ncs[i]
+    if ch == "=" and i + 1 < end and ncs[i + 1] == ">":
+      i += 2
+      continue
+    if ch in ("(", "[", "{"):
+      closer = {"(": ")", "[": "]", "{": "}"}[ch]
+      close = _find_matching_fast(ncs, i, ch, closer)
+      if close == -1 or close >= end:
+        return -1
+      i = close + 1
+      continue
+    if ch == "<":
+      angle += 1
+    elif ch == ">":
+      angle -= 1
+      if angle == 0:
+        return i + 1
+    elif ch == ";":
+      return -1
+    i += 1
+  return -1
+
+
+def _find_fn_body_brace(nc: str, ncs: str, after_paren: int, end: int) -> int:
+  """Finds function/method body `{` or overload `;` after `)`, skipping return types."""
+  j = _skip_ws(ncs, after_paren)
+  if j >= end:
+    return -1
+  if ncs[j] in ("{", ";"):
+    return j
+  if ncs[j] != ":":
+    return -1
+  j += 1
+  angle = 0
+  expect_type = True
+  while j < end:
+    ch = ncs[j]
+    if ch.isspace():
+      if nc[j] in ("'", '"', "`"):
+        expect_type = False
+      j += 1
+      continue
+    if ch == "=" and j + 1 < end and ncs[j + 1] == ">":
+      expect_type = True
+      j += 2
+      continue
+    if ch in ("(", "["):
+      close = _find_matching_fast(ncs, j, ch, ")" if ch == "(" else "]")
+      if close == -1 or close >= end:
+        return -1
+      expect_type = False
+      j = close + 1
+      continue
+    if ch == "<":
+      angle += 1
+      expect_type = True
+      j += 1
+      continue
+    if ch == ">":
+      if angle > 0:
+        angle -= 1
+        expect_type = False
+        j += 1
+        continue
+      return -1
+    if ch == "{":
+      if angle > 0 or expect_type:
+        close = _find_matching_fast(ncs, j, "{", "}")
+        if close == -1 or close >= end:
+          return -1
+        expect_type = False
+        j = close + 1
+        continue
+      return j
+    if angle == 0 and ch == ";":
+      return j
+    if angle == 0 and ch in (",", "}", ")"):
+      return -1
+    if ch in ("|", "&", "?", ":", ","):
+      expect_type = True
+      j += 1
+      continue
+    if ch.isalnum() or ch in ("_", "$"):
+      k = j + 1
+      while k < end and (ncs[k].isalnum() or ncs[k] in ("_", "$")):
+        k += 1
+      expect_type = ncs[j:k] in _TYPE_EXPECT_KW
+      j = k
+      continue
+    j += 1
+  return -1
+
+
+def _collect_top_level_spans(
+    nc: str,
+    ncs: str,
+    start: int = 0,
+    end: int | None = None,
+    guarded: bool = False,
+    in_obj: bool = False,
+) -> list[tuple[int, int, bool]]:
+  """Returns ``(lo, hi, dom_guarded)`` spans of module-scope executable code.
+
+  Skips ``function`` signatures/bodies (including object-literal return types),
+  object-literal method shorthands, ``class`` bodies (except ``static {}``),
+  ``interface``/``type``/``enum``/``declare`` blocks, and non-IIFE arrow bodies,
+  while descending into IIFEs, object literals, and top-level control blocks.
+
+  Args:
+    nc: Comment-masked TypeScript source preserving string literals.
+    ncs: Comment- and string-masked TypeScript source.
+    start: Inclusive start offset within ``ncs``.
+    end: Exclusive end offset within ``ncs`` (defaults to ``len(ncs)``).
+    guarded: Whether the enclosing block is already DOM-existence-guarded.
+    in_obj: Whether the enclosing braces represent an object literal.
+  """
+  if end is None:
+    end = len(ncs)
+  spans: list[tuple[int, int, bool]] = []
+  seg_start = start
+  i = start
+  tok_re = _TL_OBJ_TOK_RE if in_obj else _TL_TOK_RE
+
+  def flush(pos: int) -> None:
+    nonlocal seg_start
+    if pos > seg_start:
+      spans.append((seg_start, pos, guarded))
+    seg_start = pos
+
+  def is_ident_ch(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "$")
+
+  def prev_tok(pos: int) -> str:
+    j = pos - 1
+    while j >= start and ncs[j].isspace():
+      j -= 1
+    if j < start:
+      return ""
+    if is_ident_ch(ncs[j]):
+      k = j
+      while k >= start and is_ident_ch(ncs[k]):
+        k -= 1
+      return ncs[k + 1 : j + 1]
+    return ncs[j]
+
+  def is_iife_after(body_end: int) -> bool:
+    j = _skip_ws(ncs, body_end)
+    if j < end and ncs[j] == ")":
+      k = _skip_ws(ncs, j + 1)
+      return k < end and ncs[k] == "("
+    return j < end and ncs[j] == "("
+
+  def skip_class_body(open_brace: int) -> int:
+    close = _find_matching_fast(ncs, open_brace, "{", "}")
+    body_end = end if close == -1 else close + 1
+    if "static" in ncs[open_brace + 1 : body_end - 1]:
+      cdepth = 0
+      k = open_brace + 1
+      while k < body_end - 1:
+        sm = _STATIC_OR_BRACE_RE.search(ncs, k, body_end - 1)
+        if sm is None:
+          break
+        st = sm.group(0)
+        if st == "{":
+          cdepth += 1
+          k = sm.end()
+        elif st == "}":
+          cdepth = max(0, cdepth - 1)
+          k = sm.end()
+        elif cdepth == 0:
+          sb = _skip_ws(ncs, sm.end())
+          if sb < body_end - 1 and ncs[sb] == "{":
+            sc = _find_matching_fast(ncs, sb, "{", "}")
+            se = body_end - 1 if sc == -1 else sc
+            spans.extend(_collect_top_level_spans(nc, ncs, sb + 1, se, guarded))
+            k = se + 1
+          else:
+            k = sm.end()
+        else:
+          k = sm.end()
+    return body_end
+
+  while i < end:
+    m = tok_re.search(ncs, i, end)
+    if m is None:
+      break
+    pos = m.start()
+    w = m.group(0)
+    if w == "=>":
+      flush(pos)
+      j = _skip_ws(ncs, pos + 2)
+      if j < end and ncs[j] == "{":
+        close = _find_matching_fast(ncs, j, "{", "}")
+        body_end = end if close == -1 else close + 1
+        if is_iife_after(body_end):
+          spans.extend(
+              _collect_top_level_spans(nc, ncs, j + 1, body_end - 1, guarded)
+          )
+        i = seg_start = body_end
+        continue
+      body_end = min(end, _skip_expr_to_delim(ncs, j))
+      if is_iife_after(body_end):
+        spans.extend(_collect_top_level_spans(nc, ncs, j, body_end, guarded))
+      i = seg_start = body_end
+      continue
+
+    if w == "{":
+      close = _find_matching_fast(ncs, pos, "{", "}")
+      if close == -1 or close >= end:
+        i = pos + 1
+        continue
+      pt = prev_tok(pos)
+      child_is_obj = (
+          pt in ("=", ":", "(", "[", ",", "?", ">", "&", "|")
+          or pt in _OBJ_PREFIX_KW
+      )
+      flush(pos)
+      spans.extend(
+          _collect_top_level_spans(
+              nc, ncs, pos + 1, close, guarded, in_obj=child_is_obj
+          )
+      )
+      i = seg_start = close + 1
+      continue
+
+    if (pos > start and ncs[pos - 1] == "$") or (
+        m.end() < end and ncs[m.end()] == "$"
+    ):
+      i = m.end()
+      continue
+    prev = prev_tok(pos)
+    if prev != "." and w in ("interface", "enum", "declare"):
+      flush(pos)
+      j = m.end()
+      while j < end and ncs[j] not in ("{", ";"):
+        if ncs[j] == "<":
+          tp = _skip_type_params(ncs, j, end)
+          if tp != -1:
+            j = tp
+            continue
+        j += 1
+      if j < end and ncs[j] == "{":
+        close = _find_matching_fast(ncs, j, "{", "}")
+        i = seg_start = end if close == -1 else close + 1
+      else:
+        i = seg_start = min(end, j + 1)
+      continue
+    if prev != "." and w == "type":
+      # Skip `type Foo = ...;` (not `import type` or property `type:`).
+      j = _skip_ws(ncs, m.end())
+      if j < end and is_ident_ch(ncs[j]):
+        k = j
+        while k < end and ncs[k] not in ("=", ";", "{", "}", "\n"):
+          k += 1
+        if k < end and ncs[k] == "=":
+          flush(pos)
+          i = seg_start = min(end, _skip_expr_to_delim(ncs, k + 1) + 1)
+          continue
+    if prev != "." and w == "function":
+      flush(pos)
+      j = m.end()
+      while j < end and ncs[j] not in ("(", ";"):
+        if ncs[j] == "<":
+          tp = _skip_type_params(ncs, j, end)
+          if tp != -1:
+            j = tp
+            continue
+        j += 1
+      if j < end and ncs[j] == "(":
+        pc = _find_matching_fast(ncs, j, "(", ")")
+        j = end if pc == -1 else pc + 1
+        fb = _find_fn_body_brace(nc, ncs, j, end)
+        if fb != -1:
+          j = fb
+        else:
+          while j < end and ncs[j] not in ("{", ";"):
+            j += 1
+      if j < end and ncs[j] == "{":
+        close = _find_matching_fast(ncs, j, "{", "}")
+        body_end = end if close == -1 else close + 1
+        if is_iife_after(body_end):
+          spans.extend(
+              _collect_top_level_spans(nc, ncs, j + 1, body_end - 1, guarded)
+          )
+        i = seg_start = body_end
+      else:
+        i = seg_start = min(end, j + 1)
+      continue
+    if prev != "." and w == "class":
+      flush(pos)
+      j = m.end()
+      while j < end and ncs[j] not in ("{", ";"):
+        if ncs[j] == "<":
+          tp = _skip_type_params(ncs, j, end)
+          if tp != -1:
+            j = tp
+            continue
+        j += 1
+      if j < end and ncs[j] == "{":
+        i = seg_start = skip_class_body(j)
+      else:
+        i = seg_start = min(end, j + 1)
+      continue
+    if prev != "." and w == "if":
+      j = _skip_ws(ncs, m.end())
+      if j < end and ncs[j] == "(":
+        pc = _find_matching_fast(ncs, j, "(", ")")
+        if pc != -1 and pc < end:
+          flush(pos)
+          cond_nc = nc[j + 1 : pc]
+          cond_guarded = guarded or bool(_GUARD_COND_RE.search(cond_nc))
+          spans.extend(
+              _collect_top_level_spans(nc, ncs, j + 1, pc, cond_guarded)
+          )
+          bstart = _skip_ws(ncs, pc + 1)
+          if bstart < end and ncs[bstart] == "{":
+            bc = _find_matching_fast(ncs, bstart, "{", "}")
+            bend = end if bc == -1 else bc + 1
+            spans.extend(
+                _collect_top_level_spans(
+                    nc, ncs, bstart + 1, bend - 1, cond_guarded
+                )
+            )
+            i = seg_start = bend
+          else:
+            bend = min(end, _skip_expr_to_delim(ncs, bstart))
+            spans.extend(
+                _collect_top_level_spans(nc, ncs, bstart, bend, cond_guarded)
+            )
+            i = seg_start = bend
+          continue
+    if prev != "." and w == "typeof":
+      # Treat `typeof document/window/customElements !== 'undefined' ? ...`
+      # and `&& ...` as DOM-guarded for the remainder of the expression.
+      tail_end = min(end, _skip_expr_to_delim(ncs, pos))
+      if _GUARD_COND_RE.match(nc[pos:tail_end]):
+        flush(pos)
+        spans.extend(
+            _collect_top_level_spans(nc, ncs, pos + 6, tail_end, True)
+        )
+        i = seg_start = tail_end
+        continue
+    if (
+        in_obj
+        and w not in _NON_METHOD_KW
+        and (prev in ("", ",", "*") or prev in _OBJ_METHOD_MOD_KW)
+    ):
+      j = _skip_ws(ncs, m.end())
+      if j < end and ncs[j] == "<":
+        tp = _skip_type_params(ncs, j, end)
+        j = _skip_ws(ncs, tp) if tp != -1 else end
+      if j < end and ncs[j] == "(":
+        pc = _find_matching_fast(ncs, j, "(", ")")
+        if pc != -1 and pc < end:
+          fb = _find_fn_body_brace(nc, ncs, pc + 1, end)
+          if fb != -1 and fb < end and ncs[fb] == "{":
+            close = _find_matching_fast(ncs, fb, "{", "}")
+            flush(pos)
+            i = seg_start = end if close == -1 else close + 1
+            continue
+    i = m.end()
+
+  flush(end)
+  return spans
+
+
+def _is_raw_storage_ident(ncs: str, start: int, end: int) -> bool:
+  """Returns True when a storage identifier accesses a raw global/window."""
+  j = start - 1
+  while j >= 0 and ncs[j].isspace():
+    j -= 1
+  if j >= 0 and ncs[j] == ".":
+    k = j - 1
+    if k >= 0 and ncs[k] == "?":
+      k -= 1
+    while k >= 0 and ncs[k].isspace():
+      k -= 1
+    r_end = k + 1
+    while k >= 0 and (ncs[k].isalnum() or ncs[k] in ("_", "$")):
+      k -= 1
+    recv = ncs[k + 1 : r_end]
+    return recv not in _DI_STORAGE_RECEIVERS
+  # Allow object/interface property keys (`{ indexedDB: x }`,
+  # `readonly localStorage?: ...`) while flagging ternaries and shorthands.
+  after = _skip_ws(ncs, end)
+  if after < len(ncs) and ncs[after] == "?":
+    after = _skip_ws(ncs, after + 1)
+  if after < len(ncs) and ncs[after] == ":":
+    if j >= 0 and ncs[j] in ("{", ",", ";"):
+      return False
+    p_end = j + 1
+    p_start = j
+    while p_start >= 0 and (ncs[p_start].isalnum() or ncs[p_start] == "_"):
+      p_start -= 1
+    if ncs[p_start + 1 : p_end] == "readonly":
+      return False
+  return True
+
+
+def _iter_zone_imports(nc: str, ncs: str) -> Iterable[re.Match[str]]:
+  """Exact literal-prefix-accelerated ``_ZONE_IMPORT_RE.finditer(nc)``."""
+  if "from" not in ncs and "import" not in ncs and "require" not in ncs:
+    return
+  starts: list[int] = []
+  for kw, head_re in _ZONE_IMPORT_HEAD_RES:
+    if kw in nc:
+      for hm in head_re.finditer(nc):
+        starts.append(hm.start())
+  if not starts:
+    return
+  starts.sort()
+  last_end = 0
+  for pos in starts:
+    if pos < last_end:
+      continue
+    m = _ZONE_IMPORT_RE.match(nc, pos)
+    if m is not None:
+      last_end = m.end()
+      yield m
+
+
+def _has_bare_fetch_call_candidate(ncs: str) -> bool:
+  """Returns True if ``ncs`` may contain a ``_BARE_FETCH_CALL_RE`` match."""
+  for m in _FETCH_CALL_FAST_RE.finditer(ncs):
+    p = m.start()
+    if p == 0:
+      return True
+    prev = ncs[p - 1]
+    if prev.isalnum() or prev in ("_", "$"):
+      continue
+    if prev != ".":
+      return True
+    j = p - 2
+    if j >= 0 and ncs[j] == "?":
+      j -= 1
+    while j >= 0 and ncs[j].isspace():
+      j -= 1
+    if j >= 0 and ncs.endswith(_GLOBAL_RECVS, 0, j + 1):
+      return True
+  return False
+
+
+def _has_fetch_destruct_candidate(ncs: str) -> bool:
+  """Returns True if ``ncs`` may contain a ``_FETCH_DESTRUCT_RE`` match."""
+  for m in _FETCH_WORD_RE.finditer(ncs):
+    p = m.start()
+    if p == 0 or ncs[p - 1].isalnum() or ncs[p - 1] == "_":
+      continue
+    lb = ncs.rfind("{", 0, p)
+    if lb != -1 and _FETCH_DESTRUCT_RE.match(ncs, lb) is not None:
+      return True
+  return False
+
+
+def scan_ts_execution_zone(
+    rel: str,
+    text: str,
+    *,
+    raw_api_caps: Mapping[str, Mapping[str, int]] = OSS_PRE_CORE_RAW_API_CAPS,
+) -> list[tuple[str, str, str]]:
+  """Scans one production TS/TSX file for R4 execution-zone & import rules."""
+  norm = rel.replace(os.sep, "/")
+  is_dts = norm.endswith((".d.ts", ".d.mts"))
+  nc, ncs = mask_ts(text)
+  findings: list[tuple[int, str]] = []
+  seen: set[tuple[int, str]] = set()
+
+  def emit(pos: int, msg: str) -> None:
+    ln = _line_of(text, pos)
+    key = (ln, msg)
+    if key not in seen:
+      seen.add(key)
+      findings.append(key)
+
+  in_core = norm.startswith("ui/core/")
+  in_host_core = is_host_core_module(norm)
+  in_sw_worker = is_sw_or_worker_module(norm)
+  in_frame_safe_core = in_core and not is_frame_excluded_core_module(norm)
+  in_theme = norm.startswith("ui/theme/")
+  in_components = norm.startswith("ui/components/")
+  in_gallery = norm.startswith("ui/gallery/")
+  in_zone_a = is_mobile_zone_a_path(norm)
+  in_frame = is_sandboxed_frame_path(norm)
+  plugin_m = _PLUGIN_UI_RE.match(norm)
+  stem = _strip_module_ext(norm)
+
+  # 1. Placement rules: *.sw.ts / *.worker.ts stay inside ui/core/ (compiled by
+  #    ui/core/tsconfig.sw.json), and ui/core/ stays <= 1 subdir deep so
+  #    build_frontend.sh / asset_pack.rs / ui_overlay.rs never drop a module.
+  if not in_core and stem.endswith((".sw", ".worker")):
+    emit(
+        0,
+        "Service Worker/worker module (`*.sw.ts`/`*.worker.ts`) must live"
+        " under `ui/core/` so `ui/core/tsconfig.sw.json` typechecks it"
+        " without DOM lib",
+    )
+  if in_core and not is_dts:
+    core_parts = norm[len("ui/core/") :].split("/")
+    if len(core_parts) > 2:
+      emit(
+          0,
+          "`ui/core/` modules must be at most 1 subdirectory deep"
+          " (`ui/core/<sub>/<file>.ts`) to match asset packing and"
+          " `ui/core/host/`",
+      )
+
+  file_caps = raw_api_caps.get(norm, {})
+  if file_caps:
+    for m in _ZONE_STATIC_IMPORT_RE.finditer(nc):
+      if ncs[m.start()] != " ":
+        emit(
+            m.start(),
+            f"pre-core raw-API-exempt module `{norm}` must remain zero-import"
+            f" (found `{m.group(1)}`)",
+        )
+
+  # 2. Cross-plugin & cross-zone import boundaries.
+  for m in _iter_zone_imports(nc, ncs):
+    if ncs[m.start()] == " ":
+      continue
+    spec = m.group(1)
+    pos = m.start()
+    target = _resolve_ts_spec(norm, spec)
+    t_stem = _strip_module_ext(target) if target is not None else ""
+
+    # Zone A / Capacitor isolation.
+    if spec == "@capacitor" or spec.startswith("@capacitor/"):
+      if not in_zone_a:
+        emit(
+            pos,
+            f"`{spec}` is restricted to Zone A (`mobile/src/` or"
+            " `mobile/zone-a/`)",
+        )
+      continue
+    if target is not None and (
+        target == "mobile" or target.startswith("mobile/")
+    ):
+      if not in_zone_a:
+        emit(
+            pos,
+            f"non-Zone-A module must not import from `mobile/` (`{spec}`)",
+        )
+        continue
+
+    # SW / worker outbound & inbound isolation.
+    if in_sw_worker:
+      if target is None or not (
+          target.startswith("ui/core/")
+          and (is_sw_or_worker_module(target) or t_stem.endswith(".pure"))
+      ):
+        emit(
+            pos,
+            f"worker/SW module must not import non-worker/DOM module `{spec}`",
+        )
+      continue
+
+    if target is not None and is_sw_or_worker_module(target):
+      if t_stem == "ui/core/host/sse_worker":
+        if not in_host_core:
+          emit(
+              pos,
+              f"only `ui/core/host/` may import worker module `{spec}`",
+          )
+      elif not (norm == "ui/core/host/sw.ts" and t_stem == "ui/core/sw"):
+        emit(
+            pos,
+            f"main-thread module must not import SW/worker entrypoint `{spec}`"
+            " directly (use `@imp/core/host/sw`)",
+        )
+
+    # Layer-specific rules.
+    if in_theme:
+      if target is None or not target.startswith("ui/theme/"):
+        emit(
+            pos,
+            f"Layer-1 `ui/theme/` must not import outside `ui/theme/`"
+            f" (`{spec}`)",
+        )
+      continue
+
+    if in_frame_safe_core:
+      if target is not None:
+        if is_host_core_module(target):
+          emit(
+              pos,
+              f"frame-safe `ui/core/` must not import host-only module"
+              f" `{spec}` (move caller to `ui/core/host/` or share types)",
+          )
+        elif target.startswith(
+            ("ui/components/", "ui/gallery/", "ui/shell/", "plugins/")
+        ) or "/plugins/" in f"/{target}":
+          emit(pos, f"`ui/core/` must not import `{spec}`")
+      continue
+
+    if in_host_core:
+      if target is not None and (
+          target.startswith(
+              ("ui/components/", "ui/gallery/", "ui/shell/", "plugins/")
+          )
+          or "/plugins/" in f"/{target}"
+      ):
+        emit(pos, f"`ui/core/host/` must not import `{spec}`")
+      continue
+
+    if in_components:
+      if target is not None:
+        if is_host_core_module(target) and (
+            (norm, t_stem) not in _ALLOWED_COMPONENT_HOST_IMPORTS
+        ):
+          emit(
+              pos,
+              f"`ui/components/` must not import host-only `{spec}`",
+          )
+        elif target.startswith(
+            ("ui/gallery/", "ui/shell/", "plugins/")
+        ) or "/plugins/" in f"/{target}":
+          emit(pos, f"`ui/components/` must not import `{spec}`")
+      continue
+
+    if in_gallery:
+      if target is not None and (
+          is_host_core_module(target)
+          or target.startswith("plugins/")
+          or "/plugins/" in f"/{target}"
+      ):
+        emit(pos, f"`ui/gallery/` must not import `{spec}`")
+      continue
+
+    if in_zone_a:
+      if spec.startswith(("@plugin/", "@imp/plugin")) or (
+          target is not None
+          and (
+              is_host_core_module(target)
+              or t_stem == "ui/components/frame"
+              or target.startswith(("ui/gallery/", "ui/shell/", "plugins/"))
+              or "/plugins/" in f"/{target}"
+          )
+      ):
+        emit(
+            pos,
+            f"Zone A (`mobile/src/` / `mobile/zone-a/`) must not import"
+            f" Zone B host/plugin module `{spec}`",
+        )
+      continue
+
+    if in_frame and target is not None:
+      if is_host_core_module(target) or t_stem == "ui/components/frame":
+        emit(
+            pos,
+            f"sandboxed frame module must not import host-only `{spec}`",
+        )
+
+    if plugin_m is not None:
+      own_stack, own_name = plugin_m.group(1), plugin_m.group(2)
+      own_ui_prefix = (
+          f"{own_stack}/plugins/{own_name}/ui/"
+          if own_stack
+          else f"plugins/{own_name}/ui/"
+      )
+      if spec.startswith(("@plugin/", "@imp/plugin")):
+        emit(pos, f"plugin UI must not cross-import another plugin (`{spec}`)")
+      elif target is not None:
+        tm = _PLUGIN_UI_RE.match(target)
+        if tm is not None and (tm.group(1), tm.group(2)) != (
+            own_stack,
+            own_name,
+        ):
+          emit(
+              pos,
+              f"plugin UI must not cross-import another plugin (`{spec}`)",
+          )
+        elif spec.startswith(("./", "../")) and not target.startswith(
+            own_ui_prefix
+        ):
+          emit(
+              pos,
+              f"plugin UI relative import `{spec}` must stay inside"
+              f" `{own_ui_prefix}` (use `@imp/*` for shared SDK)",
+          )
+    elif not norm.startswith("ui/"):
+      # Non-plugin downstream UI (e.g. `<stack>/ui/`): ban plugin UI imports.
+      if spec.startswith(("@plugin/", "@imp/plugin")) or (
+          target is not None and _PLUGIN_UI_RE.match(target) is not None
+      ):
+        emit(pos, f"UI module must not import plugin UI directly (`{spec}`)")
+
+  if is_dts:
+    findings.sort(key=lambda x: (x[0], x[1]))
+    return [("execution-zone", f"{norm}:{ln}", msg) for ln, msg in findings]
+
+  # 3. Native bridge globals (Capacitor/impZoneA -> Zone A; ImpHost -> host/).
+  if not in_zone_a and ("Capacitor" in nc or "impZoneA" in nc):
+    for m in _ZONE_A_BRIDGE_RE.finditer(ncs):
+      emit(
+          m.start(),
+          f"Zone A bridge `{m.group(1)}` forbidden outside `mobile/src/` and"
+          " `mobile/zone-a/`",
+      )
+    for m in _ZONE_A_BRIDGE_BRACKET_RE.finditer(nc):
+      if ncs[m.start()] == "[":
+        emit(
+            m.start(),
+            f"Zone A bridge `{m.group(1)}` (bracket access) forbidden outside"
+            " `mobile/src/` and `mobile/zone-a/`",
+        )
+
+  raw_hits: dict[str, list[tuple[int, str]]] = {}
+
+  def record_raw(kind: str, pos: int, msg: str) -> None:
+    raw_hits.setdefault(kind, []).append((pos, msg))
+
+  if not in_host_core and "ImpHost" in nc:
+    for m in _IMP_HOST_RE.finditer(ncs):
+      record_raw(
+          "ImpHost",
+          m.start(),
+          "`ImpHost` bridge access forbidden outside `ui/core/host/`",
+      )
+    for m in _IMP_HOST_BRACKET_RE.finditer(nc):
+      if ncs[m.start()] == "[":
+        record_raw(
+            "ImpHost",
+            m.start(),
+            "`ImpHost` bridge (bracket access) forbidden outside"
+            " `ui/core/host/`",
+        )
+
+  # 4. Frame-safe ui/core/ must not invoke host-only network/worker APIs.
+  if in_frame_safe_core and any(k in nc for k in _FRAME_SAFE_HOST_NEEDLES):
+    if any(k in ncs for k in _FRAME_SAFE_HOST_NEEDLES):
+      for m in _FRAME_SAFE_CORE_HOST_API_RE.finditer(ncs):
+        emit(
+            m.start(),
+            f"host-only API `{m.group(0).strip()}` forbidden in frame-safe"
+            " `ui/core/`; place module under `ui/core/host/`",
+        )
+    for m in _FRAME_SAFE_CORE_HOST_BRACKET_RE.finditer(nc):
+      if ncs[m.start()] == "[":
+        emit(
+            m.start(),
+            f"host-only API `{m.group(0).strip()}` (bracket access) forbidden"
+            " in frame-safe `ui/core/`; place module under `ui/core/host/`",
+        )
+
+  # 5. Raw fetch / storage / EventSource outside ui/core/.
+  if not in_core:
+    if "fetch" in nc:
+      fetch_in_ncs = "fetch" in ncs
+      if fetch_in_ncs and _has_bare_fetch_call_candidate(ncs):
+        for m in _BARE_FETCH_CALL_RE.finditer(ncs):
+          record_raw(
+              "fetch",
+              m.start(),
+              "bare `fetch(` forbidden outside `ui/core/`; route via"
+              " `@imp/core/host/client` (`ImpClient`)",
+          )
+      if (
+          not in_zone_a
+          and fetch_in_ncs
+          and _FETCH_ALIAS_FAST_RE.search(ncs) is not None
+      ):
+        for m in _GLOBAL_FETCH_ALIAS_RE.finditer(ncs):
+          record_raw(
+              "fetch",
+              m.start(),
+              "global `fetch` alias forbidden outside `ui/core/`; route via"
+              " `@imp/core/host/client` (`ImpClient`)",
+          )
+      if _FETCH_BRACKET_FAST_RE.search(nc) is not None:
+        for m in _GLOBAL_FETCH_BRACKET_RE.finditer(nc):
+          if ncs[m.start()] != " ":
+            record_raw(
+                "fetch",
+                m.start(),
+                "global `fetch` (bracket access) forbidden outside `ui/core/`",
+            )
+      if fetch_in_ncs and _has_fetch_destruct_candidate(ncs):
+        for m in _FETCH_DESTRUCT_RE.finditer(ncs):
+          record_raw(
+              "fetch",
+              m.start(),
+              "destructuring global `fetch` forbidden outside `ui/core/`",
+          )
+
+    if any(sn in nc for sn in _STORAGE_NAMES):
+      has_di_window_alias = bool(_DI_WINDOW_ALIAS_RE.search(ncs))
+      for m in _STORAGE_IDENT_RE.finditer(ncs):
+        kind = m.group(1)
+        if has_di_window_alias or _is_raw_storage_ident(
+            ncs, m.start(), m.end()
+        ):
+          record_raw(
+              kind,
+              m.start(),
+              f"raw `{kind}` forbidden outside `ui/core/`; use"
+              " `getWebStorage`/`getIdbFactory` from `@imp/core/idb`",
+          )
+      for m in _STORAGE_BRACKET_RE.finditer(nc):
+        if ncs[m.start()] == "[":
+          kind = m.group(1)
+          record_raw(
+              kind,
+              m.start(),
+              f"raw `{kind}` (bracket access) forbidden outside `ui/core/`",
+          )
+      if any(sn in ncs for sn in _STORAGE_NAMES):
+        for m in _STORAGE_DESTRUCT_RE.finditer(ncs):
+          rhs = m.group(2).strip()
+          if rhs not in _DI_STORAGE_RECEIVERS or has_di_window_alias:
+            kind = m.group(1)
+            record_raw(
+                kind,
+                m.start(),
+                f"destructuring raw `{kind}` forbidden outside `ui/core/`",
+            )
+
+    if "EventSource" in nc:
+      for m in _NEW_EVENT_SOURCE_RE.finditer(ncs):
+        record_raw(
+            "EventSource",
+            m.start(),
+            "raw `EventSource` forbidden outside `ui/core/`; route via"
+            " `@imp/core/host/client` (`ImpClient.openSse`)",
+        )
+      for m in _EVENT_SOURCE_BRACKET_RE.finditer(nc):
+        if ncs[m.start()] == "[":
+          record_raw(
+              "EventSource",
+              m.start(),
+              "raw `EventSource` (bracket access) forbidden outside `ui/core/`",
+          )
+
+  for kind, hits in sorted(raw_hits.items()):
+    cap = file_caps.get(kind, 0)
+    if len(hits) > cap:
+      if cap == 0:
+        for pos, msg in hits:
+          emit(pos, msg)
+      else:
+        emit(
+            hits[0][0],
+            f"pre-core `{kind}` count {len(hits)} exceeds pinned cap {cap} in"
+            f" `{norm}`",
+        )
+
+  # 6. Unguarded top-level DOM/network/timer side effects outside ui/core/
+  #    (plus top-level network/timer/worker spawns inside ui/core/).
+  bad_needles = tuple(k for k in _TOP_LEVEL_ALWAYS_BAD_NEEDLES if k in ncs)
+  dom_needles = (
+      () if in_core else tuple(k for k in _TOP_LEVEL_DOM_NEEDLES if k in ncs)
+  )
+  if bad_needles or dom_needles:
+    has_tl_bad: bool | None = None
+    has_tl_dom: bool | None = None
+    for lo, hi, dom_guarded in _collect_top_level_spans(nc, ncs):
+      chunk = ncs[lo:hi]
+      if (
+          bad_needles
+          and (has_tl_bad is None or has_tl_bad)
+          and any(k in chunk for k in bad_needles)
+      ):
+        for m in _TOP_LEVEL_ALWAYS_BAD_RE.finditer(chunk):
+          if has_tl_bad is None:
+            has_tl_bad = _TOP_LEVEL_ALWAYS_BAD_RE.search(ncs) is not None
+            if not has_tl_bad:
+              break
+          emit(
+              lo + m.start(),
+              f"top-level module-evaluation side effect `{m.group(0).strip()}`"
+              " forbidden; defer into a function/mount lifecycle",
+          )
+      if (
+          dom_needles
+          and not dom_guarded
+          and (has_tl_dom is None or has_tl_dom)
+          and any(k in chunk for k in dom_needles)
+      ):
+        for m in _TOP_LEVEL_DOM_RE.finditer(chunk):
+          if has_tl_dom is None:
+            has_tl_dom = _TOP_LEVEL_DOM_RE.search(ncs) is not None
+            if not has_tl_dom:
+              break
+          emit(
+              lo + m.start(),
+              f"unguarded top-level DOM side effect `{m.group(0).strip()}`"
+              " forbidden outside `ui/core/`; guard or defer into mount",
+          )
+
+  findings.sort(key=lambda x: (x[0], x[1]))
+  return [("execution-zone", f"{norm}:{ln}", msg) for ln, msg in findings]
+
+
+def scan_execution_zone_boundaries(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    raw_api_caps: Mapping[str, Mapping[str, int]] = OSS_PRE_CORE_RAW_API_CAPS,
+    skip_rel_prefixes: tuple[str, ...] = (),
+) -> tuple[list[tuple[str, str, str]], int]:
+  """Walks ``tops`` and scans production TS/TSX files; returns (findings, count)."""
+  out: list[tuple[str, str, str]] = []
+  visited: set[str] = set()
+  for top in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dp = pathlib.Path(dirpath)
+      kept: list[str] = []
+      for d in sorted(dirnames):
+        if d in _ZONE_SKIP_DIRS:
+          continue
+        drel = (dp / d).relative_to(root).as_posix() + "/"
+        if skip_rel_prefixes and drel.startswith(skip_rel_prefixes):
+          continue
+        kept.append(d)
+      dirnames[:] = kept
+      for fn in sorted(filenames):
+        if not fn.endswith(_ZONE_TS_EXTS):
+          continue
+        fp = dp / fn
+        if fp.is_symlink():
+          continue
+        rel = fp.relative_to(root).as_posix()
+        if rel in visited or not _is_zone_ts_file(rel, include_dts=True):
+          continue
+        if skip_rel_prefixes and rel.startswith(skip_rel_prefixes):
+          continue
+        visited.add(rel)
+        try:
+          text = fp.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+          out.append(("execution-zone", rel, f"unreadable TS file: {exc}"))
+          continue
+        out.extend(
+            scan_ts_execution_zone(rel, text, raw_api_caps=raw_api_caps)
+        )
+  return out, len(visited)
+
+
+def scan_core_zone_contracts(
+    root: pathlib.Path,
+) -> list[tuple[str, str, str]]:
+  """Validates ``ui/core/tsconfig.sw.json`` and ``ui/src/frame.rs`` parity."""
+  out: list[tuple[str, str, str]] = []
+  core_dir = root / "ui" / "core"
+  sw_cfg = core_dir / "tsconfig.sw.json"
+  has_sw = False
+  if core_dir.is_dir():
+    for dirpath, dirnames, filenames in os.walk(core_dir):
+      dirnames[:] = sorted(d for d in dirnames if d not in _ZONE_SKIP_DIRS)
+      dp = pathlib.Path(dirpath)
+      for fn in filenames:
+        if fn.endswith((".d.ts", ".d.mts")):
+          continue
+        if (dp == core_dir and fn == "sw.ts") or fn.endswith(
+            (".sw.ts", ".worker.ts")
+        ):
+          has_sw = True
+          break
+      if has_sw:
+        break
+
+  if has_sw and not sw_cfg.is_file():
+    out.append((
+        "execution-zone",
+        "ui/core/tsconfig.sw.json",
+        (
+            "missing `ui/core/tsconfig.sw.json` required to typecheck"
+            " `ui/core/sw.ts` / `*.sw.ts` / `*.worker.ts` without DOM lib"
+        ),
+    ))
+  elif sw_cfg.is_file():
+    try:
+      data = json.loads(sw_cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+      out.append((
+          "execution-zone",
+          "ui/core/tsconfig.sw.json",
+          f"invalid JSON in `ui/core/tsconfig.sw.json`: {exc}",
+      ))
+    else:
+      co = data.get("compilerOptions", {}) if isinstance(data, dict) else {}
+      libs = co.get("lib") if isinstance(co, dict) else None
+      if not isinstance(libs, list) or not all(
+          isinstance(x, str) for x in libs
+      ):
+        out.append((
+            "execution-zone",
+            "ui/core/tsconfig.sw.json",
+            "`compilerOptions.lib` must be `[\"ES2022\", \"WebWorker\"]`",
+        ))
+      else:
+        dom_libs = [x for x in libs if "dom" in x.lower()]
+        if dom_libs:
+          out.append((
+              "execution-zone",
+              "ui/core/tsconfig.sw.json",
+              f"`compilerOptions.lib` must not include DOM libs: {dom_libs}",
+          ))
+        if "ES2022" not in libs or "WebWorker" not in libs:
+          out.append((
+              "execution-zone",
+              "ui/core/tsconfig.sw.json",
+              f"`compilerOptions.lib` must include `ES2022` and `WebWorker`,"
+              f" got {libs}",
+          ))
+      inc = data.get("include") if isinstance(data, dict) else None
+      if not isinstance(inc, list) or "./sw.ts" not in inc or (
+          "./**/*.sw.ts" not in inc
+      ):
+        out.append((
+            "execution-zone",
+            "ui/core/tsconfig.sw.json",
+            "`include` must cover `./sw.ts` and `./**/*.sw.ts`",
+        ))
+
+  frame_rs = root / "ui" / "src" / "frame.rs"
+  if frame_rs.is_file():
+    raw = frame_rs.read_text(encoding="utf-8", errors="ignore")
+    clean, with_str = mask_rust_prod_pair(raw)
+    if re.search(r"\bOMITTED_CORE_IMPORTS\b", clean):
+      out.append((
+          "execution-zone",
+          "ui/src/frame.rs",
+          (
+              "retired manual `OMITTED_CORE_IMPORTS` denylist is forbidden; use"
+              " path-encoded `ui/core/host/` (`is_frame_excluded_core_asset`)"
+          ),
+      ))
+    m_pfx = _FRAME_RS_HOST_PFX_RE.search(with_str)
+    m_sw = _FRAME_RS_SW_ENTRY_RE.search(with_str)
+    m_sfx = _FRAME_RS_SFX_RE.search(with_str)
+    if not m_pfx or m_pfx.group(1) != HOST_CORE_PREFIX:
+      out.append((
+          "execution-zone",
+          "ui/src/frame.rs",
+          f"`HOST_CORE_PREFIX` must equal `{HOST_CORE_PREFIX}`",
+      ))
+    if not m_sw or m_sw.group(1) != SW_CORE_ENTRY:
+      out.append((
+          "execution-zone",
+          "ui/src/frame.rs",
+          f"`SW_CORE_ENTRY` must equal `{SW_CORE_ENTRY}`",
+      ))
+    got_sfx = (
+        tuple(re.findall(r'"([^"]+)"', m_sfx.group(1))) if m_sfx else ()
+    )
+    if got_sfx != FRAME_EXCLUDED_CORE_SUFFIXES:
+      out.append((
+          "execution-zone",
+          "ui/src/frame.rs",
+          f"`FRAME_EXCLUDED_CORE_SUFFIXES` {list(got_sfx)} drifted from"
+          f" {list(FRAME_EXCLUDED_CORE_SUFFIXES)}",
+      ))
+  return out

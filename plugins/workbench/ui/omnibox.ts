@@ -52,6 +52,7 @@ import {
 } from '@imp/components/omnibox_helpers';
 import { toast } from '@imp/components/toast';
 import { SECRET_REGION_SELECTOR } from './feedback';
+import type { WorkbenchComposerContribution } from './pages';
 import {
   ACTION_BLOB_UPLOAD,
   ACTION_REPLY_SEND,
@@ -65,6 +66,7 @@ import {
 
 export type WorkbenchOmniboxTarget =
   | { readonly kind: 'thread'; readonly threadId: string; readonly shortId: string }
+  | { readonly kind: 'task'; readonly taskId: string; readonly threadId: string | null; readonly shortId: string }
   | { readonly kind: 'omni' };
 
 export interface OmniboxAttachment {
@@ -78,13 +80,30 @@ export interface OmniboxAttachment {
 export interface OmniboxRecentAttachment extends OmniboxAttachment {
   readonly createdMs: number;
   readonly cached?: boolean;
+  readonly width?: number;
+  readonly height?: number;
+  readonly thumbUrl?: string;
 }
 
 /** Same-origin `blob:` object-URL lease for a safe image or video attachment preview. */
 export interface AttachmentPreviewLease {
   readonly url: string;
   readonly kind: 'image' | 'video';
+  readonly revoked?: boolean;
+  setVisible?(visible: boolean): void;
   release(): void;
+}
+
+/** Metadata subset passed when acquiring a compact attachment preview lease. */
+export type AttachmentPreviewItem = Pick<OmniboxAttachment, 'blobId' | 'name' | 'mime'>
+  & Partial<Pick<OmniboxRecentAttachment, 'size' | 'width' | 'height' | 'thumbUrl'>>;
+
+/** Optional sizing, visibility, and revocation hooks for `acquirePreview`. */
+export interface AttachmentPreviewOptions {
+  readonly thumbWidth?: 320 | 640;
+  readonly visible?: boolean;
+  readonly prefetch?: boolean;
+  readonly onRevoke?: () => void;
 }
 
 /** Single browsable directory or attachable item returned by an attachment source. */
@@ -164,14 +183,21 @@ export interface OmniboxAttachmentClient {
     file: File,
     signal?: AbortSignal,
   ): Promise<OmniboxAttachment>;
+  peekCachedRecents?(): readonly OmniboxRecentAttachment[] | null;
   loadCachedRecents?(): Promise<readonly OmniboxRecentAttachment[]>;
-  listRecents?(opts: { readonly limit: number; readonly signal?: AbortSignal }): Promise<readonly OmniboxRecentAttachment[]>;
+  listRecents?(opts: {
+    readonly limit: number;
+    readonly signal?: AbortSignal;
+    readonly prefetch?: boolean;
+  }): Promise<readonly OmniboxRecentAttachment[]>;
+  canPrefetch?(): boolean;
   recordRecent?(attachment: OmniboxAttachment, createdMs?: number): Promise<void> | void;
   pruneRecent?(blobId: string): Promise<void> | void;
   verifyRecent?(item: OmniboxRecentAttachment, draftKey: string, signal?: AbortSignal): Promise<OmniboxAttachment>;
   acquirePreview?(
-    item: Pick<OmniboxAttachment, 'blobId' | 'name' | 'mime'>,
+    item: AttachmentPreviewItem,
     signal?: AbortSignal,
+    opts?: AttachmentPreviewOptions,
   ): Promise<AttachmentPreviewLease | null>;
 }
 
@@ -298,6 +324,12 @@ export const MAX_DRAFT_ATTACHMENTS = 16;
 export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 3;
 /** Maximum recent-file square tiles kept and displayed in the attachment tray. */
 export const MAX_RECENT_ATTACHMENTS = 16;
+/** Canonical compact thumbnail width (px) requested for 56x56 attach-tray and chip previews. */
+export const RECENT_PREVIEW_THUMB_WIDTH = 320 as const;
+/** Maximum decoded image preview leases retained in the warm LRU across tray close/reopen. */
+export const MAX_WARM_RECENT_PREVIEWS = 12;
+/** Maximum byte size downloaded eagerly for an uncached video tile preview (`512 KiB`). */
+export const MAX_UNCACHED_VIDEO_PREVIEW_BYTES = 512 * 1024;
 /** Upper input size eligible for client-side photo downscaling into `MAX_ATTACHMENT_BYTES` (`24 MiB`). */
 export const MAX_DOWNSCALE_IMAGE_BYTES = 24 * 1024 * 1024;
 /** Per-(instance, principal, store) `OfflineCache` snapshot key for recent attachment metadata. */
@@ -311,10 +343,17 @@ export const SAFE_PREVIEW_VIDEO_MIMES: ReadonlySet<string> = new Set([
 ]);
 const UNAVAILABLE_OFFLINE_LABEL = 'Unavailable offline';
 const OFFLINE_ONE_WAY_CODE = 'E_OFFLINE_ONE_WAY';
-/** Default root chat omnibox placeholder advertising live trigger sigils. */
+/** Default root composer omnibox placeholder advertising live trigger sigils. */
 export const OMNI_PLACEHOLDER = 'Message \u00b7 ? > # / @';
-/** Thread-reply omnibox placeholder advertising live trigger sigils. */
+/** Detail/reply composer omnibox placeholder advertising live trigger sigils. */
 export const THREAD_PLACEHOLDER = 'Reply \u00b7 ? > # / @';
+/** Command-and-navigation omnibox placeholder when no plugin registers a live `composer` (`specs/workbench.md` §7.3 #4). */
+export const COMMANDS_PLACEHOLDER = 'Type / for commands or ? to jump\u2026';
+
+export interface FocusStepChoice {
+  readonly target: string;
+  readonly desc: string;
+}
 
 const OMNI_TARGET: WorkbenchOmniboxTarget = Object.freeze({ kind: 'omni' });
 const EMPTY_DRAFT: OmniboxDraft = Object.freeze({
@@ -327,6 +366,7 @@ const EMPTY_DRAFT: OmniboxDraft = Object.freeze({
 const utf8 = new TextEncoder();
 
 export function targetKey(target: WorkbenchOmniboxTarget): string {
+  if (target.kind === 'task') return `task:${target.taskId}`;
   return target.kind === 'thread' ? `thread:${target.threadId}` : 'omni';
 }
 
@@ -344,8 +384,20 @@ export function formatThreadShortId(threadId: string): string {
 export function resolveOmniboxTarget(
   threadParam: string,
   chipDismissedToOmni: boolean,
+  taskParam = '',
+  taskThreadId: string | null = null,
 ): WorkbenchOmniboxTarget {
   if (chipDismissedToOmni) return OMNI_TARGET;
+  const taskId = taskParam.trim();
+  if (taskId.length > 0) {
+    const cleanThread = typeof taskThreadId === 'string' ? taskThreadId.trim() : '';
+    return Object.freeze({
+      kind: 'task',
+      taskId,
+      threadId: cleanThread.length > 0 ? cleanThread : null,
+      shortId: formatThreadShortId(taskId),
+    });
+  }
   const tid = threadParam.trim();
   if (tid.length > 0) {
     return Object.freeze({ kind: 'thread', threadId: tid, shortId: formatThreadShortId(tid) });
@@ -353,112 +405,467 @@ export function resolveOmniboxTarget(
   return OMNI_TARGET;
 }
 
-/** Replaces fenced (``` / ~~~) and inline backtick code spans with spaces before mention parsing. */
-export function stripCodeSpans(text: string): string {
-  const out: string[] = [];
-  const n = text.length;
-  let i = 0;
-  let atLineStart = true;
+const ENTITY_OMNIBOX_PROVIDER_SUFFIX = '.omnibox';
+const STORE_OMNIBOX_PROVIDER_SUFFIX = '.omnibox.store';
+const ENTITY_ITEM_NS_SUFFIX = '.item';
+const STORE_ITEM_NS_SUFFIX = '.store';
 
-  while (i < n) {
-    if (atLineStart) {
-      let sp = i;
-      while (sp < n && sp - i < 3 && text[sp] === ' ') sp++;
-      const ch = text[sp];
-      if (ch === '`' || ch === '~') {
-        let fe = sp;
-        while (fe < n && text[fe] === ch) fe++;
-        const fenceLen = fe - sp;
-        if (fenceLen >= 3) {
-          const nl = text.indexOf('\n', fe);
-          const info = nl < 0 ? text.slice(fe) : text.slice(fe, nl);
-          if (ch === '~' || !info.includes('`')) {
-            if (nl < 0) break;
-            i = nl + 1;
-            while (i < n) {
-              const lineEnd = text.indexOf('\n', i);
-              const end = lineEnd < 0 ? n : lineEnd;
-              let cs = i;
-              while (cs < end && cs - i < 3 && text[cs] === ' ') cs++;
-              let ce = cs;
-              while (ce < end && text[ce] === ch) ce++;
-              const trailing = text.slice(ce, end).trim();
-              i = lineEnd < 0 ? n : lineEnd + 1;
-              if (ce - cs >= fenceLen && trailing.length === 0) break;
-            }
-            out.push('\n');
-            atLineStart = true;
-            continue;
-          }
-        }
-      }
-    }
-
-    const c = text[i]!;
-    if (c === '`') {
-      let te = i;
-      while (te < n && text[te] === '`') te++;
-      const ticks = te - i;
-      let scan = te;
-      let closed = -1;
-      while (scan < n) {
-        if (text[scan] === '`') {
-          let ce = scan;
-          while (ce < n && text[ce] === '`') ce++;
-          if (ce - scan === ticks) {
-            closed = ce;
-            break;
-          }
-          scan = ce;
-        } else {
-          scan++;
-        }
-      }
-      if (closed >= 0) {
-        out.push(' ');
-        i = closed;
-        atLineStart = false;
-        continue;
-      }
-      out.push(text.slice(i, te));
-      i = te;
-      atLineStart = false;
-      continue;
-    }
-
-    out.push(c);
-    atLineStart = c === '\n';
-    i++;
-  }
-  return out.join('');
+function isPromiseLike<T>(v: T | Promise<T>): v is Promise<T> {
+  return typeof v === 'object' && v !== null && typeof (v as Promise<T>).then === 'function';
 }
 
-const MENTION_BOUNDARY_RE = /^[\s([{:;,>"'!?]$/;
-const MENTION_BODY_RE = /^([a-zA-Z0-9][a-zA-Z0-9._:-]{0,95})/;
+function extractNamespacedItemKey(id: string, nsSuffix: string): string {
+  const colon = id.indexOf(':');
+  if (colon <= nsSuffix.length) return '';
+  return id.slice(colon - nsSuffix.length, colon) === nsSuffix ? id.slice(colon + 1) : '';
+}
 
-/** Extracts deduplicated `@id` / `@role:<name>` mentions outside fenced and inline code. */
+function filterDuplicateStoreItems(
+  storeItems: readonly OmniboxItem[],
+  entityLists: readonly (readonly OmniboxItem[])[],
+): readonly OmniboxItem[] {
+  if (storeItems.length === 0 || entityLists.length === 0) return storeItems;
+  const seen = new Set<string>();
+  for (const list of entityLists) {
+    for (const it of list) {
+      const key = extractNamespacedItemKey(it.id, ENTITY_ITEM_NS_SUFFIX);
+      if (key) seen.add(key);
+    }
+  }
+  if (seen.size === 0) return storeItems;
+  return storeItems.filter((it) => {
+    const key = extractNamespacedItemKey(it.id, STORE_ITEM_NS_SUFFIX);
+    return !key || !seen.has(key);
+  });
+}
+
+/**
+ * Deduplicates generic `*.omnibox.store` (`*.store:<id>`) `?` rows already surfaced by
+ * dedicated plugin `*.omnibox` (`*.item:<id>`) providers, memoized per query signal.
+ */
+export function dedupeStoreOmniboxProviders(providers: readonly OmniboxProvider[]): readonly OmniboxProvider[] {
+  const entityProvs = providers.filter(
+    (p) => p.id.endsWith(ENTITY_OMNIBOX_PROVIDER_SUFFIX)
+      && p.id.length > ENTITY_OMNIBOX_PROVIDER_SUFFIX.length
+      && (p.triggers?.includes('?') ?? false),
+  );
+  const hasStore = providers.some(
+    (p) => p.id.endsWith(STORE_OMNIBOX_PROVIDER_SUFFIX) && p.id.length > STORE_OMNIBOX_PROVIDER_SUFFIX.length,
+  );
+  if (entityProvs.length === 0 || !hasStore) return providers;
+  const entitySet = new Set(entityProvs);
+  type QueryRes = readonly OmniboxItem[] | Promise<readonly OmniboxItem[]>;
+  const cache = new WeakMap<AbortSignal, Map<string, QueryRes>>();
+  const runEntity = (prov: OmniboxProvider, ctx: Parameters<OmniboxProvider['query']>[0]): QueryRes => {
+    let byKey = cache.get(ctx.signal);
+    if (!byKey) {
+      byKey = new Map();
+      cache.set(ctx.signal, byKey);
+    }
+    const key = `${prov.id}\0${ctx.trigger}\0${ctx.query}`;
+    const hit = byKey.get(key);
+    if (hit !== undefined) return hit;
+    const res = prov.query(ctx);
+    byKey.set(key, res);
+    return res;
+  };
+  return providers.map((p) => {
+    if (entitySet.has(p)) {
+      return { ...p, query: (ctx) => (ctx.trigger === '?' ? runEntity(p, ctx) : p.query(ctx)) };
+    }
+    if (!p.id.endsWith(STORE_OMNIBOX_PROVIDER_SUFFIX) || p.id.length <= STORE_OMNIBOX_PROVIDER_SUFFIX.length) {
+      return p;
+    }
+    return {
+      ...p,
+      query: (ctx) => {
+        const storeRes = p.query(ctx);
+        if (ctx.trigger !== '?') return storeRes;
+        const entityResults: QueryRes[] = [];
+        for (const ep of entityProvs) {
+          try {
+            entityResults.push(runEntity(ep, ctx));
+          } catch {
+            // Keep store rows when an entity provider throws.
+          }
+        }
+        if (entityResults.length === 0) return storeRes;
+        if (isPromiseLike(storeRes) || entityResults.some(isPromiseLike)) {
+          return Promise.all([
+            Promise.resolve(storeRes),
+            Promise.all(entityResults.map((r) => Promise.resolve(r).catch(() => [] as readonly OmniboxItem[]))),
+          ]).then(([s, lists]) => filterDuplicateStoreItems(s, lists));
+        }
+        return filterDuplicateStoreItems(storeRes, entityResults as readonly (readonly OmniboxItem[])[]);
+      },
+    };
+  });
+}
+
+const HTML_MASK_TAGS = ['code', 'pre', 'script', 'html-inline', 'html-widget'] as const;
+const HTML_WS_RE = /^[\t\n\f\r ]$/;
+const LINE_BLANK_RE = /^[\t\r ]*$/;
+const URL_DELIM_RE = /^[\t\n\v\f\r "'<>`]$/;
+const MENTION_SCAN_RE = /(^|[^a-zA-Z0-9._%+/=:&?#@\\-])@((?:role:[a-zA-Z0-9][a-zA-Z0-9._-]*|[a-zA-Z0-9][a-zA-Z0-9._-]*))(?![a-zA-Z0-9._@-])/gi;
+const MAX_MENTION_LEN = 96;
+
+function skipBq(src: string, from: number, end: number, max: number): readonly [number, number] {
+  let p = from;
+  let d = 0;
+  while (d < max) {
+    let s = p;
+    while (s < end && s - p < 3 && src[s] === ' ') s++;
+    if (s >= end || src[s] !== '>') break;
+    d++;
+    p = s + 1;
+    if (p < end && (src[p] === ' ' || src[p] === '\t')) p++;
+  }
+  return [p, d];
+}
+
+function matchFenceOpen(src: string, ls: number, le: number): readonly [string, number, number, number, number] | null {
+  const [p, bq] = skipBq(src, ls, le, le - ls + 1);
+  let s = p;
+  while (s < le && s - p < 3 && src[s] === ' ') s++;
+  let listIndent = 0;
+  const first = src[s];
+  if (first !== undefined) {
+    let me = -1;
+    if (first === '-' || first === '*' || first === '+') {
+      me = s + 1;
+    } else if (first >= '0' && first <= '9') {
+      let d = s + 1;
+      while (d < le && d - s < 9 && src[d]! >= '0' && src[d]! <= '9') d++;
+      if (src[d] === '.' || src[d] === ')') me = d + 1;
+    }
+    if (me >= 0) {
+      let after = me;
+      while (after < le && after - me < 4 && src[after] === ' ') after++;
+      if (after > me) {
+        s = after;
+        listIndent = after - p;
+      }
+    }
+  }
+  const ch = src[s];
+  if (ch !== '`' && ch !== '~') return null;
+  let e = s + 1;
+  while (e < le && src[e] === ch) e++;
+  if (e - s < 3 || (ch === '`' && src.slice(e, le).includes('`'))) return null;
+  const brk = listIndent === 0 && LINE_BLANK_RE.test(src.slice(e, le)) ? s : ls - 1;
+  return [ch, e - s, bq, brk, listIndent];
+}
+
+function maskMarkdownCode(src: string): string {
+  if (!src.includes('`') && !src.includes('~')) return src;
+  const n = src.length;
+  const runs: Array<readonly [number, number, boolean]> = [];
+  const byLen = new Map<number, number[]>();
+  const runAt = new Map<number, number>();
+  const breaks: number[] = [];
+  let prevBq = 0;
+  let nextTick = src.indexOf('`');
+  for (let ls = 0; ls < n; ) {
+    const idx = src.indexOf('\n', ls);
+    const le = idx < 0 ? n : idx;
+    const [p, bq] = skipBq(src, ls, le, le - ls + 1);
+    if (LINE_BLANK_RE.test(src.slice(p, le))) {
+      breaks.push(ls);
+      prevBq = 0;
+    } else {
+      if (bq > prevBq) {
+        breaks.push(ls);
+      } else {
+        const fo = matchFenceOpen(src, ls, le);
+        if (fo) breaks.push(fo[3]);
+      }
+      prevBq = bq;
+      if (nextTick >= 0 && nextTick < p) nextTick = src.indexOf('`', p);
+      while (nextTick >= 0 && nextTick < le) {
+        const k = nextTick;
+        let bs = k;
+        while (bs > p && src[bs - 1] === '\\') bs--;
+        let te = k + 1;
+        while (te < le && src[te] === '`') te++;
+        const ri = runs.length;
+        const rl = te - k;
+        runs.push([k, rl, (k - bs) % 2 === 1]);
+        runAt.set(k, ri);
+        let bucket = byLen.get(rl);
+        if (!bucket) { bucket = []; byLen.set(rl, bucket); }
+        bucket.push(ri);
+        nextTick = src.indexOf('`', te);
+      }
+    }
+    ls = idx < 0 ? n : idx + 1;
+  }
+
+  const out: string[] = [];
+  const cursors = new Map<number, number>();
+  let cur = 0;
+  let i = 0;
+  let bol = true;
+  let bi = 0;
+  const maskTo = (from: number, to: number): void => {
+    if (from > cur) out.push(src.slice(cur, from));
+    out.push(src.slice(from, to).replace(/[^\n]/g, ' '));
+    cur = to;
+  };
+  while (i < n) {
+    if (bol) {
+      const idx = src.indexOf('\n', i);
+      const le = idx < 0 ? n : idx;
+      const fo = matchFenceOpen(src, i, le);
+      if (fo) {
+        const [ch, flen, bq, , listIndent] = fo;
+        let sc = idx < 0 ? n : idx + 1;
+        let end = n;
+        while (sc < n) {
+          const ci = src.indexOf('\n', sc);
+          const ce0 = ci < 0 ? n : ci;
+          const [cp, gbq] = skipBq(src, sc, ce0, bq);
+          if (gbq < bq) { end = sc; break; }
+          let cs = cp;
+          let col = 0;
+          while (cs < ce0 && col < listIndent + 3) {
+            if (src[cs] === ' ') { col++; cs++; }
+            else if (listIndent > 0 && src[cs] === '\t') { col += 4 - (col % 4); cs++; }
+            else break;
+          }
+          if (listIndent > 0 && col < listIndent && !LINE_BLANK_RE.test(src.slice(cs, ce0))) {
+            end = sc;
+            break;
+          }
+          let ce = cs;
+          while (ce < ce0 && src[ce] === ch) ce++;
+          if (col <= listIndent + 3 && ce - cs >= flen && LINE_BLANK_RE.test(src.slice(ce, ce0))) {
+            end = ci < 0 ? n : ci + 1;
+            break;
+          }
+          sc = ci < 0 ? n : ci + 1;
+        }
+        maskTo(i, end);
+        i = end;
+        continue;
+      }
+    }
+    if (src[i] === '`') {
+      const ri = runAt.get(i);
+      if (ri !== undefined) {
+        const [st, rl, esc] = runs[ri]!;
+        const os = esc ? st + 1 : st;
+        const ol = esc ? rl - 1 : rl;
+        if (ol > 0) {
+          const list = byLen.get(ol);
+          if (list) {
+            let c = cursors.get(ol) ?? 0;
+            while (c < list.length && list[c]! <= ri) c++;
+            cursors.set(ol, c);
+            const ci = list[c];
+            if (ci !== undefined) {
+              const cs = runs[ci]![0];
+              while (bi < breaks.length && breaks[bi]! <= os) bi++;
+              if (bi >= breaks.length || breaks[bi]! >= cs) {
+                cursors.set(ol, c + 1);
+                maskTo(os, cs + ol);
+                i = cs + ol;
+                bol = false;
+                continue;
+              }
+            }
+          }
+        }
+        i = st + rl;
+        bol = false;
+        continue;
+      }
+    }
+    bol = src[i] === '\n';
+    i++;
+  }
+  return cur === 0 ? src : (out.push(src.slice(cur)), out.join(''));
+}
+
+function maskSuppressedHtml(src: string): string {
+  if (!src.includes('<')) return src;
+  const n = src.length;
+  // `memo = [noGtFrom, noDquoteFrom, noSquoteFrom]` + `failed` quote-open offsets bound every failed
+  // attribute scan (including overlapping alternating-quote chains) to strictly O(n) total.
+  const openTag = (pos: number, memo: number[], failed: Set<number>): readonly [number, number, boolean] | null => {
+    for (let k = 0; k < HTML_MASK_TAGS.length; k++) {
+      const t = HTML_MASK_TAGS[k]!;
+      const a = pos + 1 + t.length;
+      if (a >= n || src.slice(pos + 1, a).toLowerCase() !== t) continue;
+      const b = src[a]!;
+      if (b === '>') return [k, a + 1, false];
+      if (b === '/') return src[a + 1] === '>' ? [k, a + 2, true] : null;
+      if (!HTML_WS_RE.test(b)) continue;
+      let j = a + 1;
+      let uq = j;
+      let st = 0; // 0=space, 1=name, 2=afterName, 3=beforeVal, 4=unquotedVal, 5=selfCloseSlash
+      if (j >= memo[0]!) return null;
+      let seen: number[] | undefined;
+      const fail = (): null => {
+        if (seen) {
+          for (const qp of seen) failed.add(qp);
+        }
+        return null;
+      };
+      while (j < n) {
+        const c = src[j]!;
+        if (st === 5) return c === '>' ? [k, j + 1, true] : fail();
+        if (c === '>') return [k, j + 1, false];
+        if (c === '<') return fail();
+        if ((st === 0 || st === 3) && (c === '"' || c === "'")) {
+          const qi = c === '"' ? 1 : 2;
+          if (failed.has(j) || j + 1 >= memo[qi]!) return fail();
+          (seen ??= []).push(j);
+          const q = src.indexOf(c, j + 1);
+          if (q < 0) { memo[qi] = j + 1; return fail(); }
+          j = uq = q + 1;
+          st = 0;
+          if (j >= memo[0]!) return fail();
+        } else if (c === '/' && st < 3) { st = 5; j++; }
+        else if (c === '=' && (st === 1 || st === 2)) { st = 3; j++; }
+        else if (HTML_WS_RE.test(c)) { if (st === 1) st = 2; else if (st === 4) st = 0; j++; }
+        else { if (st === 0 || st === 2) st = 1; else if (st === 3) st = 4; j++; }
+      }
+      if (uq < memo[0]!) memo[0] = uq;
+      return fail();
+    }
+    return null;
+  };
+  const closeTag = (pos: number, t: string): number => {
+    if (src[pos + 1] !== '/') return -1;
+    let j = pos + 2;
+    while (j < n && HTML_WS_RE.test(src[j]!)) j++;
+    if (j + t.length >= n || src.slice(j, j + t.length).toLowerCase() !== t) return -1;
+    j += t.length;
+    while (j < n && HTML_WS_RE.test(src[j]!)) j++;
+    return src[j] === '>' ? j + 1 : -1;
+  };
+  const findScript = (from: number, sc: number[]): number => {
+    if (sc[0]) return -1;
+    if (sc[1]! >= from) return sc[2]!;
+    for (let p = Math.max(from, sc[2]!); (p = src.indexOf('<', p)) >= 0; p++) {
+      const ce = closeTag(p, 'script');
+      if (ce >= 0) { sc[1] = p; sc[2] = ce; return ce; }
+    }
+    sc[0] = 1;
+    return -1;
+  };
+  const maps: Array<Map<number, number> | undefined> = [];
+  const buildMap = (kind: number, start: number): Map<number, number> => {
+    const t = HTML_MASK_TAGS[kind]!;
+    const map = new Map<number, number>();
+    const stk: number[] = [];
+    const m = [n + 1, n + 1, n + 1];
+    const failed = new Set<number>();
+    const sc = [0, -1, -1];
+    for (let p = start; (p = src.indexOf('<', p)) >= 0; ) {
+      const ce = closeTag(p, t);
+      if (ce >= 0) {
+        const openAt = stk.pop();
+        if (openAt !== undefined) map.set(openAt, ce);
+        p = ce;
+        continue;
+      }
+      const op = openTag(p, m, failed);
+      if (op) {
+        if (op[0] === kind && !op[2]) stk.push(p);
+        else if (op[0] === 2 && !op[2]) {
+          const end = findScript(op[1], sc);
+          if (end >= 0) { p = end; continue; }
+        }
+        p = op[1];
+        continue;
+      }
+      p++;
+    }
+    return map;
+  };
+  const memo = [n + 1, n + 1, n + 1];
+  const failed = new Set<number>();
+  const sc = [0, -1, -1];
+  const out: string[] = [];
+  let cur = 0;
+  for (let i = 0; (i = src.indexOf('<', i)) >= 0; ) {
+    const op = openTag(i, memo, failed);
+    if (!op) { i++; continue; }
+    const end = op[2]
+      ? op[1]
+      : op[0] === 2
+        ? findScript(op[1], sc)
+        : ((maps[op[0]] ??= buildMap(op[0], i)).get(i) ?? -1);
+    if (end >= 0) {
+      out.push(src.slice(cur, i), src.slice(i, end).replace(/[^\n]/g, ' '));
+      cur = i = end;
+    } else {
+      i = op[1];
+    }
+  }
+  return cur === 0 ? src : (out.push(src.slice(cur)), out.join(''));
+}
+
+/** Two-phase Markdown-then-HTML O(n) masker for code spans/fences, `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>` before mention parsing (HTML comments are not stripped and an unclosed fence inside raw `<pre>` masks to EOF). */
+export function stripCodeSpans(text: string): string {
+  return maskSuppressedHtml(maskMarkdownCode(text));
+}
+
+function isInsideUrl(text: string, atStart: number, cache: number[]): boolean {
+  if (atStart < cache[0]! || atStart >= cache[1]!) {
+    let s = atStart;
+    let e = atStart + 1;
+    while (s > 0 && !URL_DELIM_RE.test(text[s - 1]!)) s--;
+    while (e < text.length && !URL_DELIM_RE.test(text[e]!)) e++;
+    const tok = text.slice(s, e);
+    let hit = tok.length + 1;
+    const mi = tok.search(/mailto:/i);
+    const wi = tok.search(/www\./i);
+    if (mi >= 0) hit = Math.min(hit, mi + 7);
+    if (wi >= 0) hit = Math.min(hit, wi + 4);
+    for (let p = 0; (p = tok.indexOf('://', p)) >= 0 && p < hit; p += 3) {
+      let k = p;
+      while (k > 0 && /[a-z0-9+.-]/i.test(tok[k - 1]!)) k--;
+      if (/[a-z]/i.test(tok.slice(k, p))) { hit = Math.min(hit, p + 3); break; }
+    }
+    cache[0] = s;
+    cache[1] = e;
+    cache[2] = hit <= tok.length ? s + hit : -1;
+  }
+  return cache[2]! >= 0 && cache[2]! <= atStart;
+}
+
+/** Extracts deduplicated `@id` / `@role:<name>` mentions outside Markdown code, URLs/emails, HTML `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>`. */
 export function extractMentions(text: string): readonly string[] {
+  if (!text.includes('@')) return Object.freeze([]);
   const clean = stripCodeSpans(text);
+  if (!clean.includes('@')) return Object.freeze([]);
+  const urlCache = [0, 0, -1];
   const seen = new Set<string>();
   const out: string[] = [];
-  for (let i = 0; i < clean.length; i++) {
-    if (clean[i] !== '@') continue;
-    if (i > 0 && !MENTION_BOUNDARY_RE.test(clean[i - 1]!)) continue;
-    const m = MENTION_BODY_RE.exec(clean.slice(i + 1));
-    if (!m?.[1]) continue;
-    if (clean[i + 1 + m[1].length] === '@') {
-      i += m[1].length;
-      continue;
+  MENTION_SCAN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = MENTION_SCAN_RE.exec(clean)) !== null) {
+    const raw = m[2]!;
+    const atStart = m.index + (m[1]?.length ?? 0);
+    if (isInsideUrl(clean, atStart, urlCache)) continue;
+    const endIdx = m.index + m[0].length;
+    if (raw.length === 4 && raw.toLowerCase() === 'role' && clean[endIdx] === ':') continue;
+    const trimmed = raw.replace(/[.:-]+$/, '');
+    if (!trimmed || trimmed.length > MAX_MENTION_LEN) continue;
+    const lower = trimmed.toLowerCase();
+    const isRole = lower.startsWith('role:');
+    if (isRole && (trimmed.length <= 5 || !/[a-z0-9]/i.test(trimmed[5]!))) continue;
+    if (clean[endIdx] === ':') {
+      let k = endIdx + 1;
+      while (k < clean.length && (clean[k] === '.' || clean[k] === ':' || clean[k] === '-')) k++;
+      if (k < clean.length && /[a-z0-9_]/i.test(clean[k]!)) continue;
     }
-    const raw = m[1].replace(/[.:-]+$/, '');
-    if (!raw || (raw.includes(':') && !raw.toLowerCase().startsWith('role:'))) continue;
-    if (raw.toLowerCase() === 'role:' || raw.toLowerCase() === 'role') continue;
-    const key = raw.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(raw);
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(isRole ? lower : trimmed);
     }
-    i += raw.length;
   }
   return Object.freeze(out);
 }
@@ -708,6 +1115,11 @@ function normalizeReplyPayload(
     const tid = t['threadId'].trim();
     const sid = typeof t['shortId'] === 'string' && t['shortId'].length > 0 ? t['shortId'] : formatThreadShortId(tid);
     target = Object.freeze({ kind: 'thread', threadId: tid, shortId: sid });
+  } else if (t['kind'] === 'task' && typeof t['taskId'] === 'string' && t['taskId'].trim().length > 0) {
+    const taskId = t['taskId'].trim();
+    const tid = typeof t['threadId'] === 'string' && t['threadId'].trim().length > 0 ? t['threadId'].trim() : null;
+    const sid = typeof t['shortId'] === 'string' && t['shortId'].length > 0 ? t['shortId'] : formatThreadShortId(taskId);
+    target = Object.freeze({ kind: 'task', taskId, threadId: tid, shortId: sid });
   } else {
     return null;
   }
@@ -1179,7 +1591,9 @@ export async function enqueueReplySend(
   const outbox = state.outbox.peek();
   const { opIds, blobRefs } = findPendingBlobUploads(outbox, input.attachments.map((a) => a.blobId));
   const deps = new Set<string>(opIds);
-  const replyTo = input.target.kind === 'thread' ? input.target.threadId.trim() : '';
+  const replyTo = input.target.kind === 'thread'
+    ? input.target.threadId.trim()
+    : (input.target.kind === 'task' ? (input.target.threadId?.trim() ?? '') : '');
   const normCh = (input.channel ?? '').trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim();
   for (const e of outbox) {
     if (e.clientOpId === clientOpId || e.status === 'acked') continue;
@@ -1194,7 +1608,9 @@ export async function enqueueReplySend(
   }
   const targetJson: JsonObject = input.target.kind === 'thread'
     ? { kind: 'thread', threadId: input.target.threadId, shortId: input.target.shortId }
-    : { kind: 'omni' };
+    : input.target.kind === 'task'
+      ? { kind: 'task', taskId: input.target.taskId, threadId: input.target.threadId, shortId: input.target.shortId }
+      : { kind: 'omni' };
   const attJson: JsonObject[] = input.attachments.map((a) => ({
     blobId: a.blobId,
     name: a.name,
@@ -1275,6 +1691,9 @@ export function createReplySendExecutor(opts: {
 export interface WorkbenchOmniboxOptions {
   readonly view: ReadonlySignal<string>;
   readonly thread: ReadonlySignal<string>;
+  readonly task?: ReadonlySignal<string>;
+  readonly taskThreadId?: ReadonlySignal<string | null>;
+  readonly taskReplyCommandId?: ReadonlySignal<string>;
   readonly contextPrefill?: ReadonlySignal<string>;
   readonly chipDismissed: Signal<boolean>;
   readonly drafts: DraftStore;
@@ -1282,7 +1701,11 @@ export interface WorkbenchOmniboxOptions {
   readonly dispatcher: Dispatcher;
   readonly keyEngine: KeyEngine;
   readonly state: UiState;
-  readonly slashAliases: readonly SlashAliasSpec[];
+  readonly slashAliases: readonly SlashAliasSpec[] | ReadonlySignal<readonly SlashAliasSpec[]>;
+  readonly focusChoices?: ReadonlySignal<readonly FocusStepChoice[]>;
+  /** Live plugin-owned composer contribution (`null` degrades cleanly to `data-composer-mode="commands"`). */
+  readonly composer?: ReadonlySignal<WorkbenchComposerContribution | null>;
+  readonly getPageTitle?: (pageId: string) => string | undefined;
   readonly isPluginDisabled?: (plugin: string) => boolean;
   readonly getMentionCandidates: () => readonly MentionCandidate[];
   readonly extraProviders: ReadonlySignal<readonly OmniboxProvider[]>;
@@ -1293,7 +1716,7 @@ export interface WorkbenchOmniboxOptions {
   readonly onPrepareSendAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => Promise<void>;
   readonly onSentAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
   readonly onRestoreAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
-  readonly jumpToChat: (threadId?: string) => void;
+  readonly jumpToTarget?: (pageId: string, detailId?: string) => void;
   readonly signal: AbortSignal;
 }
 
@@ -1308,6 +1731,9 @@ export interface MountedWorkbenchOmnibox {
   flushActiveDraft(): void;
   isKeyFocused(key: string): boolean;
   syncRemoteDraft(key: string): void;
+  prefetchAttachmentRecents(): void;
+  releaseWarmAttachmentPreviews(): void;
+  resetAttachmentRecents(): void;
 }
 
 export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmniboxOptions): MountedWorkbenchOmnibox {
@@ -1325,7 +1751,16 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   });
   opts.signal.addEventListener('abort', unbindHost, { once: true });
 
-  const target = computed(() => resolveOmniboxTarget(opts.thread.value, opts.chipDismissed.value));
+  const target = computed(() => {
+    const comp = opts.composer ? opts.composer.value : null;
+    if (opts.composer && !comp) return OMNI_TARGET;
+    return resolveOmniboxTarget(
+      opts.thread.value,
+      opts.chipDismissed.value,
+      opts.task?.value ?? '',
+      opts.taskThreadId?.value ?? null,
+    );
+  });
   const wrap = doc.createElement('div');
   wrap.className = 'imp-wb-omnibox';
   wrap.dataset['widget'] = 'workbench.omnibox';
@@ -1386,8 +1821,37 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   let lastContextPrefill = '';
   let syncingTarget = false;
 
-  const aliasMap = new Map<string, SlashAliasSpec>();
-  for (const a of opts.slashAliases) aliasMap.set(a.slash.toLowerCase(), a);
+  const readSlashAliases = (): readonly SlashAliasSpec[] =>
+    Array.isArray(opts.slashAliases)
+      ? opts.slashAliases
+      : (opts.slashAliases as ReadonlySignal<readonly SlashAliasSpec[]>).value;
+  const peekSlashAliases = (): readonly SlashAliasSpec[] =>
+    Array.isArray(opts.slashAliases)
+      ? opts.slashAliases
+      : (opts.slashAliases as ReadonlySignal<readonly SlashAliasSpec[]>).peek();
+  const findSlashAlias = (name: string): SlashAliasSpec | undefined => {
+    const key = name.toLowerCase();
+    for (const a of peekSlashAliases()) {
+      if (a.slash.toLowerCase() !== key) continue;
+      if (a.requiresPlugin && opts.isPluginDisabled?.(a.requiresPlugin)) continue;
+      return a;
+    }
+    return undefined;
+  };
+  const peekComposer = (): WorkbenchComposerContribution | null =>
+    opts.composer ? opts.composer.peek() : null;
+  const isCommandsOnlyMode = (): boolean => opts.composer !== undefined && opts.composer.peek() === null;
+  const attachmentsAllowed = (): boolean => {
+    const comp = peekComposer();
+    return comp !== null && comp.supportsAttachments !== false;
+  };
+  const effectiveAttachmentSources = opts.attachmentSources
+    ? computed<readonly OmniboxAttachmentSource[]>(() => {
+        const comp = opts.composer ? opts.composer.value : undefined;
+        if (opts.composer !== undefined && (!comp || comp.supportsAttachments === false)) return [];
+        return opts.attachmentSources!.value;
+      })
+    : undefined;
 
   const syncMetaVisibility = (): void => {
     let allHidden = true;
@@ -1433,6 +1897,9 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     readonly mime: string;
     readonly size: number;
     readonly blobId?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly thumbUrl?: string;
     readonly localId?: string;
     readonly file?: File;
     readonly error?: string;
@@ -1462,6 +1929,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
   interface PendingSend {
     readonly target: WorkbenchOmniboxTarget;
+    readonly taskReplyCommandId?: string;
     rawValue: string;
   }
 
@@ -1705,7 +2173,19 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       const ac = new AbortController();
       node.previewAc = ac;
       void Promise.resolve()
-        .then(() => acquire({ blobId: view.blobId!, name: view.name, mime: view.mime }, ac.signal))
+        .then(() => acquire(
+          {
+            blobId: view.blobId!,
+            name: view.name,
+            mime: view.mime,
+            size: view.size,
+            ...(view.width !== undefined ? { width: view.width } : {}),
+            ...(view.height !== undefined ? { height: view.height } : {}),
+            ...(view.thumbUrl !== undefined ? { thumbUrl: view.thumbUrl } : {}),
+          },
+          ac.signal,
+          { thumbWidth: RECENT_PREVIEW_THUMB_WIDTH, visible: true },
+        ))
         .then((lease) => {
           if (!lease) return;
           if (ac.signal.aborted || opts.signal.aborted || node.previewAc !== ac) {
@@ -1803,7 +2283,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         mime: p.mime,
         size: p.size,
         localId: p.localId,
-        ...(p.recent ? { blobId: p.recent.blobId } : {}),
+        ...(p.recent ? {
+          blobId: p.recent.blobId,
+          ...(p.recent.width !== undefined ? { width: p.recent.width } : {}),
+          ...(p.recent.height !== undefined ? { height: p.recent.height } : {}),
+          ...(p.recent.thumbUrl !== undefined ? { thumbUrl: p.recent.thumbUrl } : {}),
+        } : {}),
         ...(p.file ? { file: p.file } : {}),
         ...(p.error ? { error: p.error } : {}),
         ...(p.errorCode ? { errorCode: p.errorCode } : {}),
@@ -2021,7 +2506,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           renderAttachments();
           if (!hadPendingSend) setHint(`Couldn't attach ${entry.name}: ${msg}`);
         } else {
-          toast({ title: `Couldn't attach ${entry.name}`, message: msg, tone: 'danger', durationMs: 4000, document: doc });
+          toast({ title: `Couldn't attach ${entry.name}`, description: msg, tone: 'danger', durationMs: 4000, document: doc });
         }
       });
   };
@@ -2088,7 +2573,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (warnings.length > 0) {
       toast({
         title: warnings.length === 1 ? warnings[0]! : `${warnings.length} files skipped`,
-        ...(warnings.length > 1 ? { message: warnings.join(' ') } : {}),
+        ...(warnings.length > 1 ? { description: warnings.join(' ') } : {}),
         tone: 'warn',
         durationMs: 4000,
         document: doc,
@@ -2157,8 +2642,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       .catch((err: unknown) => {
         opts.signal.removeEventListener('abort', onRootAbort);
         if (entry.ac === ac) entry.ac = null;
-        if (entry.cancelled || ac.signal.aborted || opts.signal.aborted || isAbortError(err)) return;
+        if (entry.cancelled || ac.signal.aborted || opts.signal.aborted) return;
         removePendingEntry(entry);
+        if (isAbortError(err)) {
+          cancelPendingSend(originKey);
+          if (originKey === activeKey) renderAttachments();
+          return;
+        }
         const status = err instanceof AttachmentSourceError
           ? err.status
           : (typeof (err as { status?: unknown } | null)?.status === 'number'
@@ -2225,10 +2715,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const inp = box.inputElement;
     const text = currentProseText();
     const transient = isTransientCommand(box.value);
+    if (text.length === 0 && attachments.length === 0) {
+      if (!transient) savedSel = [0, 0];
+      opts.drafts.clear(activeKey);
+      return;
+    }
     const selStart = transient ? savedSel[0] : (inp?.selectionStart ?? text.length);
     const selEnd = transient ? savedSel[1] : (inp?.selectionEnd ?? selStart);
     savedSel = [selStart, selEnd];
-    if ((text.length === 0 && attachments.length === 0) || isUntouchedPrefill(text)) {
+    if (isUntouchedPrefill(text)) {
       opts.drafts.clear(activeKey);
       return;
     }
@@ -2249,10 +2744,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       preSlashText = null;
       attachments = [...d.attachments];
       savedSel = [d.selectionStart, d.selectionEnd];
-      box.value = d.text;
+      const valueChanged = box.value !== d.text;
+      if (valueChanged || !box.isConnected) box.value = d.text;
       const inp = box.inputElement;
       if (inp) {
-        inp.setSelectionRange(d.selectionStart, d.selectionEnd);
+        if (valueChanged || d.text.length > 0 || d.selectionStart !== 0 || d.selectionEnd !== 0) {
+          inp.setSelectionRange(d.selectionStart, d.selectionEnd);
+        }
         pendingDraftSel = doc.activeElement === inp ? null : [d.selectionStart, d.selectionEnd];
       }
       wrap.dataset['commandMode'] = 'false';
@@ -2283,11 +2781,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     { value: 'system', desc: 'Follow OS color scheme' },
   ];
 
-  const FOCUS_STEP_CHOICES: readonly { readonly target: string; readonly desc: string }[] = [
-    { target: 'chat', desc: 'Focus Omni-Chat stream' },
-    { target: 'quota', desc: 'Focus Quota & Models view' },
-    { target: 'guardrails', desc: 'Focus Shared-Slot Guardrails' },
-    { target: 'agents', desc: 'Focus Agents roster' },
+  const DEFAULT_FOCUS_STEP_CHOICES: readonly FocusStepChoice[] = [
     { target: 'settings', desc: 'Focus Settings view' },
     { target: 'omnibox', desc: 'Focus Omnibox input' },
   ];
@@ -2327,7 +2821,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       }
       if (trigger === '/' && hasSpace && head === 'focus') {
         const aq = arg.toLowerCase();
-        for (const ch of FOCUS_STEP_CHOICES) {
+        const choices = opts.focusChoices ? opts.focusChoices.peek() : DEFAULT_FOCUS_STEP_CHOICES;
+        for (const ch of choices) {
           if (aq && !ch.target.includes(aq) && !ch.desc.toLowerCase().includes(aq)) continue;
           items.push({
             id: `slash:focus:${ch.target}`,
@@ -2360,7 +2855,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         return items;
       }
       const exactSlashMode = trigger === '/';
-      for (const spec of opts.slashAliases) {
+      for (const spec of untrack(readSlashAliases)) {
         if (spec.requiresPlugin && opts.isPluginDisabled?.(spec.requiresPlugin)) continue;
         if (exactSlashMode && hasSpace && spec.slash !== head) continue;
         const parsed = exactSlashMode && arg && spec.parseArgs ? spec.parseArgs(arg) : undefined;
@@ -2482,21 +2977,69 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     },
   };
 
+  const stripMentionTrigger = (prov: OmniboxProvider): OmniboxProvider | null => {
+    const trigs = prov.triggers;
+    if (!trigs || !trigs.includes('@')) return prov;
+    const kept = trigs.filter((tr) => tr !== '@');
+    return kept.length > 0 ? { ...prov, triggers: kept } : null;
+  };
+
   const syncProviders = (): void => {
     const extra = opts.extraProviders.value;
+    const comp = opts.composer ? opts.composer.value : undefined;
+    const commandsOnly = opts.composer !== undefined && comp === null;
+    // Re-evaluate open popup suggestions when dynamic page slash aliases change.
+    if (!Array.isArray(opts.slashAliases)) {
+      void (opts.slashAliases as ReadonlySignal<readonly SlashAliasSpec[]>).value;
+    }
     const mentions = opts.getMentionCandidates();
-    const swarmOff = Boolean(opts.isPluginDisabled?.('swarm'));
     untrack(() => {
+      if (commandsOnly) {
+        const withoutMentions = extra
+          .map(stripMentionTrigger)
+          .filter((p): p is OmniboxProvider => p !== null);
+        box.providers = [slashProvider, ...dedupeStoreOmniboxProviders(withoutMentions)];
+        return;
+      }
       const hasPluginMentions = extra.some((p) => p.triggers?.includes('@'));
-      const wrappedExtra = hasPluginMentions ? extra.map(wrapMentionProvider) : extra;
-      const swarmDisabled = swarmOff && mentions.length === 0;
-      box.providers = (hasPluginMentions && mentions.length === 0) || swarmDisabled
+      const mentionWrapped = hasPluginMentions ? extra.map(wrapMentionProvider) : extra;
+      const wrappedExtra = dedupeStoreOmniboxProviders(mentionWrapped);
+      box.providers = hasPluginMentions && mentions.length === 0
         ? [slashProvider, ...wrappedExtra]
         : [slashProvider, ...wrappedExtra, mentionProvider];
     });
   };
 
-  const applyTargetUi = (t: WorkbenchOmniboxTarget, nextPrefill: string): void => {
+  let pendingPlaceholder: string | null = null;
+  let placeholderQueued = false;
+  const syncBoxPlaceholder = (nextPh: string, immediate: boolean): void => {
+    if (box.placeholder === nextPh && pendingPlaceholder === null) return;
+    pendingPlaceholder = nextPh;
+    const inp = box.inputElement;
+    if (inp && inp.placeholder !== nextPh) inp.placeholder = nextPh;
+    if (immediate || !doc.defaultView) {
+      pendingPlaceholder = null;
+      if (box.placeholder !== nextPh) box.placeholder = nextPh;
+      return;
+    }
+    if (placeholderQueued) return;
+    placeholderQueued = true;
+    queueMicrotask(() => {
+      placeholderQueued = false;
+      const ph = pendingPlaceholder;
+      pendingPlaceholder = null;
+      if (ph === null || opts.signal.aborted || box.dataset['searchView']) return;
+      if (box.placeholder !== ph) box.placeholder = ph;
+    });
+  };
+
+  const applyTargetUi = (
+    t: WorkbenchOmniboxTarget,
+    nextPrefill: string,
+    comp: WorkbenchComposerContribution | null | undefined,
+    immediate = false,
+  ): void => {
+    const commandsOnly = opts.composer !== undefined && comp === null;
     const key = targetKey(t);
     const changed = key !== activeKey;
     if (changed) {
@@ -2508,24 +3051,57 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     syncingTarget = true;
     try {
       box.target = null;
-      box.placeholder = t.kind === 'thread' ? THREAD_PLACEHOLDER : OMNI_PLACEHOLDER;
+      wrap.dataset['composerMode'] = commandsOnly ? 'commands' : 'compose';
+      if (commandsOnly) {
+        if (box.dataset['bareQuery'] !== 'true') box.dataset['bareQuery'] = 'true';
+        syncBoxPlaceholder(COMMANDS_PLACEHOLDER, immediate);
+        filesEl.hidden = true;
+        attachPickerRef?.close(false);
+        syncMetaVisibility();
+      } else {
+        if (box.dataset['bareQuery'] !== undefined) delete box.dataset['bareQuery'];
+        const rootPh = comp?.placeholder || OMNI_PLACEHOLDER;
+        const detailPh = comp?.detailPlaceholder || THREAD_PLACEHOLDER;
+        const nextPh = t.kind === 'thread' || t.kind === 'task' ? detailPh : rootPh;
+        syncBoxPlaceholder(nextPh, immediate);
+      }
       wrap.dataset['targetKind'] = t.kind;
       wrap.dataset['targetKey'] = key;
+      if (t.kind === 'task') {
+        wrap.dataset['targetTask'] = t.taskId;
+        if (t.threadId) wrap.dataset['targetThread'] = t.threadId;
+        else delete wrap.dataset['targetThread'];
+      } else {
+        delete wrap.dataset['targetTask'];
+        delete wrap.dataset['targetThread'];
+      }
     } finally {
       syncingTarget = false;
     }
     if (changed) loadDraftForKey(key);
-    syncContextPrefill(nextPrefill, changed);
+    if (!commandsOnly) {
+      renderAttachments();
+      syncContextPrefill(nextPrefill, changed);
+    } else if (isUntouchedPrefill()) {
+      activePrefill = '';
+      syncingTarget = true;
+      try {
+        box.value = '';
+      } finally {
+        syncingTarget = false;
+      }
+    }
   };
 
   // Initial synchronous 0-RTT draft restore + contextual prefill.
   loadDraftForKey(activeKey);
-  applyTargetUi(target.peek(), desiredPrefill());
+  applyTargetUi(target.peek(), desiredPrefill(), opts.composer?.peek(), true);
 
   const stopTarget = effect(() => {
     const t = target.value;
     const prefill = opts.contextPrefill?.value ?? '';
-    untrack(() => applyTargetUi(t, prefill));
+    const comp = opts.composer ? opts.composer.value : undefined;
+    untrack(() => applyTargetUi(t, prefill, comp));
   });
   const stopProviders = effect(syncProviders);
   const stopQueue = effect(() => {
@@ -2564,15 +3140,19 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (syncingTarget) return;
     pendingDraftSel = null;
     const val = box.value;
-    if (isTransientCommand(val)) {
-      if (preSlashText === null) preSlashText = opts.drafts.get(activeKey).text || activePrefill;
-      wrap.dataset['commandMode'] = (val.startsWith('>') || val.startsWith('#')) && !box.popupOpen ? 'false' : 'true';
+    if (isTransientCommand(val) || (isCommandsOnlyMode() && val.trim().length > 0)) {
+      if (preSlashText === null) preSlashText = isCommandsOnlyMode() ? '' : (opts.drafts.get(activeKey).text || activePrefill);
+      wrap.dataset['commandMode'] = !isCommandsOnlyMode() && (val.startsWith('>') || val.startsWith('#')) && !box.popupOpen ? 'false' : 'true';
       setHint('');
       return;
     }
     if (val !== activePrefill) activePrefill = '';
     preSlashText = null;
     wrap.dataset['commandMode'] = 'false';
+    if (isCommandsOnlyMode()) {
+      setHint('');
+      return;
+    }
     const queued = pendingSendByKey.get(activeKey);
     if (queued) queued.rawValue = val;
     setHint('');
@@ -2590,7 +3170,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
   const runDirectSlash = async (slash: ParsedSlashCommand): Promise<boolean> => {
     if (!slash.name) return false;
-    const spec = aliasMap.get(slash.name);
+    const spec = findSlashAlias(slash.name);
     if (spec) {
       const args = spec.parseArgs ? spec.parseArgs(slash.arg) : (slash.arg ? null : undefined);
       if (args !== null) {
@@ -2617,7 +3197,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       return res.ok;
     }
     const nlHint = prefersEnterNewline(doc.defaultView) ? 'Enter' : 'Shift+Enter';
-    setHint(`Unknown command ${slash.raw} \u2014 ${nlHint} for newline or leading space to send literally`);
+    setHint(
+      isCommandsOnlyMode()
+        ? `Unknown command ${slash.raw} \u2014 type / to browse commands or ? to jump`
+        : `Unknown command ${slash.raw} \u2014 ${nlHint} for newline or leading space to send literally`,
+    );
     return false;
   };
 
@@ -2674,7 +3258,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       if (ev.key === 'Enter' && (plain || action === 'submit')) {
         const slash = parseSlashCommand(inp.value);
         if (slash !== null) {
-          const spec = aliasMap.get(slash.name);
+          const spec = findSlashAlias(slash.name);
           const hasExactWithArg = Boolean(spec && slash.arg && spec.parseArgs && spec.parseArgs(slash.arg) !== null);
           const hasSelectedOption = box.popupOpen && inp.hasAttribute('aria-activedescendant');
           if ((hasExactWithArg && (action === 'submit' || box.popupOpen)) || (action === 'submit' && !hasSelectedOption)) {
@@ -2693,12 +3277,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }, { capture: true, signal: opts.signal });
 
     const handleFiles = (files: FileList | null): void => {
-      if (!files || files.length === 0) return;
+      if (!files || files.length === 0 || !attachmentsAllowed()) return;
       attachPickerRef?.close(false);
       stageFilesOptimistically(Array.from(files), activeKey);
     };
 
     inp.addEventListener('paste', (ev: ClipboardEvent) => {
+      if (!attachmentsAllowed()) return;
       const files = ev.clipboardData?.files;
       if (files && files.length > 0) {
         ev.preventDefault();
@@ -2707,10 +3292,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }, { signal: opts.signal });
 
     wrap.addEventListener('dragover', (ev: DragEvent) => {
-      if (ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
+      if (attachmentsAllowed() && ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
     }, { signal: opts.signal });
 
     wrap.addEventListener('drop', (ev: DragEvent) => {
+      if (!attachmentsAllowed()) return;
       const files = ev.dataTransfer?.files;
       if (files && files.length > 0) {
         ev.preventDefault();
@@ -2737,7 +3323,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     box,
     sendBtn,
     view: opts.view,
-    sources: opts.attachmentSources,
+    sources: effectiveAttachmentSources,
     client: opts.attachmentClient,
     offline: opts.offline,
     uploadFallback: (file, originKey, sig) => opts.uploadAttachment(file, originKey, sig),
@@ -2778,10 +3364,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   }
 
   const dispatchTargetMessage = (
+    comp: WorkbenchComposerContribution,
     curTarget: WorkbenchOmniboxTarget,
     curKey: string,
     rawValue: string,
     sentAttachments: readonly OmniboxAttachment[],
+    taskReplyCommandId = '',
   ): void => {
     const trimmed = rawValue.trim();
     const body = rawValue.startsWith(' /') ? rawValue.slice(1) : trimmed;
@@ -2798,16 +3386,47 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       });
     };
 
-    const sendDispatch = () => opts.dispatcher.dispatch(
-      'swarm.message.send',
-      {
-        body,
-        mentions: [...mentions],
-        attachments: [...sentAttachments],
-        ...(curTarget.kind === 'thread' ? { replyTo: curTarget.threadId } : {}),
-      },
-      { source: 'omnibox', target: box },
-    );
+    type SendOutcome =
+      | { readonly ok: true; readonly value: unknown }
+      | { readonly ok: false; readonly message: string };
+    const sendDispatch = (): Promise<SendOutcome> => {
+      if (curTarget.kind === 'task') {
+        const replyCmd = taskReplyCommandId.trim();
+        if (replyCmd && opts.dispatcher.resolveCommand(replyCmd, box)) {
+          return opts.dispatcher.dispatch(
+            replyCmd,
+            {
+              taskId: curTarget.taskId,
+              ...(curTarget.threadId ? { threadId: curTarget.threadId } : {}),
+              body,
+              mentions: [...mentions],
+              attachments: [...sentAttachments],
+            },
+            { source: 'omnibox', target: box },
+          );
+        }
+        const enqueue = opts.state.enqueue;
+        if (typeof enqueue === 'function') {
+          return enqueueReplySend(
+            { outbox: opts.state.outbox, enqueue: (tx) => enqueue.call(opts.state, tx) },
+            { target: curTarget, body, mentions, attachments: sentAttachments },
+          ).then((entry) => ({ ok: true, value: { clientOpId: entry.clientOpId, status: entry.status } }));
+        }
+      }
+      const replyTo = curTarget.kind === 'thread'
+        ? curTarget.threadId
+        : (curTarget.kind === 'task' ? (curTarget.threadId ?? '') : '');
+      return opts.dispatcher.dispatch(
+        comp.commandId,
+        {
+          body,
+          mentions: [...mentions],
+          attachments: [...sentAttachments],
+          ...(replyTo ? { replyTo } : {}),
+        },
+        { source: 'omnibox', target: box },
+      );
+    };
     const dispatched = sentAttachments.length > 0 && opts.onPrepareSendAttachments
       ? opts.onPrepareSendAttachments(sentAttachments, curKey).then(sendDispatch)
       : sendDispatch();
@@ -2828,19 +3447,25 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         onDispatchFailure(err instanceof Error ? err.message : String(err));
       });
 
-    if (opts.view.peek() !== 'chat') {
+    if (curTarget.kind !== 'task' && opts.view.peek() !== comp.targetPageId) {
       const queuedNow = opts.offline?.peek() === true;
+      const pageTitle = opts.getPageTitle?.(comp.targetPageId) ?? comp.targetPageId;
       const label = queuedNow
-        ? (curTarget.kind === 'thread' ? 'Queued for Thread' : 'Queued for Chat')
-        : (curTarget.kind === 'thread' ? 'Sent to Thread' : 'Sent to Chat');
+        ? (curTarget.kind === 'thread' ? 'Queued for Thread' : `Queued for ${pageTitle}`)
+        : (curTarget.kind === 'thread' ? 'Sent to Thread' : `Sent to ${pageTitle}`);
       toast({
         title: label,
         tone: 'neutral',
         durationMs: 2500,
-        action: {
-          label: 'View',
-          onAction: () => opts.jumpToChat(curTarget.kind === 'thread' ? curTarget.threadId : undefined),
-        },
+        ...(opts.jumpToTarget
+          ? {
+              action: {
+                label: 'View',
+                onAction: () =>
+                  opts.jumpToTarget!(comp.targetPageId, curTarget.kind === 'thread' ? curTarget.threadId : undefined),
+              },
+            }
+          : {}),
         document: doc,
       });
     }
@@ -2852,15 +3477,24 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       void runDirectSlash(slash);
       return false;
     }
+    const comp = peekComposer();
+    if (!comp) {
+      return false;
+    }
     const curTarget = target.peek();
     const curKey = targetKey(curTarget);
+    const taskReplyCommandId = curTarget.kind === 'task' ? (opts.taskReplyCommandId?.peek() ?? '').trim() : '';
     if (countFailedForKey(curKey) > 0) {
       setHint('Retry or remove failed attachments before sending.');
       return false;
     }
     if (countUploadingForKey(curKey) > 0) {
       attachPicker.close(false);
-      pendingSendByKey.set(curKey, { target: curTarget, rawValue });
+      pendingSendByKey.set(curKey, {
+        target: curTarget,
+        ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
+        rawValue,
+      });
       setHint('');
       syncSendWaitUi();
       return false;
@@ -2885,7 +3519,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     setHint('');
     wrap.dataset['commandMode'] = 'false';
 
-    dispatchTargetMessage(curTarget, curKey, rawValue, sentAttachments);
+    dispatchTargetMessage(comp, curTarget, curKey, rawValue, sentAttachments, taskReplyCommandId);
 
     // Dismiss soft keyboard cleanly after send (no deferred refocus).
     box.inputElement?.blur();
@@ -2918,13 +3552,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       }
       return;
     }
+    const comp = peekComposer();
+    if (!comp) return;
     const draft = opts.drafts.get(key);
     const val = draft.text || queued.rawValue;
     const sentAttachments = [...draft.attachments];
     if (val.trim().length === 0 && sentAttachments.length === 0) return;
     readyOrderByKey.delete(key);
     opts.drafts.clear(key);
-    dispatchTargetMessage(queued.target, key, val, sentAttachments);
+    dispatchTargetMessage(comp, queued.target, key, val, sentAttachments, queued.taskReplyCommandId ?? '');
   };
 
   box.addEventListener('imp-action', (ev: Event) => {
@@ -2982,6 +3618,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       setHint('');
     },
     insertMention(handle) {
+      if (isCommandsOnlyMode()) return;
       const clean = handle.trim().replace(/^@+/, '');
       if (!clean) return;
       const token = `@${clean} `;
@@ -3019,6 +3656,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         loadDraftForKey(activeKey);
       }
     },
+    prefetchAttachmentRecents() {
+      attachPicker.prefetchRecents();
+    },
+    releaseWarmAttachmentPreviews() {
+      attachPicker.releaseWarmPreviews();
+    },
+    resetAttachmentRecents() {
+      attachPicker.resetRecents();
+    },
   };
 }
 
@@ -3026,6 +3672,13 @@ const ATTACHMENT_LIST_LIMIT = 50;
 const ATTACHMENT_SEARCH_DEBOUNCE_MS = 120;
 const DEFAULT_ATTACHMENT_SOURCE_ORDER = 100;
 const RECENT_PREFETCH_THROTTLE_MS = 10_000;
+const RECENT_POINTERDOWN_COALESCE_MS = 250;
+const RECENT_EAGER_PREVIEW_COUNT = 4;
+const RECENT_PREFETCH_THUMB_COUNT = 4;
+const RECENT_PREFETCH_THUMB_SCAN = 6;
+const RECENT_PREFETCH_THUMB_CONCURRENCY = 2;
+const MAX_RECENT_IMAGE_DIM = 8192;
+const CANONICAL_THUMB_URL_RE = /^(?:\/[A-Za-z0-9._-]+)*\/api\/blobs\/([0-9a-f]{64})\?w=(320|640)$/;
 const DOWNSCALE_MAX_EDGE_PX = 2560;
 const TRAY_CHROME_INLINE_PX = 18;
 
@@ -3190,6 +3843,69 @@ function sanitizeRecentDisplayName(raw: string): string {
   return clean || 'attachment';
 }
 
+function parseCanonicalThumbUrl(raw: unknown, blobId: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || trimmed.startsWith('//')) return undefined;
+  const m = CANONICAL_THUMB_URL_RE.exec(trimmed);
+  if (!m || m[1] !== blobId) return undefined;
+  const pathPart = trimmed.slice(0, trimmed.indexOf('?'));
+  if (pathPart.split('/').some((seg) => seg === '.' || seg === '..')) return undefined;
+  return trimmed;
+}
+
+function sameRecentAttachmentList(
+  a: readonly OmniboxRecentAttachment[],
+  b: readonly OmniboxRecentAttachment[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (
+      x.blobId !== y.blobId
+      || x.name !== y.name
+      || x.mime !== y.mime
+      || x.size !== y.size
+      || x.createdMs !== y.createdMs
+      || x.cached !== y.cached
+      || x.width !== y.width
+      || x.height !== y.height
+      || x.thumbUrl !== y.thumbUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Minimal network/visibility shape inspected by `canPrefetchRecentAttachments`. */
+export interface PrefetchNetworkEnv {
+  readonly online?: boolean;
+  readonly hidden?: boolean;
+  readonly navigator?: {
+    readonly onLine?: boolean;
+    readonly connection?: {
+      readonly saveData?: boolean;
+      readonly effectiveType?: string;
+      readonly type?: string;
+    } | null;
+  } | null | undefined;
+}
+
+/** Returns `true` when speculative attach-tray prefetch is allowed (online, visible, non-saveData, non-2g). */
+export function canPrefetchRecentAttachments(env: PrefetchNetworkEnv = {}): boolean {
+  if (env.online === false || env.hidden === true) return false;
+  const nav = env.navigator;
+  if (nav?.onLine === false) return false;
+  const conn = nav?.connection;
+  if (conn) {
+    if (conn.saveData === true || conn.type === 'none') return false;
+    if (conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g') return false;
+  }
+  return true;
+}
+
 /** Parses and validates a server or cached recent-attachment record, rejecting unsafe IDs/secrets. */
 export function parseRecentAttachment(raw: unknown): OmniboxRecentAttachment | null {
   if (!isPlainRecord(raw)) return null;
@@ -3216,6 +3932,21 @@ export function parseRecentAttachment(raw: unknown): OmniboxRecentAttachment | n
     : (typeof raw['created_ms'] === 'number' ? raw['created_ms'] : 0);
   const createdMs = Number.isFinite(rawCreated) && rawCreated >= 0 ? Math.floor(rawCreated) : 0;
   const cached = typeof raw['cached'] === 'boolean' ? raw['cached'] : undefined;
+  let width: number | undefined;
+  let height: number | undefined;
+  let thumbUrl: string | undefined;
+  if (SAFE_INLINE_IMAGE_MIMES.has(mime)) {
+    const rw = raw['width'];
+    const rh = raw['height'];
+    if (
+      typeof rw === 'number' && Number.isSafeInteger(rw) && rw >= 1 && rw <= MAX_RECENT_IMAGE_DIM
+      && typeof rh === 'number' && Number.isSafeInteger(rh) && rh >= 1 && rh <= MAX_RECENT_IMAGE_DIM
+    ) {
+      width = rw;
+      height = rh;
+    }
+    thumbUrl = parseCanonicalThumbUrl(raw['thumbUrl'] ?? raw['thumb_url'], rawId);
+  }
   return Object.freeze({
     blobId: rawId,
     name,
@@ -3223,6 +3954,8 @@ export function parseRecentAttachment(raw: unknown): OmniboxRecentAttachment | n
     size: Math.floor(rawSize),
     createdMs,
     ...(cached !== undefined ? { cached } : {}),
+    ...(width !== undefined && height !== undefined ? { width, height } : {}),
+    ...(thumbUrl !== undefined ? { thumbUrl } : {}),
   });
 }
 
@@ -3247,10 +3980,16 @@ export function mergeRecentAttachments(
     const cached = prev.cached === true || item.cached === true
       ? true
       : (prev.cached === false || item.cached === false ? false : undefined);
+    const isPrevImg = SAFE_INLINE_IMAGE_MIMES.has(prev.mime);
+    const width = isPrevImg ? (prev.width ?? item.width) : undefined;
+    const height = isPrevImg ? (prev.height ?? item.height) : undefined;
+    const thumbUrl = isPrevImg ? (prev.thumbUrl ?? item.thumbUrl) : undefined;
     byId.set(item.blobId, Object.freeze({
       ...prev,
       createdMs,
       ...(cached !== undefined ? { cached } : {}),
+      ...(width !== undefined && height !== undefined ? { width, height } : {}),
+      ...(thumbUrl !== undefined ? { thumbUrl } : {}),
     }));
   };
   for (const it of primary) consider(it);
@@ -3793,6 +4532,9 @@ interface AttachmentPickerHandle {
   syncSelected(): void;
   noteRecent(att: OmniboxAttachment, cached?: boolean): void;
   pruneRecent(blobId: string): void;
+  prefetchRecents(): void;
+  releaseWarmPreviews(): void;
+  resetRecents(): void;
 }
 
 interface RecentTileNode {
@@ -3806,8 +4548,12 @@ interface RecentTileNode {
   item: OmniboxRecentAttachment;
   mediaEl: HTMLImageElement | HTMLVideoElement | null;
   previewAc: AbortController | null;
+  previewLease: AttachmentPreviewLease | null;
+  previewKind: 'image' | 'video' | null;
   releasePreview: (() => void) | null;
   previewState: 'idle' | 'loading' | 'ready' | 'failed';
+  previewPrefetch: boolean;
+  previewToken: number;
   observed: boolean;
 }
 
@@ -3820,10 +4566,22 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       syncSelected: () => {},
       noteRecent: () => {},
       pruneRecent: () => {},
+      prefetchRecents: () => {},
+      releaseWarmPreviews: () => {},
+      resetRecents: () => {},
     };
   }
   const sourcesSig = opts.sources;
   const isOfflineNow = (): boolean => opts.offline?.peek() === true;
+  const canPrefetchNow = (): boolean => {
+    if (isOfflineNow()) return false;
+    if (opts.client?.canPrefetch) return opts.client.canPrefetch();
+    return canPrefetchRecentAttachments({
+      online: true,
+      hidden: doc.hidden === true,
+      navigator: (doc.defaultView?.navigator ?? null) as PrefetchNetworkEnv['navigator'],
+    });
+  };
   const isSourceOfflineDisabled = (src: OmniboxAttachmentSource, off: boolean): boolean =>
     off && !sourceSupportsUpload(src);
   const actions = sendBtn.parentElement ?? bar;
@@ -4056,12 +4814,21 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   let recentRefreshAc: AbortController | null = null;
   let recentInflight: Promise<void> | null = null;
   let lastRecentFetchMs = 0;
+  let lastPointerDownFetchMs = 0;
   let lastRecentFetchOffline = false;
+  let recentsMutatedLocally = false;
   const tileNodes = new Map<string, RecentTileNode>();
+  const warmPreviewLru = new Set<string>();
   const sourceUploadLimiter = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+  const prefetchThumbLimiter = createConcurrencyLimiter(RECENT_PREFETCH_THUMB_CONCURRENCY);
   const pickerOpenSig = signal(false);
 
+  const isTilePreviewStale = (node: RecentTileNode): boolean =>
+    node.previewLease?.revoked === true || !node.mediaEl || !node.mediaEl.getAttribute('src');
+
   const releaseTilePreview = (node: RecentTileNode): void => {
+    node.previewToken += 1;
+    warmPreviewLru.delete(node.blobId);
     node.previewAc?.abort();
     node.previewAc = null;
     if (node.mediaEl) {
@@ -4074,50 +4841,194 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       node.releasePreview = null;
       rel();
     }
+    node.previewLease = null;
+    node.previewKind = null;
+    node.previewPrefetch = false;
     node.previewState = 'idle';
     node.playBadge.hidden = true;
     delete node.el.dataset['hasMedia'];
   };
 
-  const releaseAllTilePreviews = (): void => {
-    for (const node of tileNodes.values()) {
-      if (node.observed) {
-        tileObserver?.unobserve(node.el);
-        node.observed = false;
-      }
-      releaseTilePreview(node);
+  const trimWarmPreviews = (): void => {
+    while (warmPreviewLru.size > MAX_WARM_RECENT_PREVIEWS) {
+      const oldest = warmPreviewLru.values().next().value;
+      if (oldest === undefined) break;
+      warmPreviewLru.delete(oldest);
+      const node = tileNodes.get(oldest);
+      if (node) releaseTilePreview(node);
     }
   };
 
-  const loadTilePreview = (node: RecentTileNode): void => {
-    if (!isOpen || activeView !== 'tray' || rootSignal.aborted) return;
-    if (node.previewState !== 'idle') return;
+  const touchWarmPreview = (blobId: string): void => {
+    warmPreviewLru.delete(blobId);
+    warmPreviewLru.add(blobId);
+    if (!isOpen || activeView !== 'tray') trimWarmPreviews();
+  };
+
+  const unobserveTile = (node: RecentTileNode): void => {
+    if (!node.observed) return;
+    tileObserver?.unobserve(node.el);
+    node.observed = false;
+  };
+
+  const removeTileNode = (node: RecentTileNode): void => {
+    unobserveTile(node);
+    releaseTilePreview(node);
+    node.el.remove();
+    tileNodes.delete(node.blobId);
+  };
+
+  const releaseAllTilePreviews = (): void => {
+    for (const node of tileNodes.values()) {
+      unobserveTile(node);
+      releaseTilePreview(node);
+    }
+    warmPreviewLru.clear();
+  };
+
+  /** Keeps bounded decoded image thumbnails warm across tray close/subview switches; drops videos & stale loads. */
+  const pauseTilePreviews = (): void => {
+    for (const node of tileNodes.values()) {
+      unobserveTile(node);
+      if (node.previewState === 'loading') {
+        if (!node.previewPrefetch) releaseTilePreview(node);
+        continue;
+      }
+      if (node.previewState === 'ready') {
+        if (node.previewKind !== 'image' || isTilePreviewStale(node)) {
+          releaseTilePreview(node);
+        } else {
+          node.previewLease?.setVisible?.(false);
+        }
+      }
+    }
+    trimWarmPreviews();
+  };
+
+  const releaseWarmPreviews = (): void => {
+    if (!isOpen || activeView !== 'tray') {
+      releaseAllTilePreviews();
+      return;
+    }
+    const rootRect = recentsEl.getBoundingClientRect();
+    for (const node of tileNodes.values()) {
+      if (node.previewState === 'loading' && node.previewPrefetch) {
+        releaseTilePreview(node);
+      } else if (node.previewState === 'ready') {
+        if (isTilePreviewStale(node)) {
+          releaseTilePreview(node);
+          continue;
+        }
+        const r = node.el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.right <= rootRect.left || r.left >= rootRect.right) {
+          releaseTilePreview(node);
+          if (tileObserver && !node.observed && (!isOfflineNow() || node.item.cached === true)) {
+            node.observed = true;
+            tileObserver.observe(node.el);
+          }
+        }
+      }
+    }
+  };
+
+  const loadTilePreview = (node: RecentTileNode, prefetch = false): void => {
+    if (rootSignal.aborted) return;
+    const trayOpen = isOpen && activeView === 'tray';
+    if (!prefetch && !trayOpen) return;
+    if (prefetch && (attachBtn.hidden || !canPrefetchNow())) return;
     const kind = classifyAttachmentPreviewKind(node.item.mime);
     const acquire = opts.client?.acquirePreview;
     if (!kind || !acquire) return;
+    if (prefetch && kind !== 'image') return;
+    if (node.previewState === 'ready') {
+      if (isTilePreviewStale(node)) {
+        releaseTilePreview(node);
+      } else {
+        if (!prefetch) {
+          node.previewLease?.setVisible?.(true);
+          if (node.previewKind === 'image') touchWarmPreview(node.blobId);
+        }
+        return;
+      }
+    }
+    if (node.previewState === 'loading') {
+      if (!prefetch && node.previewPrefetch) node.previewPrefetch = false;
+      return;
+    }
+    if (node.previewState !== 'idle') return;
     if (isOfflineNow() && node.item.cached !== true) return;
     node.previewState = 'loading';
+    node.previewPrefetch = prefetch;
+    const token = ++node.previewToken;
     const ac = new AbortController();
     node.previewAc = ac;
+    const item = node.item;
+    const previewItem: AttachmentPreviewItem = {
+      blobId: item.blobId,
+      name: item.name,
+      mime: item.mime,
+      size: item.size,
+      ...(item.width !== undefined ? { width: item.width } : {}),
+      ...(item.height !== undefined ? { height: item.height } : {}),
+      ...(item.thumbUrl !== undefined ? { thumbUrl: item.thumbUrl } : {}),
+    };
+    const previewOpts: AttachmentPreviewOptions = {
+      thumbWidth: RECENT_PREVIEW_THUMB_WIDTH,
+      visible: !prefetch,
+      prefetch,
+      onRevoke: () => {
+        if (node.previewToken !== token) return;
+        releaseTilePreview(node);
+      },
+    };
+    const startAcquire = (): Promise<AttachmentPreviewLease | null> => {
+      if (!prefetch) return acquire(previewItem, ac.signal, previewOpts);
+      return prefetchThumbLimiter.run(() => {
+        if (
+          ac.signal.aborted
+          || rootSignal.aborted
+          || node.previewToken !== token
+          || (!(isOpen && activeView === 'tray') && (attachBtn.hidden || !canPrefetchNow()))
+        ) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        return acquire(previewItem, ac.signal, previewOpts);
+      }, ac.signal);
+    };
     void Promise.resolve()
-      .then(() => acquire({ blobId: node.item.blobId, name: node.item.name, mime: node.item.mime }, ac.signal))
+      .then(startAcquire)
       .then((lease) => {
-        if (ac.signal.aborted || rootSignal.aborted || node.previewAc !== ac || !isOpen || activeView !== 'tray') {
+        const nowOpen = isOpen && activeView === 'tray';
+        const allowWarm = node.previewPrefetch && !attachBtn.hidden && lease?.kind === 'image';
+        if (
+          ac.signal.aborted
+          || rootSignal.aborted
+          || node.previewToken !== token
+          || node.previewAc !== ac
+          || tileNodes.get(node.blobId) !== node
+          || (!nowOpen && !allowWarm)
+          || lease?.revoked === true
+        ) {
           lease?.release();
-          if (node.previewAc === ac) {
+          if (node.previewAc === ac && node.previewToken === token) {
             node.previewAc = null;
+            node.previewPrefetch = false;
             node.previewState = 'idle';
           }
           return;
         }
         node.previewAc = null;
+        node.previewPrefetch = false;
         if (!lease || !isSafeBlobPreviewUrl(lease.url, doc)) {
           lease?.release();
           node.previewState = 'failed';
           return;
         }
+        node.previewLease = lease;
+        node.previewKind = lease.kind;
         node.releasePreview = () => lease.release();
         node.previewState = 'ready';
+        lease.setVisible?.(nowOpen);
         const media = createPreviewMediaEl(
           doc,
           lease.kind,
@@ -4137,10 +5048,17 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         );
         node.mediaEl = media;
         node.el.insertBefore(media, node.playBadge);
+        if (lease.kind === 'image') touchWarmPreview(node.blobId);
       })
       .catch((err: unknown) => {
-        if (ac.signal.aborted || rootSignal.aborted || node.previewAc !== ac) return;
+        if (ac.signal.aborted || rootSignal.aborted || node.previewToken !== token || node.previewAc !== ac) return;
+        const wasPrefetch = node.previewPrefetch;
         node.previewAc = null;
+        node.previewPrefetch = false;
+        if (wasPrefetch && isAbortError(err)) {
+          node.previewState = 'idle';
+          return;
+        }
         node.previewState = 'failed';
         const status = typeof (err as { status?: unknown } | null)?.status === 'number'
           ? (err as { status: number }).status
@@ -4181,12 +5099,13 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         + (parseFloat(cs.borderInlineEndWidth) || 0)
       : TRAY_CHROME_INLINE_PX;
     const inner = Math.max(180, Math.floor(Math.min(barW, safeW) - Math.max(TRAY_CHROME_INLINE_PX, chrome)));
-    pickerEl.style.setProperty('--imp-attach-tray-max', `${inner}px`);
+    const next = `${inner}px`;
+    if (pickerEl.style.getPropertyValue('--imp-attach-tray-max') !== next) {
+      pickerEl.style.setProperty('--imp-attach-tray-max', next);
+    }
   };
 
-  const syncFloat = (): void => {
-    syncTrayMaxWidth();
-    floatUpdate?.();
+  const syncFloatOrigin = (): void => {
     if (!isOpen) return;
     const pw = pickerEl.offsetWidth;
     const ph = pickerEl.offsetHeight;
@@ -4195,8 +5114,17 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       const br = attachBtn.getBoundingClientRect();
       const ox = Math.max(0, Math.min(pw, br.left + br.width * 0.5 - px));
       const oy = pickerEl.dataset['side'] === 'bottom' ? 0 : ph;
-      pickerEl.style.setProperty('--imp-attach-origin', `${Math.round(ox)}px ${Math.round(oy)}px`);
+      const next = `${Math.round(ox)}px ${Math.round(oy)}px`;
+      if (pickerEl.style.getPropertyValue('--imp-attach-origin') !== next) {
+        pickerEl.style.setProperty('--imp-attach-origin', next);
+      }
     }
+  };
+
+  const syncFloat = (): void => {
+    syncTrayMaxWidth();
+    floatUpdate?.();
+    syncFloatOrigin();
   };
 
   const getRows = (): HTMLButtonElement[] =>
@@ -4271,7 +5199,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
 
   const finalizeClose = (): void => {
     if (isOpen) return;
-    releaseAllTilePreviews();
+    pauseTilePreviews();
     clearError();
     listEl.replaceChildren();
     floatAc?.abort();
@@ -4310,14 +5238,15 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   };
 
   const ensureOpenShell = (): void => {
-    syncTrayMaxWidth();
     if (!isOpen) {
       isOpen = true;
       pickerEl.hidden = false;
       showPopoverSafe(pickerEl);
       attachBtn.setAttribute('aria-expanded', 'true');
+      syncTrayMaxWidth();
       floatAc?.abort();
       floatAc = new AbortController();
+      // attachFloating runs an initial synchronous update(), so only compute transform-origin after it.
       floatUpdate = attachFloating(bar, pickerEl, {
         placement: 'top-end',
         offset: 8,
@@ -4325,7 +5254,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
         shift: true,
         signal: floatAc.signal,
       }).update;
-      syncFloat();
+      syncFloatOrigin();
       pickerOpenSig.value = true;
       return;
     }
@@ -4430,8 +5359,12 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       item,
       mediaEl: null,
       previewAc: null,
+      previewLease: null,
+      previewKind: null,
       releasePreview: null,
       previewState: 'idle',
+      previewPrefetch: false,
+      previewToken: 0,
       observed: false,
     };
 
@@ -4481,20 +5414,55 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     for (const b of btns) b.tabIndex = b === focused ? 0 : -1;
   };
 
-  const renderRecentTiles = (schedulePreviews: boolean): void => {
+  const scheduleTilePreviews = (): void => {
+    if (!isOpen || activeView !== 'tray' || rootSignal.aborted) return;
+    const off = isOfflineNow();
+    const readyImages: string[] = [];
+    for (let i = 0; i < recentItems.length; i++) {
+      const item = recentItems[i]!;
+      const node = tileNodes.get(item.blobId);
+      if (!node) continue;
+      const kind = classifyAttachmentPreviewKind(item.mime);
+      if (!kind) continue;
+      if (node.previewState === 'ready') {
+        if (isTilePreviewStale(node)) {
+          releaseTilePreview(node);
+        } else {
+          node.previewLease?.setVisible?.(true);
+          if (node.previewKind === 'image') readyImages.push(node.blobId);
+          continue;
+        }
+      }
+      if (node.previewState === 'loading') {
+        if (node.previewPrefetch) node.previewPrefetch = false;
+        continue;
+      }
+      if (node.previewState === 'idle' && (!off || item.cached === true)) {
+        if (i < RECENT_EAGER_PREVIEW_COUNT && kind === 'image') {
+          unobserveTile(node);
+          loadTilePreview(node, false);
+        } else if (tileObserver) {
+          if (!node.observed) {
+            node.observed = true;
+            tileObserver.observe(node.el);
+          }
+        } else {
+          loadTilePreview(node, false);
+        }
+      }
+    }
+    // Promote ready images from oldest to newest so leading tiles stay MRU on close.
+    for (let i = readyImages.length - 1; i >= 0; i--) {
+      touchWarmPreview(readyImages[i]!);
+    }
+  };
+
+  const renderRecentTiles = (schedulePreviews: boolean, reposition = true): void => {
     const selected = opts.getSelectedBlobIds();
     const off = isOfflineNow();
     const keep = new Set(recentItems.map((it) => it.blobId));
     for (const [id, node] of Array.from(tileNodes.entries())) {
-      if (!keep.has(id)) {
-        if (node.observed) {
-          tileObserver?.unobserve(node.el);
-          node.observed = false;
-        }
-        releaseTilePreview(node);
-        node.el.remove();
-        tileNodes.delete(id);
-      }
+      if (!keep.has(id)) removeTileNode(node);
     }
 
     for (let i = 0; i < recentItems.length; i++) {
@@ -4506,8 +5474,6 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       }
       const prevMime = node.item.mime;
       node.item = item;
-      const stagger = Math.min(i, 4);
-      node.el.style.setProperty('--imp-tile-idx', String(stagger));
       const iconName = resolveAttachmentIcon(item.mime, item.name);
       if (node.icon.name !== iconName) node.icon.name = iconName;
       const ext = extractShortExtension(item.name).toUpperCase();
@@ -4521,18 +5487,9 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
 
       const cur = recentsEl.children[i] ?? null;
       if (cur !== node.el) recentsEl.insertBefore(node.el, cur);
-
-      if (schedulePreviews && kind && node.previewState === 'idle' && (!off || item.cached === true)) {
-        if (tileObserver) {
-          if (!node.observed) {
-            node.observed = true;
-            tileObserver.observe(node.el);
-          }
-        } else {
-          loadTilePreview(node);
-        }
-      }
     }
+
+    if (schedulePreviews) scheduleTilePreviews();
 
     const hasRecents = recentItems.length > 0;
     recentsEl.hidden = !hasRecents;
@@ -4540,8 +5497,33 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     if (activeView === 'tray') {
       pickerEl.dataset['hasRecents'] = hasRecents ? 'true' : 'false';
       syncTrayTabStops();
-      if (isOpen) syncFloat();
+      if (isOpen && reposition) syncFloat();
     }
+  };
+
+  const warmLeadingThumbnails = (): void => {
+    if (rootSignal.aborted || isOpen || attachBtn.hidden || recentItems.length === 0 || !canPrefetchNow()) return;
+    renderRecentTiles(false, false);
+    let warmed = 0;
+    const scan = Math.min(recentItems.length, RECENT_PREFETCH_THUMB_SCAN);
+    for (let i = 0; i < scan && warmed < RECENT_PREFETCH_THUMB_COUNT; i++) {
+      const item = recentItems[i]!;
+      if (classifyAttachmentPreviewKind(item.mime) !== 'image') continue;
+      const node = tileNodes.get(item.blobId);
+      if (!node) continue;
+      warmed += 1;
+      loadTilePreview(node, true);
+    }
+  };
+
+  const hydrateFromPeek = (): boolean => {
+    if (rootSignal.aborted || recentsMutatedLocally || recentItems.length > 0) return false;
+    const peekFn = opts.client?.peekCachedRecents;
+    if (!peekFn) return false;
+    const peeked = peekFn();
+    if (!peeked || peeked.length === 0) return false;
+    recentItems = mergeRecentAttachments(peeked, [], MAX_RECENT_ATTACHMENTS);
+    return recentItems.length > 0;
   };
 
   const syncSelected = (): void => {
@@ -4567,6 +5549,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     recentRefreshAc?.abort();
     recentRefreshAc = null;
     recentInflight = null;
+    recentsMutatedLocally = true;
     recentItems = mergeRecentAttachments([parsed], recentItems, MAX_RECENT_ATTACHMENTS);
     if (isOpen && activeView === 'tray') renderRecentTiles(true);
     void Promise.resolve().then(() => opts.client?.recordRecent?.(att, nowMs)).catch(() => undefined);
@@ -4578,15 +5561,45 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     recentRefreshAc?.abort();
     recentRefreshAc = null;
     recentInflight = null;
+    recentsMutatedLocally = true;
     const next = recentItems.filter((it) => it.blobId !== blobId);
+    const staleNode = tileNodes.get(blobId);
     if (next.length !== recentItems.length) {
       recentItems = Object.freeze(next);
       if (isOpen && activeView === 'tray') renderRecentTiles(true);
+      else if (staleNode) removeTileNode(staleNode);
+    } else if (staleNode) {
+      removeTileNode(staleNode);
     }
     void Promise.resolve().then(() => opts.client?.pruneRecent?.(blobId)).catch(() => undefined);
   };
 
-  const refreshRecents = (minIntervalMs: number): void => {
+  const resetRecents = (): void => {
+    recentRefreshSeq += 1;
+    recentRefreshAc?.abort();
+    recentRefreshAc = null;
+    recentInflight = null;
+    lastRecentFetchMs = 0;
+    lastPointerDownFetchMs = 0;
+    lastRecentFetchOffline = false;
+    recentsMutatedLocally = false;
+    recentItems = Object.freeze([]);
+    releaseAllTilePreviews();
+    for (const node of tileNodes.values()) node.el.remove();
+    tileNodes.clear();
+    recentsEl.hidden = true;
+    dividerEl.hidden = true;
+    if (activeView === 'tray') {
+      pickerEl.dataset['hasRecents'] = 'false';
+      syncTrayTabStops();
+      if (isOpen) syncFloat();
+    }
+  };
+
+  const refreshRecents = (
+    minIntervalMs: number,
+    rOpts?: { readonly prefetch?: boolean; readonly warmThumbs?: boolean },
+  ): void => {
     if (rootSignal.aborted) return;
     const off = isOfflineNow();
     const listFn = opts.client?.listRecents;
@@ -4601,6 +5614,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       && lastRecentFetchOffline === off
       && nowMs - lastRecentFetchMs < minIntervalMs
     ) {
+      if (rOpts?.warmThumbs) warmLeadingThumbnails();
       return;
     }
     recentRefreshAc?.abort();
@@ -4608,17 +5622,32 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     recentRefreshAc = ac;
     const seq = ++recentRefreshSeq;
     lastRecentFetchOffline = off;
+    const isPrefetch = rOpts?.prefetch === true;
+    const warmThumbs = rOpts?.warmThumbs === true;
     const task = Promise.resolve()
       .then(() => {
         if (off && cachedFn) return cachedFn();
-        if (listFn) return listFn({ limit: MAX_RECENT_ATTACHMENTS, signal: ac.signal });
+        if (listFn) {
+          return listFn({
+            limit: MAX_RECENT_ATTACHMENTS,
+            signal: ac.signal,
+            ...(isPrefetch ? { prefetch: true } : {}),
+          });
+        }
         return cachedFn!();
       })
       .then((items) => {
         if (rootSignal.aborted || ac.signal.aborted || seq !== recentRefreshSeq) return;
         lastRecentFetchMs = Date.now();
-        recentItems = mergeRecentAttachments(items, [], MAX_RECENT_ATTACHMENTS);
-        if (isOpen && activeView === 'tray') renderRecentTiles(true);
+        recentsMutatedLocally = false;
+        const next = mergeRecentAttachments(items, [], MAX_RECENT_ATTACHMENTS);
+        const changed = !sameRecentAttachmentList(recentItems, next);
+        recentItems = next;
+        if (isOpen && activeView === 'tray') {
+          if (changed) renderRecentTiles(true);
+        } else if (warmThumbs) {
+          warmLeadingThumbnails();
+        }
       })
       .catch(() => {
         // Keep last-known cached recents on transient refresh errors.
@@ -4630,7 +5659,15 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     recentInflight = task;
   };
 
-  // Zero-network mount hydration from per-(instance, principal, store) OfflineCache.
+  const prefetchRecents = (): void => {
+    if (rootSignal.aborted || attachBtn.hidden || !canPrefetchNow()) return;
+    hydrateFromPeek();
+    warmLeadingThumbnails();
+    refreshRecents(RECENT_PREFETCH_THROTTLE_MS, { prefetch: true, warmThumbs: true });
+  };
+
+  // Frame-0 synchronous L1 hydration, backed by zero-network IDB hydration on cold L1 miss.
+  hydrateFromPeek();
   if (opts.client?.loadCachedRecents) {
     const hydrateSeq = recentRefreshSeq;
     void Promise.resolve()
@@ -4638,7 +5675,9 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       .then((items) => {
         if (rootSignal.aborted || recentRefreshSeq !== hydrateSeq) return;
         if (items.length === 0 && recentItems.length === 0) return;
-        recentItems = mergeRecentAttachments(recentItems, items, MAX_RECENT_ATTACHMENTS);
+        const next = mergeRecentAttachments(items, recentItems, MAX_RECENT_ATTACHMENTS);
+        if (sameRecentAttachmentList(recentItems, next)) return;
+        recentItems = next;
         if (isOpen && activeView === 'tray') renderRecentTiles(true);
       })
       .catch(() => undefined);
@@ -4665,10 +5704,17 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     footerEl.hidden = true;
     trayEl.hidden = false;
     syncSourcesActionBtn();
-    renderRecentTiles(false);
+    hydrateFromPeek();
+    renderRecentTiles(false, false);
     ensureOpenShell();
-    renderRecentTiles(true);
-    refreshRecents(0);
+    scheduleTilePreviews();
+    const coalesceMs = lastPointerDownFetchMs > 0
+      && lastRecentFetchMs >= lastPointerDownFetchMs
+      && Date.now() - lastPointerDownFetchMs < RECENT_POINTERDOWN_COALESCE_MS
+      ? RECENT_POINTERDOWN_COALESCE_MS
+      : 0;
+    lastPointerDownFetchMs = 0;
+    refreshRecents(coalesceMs);
     if (focusPrimary) {
       queueMicrotask(() => {
         if (!isOpen || activeView !== 'tray') return;
@@ -4913,7 +5959,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   const renderSourceMenu = (focusFirst: boolean): void => {
     cancelPending();
     clearError();
-    releaseAllTilePreviews();
+    pauseTilePreviews();
     activeView = 'sources';
     activeSourceKey = null;
     currentPath = '';
@@ -5003,7 +6049,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     }
     cancelPending();
     clearError();
-    releaseAllTilePreviews();
+    pauseTilePreviews();
     activeView = 'source';
     activeSourceKey = src.key;
     currentPath = '';
@@ -5135,7 +6181,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
           if (res.errors.length > 0) {
             toast({
               title: res.errors.length === 1 ? res.errors[0]! : `${res.errors.length} files could not be read`,
-              ...(res.errors.length > 1 ? { message: res.errors.join(' ') } : {}),
+              ...(res.errors.length > 1 ? { description: res.errors.join(' ') } : {}),
               tone: 'warn',
               durationMs: 4000,
               document: doc,
@@ -5153,11 +6199,20 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
   };
 
   attachBtn.addEventListener('pointerenter', () => {
-    if (!attachBtn.hidden && !isOfflineNow()) refreshRecents(RECENT_PREFETCH_THROTTLE_MS);
+    if (!isOpen) prefetchRecents();
+  }, { passive: true, signal: rootSignal });
+
+  attachBtn.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+    if (attachBtn.hidden || isOpen || !canPrefetchNow()) return;
+    lastPointerDownFetchMs = Date.now();
+    hydrateFromPeek();
+    warmLeadingThumbnails();
+    refreshRecents(0, { warmThumbs: true });
   }, { passive: true, signal: rootSignal });
 
   attachBtn.addEventListener('focus', () => {
-    if (!attachBtn.hidden && !isOfflineNow()) refreshRecents(RECENT_PREFETCH_THROTTLE_MS);
+    if (!isOpen) prefetchRecents();
   }, { signal: rootSignal });
 
   attachBtn.addEventListener('click', () => {
@@ -5438,10 +6493,25 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
       attachBtn.title = label;
       placeAttachBtn();
     }
-    if (!isOpen) return;
+    if (offChanged) {
+      if (!off) {
+        for (const node of tileNodes.values()) {
+          if (node.previewState === 'failed') node.previewState = 'idle';
+        }
+      } else {
+        for (const node of tileNodes.values()) {
+          if (node.previewState === 'loading' && node.previewPrefetch) releaseTilePreview(node);
+        }
+      }
+    }
+    if (!isOpen) {
+      if (!hasAny) untrack(() => releaseAllTilePreviews());
+      return;
+    }
     untrack(() => {
       if (!hasAny) {
         close(false);
+        releaseAllTilePreviews();
         return;
       }
       if (activeView === 'tray') {
@@ -5493,6 +6563,7 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     tileObserver?.disconnect();
     close(false);
     finalizeClose();
+    releaseAllTilePreviews();
     tileNodes.clear();
     attachBtn.remove();
     pickerEl.remove();
@@ -5501,7 +6572,15 @@ function mountAttachmentPicker(opts: MountAttachmentPickerOptions): AttachmentPi
     videoInput.remove();
   }, { once: true });
 
-  return { close, syncSelected, noteRecent, pruneRecent };
+  return {
+    close,
+    syncSelected,
+    noteRecent,
+    pruneRecent,
+    prefetchRecents,
+    releaseWarmPreviews,
+    resetRecents,
+  };
 }
 
 /** Attribute applied briefly to the on-page element revealed by a page-search jump. */

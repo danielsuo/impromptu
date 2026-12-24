@@ -20,20 +20,19 @@ name = "quota_test"
 path = "tests/quota_test.rs"
 
 [[test]]
-name = "gemini_test"
-path = "tests/gemini_test.rs"
+name = "wire_test"
+path = "tests/wire_test.rs"
 
 [[test]]
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
 [dependencies]
-impromptu_turn.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
 impromptu_core.workspace = true
 impromptu_store.workspace = true
-reqwest.workspace = true
+impromptu_turn.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

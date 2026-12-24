@@ -1,12 +1,10 @@
-// Live, non-focus-stealing one-tap network & tool-access approval card for Workbench.
-// Zero cross-plugin imports; renders all untrusted strings strictly via textContent
-// with ASCII control, bidi, and invisible format characters escaped.
+// Workbench one-tap approval card (textContent-only, no focus theft).
 
 import { formatDuration } from '@imp/core/format';
 import { type ReadonlySignal, signal } from '@imp/core/reactive';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
-import { type ToastOptions, toast } from '@imp/components/toast';
+import { type ToastOptions, createWorkingToasts } from '@imp/components/toast';
 
 export const APPROVAL_CARD_ID = 'imp-wb-approval' as const;
 export const TOOL_ACCESS_KIND = 'tool_access_request' as const;
@@ -123,105 +121,82 @@ function asFiniteInt(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : null;
 }
 
-function isInvisibleOrControlCodePoint(cp: number): boolean {
-  return (
-    cp <= 0x1f ||
-    (cp >= 0x7f && cp <= 0x9f) ||
-    cp === 0x00ad ||
-    cp === 0x061c ||
-    (cp >= 0x200b && cp <= 0x200f) ||
-    (cp >= 0x2028 && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x206f) ||
-    cp === 0xfeff ||
-    (cp >= 0xe0000 && cp <= 0xe007f)
-  );
+const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
+
+function netScope(scope: string | null): string | null {
+  return scope?.toLowerCase().startsWith('net:') ? scope.slice(4).trim() : null;
 }
 
-/** Escapes ASCII control, Unicode bidi, and invisible format characters for safe textContent display. */
+function readKind(r?: Readonly<Record<string, unknown>>): string {
+  return (r ? asTrimmed(r['inbox_kind']) ?? asTrimmed(r['kind']) ?? '' : '').toLowerCase();
+}
+
+function withStore(base: string, sep: string, storeId?: string): string {
+  const clean = (storeId ?? '').trim();
+  return !clean || clean === 'default' ? base : `${base}${sep}store_id=${encodeURIComponent(clean)}`;
+}
+
+function netErr(err: unknown): ApprovalRespondOutcome {
+  const error = (err instanceof Error && err.message.trim())
+    || 'Network error while submitting approval. Check connection and retry.';
+  return { ok: false, status: 0, conflict: false, retryable: true, error };
+}
+
+/** Escapes control, bidi, and invisible format characters for textContent. */
 export function escapeApprovalText(raw: string): string {
   if (!raw) return '';
-  let out = '';
-  let dirty = false;
-  for (const ch of raw) {
-    const cp = ch.codePointAt(0);
-    if (cp === undefined || !isInvisibleOrControlCodePoint(cp)) {
-      out += ch;
-      continue;
-    }
-    dirty = true;
-    if (cp === 0x09) out += '\\t';
-    else if (cp === 0x0a) out += '\\n';
-    else if (cp === 0x0d) out += '\\r';
-    else out += `\\u{${cp.toString(16).toUpperCase()}}`;
-  }
-  return dirty ? out : raw;
+  return raw.replace(INVISIBLE_RE, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    return cp === 9 ? '\\t' : cp === 10 ? '\\n' : cp === 13 ? '\\r' : `\\u{${cp.toString(16).toUpperCase()}}`;
+  });
 }
 
 export function isNetApproval(item: Pick<ToolAccessApprovalItem, 'action' | 'scope' | 'domain'>): boolean {
-  if (item.action?.toLowerCase() === 'net') return true;
-  if (item.scope && item.scope.toLowerCase().startsWith('net:')) return true;
-  return Boolean(item.domain);
+  return item.action?.toLowerCase() === 'net' || netScope(item.scope) !== null || Boolean(item.domain);
 }
 
 export function effectiveApprovalTtlSecs(ttlSecs: number | null | undefined, isNet: boolean): number {
-  const raw = typeof ttlSecs === 'number' && Number.isFinite(ttlSecs) ? Math.floor(ttlSecs) : DEFAULT_APPROVAL_TTL_SECS;
-  if (isNet) return Math.min(MAX_NET_APPROVAL_TTL_SECS, Math.max(1, raw));
-  return Math.max(1, raw);
+  const raw = Math.max(1, typeof ttlSecs === 'number' && Number.isFinite(ttlSecs) ? Math.floor(ttlSecs) : DEFAULT_APPROVAL_TTL_SECS);
+  return isNet ? Math.min(MAX_NET_APPROVAL_TTL_SECS, raw) : raw;
 }
 
-/** Formats an approval grant TTL using `@imp/core/format` (`1800` -> `'30m'`, `7200` -> `'2h'`). */
 export function formatApprovalTtl(ttlSecs: number | null | undefined, isNet: boolean): string {
   return formatDuration(effectiveApprovalTtlSecs(ttlSecs, isNet) * 1000, { maxDecimals: 0 });
 }
 
 export function approvalSubject(item: ToolAccessApprovalItem): string {
-  if (isNetApproval(item)) {
-    const scopeDomain = item.scope && item.scope.toLowerCase().startsWith('net:')
-      ? item.scope.slice(4).trim()
-      : '';
-    return item.domain ?? item.target ?? (scopeDomain || item.tool || 'network');
-  }
-  return item.target ?? item.scope ?? item.tool ?? 'tool';
+  return isNetApproval(item)
+    ? item.domain ?? item.target ?? (netScope(item.scope) || item.tool || 'network')
+    : item.target ?? item.scope ?? item.tool ?? 'tool';
 }
 
 export function formatApprovalAgent(raw: string): string {
-  const trimmed = raw.trim().replace(/^@+/, '');
-  const bare = trimmed.startsWith('agent:') ? trimmed.slice('agent:'.length) : trimmed;
+  const bare = raw.trim().replace(/^@+/, '').replace(/^agent:/, '');
   return `@${escapeApprovalText(bare || 'agent')}`;
 }
 
 export function buildPendingApprovalsUrl(storeId?: string): string {
-  const base = `/api/inbox?status=pending&kind=${TOOL_ACCESS_KIND}`;
-  const clean = (storeId ?? '').trim();
-  if (!clean || clean === 'default') return base;
-  return `${base}&store_id=${encodeURIComponent(clean)}`;
+  return withStore(`/api/inbox?status=pending&kind=${TOOL_ACCESS_KIND}`, '&', storeId);
 }
 
 export function buildApprovalRespondUrl(id: string, storeId?: string): string {
-  const base = `/api/inbox/${encodeURIComponent(id)}/respond`;
-  const clean = (storeId ?? '').trim();
-  if (!clean || clean === 'default') return base;
-  return `${base}?store_id=${encodeURIComponent(clean)}`;
+  return withStore(`/api/inbox/${encodeURIComponent(id)}/respond`, '?', storeId);
 }
 
-/** Parses one `/api/inbox` `tool_access_request` item (or returns `null` for other kinds). */
 export function parseToolAccessApprovalItem(raw: unknown): ToolAccessApprovalItem | null {
   if (!isRecord(raw)) return null;
   const id = asTrimmed(raw['id']) ?? asTrimmed(raw['inbox_node_id']) ?? asTrimmed(raw['node_id']);
-  if (!id) return null;
-  const kind = (asTrimmed(raw['inbox_kind']) ?? asTrimmed(raw['kind']) ?? '').toLowerCase();
-  if (kind !== TOOL_ACCESS_KIND) return null;
+  if (!id || readKind(raw) !== TOOL_ACCESS_KIND) return null;
   const status = (asTrimmed(raw['status']) ?? 'pending').toLowerCase();
   const scope = asTrimmed(raw['scope']);
-  const rawAction = asTrimmed(raw['action'])?.toLowerCase() ?? null;
-  const scopeNet = scope && scope.toLowerCase().startsWith('net:') ? scope.slice(4).trim() : '';
-  const action = rawAction ?? (scopeNet ? 'net' : null);
+  const scopeNet = netScope(scope) ?? '';
+  const action = asTrimmed(raw['action'])?.toLowerCase() ?? (scopeNet ? 'net' : null);
   const target = asTrimmed(raw['target']);
   const domain = asTrimmed(raw['domain']) ?? (action === 'net' ? (scopeNet || target) : null);
   const rawTtl = asFiniteInt(raw['ttl_secs']);
   const ttlSecs = rawTtl !== null && rawTtl >= 0 ? rawTtl : null;
   const choices = Array.isArray(raw['choices'])
-    ? raw['choices'].filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
+    ? raw['choices'].map(asTrimmed).filter((c): c is string => c !== null)
     : [];
   return Object.freeze({
     id,
@@ -306,26 +281,18 @@ export async function respondApprovalHttp(
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const body: unknown = await res.json().catch(() => null);
-    if (res.ok) {
-      const item = isRecord(body) ? parseToolAccessApprovalItem(body['item']) : null;
-      return { ok: true, item };
-    }
+    if (res.ok) return { ok: true, item: isRecord(body) ? parseToolAccessApprovalItem(body['item']) : null };
     const serverMsg = isRecord(body) ? asTrimmed(body['error']) ?? asTrimmed(body['message']) : null;
-    if (res.status === 409) {
-      return { ok: false, status: 409, conflict: true, retryable: false, error: serverMsg ?? 'Already resolved' };
-    }
+    const conflict = res.status === 409;
     return {
       ok: false,
       status: res.status,
-      conflict: false,
-      retryable: isRetryableApprovalStatus(res.status),
-      error: serverMsg ?? `Could not submit approval (HTTP ${res.status}).`,
+      conflict,
+      retryable: !conflict && isRetryableApprovalStatus(res.status),
+      error: serverMsg ?? (conflict ? 'Already resolved' : `Could not submit approval (HTTP ${res.status}).`),
     };
   } catch (err: unknown) {
-    const msg = err instanceof Error && err.message.trim()
-      ? err.message.trim()
-      : 'Network error while submitting approval. Check connection and retry.';
-    return { ok: false, status: 0, conflict: false, retryable: true, error: msg };
+    return netErr(err);
   }
 }
 
@@ -336,8 +303,7 @@ export function extractApprovalEventId(
   const raw =
     (payload ? asTrimmed(payload['inbox_node_id']) ?? asTrimmed(payload['node_id']) ?? asTrimmed(payload['id']) : null) ??
     asTrimmed(target);
-  if (!raw) return null;
-  return raw.startsWith('node:') ? raw.slice('node:'.length) : raw;
+  return raw ? raw.replace(/^node:/, '') : null;
 }
 
 export function formatApprovalToast(
@@ -364,14 +330,12 @@ function makeIcon(doc: Document, name: 'shield-alert' | 'chevron-left' | 'chevro
   return ic;
 }
 
-/**
- * Mounts the Workbench one-tap approval card controller. Never calls `.focus()`
- * on mount, update, or queue advance so active composer/omnibox input stays intact.
- */
+/** Mounts the approval card controller; never calls `.focus()`. */
 export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): WorkbenchApprovalsController {
   const { doc } = opts;
   const enabled = opts.enabled !== false;
   const ac = new AbortController();
+  const sig = { signal: ac.signal };
   const onOuterAbort = (): void => dispose();
   opts.signal.addEventListener('abort', onOuterAbort, { once: true });
 
@@ -382,9 +346,12 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
 
   const itemsSig = signal<readonly ToolAccessApprovalItem[]>(Object.freeze([]));
   const activeIdSig = signal<string | null>(null);
-  const inFlightIds = new Set<string>();
+  let baseItems: readonly ToolAccessApprovalItem[] = [];
+  const inFlightIds = new Map<string, number>();
   const resolvedGenById = new Map<string, number>();
   let mutationGen = 0;
+  let scopeGen = 0;
+  let submitSeq = 0;
   let fetchInFlight: Promise<void> | null = null;
   let fetchAc: AbortController | null = null;
   let queuedRefresh = false;
@@ -396,17 +363,9 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
   let disposed = false;
 
   const getStoreId = (): string => (opts.getStoreId?.() ?? 'default').trim() || 'default';
+  const toasts = createWorkingToasts(doc, ac.signal, opts.notify);
   const emitToast = (t: ToastOptions): void => {
-    if (disposed) return;
-    if (opts.notify) {
-      opts.notify(t);
-      return;
-    }
-    try {
-      toast({ ...t, document: doc });
-    } catch {
-      /* ignore non-browser test documents */
-    }
+    if (!disposed) toasts.emit(t);
   };
   const dispatchSync = (detail: Omit<ToolAccessSyncEventDetail, 'source' | 'storeId'>): void => {
     if (disposed || typeof CustomEvent !== 'function' || typeof doc.dispatchEvent !== 'function') return;
@@ -415,103 +374,75 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     }));
   };
 
-  // Static DOM skeleton updated strictly in place via textContent (zero HTML sinks, zero focus theft).
+  const mk = <K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    cls: string,
+    part?: string,
+    hidden = false,
+  ): HTMLElementTagNameMap[K] => {
+    const e = doc.createElement(tag);
+    e.className = `${APPROVAL_CARD_ID}-${cls}`;
+    if (part) e.dataset['part'] = part;
+    if (hidden) e.hidden = true;
+    return e;
+  };
+  const mkBtn = (cls: string, part: string, hidden = false): HTMLButtonElement => {
+    const b = mk('button', cls, part, hidden);
+    b.type = 'button';
+    return b;
+  };
+  const mkNav = (part: string, label: string, icon: 'chevron-left' | 'chevron-right'): HTMLButtonElement => {
+    const b = mkBtn('nav', part);
+    b.setAttribute('aria-label', label);
+    b.appendChild(makeIcon(doc, icon));
+    return b;
+  };
+
   const root = doc.createElement('section');
-  root.id = APPROVAL_CARD_ID;
-  root.className = 'imp-wb-approval';
+  root.id = root.className = APPROVAL_CARD_ID;
   root.setAttribute('role', 'region');
   root.setAttribute('aria-live', 'polite');
   root.setAttribute('aria-label', 'Pending access approval');
   root.dataset['ptrBlock'] = '';
   root.hidden = true;
 
-  const head = doc.createElement('div');
-  head.className = 'imp-wb-approval-head';
-  const titleWrap = doc.createElement('div');
-  titleWrap.className = 'imp-wb-approval-title-wrap';
+  const head = mk('div', 'head');
+  const titleWrap = mk('div', 'title-wrap');
   const headIcon = makeIcon(doc, 'shield-alert');
-  headIcon.className = 'imp-wb-approval-icon';
-  const titleEl = doc.createElement('h2');
-  titleEl.className = 'imp-wb-approval-title';
+  headIcon.className = `${APPROVAL_CARD_ID}-icon`;
+  const titleEl = mk('h2', 'title');
   titleEl.id = `${APPROVAL_CARD_ID}-title`;
   root.setAttribute('aria-labelledby', titleEl.id);
   titleWrap.append(headIcon, titleEl);
 
-  const pager = doc.createElement('div');
-  pager.className = 'imp-wb-approval-pager';
-  pager.dataset['part'] = 'pager';
-  pager.hidden = true;
-  const prevBtn = doc.createElement('button');
-  prevBtn.type = 'button';
-  prevBtn.className = 'imp-wb-approval-nav';
-  prevBtn.dataset['part'] = 'prev';
-  prevBtn.setAttribute('aria-label', 'Previous approval request');
-  prevBtn.appendChild(makeIcon(doc, 'chevron-left'));
-  const countEl = doc.createElement('span');
-  countEl.className = 'imp-wb-approval-count';
-  countEl.dataset['part'] = 'queue-count';
-  const nextBtn = doc.createElement('button');
-  nextBtn.type = 'button';
-  nextBtn.className = 'imp-wb-approval-nav';
-  nextBtn.dataset['part'] = 'next';
-  nextBtn.setAttribute('aria-label', 'Next approval request');
-  nextBtn.appendChild(makeIcon(doc, 'chevron-right'));
+  const pager = mk('div', 'pager', 'pager', true);
+  const prevBtn = mkNav('prev', 'Previous approval request', 'chevron-left');
+  const countEl = mk('span', 'count', 'queue-count');
+  const nextBtn = mkNav('next', 'Next approval request', 'chevron-right');
   pager.append(prevBtn, countEl, nextBtn);
   head.append(titleWrap, pager);
 
-  const subjectBtn = doc.createElement('button');
-  subjectBtn.type = 'button';
-  subjectBtn.className = 'imp-wb-approval-domain';
-  subjectBtn.dataset['part'] = 'domain';
+  const subjectBtn = mkBtn('domain', 'domain');
   subjectBtn.setAttribute('aria-expanded', 'false');
-  const subjectText = doc.createElement('span');
-  subjectText.className = 'imp-wb-approval-domain-text';
+  const subjectText = mk('span', 'domain-text');
   subjectBtn.appendChild(subjectText);
 
-  const meta = doc.createElement('div');
-  meta.className = 'imp-wb-approval-meta';
-  const agentEl = doc.createElement('span');
-  agentEl.className = 'imp-wb-approval-agent';
-  agentEl.dataset['part'] = 'agent';
-  const metaSep = doc.createElement('span');
-  metaSep.className = 'imp-wb-approval-sep';
+  const meta = mk('div', 'meta');
+  const agentEl = mk('span', 'agent', 'agent');
+  const metaSep = mk('span', 'sep', undefined, true);
   metaSep.setAttribute('aria-hidden', 'true');
   metaSep.textContent = '\u00b7';
-  metaSep.hidden = true;
-  const taskBtn = doc.createElement('button');
-  taskBtn.type = 'button';
-  taskBtn.className = 'imp-wb-approval-task';
-  taskBtn.dataset['part'] = 'task-link';
-  taskBtn.hidden = true;
-  const taskText = doc.createElement('span');
-  taskText.className = 'imp-wb-approval-task-text';
-  taskText.dataset['part'] = 'task-text';
-  taskText.hidden = true;
+  const taskBtn = mkBtn('task', 'task-link', true);
+  const taskText = mk('span', 'task-text', 'task-text', true);
   meta.append(agentEl, metaSep, taskBtn, taskText);
 
-  const reasonEl = doc.createElement('p');
-  reasonEl.className = 'imp-wb-approval-reason';
-  reasonEl.dataset['part'] = 'reason';
-  const reasonToggle = doc.createElement('button');
-  reasonToggle.type = 'button';
-  reasonToggle.className = 'imp-wb-approval-more';
-  reasonToggle.dataset['part'] = 'reason-toggle';
-  reasonToggle.hidden = true;
-
-  const cmdEl = doc.createElement('pre');
-  cmdEl.className = 'imp-wb-approval-cmd';
-  cmdEl.dataset['part'] = 'command';
-  cmdEl.hidden = true;
-
-  const noteEl = doc.createElement('p');
-  noteEl.className = 'imp-wb-approval-note';
-  noteEl.dataset['part'] = 'scope-note';
+  const reasonEl = mk('p', 'reason', 'reason');
+  const reasonToggle = mkBtn('more', 'reason-toggle', true);
+  const cmdEl = mk('pre', 'cmd', 'command', true);
+  const noteEl = mk('p', 'note', 'scope-note', true);
   noteEl.textContent = SHELL_NET_SCOPE_NOTE;
-  noteEl.hidden = true;
 
-  const actions = doc.createElement('div');
-  actions.className = 'imp-wb-approval-actions';
-  actions.dataset['part'] = 'actions';
+  const actions = mk('div', 'actions', 'actions');
   const makeActionBtn = (
     decision: ApprovalDecision,
     variant: 'primary' | 'secondary' | 'danger',
@@ -522,6 +453,7 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     btn.size = 'md';
     btn.dataset['decision'] = decision;
     btn.textContent = label;
+    btn.addEventListener('imp-action', () => { void submit(decision); }, sig);
     return btn;
   };
   const onceBtn = makeActionBtn('allow_once', 'primary', 'Allow once');
@@ -532,18 +464,12 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
   const denyBtn = makeActionBtn('deny', 'danger', 'Deny');
   actions.append(onceBtn, sessionBtn, denyBtn);
 
-  const amendDetails = doc.createElement('details');
-  amendDetails.className = 'imp-wb-approval-amend';
-  amendDetails.dataset['part'] = 'amend';
-  const amendSummary = doc.createElement('summary');
-  amendSummary.className = 'imp-wb-approval-amend-summary';
+  const amendDetails = mk('details', 'amend', 'amend');
+  const amendSummary = mk('summary', 'amend-summary');
   amendSummary.textContent = 'Edit domain';
-  const amendForm = doc.createElement('form');
-  amendForm.className = 'imp-wb-approval-amend-form';
-  const amendInput = doc.createElement('input');
+  const amendForm = mk('form', 'amend-form');
+  const amendInput = mk('input', 'amend-input', 'amend-input');
   amendInput.type = 'text';
-  amendInput.className = 'imp-wb-approval-amend-input';
-  amendInput.dataset['part'] = 'amend-input';
   amendInput.autocomplete = 'off';
   amendInput.setAttribute('autocapitalize', 'none');
   amendInput.setAttribute('spellcheck', 'false');
@@ -554,15 +480,14 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
 
   root.append(head, subjectBtn, meta, reasonEl, reasonToggle, cmdEl, noteEl, actions, amendDetails);
 
+  const hasItem = (id: string): boolean => baseItems.some((it) => it.id === id);
+
   function currentIndex(): number {
     const list = itemsSig.peek();
-    if (list.length === 0) return -1;
+    if (!list.length) return -1;
     const aid = activeIdSig.peek();
-    if (aid) {
-      const idx = list.findIndex((it) => it.id === aid);
-      if (idx >= 0) return idx;
-    }
-    return 0;
+    const idx = aid ? list.findIndex((it) => it.id === aid) : -1;
+    return idx >= 0 ? idx : 0;
   }
 
   function currentItem(): ToolAccessApprovalItem | null {
@@ -570,50 +495,87 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     return idx >= 0 ? (itemsSig.peek()[idx] ?? null) : null;
   }
 
-  function markResolved(id: string): void {
-    mutationGen += 1;
-    resolvedGenById.set(id, mutationGen);
-    if (resolvedGenById.size > MAX_RECENTLY_RESOLVED) {
-      const oldest = resolvedGenById.keys().next().value;
-      if (oldest !== undefined) resolvedGenById.delete(oldest);
-    }
-  }
-
-  function applyQueue(incoming: readonly ToolAccessApprovalItem[]): void {
+  function projectQueue(preferActiveId?: string | null): void {
     const prev = itemsSig.peek();
-    const byId = new Map(incoming.map((it) => [it.id, it]));
-    const next: ToolAccessApprovalItem[] = [];
-    for (const old of prev) {
-      const updated = byId.get(old.id);
-      if (updated) {
-        next.push(updated);
-        byId.delete(old.id);
-      }
-    }
-    for (const fresh of byId.values()) next.push(fresh);
+    const next = inFlightIds.size > 0 ? baseItems.filter((it) => !inFlightIds.has(it.id)) : [...baseItems];
     const prevId = activeIdSig.peek();
     const prevIdx = prevId ? prev.findIndex((it) => it.id === prevId) : -1;
     let nextActive: string | null = null;
     if (next.length > 0) {
-      if (prevId && next.some((it) => it.id === prevId)) {
-        nextActive = prevId;
-      } else {
-        const clamped = prevIdx >= 0 ? Math.min(prevIdx, next.length - 1) : 0;
-        nextActive = next[clamped]?.id ?? null;
-      }
+      nextActive = preferActiveId && next.some((it) => it.id === preferActiveId)
+        ? preferActiveId
+        : prevId && next.some((it) => it.id === prevId)
+          ? prevId
+          : (next[prevIdx >= 0 ? Math.min(prevIdx, next.length - 1) : 0]?.id ?? null);
     }
     itemsSig.value = Object.freeze(next);
     activeIdSig.value = nextActive;
     render();
   }
 
-  function removeLocal(id: string): boolean {
-    const prev = itemsSig.peek();
-    const next = prev.filter((it) => it.id !== id);
-    if (next.length === prev.length) return false;
-    applyQueue(next);
-    return true;
+  function applyQueue(incoming: readonly ToolAccessApprovalItem[]): void {
+    const byId = new Map(incoming.map((it) => [it.id, it]));
+    const merged: ToolAccessApprovalItem[] = [];
+    for (const old of baseItems) {
+      const updated = byId.get(old.id);
+      if (updated) {
+        merged.push(updated);
+        byId.delete(old.id);
+      }
+    }
+    for (const fresh of byId.values()) merged.push(fresh);
+    baseItems = merged;
+    projectQueue();
   }
+
+  function resolveLocal(id: string, sync = false, forceProject = false): void {
+    resolvedGenById.set(id, ++mutationGen);
+    if (resolvedGenById.size > MAX_RECENTLY_RESOLVED) {
+      const oldest = resolvedGenById.keys().next().value;
+      if (oldest !== undefined) resolvedGenById.delete(oldest);
+    }
+    const next = baseItems.filter((it) => it.id !== id);
+    if (next.length !== baseItems.length) {
+      baseItems = next;
+      projectQueue();
+    } else if (forceProject) {
+      projectQueue();
+    }
+    if (sync) dispatchSync({ kind: 'resolved', id });
+  }
+
+  const MODAL_SEL =
+    "dialog[open],imp-dialog[open],imp-confirm-gate[open],imp-sheet[open],imp-drawer[open][aria-modal='true']";
+  let modalMo: MutationObserver | null = null;
+  const setOccluded = (on: boolean): void => {
+    if (on) {
+      if (root.dataset['modalOccluded'] !== 'true') root.dataset['modalOccluded'] = 'true';
+    } else if ('modalOccluded' in root.dataset) {
+      delete root.dataset['modalOccluded'];
+    }
+  };
+  const syncModal = (): void => setOccluded(Boolean(doc.body?.querySelector?.(MODAL_SEL)));
+
+  // Watch modals only while visible (no root body:has() or resting observer).
+  function setModalWatch(on: boolean): void {
+    if (!on) {
+      modalMo?.disconnect();
+      modalMo = null;
+      setOccluded(false);
+      return;
+    }
+    syncModal();
+    const Mo = doc.defaultView?.MutationObserver;
+    if (modalMo || !doc.body || typeof Mo !== 'function') return;
+    modalMo = new Mo(syncModal);
+    modalMo.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'aria-modal'] });
+  }
+
+  const resetDraft = (id: string | null, val: string): void => {
+    renderedId = id;
+    domainExpanded = reasonExpanded = amendDetails.open = false;
+    amendInput.value = val;
+  };
 
   function render(): void {
     if (disposed) return;
@@ -621,30 +583,22 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     const idx = currentIndex();
     const item = idx >= 0 ? (list[idx] ?? null) : null;
     if (!item) {
-      renderedId = null;
-      domainExpanded = false;
-      reasonExpanded = false;
-      amendDetails.open = false;
-      amendInput.value = '';
+      resetDraft(null, '');
       delete root.dataset['approvalId'];
       delete root.dataset['action'];
       delete root.dataset['busy'];
       root.hidden = true;
+      setModalWatch(false);
       return;
     }
 
     const isNet = isNetApproval(item);
     const rawSubject = approvalSubject(item);
     const safeSubject = escapeApprovalText(rawSubject);
-    if (renderedId !== item.id) {
-      renderedId = item.id;
-      domainExpanded = false;
-      reasonExpanded = false;
-      amendDetails.open = false;
-      amendInput.value = rawSubject;
-    }
+    if (renderedId !== item.id) resetDraft(item.id, rawSubject);
 
     root.hidden = false;
+    setModalWatch(true);
     root.dataset['approvalId'] = item.id;
     root.dataset['action'] = isNet ? 'net' : (item.action ?? 'tool');
     const busy = inFlightIds.has(item.id);
@@ -662,11 +616,12 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     }
 
     const canExpandDomain = safeSubject.length > DOMAIN_EXPAND_THRESHOLD;
+    const dExp = String(domainExpanded);
     setText(subjectText, safeSubject);
     subjectBtn.title = safeSubject;
-    subjectBtn.dataset['expanded'] = domainExpanded ? 'true' : 'false';
-    subjectBtn.dataset['expandable'] = canExpandDomain ? 'true' : 'false';
-    subjectBtn.setAttribute('aria-expanded', domainExpanded ? 'true' : 'false');
+    subjectBtn.dataset['expanded'] = dExp;
+    subjectBtn.dataset['expandable'] = String(canExpandDomain);
+    subjectBtn.setAttribute('aria-expanded', dExp);
     subjectBtn.disabled = !canExpandDomain;
 
     setText(agentEl, formatApprovalAgent(item.agent));
@@ -677,39 +632,28 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
       metaSep.hidden = false;
       taskBtn.hidden = !clickable;
       taskText.hidden = clickable;
-      if (clickable) {
-        setText(taskBtn, label);
-        taskBtn.title = `Open ${label}`;
-        taskBtn.dataset['taskId'] = item.taskId;
-      } else {
-        setText(taskText, label);
-        taskText.title = label;
-      }
+      const target = clickable ? taskBtn : taskText;
+      setText(target, label);
+      target.title = clickable ? `Open ${label}` : label;
+      if (clickable) taskBtn.dataset['taskId'] = item.taskId;
     } else {
-      metaSep.hidden = true;
-      taskBtn.hidden = true;
-      taskText.hidden = true;
+      metaSep.hidden = taskBtn.hidden = taskText.hidden = true;
     }
 
     const safeReason = escapeApprovalText(item.reason);
-    reasonEl.hidden = safeReason.length === 0;
+    const rExp = String(reasonExpanded);
+    reasonEl.hidden = !safeReason;
     setText(reasonEl, safeReason);
-    reasonEl.dataset['expanded'] = reasonExpanded ? 'true' : 'false';
+    reasonEl.dataset['expanded'] = rExp;
     const canExpandReason = safeReason.length > REASON_EXPAND_THRESHOLD;
     reasonToggle.hidden = !canExpandReason;
     if (canExpandReason) {
       setText(reasonToggle, reasonExpanded ? 'Show less' : 'Show more');
-      reasonToggle.setAttribute('aria-expanded', reasonExpanded ? 'true' : 'false');
+      reasonToggle.setAttribute('aria-expanded', rExp);
     }
 
-    if (item.command) {
-      const safeCmd = escapeApprovalText(item.command);
-      cmdEl.hidden = false;
-      setText(cmdEl, safeCmd);
-    } else {
-      cmdEl.hidden = true;
-      setText(cmdEl, '');
-    }
+    cmdEl.hidden = !item.command;
+    setText(cmdEl, item.command ? escapeApprovalText(item.command) : '');
 
     noteEl.hidden = !(isNet && item.tool?.toLowerCase() === 'run_shell_command');
 
@@ -718,17 +662,12 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     sessionBtn.setAttribute('aria-label', `Allow session (${ttlLabel})`);
     sessionBtn.title = `Allow for session (${ttlLabel})`;
 
-    onceBtn.disabled = busy;
-    sessionBtn.disabled = busy;
-    denyBtn.disabled = busy;
-
-    const allowAmend = item.choices.length === 0 || item.choices.includes('amend');
-    amendDetails.hidden = !allowAmend;
-    setText(amendSummary, isNet ? 'Edit domain' : 'Edit target');
-    amendInput.setAttribute('aria-label', isNet ? 'Amended domain' : 'Amended target');
+    const noun = isNet ? 'domain' : 'target';
+    amendDetails.hidden = item.choices.length > 0 && !item.choices.includes('amend');
+    setText(amendSummary, `Edit ${noun}`);
+    amendInput.setAttribute('aria-label', `Amended ${noun}`);
     amendInput.placeholder = isNet ? 'api.example.com' : 'Scoped target';
-    amendInput.disabled = busy;
-    amendBtn.disabled = busy;
+    onceBtn.disabled = sessionBtn.disabled = denyBtn.disabled = amendInput.disabled = amendBtn.disabled = busy;
   }
 
   function step(delta: -1 | 1): void {
@@ -807,59 +746,100 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     const cleanAmended = decision === 'amend' ? (amendedTarget ?? '').trim() : undefined;
     if (decision === 'amend' && !cleanAmended) {
       emitToast({
-        title: isNet ? 'Enter a domain to allow.' : 'Enter a target to allow.',
+        title: `Enter a ${isNet ? 'domain' : 'target'} to allow.`,
         tone: 'warn',
         durationMs: 3500,
       });
       return;
     }
-    inFlightIds.add(item.id);
-    render();
+    if (doc.defaultView?.navigator?.onLine === false) {
+      emitToast({
+        title: 'Unavailable offline',
+        description: 'Reconnect to respond to access requests (E_OFFLINE_ONE_WAY).',
+        tone: 'warn',
+        durationMs: 3000,
+      });
+      return;
+    }
+    const token = ++submitSeq;
+    const startedScope = scopeGen;
+    const startedStore = getStoreId();
+    const wasRendered = renderedId === item.id;
+    const savedAmendOpen = wasRendered && amendDetails.open;
+    const savedAmendVal = wasRendered ? amendInput.value : '';
+    const savedDomainExp = wasRendered && domainExpanded;
+    const savedReasonExp = wasRendered && reasonExpanded;
+    const pendSubj = escapeApprovalText(cleanAmended ?? approvalSubject(item));
+    const shortPend = pendSubj.length > 64 ? `${pendSubj.slice(0, 61)}\u2026` : pendSubj;
+    const pendTtl = formatApprovalTtl(item.ttlSecs, isNet);
+    const pendTitle = decision === 'allow_once'
+      ? `Allowing ${shortPend} once\u2026`
+      : decision === 'deny'
+        ? `Denying ${shortPend}\u2026`
+        : `Allowing ${shortPend} for ${pendTtl}\u2026`;
+    inFlightIds.set(item.id, token);
+    projectQueue();
+    const wt = toasts.open(pendTitle);
     let outcome: ApprovalRespondOutcome;
     try {
       outcome = await opts.respond({
         id: item.id,
         decision,
         ...(cleanAmended !== undefined ? { amendedTarget: cleanAmended } : {}),
-        storeId: getStoreId(),
+        storeId: startedStore,
         signal: ac.signal,
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error && err.message.trim()
-        ? err.message.trim()
-        : 'Network error while submitting approval. Check connection and retry.';
-      outcome = { ok: false, status: 0, conflict: false, retryable: true, error: msg };
-    } finally {
-      inFlightIds.delete(item.id);
+      outcome = netErr(err);
     }
-    if (disposed || ac.signal.aborted) return;
+    if (inFlightIds.get(item.id) === token) inFlightIds.delete(item.id);
+    if (disposed || ac.signal.aborted || scopeGen !== startedScope || getStoreId() !== startedStore) {
+      toasts.dismiss(wt);
+      return;
+    }
 
     if (outcome.ok) {
-      markResolved(item.id);
-      removeLocal(item.id);
+      resolveLocal(item.id, false, true);
       const resolvedItem = outcome.item ?? item;
       const subj = outcome.item
         ? approvalSubject(outcome.item)
         : (cleanAmended ?? approvalSubject(item));
       const ttlLabel = formatApprovalTtl(resolvedItem.ttlSecs ?? item.ttlSecs, isNetApproval(resolvedItem));
-      const msg = formatApprovalToast(decision, subj, ttlLabel);
-      emitToast({ title: msg.title, tone: msg.tone, durationMs: 3000 });
+      toasts.settle(wt, { ...formatApprovalToast(decision, subj, ttlLabel), durationMs: 3000 });
       dispatchSync({ kind: 'resolved', id: item.id });
       return;
     }
 
+    if (outcome.status === 401) {
+      toasts.dismiss(wt);
+      reset();
+      return;
+    }
+
     if (outcome.conflict) {
-      markResolved(item.id);
-      removeLocal(item.id);
-      emitToast({ title: 'Already resolved', tone: 'neutral', durationMs: 2500 });
+      resolveLocal(item.id, false, true);
+      toasts.settle(wt, { title: 'Already resolved', tone: 'neutral', durationMs: 2500 });
       dispatchSync({ kind: 'resolved', id: item.id });
       void refresh();
       return;
     }
 
-    render();
-    if (resolvedGenById.has(item.id)) return;
-    emitToast({
+    if (resolvedGenById.has(item.id)) {
+      toasts.dismiss(wt);
+      projectQueue();
+      return;
+    }
+    projectQueue(wasRendered ? item.id : null);
+    if (wasRendered && renderedId === item.id) {
+      amendDetails.open = savedAmendOpen;
+      amendInput.value = savedAmendVal;
+      if (savedDomainExp || savedReasonExp) {
+        domainExpanded = savedDomainExp;
+        reasonExpanded = savedReasonExp;
+        render();
+      }
+    }
+    toasts.settle(wt, {
       title: outcome.retryable ? 'Could not send approval' : 'Approval rejected',
       description: escapeApprovalText(outcome.error),
       tone: 'danger',
@@ -868,7 +848,11 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
         ? {
             action: {
               label: 'Retry',
-              onAction: () => submitFor(item, decision, cleanAmended),
+              onAction: () => {
+                if (scopeGen !== startedScope) return;
+                const latest = baseItems.find((it) => it.id === item.id) ?? item;
+                return submitFor(latest, decision, cleanAmended);
+              },
             },
           }
         : {}),
@@ -889,11 +873,8 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     if (disposed) return;
     if (kind === TOOL_ACCESS_RESOLVED_EVENT) {
       const id = extractApprovalEventId(target, payload);
-      if (id) {
-        markResolved(id);
-        removeLocal(id);
-        dispatchSync({ kind: 'resolved', id });
-      } else {
+      if (id) resolveLocal(id, true);
+      else {
         dispatchSync({ kind: 'changed' });
         void refresh();
       }
@@ -903,46 +884,36 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
       const id = extractApprovalEventId(target, payload);
       if (id) resolvedGenById.delete(id);
       dispatchSync({ kind: 'requested', ...(id ? { id } : {}) });
-      if (enabled) {
-        void refresh({ forceProbe: true });
-      }
+      if (enabled) void refresh({ forceProbe: true });
     }
   }
 
   function handleNode(node: ApprovalNodeHint): void {
     if (disposed || !node.id) return;
-    const isTracked = itemsSig.peek().some((it) => it.id === node.id);
-    if (!node.tags.includes('inbox') && !isTracked) return;
-    if (node.deleted || !node.tags.includes('inbox')) {
+    const isTracked = hasItem(node.id);
+    const inInbox = node.tags.includes('inbox');
+    if (!inInbox && !isTracked) return;
+    if (node.deleted || !inInbox) {
       handleNodeDeleted(node.id);
       return;
     }
-    const bodyKind = node.body
-      ? (asTrimmed(node.body['inbox_kind']) ?? asTrimmed(node.body['kind']) ?? '').toLowerCase()
-      : '';
-    if (bodyKind && bodyKind !== TOOL_ACCESS_KIND && !isTracked) return;
-    const bodyStatus = node.body ? (asTrimmed(node.body['status']) ?? '').toLowerCase() : '';
+    const bodyKind = readKind(node.body);
+    const isKind = bodyKind === TOOL_ACCESS_KIND;
+    if (bodyKind && !isKind && !isTracked) return;
+    const bodyStatus = (node.body ? asTrimmed(node.body['status']) ?? '' : '').toLowerCase();
     const hasTerminalTag = node.tags.some((t) => t.startsWith('status:') && t !== 'status:pending');
     if ((bodyStatus && bodyStatus !== 'pending') || hasTerminalTag) {
-      markResolved(node.id);
-      removeLocal(node.id);
-      if (isTracked || bodyKind === TOOL_ACCESS_KIND) {
-        dispatchSync({ kind: 'resolved', id: node.id });
-      }
+      resolveLocal(node.id, isTracked || isKind);
       return;
     }
-    if (bodyKind === TOOL_ACCESS_KIND || isTracked) {
+    if (isKind || isTracked) {
       resolvedGenById.delete(node.id);
       void refresh();
     }
   }
 
   function handleNodeDeleted(id: string): void {
-    if (disposed || !id) return;
-    if (!itemsSig.peek().some((it) => it.id === id)) return;
-    markResolved(id);
-    removeLocal(id);
-    dispatchSync({ kind: 'resolved', id });
+    if (!disposed && id && hasItem(id)) resolveLocal(id, true);
   }
 
   function reset(): void {
@@ -950,7 +921,10 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
     fetchAc?.abort();
     fetchAc = null;
     endpointMissing = false;
+    inFlightIds.clear();
     resolvedGenById.clear();
+    toasts.clear();
+    scopeGen += 1;
     mutationGen += 1;
     applyQueue([]);
   }
@@ -958,53 +932,48 @@ export function createWorkbenchApprovals(opts: WorkbenchApprovalsOptions): Workb
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    setModalWatch(false);
     fetchAc?.abort();
     fetchAc = null;
+    inFlightIds.clear();
+    toasts.clear();
     opts.signal.removeEventListener('abort', onOuterAbort);
     ac.abort();
     root.remove();
   }
 
-  prevBtn.addEventListener('click', () => step(-1), { signal: ac.signal });
-  nextBtn.addEventListener('click', () => step(1), { signal: ac.signal });
+  prevBtn.addEventListener('click', () => step(-1), sig);
+  nextBtn.addEventListener('click', () => step(1), sig);
   subjectBtn.addEventListener('click', () => {
     if (subjectBtn.disabled) return;
     domainExpanded = !domainExpanded;
     render();
-  }, { signal: ac.signal });
+  }, sig);
   reasonToggle.addEventListener('click', () => {
     reasonExpanded = !reasonExpanded;
     render();
-  }, { signal: ac.signal });
+  }, sig);
   taskBtn.addEventListener('click', () => {
     const item = currentItem();
     if (item?.taskId && opts.onOpenTask) opts.onOpenTask(item.taskId);
-  }, { signal: ac.signal });
-  onceBtn.addEventListener('imp-action', () => { void submit('allow_once'); }, { signal: ac.signal });
-  sessionBtn.addEventListener('imp-action', () => { void submit('allow_session'); }, { signal: ac.signal });
-  denyBtn.addEventListener('imp-action', () => { void submit('deny'); }, { signal: ac.signal });
-  amendBtn.addEventListener('imp-action', () => { void submit('amend', amendInput.value); }, { signal: ac.signal });
+  }, sig);
   amendForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    void submit('amend', amendInput.value);
-  }, { signal: ac.signal });
+    void submit('amend');
+  }, sig);
 
   if (typeof doc.addEventListener === 'function') {
     doc.addEventListener(WORKBENCH_TOOL_ACCESS_EVENT, (ev: Event) => {
       const detail = (ev as CustomEvent<ToolAccessSyncEventDetail | undefined>).detail;
       if (!detail || detail.source === 'workbench') return;
       if (detail.storeId && detail.storeId !== getStoreId()) return;
-      if (detail.kind === 'resolved' && detail.id) {
-        markResolved(detail.id);
-        removeLocal(detail.id);
-      } else {
-        void refresh();
-      }
-    }, { signal: ac.signal });
+      if (detail.kind === 'resolved' && detail.id) resolveLocal(detail.id);
+      else void refresh();
+    }, sig);
     if (enabled) {
       doc.addEventListener('visibilitychange', () => {
         if (doc.visibilityState === 'visible') void refresh();
-      }, { signal: ac.signal });
+      }, sig);
     }
   }
 

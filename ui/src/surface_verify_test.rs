@@ -453,4 +453,37 @@ fn door_class_boundary_one_source_cap_tone_hint_and_imp_frame_rules() {
     assert!(legacy_errs.iter().any(|d| d.code == "forbidden_legacy_bridge"));
     assert!(legacy_errs.iter().any(|d| d.code == "forbidden_confirm"));
     assert!(legacy_errs.iter().any(|d| d.code == "forbidden_network" && d.message.contains("window.impFrame")));
+
+    // Path-encoded host/worker execution zones (and removed legacy paths) stay rejected in widgets.
+    for blocked in [
+        "@imp/core/host/client",
+        "@imp/core/host/client.js",
+        "@imp/core/host/platform",
+        "@imp/core/host/store",
+        "@imp/core/host/sse_worker.js",
+        "@imp/core/host/sw",
+        "@imp/core/host/webmcp_server",
+        "@imp/core/host/future_cap",
+        "@imp/core/sw",
+        "@imp/core/sw.js",
+        "@imp/core/cache.sw.js",
+        "@imp/core/sync.worker.js",
+        "@imp/core/relay.host.js",
+        "@imp/core/client",
+        "@imp/core/platform",
+        "@imp/core/transports/store",
+        "@imp/core/transports/sse_worker",
+        "@imp/core/webmcp/server",
+    ] {
+        assert!(!is_allowed_sdk_import(blocked), "widget SDK must reject {blocked}");
+    }
+    for allowed in [
+        "@imp/core/transport",
+        "@imp/core/transports/frame",
+        "@imp/core/reactive",
+        "@imp/core/doors.js",
+        "@imp/core/motion",
+    ] {
+        assert!(is_allowed_sdk_import(allowed), "widget SDK must allow {allowed}");
+    }
 }

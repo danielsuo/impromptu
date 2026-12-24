@@ -69,6 +69,52 @@ for widget in data.get("widgets", []):
     if "export function mount" not in txt or not re.search(r"\bdestroy\s*\(", txt):
         errors.append(f"{ts_src.name}: widget must export mount() and define destroy()")
 
+ui_tbl = data.get("ui")
+if ui_tbl is not None:
+    if not isinstance(ui_tbl, dict):
+        errors.append("[ui] must be a table")
+    else:
+        for legacy in ("widgets", "stylesheets", "omnibox_providers", "route"):
+            if legacy in ui_tbl:
+                errors.append(f"legacy [ui].{legacy} is forbidden; use [[ui.blocks]] / [[ui.pages]]")
+        blocks = {
+            b["kind"]
+            for b in ui_tbl.get("blocks", [])
+            if isinstance(b, dict) and isinstance(b.get("kind"), str)
+        }
+        pages = ui_tbl.get("pages", [])
+        if pages and "widgets" not in allow:
+            errors.append("[[ui.pages]] requires 'widgets' in [capabilities].allow")
+        prefixes = (f"{expected_name}.", f"{expected_name.replace('-', '_')}.")
+        for page in pages:
+            if not isinstance(page, dict):
+                errors.append("each [[ui.pages]] entry must be a table")
+                continue
+            pid = page.get("id", "")
+            if not isinstance(pid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", pid):
+                errors.append(f"invalid [[ui.pages]].id: {pid!r}")
+            if "requires_plugin" in page:
+                errors.append(f"[[ui.pages]] {pid!r} must not declare requires_plugin")
+            mode = page.get("mode", "module")
+            if mode == "module":
+                w = page.get("widget", "")
+                if not isinstance(w, str) or not w.startswith(prefixes) or w not in blocks:
+                    errors.append(f"[[ui.pages]] {pid!r} widget {w!r} must be an owned [[ui.blocks]] kind")
+                if ui_tbl.get("entry") != "ui/dist/index.js" or not (plugin_dir / "ui/index.ts").is_file():
+                    errors.append(f"[[ui.pages]] {pid!r} requires [ui].entry = 'ui/dist/index.js' and ui/index.ts")
+            elif mode == "frame":
+                fe = str(page.get("frame_entry", ""))
+                ep = pathlib.PurePosixPath(fe)
+                if not fe.startswith("ui/dist/") or ".." in ep.parts or ep.suffix not in {".js", ".mjs"}:
+                    errors.append(f"invalid [[ui.pages]] frame_entry: {fe!r}")
+                else:
+                    src_ext = ".ts" if ep.suffix == ".js" else ".mts"
+                    rel_tail = pathlib.PurePosixPath(fe[len("ui/dist/"):]).with_suffix(src_ext)
+                    if not (plugin_dir / "ui" / rel_tail).is_file():
+                        errors.append(f"missing TypeScript source for frame_entry: {fe!r}")
+            else:
+                errors.append(f"invalid [[ui.pages]].mode: {mode!r}")
+
 for path in plugin_dir.rglob("*"):
     if path.is_file() and path.suffix.lower() in {".js", ".mjs", ".cjs", ".jsx"}:
         if "dist" not in path.relative_to(plugin_dir).parts:

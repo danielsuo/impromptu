@@ -1,5 +1,5 @@
 // Fail-closed Unified Blocks plugin provenance/block gate & `<imp-frame>` host (specs/blocks.md §§2.6, 6.1, 8 #2, 9.1(1), OD-5(A)).
-import type { ImpClient } from '@imp/core/client';
+import type { ImpClient } from '@imp/core/host/client';
 import type { JsonSchema } from '@imp/core/dispatch';
 import { type Capability, type CapabilityManifest, clampTaintedManifest, isReadOnlyCapability } from '@imp/core/doors';
 import {
@@ -292,7 +292,7 @@ function isValidScopeToken(scope: unknown): scope is string {
   );
 }
 
-function parseBlockCapabilityManifest(
+export function parseBlockCapabilityManifest(
   raw: unknown,
   opts: { readonly firstParty: boolean; readonly forceTainted: boolean },
 ): CapabilityManifest | null {
@@ -726,7 +726,12 @@ function normalizeUiDocumentJson(
 
   let commands = clean['commands'];
   if (tainted && Array.isArray(commands)) {
-    commands = commands.filter((c) => isPlainObject(c) && c['door'] === 'read');
+    commands = commands.filter((c) => {
+      if (!isPlainObject(c) || c['door'] !== 'read') return false;
+      if (isPlainObject(c['op']) && Object.hasOwn(c['op'], 'call')) return false;
+      const caps = c['capabilities'];
+      return Array.isArray(caps) && caps.every((k) => isValidCapability(k) && isReadOnlyCapability(k));
+    });
   }
 
   const normalized: Record<string, unknown> = {

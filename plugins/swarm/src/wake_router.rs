@@ -16,11 +16,11 @@ use crate::conversation::{
     BRANCH_TAG, DIFF_COMMENT_TAG, DIFF_REVIEW_TAG, MESSAGE_TAG,
 };
 use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE};
-use crate::goal_pm::{
+use crate::task_shepherd::{
     body_to_targets_other_owner, is_lead_target_state, is_pm_shepherd_actor_state, is_same_actor,
     is_scoped_pm_shepherd_node, resolve_active_pm_for_node_state, resolve_active_pm_for_task_state,
-    resolve_event_goal_shepherd, GoalShepherd, ShepherdCandidateView, ShepherdRouteCtx,
-    ShepherdTargetCache, ShepherdWakeAction, EVENT_GOAL_PM_RECEIPT, ROLE_PM,
+    resolve_event_goal_shepherd, TaskShepherd, ShepherdCandidateView, ShepherdRouteCtx,
+    ShepherdTargetCache, ShepherdWakeAction, EVENT_TASK_PM_RECEIPT, ROLE_PM,
 };
 use crate::review_gate::{
     EDGE_ASSIGNED_TO, EDGE_REVIEW_BY, EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED,
@@ -1130,7 +1130,7 @@ impl WakeRouter {
         // `agent.page_in_failed` and `goal.pm_receipt` are automated supervisor events often
         // emitted under `agent:lead` targeting `role:lead`. Attribute self-suppression to the
         // subject `actor_id`/`pm_id`/`principal` so it never self-wakes while `lead` receives it.
-        let suppressed_actor = matches!(k, EVENT_AGENT_PAGE_IN_FAILED | EVENT_GOAL_PM_RECEIPT)
+        let suppressed_actor = matches!(k, EVENT_AGENT_PAGE_IN_FAILED | EVENT_TASK_PM_RECEIPT)
             .then(|| {
                 ev.payload
                     .get("pm_id")
@@ -1165,7 +1165,7 @@ impl WakeRouter {
         }
         let is_global_circuit = k == EVENT_TASK_DISPATCH_RESUME
             || ev.payload.get("global_circuit_open").and_then(Value::as_bool) == Some(true);
-        let is_receipt = k == EVENT_GOAL_PM_RECEIPT;
+        let is_receipt = k == EVENT_TASK_PM_RECEIPT;
         if is_receipt
             && !raw_targets.iter().any(|t| {
                 t.starts_with("role:") || t.starts_with("agent:") || t.starts_with("human:")
@@ -1177,7 +1177,7 @@ impl WakeRouter {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(crate::goal_pm::TAG_ROLE_LEAD);
+                .unwrap_or(crate::task_shepherd::TAG_ROLE_LEAD);
             raw_targets.insert(recipient.to_string());
         }
         let receipt_escalated = is_receipt
@@ -2076,60 +2076,9 @@ fn is_urgent_signal(tags: &[String], body: &Value) -> bool {
         || has_needs_decision(body)
 }
 
-fn is_inline_code_tag(html: &str) -> Option<bool> {
-    let s = html.trim().strip_prefix('<')?.strip_suffix('>')?.trim();
-    if let Some(rest) = s.strip_prefix('/') {
-        return matches!(rest.trim().to_ascii_lowercase().as_str(), "code" | "pre")
-            .then_some(false);
-    }
-    let name = s.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
-    (!s.ends_with('/') && matches!(name.to_ascii_lowercase().as_str(), "code" | "pre"))
-        .then_some(true)
-}
-
-/// Strips CommonMark inline code spans, fenced/indented code blocks (including indented, tilde,
-/// blockquoted, list-nested, and unclosed fences), autolinks, and HTML `<code>`/`<pre>` blocks via
-/// `pulldown-cmark` before scanning for `@mention` and `@role:*` tokens.
-pub(crate) fn strip_markdown_code(text: &str) -> String {
-    use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
-    let mut out = String::with_capacity(text.len());
-    let (mut code_depth, mut autolink_depth, mut html_code_depth) = (0usize, 0usize, 0usize);
-    for ev in Parser::new(text) {
-        match ev {
-            Event::Start(Tag::CodeBlock(_)) => code_depth += 1,
-            Event::End(TagEnd::CodeBlock) => {
-                code_depth = code_depth.saturating_sub(1);
-                out.push('\n');
-            }
-            Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => {
-                autolink_depth += 1;
-            }
-            Event::End(TagEnd::Link) if autolink_depth > 0 => {
-                autolink_depth -= 1;
-                out.push(' ');
-            }
-            Event::InlineHtml(h) => {
-                match is_inline_code_tag(&h) {
-                    Some(true) => html_code_depth += 1,
-                    Some(false) => html_code_depth = html_code_depth.saturating_sub(1),
-                    None => {}
-                }
-                out.push(' ');
-            }
-            Event::Code(_) | Event::Html(_) => out.push(' '),
-            Event::Text(t) if code_depth == 0 && autolink_depth == 0 && html_code_depth == 0 => {
-                out.push_str(&t);
-            }
-            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item) => {
-                html_code_depth = 0;
-                out.push('\n');
-            }
-            Event::SoftBreak | Event::HardBreak | Event::End(_) => out.push('\n'),
-            _ => {}
-        }
-    }
-    out
-}
+use crate::mention_mask::{
+    is_blocked_mention_lead, is_inside_url_span, strip_markdown_code, MAX_PROSE_MENTION_LEN,
+};
 
 fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
     let mut src = MentionSources::default();
@@ -2148,29 +2097,41 @@ fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
         }
     }
 
+    if !text.contains('@') {
+        return src;
+    }
     let prose = strip_markdown_code(text);
     let bytes = prose.as_bytes();
+    let mut url_cache: (usize, usize, Option<usize>) = (0, 0, None);
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let boundary_ok =
-                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if boundary_ok {
-                let start = i + 1;
-                let mut end = start;
+        if bytes[i] == b'@' && (i == 0 || !is_blocked_mention_lead(bytes[i - 1])) {
+            let start = i + 1;
+            if start < bytes.len() && bytes[start].is_ascii_alphanumeric() {
+                let mut end = start + 1;
                 while end < bytes.len()
                     && (bytes[end].is_ascii_alphanumeric()
                         || matches!(bytes[end], b'_' | b'-' | b':' | b'.'))
                 {
                     end += 1;
                 }
-                let tok = prose[start..end].trim_end_matches(['.', ':', '-']);
-                if let Some(role) = strip_prefix_ci(tok, "role:") {
-                    if !role.is_empty() {
-                        src.prose_roles.insert(role.to_ascii_lowercase());
+                if bytes.get(end) != Some(&b'@') && !is_inside_url_span(bytes, i, &mut url_cache) {
+                    let raw_tok = &prose[start..end];
+                    if let Some(raw_role) = strip_prefix_ci(raw_tok, "role:") {
+                        let role = raw_role.trim_end_matches(['.', ':', '-']);
+                        if !role.is_empty()
+                            && !role.contains(':')
+                            && role.as_bytes()[0].is_ascii_alphanumeric()
+                            && 5 + role.len() <= MAX_PROSE_MENTION_LEN
+                        {
+                            src.prose_roles.insert(role.to_ascii_lowercase());
+                        }
+                    } else {
+                        let tok = raw_tok.trim_end_matches(['.', ':', '-']);
+                        if !tok.is_empty() && tok.len() <= MAX_PROSE_MENTION_LEN {
+                            src.prose_direct.insert(tok.to_string());
+                        }
                     }
-                } else if !tok.is_empty() {
-                    src.prose_direct.insert(tok.to_string());
                 }
                 i = end;
                 continue;
@@ -2182,8 +2143,9 @@ fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
 }
 
 /// Extracts `(direct_actor_refs, role_names)` from free text (ignoring `@mention` and `@role:*`
-/// tokens inside CommonMark inline code spans, fenced code blocks, and indented code blocks) and
-/// explicit structured `notify` / `agents_to_notify` arrays.
+/// tokens inside CommonMark code spans/fences/indented blocks, URLs/emails, HTML
+/// `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>`) and explicit structured
+/// `notify` / `agents_to_notify` arrays.
 pub fn extract_mentions_and_roles(
     text: &str,
     body: &Value,
@@ -2323,7 +2285,7 @@ async fn apply_goal_shepherd_routing(
 
 async fn expand_role_for_scope(
     role: &str,
-    shepherd: Option<&GoalShepherd>,
+    shepherd: Option<&TaskShepherd>,
     redirect_lead: bool,
     sf: &StateFn,
 ) -> Result<Vec<String>, String> {

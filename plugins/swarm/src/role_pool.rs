@@ -946,7 +946,7 @@ pub fn pool_principal_for_scope(
     let round = round.max(1);
     let attempt = attempt.max(1);
     if pool.binding == PoolBinding::GoalShepherd {
-        return crate::goal_pm::task_pm_principal(scope_id);
+        return crate::task_shepherd::task_pm_principal(scope_id);
     }
     if pool.legacy_id_format
         && total_seats <= 1
@@ -1777,7 +1777,7 @@ pub fn build_pool_child_spec(req: PoolSpawnRequest<'_>) -> Result<ChildSpec, Str
         format!("{TAG_PREFIX_POOL}{}", pool.role),
     ];
     if pool.binding == PoolBinding::GoalShepherd {
-        tags.push(crate::goal_pm::TAG_ROLE_PM.to_string());
+        tags.push(crate::task_shepherd::TAG_ROLE_PM.to_string());
     }
     for t in req.extra_tags {
         if !tags.contains(t) {

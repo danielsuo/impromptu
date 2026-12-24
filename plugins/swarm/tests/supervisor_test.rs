@@ -1582,6 +1582,12 @@ async fn inproc_child_isolates_parent_sources_and_lifecycle_hooks_and_routes_sel
         )
         .unwrap()
         .id;
+    impromptu_swarm::actor_upsert(
+        &store,
+        &Caller::new("lead"),
+        impromptu_swarm::ActorUpsertReq::default(),
+    )
+    .unwrap();
     set_working_on(&store, &Caller::new("lead"), Some(&task_id)).unwrap();
     let _ = attach_error_escalation(
         &mut parent,
@@ -4536,11 +4542,19 @@ async fn ephemeral_lifecycle_marks_exited_and_boot_reconciled_retired_and_hides_
         ActorLifecycle::EphemeralRetired
     );
 
-    // Fresh re-upsert of `w-task-6243-a1` clears `retired` + `meta.retired*`.
-    let revived = actor_upsert(
+    // Unprivileged self-upsert refuses to un-retire; host-authorized respawn clears `retired` +
+    // `meta.retired*` and cleanly reactivates the worker.
+    assert!(actor_upsert(
         &st,
         &Caller::new("w-task-6243-a1"),
         ActorUpsertReq { id: Some("w-task-6243-a1".into()), ..Default::default() },
+    )
+    .is_err());
+    let revived = impromptu_swarm::actor_upsert_host_spawn(
+        &st,
+        &Caller::new("w-task-6243-a1"),
+        ActorUpsertReq { id: Some("w-task-6243-a1".into()), ..Default::default() },
+        &["actor".into()],
     )
     .unwrap();
     assert!(!is_retired_actor(&revived));

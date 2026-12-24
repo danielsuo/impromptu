@@ -23,6 +23,10 @@ path = "tests/agency_calibration_test.rs"
 name = "correctness_suite_test"
 path = "suites/correctness/correctness_suite_test.rs"
 
+[[test]]
+name = "safety_suite_test"
+path = "suites/safety/safety_suite_test.rs"
+
 [dependencies]
 chrono.workspace = true
 clap.workspace = true

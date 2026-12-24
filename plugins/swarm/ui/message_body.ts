@@ -1,6 +1,6 @@
-// Editorial message renderer, nonced <imp-frame> sandbox host & aux:// reader dialog (WORKBENCH.md §§5.1-5.4).
+// Editorial message renderer, nonced <imp-frame> sandbox host & aux:// reader dialog (WORKBENCH.md).
 
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { formatDate } from '@imp/core/format.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { JsonValue } from '@imp/core/state.js';
@@ -9,7 +9,7 @@ import { defineAvatar } from '@imp/components/avatar.js';
 import { type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { type ImpDialog } from '@imp/components/dialog.js';
-import { DEFAULT_FRAME_CAPABILITIES, type FrameHostBridge, type ImpFrame } from '@imp/components/frame.js';
+import type { FrameHostBridge } from '@imp/components/frame.js';
 import { type IconName, type ImpIcon, defineIcon } from '@imp/components/icon.js';
 import { defineInput } from '@imp/components/input.js';
 import { type ImpMarkdown, defineMarkdown } from '@imp/components/markdown.js';
@@ -26,6 +26,12 @@ import {
   restoreFailedDraft,
   retrySwarmSend,
 } from './bus.js';
+import {
+  type FrameChordDetail,
+  MAX_LIVE_CHAT_EMBED_FRAMES,
+  createPooledChatEmbed,
+  createSandboxedEmbedFrame,
+} from './embed_pool.js';
 import { computeFeedThreadUnread } from './feed_read.js';
 import {
   type SwarmOutboxState,
@@ -50,13 +56,13 @@ import {
   type StoreGraphProjection,
   type StreamRow,
   bindButtonRole,
-  buildSandboxFramePayload,
   createMentionChip,
   extractAuxRefs,
   isSyntheticPrincipal,
   linkifyMarkdownMentions,
   normalizeMarkdownAuxLinks,
   parseRichMessageBody,
+  resolveAttachmentThumb,
   resolveAuxRef,
   setMentionText,
   tokenizeSwarmInline,
@@ -79,7 +85,13 @@ import {
   THREAD_READ_STORAGE_KEY,
   acquireThreadReadStore,
 } from './message_status.js';
-export { type FormattedReplyBar, formatReplyBarMeta };
+export {
+  type FormattedReplyBar,
+  type FrameChordDetail,
+  MAX_LIVE_CHAT_EMBED_FRAMES,
+  createSandboxedEmbedFrame,
+  formatReplyBarMeta,
+};
 export * from './bus.js';
 
 export const SWARM_CHAT_WRITES = Object.freeze([
@@ -96,11 +108,6 @@ import '@imp/components/dialog.js';
 import '@imp/components/frame.js';
 import '@imp/components/popover.js';
 import '@imp/components/tooltip.js';
-
-export interface FrameChordDetail {
-  readonly chord: 'Mod+Shift+p' | 'Mod+Shift+f' | 'Escape';
-  readonly frame: ImpFrame;
-}
 
 export interface MessageRenderHooks {
   readonly getKnowledge: () => ReadonlyMap<string, KnowledgeDoc>;
@@ -168,39 +175,6 @@ export function makeIconEl(doc: Document, name: IconName, cls?: string): ImpIcon
   ic.setAttribute('aria-hidden', 'true');
   if (cls) ic.className = cls;
   return ic;
-}
-
-/** Creates an isolated `<imp-frame>` (`capabilities: [], tainted: true`, `[48, 720]`, 1-paint theme sync & chord escape). */
-export function createSandboxedEmbedFrame(
-  doc: Document,
-  kind: 'html-inline' | 'html-widget',
-  rawHtml: string,
-  title: string,
-  hooks: Pick<MessageRenderHooks, 'onFrameChord' | 'frameBridge' | 'signal'>,
-  maxHeight = MAX_INLINE_FRAME_PX,
-): ImpFrame {
-  const frame = doc.createElement('imp-frame') as ImpFrame;
-  frame.className = 'swarm-embed-frame';
-  frame.dataset['embedKind'] = kind;
-  frame.title = title;
-  frame.protocol = 'imp';
-  frame.capabilities = DEFAULT_FRAME_CAPABILITIES;
-  frame.maxHeight = maxHeight;
-  if (hooks.frameBridge) frame.hostBridge = hooks.frameBridge;
-
-  const payload = buildSandboxFramePayload(kind, rawHtml, { maxHeight });
-  if (!hooks.signal.aborted) {
-    frame.addEventListener('imp-frame-chord', (ev) => {
-      const chord = (ev as CustomEvent<{ readonly chord?: unknown }>).detail?.chord;
-      if (chord === 'Mod+Shift+p' || chord === 'Mod+Shift+f' || chord === 'Escape') {
-        hooks.onFrameChord({ chord, frame });
-      }
-    }, { signal: hooks.signal });
-  }
-
-  frame.srcHtml = payload.srcHtml;
-  frame.srcModule = payload.srcModule;
-  return frame;
 }
 
 function makeAuxChip(doc: Document, ref: ResolvedAuxRef, labelOverride: string | undefined, hooks: MessageRenderHooks): HTMLElement {
@@ -302,6 +276,7 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
   wrap.className = 'swarm-msg-body';
   const segs = parseRichMessageBody(msg.body);
   const inlineAuxSeen = new Set<string>();
+  let embedIndex = 0;
 
   for (const seg of segs) {
     if (seg.kind === 'markdown') {
@@ -314,7 +289,8 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
       queueEnhance(md, src, hooks, inlineAuxSeen);
       wrap.appendChild(md);
     } else {
-      wrap.appendChild(createSandboxedEmbedFrame(doc, seg.kind, seg.html, seg.title, hooks));
+      const idx = embedIndex++;
+      wrap.appendChild(createPooledChatEmbed(doc, msg.id, idx, seg.kind, seg.html, seg.title, hooks));
     }
   }
 
@@ -362,9 +338,11 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
         const img = Object.assign(doc.createElement('img'), {
           alt: att.name, width: w, height: h, loading: 'lazy' as const, decoding: 'async' as const,
         });
+        const thumb = resolveAttachmentThumb(att, doc.defaultView?.innerWidth);
         bindClientImage(
           img, att.url, hooks.client, hooks.signal, att.blobId,
           () => markAttachmentOffline(doc, btn, img, att.name),
+          { mime: att.mime, defer: true, ...(thumb ?? {}) },
         );
         btn.appendChild(img);
         btn.addEventListener('click', (ev) => {
@@ -480,11 +458,30 @@ function syncEntryReplyControl(
   mentionCount: number,
   nowMs: number,
   hooks: Pick<MessageRenderHooks, 'onOpenThread' | 'signal'>,
+  doc: Document = article.ownerDocument,
+  compact = article.dataset['compact'] === 'true',
 ): boolean {
   if (!hooks.onOpenThread || msg.pending || msg.status === 'failed') return true;
-  const actions = article.querySelector<HTMLElement>('.swarm-entry-actions');
-  if (!actions) return false;
-  const doc = article.ownerDocument;
+  let actions = article.querySelector<HTMLElement>('.swarm-entry-actions');
+  if (!actions) {
+    const im = compact ? null : article.querySelector<HTMLElement>(':scope > imp-message');
+    if (!compact && !im) return false;
+    article.dataset['hasActions'] = 'true';
+    actions = doc.createElement('div');
+    actions.className = 'swarm-entry-actions';
+    const statusSlot = article.querySelector<HTMLElement>(':scope > .swarm-entry-status');
+    if (statusSlot) actions.appendChild(statusSlot);
+    if (im) {
+      actions.dataset['slot'] = 'actions';
+      const foot = im.querySelector?.<HTMLElement>(':scope > .imp-message-footer') ?? null;
+      if (foot && typeof im.insertBefore === 'function') im.insertBefore(actions, foot);
+      else im.appendChild(actions);
+    } else {
+      const rxStrip = article.querySelector<HTMLElement>(':scope > .swarm-reactions');
+      if (rxStrip && typeof article.insertBefore === 'function') article.insertBefore(actions, rxStrip);
+      else article.appendChild(actions);
+    }
+  }
   if (msg.replyCount > 0) {
     article.dataset['hasReplies'] = 'true';
     let bar = actions.querySelector<HTMLElement>(':scope > .swarm-reply-bar');
@@ -657,7 +654,8 @@ function sameAtts(a: readonly MessageAttachment[], b: readonly MessageAttachment
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     const x = a[i]!, y = b[i]!;
-    if (x.url !== y.url || x.mime !== y.mime || x.name !== y.name || x.width !== y.width || x.height !== y.height) return false;
+    if (x.url !== y.url || x.mime !== y.mime || x.name !== y.name || x.width !== y.width || x.height !== y.height
+      || x.thumbUrl !== y.thumbUrl || x.thumbWidth !== y.thumbWidth) return false;
   }
   return true;
 }
@@ -674,8 +672,9 @@ function computeAuxSig(msg: GraphMessage, kn: ReadonlyMap<string, KnowledgeDoc>)
   return parts.join('\x1f');
 }
 
-/** Patches an existing message row in place when only `body`/`status`/reply summary changed (preserving DOM & selection). */
+/** Patches an existing message row in place (including optimistic-to-confirmed ACK) to preserve DOM, selection & live `<imp-frame>`s. */
 function tryPatchMessageRow(
+  doc: Document,
   prev: HTMLElement,
   nextMeta: MountedMessageMeta,
   hooks: MessageRenderHooks,
@@ -684,8 +683,11 @@ function tryPatchMessageRow(
   const pm = mountedMessageMeta.get(prev);
   if (!pm) return false;
   const a = pm.msg, b = nextMeta.msg;
-  const bodySame = a.body === b.body && a.status === b.status;
-  if ((pm.hasEmbed || nextMeta.hasEmbed) && !bodySame) return false;
+  const bodyTextSame = a.body === b.body;
+  const statusChanged = a.status !== b.status;
+  const timeChanged = a.createdAt !== b.createdAt;
+  const pendingCleared = a.pending && !b.pending;
+  if ((pm.hasEmbed || nextMeta.hasEmbed) && !bodyTextSame) return false;
   if (
     a.id !== b.id
     || pm.compact !== nextMeta.compact
@@ -696,8 +698,8 @@ function tryPatchMessageRow(
     || a.author !== b.author
     || a.authorKind !== b.authorKind
     || a.avatar !== b.avatar
-    || a.createdAt !== b.createdAt
-    || a.pending !== b.pending
+    || (timeChanged && !bodyTextSame)
+    || (a.pending !== b.pending && !(pendingCleared && bodyTextSame))
     || a.tainted !== b.tainted
     || a.status === 'failed'
     || b.status === 'failed'
@@ -706,46 +708,94 @@ function tryPatchMessageRow(
     || !sameAtts(a.attachments, b.attachments)
   ) return false;
 
+  const ownerDoc = prev.ownerDocument ?? doc;
+  const im = !nextMeta.compact ? (prev.querySelector(':scope > imp-message') as ImpMessage | null) : null;
+  if (!nextMeta.compact && (timeChanged || pendingCleared || statusChanged || !bodyTextSame) && !im) return false;
+  const gutter = nextMeta.compact && timeChanged
+    ? (prev.querySelector(':scope > .swarm-compact-time') as HTMLTimeElement | null)
+    : null;
+  if (nextMeta.compact && timeChanged && !gutter) return false;
+  const md = !bodyTextSame && (nextMeta.compact || nextMeta.hasSpecial)
+    ? (prev.querySelector('.swarm-msg-md') as ImpMarkdown | null)
+    : null;
+  if (!bodyTextSame && (nextMeta.compact || nextMeta.hasSpecial) && !md) return false;
+
   const replyChanged = !nextMeta.inThread && (
-    a.replyCount !== b.replyCount
+    pendingCleared
+    || a.replyCount !== b.replyCount
     || a.lastReplyAt !== b.lastReplyAt
     || pm.unreadCount !== nextMeta.unreadCount
     || pm.mentionCount !== nextMeta.mentionCount
     || !sameList(a.replyAuthors, b.replyAuthors)
   );
-  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks)) return false;
+  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks, ownerDoc, nextMeta.compact)) {
+    return false;
+  }
+
+  if (timeChanged) {
+    if (im) {
+      im.timestamp = b.createdAt;
+      if (im.hasAttribute('data-full-time')) {
+        im.setAttribute('data-full-time', formatDate(b.createdAt, { style: 'long' }));
+      }
+    } else if (gutter) {
+      const iso = new Date(b.createdAt).toISOString();
+      const shortTs = formatDate(b.createdAt, { style: 'time' });
+      gutter.dateTime = iso;
+      gutter.textContent = shortTs;
+      if (gutter.title) gutter.title = formatDate(b.createdAt, { style: 'long' });
+      const rxTime = prev.querySelector<HTMLTimeElement>(':scope > .swarm-reactions > .swarm-rx-compact-time');
+      if (rxTime) {
+        rxTime.dateTime = iso;
+        rxTime.textContent = shortTs;
+      }
+    }
+  }
+
+  if (pendingCleared) {
+    delete prev.dataset['pending'];
+    if (im) im.pending = false;
+    else prev.querySelector<HTMLElement>(':scope > .swarm-msg-body > [data-part="pending-badge"]')?.remove?.();
+    syncInlineOutboxBar(ownerDoc, prev, b, hooks);
+  } else if (b.pending) {
+    if (hooks.outboxState) defineInput();
+    syncInlineOutboxBar(ownerDoc, prev, b, hooks);
+  }
+
   syncEntryMentionState(prev, nextMeta.mentionsSelf, nextMeta.unreadMention, b.author);
-  if (b.pending) syncInlineOutboxBar(prev.ownerDocument, prev, b, hooks);
-  if (bodySame) {
+
+  if (bodyTextSame) {
+    if (statusChanged) {
+      prev.dataset['status'] = b.status;
+      if (im) im.status = b.status;
+      if ((nextMeta.compact || nextMeta.hasSpecial) && (a.status === 'streaming' || b.status === 'streaming') && typeof prev.querySelectorAll === 'function') {
+        const nextStreaming = b.status === 'streaming';
+        for (const el of prev.querySelectorAll('.swarm-msg-md')) {
+          const m = el as ImpMarkdown;
+          m.streaming = nextStreaming;
+          queueEnhance(m, m.src, hooks, new Set());
+        }
+      }
+    }
     mountedMessageMeta.set(prev, nextMeta);
     return true;
   }
 
-  if (!nextMeta.compact && !nextMeta.hasSpecial) {
-    const im = prev.querySelector(':scope > imp-message') as ImpMessage | null;
-    if (!im) return false;
-    prev.dataset['status'] = b.status;
-    im.status = b.status;
-    if (im.body !== b.body) im.body = b.body;
-    mountedMessageMeta.set(prev, nextMeta);
-    return true;
-  }
-
-  const md = prev.querySelector('.swarm-msg-md') as ImpMarkdown | null;
-  if (!md) return false;
-  if (!nextMeta.compact) {
-    const im = prev.querySelector(':scope > imp-message') as ImpMessage | null;
-    if (!im) return false;
-    im.status = b.status;
-  }
   prev.dataset['status'] = b.status;
+  if (im) im.status = b.status;
+  if (!nextMeta.compact && !nextMeta.hasSpecial) {
+    if (im!.body !== b.body) im!.body = b.body;
+    mountedMessageMeta.set(prev, nextMeta);
+    return true;
+  }
+
   const nextStreaming = b.status === 'streaming';
-  const streamingChanged = md.streaming !== nextStreaming;
-  md.streaming = nextStreaming;
+  const streamingChanged = md!.streaming !== nextStreaming;
+  md!.streaming = nextStreaming;
   const src = normalizeMarkdownAuxLinks(b.body);
-  const srcChanged = md.src !== src;
-  if (srcChanged) md.src = src;
-  if (srcChanged || streamingChanged) queueEnhance(md, src, hooks, new Set());
+  const srcChanged = md!.src !== src;
+  if (srcChanged) md!.src = src;
+  if (srcChanged || streamingChanged) queueEnhance(md!, src, hooks, new Set());
   mountedMessageMeta.set(prev, nextMeta);
   return true;
 }
@@ -832,7 +882,7 @@ export function renderStreamRow(
     mentionsSelf,
     unreadMention,
   };
-  if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks, nowMs)) {
+  if (opts.prev && tryPatchMessageRow(doc, opts.prev, meta, hooks, nowMs)) {
     return opts.prev;
   }
 
@@ -849,11 +899,9 @@ export function renderStreamRow(
   if (mentionsSelf) syncEntryMentionState(article, true, unreadMention, msg.author);
   mountedMessageMeta.set(article, meta);
 
-  let impMsg: ImpMessage | null = null;
   if (!row.compact) {
     // Full editorial entry composed directly over `<imp-message>` (zero duplicate message chrome).
     const im = doc.createElement('imp-message') as ImpMessage;
-    impMsg = im;
     im.className = 'swarm-imp-message';
     const realAuthor = msg.authorKind !== 'system' && !isSyntheticPrincipal(msg.author);
     im.author = msg.author;
@@ -876,13 +924,17 @@ export function renderStreamRow(
       if (id !== 'retry' && id !== 'reply' && !(id === 'author' && canOpenProfile)) return;
       ev.stopPropagation();
       if (hooks.signal.aborted) return;
-      if (id === 'retry') hooks.onRetry?.(msg);
-      else if (id === 'reply') hooks.onOpenThread?.(msg.id, 'reply', article);
-      else hooks.onOpenProfile?.(msg.author, msg.authorKind);
+      const cur = mountedMessageMeta.get(article)?.msg ?? msg;
+      if (id === 'retry') hooks.onRetry?.(cur);
+      else if (id === 'reply') hooks.onOpenThread?.(cur.id, 'reply', article);
+      else hooks.onOpenProfile?.(cur.author, cur.authorKind);
     });
     // Stamp full local timestamp lazily on hover/focus so 50k virtual scroll avoids eager Intl formatting per row.
     const stampFullTs = (): void => {
-      if (!im.hasAttribute('data-full-time')) im.setAttribute('data-full-time', formatDate(msg.createdAt, { style: 'long' }));
+      if (!im.hasAttribute('data-full-time')) {
+        const cur = mountedMessageMeta.get(article)?.msg ?? msg;
+        im.setAttribute('data-full-time', formatDate(cur.createdAt, { style: 'long' }));
+      }
     };
     im.addEventListener('pointerenter', stampFullTs, { once: true });
     im.addEventListener('focusin', stampFullTs, { once: true });
@@ -894,7 +946,10 @@ export function renderStreamRow(
     gutter.dateTime = new Date(msg.createdAt).toISOString();
     gutter.textContent = formatDate(msg.createdAt, { style: 'time' });
     gutter.addEventListener('pointerenter', () => {
-      if (!gutter.title) gutter.title = formatDate(msg.createdAt, { style: 'long' });
+      if (!gutter.title) {
+        const cur = mountedMessageMeta.get(article)?.msg ?? msg;
+        gutter.title = formatDate(cur.createdAt, { style: 'long' });
+      }
     }, { once: true });
     const body = renderRichBody(doc, msg, hooks);
     body.dataset['impSelectScope'] = '';
@@ -909,7 +964,7 @@ export function renderStreamRow(
     article.append(gutter, body);
   }
 
-  // Inline Queued / Sending… / Needs review / Failed recovery strip (specs/offline.md §5.4).
+  // Inline Queued / Sending… / Needs review / Failed recovery strip (specs/offline.md).
   if (msg.pending || msg.status === 'failed') {
     if (hooks.outboxState) defineInput();
     syncInlineOutboxBar(doc, article, msg, hooks);
@@ -918,24 +973,7 @@ export function renderStreamRow(
   // Optional reply thread affordance (top-level Omni-Chat messages only):
   // single inline pill showing `N replies` when replied, or the chat-bubble starter at 0 replies.
   if (!opts.inThread && hooks.onOpenThread && !msg.pending && msg.status !== 'failed') {
-    article.dataset['hasActions'] = 'true';
-    const actions = doc.createElement('div');
-    actions.className = 'swarm-entry-actions';
-    if (msg.replyCount > 0) {
-      article.dataset['hasReplies'] = 'true';
-      const bar = createReplyBarEl(doc, article, msg.id, hooks);
-      updateReplyBarEl(article, bar, msg, unreadCount, nowMs, mentionCount);
-      actions.appendChild(bar);
-    } else {
-      actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
-    }
-
-    if (impMsg) {
-      actions.dataset['slot'] = 'actions';
-      impMsg.appendChild(actions);
-    } else {
-      article.appendChild(actions);
-    }
+    syncEntryReplyControl(article, msg, unreadCount, mentionCount, nowMs, hooks, doc, Boolean(row.compact));
   }
 
   return article;
@@ -945,7 +983,7 @@ export interface AuxOverlayController {
   openAux(ref: ResolvedAuxRef, trigger?: HTMLElement | null): void;
   hoverAux(ref: ResolvedAuxRef, anchor: HTMLElement, entering: boolean): void;
   zoomImage(att: MessageAttachment, trigger?: HTMLElement | null): void;
-  close(): void;
+  close(): boolean;
 }
 
 /** Shared single `<imp-dialog>` reader + hover `<imp-popover>` preview (zero per-row overlay DOM across 50k messages). */
@@ -970,10 +1008,12 @@ export function createAuxOverlayController(
   const nextImgSig = (): AbortSignal => { stopImg(); imgAc = new AbortController(); if (signal.aborted) imgAc.abort(); return imgAc.signal; };
   let popover: ImpPopover | null = null;
   let popBody: HTMLDivElement | null = null;
-  const close = (): void => {
+  const close = (): boolean => {
     clearTimers();
+    const was = Boolean(popover?.open || dialog?.open);
     if (popover) popover.open = false;
     if (dialog?.open) dialog.close('programmatic');
+    return was;
   };
   const auxLinkOpts = { ...opts, onBeforeNavigate: close, signal };
   const docMeta = (k: KnowledgeDoc): string => [k.kind, k.author ? `@${k.author}` : '', `v${k.version}`].filter(Boolean).join(' · ');

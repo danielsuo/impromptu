@@ -57,6 +57,10 @@ name = "inspect_cli_test"
 path = "tests/inspect_cli_test.rs"
 
 [[test]]
+name = "plugin_setup_cli_test"
+path = "tests/plugin_setup_cli_test.rs"
+
+[[test]]
 name = "plugin_disable_modularity_test"
 path = "tests/plugin_disable_modularity_test.rs"
 
@@ -82,13 +86,18 @@ clap.workspace = true
 dirs.workspace = true
 flate2.workspace = true
 hex.workspace = true
+impromptu_acp.workspace = true
+impromptu_agents.workspace = true
+impromptu_claude.workspace = true
 impromptu_codemode.workspace = true
+impromptu_codex.workspace = true
 impromptu_compaction.workspace = true
 impromptu_core.workspace = true
 impromptu_cron.workspace = true
 impromptu_feedback.workspace = true
 impromptu_flywheel.workspace = true
 impromptu_fs.workspace = true
+impromptu_gemini.workspace = true
 impromptu_github.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_mcp.workspace = true

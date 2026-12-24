@@ -196,6 +196,11 @@ function buildHtml(origin: string): string {
       const mentionsSig = reactive.signal(cfg.mentions ?? []);
       const extraProviders = reactive.signal(cfg.extraProviders ?? []);
       const disabledSig = reactive.signal(cfg.disabledPlugins ?? []);
+      const composerSig = reactive.computed(() =>
+        disabledSig.value.includes('swarm')
+          ? null
+          : { commandId: 'swarm.message.send', targetPageId: 'chat', detailParam: 'thread', supportsAttachments: true },
+      );
       const mounted = wb.mountWorkbenchOmnibox(dock, {
         view: reactive.signal('chat'),
         thread: reactive.signal(''),
@@ -205,11 +210,12 @@ function buildHtml(origin: string): string {
         keyEngine,
         state: uiState,
         slashAliases: [],
+        composer: composerSig,
         isPluginDisabled: (p) => disabledSig.value.includes(p),
         getMentionCandidates: () => mentionsSig.value,
         extraProviders,
         uploadAttachment: async () => { throw new Error('unused'); },
-        jumpToChat: () => {},
+        jumpToTarget: () => {},
         signal: ac.signal,
       });
       return {
@@ -759,6 +765,12 @@ describe('omnibox @mention deduplication & canonical icons (CDP)', { skip: SKIP_
       const handle = T.wb.mountWorkbench(host, {
         connectEvents: false,
         loadPlugins: false,
+        initialPages: [
+          { id: 'chat', plugin: 'swarm', title: 'Chat', icon: 'message-circle', layout: 'split', widget: 'swarm.feed', detailWidget: 'swarm.thread', detailParam: 'thread', params: ['channel', 'thread', 'q'] },
+        ],
+        initialPlugins: [
+          { plugin: 'swarm', composer: { commandId: 'swarm.message.send', targetPageId: 'chat', detailParam: 'thread', supportsAttachments: true } },
+        ],
         url: T.wb.createMemoryUrlDriver(''),
         draftPersistence: { loadSync: () => ({}), save: () => {} },
         backend: {
@@ -786,7 +798,7 @@ describe('omnibox @mention deduplication & canonical icons (CDP)', { skip: SKIP_
       const beforePlugin = T.snapPopup(box).rows.map((r) => r.label);
 
       // Once swarm registers its live '@' provider, passive stale bootstrap 'stale-ghost' must disappear.
-      handle.registerPlugin({ id: 'swarm', omniboxProviders: [swarmProv] });
+      handle.registerPlugin({ plugin: 'swarm', omniboxProviders: [swarmProv] });
       await T.typeInto(box, '@');
       const afterPlugin = T.snapPopup(box).rows.map((r) => r.label);
 

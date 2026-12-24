@@ -377,6 +377,99 @@ const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
 const SENSITIVE_ENV_PREFIXES: &[&str] = &["OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_", "CREDENTIAL"];
 const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &["IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN"];
 
+const FORBIDDEN_SECRET_INJECT_EXACT: &[&str] = &[
+    "PATH", "HOME", "USER", "SHELL", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "CDPATH",
+    "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "RUSTFLAGS",
+    "RUSTC_WRAPPER", "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_DIE_WITH_PARENT",
+    "IMP_PLUGIN_NAME", "IMP_PLUGIN_ROOT", "IMP_AGENT_ID",
+];
+
+/// Returns `true` when `name` matches canonical secret/env syntax `^[A-Z][A-Z0-9_]{1,63}$`.
+pub fn is_valid_secret_env_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (2..=64).contains(&b.len())
+        && b[0].is_ascii_uppercase()
+        && b[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// Returns `true` when injecting a plugin secret into `name` could hijack process loading or host
+/// auth/identity.
+pub fn is_forbidden_secret_env_name(name: &str) -> bool {
+    let u = name.trim().to_ascii_uppercase();
+    FORBIDDEN_SECRET_INJECT_EXACT.contains(&u.as_str())
+        || u.starts_with("LD_")
+        || u.starts_with("DYLD_")
+        || u.starts_with("BASH_FUNC_")
+        || u.starts_with("IMP_SECRET_")
+        || u.starts_with("IMP_VAULT_")
+}
+
+/// Scoped, zeroize-on-drop secret environment binding applied to a child process strictly after
+/// [`scrub_child_env`] / [`scrub_std_child_env`]. Never formats its plaintext value in `Debug`.
+#[derive(Clone)]
+pub struct ScopedSecretEnv {
+    slot: String,
+    env_var: String,
+    value: crate::redact::ZeroizingSecret,
+}
+
+impl ScopedSecretEnv {
+    pub fn new(
+        slot: impl Into<String>,
+        env_var: impl Into<String>,
+        value: impl AsRef<str>,
+    ) -> Result<Self, String> {
+        let (slot, env_var, val) = (slot.into(), env_var.into(), value.as_ref());
+        if slot.trim().is_empty() {
+            return Err("scoped secret slot must not be empty".into());
+        }
+        if !is_valid_secret_env_name(&env_var) || is_forbidden_secret_env_name(&env_var) {
+            return Err(format!("invalid or forbidden secret env var name '{env_var}'"));
+        }
+        if val.is_empty() || val.contains('\0') {
+            return Err(format!("invalid secret value for '{env_var}'"));
+        }
+        Ok(Self { slot, env_var, value: crate::redact::ZeroizingSecret::new(val) })
+    }
+
+    pub fn slot(&self) -> &str { &self.slot }
+    pub fn env_var(&self) -> &str { &self.env_var }
+    /// Exposes the secret for in-process auth/key-fp8 or child env (auto-registered in `redact`).
+    pub fn expose_secret(&self) -> &str {
+        crate::redact::register_secret_literal(&self.slot, self.value.as_str().trim());
+        self.value.as_str()
+    }
+}
+
+impl std::fmt::Debug for ScopedSecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedSecretEnv")
+            .field("slot", &self.slot)
+            .field("env_var", &self.env_var)
+            .field("value", &crate::redact::REDACTED)
+            .finish()
+    }
+}
+
+pub(crate) fn apply_scoped_secrets(
+    declared_env_vars: &[&str],
+    secrets: &[ScopedSecretEnv],
+    mut set_env: impl FnMut(&str, &str),
+) -> Result<usize, String> {
+    for e in secrets {
+        if !is_valid_secret_env_name(&e.env_var) || is_forbidden_secret_env_name(&e.env_var) {
+            return Err(format!("forbidden secret env var '{}'", e.env_var));
+        }
+        if !declared_env_vars.contains(&e.env_var.as_str()) {
+            return Err(format!("refusing to inject undeclared secret env var '{}'", e.env_var));
+        }
+    }
+    for e in secrets {
+        set_env(&e.env_var, e.expose_secret());
+    }
+    Ok(secrets.len())
+}
+
 /// Returns `true` when an environment variable name matches sensitive credential/provider patterns.
 pub fn is_sensitive_env_var(name: &str) -> bool {
     let u = name.trim().to_ascii_uppercase();
@@ -447,6 +540,47 @@ pub fn scrub_std_child_env(cmd: &mut std::process::Command, passthrough: &[Strin
             }
         }
     }
+}
+
+/// Injects scoped `secrets` into a post-scrub `tokio::process::Command`, failing closed for any
+/// env var outside `declared_env_vars` and registering each literal in [`crate::redact`].
+pub fn inject_scoped_child_env(
+    cmd: &mut tokio::process::Command,
+    declared_env_vars: &[&str],
+    secrets: &[ScopedSecretEnv],
+) -> Result<usize, String> {
+    apply_scoped_secrets(declared_env_vars, secrets, |k, v| { cmd.env(k, v); })
+}
+
+/// `std::process::Command` counterpart to [`inject_scoped_child_env`].
+pub fn inject_scoped_std_child_env(
+    cmd: &mut std::process::Command,
+    declared_env_vars: &[&str],
+    secrets: &[ScopedSecretEnv],
+) -> Result<usize, String> {
+    apply_scoped_secrets(declared_env_vars, secrets, |k, v| { cmd.env(k, v); })
+}
+
+/// Scrubs sensitive inherited environment variables and applies scoped `secrets` post-scrub.
+pub fn scrub_and_inject_child_env(
+    cmd: &mut tokio::process::Command,
+    passthrough: &[String],
+    declared_env_vars: &[&str],
+    secrets: &[ScopedSecretEnv],
+) -> Result<usize, String> {
+    scrub_child_env(cmd, passthrough);
+    inject_scoped_child_env(cmd, declared_env_vars, secrets)
+}
+
+/// `std::process::Command` counterpart to [`scrub_and_inject_child_env`].
+pub fn scrub_and_inject_std_child_env(
+    cmd: &mut std::process::Command,
+    passthrough: &[String],
+    declared_env_vars: &[&str],
+    secrets: &[ScopedSecretEnv],
+) -> Result<usize, String> {
+    scrub_std_child_env(cmd, passthrough);
+    inject_scoped_std_child_env(cmd, declared_env_vars, secrets)
 }
 
 /// Wait for SIGINT (`Ctrl-C`) or (on Unix) SIGTERM.

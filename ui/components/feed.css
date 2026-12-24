@@ -1,4 +1,4 @@
-/* <imp-feed> — Calm variable-height virtualized stream over <imp-scroll> (ui/SPEC.md §§2.5, 7.3 #85). */
+/* <imp-feed> (ui/SPEC.md §§2.5, 7.3 #85). */
 @layer components {
   @scope (imp-feed) {
     :scope {
@@ -9,6 +9,7 @@
       min-block-size: 0;
       block-size: 100%;
       overflow: clip;
+      contain: layout style;
       color: var(--imp-fg);
       font-family: var(--imp-font-sans);
     }
@@ -29,7 +30,7 @@
       display: flex;
       flex-direction: column;
       min-inline-size: 0;
-      padding-block-end: max(var(--imp-space-2), var(--imp-reserve-bottom, 0px));
+      padding-block-end: calc(var(--imp-space-2) + var(--imp-reserve-bottom, 0px));
     }
 
     .imp-feed-log[hidden],
@@ -50,6 +51,13 @@
       flex: none;
       min-inline-size: 0;
       border-radius: var(--imp-radius-md);
+      contain: layout style;
+    }
+
+    /* Keep embed heights for IO. */
+    .imp-feed-item:not(:has(imp-frame, [data-part='embed-placeholder'])) {
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto 72px;
     }
 
     .imp-feed-item:focus-visible {
@@ -66,7 +74,6 @@
       overflow-wrap: break-word;
     }
 
-    /* Crisp unread divider between last-read item and first unread entry. */
     .imp-feed-unread {
       box-sizing: border-box;
       display: flex;
@@ -114,7 +121,6 @@
       display: none;
     }
 
-    /* Quiet floating unread / jump-to-latest pill clear of reserved bottom insets. */
     .imp-feed-jump-wrap {
       position: absolute;
       inset-inline-start: 0;

@@ -286,6 +286,13 @@ public enum ZoneARequest: Equatable, Sendable {
     case systemOpenExternal(url: URL)
     case systemReportIssue(pairingId: String?, baseURL: String?, summary: String)
     case biometricUnlock(reason: String)
+    case demoOpen
+    case demoReset
+    case demoExit
+    case uiBundleStatus
+    case uiBundleCheck(manifestURL: String?)
+    case uiBundleSetPinned(pinned: Bool)
+    case uiBundleReset
 
     public static func decode(_ envelope: BridgeEnvelope) throws -> ZoneARequest {
         let args = envelope.args
@@ -443,6 +450,37 @@ public enum ZoneARequest: Equatable, Sendable {
             }
             return .biometricUnlock(reason: String(reason.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256)))
 
+        case "demo.open":
+            return .demoOpen
+
+        case "demo.reset":
+            return .demoReset
+
+        case "demo.exit":
+            return .demoExit
+
+        case "uiBundle.status":
+            return .uiBundleStatus
+
+        case "uiBundle.check":
+            var manifestURL: String?
+            if let raw = args["manifestUrl"], !raw.isNull {
+                guard let str = raw.stringValue, UIBundleManifest.isAllowedManifestURL(str) else {
+                    throw BridgeError.invalidURL
+                }
+                manifestURL = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return .uiBundleCheck(manifestURL: manifestURL)
+
+        case "uiBundle.setPinned":
+            guard let pinned = args["pinned"]?.boolValue else {
+                throw BridgeError.invalidArguments("uiBundle.setPinned requires boolean pinned")
+            }
+            return .uiBundleSetPinned(pinned: pinned)
+
+        case "uiBundle.reset":
+            return .uiBundleReset
+
         default:
             throw BridgeError.unknownOp(envelope.op)
         }
@@ -455,6 +493,8 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case instanceFallback(pairingId: String, reason: String, registry: InstanceRegistry)
     case pairURI(uri: String)
     case deepLink(instanceId: String, route: InstanceRoute)
+    case demoExited
+    case uiBundleUpdated(status: UIBundleStatus)
 
     public func toJSONValue() -> JSONValue {
         switch self {
@@ -481,6 +521,15 @@ public enum ZoneANativeEvent: Equatable, Sendable {
                 "type": .string("deep_link"),
                 "instanceId": .string(instanceId),
                 "route": route.toJSONValue(),
+            ])
+        case .demoExited:
+            return .object([
+                "type": .string("demo_exited"),
+            ])
+        case let .uiBundleUpdated(status):
+            return .object([
+                "type": .string("ui_bundle_updated"),
+                "status": status.toJSONValue(),
             ])
         }
     }
@@ -529,7 +578,11 @@ public struct WarmReport: Equatable, Sendable {
     public let assetCount: Int
     public let decodedBytes: Int64
 
-    public func toOfflineShellState(warmedAtMs: Int64) throws -> OfflineShellState {
+    public func toOfflineShellState(
+        warmedAtMs: Int64,
+        instanceId: String? = nil,
+        principalHash: String? = nil
+    ) throws -> OfflineShellState {
         try OfflineShellState(
             warmedUIVersion: uiVersion,
             assetManifestHash: assetManifestHash,
@@ -537,7 +590,9 @@ public struct WarmReport: Equatable, Sendable {
             warmedAtMs: warmedAtMs,
             assetCount: assetCount,
             decodedBytes: decodedBytes,
-            needsRewarm: false
+            needsRewarm: false,
+            instanceId: instanceId,
+            principalHash: principalHash
         )
     }
 }
@@ -554,7 +609,7 @@ public enum ImpHostRequest: Equatable, Sendable {
     case hapticsTrigger(kind: HapticKind)
     case offlineGetWarmPolicy
     case offlineReportWarm(WarmReport)
-    case offlineReportShellState(status: ShellStateStatus, uiVersion: String?, reason: ShellStateReason?)
+    case offlineReportShellState(status: ShellStateStatus, uiVersion: String?, reason: ShellStateReason?, bootGeneration: UInt64? = nil)
     case offlineReportQueuedCount(count: Int)
     case offlineClearShellCache
     case openExternal(url: URL)
@@ -669,7 +724,19 @@ public enum ImpHostRequest: Equatable, Sendable {
                 }
                 reason = parsed
             }
-            return .offlineReportShellState(status: status, uiVersion: uiVersion, reason: reason)
+            var bootGeneration: UInt64?
+            if let rawGen = args["bootGeneration"], !rawGen.isNull {
+                guard let gen = rawGen.safeInt64Value, gen > 0 else {
+                    throw BridgeError.invalidArguments("offline.reportShellState bootGeneration must be a positive integer")
+                }
+                bootGeneration = UInt64(gen)
+            }
+            return .offlineReportShellState(
+                status: status,
+                uiVersion: uiVersion,
+                reason: reason,
+                bootGeneration: bootGeneration
+            )
         case "offline.reportQueuedCount":
             guard let rawCount = args["count"]?.finiteDoubleValue else {
                 throw BridgeError.invalidArguments("offline.reportQueuedCount count must be a finite number")
@@ -760,7 +827,8 @@ public enum ImpHostScripts {
         eventChannel: String,
         eventToken: String,
         initialInsets: SafeInsets,
-        enableOfflineBootGuard: Bool
+        enableOfflineBootGuard: Bool,
+        bootGeneration: UInt64? = nil
     ) -> String {
         let originJSON = jsonLiteral(.string(pairedServer.origin.serialized))
         let basePathJSON = jsonLiteral(.string(pairedServer.basePath))
@@ -769,6 +837,9 @@ public enum ImpHostScripts {
         let capsJSON = jsonLiteral(.array(ImpromptuConstants.impHostCapabilities.map(JSONValue.string)))
         let insetsJSON = jsonLiteral(initialInsets.toJSONValue())
         let guardFlag = enableOfflineBootGuard ? "true" : "false"
+        let bootGenJSON = bootGeneration.flatMap {
+            $0 > 0 && $0 <= UInt64(ImpromptuConstants.maxSafeJSInteger) ? String($0) : nil
+        } ?? "null"
 
         return """
         (() => {
@@ -779,6 +850,7 @@ public enum ImpHostScripts {
           const EVENT_CHANNEL = \(channelJSON);
           const EVENT_TOKEN = \(tokenJSON);
           const OFFLINE_GUARD = \(guardFlag);
+          const BOOT_GENERATION = \(bootGenJSON);
           const loc = window.location;
           if (!loc || loc.origin !== PAIRED_ORIGIN) return;
           const rawPath = typeof loc.pathname === 'string' && loc.pathname.length > 0 ? loc.pathname : '/';
@@ -909,6 +981,7 @@ public enum ImpHostScripts {
             pause: new Set(),
             network: new Set(),
             deepLink: new Set(),
+            memoryWarning: new Set(),
             insets: new Set(),
             share: new Set(),
           };
@@ -962,13 +1035,28 @@ public enum ImpHostScripts {
             addListener.call(document, 'DOMContentLoaded', () => applyInsetVars(currentInsets), { once: true });
           }
 
+          function callShellState(state) {
+            if (BOOT_GENERATION === null) return call('offline.reportShellState', state || {});
+            let args;
+            try {
+              args = sanitize(state || {}, 1, new Set());
+              if (!args || typeof args !== 'object' || Array.isArray(args)) {
+                throw new Error('ImpHost args must be a plain object');
+              }
+              args.bootGeneration = BOOT_GENERATION;
+            } catch (err) {
+              return Promise.reject(err);
+            }
+            return call('offline.reportShellState', args);
+          }
+
           let offlineGuardArmed = OFFLINE_GUARD;
           let disarmOfflineGuard = () => {};
           if (OFFLINE_GUARD) {
             const reportFailure = (reason) => {
               if (!offlineGuardArmed) return;
               disarmOfflineGuard();
-              call('offline.reportShellState', { status: 'failed', reason }).catch(() => {});
+              callShellState({ status: 'failed', reason }).catch(() => {});
             };
             const onCaptureError = (ev) => {
               if (!offlineGuardArmed || !ev) return;
@@ -1039,6 +1127,8 @@ public enum ImpHostScripts {
               emit(listeners.insets, currentInsets, true);
             } else if (kind === 'share' && payload && typeof payload === 'object') {
               emit(listeners.share, freeze(Object.assign({}, payload)), true);
+            } else if (kind === 'memoryWarning') {
+              emit(listeners.memoryWarning, undefined, false);
             } else if (kind === 'disarmOfflineGuard') {
               disarmOfflineGuard();
             }
@@ -1076,6 +1166,7 @@ public enum ImpHostScripts {
               onPause: (fn) => subscribe(listeners.pause, fn, false),
               onNetworkChange: (fn) => subscribe(listeners.network, fn, false),
               onDeepLink: (fn) => subscribe(listeners.deepLink, fn, true),
+              onMemoryWarning: (fn) => subscribe(listeners.memoryWarning, fn, false),
             }),
             insets: freeze({
               get: () => currentInsets,
@@ -1096,7 +1187,7 @@ public enum ImpHostScripts {
                 if (state && (state.status === 'ready' || state.status === 'failed')) {
                   disarmOfflineGuard();
                 }
-                return call('offline.reportShellState', state || {}).then(() => undefined);
+                return callShellState(state).then(() => undefined);
               },
               reportQueuedCount: (count) => {
                 if (typeof count !== 'number' || !Number.isFinite(count)) return;

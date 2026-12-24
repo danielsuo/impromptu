@@ -1,0 +1,119 @@
+name = "agents"
+version = "0.1.0"
+rpc_version = 1
+description = "Thin L1 peer-agent runtime coordinator and pure-data [contracts] agent_runtime = 1 wire schemas (session lifecycle, Plugin-vs-Agent composition, Store Tape & Inbox interaction broker, and unified effective_bucket_key usage/quota ingestion bridge)."
+cmd = ["impromptu-agents"]
+handshake = true
+handshake_timeout_ms = 5000
+owns_tags = ["agent_session:", "inbox_kind:", "runtime:"]
+reads_edges = ["assigned_to", "derived_from", "relates_to", "replies_to", "working_on"]
+
+[capabilities]
+allow = []
+allow_in_subagent = true
+
+[[groups]]
+name = "agents"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "L1 coordinator for peer [contracts] agent_runtime = 1 plugins (session lifecycle, Inbox broker, schema export, and unified usage/quota bridge)."
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.agents"
+"x-category" = "plugins"
+"x-title" = "Agent Runtimes"
+"x-description" = "Peer agent runtime coordinator defaults (interaction timeout, stop-hook cap, spawn depth, default preset auto-registration, and allowed Impromptu MCP capabilities)."
+"x-order" = 44
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+default_agent = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Default agent", description = "Optional default composed agent profile identifier used when callers omit agent_id.", "x-reload" = "hot" }
+default_interaction_timeout_ms = { type = "integer", minimum = 1, default = 300000, title = "Default interaction timeout (ms)", description = "Fail-closed timeout in milliseconds for pending Inbox interaction prompts.", "x-reload" = "hot" }
+max_stop_continuations = { type = "integer", minimum = 0, maximum = 16, default = 1, title = "Max stop-hook continuations", description = "Maximum consecutive stop-hook continuations per turn before the circuit breaker trips.", "x-reload" = "hot" }
+max_spawn_depth = { type = "integer", minimum = 0, maximum = 16, default = 3, title = "Max spawn depth", description = "Maximum nested cross-runtime agent session spawn depth.", "x-reload" = "hot" }
+auto_register_default_presets = { type = "boolean", default = true, title = "Auto-register default presets", description = "Automatically expose a usable default agent preset for each enabled agent_runtime = 1 plugin.", "x-reload" = "hot" }
+allowed_mcp_capabilities = { type = "array", items = { type = "string", minLength = 1 }, default = ["cron", "diff", "knowledge", "store", "swarm", "tasks", "workspace"], title = "Allowed MCP capabilities", description = "Allowlist of Impromptu MCP capability groups that composed [agents.<id>] profiles may mount.", "x-reload" = "hot" }
+file_checkpoints_enabled = { type = "boolean", default = true, title = "File-level checkpoints", description = "Capture isolated content-addressed workspace file snapshots at turn completion so reverting a session restores modified and deleted files atomically.", "x-reload" = "hot" }
+quota_auto_resume_enabled = { type = "boolean", default = true, title = "Quota-reset auto-resume", description = "Schedule a deduplicated one-shot resume wake at reset_at_ms + jitter when a peer-agent turn pauses on quota/rate-limit exhaustion with a known reset time.", "x-reload" = "hot" }
+quota_auto_resume_max_retries = { type = "integer", minimum = 0, maximum = 16, default = 3, title = "Quota auto-resume max retries", description = "Maximum consecutive quota-reset auto-resume attempts per (session, quota bucket) before pausing permanently (0 disables).", "x-reload" = "hot" }
+quota_auto_resume_min_jitter_ms = { type = "integer", minimum = 0, maximum = 300000, default = 1000, title = "Quota auto-resume min jitter (ms)", description = "Minimum de-synchronization jitter added after reset_at_ms before auto-resuming.", "x-reload" = "hot", "x-advanced" = true }
+quota_auto_resume_max_jitter_ms = { type = "integer", minimum = 0, maximum = 300000, default = 5000, title = "Quota auto-resume max jitter (ms)", description = "Maximum de-synchronization jitter added after reset_at_ms before auto-resuming.", "x-reload" = "hot", "x-advanced" = true }
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/agents.css"]
+
+[[ui.blocks]]
+kind = "agents.runtimes"
+title = "Agent Runtimes"
+description = "Peer agent runtime and model picker, 1-click setup and write-only Secret Vault, inline approvals/questions/elicitations, file checkpoints and revert, and unified effective_bucket_key quota pills."
+icon = "terminal"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:agents",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:config",
+  "plugin.action:agents",
+]
+reads = ["agents", "quota_profiles", "quota_snapshots", "usage_events", "config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/agents_panel.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:agents",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:config",
+  "plugin.action:agents",
+]
+reads = ["agents", "quota_profiles", "quota_snapshots", "usage_events", "config"]
+
+[[ui.pages]]
+id = "runtimes"
+title = "Agent Runtimes"
+description = "Manage peer agent runtimes, sessions, inline approvals, file checkpoints, and unified quota buckets."
+icon = "terminal"
+aria_label = "Agent Runtimes"
+nav = "none"
+nav_order = 45
+default_priority = 45
+mode = "module"
+layout = "pane"
+widget = "agents.runtimes"
+params = ["session", "runtime"]
+
+[[ui.layouts]]
+id = "runtimes"
+title = "Agent Runtimes"
+description = "Open peer Agent Runtimes sessions, setup vault, approvals, checkpoints, and quota pills."
+command = "workbench.view.runtimes"
+icon = "terminal"
+
+[[ui.commands]]
+id = "agents.runtimes.open"
+title = "Agent Runtimes"
+description = "Open peer Agent Runtimes launcher, sessions, approvals, file checkpoints, and quota pills."
+door = "read"
+target = "?view=runtimes"
+aliases = ["runtimes", "/runtimes"]
+

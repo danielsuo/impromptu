@@ -1250,3 +1250,164 @@ enabled = false
     );
 }
 
+#[tokio::test]
+async fn config_watch_detects_secret_store_meta_changes_and_hot_rotates_inproc_plugin() {
+    use impromptu_core::plugin::{
+        register_builtin_plugin, BuiltinEntry, HelloReply, CORE_PLUGIN_RPC_VERSION,
+        METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_services::plugin_host::PluginHostSetup;
+    use impromptu_services::plugin_setup::{HostRecipeExecutor, HostSetupProbe};
+    use impromptu_services::secrets::{SecretScope, SecretStore, SetSecretOptions};
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+    use tokio::io::BufReader;
+
+    const NAME: &str = "inproc_meta_watch_hot_rotate";
+    const MANIFEST: &str = r#"
+name = "inproc_meta_watch_hot_rotate"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["inproc-meta-watch-hot-rotate"]
+handshake = true
+
+[setup]
+[[setup.secrets]]
+key = "HOT_ROTATE_API_KEY"
+env_var = "HOT_ROTATE_API_KEY"
+optional = true
+"#;
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    register_builtin_plugin(BuiltinEntry::new(
+        NAME,
+        "inproc-meta-watch-hot-rotate",
+        Some(MANIFEST),
+        move |launch, r, w| {
+            let val = launch
+                .spec
+                .scoped_secrets
+                .first()
+                .map(|s| s.expose_secret().to_string());
+            seen_cb.lock().unwrap().push(val);
+            async move {
+                let mut reg = RpcRegistry::new();
+                reg.register_rpc(METHOD_PLUGIN_HELLO, |_: Value| async move {
+                    Ok(HelloReply {
+                        name: Some(NAME.into()),
+                        version: Some("0.1.0".into()),
+                        rpc_version: CORE_PLUGIN_RPC_VERSION,
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+                reg.register_rpc(METHOD_PLUGIN_SHUTDOWN, |_: Value| async move {
+                    Ok(json!({ "ok": true }))
+                })
+                .unwrap();
+                let peer = RpcPeer::spawn(BufReader::new(r), w, reg);
+                peer.wait_closed().await;
+                Ok(())
+            }
+        },
+    ));
+
+    let dir = TempDir::new().unwrap();
+    let store = impromptu_store::open_store_path(dir.path().join("store.db")).unwrap();
+    let pdir = dir.path().join(NAME);
+    write_file(&pdir.join("plugin.toml"), MANIFEST);
+    let spec = impromptu_core::plugin::discovery::load_spec_from_path(&pdir, None).unwrap();
+    let caller = Caller::new("human:owner");
+    upsert_plugin_spec(&store, &caller, &spec, "builtin").unwrap();
+    set_plugin_enabled(&store, &caller, NAME, Some(true)).unwrap();
+
+    let secrets =
+        Arc::new(SecretStore::vault_only(dir.path().join("secrets")).with_env_fallback(false));
+    let (host, _) = build_store_host(
+        &store,
+        PluginHostConfig {
+            lock_path: plugin_host_lock_path(&store),
+            // 60s fallback tick guarantees only `spawn_config_watch` on `meta_path()` can wake us.
+            tick_interval: Duration::from_secs(60),
+            ..Default::default()
+        },
+    );
+    host.attach_setup(PluginHostSetup {
+        secret_store: Arc::clone(&secrets),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: None,
+    });
+
+    let stop = CancellationToken::new();
+    let run_task = tokio::spawn({
+        let h = Arc::clone(&host);
+        let s = stop.clone();
+        async move { h.run(s).await }
+    });
+    let watch_task = host.spawn_config_watch(Duration::from_millis(25), stop.clone());
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            seen.lock().unwrap().len() == 1
+                && host.status(NAME).is_some_and(|s| s.state == PluginRunState::Running)
+        })
+        .await
+    );
+
+    // Save K1, rotate to K2, and delete — without calling notify_reconcile() or restart_plugin().
+    secrets
+        .set_secret("HOT_ROTATE_API_KEY", "opaque-hot-k1-11111", SetSecretOptions::for_plugin(NAME))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            seen.lock().unwrap().len() == 2
+                && host.status(NAME).is_some_and(|s| s.state == PluginRunState::Running)
+        })
+        .await,
+        "watcher did not trigger on secret create"
+    );
+
+    // Advance mtime/stat cleanly in case both writes fall in the same filesystem tick.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    secrets
+        .set_secret("HOT_ROTATE_API_KEY", "opaque-hot-k2-2222222", SetSecretOptions::for_plugin(NAME))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            seen.lock().unwrap().len() == 3
+                && host.status(NAME).is_some_and(|s| s.state == PluginRunState::Running)
+        })
+        .await,
+        "watcher did not trigger on secret rotate"
+    );
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    secrets
+        .delete_secret("HOT_ROTATE_API_KEY", &SecretScope::Plugin(NAME.into()))
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            seen.lock().unwrap().len() == 4
+                && host.status(NAME).is_some_and(|s| s.state == PluginRunState::Running)
+        })
+        .await,
+        "watcher did not trigger on secret delete"
+    );
+
+    stop.cancel();
+    let _ = watch_task.await;
+    let _ = run_task.await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            None,
+            Some("opaque-hot-k1-11111".into()),
+            Some("opaque-hot-k2-2222222".into()),
+            None,
+        ]
+    );
+}
+

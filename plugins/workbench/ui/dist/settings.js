@@ -2,7 +2,7 @@
 // @generated
 import { MISSING_VALUE, copyText, formatBytes, formatDate, formatRelativeTime } from '@imp/core/format.js';
 import { KEYMAP_PRESET_IDS, canonicalizeChord } from '@imp/core/key.js';
-import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion.js';
+import { LOADING_DELAY_MS, tierDurationMs, withHydrating } from '@imp/core/motion.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { UNAVAILABLE_OFFLINE } from './offline_cache.js';
 import { DENSITY_PRESETS, getResolvedTheme, onThemeChange, setTheme, setUserPrefs, } from '@imp/theme';
@@ -20,11 +20,10 @@ import { defineSkeleton } from '@imp/components/skeleton.js';
 import { defineStateCard } from '@imp/components/state_card.js';
 import { defineSwitch } from '@imp/components/switch.js';
 import { matchesSearchTags, registerPageSearch, sanitizeNodeSearchTag, splitSearchTagTokens, } from '@imp/components/omnibox_helpers.js';
-import { toast } from '@imp/components/toast.js';
+import { createWorkingToasts, toast } from '@imp/components/toast.js';
 import { revealPageSearchTarget } from './omnibox.js';
 const BARE_TOML_KEY_RE = /^[A-Za-z0-9_-]+$/;
 const REDACTED_SENTINELS = new Set(['[REDACTED]', '[REDACTED_PRIVATE_KEY]']);
-/** Formats a single TOML path segment (1:1 with `host::config::format_setting_segment`). */
 export function formatSettingSegment(seg) {
     if (BARE_TOML_KEY_RE.test(seg))
         return seg;
@@ -45,11 +44,9 @@ export function formatSettingSegment(seg) {
     }
     return `${out}"`;
 }
-/** Joins a declared `record_map` path with a dynamic entry key for sparse per-key `set`/`unset`. */
 export function formatSettingLeafPath(basePath, key) {
     return `${basePath}.${formatSettingSegment(key)}`;
 }
-/** Returns `true` if any string leaf inside `value` equals a server redaction placeholder. */
 export function containsRedactedPlaceholder(value) {
     if (typeof value === 'string')
         return REDACTED_SENTINELS.has(value);
@@ -60,7 +57,6 @@ export function containsRedactedPlaceholder(value) {
     }
     return false;
 }
-/** Parses a `record_map` entry value according to `schema.additionalProperties` and rejects `[REDACTED]`. */
 export function parseRecordMapEntryValue(schema, raw) {
     const ap = schema['additionalProperties'];
     const apObj = ap && typeof ap === 'object' && !Array.isArray(ap)
@@ -226,13 +222,24 @@ function collectSettingSearchTags(sec, field) {
     }
     return [...out];
 }
+const SECTION_ID_COLLATOR = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function' ? new Intl.Collator() : null;
+const compareSectionId = (a, b) => a === b ? 0 : (SECTION_ID_COLLATOR ? SECTION_ID_COLLATOR.compare(a, b) : (a < b ? -1 : 1));
 export function filterSettingsSections(sections, query, modifiedOnly, sectionFilter = '') {
-    const { tags, rest } = splitSearchTagTokens(query);
+    const hasQuery = query.trim().length > 0;
+    const { tags, rest } = hasQuery
+        ? splitSearchTagTokens(query)
+        : { tags: [], rest: '' };
     const q = rest.trim().toLowerCase();
     const secKey = sectionFilter.trim().toLowerCase();
+    const unfilteredFields = !modifiedOnly && tags.length === 0 && q.length === 0;
     const out = [];
-    for (const sec of [...sections].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))) {
+    for (const sec of [...sections].sort((a, b) => a.order - b.order || compareSectionId(a.id, b.id))) {
         if (secKey && sec.id.toLowerCase() !== secKey && sec.category.toLowerCase() !== secKey && (sec.plugin?.toLowerCase() ?? '') !== secKey) {
+            continue;
+        }
+        if (unfilteredFields) {
+            if (sec.fields.length > 0 || sec.enabledField)
+                out.push(sec);
             continue;
         }
         const secHit = q.length > 0 && (sec.title.toLowerCase().includes(q) ||
@@ -252,7 +259,6 @@ export function filterSettingsSections(sections, query, modifiedOnly, sectionFil
     }
     return out;
 }
-/** Extracts active v2 shortcut overrides from `ui.shortcuts` (strict 3 built-ins unless explicitly overridden). */
 export function extractShortcutOverrides(snapshot) {
     const bindings = Object.create(null);
     for (const mapPath of ['ui.shortcuts.custom', 'ui.shortcuts.bindings']) {
@@ -320,7 +326,7 @@ function applyAppearanceValue(path, value) {
             try {
                 setTheme({ theme: value });
             }
-            catch { /* ignore unknown custom theme */ }
+            catch { }
         }
         return;
     }
@@ -346,15 +352,11 @@ function srgbBytesToHex(r, g, b) {
     const byte = (v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0');
     return `#${byte(r)}${byte(g)}${byte(b)}`;
 }
-/** Static default Concept B5 · M2 Pure Mono Dark sRGB palette (1:1 with `ui/src/logo.rs`). */
 export const DEFAULT_LOGO_FG = srgbBytesToHex(0xfa, 0xfa, 0xf9);
 export const DEFAULT_LOGO_BG = srgbBytesToHex(0x18, 0x18, 0x1b);
 export const DEFAULT_LOGO_ACCENT = DEFAULT_LOGO_FG;
-/** Cache-busting logo geometry/rasterization revision (1:1 with `LOGO_ASSET_REV` in `ui/src/logo.rs`). */
 export const LOGO_ASSET_REV = 'r3';
-/** Concept B5 Prompt-Cursor `i` stem + top-left monospace flag path on `64x64` (`ui/src/logo.rs`). */
 export const LOGO_GLYPH_BODY_PATH = 'M24 24H36V52H28V30H24Z';
-/** Concept B5 Prompt-Cursor `i` solid block-cursor tittle on `64x64` (`ui/src/logo.rs`). */
 export const LOGO_GLYPH_DOT = Object.freeze({ x: 28, y: 12, width: 8, height: 8, rx: 1.25 });
 const LOGO_PNG_ICON_PATHS = new Set([
     '/icon-192.png',
@@ -376,7 +378,6 @@ const LOGO_SETTING_PATHS = new Set([
     LOGO_BG_PATH,
     LOGO_ACCENT_PATH,
 ]);
-/** Strictly normalizes `#RGB` or `#RRGGBB` (optional surrounding ASCII spaces) to lowercase `#rrggbb`. */
 export function normalizeLogoHexColor(raw) {
     if (typeof raw !== 'string' || LOGO_CTRL_RE.test(raw))
         return null;
@@ -387,7 +388,6 @@ export function normalizeLogoHexColor(raw) {
     const d = m[1].toLowerCase();
     return d.length === 3 ? `#${d[0]}${d[0]}${d[1]}${d[1]}${d[2]}${d[2]}` : `#${d}`;
 }
-/** Converts an `@imp/theme` resolved token (`#rrggbb` or wide-gamut `color(display-p3 r g b)`) to `#rrggbb`. */
 export function themeColorTokenToHex(raw) {
     if (!raw)
         return null;
@@ -409,7 +409,6 @@ export function themeColorTokenToHex(raw) {
     const lr = toLin(Number(p3[1]));
     const lg = toLin(Number(p3[2]));
     const lb = toLin(Number(p3[3]));
-    // CIE D65 linear Display-P3 -> linear sRGB matrix (CSS Color 4 §10.2).
     const sr = 1.2249401 * lr - 0.2249404 * lg;
     const sg = -0.0420569 * lr + 1.0420571 * lg;
     const sb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
@@ -422,7 +421,6 @@ function logoRelativeLuminance(normalizedHex) {
     };
     return 0.2126 * lin(1) + 0.7152 * lin(3) + 0.0722 * lin(5);
 }
-/** Computes WCAG 2.1 contrast ratio between two `#RGB`/`#RRGGBB` colors, or `null` if invalid. */
 export function logoContrastRatio(fgRaw, bgRaw) {
     const fg = normalizeLogoHexColor(fgRaw);
     const bg = normalizeLogoHexColor(bgRaw);
@@ -434,7 +432,6 @@ export function logoContrastRatio(fgRaw, bgRaw) {
     const lo = Math.min(a, b);
     return (hi + 0.05) / (lo + 0.05);
 }
-/** Returns the `<fg6>-<bg6>-<accent6>-<rev>` cache-busting token matching `ui/src/logo.rs`. */
 export function logoCacheKey(fgRaw, bgRaw, accentRaw) {
     const fg = normalizeLogoHexColor(fgRaw);
     const bg = normalizeLogoHexColor(bgRaw);
@@ -490,7 +487,6 @@ function writeDomLogoOverrides(d, overrides) {
     }
     return norm;
 }
-/** Resolves the static PWA/Apple-Touch/ICO palette (M2 Pure Mono Dark + explicit `ui.logo_*` overrides). */
 export function resolveStaticLogoColors(overrides = {}) {
     const fgOvr = overrides.fg ? normalizeLogoHexColor(overrides.fg) : null;
     const bgOvr = overrides.bg ? normalizeLogoHexColor(overrides.bg) : null;
@@ -500,10 +496,6 @@ export function resolveStaticLogoColors(overrides = {}) {
     const accent = accOvr ?? (fgOvr && DEFAULT_LOGO_ACCENT === DEFAULT_LOGO_FG ? fg : DEFAULT_LOGO_ACCENT);
     return { fg, bg, accent };
 }
-/**
- * Resolves the live theme-reactive monochrome SVG tab favicon palette (1:1 with
- * `LogoColorOverrides::resolve_for_theme` in `ui/src/logo.rs`, plus arbitrary custom themes).
- */
 export function resolveThemeLogoColors(theme, overrides = {}) {
     let baseFg;
     let baseBg;
@@ -522,7 +514,6 @@ export function resolveThemeLogoColors(theme, overrides = {}) {
     const accent = (overrides.accent && normalizeLogoHexColor(overrides.accent)) || fg;
     return { fg, bg, accent };
 }
-/** Paints an inline Concept B5 `[data-imp-logo-mark]` SVG with validated hex colors (zero innerHTML). */
 export function paintLogoMarkSvg(svg, fgRaw, bgRaw, accentRaw) {
     const fg = normalizeLogoHexColor(fgRaw);
     const bg = normalizeLogoHexColor(bgRaw);
@@ -552,7 +543,6 @@ export function paintLogoMarkSvg(svg, fgRaw, bgRaw, accentRaw) {
     }
     return true;
 }
-/** Creates an inline Concept B5 Prompt-Cursor `i` preview SVG. */
 function createLogoMarkSvg(doc, sizePx) {
     const svg = doc.createElementNS(LOGO_SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 64 64');
@@ -640,7 +630,6 @@ function syncDocumentLogoLinks(d, live, stat, createIfMissing, paintPreview) {
         }
     }
 }
-/** Syncs the live SVG tab favicon to the active theme (honoring `ui.logo_*`). */
 export function syncThemeLogoToDocument(theme = getResolvedTheme(), targetDoc) {
     const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
     const overrides = d ? readDomLogoOverrides(d) : {};
@@ -649,7 +638,6 @@ export function syncThemeLogoToDocument(theme = getResolvedTheme(), targetDoc) {
         syncDocumentLogoLinks(d, live, null, false, false);
     return live;
 }
-/** Subscribes `doc` to live `@imp/theme` changes (immediate sync + abort-safe cleanup). */
 export function attachThemeLogoSync(doc, signal) {
     syncThemeLogoToDocument(getResolvedTheme(), doc);
     const unsub = onThemeChange((resolved) => {
@@ -665,7 +653,6 @@ export function attachThemeLogoSync(doc, signal) {
     }
     return unsub;
 }
-/** Applies explicit `[ui].logo_{fg,bg,accent}` overrides (`null` = track active theme / M2 static default). */
 export function setLogoColorOverrides(overrides, targetDoc) {
     const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
     const norm = d ? writeDomLogoOverrides(d, overrides) : overrides;
@@ -675,7 +662,6 @@ export function setLogoColorOverrides(overrides, targetDoc) {
         syncDocumentLogoLinks(d, live, stat, true, false);
     return live;
 }
-/** Updates `<link rel="icon">`, `<link rel="apple-touch-icon">`, and any in-app `[data-imp-logo-mark]`. */
 export function applyLogoColorsToDocument(fgRaw, bgRaw, accentOrDoc, targetDoc) {
     const fg = normalizeLogoHexColor(fgRaw);
     const bg = normalizeLogoHexColor(bgRaw);
@@ -722,18 +708,10 @@ function hasNonEmptyStringSetting(snapshot, path) {
     const value = findSettingField(snapshot, path)?.effectiveValue;
     return typeof value === 'string' && value.trim().length > 0;
 }
-/**
- * Returns true when `[ui.feedback]` configures an explicit delivery destination
- * (`script` or `channel`), matching `UiTomlConfig::feedback_state`.
- */
 export function hasConfiguredFeedbackDestination(snapshot) {
     return (hasNonEmptyStringSetting(snapshot, 'ui.feedback.script') ||
         hasNonEmptyStringSetting(snapshot, 'ui.feedback.channel'));
 }
-/**
- * Resolves whether UI feedback is enabled from a `SettingsSnapshot` (or a
- * pre-hydration cached destination hint) and runtime plugin availability.
- */
 export function resolveFeedbackEnabled(snapshot, opts) {
     if (!snapshot) {
         return Boolean(opts.cachedDestination) || ((opts.configEnabled ?? true) && opts.pluginEnabled);
@@ -746,7 +724,6 @@ export function resolveFeedbackEnabled(snapshot, opts) {
     const configOn = typeof fbGroup?.effectiveValue === 'boolean' ? fbGroup.effectiveValue : true;
     return configOn && opts.pluginEnabled;
 }
-/** Applies live hot-reloadable UI & Workbench preferences from a `SettingsSnapshot` in a single frame. */
 export function applyLiveSnapshotEffects(snapshot, hooks) {
     const touched = new Set(hooks.changedPaths ?? []);
     const shouldApply = (field) => {
@@ -766,7 +743,7 @@ export function applyLiveSnapshotEffects(snapshot, hooks) {
         try {
             setTheme({ theme: themeField.effectiveValue });
         }
-        catch { /* ignore unknown custom theme */ }
+        catch { }
     }
     const prefs = {};
     const schemeField = findSettingField(snapshot, 'ui.color_scheme');
@@ -877,9 +854,9 @@ function parsePairedDevice(raw) {
         current: raw['current'] === true,
     };
 }
-/** Creates typed `/api/hello` and `/api/auth/{devices,pair/start}` callers backed by `ImpClient`. */
+const deviceApiClients = new WeakMap();
 export function createHttpDeviceAuthApi(client) {
-    return {
+    const api = {
         async getHello(signal) {
             const raw = await client.json('/api/hello', {
                 method: 'GET',
@@ -969,27 +946,24 @@ export function createHttpDeviceAuthApi(client) {
             };
         },
     };
+    deviceApiClients.set(api.getHello, client);
+    return api;
 }
-/** Returns true iff `/api/hello` advertises the `auth.device_tokens` capability. */
 export function hasDeviceAuthCapability(hello) {
     return Array.isArray(hello?.capabilities) && hello.capabilities.includes(DEVICE_TOKENS_CAPABILITY);
 }
-/** Returns the primary scope label (`owner` takes precedence over `read_only`). */
 export function primaryDeviceScope(scopes) {
     return scopes.includes('owner') ? 'owner' : 'read_only';
 }
-/** Returns true when the caller is authenticated as a paired device lacking `owner` scope. */
 export function isReadOnlyDeviceCaller(devices) {
     const current = devices.find((d) => d.current);
     return current !== undefined && !current.scopes.includes('owner');
 }
-/** Returns true when the caller may revoke `device` (active; self-only for `read_only` callers). */
 export function canRevokePairedDevice(device, callerReadOnly) {
     if (device.revoked_at_ms !== null)
         return false;
     return !callerReadOnly || device.current;
 }
-/** Orders paired devices: active before revoked, current device first, newest first, then ID. */
 export function sortPairedDevices(devices) {
     return [...devices].sort((a, b) => {
         const aRev = a.revoked_at_ms !== null ? 1 : 0;
@@ -1003,7 +977,6 @@ export function sortPairedDevices(devices) {
         return a.device_id.localeCompare(b.device_id);
     });
 }
-/** Returns true when the Paired Devices section matches active Settings search/section filters. */
 export function matchesPairedDevicesFilter(query, modifiedOnly, sectionFilter = '', devices = []) {
     if (modifiedOnly)
         return false;
@@ -1026,7 +999,6 @@ export function matchesPairedDevicesFilter(query, modifiedOnly, sectionFilter = 
         d.principal.toLowerCase().includes(q) ||
         d.scopes.some((s) => s.includes(q)));
 }
-/** Computes a local expiry deadline anchored on `expires_in` (clock-skew safe) with `expires_at_ms` fallback. */
 export function computePairingDeadlineMs(offer, nowMs) {
     if (Number.isFinite(offer.expires_in)) {
         return offer.expires_in <= 0 ? nowMs : nowMs + Math.round(offer.expires_in * 1000);
@@ -1035,7 +1007,6 @@ export function computePairingDeadlineMs(offer, nowMs) {
         return offer.expires_at_ms;
     return nowMs;
 }
-/** Formats remaining pairing TTL milliseconds as `M:SS` (or `H:MM:SS` when `>= 1h`). */
 export function formatPairingCountdown(remainingMs) {
     const totalSecs = Math.max(0, Math.ceil(remainingMs / 1000));
     const hrs = Math.floor(totalSecs / 3600);
@@ -1165,7 +1136,6 @@ function qrMaskBit(mask, x, y) {
     }
 }
 function qrDrawFormatBits(modules, isFunc, size, mask) {
-    // ECC-M format indicator is 0b00, so data = (0 << 3) | mask.
     let rem = mask;
     for (let i = 0; i < 10; i++)
         rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
@@ -1256,7 +1226,6 @@ function qrPenalty(modules, size) {
         score += k * 10;
     return score;
 }
-/** Encodes UTF-8 `text` as an ISO/IEC 18004 byte-mode ECC-M QR matrix (v1–v16, up to 450 bytes), or `null`. */
 export function encodeQrMatrix(text) {
     const bytes = new TextEncoder().encode(text);
     if (bytes.length === 0)
@@ -1420,7 +1389,6 @@ export function encodeQrMatrix(text) {
     qrDrawFormatBits(modules, isFunc, size, bestMask);
     return { version, size, mask: bestMask, modules };
 }
-/** Converts a `QrMatrix` to a compact run-length-merged SVG path `d` string with a `quietZone` margin. */
 export function qrMatrixToSvgPath(qr, quietZone = 4) {
     const parts = [];
     const { size, modules } = qr;
@@ -1443,7 +1411,6 @@ export function qrMatrixToSvgPath(qr, quietZone = 4) {
     return parts.join('');
 }
 export const OFFLINE_SHELL_SECTION_ID = 'offline-storage';
-/** Formats a concise status line for the native iOS offline app-shell cache in Settings. */
 export function formatOfflineShellStatus(state, offline) {
     const ver = state.warmedUiVersion ? `Cached shell: ${state.warmedUiVersion}.` : 'No offline shell cached yet.';
     let detail = '';
@@ -1497,6 +1464,127 @@ export function matchesOfflineShellFilter(query, modifiedOnly, sectionFilter = '
     }
     const q = query.trim().toLowerCase();
     return !q || 'offline storage app shell cache clear reload warm quota usage persist outbox queue queued draft drafts blobs records pages sign out logout'.includes(q);
+}
+const SETTINGS_COMPACT_BREAKPOINT_PX = 768;
+const SETTINGS_EAGER_ROWS_COMPACT = 6;
+const SETTINGS_EAGER_ROWS_DESKTOP = 10;
+const SETTINGS_FILTERED_EAGER_MAX_ROWS = 40;
+const SETTINGS_LAZY_CHUNK_ROWS = 12;
+const SETTINGS_LAZY_CHUNK_TAIL_MERGE = 3;
+const SETTINGS_LAZY_ROOT_MARGIN_PX = 240;
+const SETTINGS_LAZY_ROOT_MARGIN = `${SETTINGS_LAZY_ROOT_MARGIN_PX}px 0px`;
+const SETTINGS_LAZY_FRAME_BUDGET_MS = 8;
+const SETTINGS_CAT_TITLE_EST_PX = 20;
+const SETTINGS_CAT_GAP_PX = 16;
+const SETTINGS_SEC_GAP_PX = 4;
+const SETTINGS_FOCUSABLE_SEL = ':is(button, input:not([type="hidden"]), textarea, a[href], [tabindex="0"]):not([disabled]):not([aria-disabled="true"]):not([hidden])';
+function estimateFieldBlockSize(f, compact, errors) {
+    let h;
+    switch (f.control) {
+        case 'enum':
+            h = compact ? 146 : 105;
+            break;
+        case 'boolean':
+            h = compact ? 162 : 112;
+            break;
+        case 'integer':
+        case 'number':
+            h = compact ? 149 : 101;
+            break;
+        case 'secret':
+            h = compact ? 179 : 119;
+            break;
+        case 'string_list':
+            h = compact ? 190 : 132;
+            break;
+        case 'chord':
+            h = compact ? 137 : 101;
+            break;
+        case 'record_map': {
+            const entries = f.effectiveValue && typeof f.effectiveValue === 'object' && !Array.isArray(f.effectiveValue)
+                ? Math.min(Object.keys(f.effectiveValue).length, 12)
+                : 0;
+            h = (compact ? 176 : 110) + entries * 32;
+            break;
+        }
+        default:
+            h = compact ? 160 : 110;
+            break;
+    }
+    if (!f.description)
+        h -= compact ? 22 : 18;
+    if (f.modified && f.control !== 'secret')
+        h += 18;
+    if (errors.size > 0 && errors.has(f.path))
+        h += 20;
+    return h;
+}
+function estimateLogoBlockSize(compact, errors, hasAccent) {
+    let h = compact ? 252 : 139;
+    if (errors.size > 0) {
+        if (errors.has(LOGO_FG_PATH))
+            h += 20;
+        if (errors.has(LOGO_BG_PATH))
+            h += 20;
+        if (hasAccent && errors.has(LOGO_ACCENT_PATH))
+            h += 20;
+    }
+    return h;
+}
+function estimateChunkBlockSize(rows, start, end, compact, errors) {
+    let h = 0;
+    for (let i = start; i < end; i++) {
+        if (i > start)
+            h += SETTINGS_SEC_GAP_PX;
+        const row = rows[i];
+        h += row.kind === 'logo'
+            ? estimateLogoBlockSize(compact, errors, row.accent !== null)
+            : estimateFieldBlockSize(row.field, compact, errors);
+    }
+    return Math.max(48, h);
+}
+function measureSection(sec, modOnly, snap, compact, errors) {
+    let rowCount = 0;
+    let bodyH = 0;
+    const addRow = (h) => {
+        if (rowCount > 0)
+            bodyH += SETTINGS_SEC_GAP_PX;
+        bodyH += h;
+        rowCount++;
+    };
+    if (sec.enabledField && (!modOnly || sec.enabledField.modified)) {
+        addRow(estimateFieldBlockSize(sec.enabledField, compact, errors));
+    }
+    let logoSeen = false;
+    for (const field of sec.fields) {
+        if (LOGO_SETTING_PATHS.has(field.path)) {
+            if (logoSeen)
+                continue;
+            if (findSettingField(snap, LOGO_FG_PATH) && findSettingField(snap, LOGO_BG_PATH)) {
+                logoSeen = true;
+                const hasAccent = findSettingField(snap, LOGO_ACCENT_PATH) !== null;
+                addRow(estimateLogoBlockSize(compact, errors, hasAccent));
+                continue;
+            }
+        }
+        addRow(estimateFieldBlockSize(field, compact, errors));
+    }
+    const head = sec.description ? (compact ? 74 : 56) : 38;
+    return { rowCount, estPx: rowCount === 0 ? head : head + SETTINGS_SEC_GAP_PX + Math.max(48, bodyH) };
+}
+function sliceChunkRanges(total, firstSize) {
+    const ranges = [];
+    let start = 0;
+    while (start < total) {
+        const step = start === 0 && firstSize > 0 ? firstSize : SETTINGS_LAZY_CHUNK_ROWS;
+        let end = Math.min(total, start + step);
+        if (end < total && total - end <= SETTINGS_LAZY_CHUNK_TAIL_MERGE && (start > 0 || firstSize <= 0)) {
+            end = total;
+        }
+        ranges.push([start, end]);
+        start = end;
+    }
+    return ranges;
 }
 const GROUP_KIND_LABELS = Object.freeze({
     capability: 'Capability',
@@ -1604,7 +1692,6 @@ function collectSettingValueMeta(field) {
     }
     return { ...(badge ? { badge } : {}), keywords };
 }
-/** Builds page-scoped search entries for the active Settings view (never exposing secret or redacted values). */
 export function buildSettingsSearchItems(snapshot, opts = {}) {
     const out = [];
     const modOnly = opts.modifiedOnly === true;
@@ -1697,13 +1784,19 @@ export function mountWorkbenchSettings(root, opts) {
     defineButton();
     defineBadge();
     defineSwitch();
-    defineKbd();
     defineCallout();
     defineConfirmGate();
-    defineCodeBlock();
-    defineSkeleton();
     defineStateCard();
     const doc = root.ownerDocument;
+    const readCompactViewport = () => {
+        const view = doc.defaultView;
+        const w = typeof view?.innerWidth === 'number' && view.innerWidth > 0
+            ? view.innerWidth
+            : (doc.documentElement?.clientWidth || 1440);
+        return w < SETTINGS_COMPACT_BREAKPOINT_PX;
+    };
+    let cachedCompact = readCompactViewport();
+    const isCompactViewport = () => cachedCompact ?? readCompactViewport();
     const page = doc.createElement('div');
     page.className = 'imp-wb-settings';
     page.dataset['widget'] = 'workbench.settings';
@@ -1757,6 +1850,24 @@ export function mountWorkbenchSettings(root, opts) {
     head.append(headInner);
     const body = doc.createElement('div');
     body.className = 'imp-wb-settings-body';
+    const emptyWorkspaceNotice = doc.createElement('div');
+    emptyWorkspaceNotice.className = 'imp-wb-settings-empty-workspace';
+    emptyWorkspaceNotice.dataset['part'] = 'empty-workspace-notice';
+    emptyWorkspaceNotice.setAttribute('role', 'status');
+    emptyWorkspaceNotice.hidden = true;
+    const emptyWorkspaceText = doc.createElement('span');
+    emptyWorkspaceText.textContent = 'No workspace pages are enabled.';
+    const emptyWorkspaceLink = doc.createElement('button');
+    emptyWorkspaceLink.type = 'button';
+    emptyWorkspaceLink.className = 'imp-wb-settings-empty-workspace-link';
+    emptyWorkspaceLink.dataset['action'] = 'open-plugins-section';
+    emptyWorkspaceLink.textContent = 'Manage plugins';
+    emptyWorkspaceLink.addEventListener('click', () => {
+        opts.setQuery('');
+        opts.setModifiedOnly(false);
+        opts.setSection?.('plugins');
+    }, { signal: opts.signal });
+    emptyWorkspaceNotice.append(emptyWorkspaceText, emptyWorkspaceLink);
     const conflictBanner = doc.createElement('imp-callout');
     conflictBanner.tone = 'warning';
     conflictBanner.title = 'Configuration changed on disk';
@@ -1843,17 +1954,31 @@ export function mountWorkbenchSettings(root, opts) {
     devicesList.dataset['part'] = 'devices-list';
     devicesList.hidden = true;
     devicesSec.append(devicesHead, devicesNotice, devicesLoading, devicesStateCard, devicesList);
-    devicesSection.append(devicesCatTitle, devicesSec);
+    let devicesDomAttached = false;
+    const ensureDevicesDom = () => {
+        if (devicesDomAttached)
+            return;
+        devicesDomAttached = true;
+        devicesSection.append(devicesCatTitle, devicesSec);
+        ensureConfirmGate();
+    };
     const loadingEl = doc.createElement('div');
     loadingEl.className = 'imp-wb-settings-loading';
     loadingEl.dataset['part'] = 'loading';
     loadingEl.setAttribute('aria-hidden', 'true');
     loadingEl.hidden = true;
-    for (let i = 0; i < 4; i++) {
-        const sk = doc.createElement('imp-skeleton');
-        sk.setAttribute('variant', 'rect');
-        loadingEl.append(sk);
-    }
+    let loadingSkeletonsReady = false;
+    const ensureLoadingSkeletons = () => {
+        if (loadingSkeletonsReady)
+            return;
+        loadingSkeletonsReady = true;
+        defineSkeleton();
+        for (let i = 0; i < 4; i++) {
+            const sk = doc.createElement('imp-skeleton');
+            sk.setAttribute('variant', 'rect');
+            loadingEl.append(sk);
+        }
+    };
     const content = doc.createElement('div');
     content.className = 'imp-wb-settings-cat';
     content.dataset['part'] = 'sections';
@@ -1863,6 +1988,20 @@ export function mountWorkbenchSettings(root, opts) {
     confirmGate.id = 'workbench-settings-confirm';
     confirmGate.reversibility = 'one-way';
     confirmGate.tone = 'warn';
+    let confirmGateAttached = false;
+    const ensureConfirmGate = () => {
+        if (confirmGateAttached)
+            return;
+        confirmGateAttached = true;
+        page.append(confirmGate);
+    };
+    let restartBannerAttached = false;
+    const ensureRestartBanner = () => {
+        if (restartBannerAttached)
+            return;
+        restartBannerAttached = true;
+        body.insertBefore(restartBanner, devicesSection);
+    };
     const isOfflineNow = () => {
         if (opts.offline?.peek() === true)
             return true;
@@ -1878,6 +2017,19 @@ export function mountWorkbenchSettings(root, opts) {
     let refreshOfflineStorage = async () => { };
     let stopOfflineShell = null;
     let stopOfflineStorage = null;
+    let offlineInitRaf = 0;
+    let offlineInitTimer = null;
+    const cancelOfflineInit = () => {
+        const view = doc.defaultView;
+        if (offlineInitRaf && typeof view?.cancelAnimationFrame === 'function') {
+            view.cancelAnimationFrame(offlineInitRaf);
+        }
+        offlineInitRaf = 0;
+        if (offlineInitTimer !== null) {
+            clearTimeout(offlineInitTimer);
+            offlineInitTimer = null;
+        }
+    };
     if (opts.offlineShell || opts.offlineStorage) {
         const shellOpts = opts.offlineShell;
         const storageOpts = opts.offlineStorage;
@@ -2108,7 +2260,6 @@ export function mountWorkbenchSettings(root, opts) {
                 clearing = true;
                 clearError = '';
                 renderOfflineShell();
-                // Invoke directly inside the click handler so transient user activation stays intact.
                 let pending;
                 try {
                     pending = Promise.resolve(clearShellFn());
@@ -2128,6 +2279,7 @@ export function mountWorkbenchSettings(root, opts) {
         }
         if (storageOpts) {
             refreshOfflineStorage = async () => {
+                cancelOfflineInit();
                 const g = ++storageLoadGen;
                 try {
                     const next = await storageOpts.loadSnapshot();
@@ -2222,31 +2374,77 @@ export function mountWorkbenchSettings(root, opts) {
                     });
                 })();
             }, { signal: opts.signal });
+            let offlineStorageBooted = false;
             stopOfflineStorage = effect(() => {
                 void storageOpts.swState?.value;
                 void storageOpts.authRequired?.value;
                 void storageOpts.outboxVersion?.value;
                 untrack(() => {
-                    renderOfflineShell();
-                    void refreshOfflineStorage();
+                    if (offlineStorageBooted) {
+                        renderOfflineShell();
+                        void refreshOfflineStorage();
+                        return;
+                    }
+                    offlineStorageBooted = true;
+                    const deferInitial = opts.snapshot.peek() !== null &&
+                        opts.query.peek().trim().length === 0 &&
+                        opts.section.peek().trim().length === 0;
+                    if (!deferInitial) {
+                        void refreshOfflineStorage();
+                        return;
+                    }
+                    const runAfterPaint = () => {
+                        offlineInitRaf = 0;
+                        if (opts.signal.aborted)
+                            return;
+                        offlineInitTimer = setTimeout(() => {
+                            offlineInitTimer = null;
+                            if (!opts.signal.aborted)
+                                void refreshOfflineStorage();
+                        }, 0);
+                    };
+                    if (opts.signal.aborted)
+                        return;
+                    const view = doc.defaultView;
+                    if (view && typeof view.requestAnimationFrame === 'function') {
+                        offlineInitRaf = view.requestAnimationFrame(runAfterPaint);
+                    }
+                    else {
+                        runAfterPaint();
+                    }
                 });
             });
         }
         if (shellOpts) {
+            let offlineShellBooted = false;
             stopOfflineShell = effect(() => {
                 void shellOpts.state.value;
+                if (!offlineShellBooted) {
+                    offlineShellBooted = true;
+                    return;
+                }
                 untrack(renderOfflineShell);
             });
         }
     }
+    const providersSection = doc.createElement('section');
+    providersSection.hidden = true;
+    providersSection.dataset['part'] = 'provider-onboarding';
+    providersSection.dataset['sectionId'] = 'providers';
+    let providersCtrl = null;
+    let providersLoading = null;
+    let inSettingsRender = false;
     if (offlineShellSection) {
-        body.append(conflictBanner, restartBanner, devicesSection, loadingEl, content, offlineShellSection);
+        body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, providersSection, loadingEl, content, offlineShellSection);
     }
     else {
-        body.append(conflictBanner, restartBanner, devicesSection, loadingEl, content);
+        body.append(emptyWorkspaceNotice, conflictBanner, devicesSection, providersSection, loadingEl, content);
     }
-    page.append(head, body, confirmGate);
-    root.replaceChildren(page);
+    page.append(head, body);
+    page.hidden = true;
+    withHydrating(() => {
+        root.replaceChildren(page);
+    });
     if (opts.drivables) {
         opts.drivables.attachDrivable(page, {
             kind: 'settings',
@@ -2268,6 +2466,43 @@ export function mountWorkbenchSettings(root, opts) {
     }
     let loadError = null;
     let fieldErrors = new Map();
+    const fieldDrafts = new Map();
+    const invalidatedPaths = new Set();
+    const readDraft = (key, base) => {
+        const d = fieldDrafts.get(key);
+        if (!d)
+            return null;
+        if (d.base !== base) {
+            fieldDrafts.delete(key);
+            return null;
+        }
+        return d.value;
+    };
+    const writeDraft = (key, base, value) => {
+        if (value === base)
+            fieldDrafts.delete(key);
+        else
+            fieldDrafts.set(key, { base, value });
+    };
+    const clearFieldDrafts = (path) => {
+        fieldDrafts.delete(path);
+        fieldDrafts.delete(`${path}\0add`);
+        fieldDrafts.delete(`${path}\0mapKey`);
+        fieldDrafts.delete(`${path}\0mapVal`);
+    };
+    const clearAllDrafts = () => {
+        for (const key of fieldDrafts.keys()) {
+            const nul = key.indexOf('\0');
+            invalidatedPaths.add(nul >= 0 ? key.slice(0, nul) : key);
+        }
+        fieldDrafts.clear();
+    };
+    const invalidateCommitPaths = (ops, ownerPath) => {
+        if (ownerPath)
+            invalidatedPaths.add(ownerPath);
+        for (const op of ops)
+            invalidatedPaths.add(op.path);
+    };
     let conflictState = null;
     let rawDialog = null;
     let rawCode = null;
@@ -2290,6 +2525,7 @@ export function mountWorkbenchSettings(root, opts) {
             const detail = ev.detail;
             finish(Boolean(detail?.confirmed));
         };
+        ensureConfirmGate();
         confirmGate.tone = tone;
         confirmGate.title = title;
         confirmGate.description = description;
@@ -2302,8 +2538,19 @@ export function mountWorkbenchSettings(root, opts) {
         confirmGate.open = true;
     });
     const needsOneWayConfirm = (field) => field.door === 'one-way' || field.owner.groupKind === 'policy';
+    const workingToasts = createWorkingToasts(doc, opts.signal);
+    const warnOfflineSetting = (oneWay = false) => {
+        workingToasts.emit({
+            title: UNAVAILABLE_OFFLINE,
+            description: oneWay ? 'Reconnect to update settings (E_OFFLINE_ONE_WAY).' : 'Reconnect to update settings.',
+            tone: 'warn',
+            durationMs: 3000,
+        });
+    };
     const ownedAppearanceTokens = new Map();
     const pendingAppearanceValues = new Map();
+    const pendingFieldOps = new Map();
+    let fieldTokenSeq = 0;
     const commitQueue = [];
     let commitDraining = false;
     let queuedBaseSnapshot = null;
@@ -2312,6 +2559,56 @@ export function mountWorkbenchSettings(root, opts) {
     let lastRenderQuery = '';
     let lastRenderModOnly = false;
     let lastRenderSection = '';
+    const clearFieldTokens = (tokens) => {
+        for (const [path, tok] of tokens) {
+            if (pendingFieldOps.get(path)?.token === tok)
+                pendingFieldOps.delete(path);
+        }
+    };
+    const applyOptimisticFields = (ops, baseSnap) => {
+        const tokens = new Map();
+        for (const op of ops) {
+            if (isAppearanceSettingPath(op.path))
+                continue;
+            const field = findSettingField(baseSnap, op.path);
+            if (!field || field.locked || field.control === 'secret' || needsOneWayConfirm(field))
+                continue;
+            const tok = ++fieldTokenSeq;
+            pendingFieldOps.set(op.path, { token: tok, op });
+            tokens.set(op.path, tok);
+        }
+        return tokens;
+    };
+    const projectSettingField = (f) => {
+        const entry = pendingFieldOps.get(f.path);
+        if (!entry)
+            return f;
+        if (entry.op.op === 'set') {
+            return { ...f, effectiveValue: entry.op.value, userValue: entry.op.value, modified: true, source: 'user' };
+        }
+        const { userValue: _u, ...rest } = f;
+        return { ...rest, effectiveValue: f.defaultValue, modified: false, source: 'default' };
+    };
+    const projectSettingsSnapshot = (raw) => {
+        if (!raw || pendingFieldOps.size === 0)
+            return raw;
+        let changed = false;
+        const sections = raw.sections.map((sec) => {
+            const nextEn = sec.enabledField ? projectSettingField(sec.enabledField) : undefined;
+            let secChanged = nextEn !== sec.enabledField;
+            const nextFields = sec.fields.map((f) => {
+                const nf = projectSettingField(f);
+                if (nf !== f)
+                    secChanged = true;
+                return nf;
+            });
+            if (!secChanged)
+                return sec;
+            changed = true;
+            return { ...sec, ...(nextEn ? { enabledField: nextEn } : {}), fields: nextFields };
+        });
+        return changed ? { ...raw, sections } : raw;
+    };
     const rollbackAppearanceTokens = (tokens, authoritative) => {
         for (const [path, tok] of tokens) {
             if (pendingAppearanceTokens.get(path) !== tok)
@@ -2357,6 +2654,8 @@ export function mountWorkbenchSettings(root, opts) {
         const cur = queuedBaseSnapshot ?? opts.snapshot.peek();
         if (!cur) {
             rollbackAppearanceTokens(item.appearanceTokens, null);
+            clearFieldTokens(item.fieldTokens);
+            workingToasts.dismiss(item.workingToast);
             return false;
         }
         let res;
@@ -2364,22 +2663,40 @@ export function mountWorkbenchSettings(root, opts) {
             res = await opts.api.patchSettings(cur.file.baseHash, item.ops);
         }
         catch (err) {
+            if (opts.signal.aborted || httpErrorStatus(err) === 401) {
+                clearFieldTokens(item.fieldTokens);
+                rollbackAppearanceTokens(item.appearanceTokens, cur);
+                workingToasts.dismiss(item.workingToast);
+                if (!opts.signal.aborted) {
+                    invalidateCommitPaths(item.ops, item.errorOwnerPath);
+                    render();
+                }
+                return false;
+            }
             const msg = err instanceof Error && err.message ? err.message : 'Network error saving setting.';
             const targetKey = item.errorOwnerPath ?? item.ops[0]?.path ?? '';
             if (targetKey)
                 fieldErrors.set(targetKey, msg);
+            invalidateCommitPaths(item.ops, item.errorOwnerPath);
             rollbackAppearanceTokens(item.appearanceTokens, cur);
-            toast({ title: msg, tone: 'danger', durationMs: 4500, document: doc });
+            clearFieldTokens(item.fieldTokens);
+            workingToasts.settle(item.workingToast, { title: msg, tone: 'danger', durationMs: 4500 });
             render();
             return false;
         }
         if (res.ok) {
             conflictState = null;
-            if (item.errorOwnerPath)
+            if (item.errorOwnerPath) {
                 fieldErrors.delete(item.errorOwnerPath);
-            for (const op of item.ops)
+                clearFieldDrafts(item.errorOwnerPath);
+            }
+            for (const op of item.ops) {
                 fieldErrors.delete(op.path);
+                clearFieldDrafts(op.path);
+            }
+            invalidateCommitPaths(item.ops, item.errorOwnerPath);
             settleAppearanceTokens(item.appearanceTokens);
+            clearFieldTokens(item.fieldTokens);
             queuedBaseSnapshot = res.snapshot;
             if (commitQueue.length === 0) {
                 queuedBaseSnapshot = null;
@@ -2389,14 +2706,21 @@ export function mountWorkbenchSettings(root, opts) {
             }
             if (item.undoInfo) {
                 const ui = item.undoInfo;
-                toast({
+                workingToasts.settle(item.workingToast, {
                     title: ui.label,
                     tone: 'neutral',
                     durationMs: 5000,
                     undo: async () => {
                         await commitOps(ui.restoreOps, undefined, item.errorOwnerPath);
                     },
-                    document: doc,
+                });
+            }
+            else if (item.workingToast) {
+                workingToasts.settle(item.workingToast, {
+                    title: 'Setting saved',
+                    ...(item.ops.length === 1 ? { description: item.ops[0].path } : {}),
+                    tone: 'ok',
+                    durationMs: 2000,
                 });
             }
             void refreshRawIfOpen();
@@ -2405,10 +2729,15 @@ export function mountWorkbenchSettings(root, opts) {
         if (res.code === 'E_CONFIG_CHANGED') {
             const authoritative = res.snapshot ?? cur;
             queuedBaseSnapshot = null;
+            invalidateCommitPaths(item.ops, item.errorOwnerPath);
             rollbackAppearanceTokens(item.appearanceTokens, authoritative);
+            clearFieldTokens(item.fieldTokens);
             while (commitQueue.length > 0) {
                 const dropped = commitQueue.shift();
+                invalidateCommitPaths(dropped.ops, dropped.errorOwnerPath);
                 rollbackAppearanceTokens(dropped.appearanceTokens, authoritative);
+                clearFieldTokens(dropped.fieldTokens);
+                workingToasts.dismiss(dropped.workingToast);
                 for (const resolve of dropped.resolvers)
                     resolve(false);
             }
@@ -2419,15 +2748,24 @@ export function mountWorkbenchSettings(root, opts) {
                         applyAppearanceValue(path, field.effectiveValue);
                 }
             }
+            const conflictMsg = res.error || 'config.toml was modified externally. Reload before applying further edits.';
             conflictState = {
-                message: res.error || 'config.toml was modified externally. Reload before applying further edits.',
+                message: conflictMsg,
                 pendingOps: item.ops,
                 ...(res.snapshot ? { freshSnapshot: res.snapshot } : {}),
             };
+            workingToasts.settle(item.workingToast, {
+                title: 'Settings changed externally',
+                description: conflictMsg,
+                tone: 'warn',
+                durationMs: 5000,
+            });
             render();
             return false;
         }
+        invalidateCommitPaths(item.ops, item.errorOwnerPath);
         rollbackAppearanceTokens(item.appearanceTokens, cur);
+        clearFieldTokens(item.fieldTokens);
         const fallbackKey = item.errorOwnerPath ?? item.ops[0]?.path ?? '';
         if (res.diagnostics.length > 0) {
             for (const d of res.diagnostics) {
@@ -2439,7 +2777,7 @@ export function mountWorkbenchSettings(root, opts) {
         else if (fallbackKey) {
             fieldErrors.set(fallbackKey, res.error);
         }
-        toast({ title: res.error || 'Unable to update setting', tone: 'danger', durationMs: 4500, document: doc });
+        workingToasts.settle(item.workingToast, { title: res.error || 'Unable to update setting', tone: 'danger', durationMs: 4500 });
         render();
         return false;
     };
@@ -2469,15 +2807,22 @@ export function mountWorkbenchSettings(root, opts) {
         const cur = queuedBaseSnapshot ?? opts.snapshot.peek();
         if (!cur)
             return Promise.resolve(false);
+        const appearanceOnly = ops.length > 0 && ops.every((op) => isAppearanceSettingPath(op.path));
         if (isOfflineNow()) {
-            if (ops.length > 0 && ops.every((op) => isAppearanceSettingPath(op.path))) {
+            if (appearanceOnly) {
                 applyOptimisticAppearance(ops, cur);
                 return Promise.resolve(true);
             }
+            warnOfflineSetting();
             return Promise.resolve(false);
         }
-        // Apply visual appearance prefs synchronously on the user's click/keydown frame before any network I/O.
         const appearanceTokens = applyOptimisticAppearance(ops, cur);
+        const fieldTokens = applyOptimisticFields(ops, cur);
+        if (fieldTokens.size > 0) {
+            invalidateCommitPaths(ops, errorOwnerPath);
+            render(true);
+        }
+        const wantToast = Boolean(undoInfo) || !appearanceOnly;
         return new Promise((resolve) => {
             const singlePath = ops.length === 1 && !undoInfo && !errorOwnerPath && isAppearanceSettingPath(ops[0].path)
                 ? ops[0].path
@@ -2492,11 +2837,16 @@ export function mountWorkbenchSettings(root, opts) {
                     return;
                 }
             }
+            const workingToast = wantToast
+                ? workingToasts.open('Saving setting\u2026', ops.length === 1 ? ops[0].path : undefined)
+                : null;
             commitQueue.push({
                 ops,
                 ...(undoInfo ? { undoInfo } : {}),
                 ...(errorOwnerPath ? { errorOwnerPath } : {}),
                 appearanceTokens,
+                fieldTokens,
+                workingToast,
                 resolvers: [resolve],
             });
             void drainCommitQueue();
@@ -2534,6 +2884,8 @@ export function mountWorkbenchSettings(root, opts) {
         if (needsOneWayConfirm(field)) {
             const ok = await askOneWayConfirm(`Update ${field.title}?`, `Applies a policy/security change to ${leafPath} in user config.toml.`, 'Apply change');
             if (!ok) {
+                clearFieldDrafts(field.path);
+                invalidatedPaths.add(field.path);
                 render();
                 return false;
             }
@@ -2564,11 +2916,15 @@ export function mountWorkbenchSettings(root, opts) {
             : undefined, field.path);
     };
     const setFieldValue = async (field, value) => {
-        if (isOfflineNow() && !isAppearanceSettingPath(field.path))
+        if (isOfflineNow() && !isAppearanceSettingPath(field.path)) {
+            warnOfflineSetting(needsOneWayConfirm(field));
             return false;
+        }
         if (needsOneWayConfirm(field)) {
             const ok = await askOneWayConfirm(`Update ${field.title}?`, `Applies a policy/security change to ${field.path} in user config.toml.`, 'Apply change');
             if (!ok) {
+                clearFieldDrafts(field.path);
+                invalidatedPaths.add(field.path);
                 render();
                 return false;
             }
@@ -2596,6 +2952,32 @@ export function mountWorkbenchSettings(root, opts) {
                 void setFieldValue(field, sw.checked);
             });
             line.append(sw);
+        }
+        else if (field.path === 'plugins.workbench.default_view' && opts.defaultViewOptions) {
+            const sel = doc.createElement('imp-select');
+            const cur = typeof field.effectiveValue === 'string' ? field.effectiveValue.trim() : '';
+            const pageOpts = opts.defaultViewOptions.peek();
+            const seen = new Set(['']);
+            const options = [{ value: '', label: 'Automatic' }];
+            for (const opt of pageOpts) {
+                if (!opt.value || seen.has(opt.value))
+                    continue;
+                seen.add(opt.value);
+                options.push({ value: opt.value, label: opt.label });
+            }
+            if (cur && !seen.has(cur)) {
+                options.push({ value: cur, label: `${cur} (disabled)` });
+            }
+            sel.options = options;
+            sel.value = cur;
+            sel.size = 'sm';
+            sel.disabled = disabled;
+            sel.dataset['settingInput'] = field.path;
+            sel.setAttribute('aria-label', field.title);
+            sel.addEventListener('imp-change', () => {
+                void setFieldValue(field, sel.value);
+            });
+            line.append(sel);
         }
         else if (field.control === 'enum') {
             const sel = doc.createElement('imp-select');
@@ -2636,11 +3018,17 @@ export function mountWorkbenchSettings(root, opts) {
             const nullable = isSchemaNullable(field.schema);
             const initial = typeof field.effectiveValue === 'number' ? String(field.effectiveValue) : '';
             let lastCommitted = initial;
-            inp.value = initial;
+            inp.value = readDraft(field.path, initial) ?? initial;
+            inp.addEventListener('imp-input', () => {
+                writeDraft(field.path, initial, inp.value);
+            });
             const commitNum = () => {
                 const raw = inp.value.trim();
-                if (raw === lastCommitted)
+                if (raw === lastCommitted) {
+                    if (raw === initial)
+                        fieldDrafts.delete(field.path);
                     return;
+                }
                 if (raw === '') {
                     if (nullable) {
                         lastCommitted = raw;
@@ -2648,12 +3036,15 @@ export function mountWorkbenchSettings(root, opts) {
                     }
                     else {
                         inp.value = lastCommitted;
+                        fieldDrafts.delete(field.path);
                     }
                     return;
                 }
                 const parsed = field.control === 'integer' ? Number.parseInt(raw, 10) : Number(raw);
                 if (!Number.isFinite(parsed) || (field.control === 'integer' && String(parsed) !== raw)) {
+                    writeDraft(field.path, initial, inp.value);
                     fieldErrors.set(field.path, `Expected a valid ${field.control}.`);
+                    invalidatedPaths.add(field.path);
                     render();
                     return;
                 }
@@ -2720,6 +3111,7 @@ export function mountWorkbenchSettings(root, opts) {
         else if (field.control === 'chord') {
             const cur = typeof field.effectiveValue === 'string' ? field.effectiveValue : '';
             if (cur) {
+                defineKbd();
                 const kbd = doc.createElement('imp-kbd');
                 kbd.chord = cur;
                 line.append(kbd);
@@ -2729,20 +3121,27 @@ export function mountWorkbenchSettings(root, opts) {
             inp.size = 'sm';
             inp.disabled = disabled;
             inp.placeholder = 'Unbound';
-            inp.value = cur;
+            inp.value = readDraft(field.path, cur) ?? cur;
             inp.dataset['settingInput'] = field.path;
             inp.setAttribute('aria-label', field.title);
+            inp.addEventListener('imp-input', () => {
+                writeDraft(field.path, cur, inp.value);
+            });
             const commitChord = () => {
                 const raw = inp.value.trim();
-                if (raw === cur)
+                if (raw === cur) {
+                    fieldDrafts.delete(field.path);
                     return;
+                }
                 if (raw === '') {
                     void setFieldValue(field, '');
                     return;
                 }
                 const canon = canonicalizeChord(raw);
                 if (!canon) {
+                    writeDraft(field.path, cur, inp.value);
                     fieldErrors.set(field.path, `Invalid chord "${raw}".`);
+                    invalidatedPaths.add(field.path);
                     render();
                     return;
                 }
@@ -2789,8 +3188,13 @@ export function mountWorkbenchSettings(root, opts) {
                 add.type = 'text';
                 add.size = 'sm';
                 add.placeholder = 'Add item\u2026';
+                const addDraftKey = `${field.path}\0add`;
                 add.dataset['settingInput'] = field.path;
                 add.setAttribute('aria-label', `Add ${field.title}`);
+                add.value = readDraft(addDraftKey, '') ?? '';
+                add.addEventListener('imp-input', () => {
+                    writeDraft(addDraftKey, '', add.value);
+                });
                 add.addEventListener('keydown', (ev) => {
                     if (ev.key === 'Enter') {
                         ev.preventDefault();
@@ -2798,6 +3202,7 @@ export function mountWorkbenchSettings(root, opts) {
                         if (!v || list.includes(v))
                             return;
                         add.value = '';
+                        fieldDrafts.delete(addDraftKey);
                         void setFieldValue(field, [...list, v]);
                     }
                 });
@@ -2820,6 +3225,7 @@ export function mountWorkbenchSettings(root, opts) {
                 kEl.textContent = k;
                 r.append(kEl);
                 if (isChordMap && typeof v === 'string' && v) {
+                    defineKbd();
                     const kbd = doc.createElement('imp-kbd');
                     kbd.chord = v;
                     r.append(kbd);
@@ -2850,14 +3256,24 @@ export function mountWorkbenchSettings(root, opts) {
                 keyInp.type = 'text';
                 keyInp.size = 'sm';
                 keyInp.placeholder = isChordMap ? 'Command id' : 'Key';
+                const mapKeyDraft = `${field.path}\0mapKey`;
+                const mapValDraft = `${field.path}\0mapVal`;
                 keyInp.dataset['settingMapKey'] = field.path;
                 keyInp.setAttribute('aria-label', `${field.title} key`);
+                keyInp.value = readDraft(mapKeyDraft, '') ?? '';
+                keyInp.addEventListener('imp-input', () => {
+                    writeDraft(mapKeyDraft, '', keyInp.value);
+                });
                 const valInp = doc.createElement('imp-input');
                 valInp.type = 'text';
                 valInp.size = 'sm';
                 valInp.placeholder = isChordMap ? 'Chord (e.g. g c)' : 'Value';
                 valInp.dataset['settingMapValue'] = field.path;
                 valInp.setAttribute('aria-label', `${field.title} value`);
+                valInp.value = readDraft(mapValDraft, '') ?? '';
+                valInp.addEventListener('imp-input', () => {
+                    writeDraft(mapValDraft, '', valInp.value);
+                });
                 const addBtn = doc.createElement('imp-button');
                 addBtn.size = 'sm';
                 addBtn.variant = 'secondary';
@@ -2875,7 +3291,10 @@ export function mountWorkbenchSettings(root, opts) {
                         }
                         const canon = canonicalizeChord(rawV);
                         if (!canon) {
+                            writeDraft(mapKeyDraft, '', keyInp.value);
+                            writeDraft(mapValDraft, '', valInp.value);
                             fieldErrors.set(field.path, `Invalid chord "${rawV}".`);
+                            invalidatedPaths.add(field.path);
                             render();
                             return;
                         }
@@ -2884,7 +3303,10 @@ export function mountWorkbenchSettings(root, opts) {
                     }
                     const parsed = parseRecordMapEntryValue(field.schema, rawV);
                     if (!parsed.ok) {
+                        writeDraft(mapKeyDraft, '', keyInp.value);
+                        writeDraft(mapValDraft, '', valInp.value);
                         fieldErrors.set(field.path, parsed.error);
+                        invalidatedPaths.add(field.path);
                         render();
                         return;
                     }
@@ -2905,12 +3327,18 @@ export function mountWorkbenchSettings(root, opts) {
             const nullable = isSchemaNullable(field.schema);
             const initial = typeof field.effectiveValue === 'string' ? field.effectiveValue : '';
             let lastCommitted = initial;
-            inp.value = initial;
+            inp.value = readDraft(field.path, initial) ?? initial;
             if (nullable)
                 inp.placeholder = 'Default (none)';
+            inp.addEventListener('imp-input', () => {
+                writeDraft(field.path, initial, inp.value);
+            });
             const commitStr = () => {
-                if (inp.value === lastCommitted)
+                if (inp.value === lastCommitted) {
+                    if (inp.value === initial)
+                        fieldDrafts.delete(field.path);
                     return;
+                }
                 lastCommitted = inp.value;
                 const next = nullable && inp.value.trim() === '' ? null : inp.value;
                 void setFieldValue(field, next);
@@ -2924,7 +3352,6 @@ export function mountWorkbenchSettings(root, opts) {
             });
             line.append(inp);
         }
-        // Permit Reset even when locked by env/cli if a shadowed userValue exists (§3.3 #1).
         const canReset = (opts.snapshot.peek()?.file.writable ?? true) &&
             (field.modified || field.userValue !== undefined) &&
             (!field.locked || field.userValue !== undefined);
@@ -2987,12 +3414,15 @@ export function mountWorkbenchSettings(root, opts) {
         const defaultAccent = accentField && typeof accentField.defaultValue === 'string'
             ? normalizeLogoHexColor(accentField.defaultValue) ?? defaultFg
             : defaultFg;
-        let draftFg = resolveLogoFieldHex(fgField) ?? defaultFg;
-        let draftBg = resolveLogoFieldHex(bgField) ?? defaultBg;
+        const baseFg = resolveLogoFieldHex(fgField) ?? defaultFg;
+        const baseBg = resolveLogoFieldHex(bgField) ?? defaultBg;
+        const baseAccent = accentExplicit
+            ? (resolveLogoFieldHex(accentField) ?? baseFg)
+            : baseFg;
+        let draftFg = baseFg;
+        let draftBg = baseBg;
         let accentPinned = accentExplicit;
-        let draftAccent = accentExplicit
-            ? (resolveLogoFieldHex(accentField) ?? draftFg)
-            : draftFg;
+        let draftAccent = baseAccent;
         const infoWrap = doc.createElement('div');
         infoWrap.className = 'imp-wb-logo-info';
         const previewWrap = doc.createElement('div');
@@ -3104,9 +3534,10 @@ export function mountWorkbenchSettings(root, opts) {
                         ? (field.lockReason?.trim() || `Locked by ${field.source}`)
                         : '';
             const disabled = disabledReason.length > 0;
-            let lastCommitted = spec.channel === 'accent' && !accentExplicit
-                ? draftAccent
+            const initialHex = spec.channel === 'accent' && !accentExplicit
+                ? baseAccent
                 : (resolveLogoFieldHex(field) ?? spec.fallback);
+            let lastCommitted = initialHex;
             const fieldRow = doc.createElement('div');
             fieldRow.className = 'imp-wb-logo-field';
             fieldRow.dataset['settingPath'] = field.path;
@@ -3160,22 +3591,36 @@ export function mountWorkbenchSettings(root, opts) {
                 }
                 syncPreview();
             };
+            const savedLogoDraft = readDraft(field.path, initialHex);
+            if (savedLogoDraft !== null) {
+                hexInp.value = savedLogoDraft;
+                const savedNorm = normalizeLogoHexColor(savedLogoDraft);
+                if (savedNorm) {
+                    picker.value = savedNorm;
+                    setDraft(savedNorm);
+                }
+            }
             const commitColor = (raw) => {
                 if (disabled)
                     return;
                 if (raw.trim() === '') {
+                    fieldDrafts.delete(field.path);
                     hexInp.value = lastCommitted;
                     if (lastCommitted) {
                         picker.value = lastCommitted;
                         setDraft(lastCommitted);
                     }
-                    if (fieldErrors.delete(field.path))
+                    if (fieldErrors.delete(field.path)) {
+                        invalidatedPaths.add(field.path);
                         render();
+                    }
                     return;
                 }
                 const norm = normalizeLogoHexColor(raw);
                 if (!norm) {
+                    writeDraft(field.path, initialHex, raw);
                     fieldErrors.set(field.path, 'Use a hex color such as #RGB or #RRGGBB.');
+                    invalidatedPaths.add(field.path);
                     render();
                     return;
                 }
@@ -3183,8 +3628,12 @@ export function mountWorkbenchSettings(root, opts) {
                 picker.value = norm;
                 setDraft(norm);
                 if (norm === lastCommitted) {
-                    if (fieldErrors.delete(field.path))
+                    if (norm === initialHex)
+                        fieldDrafts.delete(field.path);
+                    if (fieldErrors.delete(field.path)) {
+                        invalidatedPaths.add(field.path);
                         render();
+                    }
                     return;
                 }
                 lastCommitted = norm;
@@ -3195,10 +3644,12 @@ export function mountWorkbenchSettings(root, opts) {
                 if (!norm)
                     return;
                 hexInp.value = norm;
+                writeDraft(field.path, initialHex, norm);
                 setDraft(norm);
             });
             picker.addEventListener('change', () => { commitColor(picker.value); });
             hexInp.addEventListener('imp-input', () => {
+                writeDraft(field.path, initialHex, hexInp.value);
                 const norm = normalizeLogoHexColor(hexInp.value);
                 if (!norm)
                     return;
@@ -3343,7 +3794,6 @@ export function mountWorkbenchSettings(root, opts) {
         row.append(info, buildControl(field));
         return row;
     };
-    // ── Paired Devices controller (gated on /api/hello auth.device_tokens, preserveDom) ──
     const hasDeviceApi = typeof opts.api.getHello === 'function' && typeof opts.api.listDevices === 'function';
     let helloState = 'unknown';
     let helloError = null;
@@ -3706,6 +4156,8 @@ export function mountWorkbenchSettings(root, opts) {
     const renderDevices = (syncEmptyContent = true) => {
         const prevVisible = !devicesSection.hidden;
         const visible = isDevicesSectionVisible();
+        if (visible)
+            ensureDevicesDom();
         devicesSection.hidden = !visible;
         const offline = isOfflineNow();
         const callerReadOnly = isReadOnlyDeviceCaller(devices);
@@ -3991,10 +4443,13 @@ export function mountWorkbenchSettings(root, opts) {
         revokingIds.add(device.device_id);
         devicesActionError = null;
         renderDevices();
+        const wt = workingToasts.open(isSelf ? 'Revoking this device\u2026' : `Revoking ${device.label}\u2026`);
         try {
             const res = await opts.api.revokeDevice(device.device_id, opts.signal);
-            if (opts.signal.aborted)
+            if (opts.signal.aborted) {
+                workingToasts.dismiss(wt);
                 return;
+            }
             const now = Date.now();
             devices = devices.map((d) => d.device_id === device.device_id && d.revoked_at_ms === null
                 ? { ...d, revoked_at_ms: now, revoke_reason: 'revoked' }
@@ -4002,31 +4457,35 @@ export function mountWorkbenchSettings(root, opts) {
             if (isSelf) {
                 selfRevoked = true;
                 closePairingDialog(false);
-                toast({ title: 'Revoked this device', tone: 'warn', durationMs: 2600, document: doc });
+                workingToasts.settle(wt, { title: 'Revoked this device', tone: 'warn', durationMs: 2600 });
             }
             else {
-                toast({
+                workingToasts.settle(wt, {
                     title: res.already_revoked ? 'Device was already revoked' : `Revoked ${device.label}`,
                     tone: 'neutral',
                     durationMs: 2200,
-                    document: doc,
                 });
                 await refreshDevices({ silent: true });
             }
         }
         catch (err) {
-            if (opts.signal.aborted || isAbortError(err))
+            if (opts.signal.aborted || isAbortError(err)) {
+                workingToasts.dismiss(wt);
                 return;
+            }
             const status = httpErrorStatus(err);
             if (status === 404) {
                 devicesActionError = 'Device was not found; refreshing paired devices.';
+                workingToasts.settle(wt, { title: 'Device not found', description: devicesActionError, tone: 'warn', durationMs: 4000 });
                 await refreshDevices({ silent: true });
             }
             else if (isOfflineNow() || isNetworkError(err)) {
                 devicesActionError = 'Unable to revoke device while offline.';
+                workingToasts.settle(wt, { title: devicesActionError, tone: 'warn', durationMs: 4000 });
             }
             else {
                 devicesActionError = errorMessage(err, 'Could not revoke device.');
+                workingToasts.settle(wt, { title: 'Could not revoke device', description: devicesActionError, tone: 'danger', durationMs: 5000 });
             }
         }
         finally {
@@ -4436,8 +4895,715 @@ export function mountWorkbenchSettings(root, opts) {
     }, { signal: opts.signal });
     pairDeviceBtn.addEventListener('click', openPairingDialog, { signal: opts.signal });
     devicesEmptyPairBtn.addEventListener('click', openPairingDialog, { signal: opts.signal });
+    const categoryRecords = new Map();
+    const sectionRecords = new Map();
+    const observedTargets = new Map();
+    const pendingLazy = new Map();
+    let lazyObserver = null;
+    let lazyRafId = 0;
+    let lazyTimerId = null;
+    let scrollFallbackRafId = 0;
+    let scrollFallbackBound = false;
+    let hasRenderedSections = false;
+    let lastTabBackward = false;
+    doc.addEventListener('keydown', (ev) => {
+        const kev = ev;
+        if (kev.key === 'Tab')
+            lastTabBackward = Boolean(kev.shiftKey);
+    }, { capture: true, signal: opts.signal });
+    const rowKey = (spec) => spec.kind === 'logo' ? 'logo:ui.logo' : `field:${spec.field.path}`;
+    const rowErrKey = (paths) => {
+        if (fieldErrors.size === 0)
+            return '';
+        let out = '';
+        for (const p of paths) {
+            const e = fieldErrors.get(p);
+            if (e !== undefined)
+                out += `${p}=${e}\0`;
+        }
+        return out;
+    };
+    const rowPendKey = (paths) => {
+        if (pendingAppearanceValues.size === 0 && pendingFieldOps.size === 0)
+            return '';
+        let out = '';
+        for (const p of paths) {
+            if (isAppearanceSettingPath(p) && pendingAppearanceValues.has(p)) {
+                out += `${p}=${JSON.stringify(pendingAppearanceValues.get(p))}\0`;
+            }
+            const fo = pendingFieldOps.get(p);
+            if (fo)
+                out += `${p}#${fo.token}\0`;
+        }
+        return out;
+    };
+    const makeRowMeta = (spec, writable, offline, filePath) => ({
+        spec,
+        writable,
+        offline,
+        filePath,
+        errKey: rowErrKey(spec.paths),
+        pendKey: rowPendKey(spec.paths),
+    });
+    const sameRowState = (prev, next, writable, offline, filePath) => {
+        if (prev.writable !== writable || prev.offline !== offline)
+            return false;
+        if (next.kind === 'logo' && prev.filePath !== filePath)
+            return false;
+        if (prev.spec.kind !== next.kind)
+            return false;
+        if (invalidatedPaths.size > 0) {
+            for (const p of next.paths)
+                if (invalidatedPaths.has(p))
+                    return false;
+        }
+        if (prev.errKey !== rowErrKey(next.paths) || prev.pendKey !== rowPendKey(next.paths))
+            return false;
+        if (prev.spec.kind === 'field' && next.kind === 'field') {
+            return prev.spec.field === next.field || JSON.stringify(prev.spec.field) === JSON.stringify(next.field);
+        }
+        if (prev.spec.kind === 'logo' && next.kind === 'logo') {
+            return ((prev.spec.fg === next.fg && prev.spec.bg === next.bg && prev.spec.accent === next.accent) ||
+                JSON.stringify([prev.spec.fg, prev.spec.bg, prev.spec.accent]) ===
+                    JSON.stringify([next.fg, next.bg, next.accent]));
+        }
+        return false;
+    };
+    const collectSectionRows = (sec, modOnly, snap) => {
+        const rows = [];
+        if (sec.enabledField && (!modOnly || sec.enabledField.modified)) {
+            rows.push({ kind: 'field', field: sec.enabledField, paths: [sec.enabledField.path] });
+        }
+        let logoRendered = false;
+        for (const field of sec.fields) {
+            if (LOGO_SETTING_PATHS.has(field.path)) {
+                if (logoRendered)
+                    continue;
+                const fgField = findSettingField(snap, LOGO_FG_PATH);
+                const bgField = findSettingField(snap, LOGO_BG_PATH);
+                const accentField = findSettingField(snap, LOGO_ACCENT_PATH);
+                if (fgField && bgField) {
+                    logoRendered = true;
+                    rows.push({
+                        kind: 'logo',
+                        fg: fgField,
+                        bg: bgField,
+                        accent: accentField,
+                        paths: accentField ? [fgField.path, bgField.path, accentField.path] : [fgField.path, bgField.path],
+                    });
+                    continue;
+                }
+            }
+            rows.push({ kind: 'field', field, paths: [field.path] });
+        }
+        return rows;
+    };
+    const buildRowEl = (spec, snap) => spec.kind === 'logo'
+        ? buildLogoRow(spec.fg, spec.bg, spec.accent, snap)
+        : buildFieldRow(spec.field);
+    const insertRowsQuietly = (parent, specs, snap, before) => {
+        const built = [];
+        const hiddenEnums = [];
+        const hideEnums = !page.hidden;
+        withHydrating(() => {
+            for (const spec of specs) {
+                const el = buildRowEl(spec, snap);
+                if (hideEnums && spec.kind === 'field' && spec.field.control === 'enum') {
+                    el.hidden = true;
+                    hiddenEnums.push(el);
+                }
+                built.push(el);
+            }
+            if (before) {
+                for (const el of built)
+                    parent.insertBefore(el, before);
+            }
+            else {
+                parent.append(...built);
+            }
+            for (const el of hiddenEnums)
+                el.hidden = false;
+        });
+        return built;
+    };
+    const isBackwardFocus = (target, ev) => {
+        const rel = ev.relatedTarget;
+        if (rel && rel !== target && typeof target.compareDocumentPosition === 'function') {
+            try {
+                const pos = target.compareDocumentPosition(rel);
+                if ((pos & 4) !== 0)
+                    return true;
+                if ((pos & 2) !== 0)
+                    return false;
+            }
+            catch {
+            }
+        }
+        return lastTabBackward;
+    };
+    const findChunkFocusable = (rows, backward) => {
+        const start = backward ? rows.length - 1 : 0;
+        const step = backward ? -1 : 1;
+        for (let i = start; i >= 0 && i < rows.length; i += step) {
+            const row = rows[i];
+            const cands = Array.from(row.querySelectorAll(SETTINGS_FOCUSABLE_SEL));
+            const cStart = backward ? cands.length - 1 : 0;
+            for (let j = cStart; j >= 0 && j < cands.length; j += step) {
+                const el = cands[j];
+                if (el.hidden || el.getAttribute('tabindex') === '-1')
+                    continue;
+                const hiddenAnc = el.closest('[hidden], [popover], [inert]');
+                if (!hiddenAnc || !row.contains(hiddenAnc))
+                    return el;
+            }
+        }
+        return null;
+    };
+    const cancelLazySchedules = () => {
+        const view = doc.defaultView;
+        if (lazyRafId && typeof view?.cancelAnimationFrame === 'function') {
+            view.cancelAnimationFrame(lazyRafId);
+        }
+        lazyRafId = 0;
+        if (lazyTimerId !== null) {
+            clearTimeout(lazyTimerId);
+            lazyTimerId = null;
+        }
+        if (scrollFallbackRafId && typeof view?.cancelAnimationFrame === 'function') {
+            view.cancelAnimationFrame(scrollFallbackRafId);
+        }
+        scrollFallbackRafId = 0;
+    };
+    const unobserveLazy = (el) => {
+        if (!el)
+            return;
+        observedTargets.delete(el);
+        pendingLazy.delete(el);
+        lazyObserver?.unobserve(el);
+    };
+    const unobserveSection = (rec) => {
+        unobserveLazy(rec.el);
+        for (const ch of rec.chunks)
+            unobserveLazy(ch.placeholder);
+    };
+    const syncCategoryLazyState = (cat) => {
+        if (!cat)
+            return;
+        let allDeferred = true;
+        let allMounted = true;
+        for (const id of cat.sectionIds) {
+            const st = sectionRecords.get(id)?.state;
+            if (st !== 'deferred')
+                allDeferred = false;
+            if (st !== 'mounted')
+                allMounted = false;
+        }
+        cat.el.dataset['lazy'] = allMounted ? 'mounted' : (allDeferred ? 'deferred' : 'partial');
+        if (allMounted) {
+            delete cat.el.dataset['near'];
+            unobserveLazy(cat.el);
+        }
+    };
+    const syncSectionLazyState = (rec) => {
+        const allMounted = rec.chunks.every((c) => c.mounted);
+        rec.state = allMounted ? 'mounted' : 'partial';
+        rec.el.dataset['lazy'] = rec.state;
+        syncCategoryLazyState(categoryRecords.get(rec.category));
+    };
+    const buildSectionHead = (rec) => {
+        const secHead = doc.createElement('div');
+        secHead.className = 'imp-wb-settings-sec-head';
+        const secText = doc.createElement('div');
+        const h3 = doc.createElement('h3');
+        h3.className = 'imp-wb-settings-sec-title';
+        h3.textContent = rec.sec.title;
+        secText.append(h3);
+        let descEl = null;
+        if (rec.sec.description) {
+            descEl = doc.createElement('p');
+            descEl.className = 'imp-wb-settings-sec-desc';
+            descEl.textContent = rec.sec.description;
+            secText.append(descEl);
+        }
+        secHead.append(secText);
+        rec.headEl = secHead;
+        rec.titleEl = h3;
+        rec.descEl = descEl;
+        return secHead;
+    };
+    const syncSectionHead = (rec) => {
+        if (rec.titleEl)
+            setTextIfChanged(rec.titleEl, rec.sec.title);
+        if (rec.state === 'deferred') {
+            const nextLabel = `${rec.sec.title} settings`;
+            if (rec.el.getAttribute('aria-label') !== nextLabel) {
+                rec.el.setAttribute('aria-label', nextLabel);
+            }
+            return;
+        }
+        const nextDesc = rec.sec.description ?? '';
+        if (nextDesc) {
+            if (rec.descEl) {
+                setTextIfChanged(rec.descEl, nextDesc);
+            }
+            else if (rec.headEl) {
+                const p = doc.createElement('p');
+                p.className = 'imp-wb-settings-sec-desc';
+                p.textContent = nextDesc;
+                (rec.headEl.children[0] ?? rec.headEl).append(p);
+                rec.descEl = p;
+            }
+        }
+        else if (rec.descEl) {
+            rec.descEl.remove();
+            rec.descEl = null;
+        }
+    };
+    const ensureSectionRows = (rec) => (rec.rows ??= collectSectionRows(rec.sec, rec.modOnly, rec.snap));
+    const materializeChunk = (rec, chunk) => {
+        if (chunk.mounted || opts.signal.aborted)
+            return;
+        const ph = chunk.placeholder;
+        unobserveLazy(ph);
+        chunk.placeholder = null;
+        chunk.mounted = true;
+        const specs = ensureSectionRows(rec).slice(chunk.start, chunk.end);
+        const writable = rec.snap.file.writable;
+        const offline = isOfflineNow();
+        const filePath = rec.snap.file.path;
+        const before = ph && ph.parentNode === rec.el ? ph : null;
+        chunk.rowEls = insertRowsQuietly(rec.el, specs, rec.snap, before);
+        chunk.rowMeta = specs.map((s) => makeRowMeta(s, writable, offline, filePath));
+        ph?.remove();
+        syncSectionLazyState(rec);
+    };
+    const createChunkPlaceholder = (rec, chunk, compact) => {
+        const ph = doc.createElement('div');
+        ph.className = 'imp-wb-settings-chunk';
+        ph.dataset['lazy'] = 'deferred';
+        ph.setAttribute('tabindex', '0');
+        ph.setAttribute('aria-label', `More ${rec.sec.title} settings`);
+        ph.style.setProperty('--_chunk-est', `${estimateChunkBlockSize(ensureSectionRows(rec), chunk.start, chunk.end, compact, fieldErrors)}px`);
+        chunk.placeholder = ph;
+        return ph;
+    };
+    const expandSectionShell = (rec, firstChunkSize, shouldMount, compact) => {
+        unobserveSection(rec);
+        rec.el.removeAttribute('tabindex');
+        rec.el.removeAttribute('aria-label');
+        const headEl = buildSectionHead(rec);
+        const rows = ensureSectionRows(rec);
+        const ranges = sliceChunkRanges(rows.length, firstChunkSize);
+        const chunks = ranges.map(([start, end]) => ({
+            start,
+            end,
+            mounted: false,
+            placeholder: null,
+            rowEls: [],
+            rowMeta: [],
+        }));
+        rec.chunks = chunks;
+        const writable = rec.snap.file.writable;
+        const offline = isOfflineNow();
+        const filePath = rec.snap.file.path;
+        const children = [headEl];
+        const hiddenEnums = [];
+        const hideEnums = !page.hidden;
+        const toObserve = [];
+        withHydrating(() => {
+            for (let i = 0; i < chunks.length; i++) {
+                const ch = chunks[i];
+                if (shouldMount(i, chunks.length, ch.start, ch.end)) {
+                    ch.mounted = true;
+                    for (let r = ch.start; r < ch.end; r++) {
+                        const spec = rows[r];
+                        const el = buildRowEl(spec, rec.snap);
+                        if (hideEnums && spec.kind === 'field' && spec.field.control === 'enum') {
+                            el.hidden = true;
+                            hiddenEnums.push(el);
+                        }
+                        ch.rowEls.push(el);
+                        ch.rowMeta.push(makeRowMeta(spec, writable, offline, filePath));
+                        children.push(el);
+                    }
+                }
+                else {
+                    const ph = createChunkPlaceholder(rec, ch, compact);
+                    children.push(ph);
+                    toObserve.push([ph, ch]);
+                }
+            }
+            rec.el.replaceChildren(...children);
+            for (const el of hiddenEnums)
+                el.hidden = false;
+        });
+        syncSectionLazyState(rec);
+        for (const [ph, ch] of toObserve) {
+            observeLazy(ph, { kind: 'chunk', rec, chunk: ch });
+        }
+    };
+    const flushLazyQueue = () => {
+        lazyRafId = 0;
+        lazyTimerId = null;
+        if (opts.signal.aborted || pendingLazy.size === 0)
+            return;
+        const compact = isCompactViewport();
+        const ordered = [...pendingLazy.entries()].sort((a, b) => a[1].distance - b[1].distance);
+        const startMs = performance.now();
+        let mountedAny = false;
+        for (const [el, item] of ordered) {
+            if (opts.signal.aborted)
+                return;
+            if (mountedAny && performance.now() - startMs >= SETTINGS_LAZY_FRAME_BUDGET_MS)
+                break;
+            if (!pendingLazy.delete(el))
+                continue;
+            if (item.target.kind === 'sec') {
+                const rec = item.target.rec;
+                if (rec.state !== 'deferred' || sectionRecords.get(rec.id) !== rec)
+                    continue;
+                expandSectionShell(rec, 0, (idx, count) => (item.fromBottom ? idx === count - 1 : idx === 0), compact);
+                mountedAny = true;
+            }
+            else if (item.target.kind === 'chunk') {
+                const { rec, chunk } = item.target;
+                if (chunk.mounted || sectionRecords.get(rec.id) !== rec)
+                    continue;
+                materializeChunk(rec, chunk);
+                mountedAny = true;
+            }
+        }
+        if (pendingLazy.size > 0 && !opts.signal.aborted) {
+            scheduleLazyFlush();
+        }
+    };
+    const scheduleLazyFlush = () => {
+        if (opts.signal.aborted || lazyRafId !== 0 || lazyTimerId !== null)
+            return;
+        const view = doc.defaultView;
+        if (view && typeof view.requestAnimationFrame === 'function') {
+            lazyRafId = view.requestAnimationFrame(flushLazyQueue);
+        }
+        else {
+            lazyTimerId = setTimeout(flushLazyQueue, 0);
+        }
+    };
+    const scanScrollFallback = () => {
+        scrollFallbackRafId = 0;
+        if (opts.signal.aborted || typeof page.getBoundingClientRect !== 'function')
+            return;
+        const pr = page.getBoundingClientRect();
+        if (pr.height <= 0 || pr.width <= 0)
+            return;
+        const lo = pr.top - SETTINGS_LAZY_ROOT_MARGIN_PX;
+        const hi = pr.bottom + SETTINGS_LAZY_ROOT_MARGIN_PX;
+        const mid = (pr.top + pr.bottom) / 2;
+        for (const [el, target] of observedTargets) {
+            if (typeof el.getBoundingClientRect !== 'function')
+                continue;
+            const r = el.getBoundingClientRect();
+            const hits = r.bottom >= lo && r.top <= hi;
+            if (target.kind === 'cat') {
+                if (hits)
+                    target.cat.el.dataset['near'] = 'true';
+                else
+                    delete target.cat.el.dataset['near'];
+                continue;
+            }
+            if (hits) {
+                const distance = r.top <= mid && r.bottom >= mid ? 0 : Math.min(Math.abs(r.top - mid), Math.abs(r.bottom - mid));
+                pendingLazy.set(el, { target, distance, fromBottom: r.top < pr.top && r.bottom <= hi });
+            }
+            else {
+                pendingLazy.delete(el);
+            }
+        }
+        if (pendingLazy.size > 0)
+            flushLazyQueue();
+    };
+    const ensureLazyObserver = () => {
+        if (lazyObserver || opts.signal.aborted)
+            return lazyObserver;
+        const view = doc.defaultView;
+        const IoCtor = typeof view?.IntersectionObserver === 'function'
+            ? view.IntersectionObserver
+            : (typeof IntersectionObserver === 'function' ? IntersectionObserver : null);
+        if (!IoCtor) {
+            if (!scrollFallbackBound && typeof page.getBoundingClientRect === 'function') {
+                scrollFallbackBound = true;
+                page.addEventListener('scroll', () => {
+                    if (opts.signal.aborted || scrollFallbackRafId !== 0)
+                        return;
+                    const v = doc.defaultView;
+                    if (v && typeof v.requestAnimationFrame === 'function') {
+                        scrollFallbackRafId = v.requestAnimationFrame(scanScrollFallback);
+                    }
+                    else {
+                        scanScrollFallback();
+                    }
+                }, { passive: true, signal: opts.signal });
+            }
+            return null;
+        }
+        lazyObserver = new IoCtor((entries) => {
+            if (opts.signal.aborted)
+                return;
+            for (const entry of entries) {
+                const target = observedTargets.get(entry.target);
+                if (!target)
+                    continue;
+                const rb = entry.rootBounds;
+                if (!entry.isIntersecting || (rb && (rb.width <= 0 || rb.height <= 0))) {
+                    if (target.kind === 'cat')
+                        delete target.cat.el.dataset['near'];
+                    else
+                        pendingLazy.delete(entry.target);
+                    continue;
+                }
+                if (target.kind === 'cat') {
+                    target.cat.el.dataset['near'] = 'true';
+                    continue;
+                }
+                const br = entry.boundingClientRect;
+                const mid = rb ? (rb.top + rb.bottom) / 2 : 0;
+                const distance = br
+                    ? (br.top <= mid && br.bottom >= mid ? 0 : Math.min(Math.abs(br.top - mid), Math.abs(br.bottom - mid)))
+                    : 0;
+                const fromBottom = Boolean(rb && br && br.top < rb.top && br.bottom <= rb.bottom);
+                pendingLazy.set(entry.target, { target, distance, fromBottom });
+            }
+            if (pendingLazy.size > 0)
+                scheduleLazyFlush();
+        }, { root: page, rootMargin: SETTINGS_LAZY_ROOT_MARGIN });
+        return lazyObserver;
+    };
+    function observeLazy(el, target) {
+        if (opts.signal.aborted)
+            return;
+        observedTargets.set(el, target);
+        ensureLazyObserver()?.observe(el);
+    }
+    const clearLazySections = () => {
+        cancelLazySchedules();
+        pendingLazy.clear();
+        observedTargets.clear();
+        lazyObserver?.disconnect();
+        categoryRecords.clear();
+        sectionRecords.clear();
+        hasRenderedSections = false;
+    };
+    content.addEventListener('pointerdown', (ev) => {
+        if (opts.signal.aborted)
+            return;
+        let cur = ev.target;
+        while (cur && cur !== content) {
+            const target = observedTargets.get(cur);
+            if (target) {
+                if (target.kind === 'sec' && target.rec.state === 'deferred') {
+                    expandSectionShell(target.rec, 0, (idx) => idx === 0, isCompactViewport());
+                }
+                else if (target.kind === 'chunk' && !target.chunk.mounted) {
+                    materializeChunk(target.rec, target.chunk);
+                }
+                return;
+            }
+            cur = cur.parentNode;
+        }
+    }, { passive: true, signal: opts.signal });
+    content.addEventListener('focusin', (ev) => {
+        if (opts.signal.aborted)
+            return;
+        const el = ev.target;
+        if (!el)
+            return;
+        const target = observedTargets.get(el);
+        if (!target)
+            return;
+        if (target.kind === 'sec' && target.rec.state === 'deferred') {
+            const backward = isBackwardFocus(el, ev);
+            expandSectionShell(target.rec, 0, (idx, count) => (backward ? idx === count - 1 : idx === 0), isCompactViewport());
+            const targetChunk = backward ? target.rec.chunks[target.rec.chunks.length - 1] : target.rec.chunks[0];
+            if (targetChunk)
+                findChunkFocusable(targetChunk.rowEls, backward)?.focus();
+        }
+        else if (target.kind === 'chunk' && !target.chunk.mounted) {
+            const backward = isBackwardFocus(el, ev);
+            materializeChunk(target.rec, target.chunk);
+            findChunkFocusable(target.chunk.rowEls, backward)?.focus();
+        }
+    }, { signal: opts.signal });
+    const createSectionRecord = (sec, snap, modOnly, rowCount, estPx, eagerRows, compact) => {
+        const secEl = doc.createElement('div');
+        secEl.className = 'imp-wb-settings-sec';
+        secEl.dataset['sectionId'] = sec.id;
+        secEl.style.setProperty('--_sec-est', `${estPx}px`);
+        const rec = {
+            id: sec.id,
+            category: sec.category,
+            el: secEl,
+            sec,
+            snap,
+            modOnly,
+            rowCount,
+            rows: null,
+            estPx,
+            state: 'deferred',
+            headEl: null,
+            titleEl: null,
+            descEl: null,
+            chunks: [],
+        };
+        if (eagerRows > 0 || rowCount === 0) {
+            const mountAll = eagerRows >= rowCount;
+            expandSectionShell(rec, mountAll ? 0 : eagerRows, (idx) => mountAll || idx === 0, compact);
+            return rec;
+        }
+        secEl.dataset['lazy'] = 'deferred';
+        secEl.setAttribute('tabindex', '0');
+        secEl.setAttribute('aria-label', `${sec.title} settings`);
+        const h3 = doc.createElement('h3');
+        h3.className = 'imp-wb-settings-sec-title';
+        h3.textContent = sec.title;
+        secEl.append(h3);
+        rec.titleEl = h3;
+        observeLazy(secEl, { kind: 'sec', rec });
+        return rec;
+    };
+    const reconcileSectionRecord = (rec, sec, snap, modOnly, rowCount, estPx, compact) => {
+        const prevRows = rec.rows;
+        rec.sec = sec;
+        rec.snap = snap;
+        rec.modOnly = modOnly;
+        rec.rowCount = rowCount;
+        rec.rows = null;
+        if (rec.estPx !== estPx) {
+            rec.estPx = estPx;
+            rec.el.style.setProperty('--_sec-est', `${estPx}px`);
+        }
+        syncSectionHead(rec);
+        if (rec.state === 'deferred')
+            return;
+        const rows = ensureSectionRows(rec);
+        const sameKeys = prevRows !== null &&
+            prevRows.length === rows.length &&
+            prevRows.every((r, i) => rowKey(r) === rowKey(rows[i]));
+        if (!sameKeys) {
+            const wasMounted = rec.state === 'mounted';
+            const mountedRanges = rec.chunks.filter((c) => c.mounted).map((c) => [c.start, c.end]);
+            expandSectionShell(rec, 0, (_idx, _count, start, end) => wasMounted || mountedRanges.some(([ms, me]) => start < me && end > ms), compact);
+            return;
+        }
+        const writable = snap.file.writable;
+        const offline = isOfflineNow();
+        const filePath = snap.file.path;
+        for (const ch of rec.chunks) {
+            if (!ch.mounted) {
+                ch.placeholder?.style.setProperty('--_chunk-est', `${estimateChunkBlockSize(rows, ch.start, ch.end, compact, fieldErrors)}px`);
+                continue;
+            }
+            for (let r = ch.start; r < ch.end; r++) {
+                const localIdx = r - ch.start;
+                const spec = rows[r];
+                const prevMeta = ch.rowMeta[localIdx];
+                const oldEl = ch.rowEls[localIdx];
+                if (prevMeta && oldEl && sameRowState(prevMeta, spec, writable, offline, filePath)) {
+                    ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
+                    continue;
+                }
+                const host = oldEl?.parentNode ?? rec.el;
+                const [nextEl] = insertRowsQuietly(host, [spec], snap, oldEl && oldEl.parentNode === host ? oldEl : null);
+                oldEl?.remove();
+                if (nextEl)
+                    ch.rowEls[localIdx] = nextEl;
+                ch.rowMeta[localIdx] = makeRowMeta(spec, writable, offline, filePath);
+            }
+        }
+    };
+    const syncChildOrder = (parent, desired) => {
+        for (let i = 0; i < desired.length; i++) {
+            const want = desired[i];
+            const at = parent.children[i] ?? null;
+            if (at !== want)
+                parent.insertBefore(want, at);
+        }
+        while (parent.children.length > desired.length) {
+            parent.children[parent.children.length - 1].remove();
+        }
+    };
+    const materializeSection = (sectionId) => {
+        const rec = sectionRecords.get(sectionId);
+        if (!rec || opts.signal.aborted)
+            return false;
+        if (rec.state === 'mounted')
+            return true;
+        const compact = isCompactViewport();
+        if (rec.state === 'deferred') {
+            expandSectionShell(rec, 0, () => true, compact);
+            return true;
+        }
+        for (const ch of rec.chunks) {
+            if (!ch.mounted)
+                materializeChunk(rec, ch);
+        }
+        return true;
+    };
+    const materializeCategory = (categoryId) => {
+        const cat = categoryRecords.get(categoryId);
+        if (!cat || opts.signal.aborted)
+            return 0;
+        let completed = 0;
+        for (const id of cat.sectionIds) {
+            const rec = sectionRecords.get(id);
+            if (rec && rec.state !== 'mounted' && materializeSection(id))
+                completed++;
+        }
+        return completed;
+    };
+    const findSectionForPath = (path) => {
+        const isLogo = LOGO_SETTING_PATHS.has(path);
+        for (const rec of sectionRecords.values()) {
+            const { sec, modOnly } = rec;
+            if (sec.enabledField && (!modOnly || sec.enabledField.modified) && sec.enabledField.path === path) {
+                return rec;
+            }
+            for (const f of sec.fields) {
+                if (f.path === path)
+                    return rec;
+                if (isLogo &&
+                    LOGO_SETTING_PATHS.has(f.path) &&
+                    findSettingField(rec.snap, LOGO_FG_PATH) &&
+                    findSettingField(rec.snap, LOGO_BG_PATH)) {
+                    return rec;
+                }
+            }
+        }
+        return null;
+    };
+    const ensureFieldMaterialized = (path) => {
+        if (opts.signal.aborted)
+            return null;
+        const rec = findSectionForPath(path);
+        if (!rec)
+            return null;
+        if (rec.state === 'mounted')
+            return rec;
+        const rowIdx = ensureSectionRows(rec).findIndex((r) => r.paths.includes(path));
+        if (rowIdx < 0)
+            return rec;
+        const cat = categoryRecords.get(rec.category);
+        if (cat)
+            cat.el.dataset['near'] = 'true';
+        if (rec.state === 'deferred') {
+            expandSectionShell(rec, 0, (_idx, _count, start, end) => rowIdx >= start && rowIdx < end, isCompactViewport());
+            return rec;
+        }
+        const chunk = rec.chunks.find((c) => rowIdx >= c.start && rowIdx < c.end);
+        if (chunk && !chunk.mounted)
+            materializeChunk(rec, chunk);
+        return rec;
+    };
     const render = (deferFocusedInput = false) => {
-        const snap = opts.snapshot.peek();
+        const snap = projectSettingsSnapshot(queuedBaseSnapshot ?? opts.snapshot.peek());
         const q = opts.query.peek();
         const modOnly = opts.modifiedOnly.peek();
         const secFilter = opts.section.peek();
@@ -4448,6 +5614,15 @@ export function mountWorkbenchSettings(root, opts) {
         modBtn.setAttribute('aria-pressed', modOnly ? 'true' : 'false');
         renderDevices(false);
         renderOfflineShell();
+        inSettingsRender = true;
+        try {
+            providersCtrl?.sync();
+        }
+        finally {
+            inSettingsRender = false;
+        }
+        const showEmptyWorkspace = Boolean(opts.emptyWorkspace?.peek()) && !q && !modOnly && !secFilter;
+        emptyWorkspaceNotice.hidden = !showEmptyWorkspace;
         if (!snap) {
             lastFilteredCount = -1;
             const isOffline = opts.offline?.peek() === true || opts.syncPhase?.peek() === 'offline';
@@ -4458,6 +5633,8 @@ export function mountWorkbenchSettings(root, opts) {
             conflictBanner.hidden = true;
             restartBanner.hidden = true;
             const showCard = Boolean(loadError) || isOffline;
+            if (!showCard)
+                ensureLoadingSkeletons();
             loadingEl.hidden = showCard;
             content.hidden = !showCard;
             if (!showCard)
@@ -4465,6 +5642,8 @@ export function mountWorkbenchSettings(root, opts) {
             else
                 loadingSince = null;
             delete content.dataset['reveal'];
+            clearLazySections();
+            invalidatedPaths.clear();
             content.replaceChildren();
             if (loadError || isOffline) {
                 const sc = doc.createElement('imp-state-card');
@@ -4523,8 +5702,12 @@ export function mountWorkbenchSettings(root, opts) {
             reloadBtn.textContent = 'Reload from disk';
             reloadBtn.addEventListener('click', () => {
                 conflictState = null;
+                clearAllDrafts();
                 if (cs.freshSnapshot) {
+                    const sameSnap = opts.snapshot.peek() === cs.freshSnapshot;
                     opts.snapshot.value = cs.freshSnapshot;
+                    if (sameSnap)
+                        render();
                     opts.onSnapshotCommitted(cs.freshSnapshot, []);
                 }
                 else {
@@ -4539,6 +5722,7 @@ export function mountWorkbenchSettings(root, opts) {
             conflictSlot.replaceChildren();
         }
         if (snap.pendingRestartKeys.length > 0) {
+            ensureRestartBanner();
             restartBanner.hidden = false;
             const msg = doc.createElement('span');
             msg.textContent = `Restart required for: ${snap.pendingRestartKeys.join(', ')}`;
@@ -4616,9 +5800,11 @@ export function mountWorkbenchSettings(root, opts) {
         lastRenderSection = secFilter;
         const filtered = filterSettingsSections(snap.sections, q, modOnly, secFilter);
         lastFilteredCount = filtered.length;
-        content.replaceChildren();
         if (filtered.length === 0) {
-            if (isDevicesSectionVisible() || (offlineShellSection !== null && !offlineShellSection.hidden)) {
+            clearLazySections();
+            invalidatedPaths.clear();
+            content.replaceChildren();
+            if (isDevicesSectionVisible() || !providersSection.hidden || (offlineShellSection !== null && !offlineShellSection.hidden)) {
                 content.hidden = true;
                 return;
             }
@@ -4643,59 +5829,145 @@ export function mountWorkbenchSettings(root, opts) {
             return;
         }
         content.hidden = false;
-        for (const cat of SETTINGS_CATEGORIES) {
-            const secs = filtered.filter((s) => s.category === cat.id);
-            if (secs.length === 0)
-                continue;
-            const catEl = doc.createElement('section');
-            catEl.className = 'imp-wb-settings-cat';
-            catEl.dataset['category'] = cat.id;
-            const h2 = doc.createElement('h2');
-            h2.className = 'imp-wb-settings-cat-title';
-            h2.textContent = cat.title;
-            catEl.append(h2);
-            for (const sec of secs) {
-                const secEl = doc.createElement('div');
-                secEl.className = 'imp-wb-settings-sec';
-                secEl.dataset['sectionId'] = sec.id;
-                const secHead = doc.createElement('div');
-                secHead.className = 'imp-wb-settings-sec-head';
-                const secText = doc.createElement('div');
-                const h3 = doc.createElement('h3');
-                h3.className = 'imp-wb-settings-sec-title';
-                h3.textContent = sec.title;
-                secText.append(h3);
-                if (sec.description) {
-                    const p = doc.createElement('p');
-                    p.className = 'imp-wb-settings-sec-desc';
-                    p.textContent = sec.description;
-                    secText.append(p);
-                }
-                secHead.append(secText);
-                secEl.append(secHead);
-                if (sec.enabledField && (!modOnly || sec.enabledField.modified)) {
-                    secEl.append(buildFieldRow(sec.enabledField));
-                }
-                let logoRendered = false;
-                for (const field of sec.fields) {
-                    if (LOGO_SETTING_PATHS.has(field.path)) {
-                        if (logoRendered)
-                            continue;
-                        const fgField = findSettingField(snap, LOGO_FG_PATH);
-                        const bgField = findSettingField(snap, LOGO_BG_PATH);
-                        const accentField = findSettingField(snap, LOGO_ACCENT_PATH);
-                        if (fgField && bgField) {
-                            logoRendered = true;
-                            secEl.append(buildLogoRow(fgField, bgField, accentField, snap));
-                            continue;
-                        }
-                    }
-                    secEl.append(buildFieldRow(field));
-                }
-                catEl.append(secEl);
+        const compact = isCompactViewport();
+        const hasActiveFilter = q.trim().length > 0 || modOnly || secFilter.trim().length > 0;
+        const reconcile = filtersUnchanged && hasRenderedSections;
+        if (!reconcile)
+            clearLazySections();
+        const byCat = new Map();
+        let totalRows = 0;
+        for (const sec of filtered) {
+            const { rowCount, estPx } = measureSection(sec, modOnly, snap, compact, fieldErrors);
+            totalRows += rowCount;
+            let bucket = byCat.get(sec.category);
+            if (!bucket) {
+                bucket = [];
+                byCat.set(sec.category, bucket);
             }
-            content.append(catEl);
+            bucket.push({ sec, rowCount, estPx });
         }
+        const baseEager = compact ? SETTINGS_EAGER_ROWS_COMPACT : SETTINGS_EAGER_ROWS_DESKTOP;
+        let eagerRemaining = hasActiveFilter && totalRows <= SETTINGS_FILTERED_EAGER_MAX_ROWS
+            ? totalRows
+            : baseEager;
+        if (!reconcile) {
+            const catEls = [];
+            for (const cat of SETTINGS_CATEGORIES) {
+                const items = byCat.get(cat.id);
+                if (!items || items.length === 0)
+                    continue;
+                const catEl = doc.createElement('section');
+                catEl.className = 'imp-wb-settings-cat';
+                catEl.dataset['category'] = cat.id;
+                const h2 = doc.createElement('h2');
+                h2.className = 'imp-wb-settings-cat-title';
+                h2.textContent = cat.title;
+                catEl.append(h2);
+                let catEst = SETTINGS_CAT_TITLE_EST_PX + items.length * SETTINGS_CAT_GAP_PX;
+                const sectionIds = [];
+                for (const item of items) {
+                    catEst += item.estPx;
+                    sectionIds.push(item.sec.id);
+                    const take = Math.min(eagerRemaining, item.rowCount);
+                    eagerRemaining -= take;
+                    const rec = createSectionRecord(item.sec, snap, modOnly, item.rowCount, item.estPx, take, compact);
+                    sectionRecords.set(rec.id, rec);
+                    catEl.append(rec.el);
+                }
+                catEl.style.setProperty('--_cat-est', `${catEst}px`);
+                const catRec = { id: cat.id, el: catEl, titleEl: h2, sectionIds, estPx: catEst };
+                categoryRecords.set(cat.id, catRec);
+                syncCategoryLazyState(catRec);
+                if (catEl.dataset['lazy'] !== 'mounted' && catEls.length > 0) {
+                    observeLazy(catEl, { kind: 'cat', cat: catRec });
+                }
+                catEls.push(catEl);
+            }
+            const hideDuringSwap = !page.hidden;
+            if (hideDuringSwap)
+                content.hidden = true;
+            try {
+                withHydrating(() => {
+                    content.replaceChildren(...catEls);
+                });
+            }
+            finally {
+                if (hideDuringSwap)
+                    content.hidden = false;
+            }
+            hasRenderedSections = true;
+            invalidatedPaths.clear();
+            return;
+        }
+        const nextSecIds = new Set();
+        const nextCatIds = new Set();
+        const desiredCats = [];
+        for (const cat of SETTINGS_CATEGORIES) {
+            const items = byCat.get(cat.id);
+            if (!items || items.length === 0)
+                continue;
+            nextCatIds.add(cat.id);
+            let catRec = categoryRecords.get(cat.id);
+            if (!catRec) {
+                const catEl = doc.createElement('section');
+                catEl.className = 'imp-wb-settings-cat';
+                catEl.dataset['category'] = cat.id;
+                const h2 = doc.createElement('h2');
+                h2.className = 'imp-wb-settings-cat-title';
+                h2.textContent = cat.title;
+                catEl.append(h2);
+                catRec = { id: cat.id, el: catEl, titleEl: h2, sectionIds: [], estPx: 0 };
+                categoryRecords.set(cat.id, catRec);
+            }
+            let catEst = SETTINGS_CAT_TITLE_EST_PX + items.length * SETTINGS_CAT_GAP_PX;
+            const sectionIds = [];
+            const desiredSecs = [catRec.titleEl];
+            for (const item of items) {
+                catEst += item.estPx;
+                nextSecIds.add(item.sec.id);
+                sectionIds.push(item.sec.id);
+                const existing = sectionRecords.get(item.sec.id);
+                const take = Math.min(eagerRemaining, item.rowCount);
+                eagerRemaining -= take;
+                if (existing && existing.category === cat.id) {
+                    reconcileSectionRecord(existing, item.sec, snap, modOnly, item.rowCount, item.estPx, compact);
+                    desiredSecs.push(existing.el);
+                }
+                else {
+                    if (existing)
+                        unobserveSection(existing);
+                    const rec = createSectionRecord(item.sec, snap, modOnly, item.rowCount, item.estPx, take, compact);
+                    sectionRecords.set(rec.id, rec);
+                    desiredSecs.push(rec.el);
+                }
+            }
+            catRec.sectionIds = sectionIds;
+            if (catRec.estPx !== catEst) {
+                catRec.estPx = catEst;
+                catRec.el.style.setProperty('--_cat-est', `${catEst}px`);
+            }
+            syncChildOrder(catRec.el, desiredSecs);
+            syncCategoryLazyState(catRec);
+            if (catRec.el.dataset['lazy'] !== 'mounted' && desiredCats.length > 0 && !observedTargets.has(catRec.el)) {
+                observeLazy(catRec.el, { kind: 'cat', cat: catRec });
+            }
+            desiredCats.push(catRec.el);
+        }
+        for (const [id, rec] of [...sectionRecords]) {
+            if (!nextSecIds.has(id)) {
+                unobserveSection(rec);
+                sectionRecords.delete(id);
+            }
+        }
+        for (const [id, catRec] of [...categoryRecords]) {
+            if (!nextCatIds.has(id)) {
+                unobserveLazy(catRec.el);
+                categoryRecords.delete(id);
+            }
+        }
+        syncChildOrder(content, desiredCats);
+        hasRenderedSections = true;
+        invalidatedPaths.clear();
     };
     const refreshRawIfOpen = async () => {
         if (!rawDialog?.open || !rawCode)
@@ -4744,6 +6016,7 @@ export function mountWorkbenchSettings(root, opts) {
         refBtn.addEventListener('click', () => { void refreshRawIfOpen(); });
         btnGroup.append(copyBtn, refBtn);
         metaRow.append(pathSpan, btnGroup);
+        defineCodeBlock();
         const code = doc.createElement('imp-code-block');
         code.language = 'toml';
         code.lineNumbers = true;
@@ -4774,11 +6047,12 @@ export function mountWorkbenchSettings(root, opts) {
     }, { signal: opts.signal });
     const escAttr = (v) => typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&');
     const findSettingRow = (path) => {
-        const direct = content.querySelector(`[data-setting-path="${escAttr(path)}"]`);
+        const scope = ensureFieldMaterialized(path)?.el ?? content;
+        const direct = scope.querySelector(`[data-setting-path="${escAttr(path)}"]`);
         if (direct)
             return direct;
         if (LOGO_SETTING_PATHS.has(path)) {
-            return content.querySelector('[data-setting-group="ui.logo"]');
+            return scope.querySelector('[data-setting-group="ui.logo"]');
         }
         return null;
     };
@@ -4860,14 +6134,83 @@ export function mountWorkbenchSettings(root, opts) {
             },
         }));
     }
+    const setupClient = opts.pluginSetup === undefined && opts.api.getHello ? deviceApiClients.get(opts.api.getHello) : undefined;
+    const ensureProviders = () => {
+        if (providersCtrl)
+            return Promise.resolve(providersCtrl);
+        if (opts.pluginSetup === false || (!opts.pluginSetup && !setupClient) || opts.signal.aborted) {
+            return Promise.resolve(null);
+        }
+        if (!providersLoading) {
+            providersLoading = import('./provider_onboarding.js')
+                .then((mod) => {
+                if (opts.signal.aborted)
+                    return null;
+                const api = opts.pluginSetup || mod.createHttpProviderSetupApi(setupClient);
+                providersCtrl = mod.mountProviderOnboarding(providersSection, {
+                    api,
+                    getFilter: () => ({
+                        query: opts.query.peek(),
+                        modifiedOnly: opts.modifiedOnly.peek(),
+                        section: opts.section.peek(),
+                    }),
+                    isOffline: isOfflineNow,
+                    getMeta: (plugin) => {
+                        const snap = opts.snapshot.peek();
+                        if (!snap)
+                            return null;
+                        const sec = snap.sections.find((s) => s.plugin === plugin || s.id === plugin || s.id === `plugins.${plugin}`);
+                        return sec ? { title: sec.title, ...(sec.description ? { description: sec.description } : {}) } : null;
+                    },
+                    setEnabled: async (plugin, enabled) => {
+                        const path = `plugins.${plugin}.enabled`;
+                        let snap = opts.snapshot.peek();
+                        if (!snap) {
+                            snap = await opts.api.getSettings();
+                            if (opts.signal.aborted)
+                                return false;
+                            if (!opts.snapshot.peek())
+                                opts.snapshot.value = snap;
+                        }
+                        if (findSettingField(snap, path)) {
+                            return commitOps([{ op: 'set', path, value: enabled }]);
+                        }
+                        await api.togglePlugin(plugin, enabled, opts.signal);
+                        return true;
+                    },
+                    onVisibilityChange: () => {
+                        if (!inSettingsRender && lastFilteredCount === 0 && opts.snapshot.peek() !== null)
+                            render();
+                    },
+                    signal: opts.signal,
+                });
+                return providersCtrl;
+            })
+                .catch(() => {
+                providersLoading = null;
+                return null;
+            });
+        }
+        return providersLoading;
+    };
+    const refreshProviders = async () => {
+        const ctrl = await ensureProviders();
+        if (ctrl && !opts.signal.aborted)
+            await ctrl.refresh();
+    };
     const reload = async () => {
         const devicesPromise = hasDeviceApi ? refreshDevices({ reprobe: true }) : null;
+        const providersPromise = providersCtrl ? providersCtrl.refresh() : null;
         try {
             const snap = await opts.api.getSettings();
             loadError = null;
             conflictState = null;
+            clearAllDrafts();
+            const sameSnap = opts.snapshot.peek() === snap;
             lastLocalSnap = snap;
             opts.snapshot.value = snap;
+            if (sameSnap)
+                render();
             opts.onSnapshotCommitted(snap, []);
             void refreshRawIfOpen();
         }
@@ -4877,24 +6220,35 @@ export function mountWorkbenchSettings(root, opts) {
         }
         if (devicesPromise)
             await devicesPromise;
+        if (providersPromise)
+            await providersPromise;
         await refreshOfflineStorage();
     };
     let lastOfflineFlag = opts.offline?.peek() === true;
-    const stopRender = effect(() => {
-        const snap = opts.snapshot.value;
-        void opts.query.value;
-        void opts.modifiedOnly.value;
-        void opts.section.value;
-        const offNow = opts.offline?.value === true;
-        const offChanged = offNow !== lastOfflineFlag;
-        lastOfflineFlag = offNow;
-        const isExternal = snap !== null && snap !== lastLocalSnap && !offChanged;
-        lastLocalSnap = null;
-        untrack(() => {
-            render(isExternal);
-            searchVersion.value = searchVersion.peek() + 1;
+    let stopRender;
+    try {
+        stopRender = effect(() => {
+            const snap = opts.snapshot.value;
+            void opts.query.value;
+            void opts.modifiedOnly.value;
+            void opts.section.value;
+            void opts.defaultViewOptions?.value;
+            void opts.emptyWorkspace?.value;
+            const offNow = opts.offline?.value === true;
+            const offChanged = offNow !== lastOfflineFlag;
+            lastOfflineFlag = offNow;
+            const isExternal = snap !== null && snap !== lastLocalSnap && !offChanged;
+            lastLocalSnap = null;
+            untrack(() => {
+                render(isExternal);
+                searchVersion.value = searchVersion.peek() + 1;
+            });
         });
-    });
+    }
+    finally {
+        page.hidden = false;
+        cachedCompact = null;
+    }
     let lastSyncPhase = opts.syncPhase ? opts.syncPhase.peek() : null;
     const stopSyncPhase = opts.syncPhase
         ? effect(() => {
@@ -4936,6 +6290,11 @@ export function mountWorkbenchSettings(root, opts) {
         stopSyncPhase?.();
         stopOfflineShell?.();
         stopOfflineStorage?.();
+        cancelOfflineInit();
+        clearLazySections();
+        lazyObserver = null;
+        fieldDrafts.clear();
+        invalidatedPaths.clear();
         devicesFetchAc?.abort();
         devicesFetchAc = null;
         teardownPairingDialog(false);
@@ -4946,6 +6305,8 @@ export function mountWorkbenchSettings(root, opts) {
         }
         ownedAppearanceTokens.clear();
         pendingAppearanceValues.clear();
+        pendingFieldOps.clear();
+        workingToasts.clear();
         while (commitQueue.length > 0) {
             const dropped = commitQueue.shift();
             for (const resolve of dropped.resolvers)
@@ -4971,11 +6332,17 @@ export function mountWorkbenchSettings(root, opts) {
     if (hasDeviceApi && !kickedInitialReload && !opts.signal.aborted) {
         void refreshDevices({ reprobe: true });
     }
+    if (!opts.signal.aborted)
+        void ensureProviders();
     return {
         reload,
         refreshRawIfOpen,
         refreshDevices: (rOpts) => refreshDevices(rOpts),
+        refreshProviders,
         refreshOfflineStorage: () => refreshOfflineStorage(),
         closePairingDialog: () => closePairingDialog(false),
+        materializeSection,
+        materializeCategory,
+        materializeField: findSettingRow,
     };
 }

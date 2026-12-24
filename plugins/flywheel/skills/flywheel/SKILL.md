@@ -56,6 +56,19 @@ change when contracts shift.
 4.  **Deploy-`dev`-First, Upload & Test in Parallel** (details:
     [`references/operations.md`](references/operations.md) §4): Never advance on
     `exit != 0` (up to 5 retries) or re-run green suites on unchanged bytes.
+    -   *Small pure-UI `[ui-fast]` (flywheel-scoped only;
+        `[flywheel.promotion].ui_fast_lane`)*: Skip plan posts, Rust builds, and
+        shared `dev` `stage.lock` / `dev_stage_lease.json` waits. Reuse the
+        assigned pre-warmed `@HEAD` `workspace_path` when set, run
+        `imp flywheel ui-fast --json` (or configured `ui_fast_cmd` /
+        `imp flywheel ui-lane --mode express|optimistic`) once on the final
+        edit, upload `pending_change`, post the compact receipt + exit code, and
+        set `status:in_review` (add `no-ui-fast` if Rust/non-UI is needed).
+        Option A (`express`) submits on isolated Lane 3; Option B (`optimistic`)
+        hot-swaps verified pure `.css`/`.ts` (`<= 80` source lines) via
+        `UiOverlayStack`, auto-reconciles on `@HEAD`, and reverts only the
+        failing patch on review/upload/submit failure (conflicts fall back to
+        Option A).
     -   *Frontend-only (`TS/CSS/HTML/SVG`)*: `./ui/scripts/build_frontend.sh`,
         stage lease-guarded `dev` (`--bind 127.0.0.1 --port 0` on exit `75`;
         released via `[swarm.task_dispatch].stage_cleanup_cmd`), then in
@@ -183,6 +196,19 @@ sweeps):
     blocking I/O/`sleep`, `load_config_json`, or unbounded/seq-0 Store scans)
     and sync TS DOM modules use `*_render.ts` (zero network/storage I/O,
     `innerHTML` wipes, timers, or sync layout reads), enforced by `doctor.sh`.
+-   **Instant (`0 ms`) Optimistic UI Actions**
+    ([`../../../../ui/skills/ui-interactions/SKILL.md`](../../../../ui/skills/ui-interactions/SKILL.md)
+    §2, [`../../../../specs/visual-style.md`](../../../../specs/visual-style.md)
+    §5.4): User actions respond visually on the click frame even when backing
+    RPCs are slow. Apply `two-way` mutations synchronously via non-destructive,
+    generation-fenced overlays (no pre-`200` cached-version bumps, per-item
+    dedup, focus handoff on removal) and cue one `<imp-toast>` working indicator
+    (`tone: 'info'`, `durationMs: 0`) that morphs in place on settle
+    (`ok`/`neutral` + `Undo`, `(queued)` when outbox-backed, rollback +
+    `warn`/`danger` on `409`/failure; dismiss on `401`/scope switch/unmount).
+    Confirm `one-way` actions via `<imp-confirm-gate>` first (fail closed
+    offline), and show immediate working feedback without faking completion for
+    server-computed outcomes.
 
 ## 4. Progressive-Disclosure Reference Router
 

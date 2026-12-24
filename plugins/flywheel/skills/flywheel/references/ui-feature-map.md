@@ -20,12 +20,18 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     dispatcher, prefix-trie chords, 7-layer focus stack, velocity springs,
     Top-Layer positioning, layout delta engine, and `UiDocument`/`UiPatch`
     host).
--   `ui/core/transports/` (`store.ts`, `sse_worker.ts`, `frame.ts`, `memory.ts`)
-    — SharedWorker/EventSource Store SSE transport, private `MessageChannel`
-    `<imp-frame>` transport, and fault-injectable `MemoryTransport`.
--   `ui/core/webmcp/` (`registry.ts`, `browser.ts`, `server.ts`) — Active-scope
-    `<= 32`-tool WebMCP projection, W3C `navigator.modelContext` adapter, and
-    nonce-bound per-tab server-drive bridge.
+-   `ui/core/host/` (`client.ts`, `platform.ts`, `store.ts`, `sse_worker.ts`,
+    `sw.ts`, `webmcp_server.ts`) — Host-only `@imp/core/host/*` zone
+    (`ImpClient`, `PlatformAdapter` / `ImpHost`, SharedWorker/EventSource Store
+    SSE transport, Service Worker registration/purge facade over
+    `ui/core/sw.ts`, and nonce-bound per-tab WebMCP server-drive bridge);
+    structurally withheld from sandboxed frame importmaps, `srcUrl`, and
+    wildcard CORS by path (`ui/src/frame.rs`).
+-   `ui/core/transports/` (`frame.ts`, `memory.ts`, `types.d.ts`) — Frame-safe
+    private `MessageChannel` `<imp-frame>` transport, fault-injectable
+    `MemoryTransport`, and zero-runtime shared `SyncTransport` types.
+-   `ui/core/webmcp/` (`registry.ts`, `browser.ts`) — Active-scope
+    `<= 32`-tool WebMCP projection and W3C `navigator.modelContext` adapter.
 
 ## 2. Pure Light-DOM Components (`ui/components/`)
 
@@ -35,17 +41,16 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     (`<imp-pane>`), `ui/components/stack.ts` (`<imp-stack>`),
     `ui/components/grid.ts` (`<imp-grid>`), `ui/components/scroll.ts`
     (`<imp-scroll>`), `ui/components/scroll_helpers.ts`,
-    `ui/components/toolbar.ts` (`<imp-toolbar>`),
-    `ui/components/statusbar.ts` (`<imp-statusbar>`), `ui/components/section.ts`
-    (`<imp-section>`), `ui/components/nav_stack.ts` (`<imp-nav-stack>`).
+    `ui/components/toolbar.ts` (`<imp-toolbar>`), `ui/components/statusbar.ts`
+    (`<imp-statusbar>`), `ui/components/section.ts` (`<imp-section>`),
+    `ui/components/nav_stack.ts` (`<imp-nav-stack>`).
 -   **Buttons, forms & controls**: `ui/components/button.ts` (`<imp-button>`),
     `ui/components/input.ts` (`<imp-input>`), `ui/components/textarea.ts`
     (`<imp-textarea>`), `ui/components/checkbox.ts` (`<imp-checkbox>`),
     `ui/components/switch.ts` (`<imp-switch>`), `ui/components/field.ts`
     (`<imp-field>`), `ui/components/filter_box.ts` (`<imp-filter-box>`),
-    `ui/components/form.ts` (`<imp-form>`),
-    `ui/components/select.ts` (`<imp-select>`), `ui/components/tabs.ts`
-    (`<imp-tabs>`).
+    `ui/components/form.ts` (`<imp-form>`), `ui/components/select.ts`
+    (`<imp-select>`), `ui/components/tabs.ts` (`<imp-tabs>`).
 -   **Top-Layer overlays**: `ui/components/menu.ts` (`<imp-menu>`),
     `ui/components/popover.ts` (`<imp-popover>`), `ui/components/tooltip.ts`
     (`<imp-tooltip>`), `ui/components/dialog.ts` (`<imp-dialog>`),
@@ -63,18 +68,17 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     (`<imp-confirm-gate>`), `ui/components/kpi.ts` (`<imp-kpi>`),
     `ui/components/list.ts` (`<imp-list>`), `ui/components/row.ts`
     (`<imp-row>`), `ui/components/row_helpers.ts`, `ui/components/table.ts`
-    (`<imp-table>`),
-    `ui/components/meter.ts` (`<imp-meter>`), `ui/components/progress.ts`
-    (`<imp-progress>`), `ui/components/spinner.ts` (`<imp-spinner>`),
-    `ui/components/skeleton.ts` (`<imp-skeleton>`), `ui/components/plot.ts`
-    (`<imp-plot>`), `ui/components/sparkline.ts` (`<imp-sparkline>`).
+    (`<imp-table>`), `ui/components/meter.ts` (`<imp-meter>`),
+    `ui/components/progress.ts` (`<imp-progress>`), `ui/components/spinner.ts`
+    (`<imp-spinner>`), `ui/components/skeleton.ts` (`<imp-skeleton>`),
+    `ui/components/plot.ts` (`<imp-plot>`), `ui/components/sparkline.ts`
+    (`<imp-sparkline>`).
 -   **Chat, sandbox & media**: `ui/components/omnibox.ts` (`<imp-omnibox>`),
     `ui/components/omnibox_helpers.ts`, `ui/components/omnibox_markdown.ts`,
-    `ui/components/omnibox_search.ts`,
-    `ui/components/feed.ts` (`<imp-feed>`), `ui/components/message.ts`
-    (`<imp-message>`), `ui/components/message_helpers.ts`,
-    `ui/components/composer.ts` (`<imp-composer>`),
-    `ui/components/frame.ts` (`<imp-frame>`),
+    `ui/components/omnibox_search.ts`, `ui/components/feed.ts` (`<imp-feed>`),
+    `ui/components/message.ts` (`<imp-message>`),
+    `ui/components/message_helpers.ts`, `ui/components/composer.ts`
+    (`<imp-composer>`), `ui/components/frame.ts` (`<imp-frame>`),
     `ui/components/canvas_annotator.ts` (`<imp-canvas-annotator>`).
 -   **CEM, `/llms.txt` & Component Gallery**: `ui/scripts/gen_cem.ts`
     (`ui/dist/custom-elements.json` CEM `2.1.0` & `ui/dist/llms.txt`, hooked
@@ -85,19 +89,53 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 
 ## 3. Plugin UIs (`plugins/*/ui/`)
 
--   `plugins/workbench/ui/` (`boot.ts`, `index.ts`, `shell.{ts,css}`,
-    `topbar.{ts,css}`, `bottombar.{ts,css}`, `omnibox.{ts,css}`,
-    `feedback.{ts,css}`, `settings.{ts,css}`, `layouts/default.layout.json`) —
-    Canonical Workbench shell at `/`: 6-view deck (`chat`, `tasks`, `flywheel`,
-    `quota`, `agents`, `settings`), collapsible `0 px` thread & task detail
-    panes, topbar status slots (zero per-page search buttons), bottombar
-    omnibox/back/chat/tasks/agents/flywheel/quota/feedback/settings strip
-    (including `?`/`>`/`#`/`/`/`@` omnibox triggers with `workbench.omnibox.go`,
-    view-scoped `workbench.omnibox.tags` with split `[data-part="tag-scopes"]`
-    chips, and unified omnibox `?` page-scoped search: shortcut chips, `#tag`
-    filtering, apply/clear, split-scope chips, and a `0 px`-when-inactive
-    `[data-part="active-filters"]` pill strip),
-    secret-masked feedback capture, and rolled-up TOML/provenance Settings.
+-   `plugins/workbench/ui/` (`boot.ts`, `index.ts`, `pages.ts`, `frame_host.ts`,
+    `shell.{ts,css}`, `topbar.{ts,css}`, `bottombar.{ts,css}`,
+    `omnibox.{ts,css}`, `feedback.{ts,css}`, `settings.{ts,css}`,
+    `layouts/default.layout.json`) — Canonical Workbench shell at `/`: owns only
+    shell chrome and the fallback `settings` pane in `default.layout.json`,
+    mounting enabled peer-plugin `[[ui.pages]]` dynamically (Ring 1
+    `mode = "module"` and Ring 2 sandboxed `mode = "frame"` via `<imp-frame>`,
+    with shared `.imp-wb-page-split` collapsible `0 px` detail side panes for
+    `layout = "split"` and unified layered `Escape` unwind), responsive
+    `#pane-rail` (expanded `192 px` with labels by default at `>= 1024 px`,
+    compact icon-only default at `600..1023 px`, persisted `#imp-wb-rail-toggle`
+    / `workbench.nav.toggle_rail` / `/layout rail`, icon-only bottom grid at
+    `< 600 px`), topbar status/action slots (zero per-page search buttons),
+    dynamic `[[ui.pages]]` nav + shell-owned `back`/`feedback`/`settings` and
+    omnibox strip (centered floating pass-through omnibox capsule at `> 768 px`
+    backed by live `<imp-shell>` `--imp-reserve-bottom` overlap clearance,
+    docked safe-area/VK bar at `<= 768 px`; including `?`/`>`/`#`/`/`/`@`
+    omnibox triggers with `workbench.omnibox.go`, view-scoped
+    `workbench.omnibox.tags` with split `[data-part="tag-scopes"]` chips, and
+    unified omnibox `?` page-scoped search: shortcut chips, `#tag` filtering,
+    apply/clear, split-scope chips, and a `0 px`-when-inactive
+    `[data-part="active-filters"]` pill strip), secret-masked feedback capture,
+    and rolled-up TOML/provenance Settings.
+-   `plugins/diff/ui/` (`index.ts`, `diff_api.ts`, `diff_app.ts`,
+    `diff_types.ts`, `diff_model.ts`, `diff_dom.ts`, `diff_render.ts`,
+    `diff_media_render.ts`, `diff_panes_render.ts`, `diff_review_render.ts`,
+    `diff.css`, `tests/diff.test.ts`, `tests/diff_cdp.test.ts`) — Lazy Diff Mode
+    view `diff.view` (`/?view=diff`,
+    `nav = "none"`, zero primary-nav slots): bare change picker, physical
+    `Files` and 100%-coverage conceptual `Tour` lenses over lazy
+    `<imp-diff-view>`, revision/interdiff/stack/scope switchers, shared
+    `diff_progress`, multi-party review roster/threads, and local
+    comment-to-task loop backed by `ui/src/diff_rpc.rs` (`/api/diff/*`).
+-   `plugins/views/ui/` (`index.ts`, `views_types.ts`, `views_model.ts`,
+    `views_api.ts`, `views_dom.ts`, `views_dialogs.ts`, `views_host.ts`,
+    `views_dashboard.ts`, `views_catalog.ts`, `views.css`,
+    `tests/views.test.ts`, `tests/views_cdp.test.ts`) — Lazy Views plugin
+    (`views.catalog`, `views.host`, `views.dashboard`; `/?view=views`,
+    `nav = "primary"`, `nav_order = 45`, `icon = "eye"`, `slash = "views"`,
+    `layout = "split"`, `detail_param = "view_id"`): View Class catalog, runtime
+    host (`imp.view@1`/`imp.doc@1` via `mountDocument`, `imp.frame@1` via
+    `<imp-frame>`, `imp.markdown@1` via `<imp-markdown>`), multi-instance
+    dashboard (`MAX_VIEW_SOURCES = 1` per widget, isolated `PerTierLayoutDeltas`
+    move/resize/reorder), instance param/filter editor, class inspector
+    (edit/fork/LKG revert), soft-close removal + Undo, `<imp-confirm-gate>`
+    3-phase class deletion, offline IDB hydration (`E_OFFLINE_ONE_WAY`), backed
+    by `ui/src/views_rpc.rs` (`/api/views/*`).
 -   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`,
     `flywheel_health_render.ts`, `flywheel.css`, `tests/flywheel.test.ts`,
     `tests/flywheel_health.test.ts`, `tests/flywheel_cdp.test.ts`) — Flywheel
@@ -124,19 +162,25 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 -   `plugins/models/ui/` (`index.ts`, `quota.{ts,css}`, `quota_drawer.ts`,
     `quota_guardrails.ts`, `quota_model.ts`, `quota_pill.ts`, `quota_query.ts`,
     `quota_schema.ts`, `quota_slots.ts`) — Model catalog, live quota buckets,
-    bucket health/guardrails drawer, and topbar `quota` status slot.
+    docked bucket health/guardrails detail side pane (`models.quota_detail`,
+    standalone drawer fallback), and topbar `quota` status slot.
 -   `plugins/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`
     fallback.
 -   `plugins/swarm/ui/` (`index.ts`, `agents.{ts,css}`, `agent_detail.ts`,
-    `agent_detail_rows.ts`,
-    `agents_pet.{ts,css}`, `bus.ts`, `feed.{ts,css}`, `graph.ts`,
-    `message_body.ts`, `mood.ts`, `thread.{ts,css}`, `tokens.ts`) —
-    Channels/threads feed (`>`-prefixed channel drawer and opt-in
-    `swarm.omnibox.go` channel/agent targets), live agent roster, deep-linkable
-    Agent Detail page,
+    `agent_detail_rows.ts`, `agent_pane.ts`, `agents_pet.{ts,css}`, `bus.ts`,
+    `feed.{ts,css}`, `graph.ts`, `message_body.ts`, `mood.ts`,
+    `thread.{ts,css}`, `tokens.ts`) — Channels/threads feed (`>`-prefixed
+    channel drawer and opt-in `swarm.omnibox.go` channel/agent targets), live
+    agent roster, deep-linkable Agent & human profile detail side pane
+    (`swarm.agent_detail`),
     companion pet status pill, and interactive SVG plugin dependency graph.
+-   `plugins/agents/ui/` (`index.ts`, `agents_model.ts`, `agents_panel.ts`,
+    `agents.css`) — Peer agent runtime & model picker (`?view=runtimes`),
+    `[setup]` readiness & write-only Secret Vault panel, inline permission /
+    question / MCP elicitation cards, file-level checkpoints & revert, and
+    unified `effective_bucket_key` quota pills with `reset_at_ms` auto-resume.
 
 ## 4. Static PWA Assets & Runtime Skills (`ui/static/`, `ui/skills/`)
 
@@ -152,11 +196,14 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 ## 5. Rust UI Server (`ui/src/`)
 
 -   `ui/src/server.rs`, `ui/src/lib.rs`, `ui/src/auth.rs`, `ui/src/sse.rs`,
-    `ui/src/asset_pack.rs`, `ui/src/frame.rs`, `ui/src/ui_construct.rs` — Axum
-    HTTP/SSE server, content-hashed `/assets/<sha16>/ui/*` &
-    `/plugin-assets/<plugin>/<sha16>/ui/*` asset packing, strict CSP, auth,
-    `ui_construct` tool + SSE broadcast, and hardened `/widget_frame` sandbox
-    host.
+    `ui/src/asset_pack.rs`, `ui/src/mvp_pages.rs`, `ui/src/mvp_blocks.rs`,
+    `ui/src/frame.rs`, `ui/src/ui_construct.rs` — Axum HTTP/SSE server,
+    content-hashed `/assets/<sha16>/ui/*` &
+    `/plugin-assets/<plugin>/<sha16>/ui/*` asset packing, `[[ui.pages]]` /
+    `[[ui.blocks]]` provenance filtering and collision resolution (over
+    `plugins/services/src/contracts/arch_pages.rs`), strict CSP, auth,
+    `ui_construct` tool + SSE broadcast, and hardened `<imp-frame>`
+    (`POST /api/frame` -> single-use `GET /api/frame/{cap}`) sandbox host.
 -   `ui/src/surface_verify.rs` & `ui/src/widget_sandbox.d.ts` — Pre-mount Tier-2
     `ViewSpec` schema validator and Tier-3 `WidgetSpec` v2 static + bounded
     `tsc --strict` validator with capability/taint clamping.

@@ -3,6 +3,7 @@
 # Invoked by the Impromptu.xcodeproj "Sync Zone A Web Assets" build phase, or standalone
 # with --sync-only. Fails closed with a clear diagnostic if mobile/www/index.html is missing.
 set -euo pipefail
+set +x
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -44,9 +45,9 @@ EOF
   esac
 done
 
-# Xcode GUI launches with a minimal PATH; prepend standard Homebrew/local tool locations
-# so modern Python 3.10+/Node take precedence over Xcode's bundled /usr/bin/python3.
-for extra_bin in /usr/local/bin /opt/homebrew/bin; do
+# Xcode GUI launches with a minimal PATH; prepend standard Homebrew/local/Cargo locations
+# so modern Python 3.10+, Node, and Cargo take precedence over Xcode's minimal environment.
+for extra_bin in "${HOME}/.cargo/bin" /usr/local/bin /opt/homebrew/bin; do
   if [[ -d "${extra_bin}" && ":${PATH}:" != *":${extra_bin}:"* ]]; then
     PATH="${extra_bin}:${PATH}"
   fi
@@ -55,9 +56,14 @@ export PATH
 
 WWW_DIR="${REPO_ROOT}/mobile/www"
 WWW_INDEX="${WWW_DIR}/index.html"
+BUNDLE_DIR="${REPO_ROOT}/mobile/bundle"
+BUNDLE_DB="${BUNDLE_DIR}/demo.sqlite"
+BUNDLE_UI="${BUNDLE_DIR}/ui-bundle"
+BUNDLE_UI_MANIFEST="${BUNDLE_UI}/ui-bundle-manifest.json"
 BUILD_FE="${REPO_ROOT}/ui/scripts/build_frontend.sh"
 BUILD_MOBILE="${REPO_ROOT}/mobile/scripts/build.sh"
 SYNC_WEB="${REPO_ROOT}/mobile/scripts/sync_web.sh"
+SYNC_BUNDLE="${REPO_ROOT}/mobile/scripts/sync_bundle.sh"
 SYNC_THEME="${REPO_ROOT}/mobile/scripts/sync_theme.py"
 
 require_script() {
@@ -86,6 +92,24 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
   fi
   if [[ -f "${SYNC_THEME}" ]]; then
     python3 "${SYNC_THEME}" --root "${REPO_ROOT}" --check --check-bundle
+  fi
+  if [[ -f "${SYNC_BUNDLE}" ]]; then
+    BUNDLE_EXTRA_ARGS=()
+    if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX:-}" ]]; then
+      if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" || -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY:-}" ]]; then
+        BUNDLE_EXTRA_ARGS+=(--expected-public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
+      fi
+    fi
+    if [[ "${IMP_REQUIRE_BUNDLE_SIGNATURE:-0}" == "1" ]]; then
+      BUNDLE_EXTRA_ARGS+=(--require-signature)
+    fi
+    if [[ "${IMP_SYNC_DEMO_STORE:-0}" == "1" || -n "${IMP_MOBILE_DEMO_BIN:-}" || "${#BUNDLE_EXTRA_ARGS[@]}" -gt 0 ]]; then
+      echo "[ios-sync] Syncing bundled Impromptu Web UI pack & demo.sqlite..."
+      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"})
+    else
+      echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
+      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store)
+    fi
   fi
 fi
 
@@ -120,6 +144,34 @@ cp -R "${WWW_DIR}/." "${DEST_WWW}/"
 if [[ ! -s "${DEST_WWW}/index.html" ]]; then
   echo "error: failed to copy mobile/www/index.html into app bundle at ${DEST_WWW}/index.html." >&2
   exit 1
+fi
+
+if [[ -f "${BUNDLE_UI_MANIFEST}" ]]; then
+  if find "${BUNDLE_UI}" -type l -print -quit | grep -q .; then
+    echo "error: refusing to bundle symbolic links found inside ${BUNDLE_UI}." >&2
+    exit 1
+  fi
+  DEST_UI="${DEST_RESOURCES}/ui-bundle"
+  rm -rf "${DEST_UI}"
+  mkdir -p "${DEST_UI}"
+  cp -R "${BUNDLE_UI}/." "${DEST_UI}/"
+  if [[ ! -s "${DEST_UI}/ui-bundle-manifest.json" ]]; then
+    echo "error: failed to copy ui-bundle-manifest.json into ${DEST_UI}." >&2
+    exit 1
+  fi
+  echo "[ios-sync] Staged Impromptu Web UI bundle into ${DEST_UI}"
+fi
+
+if [[ -s "${BUNDLE_DB}" ]]; then
+  if [[ -L "${BUNDLE_DB}" ]]; then
+    echo "error: refusing to bundle symbolic link ${BUNDLE_DB}." >&2
+    exit 1
+  fi
+  cp -f "${BUNDLE_DB}" "${DEST_RESOURCES}/demo.sqlite"
+  if [[ -f "${BUNDLE_DIR}/demo.manifest.json" && ! -L "${BUNDLE_DIR}/demo.manifest.json" ]]; then
+    cp -f "${BUNDLE_DIR}/demo.manifest.json" "${DEST_RESOURCES}/demo.manifest.json"
+  fi
+  echo "[ios-sync] Staged bundled Sudoku demo Store into ${DEST_RESOURCES}/demo.sqlite"
 fi
 
 echo "[ios-sync] Staged Zone A bundle into ${DEST_WWW}"

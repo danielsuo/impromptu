@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Deterministic hermetic regression tests for mobile/scripts/publish_ota_bundle.sh,
+# mobile/scripts/sync_bundle.sh, and imp-mobile-demo public-key/sign-bundle/verify-bundle:
+#   - signed OTA static-site staging with ephemeral Ed25519 seed + pinned public key
+#   - byte-for-byte determinism across repeated runs + plugin-only ui_version advance
+#   - Apple Guideline 2.5.2 allowlist (0 binaries/scripts/wasm/symlinks/dotfiles/demo.sqlite in ui-bundle/)
+#   - fail-closed rejection on missing secret, pinned-key-without-secret (even --allow-unsigned),
+#     whitespace/malformed secret, mismatched public key, and min_app_version > app_version
+#   - unsigned --allow-unsigned staging (rejected when --public-key-hex is required)
+#   - git-history ota-min-version compatibility across ui-only patch bumps
+#   - full-repository dry-run verifying all real ui/ + plugins/*/ui/ assets + 160 KiB demo.sqlite
+set -euo pipefail
+set +x
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+PUBLISH_OTA="${REPO_ROOT}/mobile/scripts/publish_ota_bundle.sh"
+SYNC_BUNDLE="${REPO_ROOT}/mobile/scripts/sync_bundle.sh"
+RELEASE_META="${REPO_ROOT}/mobile/scripts/release_meta.py"
+PYTHON_BIN="${PYTHON3_BIN:-python3}"
+DEMO_TOOL="${IMP_MOBILE_DEMO_BIN:-}"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+fail() {
+  echo "FAIL: $1 — $2" >&2
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+}
+
+assert_eq() {
+  local name="$1" expected="$2" actual="$3"
+  if [[ "${expected}" == "${actual}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "expected '${expected}', got '${actual}'"
+  fi
+}
+
+assert_ne() {
+  local name="$1" forbidden="$2" actual="$3"
+  if [[ "${forbidden}" != "${actual}" ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "expected value different from '${forbidden}'"
+  fi
+}
+
+assert_contains() {
+  local name="$1" needle="$2" haystack="$3"
+  if [[ "${haystack}" == *"${needle}"* ]]; then
+    pass "${name}"
+  else
+    fail "${name}" "expected '${needle}' in: ${haystack}"
+  fi
+}
+
+json_get() {
+  "${PYTHON_BIN}" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+v = d.get(sys.argv[2])
+if isinstance(v, bool):
+    print("true" if v else "false")
+elif isinstance(v, list):
+    print(",".join(str(x) for x in v))
+elif v is None:
+    print("")
+else:
+    print(v)
+' "$1" "$2"
+}
+
+bash -n "${PUBLISH_OTA}"
+bash -n "${SYNC_BUNDLE}"
+pass "publish_ota_bundle.sh and sync_bundle.sh pass bash -n"
+
+TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
+mkdir -p "${TMP_BASE}"
+WORK_DIR="$(mktemp -d "${TMP_BASE}/imp-ota-publish-test.XXXXXX")"
+cleanup() {
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT INT TERM
+
+if [[ -z "${DEMO_TOOL}" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: cargo not found and IMP_MOBILE_DEMO_BIN is unset" >&2
+    exit 1
+  fi
+  TARGET_DIR="${CARGO_TARGET_DIR:-${WORK_DIR}/cargo-target}"
+  cargo build \
+    --manifest-path "${REPO_ROOT}/mobile/rust/Cargo.toml" \
+    --bin imp-mobile-demo \
+    --target-dir "${TARGET_DIR}" \
+    --quiet
+  DEMO_TOOL="${TARGET_DIR}/debug/imp-mobile-demo"
+fi
+
+# Two distinct RFC 8032 test seeds (ephemeral test-only material, never production keys).
+SEED_A="9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+PUB_A_EXPECTED="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+SEED_B="4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+
+PUB_A="$(IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" "${DEMO_TOOL}" public-key)"
+PUB_B="$(IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_B}" "${DEMO_TOOL}" public-key)"
+assert_eq "public-key matches RFC 8032 vector A" "${PUB_A_EXPECTED}" "${PUB_A}"
+assert_ne "distinct seeds produce distinct verifying keys" "${PUB_A}" "${PUB_B}"
+
+# Build a compact, self-contained synthetic repo fixture for fast edge-case coverage.
+FIXTURE="${WORK_DIR}/repo"
+mkdir -p \
+  "${FIXTURE}/mobile/ios/Config" \
+  "${FIXTURE}/ui/dist" \
+  "${FIXTURE}/plugins/feed/ui/dist"
+cat > "${FIXTURE}/Cargo.toml" <<'TOML'
+[workspace]
+members = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+TOML
+cat > "${FIXTURE}/mobile/ios/Config/Signing.xcconfig" <<'XC'
+IMP_BUNDLE_IDENTIFIER = is.suo.impromptu
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+XC
+printf '<!doctype html><title>Impromptu</title><div id="app"></div>\n' > "${FIXTURE}/ui/index.html"
+printf ':root{--bg:#101418;--fg:#e8edf2}\n' > "${FIXTURE}/ui/theme.css"
+cp -f "${FIXTURE}/ui/theme.css" "${FIXTURE}/ui/dist/theme.css"
+printf 'export const boot = () => "v1";\n' > "${FIXTURE}/ui/dist/main.js"
+cat > "${FIXTURE}/plugins/feed/plugin.toml" <<'TOML'
+[plugin]
+id = "feed"
+version = "0.1.0"
+TOML
+printf 'export const renderFeed = () => "feed-v1";\n' > "${FIXTURE}/plugins/feed/ui/dist/index.js"
+
+write_fixture_asset_manifest() {
+  "${PYTHON_BIN}" - "$1" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+entries = {
+    "ui/index.html": root / "ui/index.html",
+    "ui/theme.css": root / "ui/dist/theme.css",
+    "ui/dist/main.js": root / "ui/dist/main.js",
+}
+assets = {}
+h = hashlib.sha256()
+for key in sorted(entries):
+    data = entries[key].read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    assets[key] = {"bytes": len(data), "gzip_bytes": len(data), "mime": "text/plain", "sha16": sha[:16], "sha256": sha}
+    h.update(f"{key}\0{sha}\0{sha[:16]}\0{len(data)}\0{len(data)}\0text/plain\n".encode("utf-8"))
+digest = h.hexdigest()[:16]
+doc = {
+    "asset_manifest_hash": digest,
+    "assets": assets,
+    "schema_version": 1,
+    "theme_bootstrap": "",
+    "ui_version": digest,
+}
+(root / "ui/dist/asset_manifest.json").write_text(
+    json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+)
+dist_dir = root / "ui/dist"
+import os
+lines = ["&[\n"] + [
+    f'    EmbeddedUiAsset {{ path: "{k}", bytes: include_bytes!("{pathlib.Path(os.path.relpath(entries[k], dist_dir)).as_posix()}") }},\n'
+    for k in sorted(entries)
+] + ["]\n"]
+(root / "ui/dist/embedded_assets.in").write_text("".join(lines), encoding="utf-8")
+PY
+}
+write_fixture_asset_manifest "${FIXTURE}"
+
+git -C "${FIXTURE}" init -q -b main
+git -C "${FIXTURE}" config user.name "Test"
+git -C "${FIXTURE}" config user.email "test@example.invalid"
+git -C "${FIXTURE}" add -A
+git -C "${FIXTURE}" commit -q -m "initial native + ui v0.1.0"
+
+# 1. Signed publish + determinism + strict single-origin layout + verifying key check.
+SITE_1="${WORK_DIR}/site1"
+SITE_2="${WORK_DIR}/site2"
+GH_OUT="${WORK_DIR}/gh_output"
+: > "${GH_OUT}"
+out1="$(env \
+  IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  IMP_UI_BUNDLE_KEY_ID="release-2026-a" \
+  bash "${PUBLISH_OTA}" \
+    --root "${FIXTURE}" \
+    --site-dir "${SITE_1}" \
+    --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build \
+    --skip-zone-a \
+    --skip-store \
+    --github-output "${GH_OUT}")"
+assert_eq "signed publish ok" "true" "$(json_get "${out1}" ok)"
+assert_eq "signed publish signed=true" "true" "$(json_get "${out1}" signed)"
+assert_eq "signed publish public_key_hex" "${PUB_A}" "$(json_get "${out1}" public_key_hex)"
+assert_eq "signed publish key_id" "release-2026-a" "$(json_get "${out1}" key_id)"
+assert_eq "signed publish min_app_version" "0.1.0" "$(json_get "${out1}" min_app_version)"
+assert_eq "signed publish manifest_relpath" "ui-bundle/ui-bundle-manifest.json" "$(json_get "${out1}" manifest_relpath)"
+assert_contains "github-output has signed=true" "signed=true" "$(cat "${GH_OUT}")"
+assert_contains "github-output has public_key_hex" "public_key_hex=${PUB_A}" "$(cat "${GH_OUT}")"
+# Ensure signing seed never leaked into stdout, github-output, index.html, or manifest.
+for artifact in "${out1}" "$(cat "${GH_OUT}")" "$(cat "${SITE_1}/index.html")" "$(cat "${SITE_1}/ui-bundle/ui-bundle-manifest.json")"; do
+  if [[ "${artifact}" == *"${SEED_A}"* ]]; then
+    fail "zero private-key leak" "private signing seed appeared in output artifact"
+  fi
+done
+pass "zero private signing seed leakage in outputs and staged site"
+
+if [[ ! -e "${SITE_1}/ui-bundle/demo.sqlite" && ! -e "${SITE_1}/ui-bundle/demo.manifest.json" && -s "${SITE_1}/index.html" ]]; then
+  pass "OTA ui-bundle contains only interpreted web assets (zero demo.sqlite) + root index.html"
+else
+  fail "OTA ui-bundle layout" "unexpected file layout in ${SITE_1}"
+fi
+
+# Disallowed native/executable extensions (.wasm, .sh, .dylib) fail closed (Guideline 2.5.2).
+for bad_ext in wasm sh dylib; do
+  bad_file="${FIXTURE}/plugins/feed/ui/dist/forbidden.${bad_ext}"
+  printf 'forbidden\n' > "${bad_file}"
+  rc=0
+  err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+    bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${WORK_DIR}/bad_${bad_ext}" \
+      --demo-tool "${DEMO_TOOL}" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+  rm -f "${bad_file}"
+  assert_ne "disallowed .${bad_ext} rejected fail-closed" "0" "${rc}"
+  assert_contains "disallowed .${bad_ext} cites Guideline 2.5.2" "2.5.2" "${err}"
+done
+
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_1}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null
+pass "verify-bundle accepts signed OTA site with pinned key A"
+
+rc=0
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_1}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_B}" >/dev/null 2>&1 || rc=$?
+assert_ne "verify-bundle rejects signed OTA site under wrong key B" "0" "${rc}"
+
+out2="$(env \
+  IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  IMP_UI_BUNDLE_KEY_ID="release-2026-a" \
+  bash "${PUBLISH_OTA}" \
+    --root "${FIXTURE}" \
+    --site-dir "${SITE_2}" \
+    --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build \
+    --skip-zone-a \
+    --skip-store)"
+if cmp -s "${SITE_1}/ui-bundle/ui-bundle-manifest.json" "${SITE_2}/ui-bundle/ui-bundle-manifest.json"; then
+  pass "repeated signed OTA publish is byte-for-byte deterministic"
+else
+  fail "repeated signed OTA publish is byte-for-byte deterministic" "manifests differ"
+fi
+
+# 2. Fail-closed negative gates preserve prior live site untouched.
+BEFORE_MANIFEST="$(cat "${SITE_1}/ui-bundle/ui-bundle-manifest.json")"
+
+rc=0
+err="$(env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY -u IMP_UI_BUNDLE_PUBLIC_KEY_HEX \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_1}" --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+assert_ne "missing signing key fails closed by default" "0" "${rc}"
+assert_contains "missing signing key names env var" "IMP_UI_BUNDLE_ED25519_PRIVATE_KEY" "${err}"
+
+rc=0
+err="$(env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_1}" --demo-tool "${DEMO_TOOL}" \
+    --allow-unsigned --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+assert_ne "pinned public key without secret fails closed even with --allow-unsigned" "0" "${rc}"
+assert_contains "pinned key diagnostic mentions IMP_UI_BUNDLE_PUBLIC_KEY_HEX" "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" "${err}"
+
+rc=0
+env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="   " -u IMP_UI_BUNDLE_PUBLIC_KEY_HEX \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_1}" --demo-tool "${DEMO_TOOL}" \
+    --allow-unsigned --skip-frontend-build --skip-zone-a --skip-store >/dev/null 2>&1 || rc=$?
+assert_ne "whitespace-only signing key fails closed even with --allow-unsigned" "0" "${rc}"
+
+rc=0
+err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_B}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_1}" --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+assert_ne "mismatched signing seed vs pinned public key fails closed" "0" "${rc}"
+assert_contains "mismatch diagnostic mentions mismatch" "mismatch" "${err}"
+
+rc=0
+err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_1}" --demo-tool "${DEMO_TOOL}" \
+    --min-app-version "0.2.0" --skip-frontend-build --skip-zone-a --skip-store 2>&1)" || rc=$?
+assert_ne "min_app_version > app_version fails closed" "0" "${rc}"
+assert_contains "min_app_version error names bounds" "exceeds current app_version" "${err}"
+
+assert_eq "failed publishes preserve existing site manifest atomically" \
+  "${BEFORE_MANIFEST}" "$(cat "${SITE_1}/ui-bundle/ui-bundle-manifest.json")"
+
+# 3. Unsigned --allow-unsigned staging works only when both secret and pin are unset.
+SITE_UNSIGNED="${WORK_DIR}/site_unsigned"
+out_u="$(env -u IMP_UI_BUNDLE_ED25519_PRIVATE_KEY -u IMP_UI_BUNDLE_PUBLIC_KEY_HEX \
+  bash "${PUBLISH_OTA}" --root "${FIXTURE}" --site-dir "${SITE_UNSIGNED}" --demo-tool "${DEMO_TOOL}" \
+    --allow-unsigned --skip-frontend-build --skip-zone-a --skip-store)"
+assert_eq "unsigned dry-run signed=false" "false" "$(json_get "${out_u}" signed)"
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_UNSIGNED}/ui-bundle" --app-version "0.1.0" >/dev/null
+pass "verify-bundle accepts unsigned dry-run when no public key is required"
+rc=0
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_UNSIGNED}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
+assert_ne "verify-bundle rejects unsigned bundle when public key is pinned" "0" "${rc}"
+
+# 4. Plugin-only UI push + monotonic patch bump (0.1.0 -> 0.1.1) advances ui_version while
+#    preserving min_app_version=0.1.0 so already-installed v0.1.0 TestFlight apps hot-reload live!
+v1_ui="$(json_get "${out1}" ui_version)"
+v1_am="$(json_get "${out1}" asset_manifest_hash)"
+printf 'export const renderFeed = () => "feed-v2-live-ota";\n' > "${FIXTURE}/plugins/feed/ui/dist/index.js"
+stamp_json="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${FIXTURE}" --base-ref HEAD)"
+assert_eq "plugin-only stamp version is 0.1.1" "0.1.1" "$(json_get "${stamp_json}" version)"
+assert_eq "plugin-only stamp ios_delivery is ui-only" "ui-only" "$(json_get "${stamp_json}" ios_delivery)"
+assert_eq "plugin-only stamp ui_bundle_touched is true" "true" "$(json_get "${stamp_json}" ui_bundle_touched)"
+assert_eq "plugin-only stamp skips native mobile_targets" "" "$(json_get "${stamp_json}" mobile_targets)"
+git -C "${FIXTURE}" add -A
+git -C "${FIXTURE}" commit -q -m "plugin-only ui push v0.1.1"
+
+SITE_V2="${WORK_DIR}/site_v2"
+out_v2="$(env \
+  IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+  bash "${PUBLISH_OTA}" \
+    --root "${FIXTURE}" \
+    --site-dir "${SITE_V2}" \
+    --demo-tool "${DEMO_TOOL}" \
+    --skip-frontend-build \
+    --skip-zone-a \
+    --skip-store)"
+assert_eq "plugin-only OTA keeps core asset_manifest_hash" "${v1_am}" "$(json_get "${out_v2}" asset_manifest_hash)"
+assert_ne "plugin-only OTA advances ui_version" "${v1_ui}" "$(json_get "${out_v2}" ui_version)"
+assert_eq "plugin-only OTA keeps min_app_version at last native 0.1.0" "0.1.0" "$(json_get "${out_v2}" min_app_version)"
+assert_eq "plugin-only OTA records repo app_version 0.1.1" "0.1.1" "$(json_get "${out_v2}" app_version)"
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_V2}/ui-bundle" --app-version "0.1.0" --public-key-hex "${PUB_A}" >/dev/null
+pass "installed v0.1.0 TestFlight app verifies signed v0.1.1 ui-only OTA bundle"
+rc=0
+"${DEMO_TOOL}" verify-bundle --dir "${SITE_V2}/ui-bundle" --app-version "0.0.9" --public-key-hex "${PUB_A}" >/dev/null 2>&1 || rc=$?
+assert_ne "older v0.0.9 app rejects min_app_version=0.1.0 OTA bundle" "0" "${rc}"
+
+# 5. Real repository end-to-end dry-run: pack actual ui/ + plugins/*/ui/ + demo.sqlite, sign, & verify.
+if [[ -f "${REPO_ROOT}/ui/dist/asset_manifest.json" ]]; then
+  REAL_SITE="${WORK_DIR}/real_site"
+  REAL_BUNDLE="${WORK_DIR}/real_bundle"
+  real_out="$(env \
+    IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+    IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+    IMP_UI_BUNDLE_KEY_ID="ci-dry-run" \
+    bash "${PUBLISH_OTA}" \
+      --root "${REPO_ROOT}" \
+      --site-dir "${REAL_SITE}" \
+      --bundle-out "${REAL_BUNDLE}" \
+      --demo-tool "${DEMO_TOOL}" \
+      --skip-frontend-build \
+      --skip-zone-a)"
+  repo_ver="$("${PYTHON_BIN}" "${RELEASE_META}" read-version --root "${REPO_ROOT}" --source ios)"
+  assert_eq "real-repo signed OTA dry-run ok" "true" "$(json_get "${real_out}" ok)"
+  assert_eq "real-repo signed OTA dry-run signed" "true" "$(json_get "${real_out}" signed)"
+  "${DEMO_TOOL}" verify-bundle --dir "${REAL_SITE}/ui-bundle" --app-version "${repo_ver}" --public-key-hex "${PUB_A}" >/dev/null
+  "${DEMO_TOOL}" verify-store --db "${REAL_BUNDLE}/demo.sqlite" >/dev/null
+  pass "real-repo signed OTA site + seeded demo.sqlite pass imp-mobile-demo verification"
+fi
+
+echo "=== [ota_bundle_publish_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
+if (( FAIL_COUNT > 0 )); then
+  exit 1
+fi

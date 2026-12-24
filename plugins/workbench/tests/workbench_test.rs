@@ -114,15 +114,14 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(layout["id"], json!("default"));
     let doc = &layout["document"];
     assert_eq!(doc["id"], json!("workbench.default"));
-    for param in ["view", "channel", "thread", "task", "tab", "window", "focus", "filter", "section", "status", "q", "modified"]
-    {
-        assert_eq!(doc["params"][param]["url"], json!(true), "missing url param {param}");
-    }
+    let doc_params = doc["params"].as_object().expect("layout document.params");
     assert_eq!(
-        doc["params"]["tab"]["default"],
-        json!(""),
-        "tab default must remain empty so bare ?view=quota delegates default tab selection to models.quota"
+        doc_params.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["view"],
+        "default.layout.json must only declare domain-free param.view"
     );
+    assert_eq!(doc["params"]["view"]["url"], json!(true));
+    assert_eq!(doc["params"]["view"]["default"], json!(""));
     let root = &doc["root"];
     assert_eq!(root["tag"], json!("imp-shell"));
     let children = root["children"].as_array().expect("shell children");
@@ -139,19 +138,13 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
 
     let views = children[2]["children"].as_array().expect("views children");
     let view_ids: Vec<&str> = views.iter().filter_map(|v| v["id"].as_str()).collect();
-    assert_eq!(view_ids, vec!["chat", "tasks", "flywheel", "quota", "agents", "settings"]);
-    let chat_panes = views[0]["children"].as_array().expect("chat split panes");
-    assert_eq!(chat_panes.len(), 2);
-    assert_eq!(chat_panes[0]["id"], json!("pane-feed"));
-    assert_eq!(chat_panes[0]["props"]["widget"], json!("swarm.feed"));
-    assert_eq!(chat_panes[0]["props"]["chrome"], json!("quiet"));
-    assert_eq!(chat_panes[1]["id"], json!("pane-thread"));
-    assert_eq!(chat_panes[1]["props"]["widget"], json!("swarm.thread"));
-    assert_eq!(chat_panes[1]["props"]["edgePeek"], json!(true));
     assert_eq!(
-        chat_panes[1]["when"],
-        json!({ "$ne": [{ "$ref": "param.thread" }, ""] })
+        view_ids,
+        vec!["settings"],
+        "default.layout.json must contain only shell chrome + built-in settings page"
     );
+    assert_eq!(views[0]["props"]["widget"], json!("workbench.settings"));
+    assert_eq!(views[0]["props"]["chrome"], json!("quiet"));
 
     let raw_toml: toml::Value = toml::from_str(MANIFEST_TOML).expect("valid TOML");
     assert_eq!(raw_toml["ui"]["omnibox"]["enabled"].as_bool(), Some(true));
@@ -163,13 +156,13 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(ui_pages[0]["default_priority"].as_integer(), Some(1000));
     assert_eq!(ui_pages[0]["widget"].as_str(), Some("workbench.settings"));
 
-    let ui_layouts = raw_toml["ui"]["layouts"].as_array().expect("ui.layouts entries");
-    let layout_ids: Vec<&str> = ui_layouts.iter().filter_map(|l| l["id"].as_str()).collect();
-    assert_eq!(layout_ids, vec!["settings"]);
     assert!(
-        ui_layouts.iter().all(|l| l.get("requires_plugin").is_none()),
-        "workbench ui.layouts must not reference sibling requires_plugin"
+        raw_toml["ui"].get("layouts").is_none(),
+        "workbench [[ui.layouts]] replaced by [[ui.pages]]"
     );
+    let layouts = raw_toml["layouts"].as_array().expect("[[layouts]] entries");
+    let layout_ids: Vec<&str> = layouts.iter().filter_map(|l| l["name"].as_str()).collect();
+    assert_eq!(layout_ids, vec!["default"]);
     let chrome = raw_toml["ui"]["chrome"].as_array().expect("ui.chrome entries");
     let ids: Vec<&str> = chrome.iter().filter_map(|c| c["id"].as_str()).collect();
     assert_eq!(ids, vec!["back", "feedback"]);

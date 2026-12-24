@@ -15,10 +15,15 @@ data-modeling methodology, three-layer visual/data/logic grammar, symmetric
 human/agent **View Class vs. View Instance** lifecycle, and companion authoring
 skill contract — with **zero edits in `core/` or `imp/`**.
 
-Status: **Review** — design specification awaiting review and sign-off on
-`OD-1`–`OD-8` (§10). All new `plugins/views` crates, `TypedNode`s, `TypedEdge`s,
-tools, RPCs, and manifest declarations below are **proposed**; no runtime code
-or skill files ship in this spec slice.
+Status: **In Progress (`M0`–`M2` shipped; `M3`–`M4` planned)** — `M0` companion
+skill (`ui/skills/views/`), `M1` `plugins/views` schema/registry/safe-deletion
+& `<ui_dir>/widgets/<slug>.view.json` mirror, and `M2` runtime host/catalog/
+dashboard (`plugins/views/ui/`), decoupled `ui_construct(stage="live")` auto-
+graduation via `PluginHost` RPC (`ui/src/{ui_construct,views_rpc}.rs`), and
+dynamic `/?view=v_<slug>` (`page_nav = "primary" | "none"`) page promotion and
+deregistration (`ui/src/{mvp_pages,views_rpc}.rs`) are shipped; `M3`–`M4` (§9)
+remain planned with `OD-1`–`OD-8` (§10) resolved (`OD-3(B)` for primary
+Workbench nav; `(A)` defaults for the remaining items).
 
 Pair with `ui/SPEC.md`, [`blocks.md`](blocks.md),
 [`workbench.md`](workbench.md), [`store.md`](store.md),
@@ -281,14 +286,15 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     Blocks catalog under `views.<slug>` (or `local.<slug>` for standalone
     discovered `*.view.json` assets via `ui/src/standalone_assets.rs`).
 -   `[[ui.pages]]`: registers `id = "views"` (`title = "Views"`, `icon = "eye"`
-    from `ui/components/icon.ts` `ICON_GLYPHS`, `nav = "none"` default per
-    `OD-3`, `slash = "views"`, `omnibox = true`, `focus = true`,
-    `layout = "split"`, `widget = "views.catalog"`,
-    `detail_widget = "views.host"`, `detail_param = "view_id"`). Promoted View
-    Instances (`surface = "page"`) register dynamic page entries through the
-    same `[[ui.pages]]` wire contract (`GET /api/mvp/plugins` `pages[]`,
-    `ui/src/mvp_pages.rs`) under the reserved `v_` slug prefix
-    (`/?view=v_<slug>`) and deregister atomically on instance/class deletion.
+    from `ui/components/icon.ts` `ICON_GLYPHS`, `nav = "primary"`,
+    `nav_order = 45` default per `OD-3`, `default_priority = 910`,
+    `slash = "views"`, `omnibox = true`, `focus = true`, `layout = "split"`,
+    `widget = "views.catalog"`, `detail_widget = "views.host"`,
+    `detail_param = "view_id"`). Promoted View Instances (`surface = "page"`)
+    register dynamic page entries through the same `[[ui.pages]]` wire contract
+    (`GET /api/mvp/plugins` `pages[]`, `ui/src/mvp_pages.rs`) under the reserved
+    `v_` slug prefix (`/?view=v_<slug>`) and deregister atomically on
+    instance/class deletion.
 
 ### 3.2 Clean Absence, Decoupling & Budget Discipline
 
@@ -818,11 +824,12 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
         `ViewInstance.id`, `param_values`, `filter_state`, and `selection`:
         -   *Promote to page (`surface = "page"`):* Allocates a clean
             `/?view=v_<page_key>` route (validated `<= 30`-char suffix under
-            `MAX_PAGE_ID_LEN = 32` with a dedicated dynamic-page cap) via the
-            dynamic `[[ui.pages]]` table (`nav = "none"` default; user may
-            explicitly pin to primary nav), registers `/<page_key>` if not
-            shell-reserved (`ui/src/mvp_pages.rs`), and projects into the
-            omnibox.
+            `MAX_PAGE_ID_LEN = 32`, bounded by `MAX_PAGES_PER_PLUGIN = 8` — up
+            to 7 promoted pages alongside `/views`) via the dynamic
+            `[[ui.pages]]` table (`nav = "none"` default; user may explicitly
+            pin to primary nav), registers `/v_<page_key>` if not
+            shell-reserved or already claimed (`ui/src/mvp_pages.rs`), and
+            projects into the omnibox.
         -   *Demote from page to split/grid/inline:* Atomically deregisters the
             dynamic `/?view=v_<slug>` page entry and re-attaches the instance in
             the target split/dashboard with zero data loss.
@@ -1127,7 +1134,7 @@ Every milestone maintains **`0 LOC` in `core/` and `imp/`**, **`0 B` added to
 |---|---|---|---|
 | **OD-1** | **Runtime crate home for Views** | (A) Dedicated first-party Ring 1a `plugins/views/` crate. (B) Keep all Views logic inside `ui/src/`. | **(A).** Keeps `ui/` domain-free, enables clean disable/omission, and separates `views` capability tools from `views_lifecycle` Store policy cleanly. |
 | **OD-2** | **Canonical source of truth for Ring 3a user View Classes** | (A) Store `view_class` `TypedNode` canonical + atomic `<ui_dir>/widgets/<slug>.view.json` mirror (synced by `spec_sha256`). (B) Disk `*.view.json` files only. | **(A).** Gives multi-device sync, CAS versioning, LKG history, and atomic deletion journals while preserving human-editable local `.view.json` compatibility. |
-| **OD-3** | **Default Workbench nav placement for Views Catalog** | (A) `nav = "none"` (accessed via `/views`, omnibox, and inline `+ Add view`; user-pinnable). (B) `nav = "primary"` icon in the main rail/bottombar. | **(A).** Preserves Workbench's calm 4-slot mobile thumb bar ([`workbench.md`](workbench.md)) until the operator explicitly pins Views or a promoted `v_*` page. |
+| **OD-3** | **Default Workbench nav placement for Views Catalog** | (A) `nav = "none"` (accessed via `/views`, omnibox, and inline `+ Add view`; user-pinnable). (B) `nav = "primary"` icon in the main rail/bottombar. | **(B).** Exposes Views as a first-class declarative `[[ui.pages]]` tab (`nav = "primary"`, `nav_order = 45`, between `agents` `40` and `quota` `50`, `default_priority = 910`) in the bottom bar and side rail ([`workbench.md`](workbench.md)); dynamically promoted `v_*` pages stay `nav = "none"` by default until explicitly pinned. |
 | **OD-4** | **Default `view_class_delete` policies** | (A) Fail-safe defaults: `instance_policy = "block_if_active"`, `data_policy = "retain"`. (B) Auto-cascade instances and auto-purge owned data. | **(A).** Zero accidental data loss; destructive `cascade_remove` / `trash_then_purge` / `purge_now` always require explicit opt-in and `<imp-confirm-gate>`. |
 | **OD-5** | **User-authored tabular storage without a Rust plugin** | (A) Schema-validated `view_record` `TypedNode`s in Store (`<= 5,000` rows), escalating to plugin `[[tables]]` for high-volume SQL workloads. (B) Runtime dynamic `CREATE TABLE` DDL from user JSON. | **(A).** Preserves `GraphSchemaRegistry` O(1) validation, single-owner `[[tables]]` governance (`arch_gates.rs`), and zero runtime DDL migration hazards. |
 | **OD-6** | **Multi-source dashboards vs. `MAX_VIEW_SOURCES = 1`** | (A) Keep `MAX_VIEW_SOURCES = 1` on `imp.view@1`; compose multi-source dashboards via `views.dashboard`, `imp.doc@1` (`<= 12`/`24` queries), or aggregator rollups ([`blocks.md`](blocks.md) `OD-8(A)`). (B) Raise `MAX_VIEW_SOURCES` on `imp.view@1`. | **(A).** Keeps single-widget capability badges transparent and aligns 1:1 with `ui/src/surface_verify.rs` and [`blocks.md`](blocks.md). |

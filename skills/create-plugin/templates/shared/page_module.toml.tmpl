@@ -1,0 +1,43 @@
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/{{NAME}}.css"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "{{SNAKE}}.page"
+title = "{{TITLE}}"
+description = "Open {{TITLE}}."
+icon = "file"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate"]
+reads = []
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[[ui.pages]]
+id = "{{PAGE_ID}}"
+title = "{{TITLE}}"
+description = "Open {{TITLE}}."
+icon = "file"
+nav = "primary"
+nav_order = 60
+mode = "module"
+layout = "pane"
+widget = "{{SNAKE}}.page"
+params = ["q"]
+filter_params = ["q"]
+{{PAGE_SLASH_LINES}}
+omnibox = true
+focus = true

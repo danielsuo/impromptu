@@ -10,10 +10,11 @@ use crate::attachments::{
 };
 use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::blobs::{
-    list_recent_blobs_for_owner, recent_blob_item_json, store_blob_bytes_as,
-    stored_attachment_json, DEFAULT_RECENT_BLOBS_LIMIT, MAX_RECENT_BLOBS_LIMIT,
+    extract_blob_store_id, list_recent_blobs_for_owner, recent_blob_item_json,
+    store_blob_bytes_as, stored_attachment_json, DEFAULT_RECENT_BLOBS_LIMIT,
+    MAX_RECENT_BLOBS_LIMIT,
 };
-use crate::multistore::{extract_store_id_param, resolve_target_store};
+use crate::multistore::extract_store_id_param;
 use crate::server::{blocking, hdr, json_ok, ApiErr, AppState};
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -141,10 +142,13 @@ async fn persist_attachment_response(
     .await
 }
 
-/// `GET /api/attachments/recent` — lists the authenticated caller's newest disk-backed,
-/// non-sensitive attachment blobs in the target store (`Cache-Control: no-store`).
+/// `GET`/`HEAD /api/attachments/recent` — lists the authenticated caller's newest disk-backed,
+/// non-sensitive attachment blobs in the target store with a viewer/store-scoped weak `ETag`
+/// (`Cache-Control: private, no-cache`, `If-None-Match` -> `304`).
 pub(crate) async fn handle_get_recent_attachments(
     State(s): State<AppState>,
+    method: axum::http::Method,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
     hdrs: HeaderMap,
 ) -> Result<Response, ApiErr> {
@@ -161,18 +165,23 @@ pub(crate) async fn handle_get_recent_attachments(
         Ok(n) => n.unwrap_or(DEFAULT_RECENT_BLOBS_LIMIT),
         Err(err) => return Ok(attachment_error_response(err)),
     };
-    let sid = extract_store_id_param(&q, None)?;
-    let target = resolve_target_store(&s, sid.as_deref())?;
-    let base_path = s.cfg.base_path.clone();
+    let sid = extract_blob_store_id(&q)?;
     let owner = caller.principal;
-    let store_id = target.store_id.clone();
-    let items = blocking(move || {
-        let blobs = list_recent_blobs_for_owner(&target.store, &owner, limit)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(blobs.iter().map(|b| recent_blob_item_json(b, &base_path)).collect::<Vec<_>>())
-    })
-    .await?;
-    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "store_id": store_id, "items": items })))
+    crate::server::run_conditional_json_for_store(
+        &s,
+        &method,
+        &hdrs,
+        auth.as_ref().map(|e| &e.0),
+        sid.as_deref(),
+        move |cfg, target| {
+            let blobs = list_recent_blobs_for_owner(&target.store, &owner, limit)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let items: Vec<_> =
+                blobs.iter().map(|b| recent_blob_item_json(b, &cfg.base_path)).collect();
+            Ok((StatusCode::OK, json!({ "ok": true, "store_id": target.store_id, "items": items })))
+        },
+    )
+    .await
 }
 
 /// `GET /api/attachments/sources` — lists all currently enabled plugin attachment sources.

@@ -1,8 +1,11 @@
-// Slide-over pool, shared-slot guardrail, provenance & member-model detail drawer (specs/workbench.md §4.2).
+// Slide-over pool, shared-slot guardrail, provenance & member-model detail drawer (specs/workbench.md).
 
+import type { Capability } from '@imp/core/doors';
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
+import { isElementVisible } from '@imp/core/focus';
 import { MISSING_VALUE, formatNumber, formatPercent, formatRate, formatSI } from '@imp/core/format';
 import { resolveViewportTier } from '@imp/core/layout';
+import type { WidgetFactory, WidgetManifest } from '@imp/core/widgets';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import '@imp/components/drawer';
@@ -35,6 +38,95 @@ import { buildQuotaPlotSpec } from './quota_query';
 import type { QuotaNavigateDetail, QuotaRefreshDetail } from './quota_pill';
 
 export const IMP_MODELS_QUOTA_DRAWER_TAG = 'imp-models-quota-drawer' as const;
+export const MODELS_QUOTA_DETAIL_ID = 'models.quota_detail' as const;
+export type QuotaDetailLayoutMode = 'split' | 'drawer' | 'stack';
+
+/** Resolves the Quota detail responsive band matching Workbench's 768/1120 px split breakpoints. */
+export function resolveQuotaDetailLayout(viewportWidth: number): QuotaDetailLayoutMode {
+  if (viewportWidth < 768) return 'stack';
+  if (viewportWidth < 1120) return 'drawer';
+  return 'split';
+}
+
+export const MODELS_QUOTA_DETAIL_MANIFEST: WidgetManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: MODELS_QUOTA_DETAIL_ID,
+  title: 'Quota detail',
+  description: 'Collapsible quota pool and member-model detail side pane docked beside the Quota view.',
+  icon: 'gauge',
+  mode: 'module',
+  entry: 'ui/dist/quota_drawer.js',
+  slot: 'main',
+  order: 21,
+  capabilities: Object.freeze({
+    capabilities: Object.freeze<readonly Capability[]>([
+      'ui.read',
+      'ui.navigate',
+      'state.read:models',
+      'state.read:quota_profiles',
+      'state.read:quota_snapshots',
+      'state.read:usage_events',
+      'plugin.action:models',
+    ]),
+    reads: Object.freeze(['models', 'quota_profiles', 'quota_snapshots', 'usage_events']),
+  }),
+});
+
+export interface QuotaDetailSource {
+  onHostChange(host: HTMLElement | null): void;
+  release(host: HTMLElement | null): void;
+}
+
+export interface QuotaDetailDock {
+  host(): HTMLElement | null;
+  attachHost(host: HTMLElement, sig: AbortSignal): void;
+  attachSource(source: QuotaDetailSource, sig: AbortSignal): void;
+}
+
+const quotaDocks = new WeakMap<object, QuotaDetailDock>();
+
+/** Returns the shell-scoped (or document-scoped) dock linking `models.quota` to `models.quota_detail`. */
+export function acquireQuotaDetailDock(el: HTMLElement): QuotaDetailDock {
+  const scope: object = el.closest('[data-widget="workbench.shell"]') ?? el.ownerDocument;
+  let dock = quotaDocks.get(scope);
+  if (!dock) {
+    let curHost: HTMLElement | null = null;
+    let source: QuotaDetailSource | null = null;
+    dock = {
+      host: () => curHost,
+      attachHost(next, sig) {
+        if (sig.aborted) return;
+        if (curHost && curHost !== next) source?.release(curHost);
+        curHost = next;
+        source?.onHostChange(next);
+        sig.addEventListener('abort', () => {
+          if (curHost !== next) return;
+          source?.release(next);
+          curHost = null;
+          source?.onHostChange(null);
+        }, { once: true });
+      },
+      attachSource(next, sig) {
+        if (sig.aborted) return;
+        source = next;
+        if (curHost) next.onHostChange(curHost);
+        sig.addEventListener('abort', () => {
+          if (source !== next) return;
+          next.release(curHost);
+          source = null;
+        }, { once: true });
+      },
+    };
+    quotaDocks.set(scope, dock);
+  }
+  return dock;
+}
+
+/** Hosts `models.quota`'s docked `<imp-models-quota-drawer>` inside Workbench's `.imp-wb-page-split` detail pane. */
+export const mountModelsQuotaDetail: WidgetFactory = (root, ctx) => {
+  root.replaceChildren();
+  acquireQuotaDetailDock(root).attachHost(root, ctx.signal);
+};
 
 export interface ModelSetDefaultDetail {
   readonly modelId: string;
@@ -185,8 +277,25 @@ export class ImpModelsQuotaDrawer extends ImpElement {
   #bucketKey: string | null = null;
   #focusModelId: string | null = null;
   #opener: HTMLElement | null = null;
+  #ownerView: HTMLElement | null = null;
   #seriesDim: SlotMetricKey = 'input_tps';
   #metricWindow: QuotaWindowId | null = null;
+
+  setOwnerView(view: HTMLElement | null): void {
+    this.#ownerView = view;
+  }
+
+  connectedMoveCallback(): void {
+    this.#syncMobileDocked();
+  }
+
+  syncDocked(): void {
+    const wasDocked = this.dataset['paneDocked'] === 'true';
+    this.#syncMobileDocked();
+    if (!wasDocked && this.dataset['paneDocked'] === 'true' && this.open && this.#focusModelId) {
+      this.#scrollToModel(this.#focusModelId);
+    }
+  }
 
   get open(): boolean {
     return Boolean(this.#drawer?.open);
@@ -229,6 +338,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     if (b?.dominantDim) this.#seriesDim = b.dominantDim;
     if (this.isConnected) {
       this.#syncMobileDocked();
+      if (switchingTarget && this.#drawer) this.#drawer.scrollTop = 0;
       this.#render();
       this.#drawer?.show();
       if (focusModelId) this.#scrollToModel(focusModelId);
@@ -238,9 +348,19 @@ export class ImpModelsQuotaDrawer extends ImpElement {
 
   #syncMobileDocked(): void {
     const win = this.ownerDocument.defaultView;
-    const inShell = Boolean(this.closest('[data-widget="workbench.shell"]'));
-    const docked = inShell && resolveViewportTier(win?.innerWidth ?? 1280) === 'mobile';
-    this.dataset['mobileDocked'] = docked ? 'true' : 'false';
+    const width = win?.innerWidth ?? 1280;
+    const shell = this.closest('[data-widget="workbench.shell"]');
+    const inShell = Boolean(shell);
+    const slotSel = `[data-widget-slot="${MODELS_QUOTA_DETAIL_ID}"]`;
+    const paneDocked = Boolean(this.closest(slotSel));
+    const hasSlot = paneDocked || Boolean(shell?.querySelector(slotSel));
+    const mobileDocked = inShell && resolveViewportTier(width) === 'mobile';
+    const docked = mobileDocked || hasSlot;
+    this.dataset['mobileDocked'] = mobileDocked ? 'true' : 'false';
+    this.dataset['paneDocked'] = paneDocked ? 'true' : 'false';
+    this.dataset['layout'] = resolveQuotaDetailLayout(width);
+    if (hasSlot && !paneDocked) this.dataset['dockPending'] = 'true';
+    else delete this.dataset['dockPending'];
     if (this.#drawer) {
       const nextPin = docked ? 'docked' : 'none';
       if (this.#drawer.pin !== nextPin) {
@@ -251,7 +371,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
 
   updateSnapshot(snapshot: QuotaSnapshot): void {
     this.#snapshot = snapshot;
-    if (this.isConnected && this.open) this.#render();
+    if (this.isConnected && (this.open || (this.#bucketKey !== null && !this.currentBucket))) this.#render();
     this.bumpEpoch();
   }
 
@@ -277,18 +397,34 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     this.#drawer!.addEventListener(
       'imp-close',
       (ev) => {
+        if (ev.target !== this.#drawer) return;
         const prev = this.#opener;
+        const bk = this.#bucketKey;
+        const mid = this.#focusModelId;
         this.#opener = null;
-        if (prev?.isConnected) {
-          prev.focus({ preventScroll: true });
-        } else if (this.#bucketKey) {
-          const parent = this.parentElement;
-          const bSel = `[data-part="inspect-btn"][data-bucket-key="${CSS.escape(this.#bucketKey)}"]`;
-          const fallback =
-            (this.#focusModelId
-              ? parent?.querySelector<HTMLElement>(`${bSel}[data-model-id="${CSS.escape(this.#focusModelId)}"]`)
-              : null) ?? parent?.querySelector<HTMLElement>(`${bSel}:not([data-model-id])`) ?? parent?.querySelector<HTMLElement>(bSel);
-          fallback?.focus({ preventScroll: true });
+        const restore = (): boolean => {
+          if (!this.isConnected || this.open) return true;
+          const scope = this.#ownerView ?? this.parentElement;
+          let target: HTMLElement | null = prev?.isConnected ? prev : null;
+          if (!target && bk && scope) {
+            const escBk = CSS.escape(bk);
+            const bSel = `[data-part="inspect-btn"][data-bucket-key="${escBk}"]`;
+            target =
+              (mid ? scope.querySelector<HTMLElement>(`${bSel}[data-model-id="${CSS.escape(mid)}"]`) : null)
+              ?? scope.querySelector<HTMLElement>(`${bSel}:not([data-model-id])`)
+              ?? scope.querySelector<HTMLElement>(bSel)
+              ?? scope.querySelector<HTMLElement>(`[data-part="slot-card"][data-bucket-key="${escBk}"] [data-part="slot-title-btn"]`);
+          }
+          if (!target || !isElementVisible(target)) return false;
+          target.focus({ preventScroll: true });
+          return this.ownerDocument.activeElement === target;
+        };
+        if (!restore()) {
+          queueMicrotask(() => {
+            if (!restore()) {
+              this.ownerDocument.defaultView?.requestAnimationFrame?.(() => { restore(); });
+            }
+          });
         }
         this.emit('imp-quota-drawer-close', {
           bucketKey: this.#bucketKey,

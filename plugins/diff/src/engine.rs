@@ -51,7 +51,7 @@ use impromptu_core::redact::redact_secrets;
 use impromptu_store::{
     normalize_tag, Caller, CommitError, CommitOp, Handle, Node, NodeQuery, OpCompletion,
     OpReserveResult, OpStatusKind, Precondition, Store, StoreFileAction, StoreFileResult,
-    OMITTED_ACTOR,
+    StoreRead, StoreReadResult, MAX_SNAPSHOT_READS, OMITTED_ACTOR,
 };
 use impromptu_turn::Model;
 use serde_json::{json, Value};
@@ -697,8 +697,14 @@ impl DiffEngine {
         }
 
         let cached_files = clean_diffs.len();
-        let node_id =
-            self.persist_snapshot(caller, snap.clone(), clean_diffs, &clean_aliases)?;
+        let node_id = if snap.interdiff.is_some() {
+            // Interdiffs are ephemeral revision-pair views: cache in memory for
+            // `diff/tour` and `diff/review` without overwriting the latest `dsnap:`.
+            lock_or_recover(&self.cache).insert(snap.clone(), clean_diffs, false);
+            snapshot_node_id(&snap.change_key)
+        } else {
+            self.persist_snapshot(caller, snap.clone(), clean_diffs, &clean_aliases)?
+        };
         Ok(DiffIngestSnapshotResp {
             node_id,
             change_key: snap.change_key.clone(),
@@ -989,17 +995,17 @@ impl DiffEngine {
 
     fn resolve_change_key(&self, cref: &ChangeRef) -> Result<String, DiffError> {
         let default_key = cref.change_key();
-        if self
-            .store
-            .node_get(&snapshot_node_id(&default_key))
-            .map_err(DiffError::Internal)?
-            .is_some_and(|n| !n.deleted)
+        if lock_or_recover(&self.cache).latest.contains_key(&default_key)
+            || self
+                .store
+                .node_get(&snapshot_node_id(&default_key))
+                .map_err(DiffError::Internal)?
+                .is_some_and(|n| !n.deleted)
             || self
                 .store
                 .node_get(&review_node_id(&default_key))
                 .map_err(DiffError::Internal)?
                 .is_some_and(|n| !n.deleted)
-            || lock_or_recover(&self.cache).latest.contains_key(&default_key)
         {
             return Ok(default_key);
         }
@@ -1041,8 +1047,26 @@ impl DiffEngine {
         repo_root: Option<&str>,
     ) -> Result<(ChangeSnapshot, BTreeMap<String, FileDiff>), DiffError> {
         let ck = self.resolve_change_key(cref)?;
-        if let Some(found) = self.lookup_cached_or_stored(&ck, snapshot_hash, None)? {
-            return Ok(found);
+        if let Some((snap, diffs)) = self.lookup_cached_or_stored(&ck, snapshot_hash, None)? {
+            let needs_patch_reparse = cref.scheme == ChangeScheme::Patch
+                && diffs.is_empty()
+                && snap.files.iter().any(|f| !f.is_file_only && !f.hunk_ids.is_empty());
+            if needs_patch_reparse {
+                if let Ok((bytes, _)) = load_patch_bytes_from_store(&self.store, &cref.locator) {
+                    let parsed =
+                        parse_patch_change(cref, &bytes, Some(&snap.title), self.parse_limits)
+                            .map_err(DiffError::Invalid)?;
+                    if parsed.snapshot.rev.snapshot_hash == snap.rev.snapshot_hash {
+                        lock_or_recover(&self.cache).insert(
+                            snap.clone(),
+                            parsed.file_diffs.clone(),
+                            false,
+                        );
+                        return Ok((snap, parsed.file_diffs));
+                    }
+                }
+            }
+            return Ok((snap, diffs));
         }
         match cref.scheme {
             ChangeScheme::Patch => {
@@ -1143,6 +1167,10 @@ impl DiffEngine {
         else {
             return Ok(None);
         };
+        self.decode_stored_snapshot(&node)
+    }
+
+    fn decode_stored_snapshot(&self, node: &Node) -> Result<Option<SnapshotWithDiffs>, DiffError> {
         let snap: ChangeSnapshot = match node.body.get("snapshot") {
             Some(v) if !v.is_null() => serde_json::from_value(v.clone())
                 .map_err(|e| DiffError::Internal(format!("decode diff_snapshot: {e}")))?,
@@ -1236,11 +1264,18 @@ impl DiffEngine {
             )
         } else if (snap_bytes.len() as u64) <= MAX_INLINE_BLOB_BYTES {
             let sha = sha256_hex(&snap_bytes);
-            if self
-                .write_blob_if_absent(caller, &sha, &snap_bytes, "application/json", "snapshot.json")
-                .is_ok()
+            let blob_ref = format!("{ID_PREFIX_BLOB}{sha}");
+            let already = existing
+                .as_ref()
+                .and_then(|n| n.body.get("snapshot_blob"))
+                .and_then(Value::as_str)
+                == Some(blob_ref.as_str());
+            if already
+                || self
+                    .write_blob_if_absent(caller, &sha, &snap_bytes, "application/json", "snapshot.json")
+                    .is_ok()
             {
-                (None, Some(format!("{ID_PREFIX_BLOB}{sha}")))
+                (None, Some(blob_ref))
             } else {
                 (None, None)
             }
@@ -1315,6 +1350,12 @@ impl DiffEngine {
         if let Some(b) = diffs_blob {
             body_map.insert("file_diffs_blob".into(), json!(b));
         }
+        if existing
+            .as_ref()
+            .is_some_and(|n| review::snapshot_node_unchanged(n, &tags, &body_map))
+        {
+            return Ok(node_id);
+        }
         body_map.insert("updated_at_ms".into(), json!(now_ms));
 
         let pre = match existing {
@@ -1323,12 +1364,27 @@ impl DiffEngine {
         };
         let op = CommitOp::PutNode {
             id: Some(node_id.clone()),
-            tags,
+            tags: tags.clone(),
             owner: OMITTED_ACTOR.into(),
-            body: Value::Object(body_map),
+            body: Value::Object(body_map.clone()),
         };
-        commit_diff_checked(&self.store, caller, &pre, &[op])?;
-        Ok(node_id)
+        match commit_diff_checked(&self.store, caller, &pre, &[op]) {
+            Ok(_) => Ok(node_id),
+            Err(err) => {
+                let derr = DiffError::from(err);
+                if matches!(derr, DiffError::Conflict(_))
+                    && self
+                        .store
+                        .node_get(&node_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| !n.deleted && review::snapshot_node_unchanged(&n, &tags, &body_map))
+                {
+                    return Ok(node_id);
+                }
+                Err(derr)
+            }
+        }
     }
 
     fn persist_tour(
@@ -1415,6 +1471,28 @@ impl DiffEngine {
             })
             .map_err(DiffError::Internal)?;
 
+        if let Some(tour) = self.select_cached_tour(&nodes, snapshot_hash, base_snapshot_hash) {
+            return Ok(Some(tour));
+        }
+
+        // Direct ID lookup fallback for deterministic generator.
+        let det_id = tour_node_id(
+            change_key,
+            snapshot_hash,
+            base_snapshot_hash,
+            DIFF_SCHEMA_VERSION,
+            GENERATOR_DETERMINISTIC,
+        );
+        let det = self.store.node_get(&det_id).map_err(DiffError::Internal)?;
+        Ok(det.as_ref().and_then(|n| review::decode_det_tour(n, snapshot_hash, base_snapshot_hash)))
+    }
+
+    fn select_cached_tour(
+        &self,
+        nodes: &[Node],
+        snapshot_hash: &str,
+        base_snapshot_hash: Option<&str>,
+    ) -> Option<ChangeTour> {
         let mut best: Option<(u8, i64, ChangeTour)> = None;
         for n in nodes {
             if n.deleted {
@@ -1461,33 +1539,7 @@ impl DiffEngine {
                 best = Some((rank, ts, tour));
             }
         }
-        if let Some((_, _, tour)) = best {
-            return Ok(Some(tour));
-        }
-
-        // Direct ID lookup fallback for deterministic generator.
-        let det_id = tour_node_id(
-            change_key,
-            snapshot_hash,
-            base_snapshot_hash,
-            DIFF_SCHEMA_VERSION,
-            GENERATOR_DETERMINISTIC,
-        );
-        if let Some(n) =
-            self.store.node_get(&det_id).map_err(DiffError::Internal)?.filter(|n| !n.deleted)
-        {
-            if let Some(v) = n.body.get("tour") {
-                if let Ok(t) = serde_json::from_value::<ChangeTour>(v.clone()) {
-                    if t.snapshot_hash == snapshot_hash
-                        && t.base_snapshot_hash.as_deref() == base_snapshot_hash
-                        && t.coverage.verified
-                    {
-                        return Ok(Some(t));
-                    }
-                }
-            }
-        }
-        Ok(None)
+        best.map(|(_, _, tour)| tour)
     }
 
     fn load_progress(
@@ -1619,6 +1671,24 @@ impl DiffEngine {
     }
 
     fn node_to_comment_view(&self, node: &Node) -> Result<DiffCommentView, DiffError> {
+        let parent_id = node.body.get("parent_id").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            has_tag(&node.tags, TAG_DIFF_REPLY).then(|| {
+                self.store
+                    .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_REPLIES_TO))
+                    .ok()?
+                    .into_iter()
+                    .find_map(|e| e.dst.strip_prefix("node:").map(str::to_string))
+            })?
+        });
+        let linked_task_ids = self.linked_task_ids(&node.id)?;
+        Self::node_to_comment_view_with(node, parent_id, linked_task_ids)
+    }
+
+    fn node_to_comment_view_with(
+        node: &Node,
+        parent_id: Option<String>,
+        linked_task_ids: Vec<String>,
+    ) -> Result<DiffCommentView, DiffError> {
         let change_key = node
             .body
             .get("change_key")
@@ -1672,22 +1742,6 @@ impl DiffEngine {
             .filter(|v| !v.is_null())
             .and_then(|v| serde_json::from_value(v.clone()).ok());
         let is_reply = has_tag(&node.tags, TAG_DIFF_REPLY);
-        let parent_id = node
-            .body
-            .get("parent_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                if !is_reply {
-                    return None;
-                }
-                self.store
-                    .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_REPLIES_TO))
-                    .ok()?
-                    .into_iter()
-                    .find_map(|e| e.dst.strip_prefix("node:").map(str::to_string))
-            });
-        let linked_task_ids = self.linked_task_ids(&node.id)?;
 
         Ok(DiffCommentView {
             id: node.id.clone(),

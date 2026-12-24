@@ -1,4 +1,4 @@
-import { type ImpClient, getDefaultImpClient } from '@imp/core/client';
+import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import { type CommandSpec, type Dispatcher } from '@imp/core/dispatch';
 import { attachPress } from '@imp/core/press';
 import { type ReadonlySignal, effect } from '@imp/core/reactive';

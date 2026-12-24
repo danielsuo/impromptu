@@ -977,6 +977,9 @@ fn summarize_inbox_node_full(
 
 pub(crate) async fn handle_get_inbox(
     State(s): State<AppState>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&q, None)?;
@@ -1001,7 +1004,7 @@ pub(crate) async fn handle_get_inbox(
         .unwrap_or(100)
         .clamp(1, MAX_INBOX_LIST_LIMIT);
 
-    run_json_for_store(&s, sid.as_deref(), move |_, target| {
+    crate::server::run_conditional_json_for_store(&s, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |_, target| {
         let mut nodes = target
             .store
             .node_query(NodeQuery {
@@ -1368,27 +1371,26 @@ pub(crate) fn resolve_inbox_task_review(
     )
     .map_err(map_task_review_err)?;
     let mut updated = outcome.node;
-    // When a human verdict exits `in_review` (approved quorum or changes requested), clear any
-    // group `role:human` review wait and its paired `AwaitsEdge` + `attention:review` tag.
-    if !effective_task_status(&updated).eq_ignore_ascii_case("in_review") {
-        if let Ok(role_human) = impromptu_swarm::WaitTarget::parse("role:human") {
-            if updated.has_tag(&role_human.to_tag()) {
-                let _ = set_waiting_on_typed(
-                    store,
-                    caller,
-                    SetWaitingOnReq {
-                        node_id: updated.id.clone(),
-                        remove: vec!["role:human".into()],
-                        reason: Some(impromptu_swarm::WAIT_REASON_REVIEWED.into()),
-                        expected_version: Some(updated.version),
-                        ..Default::default()
-                    },
-                );
-                if let Ok(Some(fresh)) = store.node_get(&updated.id) {
-                    updated = fresh;
-                }
-            }
-        }
+    // Clear the responding human's direct wait (and `role:human` once exiting `in_review`)
+    // when `Swarm` after-commit hooks are not attached (no-op once already reconciled).
+    let exited = !effective_task_status(&updated).eq_ignore_ascii_case("in_review");
+    let remove: Vec<String> = [Some(outcome.edge.src.as_str()), exited.then_some("role:human")]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| impromptu_swarm::WaitTarget::parse(raw).ok())
+        .filter(|wt| updated.has_tag(&wt.to_tag()))
+        .map(|wt| wt.as_target_string())
+        .collect();
+    if !remove.is_empty() {
+        let req = SetWaitingOnReq {
+            node_id: updated.id.clone(),
+            remove,
+            reason: Some(impromptu_swarm::WAIT_REASON_REVIEWED.into()),
+            expected_version: Some(updated.version),
+            ..Default::default()
+        };
+        let _ = set_waiting_on_typed(store, caller, req);
+        updated = store.node_get(&updated.id).ok().flatten().unwrap_or(updated);
     }
     Ok(updated)
 }

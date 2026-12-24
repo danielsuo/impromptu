@@ -1,13 +1,11 @@
-//! Consolidated OSS model providers (`models` + `gemini`), normalized Store catalog ORM
-//! (`models`, `catalog`), branch-local cache-sticky virtual-model router (`router`,
+//! L1 models substrate: pure catalog/quota/usage wire contracts (`wire`), normalized Store
+//! catalog ORM (`models`, `catalog`), branch-local cache-sticky virtual-model router (`router`,
 //! `virtual_model`), in-turn tool-less `advisor` consultation tool (`advisor`), decoupled
 //! `QuotaGuard` policy (`policy`), and OOP `impromptu-models` server (`oop_bin`).
 
 pub mod advisor;
 pub mod auto_mode_judge;
 pub mod catalog;
-pub mod catalog_rpc;
-pub mod gemini;
 pub mod models;
 pub mod oop_bin;
 pub mod plugin_model;
@@ -15,18 +13,11 @@ pub mod policy;
 mod quota_io;
 pub mod router;
 pub mod virtual_model;
+pub mod wire;
 
-pub use catalog_rpc::{CatalogDelta, CatalogHealthEvent, CatalogModelEntry};
+pub use wire::{CatalogDelta, CatalogHealthEvent, CatalogModelEntry, CATALOG_DELTA_EVENT};
 pub use plugin_model::{
     exec_model_for, exec_models, reload_model_for, OopModelRouter, PluginModel,
-};
-
-pub use gemini::{
-    discover_gemini_models, gemini_config_schema, gemini_discover_tool_decl, gemini_model_decl,
-    load_gemini_config_from_path, load_gemini_config_from_root, validate_gemini_config,
-    DiscoveredGeminiModel, Gemini, GeminiConfig, GeminiDiscoverArgs, GeminiDiscoveryReport,
-    GeminiError, GeminiGroupConfig, GeminiModel, GeminiModelPricing, GeminiQuotaHint,
-    GeminiRetryConfig, GeminiRuntime, GeminiUsage, GeminiUsageEvent, GEMINI_NAME,
 };
 
 pub use advisor::{
@@ -84,12 +75,9 @@ pub use models::{
     CatalogSourceLink, EffectiveModelHealth, Model, ModelContextTier, ModelEndpoint, ModelMeta,
     ModelProbe, RegisteredModelOption, MODEL_OBJECT_KIND,
 };
-pub use oop_bin::{
-    build_models_plugin, build_models_plugin_with_gemini, run_models_plugin_io,
-    run_models_plugin_io_with_gemini, run_models_plugin_stdio,
-};
+pub use oop_bin::{build_models_plugin, run_models_plugin_io, run_models_plugin_stdio};
 pub use quota_io::telemetry_store;
-pub use impromptu_turn::{
+pub use wire::{
     canonical_quota_bucket_key, snapshots_from_profile, CapabilityValue, DerivationKind,
     GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, OverflowPolicy, PoolHealthSignals,
     QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot, QuotaWindow, RateAxisLimit,

@@ -4,8 +4,9 @@
 use impromptu_store::{open_store_path, store_table, Caller, TableQuery};
 use impromptu_telemetry::{
     ensure_usage_events_tables, ingest_usage, migrate_legacy_usage_to_events, prune_usage_events,
-    query_usage_events_filtered, CallOutcome, ContextTier, ModelTargetRef, ObservationProvenance,
-    SourceKind, TokenUsage, UsageEvent, UsageEventQuery, UsageEventRecord,
+    query_live_turn_dedup_keys, query_usage_events_filtered, scan_usage_events_filtered,
+    CallOutcome, ContextTier, ModelTargetRef, ObservationProvenance, SourceKind, TokenUsage,
+    UsageEvent, UsageEventQuery, UsageEventRecord, MAX_USAGE_QUERY_LIMIT,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -621,3 +622,402 @@ fn scan_telemetry_incremental_skips_errored_step_done_and_gates_dedup_key() {
     assert_eq!(samples[1].sample.requests, 1);
     assert_eq!(samples[1].dedup_key.as_deref(), Some("turn:tr-1:1:1"));
 }
+
+#[test]
+fn usage_events_query_limit_keeps_most_recent_rows_in_ascending_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_store = open_store_path(dir.path().join("recent_limit.db")).unwrap();
+    for store in [impromptu_store::in_memory_store(), sqlite_store] {
+        let caller = Caller::new("recent-limit-test");
+        let base_ts = 1_800_000_000_000i64;
+        let rows: Vec<UsageEvent> = (0..12)
+            .map(|i| {
+                mk_ev(
+                    &format!("ev:{i:02}"),
+                    base_ts + (i / 3) * 1_000,
+                    "w1",
+                    ("cloud_a", "cloud_a:prod", "cloud_a:prod:b", "m"),
+                    (10 + i as u64, 1),
+                )
+            })
+            .collect();
+        assert_eq!(ingest_usage(&store, &caller, &rows).unwrap().inserted, 12);
+
+        let tail = query_usage_events_filtered(
+            &store,
+            &UsageEventQuery {
+                since_ms: base_ts,
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids: Vec<&str> = tail.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, vec!["ev:07", "ev:08", "ev:09", "ev:10", "ev:11"]);
+
+        // Inverted window returns empty without error.
+        let empty = query_usage_events_filtered(
+            &store,
+            &UsageEventQuery {
+                since_ms: base_ts + 5_000,
+                until_ms: Some(base_ts + 1_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+    }
+}
+
+#[test]
+fn usage_events_desc_keyset_handles_over_5000_ties_at_ts_zero_and_dedup_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_store = open_store_path(dir.path().join("ties_zero.db")).unwrap();
+
+    // Empty / blank candidate list performs zero Store calls and never creates `telemetry.db`.
+    assert!(query_live_turn_dedup_keys(&sqlite_store, ["", "   "]).unwrap().is_empty());
+    assert!(!dir.path().join("telemetry.db").exists());
+
+    for store in [impromptu_store::in_memory_store(), sqlite_store] {
+        let caller = Caller::new("ties-zero-test");
+        let total = 5_025usize;
+        let rows: Vec<UsageEvent> = (0..total)
+            .map(|i| {
+                let mut ev = mk_ev(
+                    &format!("z:{i:05}"),
+                    0,
+                    "w1",
+                    ("cloud_a", "cloud_a:prod", "cloud_a:prod:b", "m"),
+                    (10, 1),
+                );
+                if i < 450 {
+                    ev.dedup_key = Some(format!("dk:{i:04}"));
+                    if i % 2 == 1 {
+                        ev.provenance.source_kind = SourceKind::HarnessTranscript;
+                        ev.provenance.precedence =
+                            SourceKind::HarnessTranscript.default_precedence();
+                    }
+                }
+                ev
+            })
+            .collect();
+        assert_eq!(ingest_usage(&store, &caller, &rows).unwrap().inserted, total);
+
+        // Full read of > 5,000 ties at `ts_ms == 0` terminates without looping or duplicating.
+        let all = query_usage_events_filtered(&store, &UsageEventQuery::default()).unwrap();
+        assert_eq!(all.len(), total);
+        for (i, ev) in all.iter().enumerate() {
+            assert_eq!(ev.event_id, format!("z:{i:05}"));
+        }
+
+        // `limit` > 5,000 and `limit` < 5,000 both keep the exact newest suffix in ASC order.
+        for k in [7usize, 5_010usize] {
+            let got = query_usage_events_filtered(
+                &store,
+                &UsageEventQuery {
+                    limit: Some(k),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(got.len(), k);
+            assert_eq!(got.first().unwrap().event_id, format!("z:{:05}", total - k));
+            assert_eq!(got.last().unwrap().event_id, format!("z:{:05}", total - 1));
+        }
+
+        // Indexed `query_live_turn_dedup_keys` spans > 400 candidates and ignores non-LiveTurn.
+        let mut cands: Vec<String> = (0..500).map(|i| format!("dk:{i:04}")).collect();
+        cands.push("  dk:0000 ".into());
+        cands.push("".into());
+        let matched = query_live_turn_dedup_keys(&store, &cands).unwrap();
+        assert_eq!(matched.len(), 225);
+        assert!(matched.contains("dk:0000"));
+        assert!(matched.contains("dk:0448"));
+        assert!(!matched.contains("dk:0001"));
+        assert!(!matched.contains("dk:0450"));
+    }
+}
+
+#[test]
+fn usage_events_past_max_limit_keeps_newest_tail_and_scan_is_uncapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store_path(dir.path().join("past_max.db")).unwrap();
+    let caller = Caller::new("past-max-test");
+    ensure_usage_events_tables(&store).unwrap();
+
+    let base_ts = 1_800_000_000_000i64;
+    let bulk = MAX_USAGE_QUERY_LIMIT + 5;
+    let conn = Connection::open(dir.path().join("telemetry.db")).unwrap();
+    conn.execute_batch("PRAGMA synchronous=OFF;").unwrap();
+    conn.execute(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < ?1)
+         INSERT INTO usage_events (
+           event_id, dedup_key, ts_ms, source_kind, source_id, precedence, host, agent_id,
+           provider, endpoint, bucket_key, model, context_tier, http_attempts, completed_turns,
+           errors_429, errors_other, requests_429_tracked, payload, version, updated_at
+         )
+         SELECT 'b:'||x, NULL, ?2 + x, 'legacy_backfill', 'harness', 0, 'local', 'w0',
+           'p', 'ep', 'bk', 'old-m', 'unknown', 1, 1, 0, 0, 0,
+           '{\"event_id\":\"b:'||x||'\",\"ts_ms\":'||(?2 + x)||'}', 1, ?2
+         FROM cnt",
+        rusqlite::params![bulk as i64, base_ts],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut newest = mk_ev(
+        "live:newest",
+        base_ts + (bulk as i64) + 1_000,
+        "w-new",
+        ("cloud_a", "cloud_a:prod", "cloud_a:prod:b", "new-m"),
+        (500, 50),
+    );
+    newest.dedup_key = Some("dk:newest".into());
+    assert_eq!(ingest_usage(&store, &caller, &[newest]).unwrap().inserted, 1);
+
+    let total = bulk + 1;
+    let found = query_live_turn_dedup_keys(&store, ["dk:newest", "dk:missing"]).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found.contains("dk:newest"));
+
+    // Multi-page DESC query on the real 250k+ SQLite DB keeps the newest 5,010 rows in ASC order.
+    let sql_tail = query_usage_events_filtered(
+        &store,
+        &UsageEventQuery {
+            limit: Some(5_010),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sql_tail.len(), 5_010);
+    assert_eq!(sql_tail.first().unwrap().event_id, format!("b:{}", bulk - 5_008));
+    assert_eq!(sql_tail.last().unwrap().event_id, "live:newest");
+    assert!(
+        sql_tail
+            .windows(2)
+            .all(|w| (w[0].ts_ms, &w[0].event_id) < (w[1].ts_ms, &w[1].event_id))
+    );
+
+    // Exercise the exact `MAX_USAGE_QUERY_LIMIT` boundary, uncapped `scan_usage_events_filtered`,
+    // and `query_usage_summary` `partial_data` warning in-process (avoiding 500k-row OOP JSON-RPC
+    // round-trips in unoptimized debug/fastbuild runs).
+    use impromptu_store::{
+        CommitError, CommitOp, CommitResult, FilterOp, Handle, MemoryBackend, Precondition,
+        RowData, SqlVal, Store, StoreBackend, StoreRead, StoreReadResult, StoreRecord,
+        StoreSubscription, TableSchema, TableSpec,
+    };
+    use impromptu_telemetry::{query_usage_summary, ModelMetaLookup, UsageQuery};
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
+    struct RangeUsageBackend {
+        inner: MemoryBackend,
+        base_ts: i64,
+        total: i64,
+        template: BTreeMap<String, SqlVal>,
+        newest_cols: BTreeMap<String, SqlVal>,
+    }
+
+    impl RangeUsageBackend {
+        fn row_at(&self, idx: i64) -> RowData {
+            if idx == self.total {
+                return RowData {
+                    columns: self.newest_cols.clone(),
+                    version: Some(1),
+                    updated_at: Some(self.base_ts + idx),
+                };
+            }
+            let ts = self.base_ts + idx;
+            let id = format!("b:{idx}");
+            let mut columns = self.template.clone();
+            columns.insert("event_id".into(), SqlVal::Text(id.clone()));
+            columns.insert("ts_ms".into(), SqlVal::Int(ts));
+            columns.insert(
+                "payload".into(),
+                SqlVal::Json(serde_json::json!({ "event_id": id, "ts_ms": ts })),
+            );
+            RowData {
+                columns,
+                version: Some(1),
+                updated_at: Some(ts),
+            }
+        }
+
+        fn query_events(&self, q: &TableQuery) -> Vec<RowData> {
+            let mut lo = 1i64;
+            let mut hi = self.total;
+            let mut id_gt: Option<&str> = None;
+            let mut id_lt: Option<&str> = None;
+            for f in &q.filters {
+                match (f.column.as_str(), &f.op) {
+                    ("ts_ms", FilterOp::Gte(SqlVal::Int(v))) => lo = lo.max(v - self.base_ts),
+                    ("ts_ms", FilterOp::Gt(SqlVal::Int(v))) => lo = lo.max(v - self.base_ts + 1),
+                    ("ts_ms", FilterOp::Lte(SqlVal::Int(v))) => hi = hi.min(v - self.base_ts),
+                    ("ts_ms", FilterOp::Lt(SqlVal::Int(v))) => hi = hi.min(v - self.base_ts - 1),
+                    ("ts_ms", FilterOp::Eq(SqlVal::Int(v))) => {
+                        let i = v - self.base_ts;
+                        lo = lo.max(i);
+                        hi = hi.min(i);
+                    }
+                    ("event_id", FilterOp::Gt(SqlVal::Text(s))) => id_gt = Some(s.as_str()),
+                    ("event_id", FilterOp::Lt(SqlVal::Text(s))) => id_lt = Some(s.as_str()),
+                    other => panic!("unexpected filter in RangeUsageBackend: {other:?}"),
+                }
+            }
+            if lo > hi {
+                return Vec::new();
+            }
+            let limit = q.limit.unwrap_or(5_000).min(5_000);
+            let desc = q.order_by.first().is_some_and(|o| o.desc);
+            let mut out = Vec::with_capacity(limit.min((hi - lo + 1) as usize));
+            let mut push_idx = |idx: i64| -> bool {
+                if out.len() >= limit {
+                    return false;
+                }
+                let id = if idx == self.total {
+                    "live:newest".to_string()
+                } else {
+                    format!("b:{idx}")
+                };
+                if id_gt.is_some_and(|b| id.as_str() <= b)
+                    || id_lt.is_some_and(|b| id.as_str() >= b)
+                {
+                    return true;
+                }
+                out.push(self.row_at(idx));
+                out.len() < limit
+            };
+            if desc {
+                for idx in (lo..=hi).rev() {
+                    if !push_idx(idx) {
+                        break;
+                    }
+                }
+            } else {
+                for idx in lo..=hi {
+                    if !push_idx(idx) {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    impl StoreBackend for RangeUsageBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            match &req {
+                StoreRead::TableQuery { table, query } if table == "usage_events" => {
+                    Ok(StoreReadResult::TableRows(self.query_events(query)))
+                }
+                _ => self.inner.read(req),
+            }
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    let template_ev = UsageEvent {
+        event_id: "b:0".into(),
+        ts_ms: base_ts,
+        ..Default::default()
+    };
+    let mut newest_ev = mk_ev(
+        "live:newest",
+        base_ts + total as i64,
+        "w-new",
+        ("cloud_a", "cloud_a:prod", "cloud_a:prod:b", "new-m"),
+        (500, 50),
+    );
+    newest_ev.provenance.task_id = Some("t-newest".into());
+    let range_store = Store::from_backend(Arc::new(RangeUsageBackend {
+        inner: MemoryBackend::new(),
+        base_ts,
+        total: total as i64,
+        template: UsageEventRecord::from_event(&template_ev).unwrap().to_columns().unwrap(),
+        newest_cols: UsageEventRecord::from_event(&newest_ev).unwrap().to_columns().unwrap(),
+    }));
+
+    // Bounded query drops the oldest 6 rows (b:1..=b:6) and keeps `live:newest` in ASC order.
+    let capped = query_usage_events_filtered(&range_store, &UsageEventQuery::default()).unwrap();
+    assert_eq!(capped.len(), MAX_USAGE_QUERY_LIMIT);
+    assert_eq!(capped.first().unwrap().event_id, "b:7");
+    assert_eq!(capped.last().unwrap().event_id, "live:newest");
+    assert!(capped.windows(2).all(|w| (w[0].ts_ms, &w[0].event_id) < (w[1].ts_ms, &w[1].event_id)));
+
+    // Uncapped scan yields every single row from `b:1` through `live:newest`.
+    let mut count = 0usize;
+    let mut first_id = None;
+    let mut last_id = None;
+    scan_usage_events_filtered(&range_store, &UsageEventQuery::default(), |ev| {
+        if first_id.is_none() {
+            first_id = Some(ev.event_id.clone());
+        }
+        last_id = Some(ev.event_id);
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, total);
+    assert_eq!(first_id.as_deref(), Some("b:1"));
+    assert_eq!(last_id.as_deref(), Some("live:newest"));
+
+    // Event-only `query_usage_summary` within 14d retention surfaces `partial_data` + warning
+    // when capped at `MAX_USAGE_QUERY_LIMIT` while still retaining the newest matching event.
+    let agent_models = HashMap::new();
+    let model_lookup = ModelMetaLookup::default();
+    let report = query_usage_summary(UsageQuery {
+        store: &range_store,
+        since_ms: base_ts,
+        until_ms: None,
+        now_ms: base_ts + total as i64 + 1_000,
+        is_all: false,
+        is_peak_hour: false,
+        fixed_step_ms: None,
+        endpoint_filter: None,
+        bucket_filter: None,
+        agent_filter: None,
+        model_filter: None,
+        slot_filter: None,
+        query_filter: Some("task_id:t-newest"),
+        group_by: None,
+        group_focus: None,
+        rank_by: None,
+        fallback_earliest_ms: None,
+        agent_models: &agent_models,
+        model_lookup: &model_lookup,
+    })
+    .unwrap();
+    assert!(report.partial_data);
+    assert_eq!(report.summary["requests"], 1);
+    assert!(
+        report
+            .summary_report
+            .warnings
+            .iter()
+            .any(|w| w.contains(&format!("capped to newest {MAX_USAGE_QUERY_LIMIT}"))),
+        "warnings={:?}",
+        report.summary_report.warnings
+    );
+}
+

@@ -1,6 +1,6 @@
 // Deterministic unit tests for plugins/workbench/ui/approvals.ts (one-tap network/tool-access card).
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -287,16 +287,22 @@ describe('plugins/workbench/ui/approvals', () => {
     assert.equal(amendInput.value, 'cargo test');
     assert.equal(root.totalFocusCalls(), 0, 'never calls .focus()');
 
-    // Transient error: disables in flight, then keeps card, re-enables buttons, emits retry toast.
+    // Transient error: dismisses at 0ms + working toast, then rolls back card, re-enables buttons, emits retry toast.
     let releaseResp!: (o: ApprovalRespondOutcome) => void;
     nextRespond = () => new Promise((res) => { releaseResp = res; });
     const pendingSubmit = ctrl.submit('allow_once');
-    assert.equal(root.find((n) => n.dataset['decision'] === 'allow_once')?.disabled, true);
-    assert.equal(root.find((n) => n.dataset['decision'] === 'allow_session')?.disabled, true);
-    assert.equal(root.find((n) => n.dataset['decision'] === 'deny')?.disabled, true);
+    assert.equal(ctrl.activeId.peek(), 'a1', 'a2 dismissed at 0ms, advancing to a1');
+    assert.deepEqual(ctrl.items.peek().map((it) => it.id), ['a1']);
+    assert.equal(toasts.at(-1)?.tone, 'info');
+    assert.equal(toasts.at(-1)?.durationMs, 0);
+    assert.equal(toasts.at(-1)?.title, 'Allowing cargo test once\u2026');
+    // Mid-flight refresh must not resurrect a2 while pending.
+    await ctrl.refresh();
+    assert.deepEqual(ctrl.items.peek().map((it) => it.id), ['a1']);
     releaseResp({ ok: false, status: 0, conflict: false, retryable: true, error: 'offline' });
     await pendingSubmit;
     assert.equal(ctrl.activeId.peek(), 'a2');
+    assert.deepEqual(ctrl.items.peek().map((it) => it.id), ['a1', 'a2']);
     assert.equal(root.find((n) => n.dataset['decision'] === 'allow_once')?.disabled, false);
     assert.equal(toasts.at(-1)?.tone, 'danger');
     assert.ok(toasts.at(-1)?.action, 'expected Retry toast action');
@@ -382,6 +388,130 @@ describe('plugins/workbench/ui/approvals', () => {
     ctrl.handleEvent('tool_access.requested', 'a1');
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(calls, 2);
+    ctrl.dispose();
+  });
+
+  it('tracks modal occlusion only while visible and keeps shell.css free of root :has()', async () => {
+    const shellCss = readFileSync(resolve(WB_UI, 'shell.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.doesNotMatch(shellCss, /\b(?:html|body):has\(|:root:has\(/, 'shell.css must avoid root :has() full-tree recalcs');
+    assert.match(shellCss, /\.imp-wb-approval\[data-modal-occluded='true'\]\s*\{[^}]*visibility:\s*hidden;[^}]*pointer-events:\s*none;/s);
+
+    let modalOpen = false;
+    let observeCalls = 0;
+    let disconnectCalls = 0;
+    let activeCb: (() => void) | null = null;
+    class FakeMo {
+      private readonly cb: () => void;
+      constructor(cb: () => void) { this.cb = cb; }
+      observe(): void { observeCalls += 1; activeCb = this.cb; }
+      disconnect(): void { disconnectCalls += 1; if (activeCb === this.cb) activeCb = null; }
+    }
+    const doc = new StubDoc() as StubDoc & {
+      body: { querySelector: (sel: string) => unknown };
+      defaultView: { MutationObserver: typeof FakeMo };
+    };
+    let lastSel = '';
+    doc.body = { querySelector: (sel: string) => { lastSel = sel; return modalOpen ? {} : null; } };
+    doc.defaultView = { MutationObserver: FakeMo };
+
+    let items: Record<string, unknown>[] = [];
+    const ac = new AbortController();
+    const ctrl = ap.createWorkbenchApprovals({
+      doc: doc as unknown as Document,
+      signal: ac.signal,
+      notify: () => {},
+      fetchPending: async () => ({ ok: true, status: 200, items }),
+      respond: async () => ({ ok: true, item: null }),
+    });
+    const root = ctrl.element as unknown as StubNode & { dataset: Record<string, string>; hidden: boolean };
+    assert.equal(observeCalls, 0, 'zero resting observer while card is hidden');
+
+    // Showing card while modal is already open marks occluded and starts 1 observer.
+    modalOpen = true;
+    items = [makeRaw('m1')];
+    await ctrl.refresh();
+    assert.equal(root.hidden, false);
+    assert.equal(observeCalls, 1);
+    assert.equal(root.dataset['modalOccluded'], 'true');
+    for (const needle of ['dialog[open]', 'imp-dialog[open]', 'imp-confirm-gate[open]', 'imp-sheet[open]', "imp-drawer[open][aria-modal='true']"]) {
+      assert.ok(lastSel.includes(needle), `selector missing ${needle}: ${lastSel}`);
+    }
+
+    // Closing & reopening modal toggles attribute; re-render while visible keeps single observer.
+    modalOpen = false;
+    activeCb!();
+    assert.equal(root.dataset['modalOccluded'], undefined);
+    modalOpen = true;
+    activeCb!();
+    assert.equal(root.dataset['modalOccluded'], 'true');
+    items = [makeRaw('m1'), makeRaw('m2')];
+    await ctrl.refresh();
+    assert.equal(observeCalls, 1);
+
+    // Hiding card disconnects observer and clears attribute; dispose also disconnects.
+    items = [];
+    await ctrl.refresh();
+    assert.equal(root.hidden, true);
+    assert.equal(disconnectCalls, 1);
+    assert.equal(root.dataset['modalOccluded'], undefined);
+
+    items = [makeRaw('m3')];
+    await ctrl.refresh();
+    assert.equal(observeCalls, 2);
+    ctrl.dispose();
+    assert.equal(disconnectCalls, 2);
+  });
+
+  it('task-353: handles rapid sibling 0ms dismisses, offline E_OFFLINE_ONE_WAY fail-fast, 409 race, and 401 reset', async () => {
+    const doc = new StubDoc() as unknown as { defaultView?: { navigator: { onLine: boolean } } } & StubDoc;
+    const nav = { onLine: true };
+    doc.defaultView = { navigator: nav };
+    const ac = new AbortController();
+    const toasts: Array<{ title?: string; description?: string; tone?: string; durationMs?: number }> = [];
+    let items = [makeRaw('s1'), makeRaw('s2'), makeRaw('s3')];
+    const held = new Map<string, (o: ApprovalRespondOutcome) => void>();
+    const ctrl = ap.createWorkbenchApprovals({
+      doc: doc as unknown as Document,
+      signal: ac.signal,
+      notify: (t) => { toasts.push(t); },
+      fetchPending: async () => ({ ok: true, status: 200, items }),
+      respond: (inp) => new Promise((res) => { held.set(inp.id, res); }),
+    });
+    await ctrl.refresh();
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s1', 's2', 's3']);
+
+    // Offline fails closed without flashing the card away or calling respond.
+    nav.onLine = false;
+    await ctrl.submit('allow_once');
+    assert.equal(held.size, 0);
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s1', 's2', 's3']);
+    assert.equal(toasts.at(-1)?.tone, 'warn');
+    assert.match(toasts.at(-1)?.description ?? '', /E_OFFLINE_ONE_WAY/);
+
+    // Rapid consecutive sibling dismisses advance independently at 0ms.
+    nav.onLine = true;
+    const p1 = ctrl.submit('allow_once');
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s2', 's3']);
+    const p2 = ctrl.submit('deny');
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s3']);
+    // s1 fails 500 -> restores s1 while s2 stays hidden; s2 hits 409 -> stays dismissed & re-syncs.
+    held.get('s1')!({ ok: false, status: 500, conflict: false, retryable: true, error: 'boom' });
+    await p1;
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s1', 's3']);
+    assert.equal(toasts.at(-1)?.tone, 'danger');
+    items = [makeRaw('s1'), makeRaw('s3')];
+    held.get('s2')!({ ok: false, status: 409, conflict: true, retryable: false, error: 'already' });
+    await p2;
+    assert.deepEqual(ctrl.items.peek().map((i) => i.id), ['s1', 's3']);
+    assert.equal(toasts.at(-1)?.title, 'Already resolved');
+
+    // 401 clears queue cleanly without emitting an error toast.
+    const p401 = ctrl.submit('allow_once');
+    const countBefore401 = toasts.length;
+    held.get('s1')!({ ok: false, status: 401, conflict: false, retryable: false, error: 'expired' });
+    await p401;
+    assert.deepEqual(ctrl.items.peek(), []);
+    assert.equal(toasts.length, countBefore401);
     ctrl.dispose();
   });
 });

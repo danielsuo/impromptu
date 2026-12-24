@@ -2641,9 +2641,8 @@ mod virtual_and_advisor_tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            hello0.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["gemini_discover"],
+        assert!(
+            hello0.tools.is_empty(),
             "unexpected tools without [models.advisor]: {:?}",
             hello0.tools
         );
@@ -2693,7 +2692,7 @@ max_total_tokens = 500
             .unwrap();
         assert_eq!(
             hello.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            vec!["gemini_discover", ADVISOR_TOOL_NAME]
+            vec![ADVISOR_TOOL_NAME]
         );
 
         // `model.call` resolves logical `auto/oop` -> physical `phys/one` (stages `model_hint`
@@ -4321,7 +4320,10 @@ max_calls_per_turn = 4
         );
         let blocks = ui["blocks"].as_array().expect("[[ui.blocks]] array");
         let block_kinds: Vec<&str> = blocks.iter().filter_map(|b| b["kind"].as_str()).collect();
-        assert_eq!(block_kinds, vec!["models.quota_pill", "models.quota"]);
+        assert_eq!(
+            block_kinds,
+            vec!["models.quota_pill", "models.quota", "models.quota_detail"]
+        );
         assert_eq!(blocks[0]["representations"][0]["paradigm"], "imp.module@1");
         assert_eq!(
             blocks[0]["representations"][0]["display_modes"],
@@ -4329,7 +4331,12 @@ max_calls_per_turn = 4
         );
         assert_eq!(blocks[1]["representations"][0]["paradigm"], "imp.module@1");
         assert_eq!(ui["providers"], serde_json::json!(["models.omnibox.models"]));
-        assert_eq!(ui["route"], "?view=quota");
+        assert!(ui.get("route").is_none(), "legacy [ui].route must be omitted in favor of [[ui.pages]]");
+        let pages = ui["pages"].as_array().expect("[[ui.pages]]");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["id"], "quota");
+        assert_eq!(pages[0]["nav_widget"], "models.quota_pill");
+        assert_eq!(pages[0]["widget"], "models.quota");
         assert_eq!(
             ui["capabilities"]["reads"],
             serde_json::json!([
@@ -4350,15 +4357,20 @@ max_calls_per_turn = 4
         assert_eq!(pages[0]["nav_order"], 50);
         assert_eq!(pages[0]["default_priority"], 50);
         assert_eq!(pages[0]["nav_widget"], "models.quota_pill");
+        assert_eq!(pages[0]["layout"], "split");
         assert_eq!(pages[0]["widget"], "models.quota");
+        assert_eq!(pages[0]["detail_widget"], "models.quota_detail");
+        assert_eq!(pages[0]["detail_param"], "focus");
+        assert_eq!(pages[0]["split"]["persist_key"], "models.quota.split");
         assert_eq!(pages[0]["offline"]["row_budget_pct"], 75);
         assert_eq!(pages[0]["offline"]["edge_budget_pct"], 5);
         let aliases = pages[0]["aliases"].as_array().expect("quota page aliases");
         let alias_ids: Vec<&str> = aliases.iter().filter_map(|a| a["id"].as_str()).collect();
         assert_eq!(alias_ids, vec!["guardrails", "slots", "models"]);
-        let layouts = ui["layouts"].as_array().expect("[[ui.layouts]] array");
-        let layout_ids: Vec<&str> = layouts.iter().filter_map(|l| l["id"].as_str()).collect();
-        assert_eq!(layout_ids, vec!["quota", "slots", "models", "guardrails"]);
+        assert!(
+            ui.get("layouts").is_none(),
+            "models [[ui.layouts]] replaced by [[ui.pages]] + aliases"
+        );
 
         let ui_cmds = ui["commands"].as_array().expect("[[ui.commands]] array");
         let ui_cmd_ids: Vec<&str> = ui_cmds.iter().filter_map(|c| c["id"].as_str()).collect();
@@ -4384,24 +4396,13 @@ max_calls_per_turn = 4
         assert_eq!(root_schema["x-category"], "models");
         assert_eq!(root_schema["x-order"], 10);
 
-        assert_eq!(spec.groups.len(), 3);
+        assert_eq!(spec.groups.len(), 2);
         let models_grp = spec.groups.iter().find(|g| g.name == "models").unwrap();
         let models_schema = models_grp.config_schema.as_ref().unwrap();
         assert_eq!(models_schema["x-category"], "models");
         assert_eq!(models_schema["x-order"], 15);
         assert_eq!(models_schema["properties"]["exec_cmd"]["x-door"], "one-way");
-
-        let gemini = spec.groups.iter().find(|g| g.name == "gemini").unwrap();
-        let gemini_schema = gemini.config_schema.as_ref().unwrap();
-        assert_eq!(gemini_schema["x-section"], "gemini");
-        assert_eq!(gemini_schema["x-category"], "models");
-        assert_eq!(gemini_schema["x-order"], 45);
-        assert_eq!(gemini_schema["properties"]["api_key"]["x-secret"], true);
-        assert_eq!(gemini_schema["properties"]["api_key"]["x-door"], "one-way");
-        assert_eq!(
-            gemini_schema["properties"]["headers"]["additionalProperties"]["x-secret"],
-            true
-        );
+        assert!(spec.groups.iter().all(|g| g.name != "gemini"));
 
         let guard = spec.groups.iter().find(|g| g.name == "quota_guard").unwrap();
         let guard_schema = guard.config_schema.as_ref().unwrap();

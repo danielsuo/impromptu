@@ -161,12 +161,22 @@ async fn healthz_readyz_probes_and_sw_versioning() {
         assert!(sw_body.contains(needle), "/sw.js missing required v2 guard '{needle}'");
     }
 
-    // 5. Legacy v1 asset/tmux/windows/v2 routes must all return 404.
+    // 5. Legacy v1 asset/tmux/windows/v2/widget_frame routes must all return 404
+    //    (and retired /widget_frame has no auth exemption: 401 before auth).
+    for retired_wf in ["/widget_frame", "/widget_frame/foo"] {
+        let unauth = raw_http(addr, "GET", retired_wf, &[], None).await;
+        assert_eq!(
+            unauth.status, 401,
+            "retired {retired_wf} must require auth (401) when unauthenticated"
+        );
+    }
     let auth = [("authorization", "Bearer super-secret-probe-token")];
     for retired in [
         "/v2",
         "/tmux/api/state",
         "/api/windows",
+        "/widget_frame",
+        "/widget_frame/foo",
         "/components",
         "/components.js",
         "/widgets.js",
@@ -178,6 +188,10 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     ] {
         let rr = raw_http(addr, "GET", retired, &auth, None).await;
         assert_eq!(rr.status, 404, "retired legacy route {retired} must return 404");
+        assert!(
+            !rr.body().contains("<!doctype html>"),
+            "retired legacy route {retired} must not serve SPA HTML"
+        );
     }
 
     srv.shutdown().await;
@@ -585,7 +599,8 @@ async fn llms_txt_and_custom_elements_json_serve_deterministic_cem_and_respect_a
 }
 
 /// End-to-end live hot-reload integration test (task-6314: AC1, AC2, EC4, EC5):
-/// - Strict `no-store` Cache-Control on `/`, `/sw.js`, `/manifest.webmanifest`, `/api/version`.
+/// - Auth-fenced `private, max-age=0, must-revalidate` + weak `ETag` on `/`, and strict
+///   `no-store` Cache-Control on `/sw.js`, `/manifest.webmanifest`, `/api/version`.
 /// - External symlinked plugin UI dir is included in `ui_build_id` and watched live (EC5).
 /// - CSS-only edit rotates only the `<css_8hex>` suffix of `ui_build_id` and emits SSE
 ///   `event: frontend_reload` with `css_only: true`.
@@ -619,7 +634,7 @@ async fn live_hot_reload_watcher_css_only_debounce_and_symlink_plugins() {
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 
-    // AC1: strict no-store headers and matching ui_build_id between `/` and `/api/version`.
+    // AC1: strict no-store on /api/version, auth-fenced private revalidate on /, and matching ui_build_id.
     let ver1_res = raw_http(addr, "GET", "/api/version", &[], None).await;
     assert_eq!(ver1_res.status, 200);
     assert!(
@@ -635,10 +650,18 @@ async fn live_hot_reload_watcher_css_only_debounce_and_symlink_plugins() {
 
     let root1 = raw_http(addr, "GET", "/", &[], None).await;
     assert_eq!(root1.status, 200);
+    assert_eq!(
+        header_val(&root1.headers, "cache-control"),
+        Some("private, max-age=0, must-revalidate")
+    );
+    assert_eq!(
+        header_val(&root1.headers, "vary"),
+        Some("Accept-Encoding, Cookie, Authorization")
+    );
     assert!(
-        header_val(&root1.headers, "cache-control")
+        header_val(&root1.headers, "etag")
             .unwrap_or("")
-            .contains("no-store")
+            .starts_with("W/\"shell:")
     );
     assert!(
         root1
@@ -957,9 +980,67 @@ async fn ui_assets_overlay_live_updates_css_js_plugin_and_sse_without_restart() 
     let bundle1 = raw_http(addr, "GET", &format!("/assets/{h1}/ui/bundle.css"), &[], None).await;
     assert_eq!(bundle1.status, 200);
     assert!(bundle1.body().contains("--imp-overlay-marker: 111"));
-    let wf1 = raw_http(addr, "GET", "/widget_frame", &[], None).await;
-    assert_eq!(wf1.status, 200);
-    assert!(wf1.body().contains("--imp-overlay-marker: 111"));
+    for retired_wf in ["/widget_frame", "/widget_frame/foo"] {
+        let wf = raw_http(addr, "GET", retired_wf, &[], None).await;
+        assert_eq!(wf.status, 404, "retired {retired_wf} must return 404");
+    }
+    let origin = format!("http://{addr}");
+    let fm1 = raw_http(
+        addr,
+        "POST",
+        "/api/frame",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        Some(r#"{"title":"overlay","srcHtml":"<p>ok</p>"}"#),
+    )
+    .await;
+    assert_eq!(fm1.status, 201, "POST /api/frame failed: {}", fm1.body());
+    let fm1_json: Value = serde_json::from_str(fm1.body()).unwrap();
+    let frame_url1 = fm1_json["url"].as_str().expect("frame url");
+    let frame_hdrs = [
+        ("Sec-Fetch-Dest", "iframe"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let fr1 = raw_http(addr, "GET", frame_url1, &frame_hdrs, None).await;
+    assert_eq!(fr1.status, 200, "GET {frame_url1} failed: {}", fr1.body());
+    let fr1_theme_href = format!("{origin}/assets/{h1}/ui/theme.css");
+    assert!(
+        fr1.body().contains(&fr1_theme_href) && !fr1.body().contains(&format!("/assets/{h0}/")),
+        "frame document must reference overlaid manifest hash {h1}: {}",
+        fr1.body()
+    );
+    let fr1_csp = header_val(&fr1.headers, "content-security-policy").expect("frame CSP");
+    assert!(
+        fr1_csp.contains(&format!("{origin}/assets/{h1}/ui/"))
+            && fr1_csp.contains("connect-src 'none'")
+            && !fr1_csp.contains("blob:")
+            && !fr1_csp.contains("unsafe-inline"),
+        "unexpected frame CSP: {fr1_csp}"
+    );
+    let fr1_css = raw_http(
+        addr,
+        "GET",
+        &format!("/assets/{h1}/ui/theme.css"),
+        &[("Origin", "null")],
+        None,
+    )
+    .await;
+    assert_eq!(fr1_css.status, 200);
+    assert_eq!(
+        header_val(&fr1_css.headers, "access-control-allow-origin"),
+        Some("*")
+    );
+    assert!(fr1_css.body().contains("--imp-overlay-marker: 111"));
+    assert_eq!(
+        raw_http(addr, "GET", frame_url1, &frame_hdrs, None)
+            .await
+            .status,
+        404,
+        "frame capability must be single-use"
+    );
     let sw1 = raw_http(addr, "GET", "/sw.js", &[], None).await;
     assert_eq!(sw1.status, 200);
     assert!(sw1.body().contains("imp-sw-v1:"));

@@ -2,7 +2,7 @@
 name: create-layout
 description: >-
   Create and customize Impromptu UI layouts, .layout.json specs, tiled/floating
-  panes, @imp/components views, OOP plugin.toml [[widgets]] + /widget_frame
+  panes, @imp/components views, OOP plugin.toml [[ui.blocks]] + <imp-frame>
   iframes, cross-pane selection sync, preserveDom SSE guards, <=768px mobile
   tab-collapse, and Store-backed multi-store views. Don't use for reusable
   table/chart/form/detail-pane contracts (ui-widgets), stateful interaction
@@ -33,18 +33,18 @@ Impromptu UI composes three clean layers without coupling domain policy into
     Container-width reflow (`<imp-shell>`, `<imp-split>`, `<imp-pane>`,
     `<imp-stack>`, `<imp-grid>`) plus Top-Layer overlays (`<imp-dialog>`,
     `<imp-drawer>`, `<imp-popover>`, `<imp-toast>`).
-2.  **Plugin UIs (`plugins/*/ui/` & OOP `plugin.toml` `[[widgets]]`)**:
+2.  **Plugin UIs (`plugins/*/ui/` & OOP `plugin.toml` `[[ui.blocks]]`)**:
     First-party `@imp/{theme,core,components}` modules and strict-CSP
-    `<imp-frame>` / `/widget_frame` iframes (`ui/core/transports/frame.ts`).
+    `<imp-frame>` (`/api/frame/{cap}`) iframes (`ui/core/transports/frame.ts`).
 3.  **Userland & Store-Backed Views (`~/.config/impromptu/ui/`, `ui_construct`)**:
     Declarative layouts and Store-backed `ViewSpec` specs.
 
 ## MECE Boundary
 
--   **Use `create-layout`** (this skill): `.layout.json` layouts, Workbench
-    pane composition, OOP `plugin.toml` `[[widgets]]` & `[[layouts]]`,
-    `/widget_frame`, `@imp/components` wiring, `preserveDom`, and `<=768px`
-    mobile tab-collapse.
+-   **Use `create-layout`** (this skill): `.layout.json` layouts, Workbench pane
+    composition, OOP `plugin.toml` `[[ui.blocks]]` (and legacy `[[widgets]]`) &
+    `[[layouts]]`, `<imp-frame>` (`/api/frame`), `@imp/components` wiring,
+    `preserveDom`, and `<=768px` mobile tab-collapse.
 -   **Load sibling `ui/skills/` for**:
     -   End-to-end View Class & View Instance design, dashboard UX, 6-path Store
         data modeling, `ViewSpec` / `UiDocument` scaffolding & validation, and
@@ -99,7 +99,7 @@ Impromptu UI composes three clean layers without coupling domain policy into
 
 --------------------------------------------------------------------------------
 
-## 2. Plugin UIs (`plugins/*/ui/`) vs. OOP Plugin `[[widgets]]`
+## 2. Plugin UIs (`plugins/*/ui/`) vs. OOP Plugin `[[ui.blocks]]`
 
 ### First-Party Plugin UI (`plugins/<name>/ui/`)
 
@@ -108,10 +108,11 @@ Impromptu UI composes three clean layers without coupling domain policy into
     `@imp/theme`, `@imp/core`, and `@imp/components` (`ui/components/`).
 2.  Keep plugin UIs isolated (`plugins/<a>/ui/` never imports `plugins/<b>/ui/`).
 
-### Out-of-Process Plugin Widgets (`plugin.toml` + `/widget_frame`)
+### Out-of-Process Plugin Blocks (`plugin.toml` + `<imp-frame>`)
 
 Use `plugin.toml` for zero-core-edit extensions (`[plugins].paths` /
-`[plugins].roots`, or `[panes].paths` / `[windows].paths`):
+`[plugins].roots`, or `[panes].paths` / `[windows].paths`), granting
+`allow = ["widgets"]` explicitly under `[plugins.<name>]`:
 
 ```toml
 name = "my-plugin"
@@ -119,18 +120,38 @@ version = "0.1.0"
 cmd = ["./bin/my-plugin"]
 handshake = true
 
-[[widgets]]
-kind = "ops-board"
+[[ui.blocks]]
+kind = "my_plugin.ops-board"
 title = "Ops Board"
-mode = "iframe" # "module" (.js) or "iframe" (strict-CSP /widget_frame)
-entry = "ui/ops_board.html"
-tables = ["agents", "board_items"] # Allowlist; fail-closed 403 otherwise
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "state.read:agents", "state.read:board_items"]
+reads = ["agents", "board_items"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.frame@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "float", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/ops_board.js"
 ```
 
--   **`mode = "iframe"` (`/widget_frame`)**: Enforces `default-src 'none'`,
-    `connect-src 'none'`, injects `ui/theme/tokens.css`, syncs theme/state over
-    `MessageChannel` (`ui/core/transports/frame.ts`).
--   **`mode = "module"`**: Loads ES2022 module over `/plugin-assets/<plugin>/<sha16>/ui/*`.
+-   **`imp.frame@1` (`<imp-frame>`, `POST /api/frame` -> single-use
+    `GET /api/frame/{cap}`)**: Enforces `blob:`-free `default-src 'none'`,
+    `connect-src 'none'`, `sandbox allow-scripts`, and per-request CSP nonces
+    (`ui/src/frame.rs`), links versioned `theme.css` (`ui/theme/tokens.css`
+    tokens), serves cap-scoped CORS assets under
+    `/plugin-assets/<plugin>/<sha16>/<cap>/` (and
+    `/user-assets/<sha16>/<cap>/`), and syncs theme/state via frozen
+    `window.impFrame` over a private `MessageChannel`
+    (`ui/core/transports/frame.ts`). Legacy `[[widgets]]` entries (still checked
+    by `imp ui check`, with explicit `tables = [...]` failing closed with `403`
+    otherwise) are adapted read-only as sandboxed `imp.frame@1` (or `imp.view@1`
+    for `mode = "spec"`) blocks.
+-   **`imp.module@1` (first-party only)**: Loads ES2022 modules in the main
+    frame over `/plugin-assets/<plugin>/<sha16>/ui/*` strictly when
+    server-stamped `trust === "first-party"`.
 
 --------------------------------------------------------------------------------
 

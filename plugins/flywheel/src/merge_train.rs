@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use impromptu_store::{CommitError, CommitOp, Node, Precondition, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::config::FlywheelConfig;
 use crate::landing_gate::is_done_status;
@@ -15,8 +18,8 @@ use crate::promote_train::{
     build_submit_rebound_patch, classify_batch_tier, classify_presubmit_scope,
     compute_merge_train_backoff_ms, extract_task_scopes, scopes_overlap, task_has_submitted_field,
     task_pending_cl_str, task_status, task_submitted_cl_num, truncate_cached_failure_error,
-    BatchTier, BoxFuture, MergeTrainState, PreSubmitCheckScope, PromoteTrain, SubmitOutcome,
-    SubmitRunReport, EVENT_TRACE_PROMOTE_TRAIN,
+    BatchTier, BoxFuture, MergeTrainState, PreSubmitCheckScope, PromoteCmdError, PromoteTrain,
+    SubmitOutcome, SubmitRunReport, EVENT_TRACE_PROMOTE_TRAIN,
 };
 use crate::ui_assets::RepoChangedFile;
 
@@ -45,11 +48,25 @@ pub const ACTION_MERGE_TRAIN_BASELINE_RED: &str = "merge_train_baseline_red";
 /// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a multi-task merge-train batch
 /// shrinks after a verification timeout, deferring trimmed tasks untouched.
 pub const ACTION_MERGE_TRAIN_SHRUNK: &str = "merge_train_shrunk";
+/// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a merge-train batch defers
+/// transiently (e.g. `EX_TEMPFAIL` commit-index lag, moving `base_rev`, or exhausted verify phase
+/// budget) without incrementing `consecutive_errors` or falsely peeling candidates.
+pub const ACTION_MERGE_TRAIN_DEFERRED: &str = "merge_train_deferred";
+/// `action` field emitted on [`EVENT_TRACE_PROMOTE_TRAIN`] when a post-boot stale `active_prep`
+/// lease is reaped and reset (including when the host PID is still alive).
+pub const ACTION_STALE_PREP_RECOVERED: &str = "stale_prep_recovered";
 /// `reason` discriminator emitted on baseline-red [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
 pub const REASON_BASELINE_RED: &str = "baseline_red";
-/// `reason` discriminator emitted on timeout-shrink [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
+/// `reason` discriminator emitted on timeout-shrink / phase-timeout [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
 pub const REASON_VERIFY_TIMEOUT: &str = "verify_timeout";
+/// `reason` discriminator emitted on transient `EX_TEMPFAIL` [`EVENT_TRACE_PROMOTE_TRAIN`] payloads.
+pub const REASON_TEMPFAIL: &str = "tempfail";
+/// `reason` discriminator emitted when an `active_prep` exceeds its max wall-clock or idle lease.
+pub const REASON_PREP_LEASE_EXPIRED: &str = "prep_lease_expired";
+/// `reason` discriminator emitted when an `active_prep` belongs to a dead non-self PID.
+pub const REASON_PREP_OWNER_DEAD: &str = "prep_owner_dead";
 
+const ACTION_BOOT_RESET_STALE_PREP: &str = "boot_reset_stale_prep";
 const CHECK_DOC_HYGIENE: &str = "doc_hygiene";
 const CHECK_BLOCKING_HEALTH_GATES: &str = "blocking_health_gates";
 const CHECK_VERIFY_JOIN: &str = "verify_join";
@@ -57,9 +74,110 @@ const CHECK_VERIFY_JOIN: &str = "verify_join";
 /// Maximum hold window (ms) to wait for a P0 candidate's first transient `TempFail` retry before
 /// launching a strictly lower-priority batch without it.
 const MAX_URGENT_RETRY_HOLD_MS: u64 = 60_000;
+/// Short retry backoff cap (ms) for batch-level transient `EX_TEMPFAIL` deferrals (e.g. 1-2s
+/// commit-index/replica lag on `integration_prepare`) so they retry promptly without stalling the
+/// queue behind the 5-minute exponential hard-error cap.
+const MAX_TEMPFAIL_DEFER_BACKOFF_MS: u64 = 5_000;
+/// Multiplier over `effective_verify_timeout_secs()` bounding cumulative `verifying` + bisection
+/// wall-clock duration for a single batch.
+const VERIFY_PHASE_BUDGET_MULTIPLIER: u64 = 2;
+/// Hard ceiling (s) on cumulative multi-step `verifying` + bisection wall-clock duration (unless a
+/// single `verify_timeout_secs` is explicitly configured larger).
+const MAX_VERIFY_PHASE_BUDGET_SECS: u64 = 1_800;
+/// Small grace window letting `ShellIntegrationWorkspaceOps` reap its child PGID and report the
+/// exact subcommand timeout label before the coordinator aborts a non-responsive `ops` future.
+const OP_TIMEOUT_GRACE: Duration = Duration::from_millis(250);
 /// Maximum number of non-head P0 candidates probed solo when clean `base_rev` is red on a
 /// multi-candidate batch.
 const MAX_P0_SOLO_REPAIR_PROBES: usize = 4;
+/// Maximum `BaselineAdvanced` re-verify cycles without shrinking the stack before deferring via
+/// `PipelineError::TempFail` (avoiding false peels and global `consecutive_errors` backoff).
+const MAX_BASELINE_ADVANCE_RETRIES: u8 = 2;
+
+tokio::task_local! {
+    static OP_DEADLINE: Instant;
+}
+
+pub(super) fn clamp_to_op_deadline(default: Duration) -> Duration {
+    OP_DEADLINE
+        .try_with(|dl| default.min(dl.saturating_duration_since(Instant::now())))
+        .unwrap_or(default)
+}
+
+pub(crate) fn verify_phase_budget(cfg: &FlywheelConfig) -> Duration {
+    let per_verify = cfg.landing.effective_verify_timeout_secs();
+    let scaled = per_verify.saturating_mul(VERIFY_PHASE_BUDGET_MULTIPLIER);
+    Duration::from_secs(scaled.min(MAX_VERIFY_PHASE_BUDGET_SECS.max(per_verify)))
+}
+
+pub(crate) fn active_prep_lease_ms(cfg: &FlywheelConfig, phase: &str) -> i64 {
+    let submit_s = cfg.landing.submit_timeout_secs.max(1);
+    let max_batch = cfg
+        .landing
+        .effective_max_batch_size()
+        .unwrap_or(8)
+        .clamp(2, 32) as u64;
+    let secs = match phase {
+        PHASE_VERIFYING => verify_phase_budget(cfg).as_secs().saturating_add(submit_s),
+        PHASE_SUBMITTING => submit_s.saturating_mul(max_batch),
+        _ => submit_s
+            .saturating_mul(2)
+            .max(cfg.landing.effective_verify_timeout_secs()),
+    };
+    i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn submit_step_watchdog_budget(cfg: &FlywheelConfig) -> Duration {
+    let submit_s = cfg.landing.submit_timeout_secs.max(1);
+    let max_batch = cfg
+        .landing
+        .effective_max_batch_size()
+        .unwrap_or(8)
+        .clamp(2, 32) as u64;
+    let extra = submit_s.saturating_mul(max_batch.saturating_add(3));
+    Duration::from_secs(verify_phase_budget(cfg).as_secs().saturating_add(extra))
+}
+
+pub(crate) fn active_prep_idle_lease_ms(cfg: &FlywheelConfig) -> i64 {
+    let submit_s = cfg.landing.submit_timeout_secs.max(1);
+    let verify_s = cfg.landing.effective_verify_timeout_secs();
+    i64::try_from(verify_s.saturating_add(submit_s).saturating_mul(1_000)).unwrap_or(i64::MAX)
+}
+
+fn compute_tempfail_defer_backoff_ms(retry_backoff_ms: u64) -> i64 {
+    let capped = retry_backoff_ms.min(MAX_TEMPFAIL_DEFER_BACKOFF_MS);
+    i64::try_from(capped).unwrap_or(MAX_TEMPFAIL_DEFER_BACKOFF_MS as i64)
+}
+
+fn is_prep_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        i32::try_from(pid)
+            .ok()
+            .is_some_and(impromptu_core::child::is_pid_alive)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+async fn run_with_op_deadline<T>(budget: Duration, fut: impl Future<Output = T>) -> Result<T, ()> {
+    let deadline = Instant::now() + budget;
+    tokio::time::timeout(
+        budget.saturating_add(OP_TIMEOUT_GRACE),
+        OP_DEADLINE.scope(deadline, fut),
+    )
+    .await
+    .map_err(|_| ())
+}
+
+fn timeout_secs_label(d: Duration) -> u64 {
+    d.as_secs().max(1)
+}
 
 const PHASE_ASSEMBLING: &str = "assembling";
 const PHASE_VERIFYING: &str = "verifying";
@@ -222,6 +340,21 @@ pub trait IntegrationWorkspaceOps: Send + Sync {
         cfg: &'a FlywheelConfig,
     ) -> BoxFuture<'a, Result<IntegrationPrepReceipt, String>>;
 
+    /// Typed variant of [`Self::reset_and_prepare`] preserving transient `PromoteCmdError::TempFail`
+    /// (e.g. `EX_TEMPFAIL` exit 75 commit-index/replica lag or bounded subprocess timeout) so
+    /// [`MergeTrainCoordinator`] retries promptly without escalating `consecutive_errors`.
+    fn reset_and_prepare_checked<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        cfg: &'a FlywheelConfig,
+    ) -> BoxFuture<'a, Result<IntegrationPrepReceipt, PromoteCmdError>> {
+        Box::pin(async move {
+            self.reset_and_prepare(base_rev, cfg)
+                .await
+                .map_err(PromoteCmdError::Fatal)
+        })
+    }
+
     fn prepare_candidate_disjoint<'a>(
         &'a self,
         task: &'a Node,
@@ -284,6 +417,33 @@ enum BatchFailure<'a> {
     BaselineRed(&'a BaselineRedDiagnostic),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PipelineError {
+    TempFail(String),
+    Fatal(String),
+}
+
+impl From<String> for PipelineError {
+    fn from(s: String) -> Self {
+        Self::Fatal(s)
+    }
+}
+
+impl From<PromoteCmdError> for PipelineError {
+    fn from(err: PromoteCmdError) -> Self {
+        match err {
+            PromoteCmdError::TempFail(s) => Self::TempFail(s),
+            PromoteCmdError::Fatal(s) => Self::Fatal(s),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepLeaseStatus {
+    Ready,
+    ActiveLeaseHeld,
+}
+
 #[derive(Clone, Debug)]
 enum BisectOutcome {
     Isolated {
@@ -296,14 +456,20 @@ enum BisectOutcome {
         error: String,
     },
     /// Clean `base_rev` advanced past the failing revision and the candidate no longer fails the
-    /// gate on that newer revision; rebuild and re-verify the batch once.
+    /// gate on that newer revision; reuse any already-stacked `verified` prefix `(prep, prefix,
+    /// next_idx)` in place (or rebuild onto `base_rev`) and re-verify under a bounded retry cap.
     BaselineAdvanced {
         base_rev: Option<u64>,
+        verified: Option<(IntegrationPrepReceipt, Vec<StackedCandidate>, usize)>,
     },
     /// A multi-task bisection prefix timed out; shrink the batch to `stacked[..keep_len]` and
     /// defer the trimmed tail cleanly without marking it as a failure.
     PrefixTimedOut {
         keep_len: usize,
+        error: String,
+    },
+    /// Cumulative `verifying` phase wall-clock budget expired mid-bisection.
+    PhaseTimedOut {
         error: String,
     },
     TempFail {
@@ -337,10 +503,84 @@ struct BatchRunCtx<'a> {
     stack_verified: bool,
     baseline_confirmed_green: bool,
     shrunk_for_timeout: bool,
+    verify_deadline: Option<Instant>,
+    verify_budget: Duration,
     report: SubmitRunReport,
     peeled_conflicts: usize,
     isolated_commit_err: Option<String>,
     cfg: &'a FlywheelConfig,
+}
+
+impl<'a> BatchRunCtx<'a> {
+    fn new(
+        batch_id: u64,
+        min_base_rev: Option<u64>,
+        prep_start_ms: i64,
+        active_promote: Option<ActivePromoteBatch>,
+        prior_baseline_red: Option<BaselineRedDiagnostic>,
+        baseline_recovery: bool,
+        cfg: &'a FlywheelConfig,
+    ) -> Self {
+        Self {
+            batch_id,
+            min_base_rev,
+            prep_start_ms,
+            active_promote,
+            phase: PHASE_ASSEMBLING,
+            workspace_prepared: false,
+            prior_baseline_red,
+            baseline_recovery,
+            stack_verified: false,
+            baseline_confirmed_green: false,
+            shrunk_for_timeout: false,
+            verify_deadline: None,
+            verify_budget: verify_phase_budget(cfg),
+            report: SubmitRunReport::default(),
+            peeled_conflicts: 0,
+            isolated_commit_err: None,
+            cfg,
+        }
+    }
+
+    fn arm_verify_deadline(&mut self) {
+        self.verify_budget = verify_phase_budget(self.cfg);
+        self.verify_deadline
+            .get_or_insert_with(|| Instant::now() + self.verify_budget);
+    }
+
+    fn active_verify_deadline(&self) -> Option<Instant> {
+        (self.phase == PHASE_VERIFYING)
+            .then_some(self.verify_deadline)
+            .flatten()
+    }
+
+    fn verify_phase_exhausted(&self) -> bool {
+        self.verify_deadline.is_some_and(|dl| Instant::now() >= dl)
+    }
+
+    fn remaining_op_budget(&self, default: Duration) -> Option<Duration> {
+        match self.active_verify_deadline() {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                (!rem.is_zero()).then(|| default.min(rem))
+            }
+            None => Some(default),
+        }
+    }
+
+    fn verify_budget_exhausted_msg(&self) -> String {
+        format!(
+            "pre-submit verification phase exceeded {}s wall-clock budget",
+            timeout_secs_label(self.verify_budget)
+        )
+    }
+
+    fn should_preserve_baseline_red(&self) -> bool {
+        self.prior_baseline_red.is_some()
+            && !self.stack_verified
+            && !self.baseline_confirmed_green
+            && self.report.submitted.is_empty()
+    }
 }
 
 /// Speculative Batch K+1 merge-train coordinator owned by Lane 1 (`submit_lock`).
@@ -366,11 +606,25 @@ impl<'a> MergeTrainCoordinator<'a> {
     }
 
     pub async fn run_submit_once(&self, cfg: &FlywheelConfig) -> Result<SubmitRunReport, String> {
-        // Boot recovery if a previous run crashed mid-prep (`active_prep` set in Store).
-        self.recover_stale_prep_if_needed(cfg).await?;
+        // Recover leftover `active_prep` from a prior boot or an expired / dead-owner lease
+        // (including when the host daemon PID is still alive after a wedged phase).
+        if self.recover_stale_prep_if_needed(cfg).await? == PrepLeaseStatus::ActiveLeaseHeld {
+            return Ok(SubmitRunReport::default());
+        }
 
         let now_ms = self.store().now_ms();
-        let (mt_state, _) = self.train.load_merge_train_state()?;
+        let mut mt_state = self.train.effective_merge_train_state()?;
+        if mt_state.paused {
+            return Ok(SubmitRunReport::default());
+        }
+        let kicked_since_err = mt_state.kick_requested_at_ms.is_some_and(|kick_ms| {
+            mt_state
+                .last_error_at_ms
+                .is_none_or(|err_ms| kick_ms > err_ms)
+        });
+        if kicked_since_err && mt_state.backoff_until_ms.is_some() {
+            mt_state.backoff_until_ms = None;
+        }
         let in_backoff = mt_state
             .backoff_until_ms
             .is_some_and(|until| now_ms < until);
@@ -465,23 +719,15 @@ impl<'a> MergeTrainCoordinator<'a> {
         let batch_id = self.train.next_batch_seq();
         let candidate_task_ids: Vec<String> =
             initial_candidates.iter().map(|t| t.id.clone()).collect();
-        let mut bctx = BatchRunCtx {
+        let mut bctx = BatchRunCtx::new(
             batch_id,
             min_base_rev,
             prep_start_ms,
-            active_promote: active_promote_snap,
-            phase: PHASE_ASSEMBLING,
-            workspace_prepared: false,
+            active_promote_snap,
             prior_baseline_red,
             baseline_recovery,
-            stack_verified: false,
-            baseline_confirmed_green: false,
-            shrunk_for_timeout: false,
-            report: SubmitRunReport::default(),
-            peeled_conflicts: 0,
-            isolated_commit_err: None,
             cfg,
-        };
+        );
 
         if let Err(err) = self.set_active_prep(Some(ActivePrepState {
             batch_id,
@@ -515,10 +761,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                     );
                     return Ok(bctx.report);
                 }
-                let preserve_red = bctx.prior_baseline_red.is_some()
-                    && !bctx.stack_verified
-                    && !bctx.baseline_confirmed_green
-                    && bctx.report.submitted.is_empty();
+                let preserve_red = bctx.should_preserve_baseline_red();
                 if let Some(ref iso_err) = bctx.isolated_commit_err {
                     // Isolated candidates already carry per-candidate bounded cooldown, so
                     // clear `active_prep` and persist the diagnostic error without setting a
@@ -544,7 +787,11 @@ impl<'a> MergeTrainCoordinator<'a> {
                 }
                 Ok(bctx.report)
             }
-            Err(err) => {
+            Err(PipelineError::TempFail(err)) => {
+                self.record_tempfail_deferral(&mut bctx, &candidate_task_ids, &err);
+                Ok(bctx.report)
+            }
+            Err(PipelineError::Fatal(err)) => {
                 self.record_failure(
                     batch_id,
                     bctx.phase,
@@ -561,28 +808,190 @@ impl<'a> MergeTrainCoordinator<'a> {
         self.train.store_ref()
     }
 
-    async fn recover_stale_prep_if_needed(&self, cfg: &FlywheelConfig) -> Result<(), String> {
-        if self.train.is_boot_recovered() {
-            return Ok(());
-        }
+    async fn recover_stale_prep_if_needed(
+        &self,
+        cfg: &FlywheelConfig,
+    ) -> Result<PrepLeaseStatus, String> {
+        let boot_recovered = self.train.is_boot_recovered();
         let (mut state, ver) = self.train.load_merge_train_state()?;
-        if let Some(stale) = state.active_prep.take() {
-            let _ = self.ops.reset_and_prepare(None, cfg).await;
-            state.updated_at_ms = self.store().now_ms();
-            let _ = self.train.save_merge_train_state(&state, ver);
-            let _ = self.train.emit_flywheel_event_pub(
-                EVENT_TRACE_PROMOTE_TRAIN,
-                &format!("batch:{}", stale.batch_id),
-                json!({
-                    "action": "boot_reset_stale_prep",
-                    "batch_id": stale.batch_id,
-                    "stale_phase": stale.phase,
-                    "candidate_task_ids": stale.candidate_task_ids,
-                }),
-            );
+        if !boot_recovered {
+            if let Some(stale) = state.active_prep.take() {
+                let budget = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+                let _ = self.call_reset_and_prepare(None, cfg, budget).await;
+                state.updated_at_ms = self.store().now_ms();
+                let _ = self.train.save_merge_train_state(&state, ver);
+                let _ = self.train.emit_flywheel_event_pub(
+                    EVENT_TRACE_PROMOTE_TRAIN,
+                    &format!("batch:{}", stale.batch_id),
+                    json!({
+                        "action": ACTION_BOOT_RESET_STALE_PREP,
+                        "batch_id": stale.batch_id,
+                        "stale_phase": stale.phase,
+                        "candidate_task_ids": stale.candidate_task_ids,
+                    }),
+                );
+            }
+            self.train.mark_boot_recovered(state.next_batch_seq);
+            return Ok(PrepLeaseStatus::Ready);
         }
-        self.train.mark_boot_recovered(state.next_batch_seq);
-        Ok(())
+
+        let Some(active) = state.active_prep.as_ref() else {
+            return Ok(PrepLeaseStatus::Ready);
+        };
+        let now_ms = self.store().now_ms();
+        let lease_ms = active_prep_lease_ms(cfg, &active.phase);
+        let idle_lease_ms = active_prep_idle_lease_ms(cfg);
+        let age_ms = now_ms.saturating_sub(active.started_at_ms);
+        let last_touch_ms = state.updated_at_ms.max(active.started_at_ms);
+        let idle_ms = now_ms.saturating_sub(last_touch_ms);
+        let lease_expired = age_ms >= lease_ms || idle_ms >= idle_lease_ms;
+        let dead_owner = active.pid != std::process::id() && !is_prep_pid_alive(active.pid);
+        if !lease_expired && !dead_owner {
+            return Ok(PrepLeaseStatus::ActiveLeaseHeld);
+        }
+
+        let stale = state.active_prep.take().expect("active_prep checked Some");
+        let reason = if lease_expired {
+            REASON_PREP_LEASE_EXPIRED
+        } else {
+            REASON_PREP_OWNER_DEAD
+        };
+        let budget = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+        let _ = self.call_reset_and_prepare(None, cfg, budget).await;
+        let recovered_at_ms = self.store().now_ms();
+        let floor_seq = state
+            .next_batch_seq
+            .max(stale.batch_id)
+            .max(self.train.current_batch_seq());
+        state.next_batch_seq = floor_seq;
+        state.updated_at_ms = recovered_at_ms;
+        self.train.save_merge_train_state(&state, ver)?;
+        self.train.sync_batch_seq_floor(floor_seq);
+        let _ = self.train.emit_flywheel_event_pub(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            &format!("batch:{}", stale.batch_id),
+            json!({
+                "action": ACTION_STALE_PREP_RECOVERED,
+                "reason": reason,
+                "batch_id": stale.batch_id,
+                "stale_phase": stale.phase,
+                "stale_pid": stale.pid,
+                "age_ms": age_ms,
+                "idle_ms": idle_ms,
+                "lease_ms": lease_ms,
+                "idle_lease_ms": idle_lease_ms,
+                "candidate_task_ids": stale.candidate_task_ids,
+            }),
+        );
+        Ok(PrepLeaseStatus::Ready)
+    }
+
+    async fn call_reset_and_prepare(
+        &self,
+        base_rev: Option<u64>,
+        cfg: &FlywheelConfig,
+        budget: Duration,
+    ) -> Result<IntegrationPrepReceipt, PromoteCmdError> {
+        match run_with_op_deadline(budget, self.ops.reset_and_prepare_checked(base_rev, cfg)).await
+        {
+            Ok(res) => res,
+            Err(()) => Err(PromoteCmdError::TempFail(format!(
+                "integration_prepare timed out after {}s",
+                timeout_secs_label(budget)
+            ))),
+        }
+    }
+
+    async fn call_try_stack(
+        &self,
+        bctx: &BatchRunCtx<'_>,
+        task: &Node,
+        prep: &IntegrationPrepReceipt,
+    ) -> Result<StackCandidateOutcome, PipelineError> {
+        let default = Duration::from_secs(bctx.cfg.landing.submit_timeout_secs.max(1));
+        let Some(budget) = bctx.remaining_op_budget(default) else {
+            return Ok(StackCandidateOutcome::TempFail {
+                error: bctx.verify_budget_exhausted_msg(),
+            });
+        };
+        match run_with_op_deadline(budget, self.ops.try_stack_candidate(task, prep, bctx.cfg)).await
+        {
+            Ok(res) => res.map_err(PipelineError::Fatal),
+            Err(()) => Ok(StackCandidateOutcome::TempFail {
+                error: format!(
+                    "integration_stack timed out after {}s",
+                    timeout_secs_label(budget)
+                ),
+            }),
+        }
+    }
+
+    async fn call_verify_stack(
+        &self,
+        bctx: &BatchRunCtx<'_>,
+        prep: &IntegrationPrepReceipt,
+        stacked: &[&Node],
+        scope: &PreSubmitCheckScope,
+        touched_files: &[String],
+        only_check: Option<&str>,
+    ) -> Result<VerifyStackOutcome, PipelineError> {
+        let default = Duration::from_secs(bctx.cfg.landing.effective_verify_timeout_secs());
+        let Some(budget) = bctx.remaining_op_budget(default) else {
+            return Ok(VerifyStackOutcome::TempFail {
+                error: bctx.verify_budget_exhausted_msg(),
+                timed_out: true,
+            });
+        };
+        let fut = async {
+            match only_check {
+                Some(check) => {
+                    self.ops
+                        .verify_stack_check(prep, stacked, scope, touched_files, check, bctx.cfg)
+                        .await
+                }
+                None => {
+                    self.ops
+                        .verify_merged_stack(prep, stacked, scope, touched_files, bctx.cfg)
+                        .await
+                }
+            }
+        };
+        match run_with_op_deadline(budget, fut).await {
+            Ok(res) => res.map_err(PipelineError::Fatal),
+            Err(()) => {
+                let target = only_check.unwrap_or("pre-submit verification");
+                Ok(VerifyStackOutcome::TempFail {
+                    error: format!("{target} timed out after {}s", timeout_secs_label(budget)),
+                    timed_out: true,
+                })
+            }
+        }
+    }
+
+    async fn call_check_head_and_rebase(
+        &self,
+        base_rev: Option<u64>,
+        stacked: &[&Node],
+        touched_files: &[String],
+        prep: &IntegrationPrepReceipt,
+        cfg: &FlywheelConfig,
+    ) -> Result<HeadRebaseOutcome, PipelineError> {
+        let budget = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+        match run_with_op_deadline(
+            budget,
+            self.ops
+                .check_head_and_rebase(base_rev, stacked, touched_files, prep, cfg),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(PipelineError::Fatal),
+            Err(()) => Ok(HeadRebaseOutcome::TempFail {
+                error: format!(
+                    "integration_rebase timed out after {}s",
+                    timeout_secs_label(budget)
+                ),
+            }),
+        }
     }
 
     fn update_merge_train_state(
@@ -627,6 +1036,86 @@ impl<'a> MergeTrainCoordinator<'a> {
             state.backoff_until_ms = None;
             state.baseline_red = None;
         });
+    }
+
+    fn record_tempfail_deferral(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        fallback_candidates: &[String],
+        err: &str,
+    ) {
+        let now_ms = self.store().now_ms();
+        let bounded = truncate_cached_failure_error(
+            trim_non_empty(err).unwrap_or("transient merge-train deferral"),
+        );
+        let preserve_red = bctx.should_preserve_baseline_red();
+        let (mut state, ver) = match self.train.load_merge_train_state() {
+            Ok((s, v)) => (s, Some(v)),
+            Err(load_err) => {
+                eprintln!(
+                    "[flywheel.merge_train] failed loading state to record deferral: {load_err}"
+                );
+                (MergeTrainState::default(), None)
+            }
+        };
+        let candidate_task_ids = state
+            .active_prep
+            .take()
+            .map(|p| p.candidate_task_ids)
+            .unwrap_or_else(|| fallback_candidates.to_vec());
+        for id in &candidate_task_ids {
+            let already_accounted = bctx.report.submitted.iter().any(|(s, _)| s == id)
+                || bctx.report.conflicts.iter().any(|s| s == id)
+                || bctx.report.tempfails.iter().any(|s| s == id)
+                || bctx.report.failed.iter().any(|s| s == id)
+                || bctx.report.deferred.iter().any(|s| s == id);
+            if !already_accounted {
+                bctx.report.deferred.push(id.clone());
+            }
+        }
+        // Transient `EX_TEMPFAIL` (e.g. commit-index/replica lag) and moving-`base_rev` deferrals
+        // never increment `consecutive_errors` or stall behind the 5m hard-error backoff cap.
+        let delay_ms = compute_tempfail_defer_backoff_ms(bctx.cfg.landing.retry_backoff_ms);
+        let backoff_until = (delay_ms > 0).then(|| now_ms.saturating_add(delay_ms));
+        state.last_error = Some(bounded.clone());
+        state.last_error_phase = Some(bctx.phase.to_string());
+        state.last_error_at_ms = Some(now_ms);
+        state.backoff_until_ms = if preserve_red {
+            state
+                .backoff_until_ms
+                .into_iter()
+                .chain(backoff_until)
+                .max()
+        } else {
+            backoff_until
+        };
+        if !preserve_red {
+            state.baseline_red = None;
+        }
+        state.next_batch_seq = self.train.current_batch_seq();
+        state.updated_at_ms = now_ms;
+        let consecutive = state.consecutive_errors;
+        if let Some(ver) = ver {
+            if let Err(save_err) = self.train.save_merge_train_state(&state, ver) {
+                eprintln!("[flywheel.merge_train] failed saving deferral state: {save_err}");
+            }
+        }
+        let _ = self.emit_batch_event(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            bctx.batch_id,
+            json!({
+                "action": ACTION_MERGE_TRAIN_DEFERRED,
+                "reason": REASON_TEMPFAIL,
+                "batch_id": bctx.batch_id,
+                "phase": bctx.phase,
+                "error": bounded,
+                "deferred_at_ms": now_ms,
+                "consecutive_errors": consecutive,
+                "backoff_ms": delay_ms,
+                "backoff_until_ms": state.backoff_until_ms,
+                "candidate_task_ids": candidate_task_ids,
+            }),
+        );
     }
 
     fn record_failure(
@@ -777,6 +1266,7 @@ impl<'a> MergeTrainCoordinator<'a> {
             && !crate::landing_gate::is_exempt_from_landing_gate(&t.tags, &t.body)
             && task_pending_cl_str(t).is_some()
             && !self.train.is_candidate_cooled_down(&t.id, now_ms)
+            && !crate::ui_lane::is_ui_express_submit_candidate(&self.train.current_config(), t)
     }
 
     fn filter_ready_candidates(&self, approved: &[Node], now_ms: i64) -> Vec<Node> {
@@ -856,7 +1346,7 @@ impl<'a> MergeTrainCoordinator<'a> {
         &self,
         bctx: &mut BatchRunCtx<'_>,
         initial_candidates: Vec<Node>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PipelineError> {
         let batch_id = bctx.batch_id;
         let prep_start_ms = bctx.prep_start_ms;
         let cfg = bctx.cfg;
@@ -912,6 +1402,7 @@ impl<'a> MergeTrainCoordinator<'a> {
 
         // 3. Combined parallel pre-submit verification + binary search culprit peeling.
         bctx.phase = PHASE_VERIFYING;
+        bctx.arm_verify_deadline();
         let verify_start_ms = self.store().now_ms();
         let _ = self.update_merge_train_state(|state, _| {
             state.active_prep = Some(ActivePrepState {
@@ -969,8 +1460,7 @@ impl<'a> MergeTrainCoordinator<'a> {
         let touched_before_rebase = collect_touched_files(&stacked);
         let stacked_refs: Vec<&Node> = stacked.iter().map(|s| &s.task).collect();
         match self
-            .ops
-            .check_head_and_rebase(
+            .call_check_head_and_rebase(
                 prep_receipt.base_rev,
                 &stacked_refs,
                 &touched_before_rebase,
@@ -993,6 +1483,8 @@ impl<'a> MergeTrainCoordinator<'a> {
                 prep_receipt.base_rev =
                     Some(prep_receipt.base_rev.map_or(head_rev, |b| b.max(head_rev)));
                 head_rebased = true;
+                bctx.phase = PHASE_VERIFYING;
+                self.refresh_verifying_prep(bctx, prep_receipt.base_rev, &stacked);
                 self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
                     .await?;
             }
@@ -1031,6 +1523,8 @@ impl<'a> MergeTrainCoordinator<'a> {
                     prep_receipt = rebuilt.0;
                     stacked = rebuilt.1;
                     if !stacked.is_empty() {
+                        bctx.phase = PHASE_VERIFYING;
+                        self.refresh_verifying_prep(bctx, prep_receipt.base_rev, &stacked);
                         self.verify_and_peel(bctx, &mut prep_receipt, &mut stacked)
                             .await?;
                     }
@@ -1069,7 +1563,13 @@ impl<'a> MergeTrainCoordinator<'a> {
             }),
         )?;
 
-        // 6. Submit green batch back-to-back via `SubmitRunner` (concurrent across disjoint scopes,
+        // 6. Safe pre-submit pause checkpoint: if an operator paused the submit lane while this
+        //    batch was assembling/verifying, halt cleanly before launching any submit command.
+        if self.train.is_submit_paused().unwrap_or(false) {
+            return Ok(());
+        }
+
+        // 7. Submit green batch back-to-back via `SubmitRunner` (concurrent across disjoint scopes,
         //    serializing overlapping scopes in stack order).
         bctx.phase = PHASE_SUBMITTING;
         let _ = self.set_active_prep(Some(ActivePrepState {
@@ -1157,9 +1657,34 @@ impl<'a> MergeTrainCoordinator<'a> {
                 active_scopes.push((task.id.clone(), candidate_scopes));
                 let ops = Arc::clone(&self.ops);
                 let cfg_c = cfg.clone();
+                let default_budget = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+                let op_budget = bctx.remaining_op_budget(default_budget);
+                let exhausted_msg = op_budget
+                    .is_none()
+                    .then(|| bctx.verify_budget_exhausted_msg());
                 join_set.spawn(async move {
                     let _permit = permit;
-                    let res = ops.prepare_candidate_disjoint(&task, &cfg_c).await;
+                    let res = match op_budget {
+                        Some(budget) => {
+                            match run_with_op_deadline(
+                                budget,
+                                ops.prepare_candidate_disjoint(&task, &cfg_c),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(()) => Ok(CandidatePrepOutcome::TempFail {
+                                    error: format!(
+                                        "pre_submit_guard timed out after {}s",
+                                        timeout_secs_label(budget)
+                                    ),
+                                }),
+                            }
+                        }
+                        None => Ok(CandidatePrepOutcome::TempFail {
+                            error: exhausted_msg.unwrap_or_default(),
+                        }),
+                    };
                     (task, res)
                 });
             }
@@ -1221,34 +1746,46 @@ impl<'a> MergeTrainCoordinator<'a> {
     }
 
     /// Prepares the integration workspace while enforcing any known minimum revision strictly as a
-    /// lower bound. If an `@HEAD` prepare reports a revision behind the floor (e.g. replica lag),
+    /// lower bound. Preserves transient `PromoteCmdError::TempFail` (e.g. `EX_TEMPFAIL` exit 75
+    /// commit-index/replica lag or bounded timeout) so the batch defers promptly without burning
+    /// `consecutive_errors`. If an `@HEAD` prepare succeeds with a revision behind the floor,
     /// retries once with `Some(floor)` and fails closed if the workspace still lags.
     async fn prepare_workspace(
         &self,
+        bctx: &BatchRunCtx<'_>,
         target: PrepareBase,
-        cfg: &FlywheelConfig,
-    ) -> Result<IntegrationPrepReceipt, String> {
+    ) -> Result<IntegrationPrepReceipt, PipelineError> {
+        let cfg = bctx.cfg;
+        let default = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+        let Some(budget) = bctx.remaining_op_budget(default) else {
+            return Err(PipelineError::TempFail(bctx.verify_budget_exhausted_msg()));
+        };
         let (requested, min_rev) = match target {
             PrepareBase::Head { min_rev } => (None, min_rev),
             PrepareBase::AtLeast(rev) => (rev, rev),
         };
-        let mut receipt = self.ops.reset_and_prepare(requested, cfg).await?;
+        let mut receipt = self.call_reset_and_prepare(requested, cfg, budget).await?;
         let Some(floor) = min_rev.filter(|&r| r > 0) else {
             return Ok(receipt);
         };
         match receipt.base_rev {
             Some(rev) if rev < floor => {
                 if requested != Some(floor) {
-                    receipt = self.ops.reset_and_prepare(Some(floor), cfg).await?;
+                    let Some(retry_budget) = bctx.remaining_op_budget(default) else {
+                        return Err(PipelineError::TempFail(bctx.verify_budget_exhausted_msg()));
+                    };
+                    receipt = self
+                        .call_reset_and_prepare(Some(floor), cfg, retry_budget)
+                        .await?;
                 }
                 match receipt.base_rev {
                     Some(r) if r >= floor => Ok(receipt),
-                    Some(r) => Err(format!(
+                    Some(r) => Err(PipelineError::Fatal(format!(
                         "integration workspace base_rev {r} lags required minimum revision {floor}"
-                    )),
-                    None => Err(format!(
+                    ))),
+                    None => Err(PipelineError::Fatal(format!(
                         "integration workspace did not report base_rev after retrying floor {floor} (previous {rev})"
-                    )),
+                    ))),
                 }
             }
             Some(_) => Ok(receipt),
@@ -1265,9 +1802,8 @@ impl<'a> MergeTrainCoordinator<'a> {
         base: PrepareBase,
         candidates: Vec<Node>,
         publish_base_rev: bool,
-    ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), String> {
-        let cfg = bctx.cfg;
-        let prep_receipt = self.prepare_workspace(base, cfg).await?;
+    ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), PipelineError> {
+        let prep_receipt = self.prepare_workspace(bctx, base).await?;
         if publish_base_rev {
             let _ = self.set_active_prep(Some(ActivePrepState {
                 batch_id: bctx.batch_id,
@@ -1279,9 +1815,20 @@ impl<'a> MergeTrainCoordinator<'a> {
             }));
         }
         let mut stacked = Vec::with_capacity(candidates.len());
+        self.stack_candidates_onto(bctx, &prep_receipt, &mut stacked, candidates)
+            .await?;
+        Ok((prep_receipt, stacked))
+    }
 
+    async fn stack_candidates_onto(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        prep_receipt: &IntegrationPrepReceipt,
+        stacked: &mut Vec<StackedCandidate>,
+        candidates: Vec<Node>,
+    ) -> Result<(), PipelineError> {
         for cand in candidates {
-            match self.ops.try_stack_candidate(&cand, &prep_receipt, cfg).await? {
+            match self.call_try_stack(bctx, &cand, prep_receipt).await? {
                 StackCandidateOutcome::Merged { changed_files, .. } => {
                     let files = if changed_files.is_empty() {
                         extract_task_scopes(&cand)
@@ -1331,7 +1878,7 @@ impl<'a> MergeTrainCoordinator<'a> {
                 }
             }
         }
-        Ok((prep_receipt, stacked))
+        Ok(())
     }
 
     async fn rebuild_stack(
@@ -1339,7 +1886,7 @@ impl<'a> MergeTrainCoordinator<'a> {
         bctx: &mut BatchRunCtx<'_>,
         base_rev: Option<u64>,
         items: &[StackedCandidate],
-    ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), String> {
+    ) -> Result<(IntegrationPrepReceipt, Vec<StackedCandidate>), PipelineError> {
         let nodes: Vec<Node> = items.iter().map(|s| s.task.clone()).collect();
         self.assemble_speculative_stack(bctx, PrepareBase::AtLeast(base_rev), nodes, false)
             .await
@@ -1362,6 +1909,58 @@ impl<'a> MergeTrainCoordinator<'a> {
                 stage,
             );
         }
+    }
+
+    /// Aborts an exhausted `verifying` phase without wedging the train, peeling any innocent task,
+    /// or incrementing `consecutive_errors`: puts `stacked[0]` on bounded per-candidate `TempFail`
+    /// cooldown (so a persistently wedged head candidate cannot starve siblings) and leaves
+    /// `stacked[1..]` untouched in `status:approved` (`report.deferred`) for immediate next-tick
+    /// assembly.
+    fn defer_on_verify_phase_exhausted(
+        &self,
+        bctx: &mut BatchRunCtx<'_>,
+        stacked: &mut Vec<StackedCandidate>,
+        error: &str,
+    ) {
+        if stacked.is_empty() {
+            return;
+        }
+        let fallback = bctx.verify_budget_exhausted_msg();
+        let raw = trim_non_empty(error).unwrap_or(&fallback);
+        let bounded = truncate_cached_failure_error(raw);
+        let mut iter = stacked.drain(..);
+        let head = iter.next().expect("stacked checked non-empty");
+        let head_id = head.task.id.clone();
+        self.apply_outcome_isolated(
+            bctx,
+            &head.task,
+            SubmitOutcome::TempFail {
+                error: bounded.clone(),
+            },
+            "verify_phase_timeout",
+        );
+        let mut deferred_ids = Vec::new();
+        for item in iter {
+            let id = item.task.id;
+            if !bctx.report.deferred.iter().any(|existing| existing == &id) {
+                bctx.report.deferred.push(id.clone());
+            }
+            deferred_ids.push(id);
+        }
+        let _ = self.emit_batch_event(
+            EVENT_TRACE_PROMOTE_TRAIN,
+            bctx.batch_id,
+            json!({
+                "action": ACTION_MERGE_TRAIN_DEFERRED,
+                "reason": REASON_VERIFY_TIMEOUT,
+                "batch_id": bctx.batch_id,
+                "phase": bctx.phase,
+                "error": bounded,
+                "budget_secs": timeout_secs_label(bctx.verify_budget),
+                "tempfail_task_id": head_id,
+                "deferred_task_ids": deferred_ids,
+            }),
+        );
     }
 
     fn refresh_verifying_prep(
@@ -1387,7 +1986,7 @@ impl<'a> MergeTrainCoordinator<'a> {
         stacked: &mut Vec<StackedCandidate>,
         keep_len: usize,
         error: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), PipelineError> {
         let active_red = bctx
             .prior_baseline_red
             .as_ref()
@@ -1422,10 +2021,17 @@ impl<'a> MergeTrainCoordinator<'a> {
                 "error": bounded,
             }),
         );
-        let (rebuilt_prep, rebuilt_stacked) =
-            self.rebuild_stack(bctx, prep.base_rev, stacked).await?;
-        *prep = rebuilt_prep;
-        *stacked = rebuilt_stacked;
+        match self.rebuild_stack(bctx, prep.base_rev, stacked).await {
+            Ok((rebuilt_prep, rebuilt_stacked)) => {
+                *prep = rebuilt_prep;
+                *stacked = rebuilt_stacked;
+            }
+            Err(PipelineError::TempFail(e)) if bctx.verify_phase_exhausted() => {
+                self.defer_on_verify_phase_exhausted(bctx, stacked, &e);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
         if !stacked.is_empty() {
             self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
         }
@@ -1440,8 +2046,8 @@ impl<'a> MergeTrainCoordinator<'a> {
         bctx: &mut BatchRunCtx<'_>,
         prep: &mut IntegrationPrepReceipt,
         stacked: &mut Vec<StackedCandidate>,
-    ) -> Result<bool, String> {
-        if stacked.iter().any(|s| task_priority(&s.task) <= 0) {
+    ) -> Result<bool, PipelineError> {
+        if bctx.verify_phase_exhausted() || stacked.iter().any(|s| task_priority(&s.task) <= 0) {
             return Ok(false);
         }
         let now_ms = self.store().now_ms();
@@ -1488,16 +2094,18 @@ impl<'a> MergeTrainCoordinator<'a> {
     /// heals `failing_check` solo on clean `base_rev`.
     async fn try_rescue_stacked_p0_repair(
         &self,
+        bctx: &BatchRunCtx<'_>,
         base_rev: Option<u64>,
-        prior_baseline_red: Option<&BaselineRedDiagnostic>,
         stacked: &[StackedCandidate],
         failing_check: &str,
-        cfg: &FlywheelConfig,
-    ) -> Result<Option<(IntegrationPrepReceipt, StackedCandidate)>, String> {
-        if stacked.len() <= 1 {
+    ) -> Result<Option<(IntegrationPrepReceipt, StackedCandidate)>, PipelineError> {
+        if stacked.len() <= 1 || bctx.verify_phase_exhausted() {
             return Ok(None);
         }
-        let active_red = prior_baseline_red.filter(|d| d.base_rev == base_rev);
+        let active_red = bctx
+            .prior_baseline_red
+            .as_ref()
+            .filter(|d| d.base_rev == base_rev);
         let mut rescue_tail: Vec<&StackedCandidate> = stacked[1..]
             .iter()
             .filter(|s| task_priority(&s.task) <= 0)
@@ -1510,18 +2118,17 @@ impl<'a> MergeTrainCoordinator<'a> {
             );
         }
         for cand in rescue_tail.into_iter().take(MAX_P0_SOLO_REPAIR_PROBES) {
+            if bctx.verify_phase_exhausted() {
+                return Ok(None);
+            }
             let solo_prep = match self
-                .prepare_workspace(PrepareBase::AtLeast(base_rev), cfg)
+                .prepare_workspace(bctx, PrepareBase::AtLeast(base_rev))
                 .await
             {
                 Ok(p) => p,
                 Err(_) => return Ok(None),
             };
-            let solo = match self
-                .ops
-                .try_stack_candidate(&cand.task, &solo_prep, cfg)
-                .await?
-            {
+            let solo = match self.call_try_stack(bctx, &cand.task, &solo_prep).await? {
                 StackCandidateOutcome::Merged { changed_files, .. } => StackedCandidate {
                     task: cand.task.clone(),
                     changed_files: if changed_files.is_empty() {
@@ -1536,8 +2143,14 @@ impl<'a> MergeTrainCoordinator<'a> {
             let scope = classify_presubmit_scope(&touched);
             let refs = [&solo.task];
             if let Ok(VerifyStackOutcome::Passed { .. }) = self
-                .ops
-                .verify_stack_check(&solo_prep, &refs, &scope, &touched, failing_check, cfg)
+                .call_verify_stack(
+                    bctx,
+                    &solo_prep,
+                    &refs,
+                    &scope,
+                    &touched,
+                    Some(failing_check),
+                )
                 .await
             {
                 return Ok(Some((solo_prep, solo)));
@@ -1590,19 +2203,23 @@ impl<'a> MergeTrainCoordinator<'a> {
         bctx: &mut BatchRunCtx<'_>,
         prep: &mut IntegrationPrepReceipt,
         stacked: &mut Vec<StackedCandidate>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PipelineError> {
         let cfg = bctx.cfg;
         bctx.stack_verified = false;
         let mut baseline_advance_retries: u8 = 0;
         let mut mid_verify_p0_preempted = false;
         let mut rescued_p0_solo = false;
         while !stacked.is_empty() {
+            if bctx.verify_phase_exhausted() {
+                let msg = bctx.verify_budget_exhausted_msg();
+                self.defer_on_verify_phase_exhausted(bctx, stacked, &msg);
+                return Ok(());
+            }
             let touched = collect_touched_files(stacked);
             let scope = classify_presubmit_scope(&touched);
             let refs: Vec<&Node> = stacked.iter().map(|s| &s.task).collect();
             match self
-                .ops
-                .verify_merged_stack(prep, &refs, &scope, &touched, cfg)
+                .call_verify_stack(bctx, prep, &refs, &scope, &touched, None)
                 .await?
             {
                 VerifyStackOutcome::Passed { .. } => {
@@ -1611,6 +2228,10 @@ impl<'a> MergeTrainCoordinator<'a> {
                 }
                 VerifyStackOutcome::TempFail { error, timed_out } => {
                     if timed_out && stacked.len() > 1 {
+                        if bctx.verify_phase_exhausted() {
+                            self.defer_on_verify_phase_exhausted(bctx, stacked, &error);
+                            return Ok(());
+                        }
                         let mid = stacked.len() / 2;
                         self.shrink_stack_after_verify_timeout(bctx, prep, stacked, mid, &error)
                             .await?;
@@ -1644,10 +2265,17 @@ impl<'a> MergeTrainCoordinator<'a> {
                     };
                     // Binary-search culprit isolation on prefixes `stacked[..=mid]`, probing clean
                     // `base_rev` before peeling index `0` (including single-task batches).
-                    let (culprit_idx, culprit_msg) = match self
+                    let bisect_outcome = match self
                         .binary_isolate_culprit(bctx, prep, stacked, initial, cfg)
-                        .await?
+                        .await
                     {
+                        Ok(o) => o,
+                        Err(PipelineError::TempFail(e)) if bctx.verify_phase_exhausted() => {
+                            BisectOutcome::PhaseTimedOut { error: e }
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let (culprit_idx, culprit_msg) = match bisect_outcome {
                         BisectOutcome::Isolated {
                             culprit_idx,
                             reason,
@@ -1660,11 +2288,10 @@ impl<'a> MergeTrainCoordinator<'a> {
                             if !rescued_p0_solo {
                                 if let Some((solo_prep, solo)) = self
                                     .try_rescue_stacked_p0_repair(
+                                        bctx,
                                         base_rev,
-                                        bctx.prior_baseline_red.as_ref(),
                                         stacked,
                                         &failing_check,
-                                        cfg,
                                     )
                                     .await?
                                 {
@@ -1709,27 +2336,67 @@ impl<'a> MergeTrainCoordinator<'a> {
                             });
                             return Ok(());
                         }
-                        BisectOutcome::BaselineAdvanced { base_rev } => {
-                            if baseline_advance_retries >= 1 {
-                                return Err(format!(
-                                    "base_rev kept advancing while verifying `{}` (latest {}); aborting without peeling",
+                        BisectOutcome::BaselineAdvanced { base_rev, verified } => {
+                            if baseline_advance_retries >= MAX_BASELINE_ADVANCE_RETRIES {
+                                return Err(PipelineError::TempFail(format!(
+                                    "base_rev kept advancing while verifying `{}` (latest {}); deferring without peeling",
                                     stacked[0].task.id,
                                     format_base_rev(base_rev)
-                                ));
+                                )));
+                            }
+                            if bctx.verify_phase_exhausted() {
+                                let msg = bctx.verify_budget_exhausted_msg();
+                                self.defer_on_verify_phase_exhausted(bctx, stacked, &msg);
+                                return Ok(());
                             }
                             baseline_advance_retries += 1;
-                            let (rebuilt_prep, rebuilt_stacked) =
-                                self.rebuild_stack(bctx, base_rev, stacked).await?;
-                            *prep = rebuilt_prep;
-                            *stacked = rebuilt_stacked;
+                            let prev_len = stacked.len();
+                            if let Some((vprep, mut vprefix, next_idx)) = verified {
+                                let tail = stacked[next_idx..]
+                                    .iter()
+                                    .map(|s| s.task.clone())
+                                    .collect();
+                                self.stack_candidates_onto(bctx, &vprep, &mut vprefix, tail)
+                                    .await?;
+                                *prep = vprep;
+                                *stacked = vprefix;
+                            } else {
+                                match self.rebuild_stack(bctx, base_rev, stacked).await {
+                                    Ok((rebuilt_prep, rebuilt_stacked)) => {
+                                        *prep = rebuilt_prep;
+                                        *stacked = rebuilt_stacked;
+                                    }
+                                    Err(PipelineError::TempFail(e))
+                                        if bctx.verify_phase_exhausted() =>
+                                    {
+                                        self.defer_on_verify_phase_exhausted(bctx, stacked, &e);
+                                        return Ok(());
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if stacked.len() < prev_len {
+                                baseline_advance_retries = 0;
+                            }
+                            if !stacked.is_empty() {
+                                self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
+                            }
                             continue;
                         }
                         BisectOutcome::PrefixTimedOut { keep_len, error } => {
+                            if bctx.verify_phase_exhausted() {
+                                self.defer_on_verify_phase_exhausted(bctx, stacked, &error);
+                                return Ok(());
+                            }
                             self.shrink_stack_after_verify_timeout(
                                 bctx, prep, stacked, keep_len, &error,
                             )
                             .await?;
                             continue;
+                        }
+                        BisectOutcome::PhaseTimedOut { error } => {
+                            self.defer_on_verify_phase_exhausted(bctx, stacked, &error);
+                            return Ok(());
                         }
                         BisectOutcome::TempFail { error } => {
                             self.defer_stacked_tempfail(bctx, stacked, &error, "bisect_tempfail");
@@ -1748,10 +2415,26 @@ impl<'a> MergeTrainCoordinator<'a> {
                     if stacked.is_empty() {
                         return Ok(());
                     }
-                    let (rebuilt_prep, rebuilt_stacked) =
-                        self.rebuild_stack(bctx, prep.base_rev, stacked).await?;
-                    *prep = rebuilt_prep;
-                    *stacked = rebuilt_stacked;
+                    baseline_advance_retries = 0;
+                    if bctx.verify_phase_exhausted() {
+                        let msg = bctx.verify_budget_exhausted_msg();
+                        self.defer_on_verify_phase_exhausted(bctx, stacked, &msg);
+                        return Ok(());
+                    }
+                    match self.rebuild_stack(bctx, prep.base_rev, stacked).await {
+                        Ok((rebuilt_prep, rebuilt_stacked)) => {
+                            *prep = rebuilt_prep;
+                            *stacked = rebuilt_stacked;
+                        }
+                        Err(PipelineError::TempFail(e)) if bctx.verify_phase_exhausted() => {
+                            self.defer_on_verify_phase_exhausted(bctx, stacked, &e);
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if !stacked.is_empty() {
+                        self.refresh_verifying_prep(bctx, prep.base_rev, stacked);
+                    }
                 }
             }
         }
@@ -1765,27 +2448,33 @@ impl<'a> MergeTrainCoordinator<'a> {
         stacked: &[StackedCandidate],
         initial: VerifyFailureCtx,
         cfg: &FlywheelConfig,
-    ) -> Result<BisectOutcome, String> {
+    ) -> Result<BisectOutcome, PipelineError> {
         let mut lo: usize = 0;
         let mut hi: usize = stacked.len() - 1;
         let target_check = initial.failing_check.clone();
         let mut culprit_msg = initial.reason.clone();
         let mut verify_failure = Some(initial);
+        let mut bisect_floor = prep.base_rev;
         let mut latest_passed_base_rev: Option<u64> = None;
+        let mut last_passed_prefix: Option<(IntegrationPrepReceipt, Vec<StackedCandidate>)> = None;
 
         while lo < hi {
+            if bctx.verify_phase_exhausted() {
+                return Ok(BisectOutcome::PhaseTimedOut {
+                    error: bctx.verify_budget_exhausted_msg(),
+                });
+            }
+            last_passed_prefix = None;
             let mid = lo + (hi - lo) / 2;
             let prefix = &stacked[..=mid];
             let sub_prep = self
-                .prepare_workspace(PrepareBase::AtLeast(prep.base_rev), cfg)
+                .prepare_workspace(bctx, PrepareBase::AtLeast(bisect_floor))
                 .await?;
+            bisect_floor = bisect_floor.max(sub_prep.base_rev);
+            self.refresh_verifying_prep(bctx, sub_prep.base_rev.or(prep.base_rev), stacked);
             let mut sub_kept = Vec::with_capacity(prefix.len());
             for (i, item) in prefix.iter().enumerate() {
-                match self
-                    .ops
-                    .try_stack_candidate(&item.task, &sub_prep, cfg)
-                    .await?
-                {
+                match self.call_try_stack(bctx, &item.task, &sub_prep).await? {
                     StackCandidateOutcome::Merged { changed_files, .. } => {
                         let files = if changed_files.is_empty() {
                             item.changed_files.clone()
@@ -1807,6 +2496,9 @@ impl<'a> MergeTrainCoordinator<'a> {
                     }
                     StackCandidateOutcome::AlreadySubmitted { .. } => {}
                     StackCandidateOutcome::TempFail { error } => {
+                        if bctx.verify_phase_exhausted() {
+                            return Ok(BisectOutcome::PhaseTimedOut { error });
+                        }
                         return Ok(BisectOutcome::TempFail { error });
                     }
                 }
@@ -1818,12 +2510,19 @@ impl<'a> MergeTrainCoordinator<'a> {
             let scope = classify_presubmit_scope(&touched);
             let refs: Vec<&Node> = sub_kept.iter().map(|s| &s.task).collect();
             match self
-                .ops
-                .verify_stack_check(&sub_prep, &refs, &scope, &touched, &target_check, cfg)
+                .call_verify_stack(
+                    bctx,
+                    &sub_prep,
+                    &refs,
+                    &scope,
+                    &touched,
+                    Some(&target_check),
+                )
                 .await?
             {
                 VerifyStackOutcome::Passed { .. } => {
                     latest_passed_base_rev = latest_passed_base_rev.max(sub_prep.base_rev);
+                    last_passed_prefix = Some((sub_prep, sub_kept));
                     lo = mid + 1;
                 }
                 VerifyStackOutcome::Failed {
@@ -1842,6 +2541,9 @@ impl<'a> MergeTrainCoordinator<'a> {
                     hi = mid;
                 }
                 VerifyStackOutcome::TempFail { error, timed_out } => {
+                    if timed_out && bctx.verify_phase_exhausted() {
+                        return Ok(BisectOutcome::PhaseTimedOut { error });
+                    }
                     if timed_out && sub_kept.len() > 1 {
                         let keep_len = lo.max(prefix.len() / 2);
                         return Ok(BisectOutcome::PrefixTimedOut { keep_len, error });
@@ -1853,30 +2555,37 @@ impl<'a> MergeTrainCoordinator<'a> {
         if lo == 0 {
             if let Some(failure) = verify_failure {
                 return self
-                    .probe_baseline_for_candidate(bctx, 0, &stacked[0], failure, cfg)
+                    .probe_baseline_for_candidate(bctx, stacked, 0, failure)
                     .await;
             }
         } else if let Some(failure) = verify_failure {
-            // If a prefix passed only after `@HEAD` advanced past the revision where the enclosing
-            // suffix failed, rebuild and re-verify on the newer `base_rev` before blaming `lo`.
-            if matches!(
-                (failure.base_rev, latest_passed_base_rev),
-                (Some(fail_rev), Some(pass_rev)) if pass_rev > fail_rev
-            ) {
-                return Ok(BisectOutcome::BaselineAdvanced {
-                    base_rev: latest_passed_base_rev,
-                });
-            }
-            // If `stacked[..lo]` passed under a narrower `BatchTier` than the failing stack
-            // (e.g. `[ui_only, code]` where `ui_only` runs `doctor --ui-only` and skips `rust`, or
-            // `[docs_only, ui_only|code]` where `docs_only` skips `frontend`/`rust`), probe clean
-            // `base_rev` under `failure`'s tier before blaming `stacked[lo]`. Same-tier stacks run
-            // zero extra clean-baseline probes.
+            // If `stacked[..lo]` passed under a narrower `BatchTier` or UI-budget scope than the
+            // failing stack (e.g. `[ui_only, code]` or `[docs_only, ui_only|code]`), probe clean
+            // `base_rev` under `failure`'s tier before re-checking or blaming `stacked[lo]`.
+            // Same-tier stacks run zero extra clean-baseline probes.
             if failure.failing_check != CHECK_DOC_HYGIENE
                 && prefix_tier_differs_from_failure(prep, &stacked[..lo], &failure, cfg)
             {
                 return self
-                    .probe_baseline_for_candidate(bctx, lo, &stacked[lo], failure, cfg)
+                    .probe_baseline_for_candidate(bctx, stacked, lo, failure)
+                    .await;
+            }
+            // If `stacked[..lo]` passed on a newer `base_rev` than `failure.base_rev`, extend that
+            // workspace with `stacked[lo]` so genuine culprits peel without livelocking on `@HEAD`.
+            if matches!(
+                (failure.base_rev, latest_passed_base_rev),
+                (Some(fail_rev), Some(pass_rev)) if pass_rev > fail_rev
+            ) {
+                let Some((p, pfx)) =
+                    last_passed_prefix.filter(|(p, _)| p.base_rev == latest_passed_base_rev)
+                else {
+                    return Ok(BisectOutcome::BaselineAdvanced {
+                        base_rev: latest_passed_base_rev,
+                        verified: None,
+                    });
+                };
+                return self
+                    .recheck_on_base(bctx, &p, pfx, &stacked[lo..=lo], lo, failure)
                     .await;
             }
         }
@@ -1889,39 +2598,51 @@ impl<'a> MergeTrainCoordinator<'a> {
     async fn probe_baseline_for_candidate(
         &self,
         bctx: &mut BatchRunCtx<'_>,
+        stacked: &[StackedCandidate],
         culprit_idx: usize,
-        candidate: &StackedCandidate,
         failure: VerifyFailureCtx,
-        cfg: &FlywheelConfig,
-    ) -> Result<BisectOutcome, String> {
+    ) -> Result<BisectOutcome, PipelineError> {
+        if bctx.verify_phase_exhausted() {
+            return Ok(BisectOutcome::PhaseTimedOut {
+                error: bctx.verify_budget_exhausted_msg(),
+            });
+        }
+        let candidate = &stacked[culprit_idx];
         let base_prep = self
-            .prepare_workspace(PrepareBase::AtLeast(failure.base_rev), cfg)
+            .prepare_workspace(bctx, PrepareBase::AtLeast(failure.base_rev))
             .await
             .map_err(|err| {
-                format!(
-                    "failed preparing clean base_rev {} to verify `{}` before peeling `{}`: {err}",
-                    format_base_rev(failure.base_rev),
-                    failure.failing_check,
-                    candidate.task.id
-                )
+                let wrap = |msg: String| {
+                    format!(
+                        "failed preparing clean base_rev {} to verify `{}` before peeling `{}`: {msg}",
+                        format_base_rev(failure.base_rev),
+                        failure.failing_check,
+                        candidate.task.id
+                    )
+                };
+                match err {
+                    PipelineError::TempFail(msg) => PipelineError::TempFail(wrap(msg)),
+                    PipelineError::Fatal(msg) => PipelineError::Fatal(wrap(msg)),
+                }
             })?;
+        self.refresh_verifying_prep(bctx, base_prep.base_rev.or(failure.base_rev), stacked);
         let base_rev_label = format_base_rev(base_prep.base_rev);
         let outcome = self
-            .ops
-            .verify_stack_check(
+            .call_verify_stack(
+                bctx,
                 &base_prep,
                 &[],
                 &failure.scope,
                 &failure.touched_files,
-                &failure.failing_check,
-                cfg,
+                Some(&failure.failing_check),
             )
             .await
-            .map_err(|err| {
-                format!(
-                    "failed verifying `{}` on clean base_rev {base_rev_label} before peeling `{}`: {err}",
+            .map_err(|err| match err {
+                PipelineError::TempFail(msg) => PipelineError::TempFail(msg),
+                PipelineError::Fatal(msg) => PipelineError::Fatal(format!(
+                    "failed verifying `{}` on clean base_rev {base_rev_label} before peeling `{}`: {msg}",
                     failure.failing_check, candidate.task.id
-                )
+                )),
             })?;
         match outcome {
             VerifyStackOutcome::Failed {
@@ -1935,10 +2656,20 @@ impl<'a> MergeTrainCoordinator<'a> {
             VerifyStackOutcome::Failed {
                 failing_check,
                 error,
-            } => Err(format!(
+            } => Err(PipelineError::Fatal(format!(
                 "clean base_rev {base_rev_label} failed `{failing_check}` while probing `{}` before peeling `{}`; aborting without peeling: {error}",
                 failure.failing_check, candidate.task.id
-            )),
+            ))),
+            VerifyStackOutcome::TempFail { error, timed_out }
+                if timed_out && bctx.verify_phase_exhausted() =>
+            {
+                Ok(BisectOutcome::PhaseTimedOut {
+                    error: format!(
+                        "clean base_rev {base_rev_label} check `{}` timed out: {error}",
+                        failure.failing_check
+                    ),
+                })
+            }
             VerifyStackOutcome::TempFail { error, .. } => Ok(BisectOutcome::TempFail {
                 error: format!(
                     "clean base_rev {base_rev_label} check `{}` transiently failed: {error}",
@@ -1963,73 +2694,92 @@ impl<'a> MergeTrainCoordinator<'a> {
                         reason: failure.reason,
                     });
                 }
-                self.recheck_candidate_on_advanced_base(
-                    &base_prep,
-                    culprit_idx,
-                    candidate,
-                    failure,
-                    cfg,
-                )
-                .await
+                let sub = &stacked[..=culprit_idx];
+                self.recheck_on_base(bctx, &base_prep, Vec::new(), sub, culprit_idx, failure)
+                    .await
             }
         }
     }
 
-    async fn recheck_candidate_on_advanced_base(
+    async fn recheck_on_base(
         &self,
+        bctx: &BatchRunCtx<'_>,
         base_prep: &IntegrationPrepReceipt,
+        mut prefix: Vec<StackedCandidate>,
+        to_stack: &[StackedCandidate],
         culprit_idx: usize,
-        candidate: &StackedCandidate,
         failure: VerifyFailureCtx,
-        cfg: &FlywheelConfig,
-    ) -> Result<BisectOutcome, String> {
-        let restacked = match self
-            .ops
-            .try_stack_candidate(&candidate.task, base_prep, cfg)
-            .await?
-        {
-            StackCandidateOutcome::Merged { changed_files, .. } => StackedCandidate {
-                task: candidate.task.clone(),
-                changed_files: if changed_files.is_empty() {
-                    candidate.changed_files.clone()
-                } else {
-                    changed_files
-                },
-            },
-            StackCandidateOutcome::AlreadySubmitted { .. } => {
-                return Ok(BisectOutcome::BaselineAdvanced {
-                    base_rev: base_prep.base_rev,
-                });
+    ) -> Result<BisectOutcome, PipelineError> {
+        if bctx.verify_phase_exhausted() {
+            return Ok(BisectOutcome::PhaseTimedOut {
+                error: bctx.verify_budget_exhausted_msg(),
+            });
+        }
+        for (i, item) in to_stack.iter().enumerate() {
+            let is_target = i + 1 == to_stack.len();
+            match self.call_try_stack(bctx, &item.task, base_prep).await? {
+                StackCandidateOutcome::Merged { changed_files, .. } => {
+                    let files = if changed_files.is_empty() {
+                        item.changed_files.clone()
+                    } else {
+                        changed_files
+                    };
+                    prefix.push(StackedCandidate {
+                        task: item.task.clone(),
+                        changed_files: files,
+                    });
+                }
+                StackCandidateOutcome::AlreadySubmitted { .. } if !is_target => {}
+                StackCandidateOutcome::AlreadySubmitted { .. } => {
+                    return Ok(BisectOutcome::BaselineAdvanced {
+                        base_rev: base_prep.base_rev,
+                        verified: None,
+                    });
+                }
+                StackCandidateOutcome::Conflict { error, .. }
+                | StackCandidateOutcome::Fatal { error } => {
+                    return Ok(if is_target {
+                        BisectOutcome::Isolated {
+                            culprit_idx,
+                            reason: format!("stack build failed during bisection: {error}"),
+                        }
+                    } else {
+                        BisectOutcome::BaselineAdvanced {
+                            base_rev: base_prep.base_rev,
+                            verified: None,
+                        }
+                    });
+                }
+                StackCandidateOutcome::TempFail { error } => {
+                    if bctx.verify_phase_exhausted() {
+                        return Ok(BisectOutcome::PhaseTimedOut { error });
+                    }
+                    return Ok(BisectOutcome::TempFail { error });
+                }
             }
-            StackCandidateOutcome::Conflict { error, .. }
-            | StackCandidateOutcome::Fatal { error } => {
-                return Ok(BisectOutcome::Isolated {
-                    culprit_idx,
-                    reason: format!("stack build failed during bisection: {error}"),
-                });
-            }
-            StackCandidateOutcome::TempFail { error } => {
-                return Ok(BisectOutcome::TempFail { error });
-            }
-        };
-        let touched = collect_touched_files(std::slice::from_ref(&restacked));
+        }
+        let target_id = to_stack.last().map_or("", |c| c.task.id.as_str());
+        let touched = collect_touched_files(&prefix);
         let scope = classify_presubmit_scope(&touched);
-        let refs = [&restacked.task];
+        let refs: Vec<&Node> = prefix.iter().map(|s| &s.task).collect();
         let rev_label = format_base_rev(base_prep.base_rev);
         match self
-            .ops
-            .verify_stack_check(
+            .call_verify_stack(
+                bctx,
                 base_prep,
                 &refs,
                 &scope,
                 &touched,
-                &failure.failing_check,
-                cfg,
+                Some(&failure.failing_check),
             )
             .await?
         {
             VerifyStackOutcome::Passed { .. } => Ok(BisectOutcome::BaselineAdvanced {
                 base_rev: base_prep.base_rev,
+                // Reuse in place only when no prefix item was skipped as AlreadySubmitted;
+                // otherwise rebuild so `stack_candidates_onto` records its Submitted receipt.
+                verified: (prefix.len() == culprit_idx + 1)
+                    .then(|| (base_prep.clone(), prefix, culprit_idx + 1)),
             }),
             VerifyStackOutcome::Failed {
                 failing_check,
@@ -2043,10 +2793,21 @@ impl<'a> MergeTrainCoordinator<'a> {
             VerifyStackOutcome::Failed {
                 failing_check,
                 error,
-            } => Err(format!(
-                "re-checking `{}` on advanced base_rev {rev_label} failed `{failing_check}` while probing `{}`; aborting without peeling: {error}",
-                candidate.task.id, failure.failing_check
-            )),
+            } => Err(PipelineError::Fatal(format!(
+                "re-checking `{target_id}` on advanced base_rev {rev_label} failed `{failing_check}` while probing `{}`; aborting without peeling: {error}",
+                failure.failing_check
+            ))),
+            VerifyStackOutcome::TempFail { error, timed_out }
+                if timed_out && bctx.verify_phase_exhausted() =>
+            {
+                Ok(BisectOutcome::PhaseTimedOut { error })
+            }
+            VerifyStackOutcome::TempFail { error, timed_out } if timed_out && prefix.len() > 1 => {
+                Ok(BisectOutcome::PrefixTimedOut {
+                    keep_len: culprit_idx,
+                    error,
+                })
+            }
             VerifyStackOutcome::TempFail { error, .. } => Ok(BisectOutcome::TempFail { error }),
         }
     }
@@ -2056,7 +2817,10 @@ impl<'a> MergeTrainCoordinator<'a> {
         bctx: &mut BatchRunCtx<'_>,
         base_rev: Option<u64>,
         current: &[StackedCandidate],
-    ) -> Result<Option<(IntegrationPrepReceipt, Vec<StackedCandidate>)>, String> {
+    ) -> Result<Option<(IntegrationPrepReceipt, Vec<StackedCandidate>)>, PipelineError> {
+        if bctx.verify_phase_exhausted() {
+            return Ok(None);
+        }
         let now_ms = self.store().now_ms();
         let current_ids: BTreeSet<&str> = current.iter().map(|s| s.task.id.as_str()).collect();
         let min_existing_prio = current
@@ -2128,6 +2892,12 @@ impl<'a> MergeTrainCoordinator<'a> {
         let mut first_err: Option<String> = None;
 
         loop {
+            // Safe mid-submit pause checkpoint: stop scheduling unstarted candidates in `remaining`
+            // while letting every already-in-flight `SubmitRunner` task finish its atomic commit
+            // and record `submitted_cl` on its task node without losing receipts.
+            if !remaining.is_empty() && self.train.is_submit_paused().unwrap_or(false) {
+                remaining.clear();
+            }
             let mut idx = 0;
             while idx < remaining.len() && active_scopes.len() < max_conc {
                 let candidate_scopes = candidate_effective_scopes(&remaining[idx]);
@@ -2171,6 +2941,21 @@ impl<'a> MergeTrainCoordinator<'a> {
                 submitted_cls.push(*submitted_cl);
             }
             self.apply_outcome_isolated(bctx, &task, outcome, "submit_outcome");
+            if !remaining.is_empty() || !active_scopes.is_empty() {
+                let pending_ids: Vec<String> = active_scopes
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .chain(remaining.iter().map(|s| s.task.id.clone()))
+                    .collect();
+                let _ = self.set_active_prep(Some(ActivePrepState {
+                    batch_id: bctx.batch_id,
+                    base_rev: bctx.min_base_rev,
+                    phase: bctx.phase.to_string(),
+                    candidate_task_ids: pending_ids,
+                    pid: std::process::id(),
+                    started_at_ms: bctx.prep_start_ms,
+                }));
+            }
         }
 
         if let Some(err) = first_err {

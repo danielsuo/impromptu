@@ -1779,3 +1779,515 @@ fn reply_summaries_use_immutable_node_timestamps_and_emit_mention_ledger() {
         .expect("r2-no-ca in thread feed");
     assert_eq!(r2["created_at"], json!(3_000));
 }
+
+#[test]
+fn derived_goals_batches_depends_on_and_slims_redundant_and_terminal_fields() {
+    use impromptu_store::NodePutReq;
+    use impromptu_tasks::{TaskStatus, EDGE_KIND_DEPENDS_ON, EDGE_KIND_DERIVED_FROM};
+
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    let owner = impromptu_store::human_caller();
+    let alice = Caller::human("alice").unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("msg-dg-1".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "Ship S5a", "channel": "main", "created_at": 1_000 }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    for (id, st, body) in [
+        (
+            "task-dg-1",
+            TaskStatus::Blocked,
+            json!({
+                "title": "Blocked 1",
+                "status": "blocked",
+                "active_form": "Waiting on dep",
+                "summary": "Waiting on dep",
+                "channel": "main",
+            }),
+        ),
+        (
+            "task-dg-2",
+            TaskStatus::Blocked,
+            json!({
+                "title": "Blocked 2",
+                "status": "blocked",
+                "summary": "Blocked by 1 task: Prereq A",
+                "channel": "main",
+            }),
+        ),
+        (
+            "task-dg-dep",
+            TaskStatus::InProgress,
+            json!({ "title": "Prereq A", "status": "in_progress" }),
+        ),
+        (
+            "task-dg-done",
+            TaskStatus::Done,
+            json!({
+                "title": "Done task",
+                "status": "done",
+                "active_form": "Completed cleanly",
+                "summary": "Completed cleanly",
+                "thread_id": "fw-done",
+                "origin_message_id": "msg-dg-1",
+            }),
+        ),
+    ] {
+        store
+            .node_put(
+                &owner,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: vec![TAG_TASK.into(), st.tag().into()],
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    let msg_h = impromptu_store::Handle::Node("msg-dg-1".into());
+    let dep_h = impromptu_store::Handle::Node("task-dg-dep".into());
+    for src in ["task-dg-1", "task-dg-2", "task-dg-done"] {
+        store.edge_put_kind(&owner, src, &msg_h, EDGE_KIND_DERIVED_FROM).unwrap();
+    }
+    store.edge_put_kind(&owner, "task-dg-1", &dep_h, EDGE_KIND_DEPENDS_ON).unwrap();
+    store.edge_put_kind(&owner, "task-dg-2", &dep_h, EDGE_KIND_DEPENDS_ON).unwrap();
+
+    let (st, fv, stats) = query_channel_feed_with_stats(
+        &store,
+        &FeedQueryParams { limit: Some(10), ..Default::default() },
+        "main",
+    )
+    .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stats.dep_edge_batches, 1, "both blocked tasks batched into 1 read_snapshot");
+    assert_eq!(stats.edge_lists, 3);
+    let dgs = fv["derived_goals"]["msg-dg-1"].as_array().unwrap();
+    let b1 = dgs.iter().find(|x| x["id"] == "task-dg-1").unwrap();
+    assert_eq!(b1["kind"], json!("task"));
+    assert_eq!(b1["title"], json!("Blocked 1"));
+    assert_eq!(b1["status"], json!("blocked"));
+    assert_eq!(b1["channel"], json!("main"));
+    assert_eq!(b1["active_form"], json!("Waiting on dep"));
+    assert_eq!(b1["summary"], json!("Waiting on dep"));
+    assert_eq!(b1["blocker"]["category"], json!("dependency"));
+    assert_eq!(b1["blocker"]["summary"], json!("Blocked by 1 task: Prereq A"));
+    assert!(b1.get("waiting_on").is_none(), "empty waiting_on omitted: {b1}");
+    let b2 = dgs.iter().find(|x| x["id"] == "task-dg-2").unwrap();
+    assert!(b2.get("summary").is_none(), "summary identical to blocker.summary slimmed: {b2}");
+    assert_eq!(b2["blocker"]["summary"], json!("Blocked by 1 task: Prereq A"));
+    let dn = dgs.iter().find(|x| x["id"] == "task-dg-done").unwrap();
+    assert!(dn.get("active_form").is_none(), "terminal stale active_form slimmed: {dn}");
+    assert_eq!(dn["summary"], json!("Completed cleanly"));
+    assert_eq!(dn["thread_id"], json!("fw-done"));
+    assert_eq!(dn["origin_message_id"], json!("msg-dg-1"));
+    assert!(dn["updated_at"].as_i64().is_some());
+}
+
+fn feed_header_val<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
+    raw_headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+#[test]
+fn truncate_inline_body_caps_utf8_and_json_escapes_without_panic() {
+    let trunc = |v: Value| truncate_inline_body(v).unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+    // Exact 16 KiB boundary stays untouched; 16 KiB + 1 truncates cleanly.
+    let prefix = r#"{"text":""}"#.len();
+    let exact = json!({ "text": "a".repeat(MAX_INLINE_FEED_BODY_BYTES - prefix) });
+    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_INLINE_FEED_BODY_BYTES);
+    let (out_exact, trunc_exact) = trunc(exact.clone());
+    assert_eq!(trunc_exact, None);
+    assert_eq!(out_exact, exact);
+
+    let over = json!({ "text": "a".repeat(MAX_INLINE_FEED_BODY_BYTES - prefix + 1) });
+    let (out_over, trunc_over) = trunc(over);
+    assert_eq!(trunc_over, Some(MAX_INLINE_FEED_BODY_BYTES + 1));
+    assert!(serde_json::to_vec(&out_over).unwrap().len() <= MAX_INLINE_FEED_BODY_BYTES);
+
+    // Multi-byte UTF-8 (2B/3B/4B) and JSON escapes straddling every offset around 16 KiB.
+    for pad in 0..8 {
+        let unit = "é漢🦀\"\\\n\u{0001}";
+        let text = format!("{}{}", "x".repeat(pad), unit.repeat(2_000));
+        let body = json!({
+            "author": "agent:alice",
+            "kind": "report",
+            "title": "Boundary test",
+            "text": text,
+            "extra_blob": { "nested": "z".repeat(20_000) },
+        });
+        let orig_len = serde_json::to_vec(&body).unwrap().len();
+        assert!(orig_len > MAX_INLINE_FEED_BODY_BYTES);
+        let (capped, truncated) = trunc(body);
+        assert_eq!(truncated, Some(orig_len));
+        let capped_bytes = serde_json::to_vec(&capped).unwrap();
+        assert!(
+            capped_bytes.len() <= MAX_INLINE_FEED_BODY_BYTES,
+            "pad={pad}: {} > {MAX_INLINE_FEED_BODY_BYTES}",
+            capped_bytes.len()
+        );
+        assert_eq!(capped["author"], json!("agent:alice"));
+        assert_eq!(capped["kind"], json!("report"));
+        assert_eq!(capped["title"], json!("Boundary test"));
+        let got_text = capped["text"].as_str().expect("truncated text remains a string");
+        assert!(text.starts_with(got_text), "pad={pad}: must be a valid UTF-8 prefix");
+        assert!(got_text.len() < text.len());
+    }
+
+    // Raw string, array, and object with no primary text key all respect the 16 KiB cap.
+    let raw_s = Value::String("🦀漢".repeat(4_000));
+    let raw_s_len = serde_json::to_vec(&raw_s).unwrap().len();
+    let (cap_s, tr_s) = trunc(raw_s);
+    assert_eq!(tr_s, Some(raw_s_len));
+    assert!(serde_json::to_vec(&cap_s).unwrap().len() <= MAX_INLINE_FEED_BODY_BYTES);
+
+    let arr = Value::Array((0..40).map(|i| json!({ "i": i, "p": "q".repeat(1_000) })).collect());
+    let arr_len = serde_json::to_vec(&arr).unwrap().len();
+    let (cap_arr, tr_arr) = trunc(arr);
+    assert_eq!(tr_arr, Some(arr_len));
+    assert!(serde_json::to_vec(&cap_arr).unwrap().len() <= MAX_INLINE_FEED_BODY_BYTES);
+
+    let no_primary = json!({ "author": "agent:bob", "payload": "m".repeat(30_000) });
+    let np_len = serde_json::to_vec(&no_primary).unwrap().len();
+    let (cap_np, tr_np) = trunc(no_primary);
+    assert_eq!(tr_np, Some(np_len));
+    assert!(serde_json::to_vec(&cap_np).unwrap().len() <= MAX_INLINE_FEED_BODY_BYTES);
+    assert_eq!(cap_np["author"], json!("agent:bob"));
+}
+
+#[tokio::test]
+async fn feed_head_cache_exact_invalidation_isolation_and_node_body_expand() {
+    use agent_test_common::http::raw_http;
+    use impromptu_store::{open_store_path, NodePutReq};
+    use impromptu_swarm::{
+        apply_reaction_as_actor, ensure_reaction_tables, ReactReq, ReactionAction,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p_db = tmp.path().join("primary.db");
+    let s_db = tmp.path().join("secondary.db");
+    let primary = open_store_path(&p_db).unwrap();
+    let secondary = open_store_path(&s_db).unwrap();
+    ensure_reaction_tables(&primary).unwrap();
+    ensure_reaction_tables(&secondary).unwrap();
+
+    let human = impromptu_store::human_caller();
+    let alice = Caller::new("agent:alice");
+    let put_msg = |store: &Store, caller: &Caller, id: &str, tags: &[&str], body: Value| {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    let secret = "m05-feed-cache-secret";
+    let mut cfg = crate::ServerConfig::new(&p_db).with_store("secondary", &s_db);
+    cfg.port = 0;
+    cfg.auth_token = Some(secret.into());
+    cfg.hot_reload = false;
+    let srv = crate::start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+    let bearer = format!("Bearer {secret}");
+    let auth: &[(&str, &str)] = &[("Authorization", &bearer)];
+
+    // Register two disjoint user channels: alpha and beta.
+    for name in ["alpha", "beta"] {
+        let body = json!({ "name": name }).to_string();
+        let r = raw_http(
+            addr,
+            "POST",
+            "/api/channels",
+            &[("Authorization", &bearer), ("Content-Type", "application/json")],
+            Some(body.as_str()),
+        )
+        .await;
+        assert!(r.status == 200 || r.status == 201, "create {name}: {} {}", r.status, r.body());
+    }
+
+    // Seed messages across alpha (2), beta (1), main (1), and secondary main (same ID).
+    put_msg(&primary, &alice, "a-1", &[MESSAGE_TAG, "channel:alpha"], json!({ "text": "alpha 1" }));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    put_msg(&primary, &alice, "a-2", &[MESSAGE_TAG, "channel:alpha"], json!({ "text": "alpha 2" }));
+    put_msg(&primary, &alice, "b-1", &[MESSAGE_TAG, "channel:beta"], json!({ "text": "beta 1" }));
+    put_msg(&primary, &alice, "shared-1", &[MESSAGE_TAG], json!({ "text": "primary main" }));
+    put_msg(&secondary, &alice, "shared-1", &[MESSAGE_TAG], json!({ "text": "secondary main" }));
+
+    let get_json = |path: String, extra: Vec<(&'static str, String)>| {
+        let bearer = bearer.clone();
+        async move {
+            let mut hdrs: Vec<(&str, &str)> = vec![("Authorization", &bearer)];
+            for (k, v) in &extra {
+                hdrs.push((k, v.as_str()));
+            }
+            raw_http(addr, "GET", &path, &hdrs, None).await
+        }
+    };
+
+    // Warm alpha, beta, and main.
+    let ra0 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    assert_eq!(ra0.status, 200, "{}", ra0.body());
+    let etag_a0 = feed_header_val(&ra0.headers, "etag").unwrap().to_string();
+    let rb0 = get_json("/api/feed?channel=beta&limit=2".into(), vec![]).await;
+    assert_eq!(rb0.status, 200, "{}", rb0.body());
+    let rm0 = get_json("/api/feed?channel=main&limit=2".into(), vec![]).await;
+    assert_eq!(rm0.status, 200, "{}", rm0.body());
+    let p_path = std::fs::canonicalize(&p_db).unwrap_or_else(|_| p_db.clone());
+    let stat_path = if feed_head_cache_stats(&p_db, "alpha").builds > 0 { &p_db } else { &p_path };
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, 1);
+    assert_eq!(feed_head_cache_stats(stat_path, "beta").builds, 1);
+    assert_eq!(feed_head_cache_stats(stat_path, "main").builds, 1);
+
+    // Repeat GET hits fast path (0 rebuilds) and honors If-None-Match -> 304.
+    let ra_304 =
+        get_json("/api/feed?channel=alpha&limit=2".into(), vec![("If-None-Match", etag_a0.clone())])
+            .await;
+    assert_eq!(ra_304.status, 304);
+    let sa = feed_head_cache_stats(stat_path, "alpha");
+    assert_eq!(sa.builds, 1);
+    assert!(sa.fast_hits >= 1, "expected fast_hit, got {sa:?}");
+
+    let assert_unrelated_preserved = |prev_beta_eh: u64, prev_main_eh: u64, step: &'static str| {
+        let get_json = &get_json;
+        async move {
+            let rb = get_json("/api/feed?channel=beta&limit=2".into(), vec![]).await;
+            assert_eq!(rb.status, 200, "{step}: {}", rb.body());
+            let rm = get_json("/api/feed?channel=main&limit=2".into(), vec![]).await;
+            assert_eq!(rm.status, 200, "{step}: {}", rm.body());
+            let sb = feed_head_cache_stats(stat_path, "beta");
+            let sm = feed_head_cache_stats(stat_path, "main");
+            assert_eq!(sb.builds, 1, "{step}: beta must not rebuild ({sb:?})");
+            assert_eq!(sm.builds, 1, "{step}: main must not rebuild ({sm:?})");
+            assert!(sb.event_hits > prev_beta_eh, "{step}: beta expected event_hit ({sb:?})");
+            assert!(sm.event_hits > prev_main_eh, "{step}: main expected event_hit ({sm:?})");
+            (sb.event_hits, sm.event_hits)
+        }
+    };
+
+    // 1. New message in alpha (a-3 pushes a-1 to the limit+1 sentinel, has_more=true).
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    put_msg(&primary, &alice, "a-3", &[MESSAGE_TAG, "channel:alpha"], json!({ "text": "alpha 3" }));
+    let ra1 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va1: Value = serde_json::from_str(ra1.body()).unwrap();
+    assert_eq!(va1["has_more"], json!(true));
+    assert!(va1["posts"].as_array().unwrap().iter().any(|p| p["id"] == "a-3"));
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, 2);
+    let (beh, meh) = assert_unrelated_preserved(0, 0, "new message").await;
+
+    // 2. Edit message in alpha.
+    put_msg(
+        &primary,
+        &alice,
+        "a-3",
+        &[MESSAGE_TAG, "channel:alpha"],
+        json!({ "text": "alpha 3 edited" }),
+    );
+    let ra2 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va2: Value = serde_json::from_str(ra2.body()).unwrap();
+    let a3 = va2["posts"].as_array().unwrap().iter().find(|p| p["id"] == "a-3").unwrap();
+    assert_eq!(a3["body"]["text"], json!("alpha 3 edited"));
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, 3);
+    let (beh, meh) = assert_unrelated_preserved(beh, meh, "edit message").await;
+
+    // 3. React (add + remove) on a-3 in alpha.
+    apply_reaction_as_actor(
+        &primary,
+        &alice,
+        "agent:alice",
+        ReactReq {
+            message_id: "a-3".into(),
+            reaction: "👍".into(),
+            action: Some(ReactionAction::Add),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ra3 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va3: Value = serde_json::from_str(ra3.body()).unwrap();
+    assert_eq!(va3["reactions"]["a-3"].as_array().unwrap().len(), 1);
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, 4);
+    let (beh, meh) = assert_unrelated_preserved(beh, meh, "reaction add").await;
+
+    // 4. Viewer isolation: alice sees viewer_reacted=true, bob sees false, distinct ETags.
+    let ra_alice = get_json(
+        "/api/feed?channel=alpha&limit=2".into(),
+        vec![("x-impromptu-principal", "agent:alice".into())],
+    )
+    .await;
+    let ra_bob = get_json(
+        "/api/feed?channel=alpha&limit=2".into(),
+        vec![("x-impromptu-principal", "agent:bob".into())],
+    )
+    .await;
+    let va_alice: Value = serde_json::from_str(ra_alice.body()).unwrap();
+    let va_bob: Value = serde_json::from_str(ra_bob.body()).unwrap();
+    assert_eq!(va_alice["reactions"]["a-3"][0]["viewer_reacted"], json!(true));
+    assert_eq!(va_bob["reactions"]["a-3"][0]["viewer_reacted"], json!(false));
+    assert_ne!(
+        feed_header_val(&ra_alice.headers, "etag"),
+        feed_header_val(&ra_bob.headers, "etag")
+    );
+    let builds_after_viewers = feed_head_cache_stats(stat_path, "alpha").builds;
+
+    // Remove reaction -> invalidates alpha only.
+    apply_reaction_as_actor(
+        &primary,
+        &alice,
+        "agent:alice",
+        ReactReq {
+            message_id: "a-3".into(),
+            reaction: "👍".into(),
+            action: Some(ReactionAction::Remove),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ra4 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va4: Value = serde_json::from_str(ra4.body()).unwrap();
+    assert!(va4["reactions"].get("a-3").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)));
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, builds_after_viewers + 1);
+    let (beh, meh) = assert_unrelated_preserved(beh, meh, "reaction remove").await;
+
+    // 5. Delete (limit+1) sentinel a-1 -> invalidates alpha has_more (true -> false), not beta/main.
+    primary.node_delete(&alice, "a-1", None).unwrap();
+    let ra5 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va5: Value = serde_json::from_str(ra5.body()).unwrap();
+    assert_eq!(va5["has_more"], json!(false));
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, builds_after_viewers + 2);
+    let (beh, meh) = assert_unrelated_preserved(beh, meh, "delete sentinel").await;
+
+    // Delete visible a-3 -> invalidates alpha only.
+    primary.node_delete(&alice, "a-3", None).unwrap();
+    let ra6 = get_json("/api/feed?channel=alpha&limit=2".into(), vec![]).await;
+    let va6: Value = serde_json::from_str(ra6.body()).unwrap();
+    assert!(!va6["posts"].as_array().unwrap().iter().any(|p| p["id"] == "a-3"));
+    assert_eq!(feed_head_cache_stats(stat_path, "alpha").builds, builds_after_viewers + 3);
+    let _ = assert_unrelated_preserved(beh, meh, "delete visible").await;
+
+    // 6. Store isolation on /api/feed.
+    let rs = get_json("/api/feed?channel=main&limit=2&store_id=secondary".into(), vec![]).await;
+    assert_eq!(rs.status, 200, "{}", rs.body());
+    let vs: Value = serde_json::from_str(rs.body()).unwrap();
+    let vm: Value = serde_json::from_str(rm0.body()).unwrap();
+    assert_eq!(vm["posts"][0]["body"]["text"], json!("primary main"));
+    assert_eq!(vs["posts"][0]["body"]["text"], json!("secondary main"));
+
+    // 7. 16 KiB inline body truncation + lossless GET /api/nodes/{id}/body + auth/store/ETag.
+    let big_text = "alpha-漢🦀-\"quote\"-\n".repeat(2_200);
+    let big_body = json!({ "author": "agent:alice", "text": big_text });
+    let big_len = serde_json::to_vec(&big_body).unwrap().len();
+    assert!(big_len > 40_000);
+    put_msg(&primary, &alice, "big-1", &[MESSAGE_TAG, "channel:alpha"], big_body.clone());
+    put_msg(&primary, &alice, "task-only", &[TAG_TASK], json!({ "title": "not a feed post" }));
+    put_msg(
+        &primary,
+        &human,
+        "owner-msg",
+        &[MESSAGE_TAG, "visibility:owner_only"],
+        json!({ "text": "owner secret" }),
+    );
+    put_msg(
+        &primary,
+        &alice,
+        "priv-msg",
+        &[MESSAGE_TAG, "visibility:private"],
+        json!({ "text": "alice private" }),
+    );
+
+    let ra_big = get_json("/api/feed?channel=alpha&limit=5".into(), vec![]).await;
+    let va_big: Value = serde_json::from_str(ra_big.body()).unwrap();
+    let big_post = va_big["posts"].as_array().unwrap().iter().find(|p| p["id"] == "big-1").unwrap();
+    assert_eq!(big_post["body_truncated"], json!(true));
+    assert_eq!(big_post["body_bytes"], json!(big_len));
+    assert!(serde_json::to_vec(&big_post["body"]).unwrap().len() <= MAX_INLINE_FEED_BODY_BYTES);
+    assert!(big_text.starts_with(big_post["body"]["text"].as_str().unwrap()));
+
+    // Unauthenticated -> 401; reserved principal -> 403; cross-store/unknown/non-feed/deleted -> 404.
+    assert_eq!(raw_http(addr, "GET", "/api/nodes/big-1/body", &[], None).await.status, 401);
+    assert_eq!(
+        get_json(
+            "/api/nodes/big-1/body".into(),
+            vec![("x-impromptu-principal", "store".into())],
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        raw_http(addr, "GET", "/api/nodes/big-1/body?store_id=secondary", auth, None).await.status,
+        404
+    );
+    assert_eq!(
+        raw_http(addr, "GET", "/api/nodes/big-1/body?store_id=missing", auth, None).await.status,
+        404
+    );
+    assert_eq!(raw_http(addr, "GET", "/api/nodes/task-only/body", auth, None).await.status, 404);
+    assert_eq!(raw_http(addr, "GET", "/api/nodes/a-3/body", auth, None).await.status, 404);
+
+    // Same ID in secondary returns secondary's body, never primary's.
+    let sec_body: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/nodes/shared-1/body?store_id=secondary", auth, None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    assert_eq!(sec_body["body"]["text"], json!("secondary main"));
+
+    // Visibility markers: owner_only & private.
+    assert_eq!(
+        get_json(
+            "/api/nodes/owner-msg/body".into(),
+            vec![("x-impromptu-principal", "agent:alice".into())],
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(raw_http(addr, "GET", "/api/nodes/owner-msg/body", auth, None).await.status, 200);
+    assert_eq!(
+        get_json(
+            "/api/nodes/priv-msg/body".into(),
+            vec![("x-impromptu-principal", "agent:bob".into())],
+        )
+        .await
+        .status,
+        403
+    );
+    assert_eq!(
+        get_json(
+            "/api/nodes/priv-msg/body".into(),
+            vec![("x-impromptu-principal", "agent:alice".into())],
+        )
+        .await
+        .status,
+        200
+    );
+
+    // Lossless expand + ETag 304.
+    let exp = raw_http(addr, "GET", "/api/nodes/big-1/body", auth, None).await;
+    assert_eq!(exp.status, 200, "{}", exp.body());
+    let exp_etag = feed_header_val(&exp.headers, "etag").unwrap().to_string();
+    let exp_v: Value = serde_json::from_str(exp.body()).unwrap();
+    assert_eq!(exp_v["ok"], json!(true));
+    assert_eq!(exp_v["id"], json!("big-1"));
+    assert_eq!(exp_v["body_truncated"], json!(false));
+    assert_eq!(exp_v["body_bytes"], json!(big_len));
+    assert_eq!(exp_v["body"], big_body);
+    let exp_304 =
+        get_json("/api/nodes/big-1/body".into(), vec![("If-None-Match", exp_etag)]).await;
+    assert_eq!(exp_304.status, 304);
+}

@@ -15,13 +15,21 @@ import type {ImpMenu, MenuItem} from '@imp/components/menu.js';
 import type {ImpSelect, SelectEntry, SelectOption} from '@imp/components/select.js';
 import {defineStack, type ImpStack} from '@imp/components/stack.js';
 import {defineTextarea, type ImpTextarea} from '@imp/components/textarea.js';
-import {showToast} from '@imp/components/toast.js';
-import {type ImpClient, createImpClient, getDefaultImpClient} from '@imp/core/client.js';
+import {type ToastOptions, createWorkingToasts, showToast} from '@imp/components/toast.js';
+import {type ImpClient, createImpClient, getDefaultImpClient} from '@imp/core/host/client.js';
 import type {JsonObject, JsonValue, NodeRecord} from '@imp/core/state.js';
 
 import {type AgentLifecyclePayload, agentOrPoolApiPath, createAgentDeleteDialog, parseAgentLifecycle} from './agent_lifecycle.js';
+import {
+  type SwarmOfflineCacheLike,
+  fetchSwarmSnap,
+  getSharedOfflineCache,
+  invalidateSwarmGet,
+  peekSwarmSnap,
+  singleFlightGet,
+  wipeSwarmAuth,
+} from './channel_mute.js';
 import type {ClassifiedAgent, RolePoolsSnapshot} from './graph.js';
-import {getSharedOfflineCache} from './history.js';
 import {
   type RolePoolMutationPayload,
   parseRolePoolMutation,
@@ -158,6 +166,7 @@ export type AgentsApiResult<T> =
 
 /** Transport interface for Agents CRUD, role-pool state, and plugin model-catalog queries. */
 export interface AgentsApiClient {
+  peekModelCatalog?(): ModelCatalogSnapshot | null;
   getModelCatalog(signal?: AbortSignal): Promise<AgentsApiResult<ModelCatalogSnapshot>>;
   getAgentTypes?(signal?: AbortSignal): Promise<AgentsApiResult<readonly RegisteredAgentType[]>>;
   createAgent(input: AgentCreateInput, signal?: AbortSignal): Promise<AgentsApiResult<AgentMutationPayload>>;
@@ -166,6 +175,7 @@ export interface AgentsApiClient {
   deleteAgent(id: string, opts?: { readonly force?: boolean }, signal?: AbortSignal): Promise<AgentsApiResult<AgentDeletePayload>>;
   stopAgent?(id: string, opts?: { readonly reason?: string }, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
   resumeAgent?(id: string, signal?: AbortSignal): Promise<AgentsApiResult<AgentLifecyclePayload>>;
+  peekRolePools?(): RolePoolsSnapshot | null;
   getRolePools?(signal?: AbortSignal): Promise<AgentsApiResult<RolePoolsSnapshot>>;
   setRolePoolModel?(role: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<RolePoolMutationPayload>>;
 }
@@ -421,31 +431,31 @@ export function clampModelSelection(
   return deduped[0]?.id ?? '';
 }
 
-/** Builds an inline `<imp-select>` that persists model changes immediately. */
-export function createInlineModelSelect(
-  doc: Document,
-  sig: AbortSignal,
+const latestInlineModel = new WeakMap<ImpSelect, string>();
+
+/** Updates an inline `<imp-select>` in place for `row` and returns its base disabled state. */
+export function syncInlineModelSelect(
+  sel: ImpSelect,
   row: ClassifiedAgent,
   cat: ModelCatalogSnapshot,
   api: AgentsApiClient,
-  getCurrentModel: () => string,
-  onSaved: (payload: AgentMutationPayload) => void,
-  onPoolSaved?: (payload: RolePoolMutationPayload) => void,
   offline = false,
-): ImpSelect {
+): boolean {
   const built = buildModelSelectEntries(cat.models, row.model, '', true);
   const externalNoModel = Boolean(row.isPool && row.poolCommand && !row.model);
   const poolReadOnly = Boolean(
     row.isPool && (row.poolModelEditable === false || row.poolWritable === false || externalNoModel || !api.setRolePoolModel),
   );
   const isDisabled = built.emptyCatalog || poolReadOnly || offline;
-  const sel = doc.createElement('imp-select') as ImpSelect;
   sel.size = 'sm';
   sel.dataset['action'] = 'change-agent-model';
   sel.dataset['agentId'] = row.id;
   if (row.isPool) {
     sel.dataset['pool'] = 'true';
     sel.dataset['poolRole'] = row.role;
+  } else {
+    delete sel.dataset['pool'];
+    delete sel.dataset['poolRole'];
   }
   sel.dataset['emptyCatalog'] = built.emptyCatalog ? 'true' : 'false';
   sel.setAttribute('aria-label', row.isPool ? `Default model for @${row.role} pool` : `Model for @${row.id}`);
@@ -453,8 +463,9 @@ export function createInlineModelSelect(
     ? 'External command'
     : (built.emptyCatalog ? 'No models registered' : 'Select model');
   sel.options = built.entries;
-  sel.value = row.model;
-  sel.disabled = isDisabled;
+  latestInlineModel.set(sel, row.model);
+  if (!sel.loading) sel.value = row.model;
+  sel.disabled = isDisabled || sel.loading;
   const readonlyReason = row.poolReadonlyReason
     || (externalNoModel ? 'External command pool has no configured model' : 'Config file is read-only');
   sel.title = offline
@@ -466,41 +477,122 @@ export function createInlineModelSelect(
       : (poolReadOnly
         ? (row.model ? `${row.model} — ${readonlyReason}` : readonlyReason)
         : (built.hasCurrentUnregistered ? `${row.model} (unregistered)` : (row.model || 'Select model'))));
+  return isDisabled;
+}
+
+/** Persists an inline `<imp-select>` model change for an agent or role-pool row. */
+export function commitInlineModelChange(
+  sel: ImpSelect,
+  ev: Event,
+  sig: AbortSignal,
+  row: ClassifiedAgent,
+  api: AgentsApiClient,
+  curModel: string,
+  isDisabled: boolean,
+  onSaved: (payload: AgentMutationPayload, settle?: (o: ToastOptions) => void) => void,
+  onPoolSaved?: (payload: RolePoolMutationPayload, settle?: (o: ToastOptions) => void) => void,
+): void {
+  if (sel.loading || sig.aborted) return;
+  const nextModel = String((ev as CustomEvent<{ value?: string }>).detail?.value ?? sel.value).trim();
+  if (!nextModel || nextModel === curModel || isDisabled) { sel.value = curModel; return; }
+  const isPool = Boolean(row.isPool && api.setRolePoolModel);
+  const label = isPool ? 'default model' : 'model';
+  const target = isPool ? row.role : row.id;
+  const toasts = createWorkingToasts(sel.ownerDocument, sig);
+  const wt = toasts.open(`Updating ${label} for @${target}\u2026`, nextModel);
+  latestInlineModel.set(sel, curModel);
+  sel.value = nextModel;
+  sel.loading = true;
+  sel.disabled = true;
+  const finish = (err: string | null, status = 0): boolean => {
+    if (sig.aborted) { toasts.dismiss(wt); return false; }
+    sel.loading = false;
+    sel.disabled = isDisabled;
+    if (err !== null) {
+      sel.value = latestInlineModel.get(sel) ?? curModel;
+      toasts.settle(wt, { tone: status === 409 ? 'warn' : 'danger', message: `Could not update ${label} for @${row.id}: ${err}` });
+      return false;
+    }
+    return true;
+  };
+  let settled = false;
+  const settle = (o: ToastOptions): void => { settled = true; toasts.settle(wt, o); };
+  const onErr = (e: unknown): void => { finish(e instanceof Error ? e.message : String(e)); };
+  if (isPool) {
+    api.setRolePoolModel!(row.role, nextModel, sig).then((res) => {
+      if (finish(res.ok ? null : res.error, res.status) && res.ok) {
+        onPoolSaved?.(res.data, settle);
+        if (!settled) settle({ tone: 'ok', message: `Updated default model for @${row.role} to ${nextModel}` });
+      }
+    }, onErr);
+  } else {
+    api.setAgentModel(row.id, nextModel, sig).then((res) => {
+      if (finish(res.ok ? null : res.error, res.status) && res.ok) {
+        onSaved(res.data, settle);
+        if (!settled) settle({ tone: 'ok', message: `Updated model for @${row.id}` });
+      }
+    }, onErr);
+  }
+}
+
+/** Stable digest of a model catalog snapshot for row-sync memoization. */
+export function catalogDigest(cat: ModelCatalogSnapshot): string {
+  return `${cat.loaded ? 1 : 0}:${cat.models.map((m) => `${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;
+}
+
+/** Reuses a row's inline `<imp-select>` and optional quota button in place. */
+export function syncRowModelControls(
+  doc: Document,
+  slot: { modelSel?: ImpSelect; modelDis?: boolean; quotaBtn?: ImpButton },
+  row: ClassifiedAgent,
+  cat: ModelCatalogSnapshot,
+  api: AgentsApiClient,
+  offline: boolean,
+  mkQuota: (agentId: string, label: string) => ImpButton,
+): readonly HTMLElement[] {
+  const sel = (slot.modelSel ??= doc.createElement('imp-select') as ImpSelect);
+  slot.modelDis = syncInlineModelSelect(sel, row, cat, api, offline);
+  if (!row.model) return [sel];
+  const lbl = `View quota for ${row.model}`;
+  let qBtn = slot.quotaBtn;
+  if (!qBtn) {
+    qBtn = slot.quotaBtn = mkQuota(row.id, lbl);
+    qBtn.className = 'swarm-agent-model-link';
+  } else {
+    qBtn.dataset['agentId'] = row.id;
+    qBtn.setAttribute('aria-label', lbl);
+    qBtn.title = lbl;
+  }
+  qBtn.dataset['model'] = row.model;
+  qBtn.tone = row.poolRisk ?? 'neutral';
+  return [sel, qBtn];
+}
+
+/** Builds an inline `<imp-select>` model switcher for an agent or role-pool row. */
+export function createInlineModelSelect(
+  doc: Document,
+  sig: AbortSignal,
+  row: ClassifiedAgent,
+  cat: ModelCatalogSnapshot,
+  api: AgentsApiClient,
+  getCurrentModel: () => string,
+  onSaved: (payload: AgentMutationPayload) => void,
+  onPoolSaved?: (payload: RolePoolMutationPayload) => void,
+  offline = false,
+): ImpSelect {
+  const sel = doc.createElement('imp-select') as ImpSelect;
+  const isDisabled = syncInlineModelSelect(sel, row, cat, api, offline);
   const stop = (ev: Event): void => { ev.stopPropagation(); };
   sel.addEventListener('click', stop, { signal: sig });
   sel.addEventListener('dblclick', stop, { signal: sig });
   sel.addEventListener('keydown', (ev) => {
-    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Escape') {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter' || ev.key === ' ' || (ev.key === 'Escape' && sel.open)) {
       ev.stopPropagation();
     }
   }, { signal: sig });
   sel.addEventListener('imp-change', (ev) => {
     ev.stopPropagation();
-    const nextModel = String((ev as CustomEvent<{ value?: string }>).detail?.value ?? sel.value).trim();
-    const curModel = getCurrentModel();
-    if (!nextModel || nextModel === curModel || isDisabled) { sel.value = curModel; return; }
-    sel.loading = true;
-    sel.disabled = true;
-    const finish = (err: string | null, label: string): boolean => {
-      if (sig.aborted) return false;
-      sel.loading = false;
-      sel.disabled = isDisabled;
-      if (err !== null) {
-        sel.value = curModel;
-        showToast({ document: doc, tone: 'danger', message: `Could not update ${label} for @${row.id}: ${err}` });
-        return false;
-      }
-      return true;
-    };
-    if (row.isPool && api.setRolePoolModel) {
-      api.setRolePoolModel(row.role, nextModel, sig).then((res) => {
-        if (finish(res.ok ? null : res.error, 'default model') && res.ok) onPoolSaved?.(res.data);
-      });
-    } else {
-      api.setAgentModel(row.id, nextModel, sig).then((res) => {
-        if (finish(res.ok ? null : res.error, 'model') && res.ok) onSaved(res.data);
-      });
-    }
+    commitInlineModelChange(sel, ev, sig, row, api, getCurrentModel(), isDisabled, onSaved, onPoolSaved);
   }, { signal: sig });
   return sel;
 }
@@ -587,13 +679,18 @@ function parseCatalogResponse(raw: unknown): ModelCatalogSnapshot {
 export function createHttpAgentsApi(opts: {
   readonly client?: ImpClient;
   readonly fetch?: typeof globalThis.fetch;
+  readonly cache?: SwarmOfflineCacheLike | null;
   readonly getStoreId?: () => string;
   readonly isOffline?: () => boolean;
 } = {}): AgentsApiClient {
   const client = opts.client ?? (opts.fetch ? createImpClient({ fetch: opts.fetch }) : null);
+  const getCl = (): ImpClient | null => client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
+  const getSid = (): string => opts.getStoreId?.().trim() ?? '';
+  const cacheOf = (): SwarmOfflineCacheLike | null =>
+    opts.cache !== undefined ? opts.cache : (opts.fetch ? null : getSharedOfflineCache());
   const withStore = (path: string, extra?: Record<string, string>): string => {
     const sp = new URLSearchParams(extra);
-    const sid = opts.getStoreId?.().trim() ?? '';
+    const sid = getSid();
     if (sid && sid !== 'default') sp.set('store_id', sid);
     const qs = sp.toString();
     return qs ? `${path}?${qs}` : path;
@@ -608,33 +705,41 @@ export function createHttpAgentsApi(opts: {
     if (method !== 'GET' && opts.isOffline?.()) {
       return { ok: false, status: 0, error: 'Unavailable offline', code: 'E_OFFLINE_ONE_WAY' };
     }
-    const activeClient = client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
+    const activeClient = getCl();
     if (!activeClient) return { ok: false, status: 0, error: 'HTTP transport unavailable.' };
-    const doFetch = activeClient.fetch.bind(activeClient);
+    const sid = getSid(), cache = cacheOf();
     try {
-      const init: RequestInit = {
-        method,
-        cache: 'no-store',
-        ...(signal ? { signal } : {}),
-        headers: body !== undefined
-          ? { 'content-type': 'application/json', accept: 'application/json' }
-          : { accept: 'application/json' },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      };
-      const res = await doFetch(url, init);
-      const text = await res.text();
-      let json: unknown = null;
-      if (text) {
-        try { json = JSON.parse(text); } catch { json = null; }
+      let ok: boolean, status: number, text: string, json: unknown = null;
+      if (method === 'GET') {
+        const r = await singleFlightGet(activeClient, url, { storeId: sid, signal, cache });
+        ok = r.ok; status = r.status; text = r.text; json = r.json;
+      } else {
+        const doFetch = activeClient.fetch.bind(activeClient);
+        const res = await doFetch(url, {
+          method,
+          cache: 'no-store',
+          ...(signal ? { signal } : {}),
+          headers: body !== undefined
+            ? { 'content-type': 'application/json', accept: 'application/json' }
+            : { accept: 'application/json' },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        ok = res.ok; status = res.status;
+        if (status === 401) wipeSwarmAuth(cache, sid);
+        text = await res.text();
+        if (text) { try { json = JSON.parse(text); } catch { json = null; } }
+        if (ok) {
+          invalidateSwarmGet(activeClient, '/api/agents');
+          invalidateSwarmGet(activeClient, '/api/roles/pools');
+        }
       }
-      if (!res.ok) {
-        const msg = (isObj(json) && asStr(json['error'])) || text.trim() || `Request failed (HTTP ${res.status})`;
-        return { ok: false, status: res.status, error: msg };
+      if (!ok) {
+        const msg = (isObj(json) && asStr(json['error'])) || text.trim() || `Request failed (HTTP ${status})`;
+        return { ok: false, status, error: msg };
       }
-      return { ok: true, status: res.status, data: map(json) };
+      return { ok: true, status, data: map(json) };
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, status: 0, error: msg };
+      return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
     }
   };
   const mapMutation = (v: unknown): AgentMutationPayload => {
@@ -647,41 +752,10 @@ export function createHttpAgentsApi(opts: {
       ...(warning ? { warning } : {}),
     };
   };
-  const callSnap = async <T>(
-    snapName: string,
-    path: string,
-    signal: AbortSignal | undefined,
-    map: (v: unknown) => T,
-  ): Promise<AgentsApiResult<T>> => {
-    const sid = opts.getStoreId?.().trim() ?? '';
-    const cache = !opts.fetch && (!sid || sid === 'default') ? getSharedOfflineCache() : null;
-    const key = `snap:${snapName}`;
-    const readCached = async (): Promise<AgentsApiResult<T> | null> => {
-      if (!cache) return null;
-      const hit = await cache.getPage<unknown>(key).catch(() => null);
-      if (!hit || hit.payload == null) return null;
-      return { ok: true, status: 200, data: map(hit.payload) };
-    };
-    if (cache && globalThis.navigator?.onLine === false) {
-      const cached = await readCached();
-      if (cached) return cached;
-    }
-    let rawPayload: unknown = undefined;
-    const res = await call('GET', withStore(path), undefined, signal, (v) => {
-      rawPayload = v;
-      return map(v);
-    });
-    if (res.ok && cache && rawPayload !== undefined && rawPayload !== null) {
-      void cache.putPage({ key, scopeKey: 'snap', kind: 'snap', payload: rawPayload as JsonValue }).catch(() => false);
-      return res;
-    }
-    if (!res.ok && !signal?.aborted && (res.status === 0 || res.status >= 500)) {
-      const cached = await readCached();
-      if (cached) return cached;
-    }
-    return res;
-  };
+  const callSnap = <T>(snapName: string, path: string, signal: AbortSignal | undefined, map: (v: unknown) => T) =>
+    fetchSwarmSnap({ client: getCl(), url: withStore(path), snapName, storeId: getSid(), cache: cacheOf(), signal, map });
   return {
+    peekModelCatalog: () => peekSwarmSnap(cacheOf(), 'models_catalog', getSid(), parseCatalogResponse),
     getModelCatalog: (signal) => callSnap('models_catalog', '/api/models/catalog', signal, parseCatalogResponse),
     getAgentTypes: (signal) => call('GET', withStore('/api/agents'), undefined, signal, parseAgentTypesResponse),
     createAgent: (input, signal) => call('POST', withStore('/api/agents'), input, signal, mapMutation),
@@ -717,6 +791,7 @@ export function createHttpAgentsApi(opts: {
       signal,
       (v) => parseAgentLifecycle(v, id, 'resume'),
     ),
+    peekRolePools: () => peekSwarmSnap(cacheOf(), 'role_pools', getSid(), parseRolePools),
     getRolePools: (signal) => callSnap('role_pools', '/api/roles/pools', signal, parseRolePools),
     setRolePoolModel: (role, model, signal) => call(
       'POST',

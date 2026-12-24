@@ -79,43 +79,39 @@ export const APP_EDGE_BACK_MAX_PX = 32;
 
 type PT = 'mouse' | 'touch' | 'pen';
 const F = Number.isFinite, abs = Math.abs, mx = Math.max, mn = Math.min, hy = Math.hypot, ex = Math.exp,
-  nz = (v: number): number => v === 0 ? 0 : v,
   OVL = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay]',
   pp = new WeakMap<HTMLElement, Set<() => void>>(),
-  on = (t: EventTarget | null, e: string, f: (ev: Event) => void, o: AddEventListenerOptions): void => { t?.addEventListener(e, f, o); },
-  po = (signal: AbortSignal): AddEventListenerOptions => ({ passive: !0, signal }),
-  once = (s: AbortSignal, f: () => void): void => on(s, 'abort', f, { once: !0 }),
-  cap = (el: HTMLElement, id: number): void => { try { el.setPointerCapture?.(id); } catch {} },
-  uncap = (el: HTMLElement, id: number): void => { try { if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id); } catch {} },
-  nPt = (t: string): PT => t === 'touch' || t === 'pen' ? t : 'mouse',
+  on = (e: EventTarget | null, t: string, n: (ev: Event) => void, r: AddEventListenerOptions): void => { e?.addEventListener(t, n, r); },
+  cap = (e: HTMLElement, t: number): void => { try { e.setPointerCapture?.(t); } catch {} },
+  uncap = (e: HTMLElement, t: number): void => { try { if (e.hasPointerCapture?.(t)) e.releasePointerCapture(t); } catch {} },
+  nPt = (e: string): PT => e === 'touch' || e === 'pen' ? e : 'mouse',
   badBtn = (e: PointerEvent): boolean => e.pointerType === 'mouse' ? e.button !== 0 : e.button > 0,
-  isRtl = (el: HTMLElement): boolean => {
-    let d = el.ownerDocument.defaultView?.getComputedStyle?.(el).direction;
-    return d === 'rtl' ? !0 : d === 'ltr' ? !1 : el.closest('[dir]')?.getAttribute('dir') === 'rtl';
+  isRtl = (e: HTMLElement): boolean => {
+    let t = e.ownerDocument.defaultView?.getComputedStyle?.(e).direction;
+    return t === 'rtl' ? !0 : t === 'ltr' ? !1 : e.closest('[dir]')?.getAttribute('dir') === 'rtl';
   },
-  vwOf = (el: HTMLElement): number => { let w = el.ownerDocument.defaultView; return w ? w.visualViewport?.width ?? w.innerWidth : 0; },
-  red = (el: HTMLElement): boolean => {
-    let { documentElement: r, defaultView: w } = el.ownerDocument, dm = (el.closest?.('[data-motion]') ?? r)?.getAttribute('data-motion');
-    if (dm === 'reduce' || dm === 'reduced') return !0;
-    if (!w) return !1;
-    if (dm !== 'full' && w.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return !0;
-    for (let s of [el.style, w.getComputedStyle(el), r.style, w.getComputedStyle(r)]) {
-      let v = s.getPropertyValue('--imp-motion-scale').trim();
-      if (v) return Number(v) <= 0;
+  vwOf = (t: HTMLElement): number => { let e = t.ownerDocument.defaultView; return e ? e.visualViewport?.width ?? e.innerWidth : 0; },
+  red = (t: HTMLElement): boolean => {
+    let { documentElement: n, defaultView: e } = t.ownerDocument, r = (t.closest?.('[data-motion]') ?? n)?.getAttribute('data-motion');
+    if (r === 'reduce' || r === 'reduced') return !0;
+    if (!e) return !1;
+    if (r !== 'full' && e.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return !0;
+    for (let r of [t.style, e.getComputedStyle(t), n.style, e.getComputedStyle(n)]) {
+      let e = r.getPropertyValue('--imp-motion-scale').trim();
+      if (e) return Number(e) <= 0;
     }
     return !1;
   },
-  sty = (el: HTMLElement, p: 'touchAction' | 'overscrollBehavior', v: string, s: AbortSignal): void => {
-    if (el.style[p] === '') { el.style[p] = v; once(s, () => { if (el.style[p] === v) el.style[p] = ''; }); }
+  sty = (e: HTMLElement, t: 'touchAction' | 'overscrollBehavior', n: string, r: AbortSignal): void => {
+    if (e.style[t] === '') { e.style[t] = n; on(r, 'abort', () => { if (e.style[t] === n) e.style[t] = ''; }, { once: !0 }); }
   },
-  bWin = (w: Window | null, d: Document, s: AbortSignal, f: () => void): void => {
-    let o = po(s); on(w, 'blur', f, o); on(d, 'visibilitychange', () => { if (d.hidden) f(); }, o);
+  bWin = (r: Window | null, t: Document, s: AbortSignal, n: () => void): void => {
+    let e = { passive: !0, signal: s }; on(r, 'blur', n, e); on(t, 'visibilitychange', () => { if (t.hidden) n(); }, e);
   },
-  bPtr = (g: EventTarget, el: HTMLElement, w: Window | null, d: Document, s: AbortSignal, m: (id: number) => boolean, f: () => void): void => {
-    let o = po(s), h = (e: Event) => { if (m((e as PointerEvent).pointerId)) f(); };
-    on(g, 'pointercancel', h, o); on(el, 'lostpointercapture', h, o); bWin(w, d, s, f);
-  },
-  endC = (c: AbortController | null): void => { c?.abort(); };
+  bPtr = (s: EventTarget, a: HTMLElement, o: Window | null, i: Document, n: AbortSignal, c: (id: number) => boolean, r: () => void): void => {
+    let e = { passive: !0, signal: n }, t = (e: Event) => { if (c((e as PointerEvent).pointerId)) r(); };
+    on(s, 'pointercancel', t, e); on(a, 'lostpointercapture', t, e); bWin(o, i, n, r);
+  };
 
 /** Returns `true` when `clientX` falls inside the `0..16px` OS edge-back pass-through zone. */
 export function isInOsEdgeGuard(x: number, vw: number): boolean {
@@ -130,262 +126,262 @@ export function touchActionForRole(r: GestureRole, a: GestureAxis = 'both'): 'no
 /** Rubber-band damping (Apple UIScrollView asymptotic curve, `c = 0.55`): strictly bounded by `dimension`. */
 export function rubberBand(o: number, d: number, c = 0.55): number {
   if (!F(o) || !F(d) || !F(c) || !o || d <= 0 || c <= 0) return 0;
-  let a = abs(o);
-  return (o < 0 ? -1 : 1) * mn((a * d * c) / (d + c * a), d);
+  let e = abs(o);
+  return (o < 0 ? -1 : 1) * mn((e * d * c) / (d + c * e), d);
 }
 
 /** Deceleration projection (`d = 0.998/ms`) selecting the nearest detent/snap point. */
 export function projectSnap(p: number, vel: number, ds: readonly number[]): number {
   if (!ds.length) return p;
-  let pr = p + ((F(vel) ? vel : 0) * 0.998) / (1 - 0.998), b = ds[0]!, bd = abs(b - pr);
-  for (let i = 1; i < ds.length; i++) { let c = ds[i]!, d = abs(c - pr); if (d < bd) { b = c; bd = d; } }
-  return b;
+  let s = p + ((F(vel) ? vel : 0) * 0.998) / (1 - 0.998), t = ds[0]!, a = abs(t - s);
+  for (let e = 1; e < ds.length; e++) { let n = ds[e]!, r = abs(n - s); if (r < a) { t = n; a = r; } }
+  return t;
 }
 
 /** Stateful trackpad/wheel momentum tail classifier (`140ms` inter-event decay window). */
 export function createWheelInertiaFilter(): WheelInertiaFilter {
-  let lt = -Infinity, ld = 0, pk = 0, st = 0, tl = !1;
+  let c = -Infinity, n = 0, r = 0, s = 0, a = !1;
   return {
-    reset() { lt = -Infinity; ld = pk = st = 0; tl = !1; },
-    isInertia(d: number, t: number): boolean {
-      if (!F(d) || !F(t) || !d) return tl;
-      let g = t - lt, a = abs(d), pa = abs(ld), brk = g > 140 || g < 0 || (ld !== 0 && d * ld < 0) || a > pa * 1.15 + 0.5;
-      lt = t; ld = d;
-      if (brk) { pk = a; st = 0; return tl = !1; }
-      if (a > pk) pk = a;
-      if (tl) return !0;
-      if (a < pa) st++; else if (a > pa * 1.02) st = 0;
-      return st >= 2 && a <= pk * 0.92 ? (tl = !0) : !1;
+    reset() { c = -Infinity; n = r = s = 0; a = !1; },
+    isInertia(t: number, i: number): boolean {
+      if (!F(t) || !F(i) || !t) return a;
+      let l = i - c, e = abs(t), o = abs(n), d = l > 140 || l < 0 || (n !== 0 && t * n < 0) || e > o * 1.15 + 0.5;
+      c = i; n = t;
+      if (d) { r = e; s = 0; return a = !1; }
+      if (e > r) r = e;
+      if (a) return !0;
+      if (e < o) s++; else if (e > o * 1.02) s = 0;
+      return s >= 2 && e <= r * 0.92 ? (a = !0) : !1;
     },
   };
 }
 
 export function attachDrag(el: HTMLElement, o: DragOptions): void {
-  let { signal: sig, role, axis } = o;
-  if (sig.aborted) return;
-  let d = el.ownerDocument, w = d.defaultView, g: EventTarget = w ?? d, isSP = role === 'sheet' || role === 'ptr';
-  sty(el, 'touchAction', touchActionForRole(role, axis), sig);
-  if (isSP) sty(el, 'overscrollBehavior', 'contain', sig);
+  let { signal: e, role: t, axis: i } = o;
+  if (e.aborted) return;
+  let b = el.ownerDocument, er = b.defaultView, f: EventTarget = er ?? b, es = t === 'sheet' || t === 'ptr';
+  sty(el, 'touchAction', touchActionForRole(t, i), e);
+  if (es) sty(el, 'overscrollBehavior', 'contain', e);
 
-  let sc: AbortController | null = null, tc: AbortController | null = null, id = -1, lk = !1, pt: PT = 'mouse',
-    rtl = !1, sx = 0, sy = 0, lx = 0, ly = 0, px = 0, py = 0, lt = 0, vx = 0, vy = 0, hv = !1, cs = !1, at0 = !1,
-    dis = () => { let c = tc; tc = null; endC(c); },
-    emit = (phase: DragFrame['phase'], x: number, y: number, u: number, v: number) => {
-      let dx = nz(axis === 'y' ? 0 : x - lx), dy = nz(axis === 'x' ? 0 : y - ly);
-      o.onFrame({ phase, dx, dy, inlineDx: nz(rtl ? -dx : dx), vx: nz(axis === 'y' ? 0 : u), vy: nz(axis === 'x' ? 0 : v), pointerType: pt });
+  let g: AbortController | null = null, h: AbortController | null = null, n = -1, r = !1, ea: PT = 'mouse',
+    k = !1, w = 0, y = 0, x = 0, z = 0, c = 0, l = 0, m = 0, s = 0, a = 0, v = !1, eo = !1, ei = !1,
+    dis = () => { let e = h; h = null; e?.abort(); },
+    emit = (phase: DragFrame['phase'], t: number, n: number, r: number, s: number) => {
+      let e = (i === 'y' ? 0 : t - x) || 0, dy = (i === 'x' ? 0 : n - z) || 0;
+      o.onFrame({ phase, dx: e, dy, inlineDx: (k ? -e : e) || 0, vx: (i === 'y' ? 0 : r) || 0, vy: (i === 'x' ? 0 : s) || 0, pointerType: ea });
     },
-    td = (rel: boolean) => { dis(); let i = id, c = sc; id = -1; if (rel && i !== -1 && lk) uncap(el, i); lk = !1; sc = null; endC(c); },
-    cxl = () => { if (id === -1) return; let wl = lk, x = px, y = py; td(!0); if (wl) emit('cancel', x, y, 0, 0); },
-    ps = pp.get(el) ?? (pp.set(el, new Set()), pp.get(el)!),
-    onP = () => { if (id !== -1 && !lk) td(!1); };
-  ps.add(onP);
+    td = (s: boolean) => { dis(); let e = n, t = g; n = -1; if (s && e !== -1 && r) uncap(el, e); r = !1; g = null; t?.abort(); },
+    cxl = () => { if (n === -1) return; let e = r, t = c, s = l; td(!0); if (e) emit('cancel', t, s, 0, 0); },
+    d = pp.get(el) ?? (pp.set(el, new Set()), pp.get(el)!),
+    onP = () => { if (n !== -1 && !r) td(!1); };
+  d.add(onP);
 
-  on(el, 'pointerdown', (r) => {
-    let e = r as PointerEvent;
-    if (id !== -1) { if (!lk && e.pointerType === 'touch' && e.pointerId !== id) td(!1); return; }
+  on(el, 'pointerdown', (ec) => {
+    let e = ec as PointerEvent;
+    if (n !== -1) { if (!r && e.pointerType === 'touch' && e.pointerId !== n) td(!1); return; }
     if (!e.isPrimary || badBtn(e)) return;
-    let t = nPt(e.pointerType), vw = vwOf(el), rt = isRtl(el);
-    if (role === 'edge-back') { let sd = rt && vw > 0 ? vw - e.clientX : e.clientX; if (sd < 16 || sd > 32) return; }
-    else if (t === 'touch' && role !== 'splitter' && isInOsEdgeGuard(e.clientX, vw)) return;
-    if (role === 'ptr' && el.closest(OVL)) return;
-    let can = role === 'sheet' && el.scrollHeight > el.clientHeight + 1, top = el.scrollTop <= 0;
-    if (((can || role === 'ptr') && !top) || (o.canStart && !o.canStart(e))) return;
+    let d = nPt(e.pointerType), u = vwOf(el), q = isRtl(el);
+    if (t === 'edge-back') { let t = q && u > 0 ? u - e.clientX : e.clientX; if (t < 16 || t > 32) return; }
+    else if (d === 'touch' && t !== 'splitter' && isInOsEdgeGuard(e.clientX, u)) return;
+    if (t === 'ptr' && el.closest(OVL)) return;
+    let j = t === 'sheet' && el.scrollHeight > el.clientHeight + 1, p = el.scrollTop <= 0;
+    if (((j || t === 'ptr') && !p) || (o.canStart && !o.canStart(e))) return;
 
-    id = e.pointerId; lk = hv = !1; pt = t; rtl = rt;
-    sx = lx = px = e.clientX; sy = ly = py = e.clientY; lt = e.timeStamp; vx = vy = 0; cs = can; at0 = top;
-    let sl = t === 'touch' ? 10 : 4;
-    if (t === 'touch' && isSP && top) {
-      dis(); let ac = tc = new AbortController(), tp = po(ac.signal);
-      on(el, 'touchmove', (tv) => {
-        let q = tv as TouchEvent;
-        if (q.touches.length !== 1) return dis();
-        let h = q.touches[0]!, dx = h.clientX - sx, dy = h.clientY - sy;
-        if (!lk) { if (hy(dx, dy) < sl) return; if (!(dy > 0 && abs(dy) > abs(dx))) return dis(); }
-        if (q.cancelable) q.preventDefault();
-      }, { passive: false, signal: ac.signal });
-      on(el, 'touchend', dis, tp); on(el, 'touchcancel', dis, tp);
+    n = e.pointerId; r = v = !1; ea = d; k = q;
+    w = x = c = e.clientX; y = z = l = e.clientY; m = e.timeStamp; s = a = 0; eo = j; ei = p;
+    let ee = d === 'touch' ? 10 : 4;
+    if (d === 'touch' && es && p) {
+      dis(); let e = h = new AbortController(), t = { passive: !0, signal: e.signal };
+      on(el, 'touchmove', (a) => {
+        let e = a as TouchEvent;
+        if (e.touches.length !== 1) return dis();
+        let n = e.touches[0]!, s = n.clientX - w, t = n.clientY - y;
+        if (!r) { if (hy(s, t) < ee) return; if (!(t > 0 && abs(t) > abs(s))) return dis(); }
+        if (e.cancelable) e.preventDefault();
+      }, { passive: false, signal: e.signal });
+      on(el, 'touchend', dis, t); on(el, 'touchcancel', dis, t);
     }
-    let c = sc = new AbortController(), to = po(c.signal);
-    on(g, 'pointermove', (mv) => {
-      let m = mv as PointerEvent;
-      if (m.pointerId !== id) return;
-      let x = m.clientX, y = m.clientY, dt = m.timeStamp - lt;
-      if (!lk) {
-        let dx = x - sx, dy = y - sy, ax = abs(dx), ay = abs(dy);
-        if (hy(dx, dy) < sl) return;
-        if (role === 'swipe-row' || role === 'edge-back') { if (ax <= 1.5 * ay || (role === 'edge-back' && (rtl ? -dx : dx) <= 0)) return td(!1); }
-        else if (cs || role === 'ptr') { if (!at0 || dy <= 0 || ay <= ax) return td(!1); }
-        else if (role !== 'splitter' && ((axis === 'x' && ax < ay) || (axis === 'y' && ay < ax))) return td(!1);
-        lk = !0; lx = px = x; ly = py = y;
-        if (dt > 0 && dt <= 160) { vx = dx / dt; vy = dy / dt; hv = !0; }
-        lt = m.timeStamp; cap(el, id); return emit('start', x, y, vx, vy);
+    let et = g = new AbortController(), en = { passive: !0, signal: et.signal };
+    on(f, 'pointermove', (p) => {
+      let o = p as PointerEvent;
+      if (o.pointerId !== n) return;
+      let d = o.clientX, u = o.clientY, e = o.timeStamp - m;
+      if (!r) {
+        let p = d - w, b = u - y, f = abs(p), g = abs(b);
+        if (hy(p, b) < ee) return;
+        if (t === 'swipe-row' || t === 'edge-back') { if (f <= 1.5 * g || (t === 'edge-back' && (k ? -p : p) <= 0)) return td(!1); }
+        else if (eo || t === 'ptr') { if (!ei || b <= 0 || g <= f) return td(!1); }
+        else if (t !== 'splitter' && ((i === 'x' && f < g) || (i === 'y' && g < f))) return td(!1);
+        r = !0; x = c = d; z = l = u;
+        if (e > 0 && e <= 160) { s = p / e; a = b / e; v = !0; }
+        m = o.timeStamp; cap(el, n); return emit('start', d, u, s, a);
       }
-      if (dt > 0) {
-        let ix = (x - px) / dt, iy = (y - py) / dt;
-        if (!hv) { vx = ix; vy = iy; hv = !0; } else { let a = 1 - ex(-dt / 80); vx += a * (ix - vx); vy += a * (iy - vy); }
-        lt = m.timeStamp;
+      if (e > 0) {
+        let n = (d - c) / e, r = (u - l) / e;
+        if (!v) { s = n; a = r; v = !0; } else { let t = 1 - ex(-e / 80); s += t * (n - s); a += t * (r - a); }
+        m = o.timeStamp;
       }
-      px = x; py = y; emit('move', x, y, vx, vy);
-    }, to);
-    on(g, 'pointerup', (uv) => {
-      let u = uv as PointerEvent;
-      if (u.pointerId !== id) return;
-      if (!lk) return td(!1);
-      let dt = u.timeStamp - lt, evx = vx, evy = vy, x = u.clientX, y = u.clientY;
-      if (dt > 80) { let k = ex(-(dt - 80) / 40); evx *= k; evy *= k; if (abs(evx) < 0.01) evx = 0; if (abs(evy) < 0.01) evy = 0; }
-      else if (dt > 0 && (x !== px || y !== py)) { let a = 1 - ex(-dt / 80); evx += a * ((x - px) / dt - evx); evy += a * ((y - py) / dt - evy); }
-      td(!0); emit('end', x, y, evx, evy);
-    }, to);
-    bPtr(g, el, w, d, c.signal, (i) => i === id, cxl);
-  }, po(sig));
-  once(sig, () => { ps.delete(onP); cxl(); });
+      c = d; l = u; emit('move', d, u, s, a);
+    }, en);
+    on(f, 'pointerup', (p) => {
+      let i = p as PointerEvent;
+      if (i.pointerId !== n) return;
+      if (!r) return td(!1);
+      let e = i.timeStamp - m, t = s, o = a, d = i.clientX, u = i.clientY;
+      if (e > 80) { let n = ex(-(e - 80) / 40); t *= n; o *= n; if (abs(t) < 0.01) t = 0; if (abs(o) < 0.01) o = 0; }
+      else if (e > 0 && (d !== c || u !== l)) { let n = 1 - ex(-e / 80); t += n * ((d - c) / e - t); o += n * ((u - l) / e - o); }
+      td(!0); emit('end', d, u, t, o);
+    }, en);
+    bPtr(f, el, er, b, et.signal, (e) => e === n, cxl);
+  }, { passive: !0, signal: e });
+  on(e, 'abort', () => { d.delete(onP); cxl(); }, { once: !0 });
 }
 
 export function attachPinchPan(el: HTMLElement, o: PinchPanOptions): void {
-  let sig = o.signal;
-  if (sig.aborted) return;
-  let lo = o.minScale ?? 0.25, hi = mx(lo, o.maxScale ?? 8), d = el.ownerDocument, w = d.defaultView, g: EventTarget = w ?? d,
-    pts = new Map<number, { x: number; y: number }>(), sc: AbortController | null = null,
-    tx = 0, ty = 0, s = 1, amx = 0, amy = 0, ad = 0, atx = 0, aty = 0, as = 1,
-    emit = (active: boolean) => o.onTransform({ x: nz(tx), y: nz(ty), scale: s, active }),
+  let t = o.signal;
+  if (t.aborted) return;
+  let b = o.minScale ?? 0.25, v = mx(b, o.maxScale ?? 8), a = el.ownerDocument, f = a.defaultView, i: EventTarget = f ?? a,
+    e = new Map<number, { x: number; y: number }>(), n: AbortController | null = null,
+    r = 0, s = 0, c = 1, l = 0, d = 0, g = 0, u = 0, p = 0, m = 1,
+    emit = (active: boolean) => o.onTransform({ x: r || 0, y: s || 0, scale: c, active }),
     anc = () => {
-      let [a, b] = pts.values();
-      if (!a) return;
-      amx = b ? (a.x + b.x) * 0.5 : a.x; amy = b ? (a.y + b.y) * 0.5 : a.y;
-      ad = b ? mx(1, hy(b.x - a.x, b.y - a.y)) : 0; atx = tx; aty = ty; as = s;
+      let [t, n] = e.values();
+      if (!t) return;
+      l = n ? (t.x + n.x) * 0.5 : t.x; d = n ? (t.y + n.y) * 0.5 : t.y;
+      g = n ? mx(1, hy(n.x - t.x, n.y - t.y)) : 0; u = r; p = s; m = c;
     },
-    stop = (end: boolean) => {
-      let wa = pts.size > 0, c = sc;
-      for (let i of pts.keys()) uncap(el, i);
-      pts.clear(); sc = null; endC(c);
-      if (end && wa) emit(!1);
+    stop = (s: boolean) => {
+      let t = e.size > 0, r = n;
+      for (let t of e.keys()) uncap(el, t);
+      e.clear(); n = null; r?.abort();
+      if (s && t) emit(!1);
     };
-  sty(el, 'touchAction', 'none', sig);
-  on(el, 'pointerdown', (r) => {
-    let e = r as PointerEvent;
-    if ((e.pointerType === 'mouse' && e.button !== 0) || (e.pointerType === 'touch' && !pts.size && isInOsEdgeGuard(e.clientX, vwOf(el))) || pts.size >= 2) return;
-    pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); cap(el, e.pointerId);
-    if (pts.size === 2) pp.get(el)?.forEach((f) => f());
+  sty(el, 'touchAction', 'none', t);
+  on(el, 'pointerdown', (o) => {
+    let t = o as PointerEvent;
+    if ((t.pointerType === 'mouse' && t.button !== 0) || (t.pointerType === 'touch' && !e.size && isInOsEdgeGuard(t.clientX, vwOf(el))) || e.size >= 2) return;
+    e.set(t.pointerId, { x: t.clientX, y: t.clientY }); cap(el, t.pointerId);
+    if (e.size === 2) pp.get(el)?.forEach((e) => e());
     anc();
-    if (!sc) {
-      let c = sc = new AbortController(), to = po(c.signal);
-      on(g, 'pointermove', (mv) => {
-        let m = mv as PointerEvent, p = pts.get(m.pointerId);
-        if (!p) return;
-        p.x = m.clientX; p.y = m.clientY;
-        let [a, b] = pts.values();
-        if (a && !b) { tx = atx + (a.x - amx); ty = aty + (a.y - amy); }
-        else if (a && b) {
-          let cx = (a.x + b.x) * 0.5, cy = (a.y + b.y) * 0.5, ns = mn(hi, mx(lo, as * (mx(1, hy(b.x - a.x, b.y - a.y)) / ad))),
-            rt = ns / as, rc = el.getBoundingClientRect();
-          s = ns; tx = cx - rc.left - (amx - rc.left - atx) * rt; ty = cy - rc.top - (amy - rc.top - aty) * rt;
+    if (!n) {
+      let t = n = new AbortController(), o = { passive: !0, signal: t.signal };
+      on(i, 'pointermove', (i) => {
+        let a = i as PointerEvent, o = e.get(a.pointerId);
+        if (!o) return;
+        o.x = a.clientX; o.y = a.clientY;
+        let [t, n] = e.values();
+        if (t && !n) { r = u + (t.x - l); s = p + (t.y - d); }
+        else if (t && n) {
+          let i = (t.x + n.x) * 0.5, f = (t.y + n.y) * 0.5, a = mn(v, mx(b, m * (mx(1, hy(n.x - t.x, n.y - t.y)) / g))),
+            o = a / m, e = el.getBoundingClientRect();
+          c = a; r = i - e.left - (l - e.left - u) * o; s = f - e.top - (d - e.top - p) * o;
         }
         emit(!0);
-      }, to);
-      on(g, 'pointerup', (uv) => {
-        let i = (uv as PointerEvent).pointerId;
-        if (!pts.delete(i)) return;
-        uncap(el, i);
-        if (!pts.size) { let k = sc; sc = null; endC(k); emit(!1); } else anc();
-      }, to);
-      bPtr(g, el, w, d, c.signal, (i) => pts.has(i), () => stop(!0));
+      }, o);
+      on(i, 'pointerup', (r) => {
+        let t = (r as PointerEvent).pointerId;
+        if (!e.delete(t)) return;
+        uncap(el, t);
+        if (!e.size) { let e = n; n = null; e?.abort(); emit(!1); } else anc();
+      }, o);
+      bPtr(i, el, f, a, t.signal, (t) => e.has(t), () => stop(!0));
     }
     emit(!0);
-  }, po(sig));
-  once(sig, () => stop(!1));
+  }, { passive: !0, signal: t });
+  on(t, 'abort', () => stop(!1), { once: !0 });
 }
 
 export function attachOverscroll(el: HTMLElement, o: OverscrollOptions): void {
-  let sig = o.signal;
-  if (sig.aborted) return;
-  let isX = o.axis === 'x', ptr = o.pullToRefresh, thr = ptr?.threshold ?? 64, d = el.ownerDocument, w = d.defaultView,
-    inf = createWheelInertiaFilter(), tc: AbortController | null = null, wt: ReturnType<typeof setTimeout> | null = null,
-    wp = 0, ws = 0, ao = 0, stf: string | null = null, swc: string | null = null, ref = !1,
-    rtl = () => isX && isRtl(el),
-    pos = () => isX ? abs(el.scrollLeft) : el.scrollTop,
-    dim = () => mx(1, (isX ? el.clientWidth : el.clientHeight) || 320),
-    okP = () => !!ptr && !el.closest(OVL),
-    vis = (px: number) => {
-      let v = red(el) ? 0 : px, st = el.style;
-      if (v === ao) return;
-      if (!(ao = v)) { st.transform = stf ?? ''; st.willChange = swc ?? ''; stf = swc = null; el.removeAttribute('data-overscroll'); }
+  let t = o.signal;
+  if (t.aborted) return;
+  let e = o.axis === 'x', s = o.pullToRefresh, p = s?.threshold ?? 64, m = el.ownerDocument, v = m.defaultView,
+    u = createWheelInertiaFilter(), c: AbortController | null = null, n: ReturnType<typeof setTimeout> | null = null,
+    r = 0, a = 0, b = 0, i: string | null = null, l: string | null = null, d = !1,
+    rtl = () => e && isRtl(el),
+    pos = () => e ? abs(el.scrollLeft) : el.scrollTop,
+    dim = () => mx(1, (e ? el.clientWidth : el.clientHeight) || 320),
+    okP = () => !!s && !el.closest(OVL),
+    vis = (r: number) => {
+      let t = red(el) ? 0 : r, n = el.style;
+      if (t === b) return;
+      if (!(b = t)) { n.transform = i ?? ''; n.willChange = l ?? ''; i = l = null; el.removeAttribute('data-overscroll'); }
       else {
-        if (stf === null) { stf = st.transform; swc = st.willChange; }
-        st.willChange = 'transform';
-        st.transform = isX ? `translate3d(${rtl() ? -v : v}px, 0, 0)` : `translate3d(0, ${v}px, 0)`;
-        el.setAttribute('data-overscroll', v > 0 ? 'start' : 'end');
+        if (i === null) { i = n.transform; l = n.willChange; }
+        n.willChange = 'transform';
+        n.transform = e ? `translate3d(${rtl() ? -t : t}px, 0, 0)` : `translate3d(0, ${t}px, 0)`;
+        el.setAttribute('data-overscroll', t > 0 ? 'start' : 'end');
       }
     },
     run = () => {
-      if (!ptr || ref || !okP()) return;
-      ref = !0; el.setAttribute('data-refreshing', '');
-      void Promise.resolve().then(() => ptr.onRefresh()).finally(() => { ref = !1; if (!sig.aborted) el.removeAttribute('data-refreshing'); });
+      if (!s || d || !okP()) return;
+      d = !0; el.setAttribute('data-refreshing', '');
+      void Promise.resolve().then(() => s.onRefresh()).finally(() => { d = !1; if (!t.aborted) el.removeAttribute('data-refreshing'); });
     },
-    dis = () => { let c = tc; tc = null; endC(c); vis(0); },
-    rstW = () => { wp = ws = 0; vis(0); };
-  sty(el, 'touchAction', isX ? 'pan-x' : 'pan-y', sig);
-  sty(el, 'overscrollBehavior', 'contain', sig);
+    dis = () => { let e = c; c = null; e?.abort(); vis(0); },
+    rstW = () => { r = a = 0; vis(0); };
+  sty(el, 'touchAction', e ? 'pan-x' : 'pan-y', t);
+  sty(el, 'overscrollBehavior', 'contain', t);
 
-  on(el, 'touchstart', (r) => {
-    let e = r as TouchEvent; dis();
-    if (e.touches.length !== 1) return;
-    let t0 = e.touches[0]!;
-    if (isInOsEdgeGuard(t0.clientX, vwOf(el))) return;
-    let p = pos(), aS = p <= 0, aE = p >= mx(0, isX ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight);
-    if (!aS && !aE) return;
-    let sx = t0.clientX, sy = t0.clientY, sgn = rtl() ? -1 : 1, pull = !1, rp = 0, c = tc = new AbortController(), tp = po(c.signal);
-    on(el, 'touchmove', (mv) => {
-      let m = mv as TouchEvent;
-      if (m.touches.length !== 1) return dis();
-      let t = m.touches[0]!, dx = t.clientX - sx, dy = t.clientY - sy, pr = isX ? dx * sgn : dy, cr = isX ? dy : dx, past = (aS && pr > 0) || (aE && pr < 0);
-      if (!pull) { if (hy(pr, cr) < 10) return; if (abs(pr) <= abs(cr) || !past) return dis(); pull = !0; }
-      if (past) { if (m.cancelable) m.preventDefault(); rp = pr > 0 ? mx(0, pr - 10) : mn(0, pr + 10); vis(rubberBand(rp, dim())); }
-      else { rp = 0; vis(0); }
-    }, { passive: false, signal: c.signal });
-    on(el, 'touchend', () => { let fp = rp; dis(); if (fp >= thr && okP()) run(); }, tp);
-    on(el, 'touchcancel', dis, tp);
-    bWin(w, d, c.signal, dis);
-  }, po(sig));
+  on(el, 'touchstart', (i) => {
+    let s = i as TouchEvent; dis();
+    if (s.touches.length !== 1) return;
+    let t = s.touches[0]!;
+    if (isInOsEdgeGuard(t.clientX, vwOf(el))) return;
+    let a = pos(), l = a <= 0, d = a >= mx(0, e ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight);
+    if (!l && !d) return;
+    let b = t.clientX, f = t.clientY, g = rtl() ? -1 : 1, u = !1, r = 0, n = c = new AbortController(), o = { passive: !0, signal: n.signal };
+    on(el, 'touchmove', (p) => {
+      let n = p as TouchEvent;
+      if (n.touches.length !== 1) return dis();
+      let s = n.touches[0]!, a = s.clientX - b, o = s.clientY - f, t = e ? a * g : o, i = e ? o : a, c = (l && t > 0) || (d && t < 0);
+      if (!u) { if (hy(t, i) < 10) return; if (abs(t) <= abs(i) || !c) return dis(); u = !0; }
+      if (c) { if (n.cancelable) n.preventDefault(); r = t > 0 ? mx(0, t - 10) : mn(0, t + 10); vis(rubberBand(r, dim())); }
+      else { r = 0; vis(0); }
+    }, { passive: false, signal: n.signal });
+    on(el, 'touchend', () => { let e = r; dis(); if (e >= p && okP()) run(); }, o);
+    on(el, 'touchcancel', dis, o);
+    bWin(v, m, n.signal, dis);
+  }, { passive: !0, signal: t });
 
-  on(el, 'wheel', (r) => {
-    let e = r as WheelEvent, raw = isX ? (rtl() ? -e.deltaX : e.deltaX) : e.deltaY;
-    if (!raw) return;
-    let dl = raw * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? dim() : 1);
-    if (inf.isInertia(dl, e.timeStamp)) return;
-    if (!e.deltaMode && pos() <= 0 && dl < 0) {
-      wp -= dl; ws++; vis(rubberBand(wp, dim()));
-      if (ws >= 2 && wp >= thr && okP()) { wp = ws = 0; run(); }
-      if (wt !== null) clearTimeout(wt);
-      wt = setTimeout(() => { wt = null; rstW(); }, 140);
-    } else if (wp > 0) rstW();
-  }, po(sig));
-  once(sig, () => { if (wt !== null) { clearTimeout(wt); wt = null; } wp = 0; inf.reset(); dis(); el.removeAttribute('data-refreshing'); });
+  on(el, 'wheel', (i) => {
+    let t = i as WheelEvent, o = e ? (rtl() ? -t.deltaX : t.deltaX) : t.deltaY;
+    if (!o) return;
+    let s = o * (t.deltaMode === 1 ? 16 : t.deltaMode === 2 ? dim() : 1);
+    if (u.isInertia(s, t.timeStamp)) return;
+    if (!t.deltaMode && pos() <= 0 && s < 0) {
+      r -= s; a++; vis(rubberBand(r, dim()));
+      if (a >= 2 && r >= p && okP()) { r = a = 0; run(); }
+      if (n !== null) clearTimeout(n);
+      n = setTimeout(() => { n = null; rstW(); }, 140);
+    } else if (r > 0) rstW();
+  }, { passive: !0, signal: t });
+  on(t, 'abort', () => { if (n !== null) { clearTimeout(n); n = null; } r = 0; u.reset(); dis(); el.removeAttribute('data-refreshing'); }, { once: !0 });
 }
 
 /** Long-press recognizer with pointer-type move-slop cancel and zero non-passive touch listeners. */
 export function attachLongPress(el: HTMLElement, o: LongPressOptions): void {
-  let sig = o.signal;
-  if (sig.aborted) return;
-  let ms = mx(0, o.delayMs ?? 500), d = el.ownerDocument, w = d.defaultView, g: EventTarget = w ?? d,
-    tm: ReturnType<typeof setTimeout> | null = null, tc: AbortController | null = null, id = -1, fd = !1,
-    clr = (n: boolean) => {
-      let wp = tm !== null && !fd, c = tc;
-      if (tm !== null) { clearTimeout(tm); tm = null; }
-      id = -1; fd = !1; tc = null; endC(c);
-      if (n && wp) o.onCancel?.();
+  let e = o.signal;
+  if (e.aborted) return;
+  let g = mx(0, o.delayMs ?? 500), r = el.ownerDocument, l = r.defaultView, s: EventTarget = l ?? r,
+    t: ReturnType<typeof setTimeout> | null = null, d: AbortController | null = null, n = -1, a = !1,
+    clr = (s: boolean) => {
+      let e = t !== null && !a, r = d;
+      if (t !== null) { clearTimeout(t); t = null; }
+      n = -1; a = !1; d = null; r?.abort();
+      if (s && e) o.onCancel?.();
     };
-  on(el, 'pointerdown', (r) => {
-    let e = r as PointerEvent;
-    if (id !== -1 || !e.isPrimary || badBtn(e)) return;
-    let pt = nPt(e.pointerType);
-    if (pt === 'touch' && isInOsEdgeGuard(e.clientX, vwOf(el))) return;
-    let sx = e.clientX, sy = e.clientY, sl = pt === 'touch' ? 10 : 4, c = tc = new AbortController(), to = po(c.signal);
-    id = e.pointerId; fd = !1;
-    tm = setTimeout(() => { tm = null; fd = !0; o.onLongPress({ target: el, clientX: sx, clientY: sy, pointerType: pt }); clr(!1); }, ms);
-    on(g, 'pointermove', (mv) => { let m = mv as PointerEvent; if (m.pointerId === id && hy(m.clientX - sx, m.clientY - sy) > sl) clr(!0); }, to);
-    on(g, 'pointerup', (uv) => { if ((uv as PointerEvent).pointerId === id) clr(!0); }, to);
-    on(g, 'scroll', (sv) => { let t = sv.target; if (t === d || t === w || (t instanceof Node && t.contains(el))) clr(!0); }, { capture: !0, ...to });
-    bPtr(g, el, w, d, c.signal, (i) => i === id, () => clr(!0));
-  }, po(sig));
-  once(sig, () => clr(!1));
+  on(el, 'pointerdown', (f) => {
+    let e = f as PointerEvent;
+    if (n !== -1 || !e.isPrimary || badBtn(e)) return;
+    let i = nPt(e.pointerType);
+    if (i === 'touch' && isInOsEdgeGuard(e.clientX, vwOf(el))) return;
+    let u = e.clientX, p = e.clientY, b = i === 'touch' ? 10 : 4, m = d = new AbortController(), c = { passive: !0, signal: m.signal };
+    n = e.pointerId; a = !1;
+    t = setTimeout(() => { t = null; a = !0; o.onLongPress({ target: el, clientX: u, clientY: p, pointerType: i }); clr(!1); }, g);
+    on(s, 'pointermove', (t) => { let e = t as PointerEvent; if (e.pointerId === n && hy(e.clientX - u, e.clientY - p) > b) clr(!0); }, c);
+    on(s, 'pointerup', (e) => { if ((e as PointerEvent).pointerId === n) clr(!0); }, c);
+    on(s, 'scroll', (t) => { let e = t.target; if (e === r || e === l || (e instanceof Node && e.contains(el))) clr(!0); }, { capture: !0, ...c });
+    bPtr(s, el, l, r, m.signal, (e) => e === n, () => clr(!0));
+  }, { passive: !0, signal: e });
+  on(e, 'abort', () => clr(!1), { once: !0 });
 }

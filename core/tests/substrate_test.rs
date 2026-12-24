@@ -597,3 +597,113 @@ async fn core_plugin_builder_and_child_handle_end_to_end_inproc() {
 
     handle.shutdown().await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn spawn_with_registry_does_not_block_current_thread_executor() {
+    use impromptu_core::plugin::{build_core_host_registry, PluginChildHandle, PluginSpec};
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ReleaseGuard(std::io::PipeWriter);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = self.0.write(b"1");
+        }
+    }
+
+    // Hold the shared Linux `imp-child-spawner` thread inside a forked child's
+    // pre-exec hook (simulating a slow cold-inode `execve`) and confirm that
+    // `spawn_with_registry` yields so sibling tasks on a `current_thread`
+    // runtime (such as an already-spawned plugin's `plugin/hello` RPC writer
+    // and reader) still make progress instead of timing out.
+    let (mut entered_rx, mut entered_tx) = std::io::pipe().expect("entered pipe");
+    let (mut release_rx, release_tx) = std::io::pipe().expect("release pipe");
+    let mut watchdog_tx = release_tx.try_clone().expect("clone release pipe");
+    let release_guard = ReleaseGuard(release_tx);
+
+    let blocker_done = Arc::new(AtomicBool::new(false));
+    let blocker_done_bg = Arc::clone(&blocker_done);
+    let blocker = std::thread::spawn(move || {
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: `PipeWriter::write` and `PipeReader::read` perform raw
+        // async-signal-safe `write`/`read` syscalls on already-open O_CLOEXEC
+        // pipe fds with a stack buffer, without allocating or taking locks.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = entered_tx.write(b"1");
+                let mut buf = [0u8; 1];
+                let _ = release_rx.read(&mut buf);
+                Ok(())
+            });
+        }
+        let res = ChildProcessGroup::spawn(cmd, true);
+        blocker_done_bg.store(true, Ordering::Release);
+        res
+    });
+
+    let mut byte = [0u8; 1];
+    entered_rx.read_exact(&mut byte).expect("blocker entered pre_exec");
+
+    // Start the watchdog only after `blocker` enters `pre_exec` so queueing
+    // behind another test's `fork`/`execve` under heavy load cannot trip it.
+    let (stop_wd_tx, stop_wd_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_fired = Arc::new(AtomicBool::new(false));
+    let watchdog_fired_bg = Arc::clone(&watchdog_fired);
+    let watchdog = std::thread::spawn(move || {
+        if stop_wd_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            watchdog_fired_bg.store(true, Ordering::Release);
+            let _ = watchdog_tx.write(b"1");
+        }
+    });
+
+    let spec = PluginSpec {
+        name: "blocked_sibling".into(),
+        cmd: vec!["/bin/sh".into(), "-c".into(), "exec cat >/dev/null".into()],
+        handshake: Some(false),
+        ..Default::default()
+    };
+    let plugin_polled = Arc::new(AtomicBool::new(false));
+    let plugin_polled_t = Arc::clone(&plugin_polled);
+    let plugin_task = tokio::spawn(async move {
+        plugin_polled_t.store(true, Ordering::Release);
+        PluginChildHandle::spawn_with_registry(&spec, "test-agent", |s, slot| {
+            build_core_host_registry(s, None, slot, None)
+        })
+        .await
+    });
+
+    // Queue a sibling task behind `plugin_task` on the single-threaded runtime.
+    let sibling_ran_while_blocked = tokio::spawn({
+        let blocker_done = Arc::clone(&blocker_done);
+        let plugin_polled = Arc::clone(&plugin_polled);
+        async move {
+            while !plugin_polled.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            !blocker_done.load(Ordering::Acquire)
+        }
+    })
+    .await
+    .expect("sibling task joined");
+
+    let plugin_still_pending = !plugin_task.is_finished();
+    let _ = stop_wd_tx.send(());
+    drop(release_guard);
+    let _ = watchdog.join();
+    let _blocker_group = blocker.join().expect("blocker thread joined").expect("blocker spawned");
+
+    assert!(
+        !watchdog_fired.load(Ordering::Acquire),
+        "spawn_with_registry blocked the current_thread executor until watchdog fired"
+    );
+    assert!(
+        sibling_ran_while_blocked && plugin_still_pending,
+        "sibling task must run on current_thread while spawn_with_registry awaits execve"
+    );
+
+    let (handle, hello) = plugin_task.await.expect("plugin task joined").expect("plugin spawned");
+    assert!(hello.is_none());
+    handle.shutdown().await;
+}

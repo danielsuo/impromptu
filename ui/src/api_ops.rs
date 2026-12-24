@@ -1323,13 +1323,19 @@ pub(crate) async fn handle_post_plugin_toggle(
     let is_active = target.store_id == state.active.borrow().store_id;
     let name_q = name.clone();
     let cfg_p = state.cfg.config_path.clone();
+    let user_cfg_p = crate::api_settings::resolve_settings_paths(&state.cfg)
+        .user_path
+        .filter(|up| cfg_p.as_ref() != Some(up));
     let cfg_p_after = cfg_p.clone();
     let plugin_roots = state.cfg.plugin_roots.clone();
     let builtin_roots = state.cfg.builtin_plugin_roots.clone();
     let row = blocking(move || {
         reject_if_builtin_plugin(&target.store, &name_q)?;
-        let root_obj = crate::plugins::load_plugin_config_root(cfg_p.as_deref())
-            .map_err(ApiErr::from)?;
+        let root_obj = impromptu_services::plugin_setup::load_merged_config_root(
+            cfg_p.as_deref(),
+            user_cfg_p.as_deref(),
+        )
+        .map_err(ApiErr::from)?;
         let cfg_disabled =
             impromptu_core::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
         let existing_rec = list_plugins(&target.store)

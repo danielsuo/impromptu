@@ -11,7 +11,7 @@ use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
 use crate::review_gate::{EDGE_ASSIGNED_TO, EDGE_WORKING_ON};
 use crate::store_util::{has_tag, read_edges, read_nodes, read_state_typed};
-use crate::task_dag::{STATUS_DONE, STATUS_TODO};
+use crate::edges::{STATUS_DONE, STATUS_TODO};
 use crate::task_dispatch::{split_state_node_key, TaskDispatchConfig};
 use impromptu_core::config::try_load_config;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
@@ -21,7 +21,7 @@ use impromptu_knowledge::{
     MIN_LESSON_EVIDENCE_SESSIONS,
 };
 use impromptu_store::{CommitOp, Node, Precondition, StoreAfterCommit, STORE_PRINCIPAL};
-use impromptu_turn::quota_contract::{GuardrailAxis, QuotaConstraint};
+use impromptu_models::wire::{GuardrailAxis, QuotaConstraint};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

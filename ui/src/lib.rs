@@ -1,4 +1,5 @@
 use impromptu_turn::ContextTurnExt;
+mod agents_rpc;
 mod api;
 mod api_agents;
 mod api_artifacts;
@@ -16,6 +17,7 @@ mod api_observatory;
 mod api_observatory_usage;
 mod api_onboarding;
 mod api_ops;
+mod plugin_setup_rpc;
 mod api_presence;
 mod api_reactions;
 pub mod api_settings;
@@ -32,6 +34,8 @@ mod blobs;
 pub mod config;
 pub mod device_auth;
 mod diff_rpc;
+mod esm_bundle;
+mod feed_cache;
 mod flywheel_index;
 mod flywheel_rpc;
 pub mod frame;
@@ -54,6 +58,7 @@ pub mod trace_rpc;
 pub mod ui_construct;
 pub mod upgrade;
 pub mod view_compiler;
+mod views_rpc;
 
 pub use asset_pack::{
     register_embedded_ui_assets, EmbeddedPluginAssetPack, EmbeddedUiAssetBundle,
@@ -469,6 +474,7 @@ pub struct ServerConfig {
     pub(crate) cli_overrides: Vec<api_settings::SettingsOverride>,
     pub(crate) env_overrides: Vec<api_settings::SettingsOverride>,
     pub(crate) plugin_reload: Option<api_settings::PluginReloadHook>,
+    pub(crate) plugin_setup: Option<plugin_setup_rpc::PluginSetupHook>,
 }
 
 impl ServerConfig {
@@ -517,7 +523,16 @@ impl ServerConfig {
             cli_overrides: Vec::new(),
             env_overrides: Vec::new(),
             plugin_reload: None,
+            plugin_setup: None,
         }
+    }
+
+    pub fn with_plugin_setup(
+        mut self,
+        setup: impromptu_services::plugin_host::PluginHostSetup,
+    ) -> Self {
+        self.plugin_setup = Some(plugin_setup_rpc::PluginSetupHook(Arc::new(setup)));
+        self
     }
 
     pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {

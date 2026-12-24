@@ -17,6 +17,8 @@ import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
+import type { GraphMessage } from '../graph.ts';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_ROOT = resolve(HERE, '..');
 const SWARM_ROOT = resolve(SWARM_UI_ROOT, '..');
@@ -101,6 +103,7 @@ const {
   MIN_INLINE_FRAME_PX,
   SWARM_AGENTS_KIND,
   SWARM_AGENTS_PET_KIND,
+  SWARM_AGENT_DETAIL_KIND,
   SWARM_FEED_KIND,
   SWARM_MENTIONS_PROVIDER_ID,
   SWARM_THREAD_KIND,
@@ -329,12 +332,12 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     assert.ok(!toml.includes('\n[[widgets]]\n'), 'plugin.toml must not use legacy root-canonicalizing [[widgets]] (breaks embedded built-ins)');
     assert.ok(!toml.includes('\n[[ui.widgets]]\n'), 'plugin.toml must migrate legacy [[ui.widgets]] to [[ui.blocks]]');
     assert.doesNotMatch(toml, /^widgets\s*=/m, 'plugin.toml must not use legacy [ui].widgets');
-    for (const kind of [SWARM_FEED_KIND, SWARM_THREAD_KIND, SWARM_AGENTS_PET_KIND, SWARM_AGENTS_KIND]) {
+    for (const kind of [SWARM_FEED_KIND, SWARM_THREAD_KIND, SWARM_AGENTS_PET_KIND, SWARM_AGENTS_KIND, SWARM_AGENT_DETAIL_KIND]) {
       assert.ok(toml.includes(`[[ui.blocks]]\nkind = "${kind}"`), `plugin.toml missing [[ui.blocks]] kind = "${kind}"`);
     }
     assert.equal(
       Array.from(toml.matchAll(/^paradigm\s*=\s*"imp\.module@1"$/gm)).length,
-      4,
+      5,
       'every swarm [[ui.blocks]] entry must declare an imp.module@1 representation',
     );
     assert.ok(toml.includes(`id = "${SWARM_MENTIONS_PROVIDER_ID}"`), 'plugin.toml missing swarm.omnibox.mentions');
@@ -345,10 +348,10 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     assert.deepEqual(declaredAssets, distFiles, 'plugin.toml [ui].assets must match plugins/swarm/ui/dist/* 1:1');
   });
 
-  it('registers all 4 exact W4 widgets cleanly into ui/core/widgets.ts WidgetRegistry', () => {
+  it('registers all 5 exact swarm widgets cleanly into ui/core/widgets.ts WidgetRegistry', () => {
     const reg = createWidgetRegistry({ dispatcher: createDispatcher() });
     registerSwarmWidgets(reg);
-    const expected = ['swarm.feed', 'swarm.thread', 'swarm.agents_pet', 'swarm.agents'];
+    const expected = ['swarm.feed', 'swarm.thread', 'swarm.agents_pet', 'swarm.agents', 'swarm.agent_detail'];
     assert.deepEqual(
       SWARM_WIDGET_MANIFESTS.map((m) => m.kind),
       expected,
@@ -362,7 +365,7 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     const ac = new AbortController();
     const scoped = createWidgetRegistry({ dispatcher: createDispatcher() });
     registerSwarmWidgets(scoped, { signal: ac.signal });
-    assert.equal(scoped.list().length, 4);
+    assert.equal(scoped.list().length, 5);
     ac.abort();
     assert.equal(scoped.list().length, 0);
   });
@@ -405,15 +408,112 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       /\.swarm-agent-row-actions \[data-action='agent-menu'\]:focus-visible\s*\{\s*outline-offset:\s*-2px;\s*\}/,
     );
 
-    // Row icon buttons stop pointerdown/dblclick/click/Enter/Space from bubbling to the row,
-    // while leaving pointerup/pointermove free for attachPress release on window.
+    // Row icon buttons attach zero per-row listeners; one delegated listener set on rosterList
+    // (bindRosterRowActions) stops pointerdown/dblclick/click/Enter/Space before <imp-list>,
+    // while leaving pointerup/pointermove/pointercancel free for attachPress release on window.
     const agentsTs = readFileSync(join(SWARM_UI_ROOT, 'agents.ts'), 'utf8');
     const mkBtn = /const mkIconBtn =[\s\S]*?return b;\s*\};/.exec(agentsTs)?.[0] ?? '';
-    assert.match(mkBtn, /addEventListener\('pointerdown',\s*stop,\s*\{\s*passive:\s*true,\s*signal:\s*sig\s*\}\)/);
-    assert.match(mkBtn, /addEventListener\('dblclick',\s*stop,\s*\{\s*signal:\s*sig\s*\}\)/);
-    assert.match(mkBtn, /addEventListener\('keydown',[\s\S]*?'Enter'[\s\S]*?' '[\s\S]*?stop\(ev\)/);
-    assert.match(mkBtn, /addEventListener\('click',\s*\(ev\)\s*=>\s*\{\s*stop\(ev\);\s*onClick\(b,\s*ev\);\s*\}/);
-    assert.doesNotMatch(mkBtn, /addEventListener\('pointer(?:up|move|cancel)'/);
+    assert.ok(mkBtn.length > 0, 'mkIconBtn helper present');
+    assert.doesNotMatch(mkBtn, /addEventListener\(/, 'mkIconBtn must not attach per-row listeners');
+    assert.match(agentsTs, /bindRosterRowActions\(rosterList,\s*sig,/);
+    const rowsTs = readFileSync(join(SWARM_UI_ROOT, 'agent_detail_rows.ts'), 'utf8');
+    const bindFn = /export function bindRosterRowActions[\s\S]*?\n\}/.exec(rowsTs)?.[0] ?? '';
+    assert.match(bindFn, /addEventListener\('pointerdown',[\s\S]*?\{\s*passive:\s*true,\s*signal\s*\}\)/);
+    assert.match(bindFn, /addEventListener\('dblclick',[\s\S]*?stopImmediatePropagation\(\)/);
+    assert.match(bindFn, /addEventListener\('keydown',[\s\S]*?'Enter'[\s\S]*?' '[\s\S]*?stopImmediatePropagation\(\)/);
+    assert.match(bindFn, /addEventListener\('click',[\s\S]*?stopImmediatePropagation\(\)/);
+    assert.doesNotMatch(bindFn, /addEventListener\('pointer(?:up|move|cancel)'/);
+  });
+
+  it('M0.5: CSS row containment + zero infinite ambient animations + delegated roster actions', async () => {
+    const repoRoot = join(SWARM_UI_ROOT, '../../..');
+    for (const rel of [
+      'ui/components/feed.css',
+      'ui/components/message.css',
+      'ui/components/list.css',
+      'ui/components/table.css',
+      'plugins/swarm/ui/feed.css',
+      'plugins/swarm/ui/agents.css',
+    ]) {
+      const css = readFileSync(join(repoRoot, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      assert.match(css, /\bcontain:\s*layout\s+style\b/, `${rel} must declare contain: layout style`);
+    }
+    for (const rel of ['agents_pet.css', 'activity_preview.css', 'provenance.css']) {
+      const css = readFileSync(join(SWARM_UI_ROOT, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      assert.doesNotMatch(css, /\binfinite\b/, `${rel} must not run continuous infinite ambient animations`);
+      assert.match(css, /prefers-reduced-motion:\s*reduce/, `${rel} must honor prefers-reduced-motion: reduce`);
+      assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|hsl)a?\(/, `${rel} must not hardcode colors`);
+    }
+
+    // Behavioral check: bindRosterRowActions registers exactly 5 root listeners regardless of row
+    // count, dispatches each row action, stops propagation before downstream <imp-list> listeners,
+    // and leaves pointerup/pointermove/pointercancel unbound.
+    const { bindRosterRowActions } = await import('../dist/agent_detail_rows.js');
+    type Listener = (ev: Event) => void;
+    const listeners = new Map<string, Array<{ fn: Listener; opts: AddEventListenerOptions | undefined }>>();
+    const fakeList = {
+      addEventListener(type: string, fn: Listener, opts?: AddEventListenerOptions) {
+        const arr = listeners.get(type) ?? [];
+        arr.push({ fn, opts });
+        listeners.set(type, arr);
+      },
+    } as unknown as HTMLElement;
+    const calls: string[] = [];
+    const ac = new AbortController();
+    bindRosterRowActions(fakeList, ac.signal, {
+      onMenu: (k) => calls.push(`menu:${k}`),
+      onQuota: (m) => calls.push(`quota:${m}`),
+      onJumpChat: (k) => calls.push(`chat:${k}`),
+      onModelChange: (k) => calls.push(`model:${k}`),
+    });
+    assert.deepEqual([...listeners.keys()].sort(), ['click', 'dblclick', 'imp-change', 'keydown', 'pointerdown']);
+    assert.equal(listeners.get('pointerdown')?.[0]?.opts?.passive, true);
+    let downstream = 0;
+    for (const t of ['click', 'dblclick', 'keydown', 'pointerdown', 'imp-change']) {
+      fakeList.addEventListener(t, () => { downstream += 1; });
+    }
+    const mkTarget = (action: string | null, key: string, extra: Record<string, unknown> = {}) => {
+      const row = { dataset: { key } };
+      const el: Record<string, unknown> = {
+        dataset: { ...(action ? { action } : {}), ...(extra['dataset'] as Record<string, string> | undefined) },
+        open: Boolean(extra['open']),
+        closest(sel: string) {
+          if (sel === '[data-key]') return row;
+          if (action && sel.includes(`"${action}"`)) return el;
+          return null;
+        },
+      };
+      return el;
+    };
+    const fire = (type: string, target: unknown, key?: string) => {
+      let stopped = false;
+      let prevented = false;
+      const ev = {
+        target,
+        key,
+        stopImmediatePropagation() { stopped = true; },
+        preventDefault() { prevented = true; },
+      } as unknown as Event;
+      for (const entry of listeners.get(type) ?? []) {
+        entry.fn(ev);
+        if (stopped) break;
+      }
+      return { stopped, prevented };
+    };
+    assert.equal(fire('pointerdown', mkTarget('agent-menu', 'agent:a')).stopped, true);
+    assert.equal(fire('dblclick', mkTarget('agent-menu', 'agent:a')).stopped, true);
+    assert.equal(fire('click', mkTarget('agent-menu', 'agent:a')).stopped, true);
+    assert.equal(fire('click', mkTarget('open-model-quota', 'agent:a', { dataset: { model: 'm1' } })).stopped, true);
+    assert.deepEqual(fire('keydown', mkTarget('jump-agent-chat', 'agent:b'), 'Enter'), { stopped: true, prevented: true });
+    assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b', { open: true }), 'Escape').stopped, true);
+    assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b'), 'ArrowDown').stopped, true);
+    assert.equal(fire('imp-change', mkTarget('change-agent-model', 'agent:b')).stopped, true);
+    assert.equal(downstream, 0, 'row control events must not reach downstream <imp-list> listeners');
+    assert.deepEqual(calls, ['menu:agent:a', 'quota:m1', 'chat:agent:b', 'model:agent:b']);
+    // Closed select Escape and plain row click still pass through to <imp-list>.
+    assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b', { open: false }), 'Escape').stopped, false);
+    assert.equal(fire('click', mkTarget(null, 'agent:b')).stopped, false);
+    assert.equal(downstream, 2);
   });
 });
 
@@ -683,7 +783,7 @@ describe('W4 4-mood classifyAgentsMood(), >= 1.5 s hysteresis, reason formatting
     assert.equal(working.glyph, null);
     assert.equal(working.ariaLabel, 'Agents: 3 working, 1 idle');
 
-    // 4. attention strictly wins over working (WORKBENCH.md §5.5: danger + dot for error/throttled; warn + triangle for blocked/stale)
+    // 4. attention strictly wins over working (danger + dot for error/throttled; warn + triangle for blocked/stale)
     const throttled = classifyAgentsMood(
       [
         { id: 'worker1', status: 'working', heartbeatMs: now - 1_000 },
@@ -10599,7 +10699,7 @@ describe('Author/avatar & @mention profile routing + human/ephemeral profiles (t
 });
 
 describe('Smooth loading & zero-CLS hydration (task-146)', () => {
-  it('createLoadingPane skips fast/reduced-motion/repeat fades and reserves attachment geometry (task-146)', () => {
+  it('createDelayedLoader holds 0-120ms quiet, skips fast/reduced-motion/repeat fades, and reserves attachment geometry (task-146, task-342)', async (t) => {
     class FakeNode {
       readonly tagName: string;
       className = '';
@@ -10624,6 +10724,7 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
       closest(sel: string): FakeNode | null { return sel === '[data-motion]' && this.attrs.has('data-motion') ? this : null; }
       appendChild<T extends FakeNode>(c: T): T { this.children.push(c); return c; }
       append(...cs: FakeNode[]): void { this.children.push(...cs); }
+      replaceChildren(...cs: FakeNode[]): void { this.children.length = 0; this.children.push(...cs); }
       addEventListener(): void {}
       animate(kf: unknown, opts: Record<string, unknown>): void { this.anims.push({ kf, opts }); }
     }
@@ -10635,63 +10736,93 @@ describe('Smooth loading & zero-CLS hydration (task-146)', () => {
       createTextNode: (t: string) => Object.assign(new FakeNode('#text', fakeDoc), { textContent: t }),
     } as unknown as Document;
 
-    const origNow = performance.now;
-    let clock = 1000;
-    Object.defineProperty(performance, 'now', { value: () => clock, configurable: true });
+    const swr = await import('../channel_mute.ts');
+    assert.equal(swr.SWARM_LOADING_DELAY_MS, 120);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const loaderAc = new AbortController();
     try {
-      const pane = actPreview.createLoadingPane(fakeDoc, 3, true);
+      const host = new FakeNode('section', fakeDoc);
+      const pane = swr.createDelayedLoader(fakeDoc, 3, true, loaderAc.signal, host as unknown as HTMLElement);
       const el = pane.el as unknown as FakeNode;
       assert.equal(el.className, 'swarm-loading');
       assert.equal(el.dataset['part'], 'loading');
       assert.equal(el.dataset['align'], 'end');
       assert.equal(el.getAttribute('aria-hidden'), 'true');
       assert.equal(el.hidden, true);
-      assert.equal(el.children.length, 3);
-      assert.ok(el.children.every((c) => c.tagName === 'IMP-SKELETON' && c.getAttribute('variant') === 'rect'));
+      assert.equal(el.children.length, 0, 'zero <imp-skeleton> nodes mounted before 120ms delay');
 
       const target = new FakeNode('imp-feed', fakeDoc);
-      // Fast/cached load (< 120ms): zero reveal fade.
+      // Fast/cached load (< 120ms): stays quiet with 0 skeletons and zero reveal fade.
       target.hidden = true;
       pane.sync(true, target as unknown as HTMLElement);
+      assert.equal(pane.setState({ hasContent: false, loading: true, offlineEmpty: false, hasFilter: false }), 'quiet');
+      assert.equal(el.hidden, true);
+      assert.equal(el.dataset['phase'], 'quiet');
+      assert.equal(el.children.length, 0);
+      t.mock.timers.tick(119);
+      assert.equal(el.hidden, true);
+      assert.equal(el.children.length, 0);
+      assert.equal(host.dataset['loadState'], 'quiet');
+      target.hidden = false;
+      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(pane.setState({ hasContent: true, loading: false, offlineEmpty: false, hasFilter: false }), 'content');
+      t.mock.timers.tick(50);
+      assert.equal(el.hidden, true);
+      assert.equal(el.children.length, 0);
+      assert.equal(target.anims.length, 0);
+
+      // Slow load (>= 120ms): reveals delayed skeleton once, single opacity-only fade; repeated sync(false) never replays.
+      target.hidden = true;
+      pane.sync(true, target as unknown as HTMLElement);
+      pane.setState({ hasContent: false, loading: true, offlineEmpty: false, hasFilter: false });
+      t.mock.timers.tick(70);
+      pane.sync(true, target as unknown as HTMLElement); // keeps original timer
+      assert.equal(el.hidden, true);
+      t.mock.timers.tick(50);
       assert.equal(el.hidden, false);
-      clock = 1080;
+      assert.equal(el.dataset['phase'], 'skeleton');
+      assert.equal(host.dataset['loadState'], 'loading');
+      assert.equal(el.children.length, 3);
+      assert.ok(el.children.every((c) => c.tagName === 'IMP-SKELETON' && c.getAttribute('variant') === 'rect' && c.getAttribute('delay') === '0'));
       target.hidden = false;
       pane.sync(false, target as unknown as HTMLElement);
       assert.equal(el.hidden, true);
-      assert.equal(target.anims.length, 0);
-
-      // Slow load (>= 120ms): single opacity-only fade; repeated sync(false) never replays.
-      target.hidden = true;
-      pane.sync(true, target as unknown as HTMLElement);
-      clock = 1150;
-      pane.sync(true, target as unknown as HTMLElement); // keeps original start timestamp
-      clock = 1220;
-      target.hidden = false;
-      pane.sync(false, target as unknown as HTMLElement);
+      assert.equal(el.children.length, 0);
       assert.equal(target.anims.length, 1);
       assert.deepEqual(target.anims[0]!.kf, [{ opacity: 0 }, { opacity: 1 }]);
       assert.equal(target.anims[0]!.opts['duration'], 150);
-      clock = 1500;
+      t.mock.timers.tick(200);
       pane.sync(false, target as unknown as HTMLElement);
       assert.equal(target.anims.length, 1, 'incremental updates must not replay reveal fade');
 
       // Settling into empty/hidden target skips animation and resets timer.
       target.hidden = true;
       pane.sync(true, target as unknown as HTMLElement);
-      clock = 1800;
+      t.mock.timers.tick(200);
       pane.sync(false, target as unknown as HTMLElement);
       assert.equal(target.anims.length, 1);
 
-      // Reduced motion suppresses animation completely while still toggling placeholder.
+      // Reduced motion still holds 120ms quiet window, then reveals without fade animation.
       docEl.setAttribute('data-motion', 'reduce');
       pane.sync(true, target as unknown as HTMLElement);
-      clock = 2100;
+      t.mock.timers.tick(119);
+      assert.equal(el.hidden, true);
+      t.mock.timers.tick(1);
+      assert.equal(el.hidden, false);
       target.hidden = false;
       pane.sync(false, target as unknown as HTMLElement);
       assert.equal(el.hidden, true);
       assert.equal(target.anims.length, 1, 'reduced motion must not run fade animation');
+
+      // Abort during quiet window cancels reveal cleanly.
+      pane.sync(true, target as unknown as HTMLElement);
+      loaderAc.abort();
+      t.mock.timers.tick(200);
+      assert.equal(el.hidden, true);
+      assert.equal(el.children.length, 0);
     } finally {
-      Object.defineProperty(performance, 'now', { value: origNow, configurable: true });
+      loaderAc.abort();
+      t.mock.timers.reset();
     }
 
     // Attachment thumbnails reserve intrinsic aspect ratio (and cap explicit small widths).
@@ -13580,17 +13711,35 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     // Thread search: strict active-thread scope, persisted per-thread filter, empty-state + clear round-trip.
     const ac = new AbortController();
     const attrs = new Map<string, string>();
-    const makeEl = () => ({
-      className: '', hidden: false, textContent: '', kind: '', icon: '', description: '', variant: '', size: '',
-      dataset: {} as Record<string, string>,
-      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
-      removeAttribute: (k: string) => { attrs.delete(k); },
-      appendChild: () => {},
-      addEventListener: () => {},
-      parentNode: { insertBefore: () => {} },
-    });
+    interface StubEl {
+      className: string; hidden: boolean; textContent: string; kind: string; icon: string;
+      description: string; variant: string; size: string; dataset: Record<string, string>;
+      children: StubEl[]; parentNode: { insertBefore: (c: StubEl) => void; children?: StubEl[] } | null;
+      setAttribute(k: string, v: string): void; removeAttribute(k: string): void;
+      appendChild(c: StubEl): StubEl; remove(): void; addEventListener(): void;
+    }
+    const inserted: StubEl[] = [];
+    const makeEl = (): StubEl => {
+      const el: StubEl = {
+        className: '', hidden: false, textContent: '', kind: '', icon: '', description: '', variant: '', size: '',
+        dataset: {},
+        children: [],
+        parentNode: null,
+        setAttribute: (k, v) => { attrs.set(k, v); },
+        removeAttribute: (k) => { attrs.delete(k); },
+        appendChild: (c) => { c.parentNode = el as unknown as StubEl['parentNode']; el.children.push(c); return c; },
+        remove: () => {
+          const list = el.parentNode?.children;
+          if (list) { const i = list.indexOf(el); if (i >= 0) list.splice(i, 1); }
+          el.parentNode = null;
+        },
+        addEventListener: () => {},
+      };
+      return el;
+    };
     const wrap = makeEl();
     const feed = makeEl();
+    feed.parentNode = { insertBefore: (c) => { inserted.push(c); } };
     const rootMsg = graph.messagesById.get('m1')!;
     const replies = graph.repliesByRoot.get('m1')!;
     const localStore = signal<Record<string, string>>({});
@@ -13626,10 +13775,13 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     tSrc.applyFilter!('#nonexistent');
     assert.deepEqual(ts.filterRows(vmSig.peek()), []);
     assert.equal(feed.hidden, true);
+    assert.equal(inserted[0]?.children.length, 1, 'Clear filter button mounts when filtered-empty');
+    assert.equal(inserted[0]?.children[0]?.dataset['action'], 'clear-thread-filter');
     tSrc.clearFilter!();
     assert.equal(localStore.peek()['m1'], undefined);
     assert.equal(tSrc.filterActive?.peek(), false);
     assert.equal(ts.filterRows(vmSig.peek()), vmSig.peek().rows);
+    assert.equal(inserted[0]?.children.length, 0, 'Clear filter button detaches once filter clears');
     ac.abort();
 
     // Agents: derived state/role/pool/model + sanitized tags, description parity, AND filtering.
@@ -14189,5 +14341,2431 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
 
     ac.abort();
     assert.deepEqual(await prov.query({ trigger: '>', query: '', target: null, signal: new AbortController().signal }), []);
+  });
+});
+
+describe('swarm.agent_detail side-pane docking & layout contract', () => {
+  it('resolves split/drawer/stack breakpoints, selected roster key (pool vs actor), and docks/releases detail + mobile dialogs cleanly', async () => {
+    const paneMod = await import('../dist/agent_pane.js');
+    assert.equal(paneMod.SWARM_AGENT_DETAIL_KIND, 'swarm.agent_detail');
+    assert.equal(paneMod.resolveAgentDetailLayout(375), 'stack');
+    assert.equal(paneMod.resolveAgentDetailLayout(767), 'stack');
+    assert.equal(paneMod.resolveAgentDetailLayout(768), 'drawer');
+    assert.equal(paneMod.resolveAgentDetailLayout(1024), 'drawer');
+    assert.equal(paneMod.resolveAgentDetailLayout(1119), 'drawer');
+    assert.equal(paneMod.resolveAgentDetailLayout(1120), 'split');
+    assert.equal(paneMod.resolveAgentDetailLayout(1680), 'split');
+
+    // Pool vs same-named actor selection never collides.
+    const actorRow = { id: 'worker', nodeId: 'agent:worker', role: 'worker' } as unknown as Parameters<typeof paneMod.resolveSelectedAgentNodeId>[1][number];
+    const poolRow = { id: 'worker', nodeId: 'pool:worker', role: 'worker', isPool: true } as unknown as Parameters<typeof paneMod.resolveSelectedAgentNodeId>[2][number];
+    assert.equal(
+      paneMod.resolveSelectedAgentNodeId({ id: 'worker', key: 'pool:worker', isPool: true }, [actorRow], [poolRow]),
+      'pool:worker',
+    );
+    assert.equal(
+      paneMod.resolveSelectedAgentNodeId({ id: 'worker', key: 'worker', isPool: false }, [actorRow], [poolRow]),
+      'agent:worker',
+    );
+    assert.equal(
+      paneMod.resolveSelectedAgentNodeId({ id: 'worker', key: 'worker', isPool: false }, [], [poolRow]),
+      null,
+    );
+    assert.equal(
+      paneMod.resolveSelectedAgentNodeId({ id: 'alice', key: 'human:alice', isHuman: true }, [actorRow], [poolRow]),
+      null,
+    );
+
+    // Minimal fake DOM verifying docking, mobile dialog relocation, human inline, and unmount release.
+    class FakeEl {
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      hidden = false;
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      events: Array<{ type: string; detail: unknown }> = [];
+      readonly ownerDocument: FakeDoc;
+      readonly shell: FakeEl | null;
+      readonly pane: FakeEl | null;
+      constructor(ownerDocument: FakeDoc, shell: FakeEl | null = null, pane: FakeEl | null = null) {
+        this.ownerDocument = ownerDocument;
+        this.shell = shell;
+        this.pane = pane;
+      }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      closest(sel: string): FakeEl | null {
+        if (sel === '[data-widget="workbench.shell"]') return this.shell;
+        if (sel === 'imp-pane') return this.pane;
+        return null;
+      }
+      querySelector(sel: string): FakeEl | null {
+        if (sel === '[data-widget-slot="swarm.agent_detail"]') return this.ownerDocument.detailSlot;
+        return null;
+      }
+      insertBefore(el: FakeEl, before: FakeEl | null): FakeEl {
+        if (el.parentElement) el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+        el.parentElement = this;
+        const idx = before ? this.children.indexOf(before) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, el);
+        else this.children.push(el);
+        return el;
+      }
+      appendChild(el: FakeEl): FakeEl { return this.insertBefore(el, null); }
+      contains(el: unknown): boolean {
+        let cur = el instanceof FakeEl ? el : null;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+      }
+      dispatchEvent(ev: { type: string; detail?: unknown }): boolean {
+        this.events.push({ type: ev.type, detail: ev.detail });
+        return true;
+      }
+    }
+    class FakeDoc {
+      body: FakeEl;
+      activeElement: FakeEl | null = null;
+      detailSlot: FakeEl | null = null;
+      constructor() { this.body = new FakeEl(this); }
+    }
+
+    const doc = new FakeDoc();
+    const shell = new FakeEl(doc);
+    const detailPane = new FakeEl(doc, shell);
+    detailPane.setAttribute('hidden', '');
+    doc.detailSlot = new FakeEl(doc, shell, detailPane);
+    const wrap = new FakeEl(doc, shell);
+    const detailEl = new FakeEl(doc, shell);
+    const dlg = new FakeEl(doc, shell);
+    wrap.appendChild(detailEl);
+    wrap.appendChild(dlg);
+
+    const srcAc = new AbortController();
+    let closed = 0;
+    const dock = paneMod.acquireAgentDetailDock(wrap as unknown as HTMLElement);
+    const ctl = paneMod.createAgentDetailDockController({
+      doc: doc as unknown as Document,
+      wrap: wrap as unknown as HTMLElement,
+      detailEl: detailEl as unknown as HTMLElement,
+      overlays: [dlg as unknown as HTMLElement],
+      signal: srcAc.signal,
+      onClose: () => { closed += 1; },
+    });
+
+    // Pending host mount in shell keeps desktop roster visible without flashing inline detail.
+    const pending = ctl.sync({
+      detail: { id: 'lead', key: 'lead', isPool: false, isHuman: false },
+      humanRequested: '',
+      hasAgentParam: true,
+      mobile: false,
+      activeView: 'agents',
+    });
+    assert.equal(pending.mode, 'split');
+    assert.equal(pending.keepRoster, true);
+    assert.equal(detailEl.hidden, true);
+    assert.equal(detailEl.parentElement, wrap);
+
+    // Register host pane: docks detailEl, keeps dialog in wrap on desktop, updates title.
+    const hostEl = new FakeEl(doc, shell, detailPane);
+    const hostAc = new AbortController();
+    const titles: string[] = [];
+    dock.attachHost({
+      element: hostEl as unknown as HTMLElement,
+      setTitle: (id: string) => { titles.push(id); },
+    }, hostAc.signal);
+    const dockedDesktop = ctl.sync({
+      detail: { id: 'lead', key: 'lead', isPool: false, isHuman: false },
+      humanRequested: '',
+      hasAgentParam: true,
+      mobile: false,
+      activeView: 'agents',
+    });
+    assert.equal(dockedDesktop.mode, 'split');
+    assert.equal(dockedDesktop.keepRoster, true);
+    assert.equal(detailEl.parentElement, hostEl);
+    assert.equal(detailEl.hidden, false);
+    assert.equal(dlg.parentElement, wrap);
+    assert.deepEqual(titles, ['lead']);
+
+    // Resize to mobile: relocates dialog into visible detail pane; mode becomes 'detail'.
+    const dockedMobile = ctl.sync({
+      detail: { id: 'lead', key: 'lead', isPool: false, isHuman: false },
+      humanRequested: '',
+      hasAgentParam: true,
+      mobile: true,
+      activeView: 'agents',
+    });
+    assert.equal(dockedMobile.mode, 'detail');
+    assert.equal(dockedMobile.keepRoster, false);
+    assert.equal(dlg.parentElement, hostEl);
+
+    // Host close delegates to source.onClose.
+    assert.equal(dock.requestClose(), true);
+    assert.equal(closed, 1);
+
+    // Unmounting host while focused inside returns detailEl + dialog to wrap and remembers focus for restore.
+    doc.activeElement = detailEl;
+    hostAc.abort();
+    assert.equal(detailEl.parentElement, wrap);
+    assert.equal(dlg.parentElement, wrap);
+    assert.equal(detailEl.hidden, true);
+
+    const afterClose = ctl.sync({
+      detail: null,
+      humanRequested: '',
+      hasAgentParam: false,
+      mobile: false,
+      activeView: 'agents',
+    });
+    assert.equal(afterClose.mode, 'roster');
+    assert.equal(afterClose.justClosed, true);
+    assert.equal(afterClose.restoreFocus, true);
+    assert.equal(afterClose.lastAgentId, 'lead');
+
+    // Human profile docks into the attached detail host on desktop (keeping roster live) and stacks on mobile.
+    const humanHostAc = new AbortController();
+    const humanTitles: Array<[string, boolean]> = [];
+    dock.attachHost({
+      element: hostEl as unknown as HTMLElement,
+      setTitle: (id: string, isHuman?: boolean) => { humanTitles.push([id, Boolean(isHuman)]); },
+    }, humanHostAc.signal);
+    const humanRes = ctl.sync({
+      detail: { id: 'alice', key: 'human:alice', isHuman: true },
+      humanRequested: 'alice',
+      hasAgentParam: false,
+      mobile: false,
+      activeView: 'agents',
+    });
+    assert.equal(humanRes.mode, 'split');
+    assert.equal(humanRes.keepRoster, true);
+    assert.equal(humanRes.docked, true);
+    assert.equal(detailEl.parentElement, hostEl);
+    assert.equal(detailEl.hidden, false);
+    assert.deepEqual(humanTitles, [['alice', true]]);
+    const humanMob = ctl.sync({
+      detail: { id: 'alice', key: 'human:alice', isHuman: true },
+      humanRequested: 'alice',
+      hasAgentParam: false,
+      mobile: true,
+      activeView: 'agents',
+    });
+    assert.equal(humanMob.mode, 'detail');
+    assert.equal(humanMob.keepRoster, false);
+    assert.equal(humanMob.docked, true);
+    humanHostAc.abort();
+    // Standalone (no host and no shell detail slot) keeps human profile inline.
+    const prevSlot = doc.detailSlot;
+    doc.detailSlot = null;
+    const humanSolo = ctl.sync({
+      detail: { id: 'alice', key: 'human:alice', isHuman: true },
+      humanRequested: 'alice',
+      hasAgentParam: false,
+      mobile: false,
+      activeView: 'agents',
+    });
+    assert.equal(humanSolo.mode, 'detail');
+    assert.equal(humanSolo.keepRoster, false);
+    assert.equal(detailEl.parentElement, wrap);
+    assert.equal(detailEl.hidden, false);
+    doc.detailSlot = prevSlot;
+    srcAc.abort();
+
+    // registerWorkbenchPlugin owns agents split detail gating (agent and human profiles dock).
+    let agentsIsDetailOpen: ((p: Readonly<Record<string, string>>) => boolean) | undefined;
+    const disposeWb = swarm.registerWorkbenchPlugin({
+      navigateView: () => {},
+      registerPlugin: (c) => {
+        agentsIsDetailOpen = c.pageHooks.find((h) => h.id === 'agents')?.isDetailOpen;
+        return () => {};
+      },
+    });
+    assert.ok(agentsIsDetailOpen, 'agents page hook must expose isDetailOpen');
+    assert.equal(agentsIsDetailOpen({ view: 'agents', agent: 'lead', human: '', focus: '' }), true);
+    assert.equal(agentsIsDetailOpen({ view: 'agents', agent: '', human: '', focus: 'lead' }), true);
+    assert.equal(agentsIsDetailOpen({ view: 'chat', agent: '', human: '', focus: 'msg-1' }), false);
+    assert.equal(agentsIsDetailOpen({ view: 'agents', agent: 'lead', human: 'alice', focus: '' }), true);
+    assert.equal(agentsIsDetailOpen({ view: 'agents', agent: '', human: 'alice', focus: '' }), true);
+    disposeWb();
+  });
+
+  it('matches the shared cross-language @mention parity corpus & linear O(n) adversarial inputs', () => {
+    interface ParityCase {
+      readonly name: string;
+      readonly text: string;
+      readonly mentions: readonly string[];
+      readonly suppressed: readonly string[];
+    }
+    const corpusPath = resolve(SWARM_ROOT, 'tests/fixtures/mention_parity_corpus.json');
+    const cases = JSON.parse(readFileSync(corpusPath, 'utf8')) as readonly ParityCase[];
+    assert.ok(cases.length >= 15);
+
+    for (const c of cases) {
+      assert.equal(maskCodeSpans(c.text).length, c.text.length, `${c.name}: maskCodeSpans preserves length`);
+      assert.deepEqual(extractMentions(c.text), c.mentions, `${c.name}: extractMentions parity`);
+      const inlineTargets: string[] = [];
+      const seen = new Set<string>();
+      for (const tok of tokenizeSwarmInline(c.text)) {
+        if (tok.kind !== 'mention') continue;
+        const k = tok.target.toLowerCase();
+        if (!seen.has(k)) { seen.add(k); inlineTargets.push(tok.target); }
+      }
+      assert.deepEqual(inlineTargets, c.mentions, `${c.name}: tokenizeSwarmInline parity`);
+      const lowerSet = new Set(c.mentions.map((m) => m.toLowerCase()));
+      for (const dec of c.suppressed) {
+        assert.equal(lowerSet.has(dec.toLowerCase()), false, `${c.name}: suppressed '${dec}' leaked`);
+      }
+    }
+
+    // `extractAuxRefs` shares the same HTML code/pre/script/embed + quoted-`>` suppression.
+    assert.deepEqual(
+      extractAuxRefs(
+        'Keep aux://kn-0001; skip <code>aux://kn-0002</code> <pre>aux://kn-0003</pre> <script>const u="aux://kn-0004";</script> <html-widget title="a>b">aux://kn-0005</html-widget>',
+      ).map((r) => r.uri),
+      ['aux://kn-0001'],
+    );
+
+    // Non-`role:` namespaced `@ns:id` tokens do not emit bare namespace prefixes (`agent`/`user`).
+    assert.deepEqual(
+      extractMentions('ping @agent:foo @human:alice @user:foo and @keep:'),
+      ['keep'],
+    );
+
+    const variedTicks = Array.from({ length: 220 }, (_, k) => `${'`'.repeat(k + 1)} `).join('');
+    const adversarial: ReadonlyArray<readonly [string, string]> = [
+      ['unclosed_code_10k', `${'<code>'.repeat(10_000)} @keep`],
+      ['unclosed_widget_quoted_gt_5k', `${'<html-widget title="a>b">'.repeat(5_000)} @keep`],
+      ['unclosed_script_10k', `${'<script>'.repeat(10_000)} @keep`],
+      ['deep_nested_code_5k', `${'<code>'.repeat(5_000)}@drop${'</code>'.repeat(5_000)} @keep`],
+      ['unclosed_attr_quotes_10k', `${'<code a="'.repeat(10_000)} @keep`],
+      ['unclosed_many_attrs_10k', `<html-widget ${'a=">" '.repeat(10_000)} @keep`],
+      ['alt_quote_chain_code_8k', `${`<code a='"x' b="`.repeat(8_000)} @keep`],
+      ['alt_quote_chain_nested_pre_8k', `<code>${`<pre a='"x' b="`.repeat(8_000)} @keep`],
+      ['alt_quote_chain_closed_pre_8k', `<code>${`<pre a='"x' b="`.repeat(8_000)}"> @keep`],
+      ['alt_quote_chain_unclosed_script_8k', `<code>${`<script a='"x' b="`.repeat(8_000)}"> @keep`],
+      ['tilde_multiline_no_tick_80k', `~\n${'a\n'.repeat(80_000)}@keep`],
+      ['tilde_multiline_utf16_trailing_tick_80k', `~\n${'🎉\n'.repeat(80_000)}\`@drop\` @keep`],
+      ['varied_unclosed_backticks', `${variedTicks}@keep`],
+      ['dense_url_at_tokens_10k', `https://ex.test/${'(@drop)'.repeat(10_000)} @keep`],
+    ];
+    const t0 = performance.now();
+    for (const [label, payload] of adversarial) {
+      assert.deepEqual(extractMentions(payload), ['keep'], `adversarial ${label}`);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 1_500, `adversarial O(n) scan exceeded budget: ${elapsedMs.toFixed(1)}ms`);
+  });
+});
+
+describe('task-6744: <=8 live chat <imp-frame> pool & 0-reload optimistic-ACK row patching', () => {
+  interface T6744Rect { top: number; bottom: number; left: number; right: number; width: number; height: number; }
+  const mkRect = (top: number, height: number, width = 600, left = 0): T6744Rect => ({
+    top, bottom: top + height, left, right: left + width, width, height,
+  });
+
+  function createFakeChatDom() {
+    interface Listener { fn: (ev: Record<string, unknown>) => void; once: boolean; capture: boolean; }
+    const docListeners = new Map<string, Listener[]>();
+    const winListeners = new Map<string, Listener[]>();
+    const addL = (map: Map<string, Listener[]>, type: string, fn: (ev: Record<string, unknown>) => void, opts?: unknown) => {
+      const o = typeof opts === 'boolean' ? { capture: opts, once: false }
+        : (opts as { capture?: boolean; once?: boolean; signal?: AbortSignal } | undefined);
+      if (o?.signal?.aborted) return;
+      const entry: Listener = { fn, once: Boolean(o?.once), capture: Boolean(o?.capture) };
+      const arr = map.get(type) ?? [];
+      arr.push(entry);
+      map.set(type, arr);
+      o?.signal?.addEventListener('abort', () => {
+        const cur = map.get(type);
+        if (!cur) return;
+        const i = cur.indexOf(entry);
+        if (i >= 0) cur.splice(i, 1);
+      }, { once: true });
+    };
+    const remL = (map: Map<string, Listener[]>, type: string, fn: (ev: Record<string, unknown>) => void, opts?: unknown) => {
+      const cap = typeof opts === 'boolean' ? opts : Boolean((opts as { capture?: boolean } | undefined)?.capture);
+      const cur = map.get(type);
+      if (!cur) return;
+      const i = cur.findIndex((e) => e.fn === fn && e.capture === cap);
+      if (i >= 0) cur.splice(i, 1);
+    };
+
+    class FEl {
+      readonly tagName: string;
+      readonly ownerDocument: FDoc;
+      className = '';
+      textContent = '';
+      title = '';
+      dateTime = '';
+      hidden = false;
+      tabIndex = 0;
+      pending = false;
+      tainted = false;
+      streaming = false;
+      status = 'sent';
+      timestamp = 0;
+      author = '';
+      authorBadge = '';
+      authorInteractive = false;
+      avatar = '';
+      body = '';
+      src = '';
+      srcHtml = '';
+      srcModule = '';
+      protocol = '';
+      variant = '';
+      size = '';
+      tone = '';
+      iconOnly = false;
+      maxHeight = 0;
+      capabilities: readonly string[] = [];
+      dataset: Record<string, string> = {};
+      style: Record<string, string> & { setProperty(k: string, v: string): void; getPropertyValue(k: string): string } =
+        Object.assign({} as Record<string, string>, {
+          setProperty(this: Record<string, string>, k: string, v: string) { this[k] = v; },
+          getPropertyValue(this: Record<string, string>, k: string) { return this[k] ?? ''; },
+        });
+      parentElement: FEl | null = null;
+      children: FEl[] = [];
+      rect: T6744Rect = mkRect(0, 120);
+      private attrs = new Map<string, string>();
+      private listeners = new Map<string, Listener[]>();
+      constructor(tag: string, doc: FDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get parentNode(): FEl | null { return this.parentElement; }
+      get childNodes(): FEl[] { return this.children; }
+      get firstChild(): FEl | null { return this.children[0] ?? null; }
+      get isConnected(): boolean {
+        for (let p: FEl | null = this; p; p = p.parentElement) if (p === this.ownerDocument.body) return true;
+        return false;
+      }
+      getBoundingClientRect(): T6744Rect {
+        if (this.parentElement && this.tagName !== 'IMP-SCROLL' && this.rect.top === 0 && this.parentElement.rect.top !== 0) {
+          return this.parentElement.rect;
+        }
+        return this.rect;
+      }
+      setAttribute(k: string, v: string): void {
+        this.attrs.set(k, v);
+        if (k === 'hidden') this.hidden = true;
+      }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); if (k === 'hidden') this.hidden = false; }
+      appendChild<T extends FEl>(c: T): T {
+        c.remove();
+        c.parentElement = this;
+        this.children.push(c);
+        return c;
+      }
+      append(...nodes: Array<FEl | string>): void {
+        for (const n of nodes) {
+          if (typeof n === 'string') { const t = new FEl('#text', this.ownerDocument); t.textContent = n; this.appendChild(t); }
+          else this.appendChild(n);
+        }
+      }
+      insertBefore<T extends FEl>(c: T, ref: FEl | null): T {
+        if (!ref) return this.appendChild(c);
+        c.remove();
+        const i = this.children.indexOf(ref);
+        c.parentElement = this;
+        if (i >= 0) this.children.splice(i, 0, c);
+        else this.children.push(c);
+        return c;
+      }
+      replaceChildren(...nodes: FEl[]): void {
+        for (const c of [...this.children]) c.parentElement = null;
+        this.children = [];
+        for (const n of nodes) this.appendChild(n);
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        const i = this.parentElement.children.indexOf(this);
+        if (i >= 0) this.parentElement.children.splice(i, 1);
+        this.parentElement = null;
+      }
+      contains(other: FEl | null): boolean {
+        for (let p = other; p; p = p.parentElement) if (p === this) return true;
+        return false;
+      }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      addEventListener(type: string, fn: (ev: Record<string, unknown>) => void, opts?: unknown): void {
+        addL(this.listeners, type, fn, opts);
+      }
+      removeEventListener(type: string, fn: (ev: Record<string, unknown>) => void, opts?: unknown): void {
+        remL(this.listeners, type, fn, opts);
+      }
+      dispatch(type: string, extra: Record<string, unknown> = {}): void {
+        const list = [...(this.listeners.get(type) ?? [])];
+        const ev = { type, target: this, stopPropagation() {}, preventDefault() {}, ...extra };
+        for (const l of list) {
+          if (l.once) remL(this.listeners, type, l.fn, l.capture);
+          l.fn(ev);
+        }
+      }
+      matchesSimple(sel: string): boolean {
+        const s = sel.trim();
+        if (s === '[hidden]') return this.hidden || this.attrs.has('hidden');
+        if (s.startsWith('[data-part="')) {
+          const v = s.slice(12, -2);
+          return this.dataset['part'] === v;
+        }
+        if (s.startsWith('.')) return this.className.split(/\s+/).includes(s.slice(1));
+        return this.tagName === s.toUpperCase();
+      }
+      closest(sel: string): FEl | null {
+        const parts = sel.split(',');
+        for (let p: FEl | null = this; p; p = p.parentElement) {
+          if (parts.some((x) => p!.matchesSimple(x))) return p;
+        }
+        return null;
+      }
+      querySelector(sel: string): FEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+      querySelectorAll(sel: string): FEl[] {
+        const out: FEl[] = [];
+        for (const raw of sel.split(',')) {
+          const s = raw.trim();
+          if (s.startsWith(':scope > ')) {
+            const rest = s.slice(9).split(/\s*>\s*/);
+            let cur: FEl[] = [this];
+            for (const step of rest) {
+              cur = cur.flatMap((n) => n.children.filter((c) => c.matchesSimple(step)));
+            }
+            for (const n of cur) if (!out.includes(n)) out.push(n);
+          } else {
+            const walk = (n: FEl) => {
+              for (const c of n.children) {
+                if (c.matchesSimple(s) && !out.includes(c)) out.push(c);
+                walk(c);
+              }
+            };
+            walk(this);
+          }
+        }
+        return out;
+      }
+    }
+
+    class FDoc {
+      readonly body: FEl;
+      readonly documentElement: FEl;
+      activeElement: FEl | null = null;
+      readonly defaultView = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener: (t: string, fn: (ev: Record<string, unknown>) => void, o?: unknown) => addL(winListeners, t, fn, o),
+        removeEventListener: (t: string, fn: (ev: Record<string, unknown>) => void, o?: unknown) => remL(winListeners, t, fn, o),
+      };
+      constructor() {
+        this.documentElement = new FEl('html', this);
+        this.body = new FEl('body', this);
+        this.body.rect = mkRect(0, 800, 1280);
+      }
+      createElement(tag: string): FEl { return new FEl(tag, this); }
+      createTextNode(txt: string): FEl { const t = new FEl('#text', this); t.textContent = txt; return t; }
+      addEventListener(t: string, fn: (ev: Record<string, unknown>) => void, o?: unknown): void { addL(docListeners, t, fn, o); }
+      removeEventListener(t: string, fn: (ev: Record<string, unknown>) => void, o?: unknown): void { remL(docListeners, t, fn, o); }
+      dispatch(t: string, target?: FEl): void {
+        for (const l of [...(docListeners.get(t) ?? [])]) l.fn({ type: t, target: target ?? this });
+      }
+      listenerCount(): number {
+        let n = 0;
+        for (const a of docListeners.values()) n += a.length;
+        for (const a of winListeners.values()) n += a.length;
+        return n;
+      }
+    }
+
+    return { doc: new FDoc(), FEl };
+  }
+
+  const baseMsg = (id: string, body: string, over: Record<string, unknown> = {}) => ({
+    id,
+    shortId: id,
+    seq: 1,
+    author: 'alice',
+    authorKind: 'human' as const,
+    avatar: '',
+    body,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    version: 1,
+    tags: ['post', 'message', 'channel:general'],
+    channel: 'general',
+    replyTo: null,
+    threadRef: '',
+    parentRef: '',
+    rootId: id,
+    replyCount: 0,
+    lastReplyAt: 0,
+    replyAuthors: [] as string[],
+    mentions: [] as string[],
+    about: [] as string[],
+    cites: [] as string[],
+    produces: [] as string[],
+    attachments: [],
+    status: 'sent' as const,
+    pending: false,
+    pendingStatus: undefined,
+    clientOpId: '',
+    errorMessage: '',
+    tainted: false,
+    isAudit: false,
+    ...over,
+  }) as unknown as GraphMessage;
+
+  it('caps live <imp-frame>s at <=8 across feed+thread, preserves height/focus/hover, avoids multi-embed starvation & cleans up listeners', async () => {
+    const msgBody = await import('../message_body.ts');
+    assert.equal(msgBody.MAX_LIVE_CHAT_EMBED_FRAMES, 8);
+
+    const { doc } = createFakeChatDom();
+    const feedScroll = doc.createElement('imp-scroll');
+    feedScroll.rect = mkRect(0, 800, 760, 0);
+    const threadWrap = doc.createElement('aside');
+    threadWrap.className = 'swarm-thread';
+    threadWrap.rect = mkRect(0, 800, 420, 760);
+    const threadScroll = doc.createElement('imp-scroll');
+    threadScroll.rect = mkRect(0, 800, 420, 760);
+    threadWrap.appendChild(threadScroll);
+    doc.body.append(feedScroll, threadWrap);
+
+    const feedAc = new AbortController();
+    const threadAc = new AbortController();
+    const mkHooks = (ac: AbortController) => ({
+      getKnowledge: () => new Map(),
+      onOpenThread: () => {},
+      onOpenAux: () => {},
+      onHoverAux: () => {},
+      onZoomImage: () => {},
+      onFrameChord: () => {},
+      signal: ac.signal,
+    }) as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+
+    // Mount 20 feed embed rows (10 visible in [0..800], 10 offscreen in [900..1900]).
+    const feedRows = Array.from({ length: 20 }, (_, i) => {
+      const tag = i % 3 === 0 ? 'html-widget' : 'html-inline';
+      const m = baseMsg(`fm-${i}`, `<${tag} title="Feed ${i}"><div>card ${i}</div></${tag}>`);
+      const el = msgBody.renderStreamRow(
+        doc as unknown as Document,
+        { kind: 'message', key: m.id, message: m, compact: false },
+        mkHooks(feedAc),
+      ) as unknown as ReturnType<typeof doc.createElement>;
+      const top = i < 10 ? i * 76 : 900 + (i - 10) * 100;
+      el.rect = mkRect(top, 72, 720, 0);
+      for (const s of el.querySelectorAll('.swarm-embed-slot')) s.rect = el.rect;
+      feedScroll.appendChild(el);
+      return el;
+    });
+
+    // Zero `<imp-frame>`s before coalesced flush; strictly `8` after flush (12 deferred placeholders).
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 0);
+    await Promise.resolve();
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 8);
+    assert.equal(feedScroll.querySelectorAll('[data-part="embed-placeholder"]').length, 12);
+
+    // Budget ties break in favor of already-mounted visible frames (0 churn on center-band shifts),
+    // and touch pointerenter does not stick hover protection once scrolled offscreen.
+    const mountedBeforeTie = new Set(feedScroll.querySelectorAll('imp-frame'));
+    const unmountedVis = feedRows.find((r) => !r.querySelector('imp-frame'))!;
+    unmountedVis.rect = mkRect(360, 72, 720, 0); // dead-center of [0..800]
+    for (const s of unmountedVis.querySelectorAll('.swarm-embed-slot')) s.rect = unmountedVis.rect;
+    doc.dispatch('scroll', feedScroll);
+    await Promise.resolve();
+    const mountedAfterTie = feedScroll.querySelectorAll('imp-frame');
+    assert.equal(mountedAfterTie.length, 8);
+    assert.ok(mountedAfterTie.every((f) => mountedBeforeTie.has(f)), 'visible budget ties preserve already-mounted frames');
+
+    const touchSlot = feedScroll.querySelectorAll('.swarm-embed-slot').find((s) => s.querySelector('imp-frame'))!;
+    touchSlot.dispatch('pointerenter', { pointerType: 'touch' });
+    const savedTouchRect = touchSlot.rect;
+    touchSlot.rect = mkRect(-400, 72, 720, 0);
+    doc.dispatch('scroll', feedScroll);
+    await Promise.resolve();
+    assert.equal(touchSlot.querySelector('imp-frame'), null, 'touch pointerenter never pins offscreen embed');
+    touchSlot.rect = savedTouchRect;
+
+    // Record measured height on a visible live frame before thread preemption.
+    const liveFeedSlots = feedScroll.querySelectorAll('.swarm-embed-slot').filter((s) => s.querySelector('imp-frame'));
+    const focusedSlot = liveFeedSlots[0]!;
+    const hoveredSlot = liveFeedSlots[1]!;
+    const measuredSlot = liveFeedSlots[liveFeedSlots.length - 1]!;
+    const measuredFrame = measuredSlot.querySelector('imp-frame')!;
+    measuredFrame.rect = mkRect(measuredSlot.rect.top, 246, 720);
+    measuredFrame.dispatch('imp-resize', { detail: { height: 244 } });
+
+    // Protect slot 0 (focused) & slot 1 (hovered), and mount 3 visible split-thread replies.
+    const focusedFrame = focusedSlot.querySelector('imp-frame')!;
+    const hoveredFrame = hoveredSlot.querySelector('imp-frame')!;
+    focusedFrame.focus();
+    hoveredSlot.dispatch('pointerenter');
+
+    for (let i = 0; i < 3; i++) {
+      const m = baseMsg(`tm-${i}`, `<html-inline title="Thread ${i}"><div>reply ${i}</div></html-inline>`);
+      const el = msgBody.renderStreamRow(
+        doc as unknown as Document,
+        { kind: 'message', key: m.id, message: m, compact: false },
+        mkHooks(threadAc),
+        { inThread: true },
+      ) as unknown as ReturnType<typeof doc.createElement>;
+      el.rect = mkRect(80 + i * 110, 96, 400, 760);
+      for (const s of el.querySelectorAll('.swarm-embed-slot')) s.rect = el.rect;
+      threadScroll.appendChild(el);
+    }
+    await Promise.resolve();
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 8, 'global feed+thread cap <= 8');
+    assert.equal(threadScroll.querySelectorAll('imp-frame').length, 3, 'visible thread replies mount');
+    assert.equal(feedScroll.querySelectorAll('imp-frame').length, 5, 'remaining 5 feed frames stay mounted');
+    assert.equal(focusedSlot.querySelector('imp-frame'), focusedFrame, 'focused frame never evicted');
+    assert.equal(hoveredSlot.querySelector('imp-frame'), hoveredFrame, 'hovered frame never evicted');
+
+    // Evicted measured slot reserves its exact 246px outer height on the placeholder.
+    const evictedPh = measuredSlot.querySelector('[data-part="embed-placeholder"]');
+    assert.ok(evictedPh, 'lowest-priority feed frame evicted to placeholder');
+    assert.equal(evictedPh.style['blockSize'], '246px');
+
+    // Explicit click on evicted placeholder mounts it immediately with cached 244px `--_frame-h`, keeping total === 8.
+    evictedPh.dispatch('imp-action', { detail: { modality: 'pointer' } });
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 8);
+    const remounted = measuredSlot.querySelector('imp-frame');
+    assert.ok(remounted, 'clicked placeholder mounts live <imp-frame>');
+    assert.equal(remounted.style['--_frame-h'], '244px');
+    assert.equal(focusedSlot.querySelector('imp-frame'), focusedFrame, 'click preserves focused frame');
+    assert.equal(hoveredSlot.querySelector('imp-frame'), hoveredFrame, 'click preserves hovered frame');
+
+    // Closing thread aborts thread frames and restores feed frames back to 8.
+    doc.activeElement = null;
+    hoveredSlot.dispatch('pointerleave');
+    threadAc.abort();
+    await Promise.resolve();
+    assert.equal(threadScroll.querySelectorAll('imp-frame').length, 0);
+    assert.equal(feedScroll.querySelectorAll('imp-frame').length, 8);
+
+    // Opening a new thread immediately supersedes earlier-inserted feed click pins on the first reconcile.
+    const threadAc2 = new AbortController();
+    for (let i = 0; i < 8; i++) {
+      const m = baseMsg(`tm2-${i}`, `<html-inline title="Thread2 ${i}"><div>r ${i}</div></html-inline>`);
+      const el = msgBody.renderStreamRow(
+        doc as unknown as Document,
+        { kind: 'message', key: m.id, message: m, compact: false },
+        mkHooks(threadAc2),
+        { inThread: true },
+      ) as unknown as ReturnType<typeof doc.createElement>;
+      el.rect = mkRect(i * 80, 72, 400, 760);
+      for (const s of el.querySelectorAll('.swarm-embed-slot')) s.rect = el.rect;
+      threadScroll.appendChild(el);
+    }
+    await Promise.resolve();
+    assert.equal(threadScroll.querySelectorAll('imp-frame').length, 8, 'pre-thread feed pin yields on first flush');
+    assert.equal(measuredSlot.querySelector('imp-frame'), null);
+    threadAc2.abort();
+    await Promise.resolve();
+
+    // Multi-embed single message (10 embeds) must not starve adjacent visible single-embed messages.
+    for (const r of feedRows) r.remove();
+    const multiBody = Array.from({ length: 10 }, (_, i) => `<html-inline title="M${i}"><div>${i}</div></html-inline>`).join('\n');
+    const multiMsg = baseMsg('multi-1', multiBody);
+    const multiEl = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: multiMsg.id, message: multiMsg, compact: false },
+      mkHooks(feedAc),
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    multiEl.rect = mkRect(20, 400, 720);
+    for (const s of multiEl.querySelectorAll('.swarm-embed-slot')) s.rect = mkRect(40, 60, 720);
+    const sib1 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: 'sib-1', message: baseMsg('sib-1', '<html-inline title="S1"><div>s1</div></html-inline>'), compact: false },
+      mkHooks(feedAc),
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    sib1.rect = mkRect(440, 80, 720);
+    for (const s of sib1.querySelectorAll('.swarm-embed-slot')) s.rect = sib1.rect;
+    const sib2 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: 'sib-2', message: baseMsg('sib-2', '<html-widget title="S2"><div>s2</div></html-widget>'), compact: false },
+      mkHooks(feedAc),
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    sib2.rect = mkRect(540, 80, 720);
+    for (const s of sib2.querySelectorAll('.swarm-embed-slot')) s.rect = sib2.rect;
+    feedScroll.append(multiEl, sib1, sib2);
+    await Promise.resolve();
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 8);
+    assert.equal(sib1.querySelectorAll('imp-frame').length, 1, 'sibling 1 not starved by 10-embed message');
+    assert.equal(sib2.querySelectorAll('imp-frame').length, 1, 'sibling 2 not starved by 10-embed message');
+    assert.equal(multiEl.querySelectorAll('imp-frame').length, 6);
+    assert.equal(multiEl.querySelectorAll('[data-part="embed-placeholder"]').length, 4);
+
+    // Aborting feed cleans up all live frames and global listeners (0 leaks).
+    feedAc.abort();
+    assert.equal(doc.body.querySelectorAll('imp-frame').length, 0);
+    assert.equal(doc.listenerCount(), 0, 'all document/window embed-pool listeners removed on unmount');
+  });
+
+  it('patches optimistic -> confirmed ACK -> reply -> read echo in place with 0 <imp-frame> remounts while preserving failed-send UI & edits', async () => {
+    const msgBody = await import('../message_body.ts');
+    const { doc } = createFakeChatDom();
+    const sc = doc.createElement('imp-scroll');
+    sc.rect = mkRect(0, 800, 760);
+    doc.body.appendChild(sc);
+
+    const ac = new AbortController();
+    let unread = 0;
+    let mentions = 0;
+    const opened: string[] = [];
+    const hooks = {
+      getKnowledge: () => new Map(),
+      getUnreadReplies: () => unread,
+      getUnreadMentions: () => mentions,
+      onOpenThread: (mid: string) => { opened.push(mid); },
+      onRetry: () => {},
+      onRestoreDraft: () => true,
+      onOpenAux: () => {},
+      onHoverAux: () => {},
+      onZoomImage: () => {},
+      onFrameChord: () => {},
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+
+    // 1. Non-compact optimistic message with `<html-widget>`.
+    const bodyHtml = 'Report:\n<html-widget title="Live Widget"><div>42</div></html-widget>';
+    const mOpt = baseMsg('msg-ack-1', bodyHtml, {
+      createdAt: 1_700_000_001_000,
+      status: 'sending',
+      pending: true,
+      pendingStatus: 'queued',
+      clientOpId: 'cop-ack-1',
+    });
+    const el1 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: mOpt.id, message: mOpt, compact: false },
+      hooks,
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    el1.rect = mkRect(40, 180, 720);
+    sc.appendChild(el1);
+    await Promise.resolve();
+    const frame1 = el1.querySelector('imp-frame');
+    assert.ok(frame1, 'optimistic <html-widget> mounted');
+    assert.equal(el1.dataset['pending'], 'true');
+    assert.equal(el1.dataset['status'], 'sending');
+    assert.equal(el1.querySelector('.swarm-entry-actions'), null);
+
+    // 2. Server ACK + confirmed commit with shifted createdAt: patches in place, 0 <imp-frame> remounts.
+    const mAck = baseMsg('msg-ack-1', bodyHtml, {
+      createdAt: 1_700_000_003_500,
+      status: 'sent',
+      pending: false,
+      pendingStatus: undefined,
+      clientOpId: 'cop-ack-1',
+    });
+    const el2 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: mAck.id, message: mAck, compact: false },
+      hooks,
+      { prev: el1 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(el2, el1, 'article reused across optimistic -> confirmed ACK');
+    assert.equal(el2.querySelector('imp-frame'), frame1, 'exact <imp-frame> instance preserved');
+    assert.equal(el2.dataset['pending'], undefined);
+    assert.equal(el2.dataset['status'], 'sent');
+    const im = el2.querySelector('imp-message')!;
+    assert.equal(im.pending, false);
+    assert.equal(im.status, 'sent');
+    assert.equal(im.timestamp, 1_700_000_003_500);
+    assert.ok(el2.querySelector('.swarm-reply-action'), 'reply starter action added after ACK');
+
+    // 3. SSE reply + unread mention -> read echo: still 0 <imp-frame> remounts.
+    unread = 1;
+    mentions = 1;
+    const mRep = baseMsg('msg-ack-1', bodyHtml, {
+      createdAt: 1_700_000_003_500,
+      replyCount: 1,
+      lastReplyAt: 1_700_000_005_000,
+      replyAuthors: ['lead'],
+    });
+    const el3 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: mRep.id, message: mRep, compact: false },
+      hooks,
+      { prev: el2 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(el3, el1);
+    assert.equal(el3.querySelector('imp-frame'), frame1);
+    assert.equal(el3.querySelector('.swarm-reply-action'), null);
+    assert.ok(el3.querySelector('.swarm-reply-bar'));
+    assert.equal(el3.dataset['hasUnread'], 'true');
+    assert.equal(el3.dataset['hasMention'], 'true');
+
+    unread = 0;
+    mentions = 0;
+    const el4 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: mRep.id, message: mRep, compact: false },
+      hooks,
+      { prev: el3 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(el4, el1);
+    assert.equal(el4.querySelector('imp-frame'), frame1);
+    assert.equal(el4.dataset['hasUnread'], undefined);
+    assert.equal(el4.dataset['hasMention'], undefined);
+
+    // 4. Compact consecutive-author optimistic -> confirmed ACK patches badge, timestamps & action order in place.
+    const cBody = '<html-inline title="Compact Card"><div>ok</div></html-inline>';
+    const cOpt = baseMsg('msg-ack-2', cBody, {
+      createdAt: 1_700_000_010_000,
+      status: 'sending',
+      pending: true,
+      pendingStatus: 'inflight',
+      clientOpId: 'cop-ack-2',
+    });
+    const c1 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: cOpt.id, message: cOpt, compact: true },
+      hooks,
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    c1.rect = mkRect(240, 120, 720);
+    const statusSlot = Object.assign(doc.createElement('span'), { className: 'swarm-entry-status', textContent: 'Working' });
+    const rxStrip = Object.assign(doc.createElement('span'), { className: 'swarm-reactions' });
+    const rxTime = Object.assign(doc.createElement('time'), { className: 'swarm-rx-compact-time', hidden: true });
+    rxStrip.appendChild(rxTime);
+    c1.append(statusSlot, rxStrip);
+    sc.appendChild(c1);
+    await Promise.resolve();
+    const cFrame = c1.querySelector('imp-frame');
+    assert.ok(cFrame);
+    assert.ok(c1.querySelector('[data-part="pending-badge"]'));
+
+    const cAck = baseMsg('msg-ack-2', cBody, {
+      createdAt: 1_700_000_075_000,
+      status: 'sent',
+      pending: false,
+      pendingStatus: undefined,
+    });
+    const c2 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: cAck.id, message: cAck, compact: true },
+      hooks,
+      { prev: c1 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(c2, c1);
+    assert.equal(c2.querySelector('imp-frame'), cFrame);
+    assert.equal(c2.querySelector('[data-part="pending-badge"]'), null);
+    assert.equal(c2.querySelector('.swarm-compact-time')!.dateTime, new Date(1_700_000_075_000).toISOString());
+    assert.equal(rxTime.dateTime, new Date(1_700_000_075_000).toISOString());
+    const cActions = c2.querySelector('.swarm-entry-actions')!;
+    assert.equal(cActions.children[0], statusSlot, 'compact status slot stays before reply control');
+    assert.ok(c2.children.indexOf(cActions) < c2.children.indexOf(rxStrip), 'actions placed before reactions strip');
+
+    // 5. Editing embed body replaces row cleanly (never stuck on stale HTML).
+    const mEdited = baseMsg('msg-ack-1', 'Report:\n<html-widget title="Live Widget"><div>99</div></html-widget>');
+    const elEdit = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: mEdited.id, message: mEdited, compact: false },
+      hooks,
+      { prev: el4 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.notEqual(elEdit, el1, 'changed embed HTML re-renders row');
+    el1.remove();
+    elEdit.rect = mkRect(40, 180, 720);
+    sc.appendChild(elEdit);
+    await Promise.resolve();
+    assert.ok(elEdit.querySelector('imp-frame')!.srcHtml.includes('99'));
+
+    // 6. Optimistic -> failed still renders `.swarm-fail-bar` recovery UI (Retry / Restore draft).
+    const fOpt = baseMsg('msg-fail-1', cBody, { status: 'sending', pending: true, pendingStatus: 'inflight', clientOpId: 'cop-f' });
+    const f1 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: fOpt.id, message: fOpt, compact: false },
+      hooks,
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    const fErr = baseMsg('msg-fail-1', cBody, { status: 'failed', pending: false, errorMessage: 'Offline', clientOpId: 'cop-f' });
+    const f2 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: fErr.id, message: fErr, compact: false },
+      hooks,
+      { prev: f1 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.notEqual(f2, f1);
+    assert.equal(f2.dataset['status'], 'failed');
+    assert.ok(f2.querySelector('[data-part="fail-bar"]'), 'failed send mounts recovery fail-bar');
+    assert.equal(f2.querySelector('.swarm-entry-actions'), null, 'failed send omits reply pill');
+    assert.equal(opened.length, 0);
+
+    // 7. Compact streaming -> sent with identical body clears `<imp-markdown>.streaming` in place.
+    const sOpt = baseMsg('msg-stream-1', 'Done.', { status: 'streaming', author: 'agent:lead', authorKind: 'agent' });
+    const s1 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: sOpt.id, message: sOpt, compact: true },
+      hooks,
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(s1.querySelector('.swarm-msg-md')!.streaming, true);
+    const sDone = baseMsg('msg-stream-1', 'Done.', { status: 'sent', author: 'agent:lead', authorKind: 'agent' });
+    const s2 = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: sDone.id, message: sDone, compact: true },
+      hooks,
+      { prev: s1 as unknown as HTMLElement },
+    ) as unknown as ReturnType<typeof doc.createElement>;
+    assert.equal(s2, s1);
+    assert.equal(s2.querySelector('.swarm-msg-md')!.streaming, false);
+
+    ac.abort();
+  });
+});
+
+describe('Instant Loads S4c: frame-0 peekPage SWR, 8-item scoped LRU, 4-way state & single-flight GETs (task-342)', () => {
+  const mkCache = (partition = { instanceId: 'inst-1', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:inst-1:ph-alice:default' }) => {
+    const pages = new Map<string, { payload: unknown; stale?: boolean; asOfSeq?: number }>();
+    let cleared = 0;
+    let authWiped = 0;
+    const cache = {
+      partition,
+      peekPage: <T,>(k: string, o?: { instanceId?: string; principalHash?: string; storeId?: string }) => {
+        if ((o?.instanceId && o.instanceId !== partition.instanceId)
+          || (o?.principalHash && o.principalHash !== partition.principalHash)
+          || (o?.storeId && o.storeId !== partition.storeId)) return null;
+        return (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number } | undefined) ?? null;
+      },
+      getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number } | undefined) ?? null,
+      putPage: async (inp: { key: string; payload: unknown; stale?: boolean; asOfSeq?: number }) => {
+        pages.set(inp.key, {
+          payload: inp.payload,
+          ...(inp.stale ? { stale: true } : {}),
+          ...(inp.asOfSeq !== undefined ? { asOfSeq: inp.asOfSeq } : {}),
+        });
+        return true;
+      },
+      acquireBlobUrl: async () => { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); },
+      clearMemory: () => { cleared += 1; pages.clear(); },
+      handleAuthRequired: async () => { authWiped += 1; pages.clear(); },
+    };
+    return { pages, cache, stats: () => ({ cleared, authWiped }) };
+  };
+
+  const mkWirePost = (id: string, text: string, ts: number, ch = 'main', version = 1) => ({
+    id, tags: ['message', `channel:${ch}`], owner: 'human:alice', body: { text, channel: ch, created_at: ts }, version, updated_at: ts,
+  });
+
+  it('paints warm peekPage hits on frame 0 without flipping loading:true, reconciles ETag/304 & deltas, and preserves live SSE/outbox', async () => {
+    const [hist, { createImpClient }, { effect }] = await Promise.all([
+      import('../history.ts'),
+      import('@imp/core/host/client.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const { pages, cache } = mkCache();
+    const ac = new AbortController();
+    const seen: Array<{ url: string; inm: string | null }> = [];
+    let mainMode: 'v1' | '304' | 'v2' = 'v1';
+    const mainV1 = { channel: 'main', posts: [mkWirePost('m1', 'one', 100, 'main', 1)], edges: [], has_more: true, next_cursor: { before_ts: 100, before_id: 'm1' } };
+    const mainV2 = { channel: 'main', posts: [mkWirePost('m2', 'two', 200, 'main', 1), mkWirePost('m1', 'one', 100, 'main', 1)], edges: [], has_more: true, next_cursor: { before_ts: 100, before_id: 'm1' } };
+    const mainP2 = { channel: 'main', posts: [mkWirePost('m0', 'zero', 50, 'main', 1)], edges: [], has_more: false, next_cursor: null };
+    const fwV1 = { channel: 'imp::flywheel', posts: [mkWirePost('f1', 'fw', 150, 'imp::flywheel', 1)], edges: [], has_more: false, next_cursor: null };
+    const thV1 = {
+      channel: 'main', thread_root_id: 'r-root',
+      root: mkWirePost('r-root', 'root', 10),
+      replies: [mkWirePost('r-1', 'reply', 20)],
+      edges: [{ src: 'r-1', kind: 'replies_to', dst: 'node:r-root', created_at: 20 }],
+      has_more: false, next_cursor: null,
+    };
+
+    const client = createImpClient({
+      fetch: (async (input, init) => {
+        const url = String(input);
+        const inm = new Headers(init?.headers).get('if-none-match');
+        seen.push({ url, inm });
+        const u = new URL(url, 'https://imp.test');
+        if (u.searchParams.get('thread_root_id')) {
+          return new Response(JSON.stringify(thV1), { status: 200, headers: { etag: 'W/"th-1"' } });
+        }
+        if (u.searchParams.get('channel') === 'imp::flywheel') {
+          return new Response(JSON.stringify(fwV1), { status: 200, headers: { etag: 'W/"fw-1"' } });
+        }
+        if (u.searchParams.get('before_id') === 'm1') {
+          return new Response(JSON.stringify(mainP2), { status: 200, headers: { etag: 'W/"m-p2"' } });
+        }
+        if (mainMode === '304' && inm === 'W/"m-1"') {
+          return new Response(null, { status: 304, headers: { etag: 'W/"m-1"' } });
+        }
+        const body = mainMode === 'v2' ? mainV2 : mainV1;
+        return new Response(JSON.stringify(body), { status: 200, headers: { etag: mainMode === 'v2' ? 'W/"m-2"' : 'W/"m-1"' } });
+      }) as typeof fetch,
+    });
+
+    // Warm the cache via initial cold pager.
+    const api = hist.createHttpHistoryApi({ client, cache, isOnline: () => true });
+    const seed = hist.createHistoryPager({ api, cache, isOnline: () => true, signal: ac.signal });
+    seed.setScope({ kind: 'channel', channel: 'main' });
+    await seed.loadMore();
+    await seed.loadMore();
+    seed.setScope({ kind: 'channel', channel: 'imp::flywheel' });
+    await seed.loadMore();
+    seed.setScope({ kind: 'thread', threadRootId: 'r-1' });
+    await seed.loadMore();
+
+    // Fresh warm pager (simulating remount/reload): frame-0 sync hit with 0 loading:true transitions, including warm loadMore & alias thread.
+    mainMode = '304';
+    seen.length = 0;
+    const liveV3: NodeRecord = { ...mkWirePost('m1', 'live-v3', 300, 'main', 3), body: { text: 'live-v3', channel: 'main', created_at: 100 } };
+    const warm = hist.createHistoryPager({ api, cache, isOnline: () => true, getKnownNodes: () => [liveV3], signal: ac.signal });
+    const loadingFlips: boolean[] = [];
+    effect(() => { if (warm.state.value.loading) loadingFlips.push(true); }, { signal: ac.signal });
+
+    warm.setScope({ kind: 'channel', channel: 'main' });
+    const frame0 = warm.state.peek();
+    assert.equal(frame0.fetched, true);
+    assert.equal(frame0.loading, false);
+    assert.deepEqual(frame0.nodes.map((n) => n.id), ['m1']);
+    assert.equal(frame0.nodes[0]!.version, 3, 'cached L1 frame must never downgrade newer live SSE node');
+    assert.equal(hist.canShowWarmChannel(frame0, 'main', ''), true);
+    assert.equal(hist.canShowWarmChannel(frame0, 'main', 'imp::flywheel'), false);
+
+    // Background 304 keeps exact snapshot node identity (no redundant re-projection).
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.inm, 'W/"m-1"');
+    assert.equal(warm.state.peek().nodes, frame0.nodes);
+
+    // Warm page-2 loadMore also applies synchronously without flipping loading:true.
+    const p2 = warm.loadMore();
+    assert.equal(warm.state.peek().loading, false);
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id).sort(), ['m0', 'm1']);
+    assert.equal(await p2, true);
+
+    // Switch main -> imp::flywheel -> reply-ID thread alias -> main (with v2 delta): all frame-0, 0 loading flips.
+    warm.setScope({ kind: 'channel', channel: 'imp::flywheel' });
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id), ['f1']);
+    warm.setScope({ kind: 'thread', threadRootId: 'r-1' });
+    assert.equal(warm.state.peek().rootId, 'r-root');
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id).sort(), ['r-1', 'r-root']);
+    mainMode = 'v2';
+    warm.setScope({ kind: 'channel', channel: 'main' });
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id).sort(), ['m0', 'm1'], 'LRU preserves multi-page warm scope');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id).sort(), ['m0', 'm1', 'm2']);
+    assert.equal(warm.state.peek().nodes.find((n) => n.id === 'm1')?.version, 3, 'SWR delta preserves higher-version live node');
+    assert.deepEqual(loadingFlips, [], 'zero loading:true flips across all warm peekPage/LRU transitions');
+
+    // Host L1 deletion/eviction never resurrects via pager LRU.
+    pages.delete('feed:ch:imp%3A%3Aflywheel:l75:chead');
+    warm.setScope({ kind: 'channel', channel: 'imp::flywheel' });
+    assert.equal(warm.state.peek().fetched, false);
+    assert.equal(warm.state.peek().nodes.length, 0);
+
+    // Host L1 payload replacement (e.g. stripDeletedNode) invalidates stale LRU snapshot.
+    pages.set('feed:th:r-root:l75:chead', { payload: { ...thV1, replies: [], edges: [] } });
+    warm.setScope({ kind: 'thread', threadRootId: 'r-1' });
+    assert.deepEqual(warm.state.peek().nodes.map((n) => n.id), ['r-root']);
+    ac.abort();
+    assert.equal(warm.lruSize, 0, 'unmount wipes history L1 LRU synchronously');
+  });
+
+  it('bounds thread and agent-detail L1 LRUs to 8 items, seeds agent-row headers, and wipes synchronously on scope/principal/401/purge/unmount', async () => {
+    const [hist, pane, swr, { signal }, { purgeInstance }, { createImpClient }] = await Promise.all([
+      import('../history.ts'),
+      import('../agent_pane.ts'),
+      import('../channel_mute.ts'),
+      import('@imp/core/reactive.js'),
+      import('@imp/core/idb.js'),
+      import('@imp/core/host/client.js'),
+    ]);
+    assert.equal(swr.SWARM_DETAIL_LRU_MAX, 8);
+
+    // 1. Thread pager 8-item LRU + promotion + (instanceId, principalHash, storeId) isolation + 401/purge wipe.
+    const tAc = new AbortController();
+    let part = { instanceId: 'i-a', principalHash: 'p-alice', storeId: 's-1' };
+    let online = true;
+    const pager = hist.createHistoryPager({
+      isOnline: () => online,
+      getPartition: () => part,
+      signal: tAc.signal,
+      api: {
+        async fetchPage(req) {
+          const id = req.scope.kind === 'thread' ? req.scope.threadRootId : req.scope.channel;
+          return {
+            root: { id, tags: ['message'], owner: 'human:alice', body: { text: id }, version: 1, updated_at: 10 },
+            items: [], edges: [], hasMore: false, nextCursor: null, rootId: id,
+          };
+        },
+      },
+    });
+    for (let i = 1; i <= 8; i++) {
+      pager.setScope({ kind: 'thread', threadRootId: `t${i}` });
+      await pager.loadMore();
+    }
+    assert.equal(pager.lruSize, 8);
+    online = false;
+    // Promote t1 so inserting t9 evicts t2, not t1.
+    pager.setScope({ kind: 'thread', threadRootId: 't1' });
+    assert.equal(pager.state.peek().fetched, true);
+    pager.setScope({ kind: 'thread', threadRootId: 't9' });
+    await pager.loadMore();
+    assert.equal(pager.lruSize, 8);
+    pager.setScope({ kind: 'thread', threadRootId: 't2' });
+    assert.equal(pager.state.peek().fetched, false, 'oldest untouched t2 evicted at cap 8');
+    pager.setScope({ kind: 'thread', threadRootId: 't1' });
+    assert.equal(pager.state.peek().fetched, true, 'promoted t1 retained');
+
+    // Principal change wipes synchronously with zero bleed.
+    part = { instanceId: 'i-a', principalHash: 'p-bob', storeId: 's-1' };
+    pager.setScope({ kind: 'thread', threadRootId: 't1' });
+    assert.equal(pager.lruSize, 0);
+    assert.equal(pager.state.peek().nodes.length, 0);
+    await pager.loadMore();
+    assert.equal(pager.lruSize, 1);
+
+    // Instance change wipes synchronously.
+    part = { instanceId: 'i-b', principalHash: 'p-bob', storeId: 's-1' };
+    pager.setScope({ kind: 'thread', threadRootId: 't1' });
+    assert.equal(pager.lruSize, 0);
+    await pager.loadMore();
+
+    // Store change wipes synchronously.
+    pager.setScope({ kind: 'thread', threadRootId: 't1', storeId: 's-2' });
+    assert.equal(pager.lruSize, 0);
+    assert.equal(pager.state.peek().nodes.length, 0);
+    await pager.loadMore();
+
+    // Cross-tab purge for another instance leaves i-b intact; matching instance wipes synchronously.
+    await purgeInstance('i-other', { indexedDB: null, clearLocal: false, clearSession: false });
+    assert.equal(pager.lruSize, 1);
+    const purgeP = purgeInstance('i-b', { indexedDB: null, clearLocal: false, clearSession: false });
+    await purgeP;
+    assert.equal(pager.lruSize, 0);
+    assert.equal(pager.state.peek().nodes.length, 0);
+    tAc.abort();
+
+    // 2. Agent detail 8-item LRU + instant row-header seed + snap:swarm_agents peekPage + 401/auth/unmount wipe.
+    const { cache, stats } = mkCache({ instanceId: 'i-ag', principalHash: 'p-alice', storeId: 'default', dbName: 'imp-ui-v2:i-ag:p-alice:default' });
+    const syncSig = signal({ storeId: 'default', phase: 'live', lastSeq: 1, authRequired: false });
+    const aAc = new AbortController();
+    const adCache = pane.createAgentDetailCache({
+      ctx: { state: { sync: syncSig }, signal: aAc.signal } as never,
+      getStoreId: () => '',
+      getViewer: () => 'alice',
+      cache,
+    });
+    const mkRow = (id: string, state: 'working' | 'idle' = 'working') => ({
+      id, nodeId: `agent:${id}`, role: 'worker', state, stateLabel: state === 'working' ? 'Working' : 'Idle',
+      attention: false, attentionReason: '', model: 'm-fast', bucketKey: '', poolRisk: 'none' as const,
+      host: 'h1', avatar: '', tags: ['actor', 'agent'], endpoints: [], activeForm: 'Building',
+      workingOn: '', lastActiveMs: 1000, activeThreadId: null, activeMessageId: null,
+      activitySummary: '', recentMessageIds: [], version: 1,
+    });
+    const mkLoading = (id: string) => ({ ...pane.seedAgentDetailFromRow(mkRow(id, 'idle')), kind: 'loading' as const, bodyLoading: false });
+    const mkReady = (id: string, title: string) => ({
+      ...pane.seedAgentDetailFromRow(mkRow(id, 'working')),
+      bodyLoading: false,
+      workingOn: [{
+        key: `t-${id}`, id: `t-${id}`, kind: 'task' as const, title, subtitle: '',
+        badgeLabel: 'In progress', badgeTone: 'ok' as const, icon: 'check-circle' as const, target: null,
+      }],
+    });
+
+    // Instant row-header seed paints ready header with bodyLoading:true on cold detail.
+    adCache.seedRow(mkRow('cold-1', 'working'));
+    const seeded = adCache.resolveDetail({
+      detail: mkLoading('cold-1'), loading: true, requested: 'cold-1', isHuman: false,
+      deletes: new Map(), rosterAgents: [], poolRows: [], activeThreads: new Map(),
+    });
+    assert.equal(seeded?.kind, 'ready');
+    assert.equal(seeded?.model, 'm-fast');
+    assert.equal(seeded?.bodyLoading, true);
+
+    for (let i = 1; i <= 9; i++) {
+      adCache.record({
+        actors: [{ id: `agent:a${i}`, tags: ['actor', 'agent'], owner: 'system', body: {}, version: 1, updated_at: i }],
+        actorsComplete: true, detail: mkReady(`a${i}`, `Task ${i}`), detailLoading: false, requested: `a${i}`, isHuman: false,
+      });
+    }
+    assert.equal(adCache.size, 8);
+    assert.deepEqual(adCache.keys(), ['agent:a2', 'agent:a3', 'agent:a4', 'agent:a5', 'agent:a6', 'agent:a7', 'agent:a8', 'agent:a9']);
+
+    // Warm loading revisit merges cached body with newer live header, and never clobbers non-empty live body.
+    const liveIdle = { ...pane.seedAgentDetailFromRow(mkRow('a2', 'idle')), model: 'm-new', bodyLoading: false };
+    const merged = adCache.resolveDetail({
+      detail: liveIdle, loading: true, requested: 'a2', isHuman: false,
+      deletes: new Map(), rosterAgents: [], poolRows: [], activeThreads: new Map(),
+    });
+    assert.equal(merged?.state, 'idle');
+    assert.equal(merged?.model, 'm-new');
+    assert.equal(merged?.workingOn[0]?.title, 'Task 2');
+    assert.equal(merged?.bodyLoading, false);
+    assert.equal(adCache.keys().at(-1), 'agent:a2', 'lookup promotes a2 to MRU');
+
+    // Remount reads snap:swarm_agents via peekPage while old cache wipes synchronously on unmount.
+    assert.equal(pane.peekCachedAgentDetail(cache, 'default', 'a9', false, 'alice')?.workingOn[0]?.title, 'Task 9');
+    assert.equal(pane.peekCachedAgentDetail(cache, 'default', 'a9', false, 'bob'), null, 'viewer mismatch fails closed');
+    assert.equal(pane.peekCachedAgentDetail(cache, 'other', 'a9', false, 'alice'), null, 'store mismatch fails closed');
+
+    // HTTP 401 wipes matching agent-detail LRU + host cache synchronously.
+    const unauthClient = createImpClient({ fetch: (async () => new Response('nope', { status: 401 })) as typeof fetch });
+    await swr.singleFlightGet(unauthClient, '/api/agents', { cache, storeId: 'default' });
+    assert.equal(adCache.size, 0);
+    assert.equal(stats().authWiped, 1);
+
+    // authRequired and unmount wipe synchronously.
+    adCache.record({ actors: [], actorsComplete: false, detail: mkReady('a10', 'T10'), detailLoading: false, requested: 'a10', isHuman: false });
+    assert.equal(adCache.size, 1);
+    syncSig.value = { storeId: 'default', phase: 'live', lastSeq: 2, authRequired: true };
+    assert.equal(adCache.size, 0);
+    syncSig.value = { storeId: 'default', phase: 'live', lastSeq: 2, authRequired: false };
+    adCache.record({ actors: [], actorsComplete: false, detail: mkReady('a11', 'T11'), detailLoading: false, requested: 'a11', isHuman: false });
+    assert.equal(adCache.size, 1);
+    aAc.abort();
+    assert.equal(adCache.size, 0);
+  });
+
+  it('coalesces concurrent GETs across /api/feed, /api/channels, /api/agents*, /api/roles/pools & /api/models/catalog with abort safety and A->B->A ordering', async () => {
+    const [hist, crud, chCrud, swr, pane, { createImpClient }] = await Promise.all([
+      import('../history.ts'),
+      import('../agent_crud.ts'),
+      import('../channel_crud.ts'),
+      import('../channel_mute.ts'),
+      import('../agent_pane.ts'),
+      import('@imp/core/host/client.js'),
+    ]);
+    const counts = new Map<string, number>();
+    const aborted = new Set<string>();
+    const gates = new Map<string, () => void>();
+    const client = createImpClient({
+      fetch: (async (input, init) => {
+        const url = String(input);
+        counts.set(url, (counts.get(url) ?? 0) + 1);
+        init?.signal?.addEventListener('abort', () => aborted.add(url), { once: true });
+        await new Promise<void>((r) => { gates.set(url, r); });
+        if (url.startsWith('/api/feed')) {
+          return new Response(JSON.stringify({ channel: 'main', posts: [mkWirePost('m1', 'hi', 1)], edges: [], has_more: false, next_cursor: null }), { status: 200 });
+        }
+        if (url.startsWith('/api/channels/')) {
+          return new Response(JSON.stringify({ channel: { id: 'ops', label: 'ops', description: '', version: 1 } }), { status: 200 });
+        }
+        if (url === '/api/agents') {
+          return new Response(JSON.stringify({ agent_types: [{ id: 'worker', label: 'Worker' }] }), { status: 200 });
+        }
+        if (url === '/api/roles/pools') {
+          return new Response(JSON.stringify({ enabled: false, pools: [], paused: false, paused_by_external_override: false, config_writable: true }), { status: 200, headers: { etag: 'W/"rp-1"' } });
+        }
+        return new Response(JSON.stringify({ models: [{ id: 'm1', label: 'M1', source_plugin: 'p' }], default_model: 'm1', source_plugins: ['p'] }), { status: 200, headers: { etag: 'W/"mc-1"' } });
+      }) as typeof fetch,
+    });
+    const { cache } = mkCache();
+    const hApi1 = hist.createHttpHistoryApi({ client, cache });
+    const hApi2 = hist.createHttpHistoryApi({ client, cache });
+    const aApi1 = crud.createHttpAgentsApi({ client, cache });
+    const aApi2 = crud.createHttpAgentsApi({ client, cache });
+    const cApi1 = chCrud.createChannelsApiClient({ client });
+    const cApi2 = chCrud.createChannelsApiClient({ client });
+
+    const abort1 = new AbortController();
+    const keep = new AbortController();
+    const feedReq = { scope: { kind: 'channel' as const, channel: 'main' }, cursor: null, limit: 75 };
+    const f1 = hApi1.fetchPage({ ...feedReq, signal: abort1.signal });
+    const f2 = hApi2.fetchPage({ ...feedReq, signal: keep.signal });
+    const ag1 = aApi1.getAgentTypes!(abort1.signal);
+    const ag2 = aApi2.getAgentTypes!(keep.signal);
+    const rp1 = aApi1.getRolePools!(keep.signal);
+    const rp2 = aApi2.getRolePools!(keep.signal);
+    const mc1 = aApi1.getModelCatalog(keep.signal);
+    const mc2 = aApi2.getModelCatalog(keep.signal);
+    const ch1 = cApi1.getChannel('ops', abort1.signal);
+    const ch2 = cApi2.getChannel('ops', keep.signal);
+
+    await new Promise((r) => setTimeout(r, 5));
+    abort1.abort();
+    await assert.rejects(f1, (e: Error) => e.name === 'AbortError');
+    assert.equal((await ag1).ok, false);
+    assert.equal((await ch1).ok, false);
+    assert.equal(aborted.size, 0, 'aborting one caller must never abort shared sibling GET');
+
+    for (const release of gates.values()) release();
+    const [fr, agr, rpr1, rpr2, mcr1, mcr2, chr] = await Promise.all([f2, ag2, rp1, rp2, mc1, mc2, ch2]);
+    assert.equal(fr.items[0]?.id, 'm1');
+    assert.equal(agr.ok, true);
+    assert.equal(rpr1.ok && rpr2.ok && mcr1.ok && mcr2.ok && chr.ok, true);
+    assert.equal(counts.get('/api/feed?channel=main&limit=75'), 1);
+    assert.equal(counts.get('/api/agents'), 1);
+    assert.equal(counts.get('/api/roles/pools'), 1);
+    assert.equal(counts.get('/api/models/catalog'), 1);
+    assert.equal(counts.get('/api/channels/ops'), 1);
+    assert.equal(aApi1.peekModelCatalog?.()?.defaultModel, 'm1');
+    assert.equal(aApi1.peekRolePools?.()?.enabled, false);
+
+    // Aborting ALL callers aborts the underlying request.
+    const aOnly1 = new AbortController();
+    const aOnly2 = new AbortController();
+    const s1 = swr.singleFlightGet(client, '/api/channels/solo', { signal: aOnly1.signal });
+    const s2 = swr.singleFlightGet(client, '/api/channels/solo', { signal: aOnly2.signal });
+    aOnly1.abort();
+    assert.equal(aborted.has('/api/channels/solo'), false);
+    aOnly2.abort();
+    assert.equal(aborted.has('/api/channels/solo'), true);
+    gates.get('/api/channels/solo')?.();
+    await Promise.allSettled([s1, s2]);
+
+    // Rapid A -> B -> A ignores late out-of-order A1 and B responses.
+    const pAc = new AbortController();
+    const pending: Array<{ tag: string; resolve: (v: import('../history.js').HistoryPageResult) => void }> = [];
+    const race = hist.createHistoryPager({
+      signal: pAc.signal,
+      api: {
+        fetchPage: (req) => new Promise((resolve) => {
+          pending.push({ tag: req.scope.kind === 'thread' ? req.scope.threadRootId : req.scope.channel, resolve });
+        }),
+      },
+    });
+    race.setScope({ kind: 'thread', threadRootId: 'A' });
+    const ra1 = race.loadMore();
+    await Promise.resolve();
+    race.setScope({ kind: 'thread', threadRootId: 'B' });
+    const rb = race.loadMore();
+    await Promise.resolve();
+    race.setScope({ kind: 'thread', threadRootId: 'A' });
+    const ra2 = race.loadMore();
+    await Promise.resolve();
+    const mkRes = (id: string) => ({ root: null, items: [mkWirePost(id, id, 1)], edges: [], hasMore: false, nextCursor: null });
+    pending[2]!.resolve(mkRes('a-fresh'));
+    assert.equal(await ra2, true);
+    pending[0]!.resolve(mkRes('a-stale'));
+    pending[1]!.resolve(mkRes('b-stale'));
+    await Promise.all([ra1, rb]);
+    assert.deepEqual(race.state.peek().nodes.map((n) => n.id), ['a-fresh']);
+    pAc.abort();
+
+    // 4-way load state + filtered-only Clear filter + cached rows suppress loader.
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: true, loading: true, offlineEmpty: false, hasFilter: true, delayElapsed: true }), 'content');
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: false, loading: true, offlineEmpty: false, hasFilter: true, delayElapsed: false }), 'quiet');
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: false, loading: true, offlineEmpty: false, hasFilter: true, delayElapsed: true }), 'loading');
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: false, loading: false, offlineEmpty: false, hasFilter: false }), 'empty');
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: false, loading: false, offlineEmpty: false, hasFilter: true }), 'empty-filtered');
+    assert.equal(swr.resolveSwarmLoadState({ hasContent: false, loading: false, offlineEmpty: true, hasFilter: true }), 'offline');
+    const warmFeed = hist.resolveFeedHydration({
+      snap: null, syncPhase: 'live', completeness: 'partial-cache', channelResolving: false,
+      hasFilter: false, freshChannel: true, totalCount: 3, channelCount: 3, rowCount: 3,
+      hasRenderedRows: false, queryHasMore: true, queryNextCursor: null, hasCache: true,
+    });
+    assert.equal(warmFeed.isHydrating, false);
+    assert.equal(warmFeed.showLoader, false);
+    assert.deepEqual(
+      pane.resolveAgentsRosterState({ hasRows: true, visibleCount: 2, completeness: 'loading', syncPhase: 'hydrating', authBlocked: false, poolsLoaded: false, filtered: false }),
+      { offlineEmpty: false, loading: false, empty: false },
+    );
+    assert.deepEqual(
+      pane.resolveAgentsRosterState({ hasRows: true, visibleCount: 0, completeness: 'loading', syncPhase: 'live', authBlocked: false, poolsLoaded: false, filtered: true }),
+      { offlineEmpty: false, loading: true, empty: false },
+    );
+  });
+});
+
+describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 idle prefetch (task-355)', () => {
+  const hex = (ch: string): string => ch.repeat(64);
+  const flush = async (n = 2): Promise<void> => {
+    for (let i = 0; i < n; i++) await new Promise<void>((r) => setImmediate(r));
+  };
+  const mkWirePost = (id: string, text: string, ts: number, ch = 'main') => ({
+    id, tags: ['message', `channel:${ch}`], owner: 'agent:lead',
+    body: { author: 'lead', author_kind: 'agent', text, channel: ch, seq: ts, created_at: ts },
+    version: 1, updated_at: ts,
+  });
+  const mkCache = (
+    partition = { instanceId: 's5e-i1', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:s5e-i1:ph-alice:default' },
+    acquire?: (id: string, opts?: Record<string, unknown>) => Promise<{ url: string; safeInline: boolean; release(): void }>,
+  ) => {
+    const pages = new Map<string, { payload: unknown; stale?: boolean; asOfSeq?: number; fetchedAt?: number }>();
+    let cleared = 0;
+    let authWiped = 0;
+    const cache = {
+      partition,
+      peekPage: <T,>(k: string, o?: { instanceId?: string; principalHash?: string; storeId?: string }) => {
+        if ((o?.instanceId && o.instanceId !== partition.instanceId)
+          || (o?.principalHash && o.principalHash !== partition.principalHash)
+          || (o?.storeId && o.storeId !== partition.storeId)) return null;
+        return (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number; fetchedAt?: number } | undefined) ?? null;
+      },
+      getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number; fetchedAt?: number } | undefined) ?? null,
+      putPage: async (inp: { key: string; payload: unknown; stale?: boolean; asOfSeq?: number }) => {
+        pages.set(inp.key, {
+          payload: inp.payload,
+          fetchedAt: Date.now(),
+          ...(inp.stale ? { stale: true } : {}),
+          ...(inp.asOfSeq !== undefined ? { asOfSeq: inp.asOfSeq } : {}),
+        });
+        return true;
+      },
+      acquireBlobUrl: acquire ?? (async () => { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); }),
+      clearMemory: () => { cleared += 1; pages.clear(); },
+      handleAuthRequired: async () => { authWiped += 1; pages.clear(); },
+    };
+    return { pages, cache, stats: () => ({ cleared, authWiped }) };
+  };
+
+  type Listener = (ev: Record<string, unknown>) => void;
+  class MiniTarget {
+    private readonly ls = new Map<string, Array<{ fn: Listener; once: boolean }>>();
+    addEventListener(type: string, fn: Listener, opts?: { once?: boolean; signal?: AbortSignal }): void {
+      if (opts?.signal?.aborted) return;
+      const arr = this.ls.get(type) ?? [];
+      arr.push({ fn, once: Boolean(opts?.once) });
+      this.ls.set(type, arr);
+      opts?.signal?.addEventListener('abort', () => this.removeEventListener(type, fn), { once: true });
+    }
+    removeEventListener(type: string, fn: Listener): void {
+      const arr = this.ls.get(type);
+      if (arr) this.ls.set(type, arr.filter((x) => x.fn !== fn));
+    }
+    emit(type: string, ev: Record<string, unknown> = {}): void {
+      const arr = [...(this.ls.get(type) ?? [])];
+      const payload = { type, stopPropagation: () => {}, preventDefault: () => {}, ...ev };
+      for (const item of arr) {
+        if (item.once) this.removeEventListener(type, item.fn);
+        item.fn(payload);
+      }
+    }
+  }
+
+  const matchSimple = (el: MiniEl, sel: string): boolean => sel.split(',').some((raw) => {
+    const p = raw.trim();
+    if (!p) return false;
+    const tagM = p.match(/^[a-z][a-z0-9-]*/i);
+    if (tagM && el.tagName !== tagM[0].toUpperCase()) return false;
+    for (const cm of p.matchAll(/\.([a-z0-9_-]+)/gi)) {
+      if (!el.className.split(/\s+/).includes(cm[1]!)) return false;
+    }
+    for (const am of p.matchAll(/\[([a-z0-9-]+)(?:="([^"]*)")?\]/gi)) {
+      const attr = am[1]!, want = am[2];
+      const val = attr === 'hidden'
+        ? (el.hidden ? '' : undefined)
+        : attr.startsWith('data-')
+          ? el.dataset[attr.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())]
+          : el.attrs[attr];
+      if (val === undefined || (want !== undefined && val !== want)) return false;
+    }
+    return true;
+  });
+
+  class MiniEl extends MiniTarget {
+    readonly tagName: string;
+    readonly ownerDocument: unknown;
+    readonly dataset: Record<string, string> = {};
+    readonly style: Record<string, string> = {};
+    readonly attrs: Record<string, string> = {};
+    readonly children: MiniEl[] = [];
+    parent: MiniEl | null = null;
+    className = '';
+    textContent = '';
+    hidden = false;
+    disabled = false;
+    isConnected = true;
+    src = '';
+    alt = '';
+    width = 0;
+    height = 0;
+    loading = '';
+    decoding = '';
+    open = false;
+    description = '';
+    constructor(tag: string, doc: unknown) { super(); this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+    get childNodes(): MiniEl[] { return this.children; }
+    setAttribute(k: string, v: string): void { this.attrs[k] = v; }
+    getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+    removeAttribute(k: string): void { delete this.attrs[k]; }
+    appendChild<T extends MiniEl>(c: T): T { c.parent = this; this.children.push(c); return c; }
+    append(...cs: MiniEl[]): void { for (const c of cs) this.appendChild(c); }
+    replaceChildren(...cs: MiniEl[]): void { this.children.length = 0; this.append(...cs); }
+    contains(other: MiniEl | null): boolean {
+      for (let cur = other; cur; cur = cur.parent) if (cur === this) return true;
+      return false;
+    }
+    matches(sel: string): boolean { return matchSimple(this, sel); }
+    closest(sel: string): MiniEl | null {
+      for (let cur: MiniEl | null = this; cur; cur = cur.parent) if (cur.matches(sel)) return cur;
+      return null;
+    }
+    querySelector(sel: string): MiniEl | null {
+      for (const c of this.children) {
+        if (c.matches(sel)) return c;
+        const sub = c.querySelector(sel);
+        if (sub) return sub;
+      }
+      return null;
+    }
+    remove(): void {
+      if (this.parent) {
+        const i = this.parent.children.indexOf(this);
+        if (i >= 0) this.parent.children.splice(i, 1);
+        this.parent = null;
+      }
+      this.isConnected = false;
+    }
+    show(): void { this.open = true; }
+    close(): void { this.open = false; }
+    focus(): void {}
+  }
+
+  const mkDoc = (innerWidth = 1440, ioCtor?: unknown) => {
+    const win = Object.assign(new MiniTarget(), {
+      innerWidth,
+      ...(ioCtor !== undefined ? { IntersectionObserver: ioCtor } : {}),
+    });
+    const doc = Object.assign(new MiniTarget(), {
+      hidden: false,
+      visibilityState: 'visible' as DocumentVisibilityState,
+      defaultView: win,
+      createElement(tag: string) { return new MiniEl(tag, doc); },
+      createTextNode(text: string) { const n = new MiniEl('#text', doc); n.textContent = text; return n; },
+    });
+    return { doc, win };
+  };
+
+  it('parses/derives canonical 320/640 raster thumbnails, skips <= tier, and rejects SVG/non-raster/unsafe thumb_url', async () => {
+    const [graph, busMod] = await Promise.all([import('../graph.ts'), import('../bus.ts')]);
+    const id = hex('a');
+    const other = hex('b');
+    const base = `/api/blobs/${id}`;
+
+    for (const vw of [375, 443, 767]) assert.equal(graph.resolveThumbTier(vw), 320);
+    for (const vw of [768, 1440, 0, -1, Number.NaN, undefined, null]) assert.equal(graph.resolveThumbTier(vw), 640);
+
+    for (const mime of ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'IMAGE/PNG; charset=binary']) {
+      assert.equal(graph.isRasterThumbMime(mime), true, mime);
+      const [att] = graph.parseMessageAttachments([{ blob_id: id, filename: 'shot', mime_type: mime, width: 1440, height: 900 }]);
+      assert.equal(att?.url, base);
+      assert.equal(att?.thumbUrl, `${base}?w=640`);
+      assert.equal(att?.thumbWidth, 640);
+      assert.deepEqual(graph.resolveAttachmentThumb(att!, 1440), { thumbUrl: `${base}?w=640`, thumbWidth: 640 });
+      assert.deepEqual(graph.resolveAttachmentThumb(att!, 443), { thumbUrl: `${base}?w=320`, thumbWidth: 320 });
+    }
+
+    // Boundary widths <= tier never append ?w=; 500px picks 320 strictly on compact mobile.
+    const [mid, eq640, eq320, small] = graph.parseMessageAttachments([
+      { blobId: id, name: 'mid.jpg', mime: 'image/jpeg', width: 500, height: 300 },
+      { blobId: id, name: 'eq640.png', mime: 'image/png', width: 640, height: 400, thumb_url: `${base}?w=640` },
+      { blobId: id, name: 'eq320.png', mime: 'image/png', width: 320, height: 200, thumb_url: `${base}?w=320` },
+      { blobId: id, name: 'sm.webp', mime: 'image/webp', width: 160, height: 100, thumb_url: `${base}?w=320` },
+    ]);
+    assert.equal(mid?.thumbUrl, undefined);
+    assert.equal(graph.resolveAttachmentThumb(mid!, 1440), null);
+    assert.deepEqual(graph.resolveAttachmentThumb(mid!, 443), { thumbUrl: `${base}?w=320`, thumbWidth: 320 });
+    assert.equal(eq640?.thumbUrl, undefined);
+    assert.equal(graph.resolveAttachmentThumb(eq640!, 1440), null);
+    assert.deepEqual(graph.resolveAttachmentThumb(eq640!, 375), { thumbUrl: `${base}?w=320`, thumbWidth: 320 });
+    assert.equal(eq320?.thumbUrl, undefined);
+    assert.equal(graph.resolveAttachmentThumb(eq320!, 375), null);
+    assert.equal(small?.thumbUrl, undefined);
+    assert.equal(graph.resolveAttachmentThumb(small!, 375), null);
+
+    // Unknown width with validated thumb_url (including matching safe subpath prefix).
+    const [u640, u320, uSub] = graph.parseMessageAttachments([
+      { blobId: id, name: 'u640.png', mime: 'image/png', thumb_url: `${base}?w=640` },
+      { blobId: id, name: 'u320.png', mime: 'image/png', thumb_url: `${base}?w=320` },
+      { blobId: id, name: 'sub.png', mime: 'image/png', url: `/imp${base}`, thumb_url: `/imp${base}?w=640` },
+    ]);
+    assert.deepEqual(graph.resolveAttachmentThumb(u640!, 1440), { thumbUrl: `${base}?w=640`, thumbWidth: 640 });
+    assert.deepEqual(graph.resolveAttachmentThumb(u640!, 375), { thumbUrl: `${base}?w=320`, thumbWidth: 320 });
+    assert.deepEqual(graph.resolveAttachmentThumb(u320!, 1440), { thumbUrl: `${base}?w=320`, thumbWidth: 320 });
+    assert.equal(uSub?.url, base);
+    assert.equal(uSub?.thumbUrl, `${base}?w=640`);
+    assert.equal(uSub?.thumbWidth, 640);
+
+    // Unsafe/malformed thumb_url and SVG/non-raster blobs never produce thumbnail URLs.
+    for (const bad of [
+      `${base}?w=128`, `${base}?w=640&x=1`, `/api/blobs/${other}?w=640`,
+      `https://evil.example${base}?w=640`, `//evil.example${base}?w=640`,
+      `/other${base}?w=640`, `/../${base.slice(1)}?w=640`, 'javascript:alert(1)',
+    ]) {
+      assert.equal(graph.parseBlobThumbWidth(bad, id, `/imp${base}`), null, bad);
+      const [att] = graph.parseMessageAttachments([{ blobId: id, name: 'x.png', mime: 'image/png', url: `/imp${base}`, thumb_url: bad }]);
+      assert.equal(att?.thumbUrl, undefined, bad);
+    }
+    assert.equal(graph.parseBlobThumbWidth(`/../imp${base}?w=640`, id, `/../imp${base}`), null);
+    for (const mime of ['image/svg+xml', 'image/bmp', 'image/avif', 'application/pdf', 'video/mp4', 'text/plain']) {
+      assert.equal(graph.isRasterThumbMime(mime), false, mime);
+      const [att] = graph.parseMessageAttachments([{ blobId: id, name: 'f', mime, width: 2000, height: 1200, thumb_url: `${base}?w=640` }]);
+      assert.equal(att?.thumbUrl, undefined, mime);
+      assert.equal(att?.thumbWidth, undefined, mime);
+      assert.equal(graph.resolveAttachmentThumb({ ...att!, thumbUrl: `${base}?w=640`, thumbWidth: 640 }, 443), null, mime);
+    }
+
+    // projectStoreGraph + row stabilizer track thumbUrl/thumbWidth changes.
+    const mkProj = (thumb?: string) => graph.projectStoreGraph([{
+      id: 'm1', tags: ['message'], owner: 'human:alice', version: 1, updated_at: 10,
+      body: { text: '', attachments: [{ blobId: id, name: 'p.png', mime: 'image/png', ...(thumb ? { thumb_url: thumb } : {}) }] },
+    }], []);
+    const stab = busMod.createStreamRowStabilizer();
+    const r1 = stab.stabilize([{ kind: 'message', key: 'm1', message: mkProj().omniMessages[0]!, compact: false }], new Map());
+    const r2 = stab.stabilize([{ kind: 'message', key: 'm1', message: mkProj().omniMessages[0]!, compact: false }], new Map());
+    const r3 = stab.stabilize([{ kind: 'message', key: 'm1', message: mkProj(`${base}?w=640`).omniMessages[0]!, compact: false }], new Map());
+    assert.equal(r2[0], r1[0]);
+    assert.notEqual(r3[0], r1[0]);
+  });
+
+  it('defers inline blob fetches until near-viewport, passes thumbWidth + target/element, falls back on 422/offline & zooms full-res', async () => {
+    const [graph, hist, msgBody, swr, { createImpClient }] = await Promise.all([
+      import('../graph.ts'),
+      import('../history_cache.ts'),
+      import('../message_body.ts'),
+      import('../channel_mute.ts'),
+      import('@imp/core/host/client.js'),
+    ]);
+    const sym = Symbol.for('imp.offlineCache.v1');
+    const g = globalThis as Record<symbol, unknown>;
+    const prevCache = g[sym];
+
+    const mkIo = () => {
+      const instances: Array<{
+        cb: (entries: Array<{ target: unknown; isIntersecting: boolean; intersectionRatio: number }>) => void;
+        rootMargin: string | undefined;
+        observed: Set<unknown>;
+        disconnected: boolean;
+      }> = [];
+      class FakeIo {
+        readonly rec;
+        constructor(cb: (typeof instances)[number]['cb'], opts?: { rootMargin?: string }) {
+          this.rec = { cb, rootMargin: opts?.rootMargin, observed: new Set<unknown>(), disconnected: false };
+          instances.push(this.rec);
+        }
+        observe(el: unknown): void { this.rec.observed.add(el); }
+        unobserve(el: unknown): void { this.rec.observed.delete(el); }
+        disconnect(): void { this.rec.disconnected = true; this.rec.observed.clear(); }
+      }
+      return { FakeIo, instances };
+    };
+
+    const wideId = hex('1'), midId = hex('2'), smId = hex('3'), svgId = hex('4'), pdfId = hex('5');
+    const fb422Id = hex('6'), fbOffId = hex('7'), err404Id = hex('8'), missOffId = hex('9');
+    const atts = graph.parseMessageAttachments([
+      { blobId: wideId, name: 'wide.png', mime: 'image/png', width: 1440, height: 900 },
+      { blobId: midId, name: 'mid.jpg', mime: 'image/jpeg', width: 500, height: 300 },
+      { blobId: smId, name: 'sm.png', mime: 'image/png', width: 320, height: 200 },
+      { blobId: svgId, name: 'vec.svg', mime: 'image/svg+xml', width: 1200, height: 800, thumb_url: `/api/blobs/${svgId}?w=640` },
+      { blobId: pdfId, name: 'doc.pdf', mime: 'application/pdf', width: 1200, height: 1600 },
+      { blobId: fb422Id, name: 'bomb.png', mime: 'image/png', width: 1600, height: 900 },
+      { blobId: fbOffId, name: 'off-ok.png', mime: 'image/png', width: 1600, height: 900 },
+      { blobId: err404Id, name: 'gone.png', mime: 'image/png', width: 1600, height: 900 },
+      { blobId: missOffId, name: 'off-miss.png', mime: 'image/png', width: 1600, height: 900 },
+    ]);
+    const calls: Array<{ id: string; opts: Record<string, unknown> }> = [];
+    let svgReleased = 0;
+    const { cache } = mkCache(undefined, async (id, opts = {}) => {
+      calls.push({ id, opts });
+      if (id === svgId) return { url: 'blob:svg', safeInline: false, release: () => { svgReleased += 1; } };
+      if (id === fb422Id && opts['thumbWidth']) throw Object.assign(new Error('422'), { status: 422 });
+      if (id === fbOffId && opts['thumbWidth']) throw Object.assign(new Error('off'), { code: 'E_OFFLINE_UNCACHED' });
+      if (id === err404Id) throw Object.assign(new Error('404'), { status: 404 });
+      if (id === missOffId) throw Object.assign(new Error('off'), { code: 'E_OFFLINE_UNCACHED' });
+      return { url: `blob:${id.slice(0, 2)}:${String(opts['thumbWidth'] ?? 'full')}`, safeInline: true, release: () => {} };
+    });
+
+    try {
+      g[sym] = cache;
+      const io = mkIo();
+      const { doc } = mkDoc(1440, io.FakeIo);
+      const ac = new AbortController();
+      const host = doc.createElement('div');
+      const overlays = msgBody.createAuxOverlayController(host as unknown as HTMLElement, ac.signal, { onFrameChord: () => {} });
+      const msg = { id: 'm-att', body: '', status: 'sent', cites: [], about: [], mentions: [], tags: [], attachments: atts } as unknown as GraphMessage;
+      const body = msgBody.renderRichBody(doc as unknown as Document, msg, {
+        getKnowledge: () => new Map(),
+        onZoomImage: (a, el) => overlays.zoomImage(a, el),
+        signal: ac.signal,
+      } as unknown as Parameters<typeof msgBody.renderRichBody>[2]) as unknown as MiniEl;
+      const grid = body.children.find((c) => c.className === 'swarm-msg-attachments')!;
+      const btns = grid.children.filter((c) => c.className === 'swarm-att-thumb');
+      const badges = grid.children.filter((c) => c.tagName === 'IMP-BADGE');
+      assert.equal(btns.length, 8);
+      assert.equal(badges.length, 1);
+      assert.equal(io.instances.length, 1, 'shares one IntersectionObserver per widget signal');
+      assert.equal(io.instances[0]!.rootMargin, hist.SWARM_BLOB_IO_ROOT_MARGIN);
+      assert.equal(calls.length, 0, '0 eager acquireBlobUrl calls before near-viewport');
+
+      const wideBtn = btns[0]!, wideImg = wideBtn.children[0]!;
+      assert.equal(wideBtn.style['aspectRatio'], '1440 / 900');
+      assert.equal(wideBtn.style['maxInlineSize'], '1440px');
+      assert.equal(wideImg.width, 1440);
+      assert.equal(wideImg.height, 900);
+      assert.equal(wideImg.loading, 'lazy');
+      assert.equal(wideImg.decoding, 'async');
+      assert.equal(wideImg.src, '');
+
+      // Non-intersecting notification stays deferred; intersecting fires with thumbWidth + target + element.
+      io.instances[0]!.cb([{ target: wideImg, isIntersecting: false, intersectionRatio: 0 }]);
+      assert.equal(calls.length, 0);
+      io.instances[0]!.cb(btns.map((b) => ({ target: b.children[0]!, isIntersecting: true, intersectionRatio: 0.1 })));
+      await flush();
+
+      const byId = (id: string) => calls.filter((c) => c.id === id);
+      assert.equal(byId(wideId).length, 1);
+      assert.equal(byId(wideId)[0]!.opts['thumbWidth'], 640);
+      assert.equal(byId(wideId)[0]!.opts['target'], wideImg);
+      assert.equal(byId(wideId)[0]!.opts['element'], wideImg);
+      assert.equal(wideImg.src, 'blob:11:640');
+      assert.equal(byId(midId)[0]!.opts['thumbWidth'], undefined, '500px <= 640 stays full-res on desktop');
+      assert.equal(byId(smId)[0]!.opts['thumbWidth'], undefined);
+      assert.equal(byId(svgId)[0]!.opts['thumbWidth'], undefined, 'SVG never requests thumbWidth');
+      assert.equal(svgReleased, 1);
+      assert.equal(btns[3]!.dataset['offline'], '1');
+      assert.equal(byId(pdfId).length, 0);
+      assert.deepEqual(byId(fb422Id).map((c) => c.opts['thumbWidth']), [640, undefined]);
+      assert.equal(btns[4]!.children[0]!.src, 'blob:66:full');
+      assert.equal(btns[4]!.dataset['offline'], undefined);
+      assert.deepEqual(byId(fbOffId).map((c) => c.opts['thumbWidth']), [640, undefined]);
+      assert.equal(btns[5]!.children[0]!.src, 'blob:77:full');
+      assert.equal(byId(err404Id).length, 1, '404 does not retry full-res');
+      assert.equal(btns[6]!.dataset['offline'], '1');
+      assert.equal(byId(missOffId).length, 2);
+      assert.equal(btns[7]!.dataset['offline'], '1');
+      assert.equal(io.instances[0]!.disconnected, true, 'observer disconnects once drained');
+
+      // Clicking wide thumbnail opens full-res immediately in zoomImage (no thumbWidth, no IO wait).
+      wideBtn.emit('click');
+      await flush();
+      assert.equal(byId(wideId).length, 2);
+      assert.equal(byId(wideId)[1]!.opts['thumbWidth'], undefined);
+      assert.equal(host.querySelector('.swarm-aux-image')?.src, 'blob:11:full');
+      ac.abort();
+
+      // Compact mobile (443px) picks 320 for wide & 500px, skips 320px; abort disconnects cleanly.
+      calls.length = 0;
+      const mIo = mkIo();
+      const { doc: mDoc } = mkDoc(443, mIo.FakeIo);
+      const mAc = new AbortController();
+      const mBody = msgBody.renderRichBody(mDoc as unknown as Document, { ...msg, attachments: atts.slice(0, 3) } as unknown as GraphMessage, {
+        getKnowledge: () => new Map(), onZoomImage: () => {}, signal: mAc.signal,
+      } as unknown as Parameters<typeof msgBody.renderRichBody>[2]) as unknown as MiniEl;
+      const mBtns = mBody.children.find((c) => c.className === 'swarm-msg-attachments')!.children;
+      mIo.instances[0]!.cb(mBtns.slice(0, 2).map((b) => ({ target: b.children[0]!, isIntersecting: true, intersectionRatio: 0.2 })));
+      await flush();
+      assert.equal(byId(wideId)[0]!.opts['thumbWidth'], 320);
+      assert.equal(byId(midId)[0]!.opts['thumbWidth'], 320);
+      mAc.abort();
+      assert.equal(mIo.instances[0]!.disconnected, true);
+      assert.equal(byId(smId).length, 0);
+
+      // Missing / throwing IntersectionObserver falls back cleanly to immediate binding.
+      calls.length = 0;
+      const noIoAc = new AbortController();
+      const { doc: noIoDoc } = mkDoc(443);
+      const { doc: badIoDoc } = mkDoc(443, class { constructor() { throw new Error('no io'); } });
+      hist.bindClientImage(noIoDoc.createElement('img') as unknown as HTMLImageElement, `/api/blobs/${smId}`, undefined, noIoAc.signal, smId, undefined, { mime: 'image/png', defer: true });
+      hist.bindClientImage(badIoDoc.createElement('img') as unknown as HTMLImageElement, `/api/blobs/${wideId}`, undefined, noIoAc.signal, wideId, undefined, { mime: 'image/png', thumbWidth: 320, defer: true });
+      await flush();
+      assert.equal(byId(smId)[0]!.opts['thumbWidth'], undefined);
+      assert.equal(byId(wideId)[0]!.opts['thumbWidth'], 320);
+      noIoAc.abort();
+
+      // Bearer ImpClient (no offline cache): defer, ?w=640, 422 fallback, SVG CT reject, 401 wipe, revoke on abort.
+      delete g[sym];
+      const bUrls: string[] = [];
+      const bClient = createImpClient({
+        baseUrl: '/imp',
+        auth: { kind: 'bearer', getAccessToken: async () => 'tok-1' },
+        fetch: (async (input, init) => {
+          const u = String(input);
+          assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer tok-1');
+          bUrls.push(u);
+          if (u.includes(fb422Id) && u.endsWith('?w=640')) return new Response('too big', { status: 422 });
+          if (u.includes(svgId)) return new Response('<svg/>', { status: 200, headers: { 'content-type': 'image/svg+xml' } });
+          if (u.includes(err404Id)) return new Response('unauth', { status: 401 });
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+        }) as typeof fetch,
+      });
+      const bIo = mkIo();
+      const { doc: bDoc } = mkDoc(1440, bIo.FakeIo);
+      const bAc = new AbortController();
+      const bImg1 = bDoc.createElement('img'), bImg2 = bDoc.createElement('img'), bImg3 = bDoc.createElement('img'), bImg4 = bDoc.createElement('img');
+      const bErrs: string[] = [];
+      hist.bindClientImage(bImg1 as unknown as HTMLImageElement, `/api/blobs/${wideId}`, bClient, bAc.signal, wideId, () => bErrs.push('1'), { mime: 'image/png', thumbWidth: 640, defer: true });
+      hist.bindClientImage(bImg2 as unknown as HTMLImageElement, `/api/blobs/${fb422Id}`, bClient, bAc.signal, fb422Id, () => bErrs.push('2'), { mime: 'image/png', thumbWidth: 640, defer: true });
+      hist.bindClientImage(bImg3 as unknown as HTMLImageElement, `/api/blobs/${svgId}`, bClient, bAc.signal, svgId, () => bErrs.push('3'), { mime: 'image/png', thumbWidth: 640, defer: true });
+      hist.bindClientImage(bImg4 as unknown as HTMLImageElement, `/api/blobs/${err404Id}`, bClient, bAc.signal, err404Id, () => bErrs.push('4'), { mime: 'image/png', thumbWidth: 640, defer: true });
+      assert.equal(bUrls.length, 0);
+      const epBefore = swr.getSwarmWipeEpoch();
+      const origRevoke = URL.revokeObjectURL;
+      const revoked: string[] = [];
+      URL.revokeObjectURL = (u: string) => { revoked.push(u); origRevoke.call(URL, u); };
+      try {
+        bIo.instances[0]!.cb([bImg1, bImg2, bImg3, bImg4].map((target) => ({ target, isIntersecting: true, intersectionRatio: 1 })));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(bUrls.includes(`/imp/api/blobs/${wideId}?w=640`));
+        assert.ok(bUrls.includes(`/imp/api/blobs/${fb422Id}?w=640`));
+        assert.ok(bUrls.includes(`/imp/api/blobs/${fb422Id}`));
+        assert.match(bImg1.src, /^blob:/);
+        assert.match(bImg2.src, /^blob:/);
+        assert.equal(bImg3.src, '');
+        assert.deepEqual(bErrs.sort(), ['3', '4']);
+        assert.ok(swr.getSwarmWipeEpoch() > epBefore, 'bearer 401 wipes Swarm auth epoch');
+        bAc.abort();
+        assert.ok(revoked.includes(bImg1.src) && revoked.includes(bImg2.src));
+      } finally {
+        URL.revokeObjectURL = origRevoke;
+      }
+
+      // Cookie ImpClient (no offline cache): defer, ?w=640 -> error fallback to full-res -> second error calls onError; SVG skips ?w=; zoomImage uses full-res.
+      const cClient = createImpClient({ baseUrl: '/imp' });
+      const cIo = mkIo();
+      const { doc: cDoc } = mkDoc(1440, cIo.FakeIo);
+      const cAc = new AbortController();
+      const cImg = cDoc.createElement('img');
+      const cSvg = cDoc.createElement('img');
+      let cErr = 0;
+      hist.bindClientImage(cImg as unknown as HTMLImageElement, `/api/blobs/${wideId}`, cClient, cAc.signal, wideId, () => { cErr += 1; }, { mime: 'image/png', thumbWidth: 640, defer: true });
+      hist.bindClientImage(cSvg as unknown as HTMLImageElement, `/api/blobs/${svgId}`, cClient, cAc.signal, svgId, undefined, { mime: 'image/svg+xml', thumbWidth: 640 });
+      assert.equal(cSvg.src, `/imp/api/blobs/${svgId}`);
+      assert.equal(cImg.src, '');
+      cIo.instances[0]!.cb([{ target: cImg, isIntersecting: true, intersectionRatio: 1 }]);
+      assert.equal(cImg.src, `/imp/api/blobs/${wideId}?w=640`);
+      cImg.emit('error');
+      assert.equal(cImg.src, `/imp/api/blobs/${wideId}`);
+      assert.equal(cErr, 0);
+      cImg.emit('error');
+      assert.equal(cErr, 1);
+      const cHost = cDoc.createElement('div');
+      const cOv = msgBody.createAuxOverlayController(cHost as unknown as HTMLElement, cAc.signal, { client: cClient, onFrameChord: () => {} });
+      cOv.zoomImage(atts[0]!);
+      assert.equal(cHost.querySelector('.swarm-aux-image')?.src, `/imp/api/blobs/${wideId}`);
+      cAc.abort();
+    } finally {
+      if (prevCache === undefined) delete g[sym];
+      else g[sym] = prevCache;
+    }
+  });
+
+  it('enforces 80 ms dwell cancel/fire, 0 ms pointerdown, maxConcurrency <= 2, singleFlightGet dedup, P2 top-5 unread & agent prefetch', async (t) => {
+    const [pfMod, hist, mentions, pane, crud, { createImpClient }, { signal }] = await Promise.all([
+      import('../search_tags.ts'),
+      import('../history.ts'),
+      import('../mentions.ts'),
+      import('../agent_pane.ts'),
+      import('../agent_crud.ts'),
+      import('@imp/core/host/client.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+    const ac = new AbortController();
+    try {
+      const { doc } = mkDoc(1440);
+      const wrap = doc.createElement('div');
+      const feed = doc.createElement('div');
+      wrap.appendChild(feed);
+      const bus = {};
+      const { pages, cache } = mkCache();
+      const syncSig = signal({ storeId: 'default', phase: 'live', lastSeq: 10, authRequired: false });
+
+      const mkMsg = (id: string, seq: number, replyCount: number, lastReplyAt: number, pending = false): GraphMessage => ({
+        id, shortId: id, seq, author: 'lead', authorKind: 'agent', body: id,
+        createdAt: seq * 100, updatedAt: seq * 100, version: 1, tags: ['message'], channel: 'main',
+        replyTo: null, rootId: null, mentions: [], about: [], cites: [], attachments: [],
+        replyCount, replyAuthors: replyCount ? ['worker'] : [], lastReplyAt: replyCount ? lastReplyAt : null,
+        status: pending ? 'sending' : 'sent', pending, tainted: false, isAudit: false,
+      });
+      const msgs = [
+        ...Array.from({ length: 12 }, (_, i) => mkMsg(`t${i + 1}`, i + 1, 3, 1000 + (i + 1) * 100)),
+        mkMsg('t-zero', 20, 0, 0),
+        mkMsg('t-pend', 21, 2, 9999, true),
+      ];
+      const msgMap = new Map(msgs.map((m) => [m.id, m]));
+      const mkPill = (id: string, hasReplies = true, action = 'open-replies', pending = false) => {
+        const row = doc.createElement('div'); row.dataset['key'] = id;
+        const art = doc.createElement('article'); art.className = 'swarm-entry'; art.dataset['messageId'] = id;
+        if (hasReplies) art.dataset['hasReplies'] = 'true';
+        if (pending) art.dataset['pending'] = 'true';
+        const btn = doc.createElement('imp-button');
+        btn.className = action === 'reply' ? 'swarm-reply-action' : 'swarm-reply-bar';
+        btn.dataset['action'] = action;
+        art.appendChild(btn); row.appendChild(art); feed.appendChild(row);
+        return { row, art, btn };
+      };
+      const pills = new Map(msgs.map((m) => [m.id, mkPill(m.id, m.replyCount > 0, m.replyCount > 0 ? 'open-replies' : 'reply', m.pending)]));
+
+      interface PendingReq { id: string; priority: string | undefined; aborted: boolean; resolve: () => void }
+      const reqs: PendingReq[] = [];
+      const countsById = new Map<string, number>();
+      let active = 0;
+      let maxActive = 0;
+      const client = createImpClient({
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const u = new URL(String(input), 'https://imp.test');
+          const id = u.searchParams.get('thread_root_id') ?? u.pathname;
+          countsById.set(id, (countsById.get(id) ?? 0) + 1);
+          active += 1;
+          if (active > maxActive) maxActive = active;
+          return new Promise<Response>((resolve, reject) => {
+            let done = false;
+            const rec: PendingReq = {
+              id, priority: init?.priority, aborted: false,
+              resolve: () => {
+                if (done) return;
+                done = true; active -= 1;
+                if (id === '/api/roles/pools') {
+                  resolve(new Response(JSON.stringify({ enabled: true, pools: [], paused: false, config_writable: true }), { status: 200 }));
+                  return;
+                }
+                if (id === '/api/models/catalog') {
+                  resolve(new Response(JSON.stringify({ models: [{ id: 'm-1', label: 'M1', source_plugin: 'p' }], default_model: 'm-1', source_plugins: ['p'] }), { status: 200 }));
+                  return;
+                }
+                resolve(new Response(JSON.stringify({
+                  channel: 'main', thread_root_id: id, root: mkWirePost(id, id, 1),
+                  replies: [mkWirePost(`${id}-r1`, 'r1', 2)],
+                  edges: [{ src: `${id}-r1`, kind: 'replies_to', dst: `node:${id}`, created_at: 2 }],
+                  has_more: false, next_cursor: null,
+                }), { status: 200, headers: { etag: `W/"${id}"` } }));
+              },
+            };
+            init?.signal?.addEventListener('abort', () => {
+              if (done) return;
+              done = true; active -= 1; rec.aborted = true;
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            }, { once: true });
+            reqs.push(rec);
+          });
+        }) as typeof fetch,
+      });
+
+      const api = hist.createHttpHistoryApi({ client, cache, isOnline: () => true });
+      const feedHist = hist.createHistoryPager({ api, cache, isOnline: () => true, getViewer: () => 'alice', signal: ac.signal });
+      const threadHist = hist.createHistoryPager({
+        api, cache, isOnline: () => true, getViewer: () => 'alice',
+        getSeq: () => syncSig.peek().lastSeq, warmBus: bus, signal: ac.signal,
+      });
+      const inChatSig = signal(true);
+      const activeThreadSig = signal('');
+      const activeChannelSig = signal('main');
+      const unreadSig = signal<ReadonlyMap<string, number>>(new Map());
+      const pf = pfMod.attachFeedThreadPrefetch({
+        doc: doc as unknown as Document,
+        wrap: wrap as unknown as HTMLElement,
+        feed: feed as unknown as HTMLElement,
+        ctx: { state: { sync: syncSig }, signal: ac.signal } as never,
+        bus,
+        history: feedHist,
+        inChatSig,
+        activeThreadSig,
+        activeChannelSig,
+        unreadCounts: unreadSig,
+        getStoreId: () => '',
+        getViewer: () => 'alice',
+        getCache: () => cache,
+        getConnection: () => ({ saveData: false, effectiveType: '4g' }),
+        idleFallbackMs: 100,
+        navYieldMs: 150,
+        getSnapshot: () => ({
+          channelMessages: msgs,
+          graph: { messagesById: msgMap, repliesByRoot: new Map() },
+          completeness: 'complete',
+          queryHasMore: true,
+          queryNextCursor: null,
+        }),
+      });
+
+      // Sweep across 10 thread pills (< 80 ms each) + touch + right-click + pending -> 0 prefetches.
+      for (let i = 1; i <= 10; i++) {
+        const b = pills.get(`t${i}`)!.btn;
+        feed.emit('pointerover', { target: b, pointerType: 'mouse' });
+        t.mock.timers.tick(i === 10 ? 79 : 40);
+        feed.emit('pointerout', { target: b, relatedTarget: null });
+      }
+      feed.emit('pointerover', { target: pills.get('t1')!.btn, pointerType: 'touch' });
+      feed.emit('pointerdown', { target: pills.get('t1')!.btn, button: 2 });
+      feed.emit('pointerdown', { target: pills.get('t-pend')!.btn, button: 0 });
+      feed.emit('focusin', { target: pills.get('t-zero')!.row });
+      t.mock.timers.tick(200);
+      await flush();
+      assert.equal(reqs.length, 0);
+
+      // Exact 80 ms hover dwell fires with priority: 'low', warms L1 LRU + offline_cache, skips fresh re-hover & click-through reval.
+      feed.emit('pointerover', { target: pills.get('t1')!.btn, pointerType: 'mouse' });
+      t.mock.timers.tick(79);
+      await flush();
+      assert.equal(reqs.length, 0);
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(reqs.length, 1);
+      assert.equal(reqs[0]!.id, 't1');
+      assert.equal(reqs[0]!.priority, 'low');
+      reqs[0]!.resolve();
+      await flush();
+      assert.equal(threadHist.lruSize, 1);
+      assert.equal(pfMod.warmThreadLruSize(bus), 1);
+      assert.ok([...pages.keys()].some((k) => k.includes('t1')));
+      feed.emit('pointerdown', { target: pills.get('t1')!.btn, button: 0 });
+      await flush();
+      assert.equal(countsById.get('t1'), 1, 'fresh L1 hit skips prefetch');
+      threadHist.setScope({ kind: 'thread', threadRootId: 't1' });
+      assert.equal(threadHist.state.peek().fetched, true);
+      assert.equal(threadHist.state.peek().loading, false);
+      await flush();
+      assert.equal(countsById.get('t1'), 1, 'fresh prefetched click-through skips duplicate GET');
+
+      // Keyboard j/k focus dwell (80 ms) + 0 ms pointerdown + mid-flight click-through dedup & unrelated abort.
+      feed.emit('focusin', { target: pills.get('t3')!.row });
+      t.mock.timers.tick(79);
+      await flush();
+      assert.equal(countsById.get('t3') ?? 0, 0);
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(countsById.get('t3'), 1);
+      feed.emit('pointerdown', { target: pills.get('t2')!.btn, button: 0 });
+      await flush();
+      assert.equal(countsById.get('t2'), 1, '0 ms pointerdown fires immediately');
+      assert.equal(pf.activeCount, 2);
+      // Click through to t2: keeps t2 in-flight, aborts t3, coalesces threadHist.loadMore via singleFlightGet.
+      activeThreadSig.value = 't2';
+      threadHist.setScope({ kind: 'thread', threadRootId: 't2' });
+      const loadP = threadHist.loadMore();
+      await flush();
+      assert.equal(reqs.find((r) => r.id === 't3')?.aborted, true);
+      assert.equal(reqs.find((r) => r.id === 't2')?.aborted, false);
+      assert.equal(countsById.get('t2'), 1, '0 duplicate GETs on mid-flight click-through');
+      reqs.find((r) => r.id === 't2')!.resolve();
+      assert.equal(await loadP, true);
+      await flush();
+      assert.equal(countsById.get('t2'), 1);
+
+      // P2 idle warms strictly top-5 unread (mention first, then newest; excludes open t2 & pending t-pend), yields to scroll, caps at 2.
+      const uMap = new Map<string, number>([
+        ['t2', 4], ['t-pend', 2], ['t4', 1], ['t5', 1], ['t6', 1],
+        ['t7', 1], ['t8', 1], ['t9', 1], ['t10', 1], ['t11', 1],
+      ]);
+      mentions.addUnreadMention(uMap, 't4', 1);
+      assert.deepEqual(pfMod.pickTopUnreadThreads(msgs, uMap, 't2'), ['t4', 't11', 't10', 't9', 't8']);
+      const beforeIdle = reqs.length;
+      unreadSig.value = uMap;
+      t.mock.timers.tick(149);
+      await flush();
+      assert.equal(reqs.length, beforeIdle);
+      t.mock.timers.tick(50);
+      feed.emit('scroll');
+      t.mock.timers.tick(140);
+      await flush();
+      assert.equal(reqs.length, beforeIdle, 'active scroll defers P2 idle');
+      t.mock.timers.tick(10);
+      t.mock.timers.tick(100);
+      await flush();
+      assert.deepEqual(reqs.slice(beforeIdle).map((r) => r.id), ['t4', 't11']);
+      assert.equal(active, 2);
+      // Explicit pointerdown on t-zero reply action preempts one idle slot, keeping maxActive <= 2.
+      feed.emit('pointerdown', { target: pills.get('t-zero')!.btn, button: 0 });
+      await flush();
+      assert.equal(reqs.find((r) => r.id === 't11')?.aborted, true);
+      assert.equal(countsById.get('t-zero'), 1);
+      assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
+      for (const r of reqs.slice(beforeIdle)) r.resolve();
+      await flush();
+      t.mock.timers.tick(150);
+      t.mock.timers.tick(100);
+      await flush();
+      for (const r of reqs.slice(beforeIdle)) r.resolve();
+      await flush();
+      t.mock.timers.tick(100);
+      await flush();
+      for (const r of reqs.slice(beforeIdle)) r.resolve();
+      await flush();
+      const idleIds = reqs.slice(beforeIdle).map((r) => r.id).filter((id) => id !== 't-zero');
+      assert.deepEqual(idleIds, ['t4', 't11', 't10', 't9', 't8']);
+      assert.ok(maxActive <= 2, `maxActive=${maxActive}`);
+
+      // imp-select (j/k) dwell triggers t12, and advancing lastSeq re-enables click-through revalidation.
+      feed.emit('imp-select', { detail: { keys: ['t12'] } });
+      t.mock.timers.tick(80);
+      await flush();
+      assert.equal(countsById.get('t12'), 1);
+      reqs.find((r) => r.id === 't12')!.resolve();
+      await flush();
+      syncSig.value = { ...syncSig.peek(), lastSeq: 11 };
+      threadHist.setScope({ kind: 'thread', threadRootId: 't12' });
+      await flush();
+      assert.equal(countsById.get('t12'), 2, 'seq advance triggers background revalidation');
+      reqs.at(-1)!.resolve();
+      await flush();
+
+      // Agent detail prefetch: nested control skip, pool key, 80 ms dwell, 0 ms pointerdown, singleFlightGet & fresh skip.
+      const agWrap = doc.createElement('div');
+      const agList = doc.createElement('div');
+      agWrap.appendChild(agList);
+      const mkAgEl = (id: string, poolRole?: string) => {
+        const el = doc.createElement('imp-row'); el.className = 'swarm-agent-row'; el.dataset['agentId'] = id;
+        if (poolRole) { el.dataset['pool'] = 'true'; el.dataset['poolRole'] = poolRole; }
+        const menu = doc.createElement('imp-button'); menu.dataset['action'] = 'agent-menu';
+        el.appendChild(menu); agList.appendChild(el);
+        return { el, menu };
+      };
+      const leadEl = mkAgEl('lead');
+      const poolEl = mkAgEl('worker', 'worker');
+      assert.equal(pane.resolveAgentPrefetchTarget(leadEl.el as unknown as EventTarget), 'agent:lead');
+      assert.equal(pane.resolveAgentPrefetchTarget(leadEl.menu as unknown as EventTarget), '');
+      assert.equal(pane.resolveAgentPrefetchTarget(poolEl.el as unknown as EventTarget), 'pool:worker');
+
+      const adCache = pane.createAgentDetailCache({
+        ctx: { state: { sync: syncSig }, signal: ac.signal } as never,
+        getStoreId: () => '', getViewer: () => 'alice', cache,
+      });
+      const agApi = crud.createHttpAgentsApi({ client, cache });
+      const leadRow = {
+        id: 'lead', nodeId: 'agent:lead', role: 'lead', state: 'working' as const, stateLabel: 'Working',
+        attention: false, attentionReason: '', model: 'm-1', bucketKey: '', poolRisk: 'none' as const,
+        host: 'h1', avatar: '', tags: ['actor', 'agent'], endpoints: [], activeForm: 'Planning',
+        workingOn: '', lastActiveMs: 1000, activeThreadId: null, activeMessageId: null,
+        activitySummary: '', recentMessageIds: [], version: 1,
+      };
+      const leadNode = { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], owner: 'system', version: 1, updated_at: 1000, body: { spec: { role: 'lead', model: 'm-1' }, meta: { status: 'working' } } };
+      let poolsLoaded = false;
+      let poolsSnap: import('../graph.ts').RolePoolsSnapshot | null = null;
+      let snapReads = 0;
+      pane.attachAgentDetailPrefetch({
+        doc: doc as unknown as Document,
+        wrap: agWrap as unknown as HTMLElement,
+        list: agList as unknown as HTMLElement,
+        ctx: { state: { sync: syncSig }, signal: ac.signal } as never,
+        bus, cache: adCache, api: agApi,
+        onRolePools: (next) => { poolsSnap = next; poolsLoaded = true; },
+        filterEdges: (es) => es,
+        getStoreId: () => '', getViewer: () => 'alice', getCache: () => cache,
+        getConnection: () => ({ saveData: false, effectiveType: '4g' }),
+        getRoute: () => ({ inAgents: true, detailKey: '' }),
+        getSnapshot: () => {
+          snapReads += 1;
+          return {
+            all: [leadRow], rosterAgents: [leadRow], poolRows: [],
+            actorNodes: [leadNode], rawActors: [leadNode], taskNodes: [], goalNodes: [],
+            messagesById: new Map(), edges: [], deletes: new Map(),
+            rolePools: poolsSnap, rolePoolsLoaded: poolsLoaded, catalogLoaded: false,
+            knownActorIds: new Set(['lead']), activeThreads: new Map(),
+            actorsComplete: true, queriesLoading: false, selfId: 'alice', lookupNode: () => undefined,
+          };
+        },
+      });
+      agList.emit('pointerover', { target: leadEl.el, pointerType: 'mouse' });
+      t.mock.timers.tick(50);
+      agList.emit('pointerout', { target: leadEl.el, relatedTarget: null });
+      t.mock.timers.tick(100);
+      await flush();
+      assert.equal(adCache.size, 0);
+      assert.equal(countsById.get('/api/roles/pools') ?? 0, 0);
+
+      agList.emit('focusin', { target: leadEl.el });
+      t.mock.timers.tick(80);
+      await flush();
+      const dupPool = agApi.getRolePools!(ac.signal);
+      await flush();
+      assert.equal(countsById.get('/api/roles/pools'), 1, 'coalesces agent role-pools GET');
+      reqs.find((r) => r.id === '/api/roles/pools')!.resolve();
+      await dupPool;
+      await flush();
+      const dupCat = agApi.getModelCatalog(ac.signal);
+      await flush();
+      assert.equal(countsById.get('/api/models/catalog'), 1, 'coalesces model-catalog GET');
+      reqs.find((r) => r.id === '/api/models/catalog')!.resolve();
+      await dupCat;
+      await flush();
+      assert.equal(adCache.hasFresh('lead'), true);
+      assert.equal(pane.peekCachedAgentDetail(cache, 'default', 'lead', false, 'alice')?.id, 'lead');
+      const readsBefore = snapReads;
+      agList.emit('pointerdown', { target: leadEl.el, button: 0 });
+      await flush();
+      assert.equal(countsById.get('/api/roles/pools'), 1);
+      assert.equal(countsById.get('/api/models/catalog'), 1);
+      assert.ok(snapReads - readsBefore <= 2, 'fresh agent L1 hit skips run()');
+      assert.ok(maxActive <= 2);
+    } finally {
+      ac.abort();
+      t.mock.timers.reset();
+    }
+  });
+
+  it('suppresses and synchronously cancels prefetches on offline/saveData/<=3g/hidden/auth/401/scope/purge/unmount', async (t) => {
+    const [pfMod, swr, { IDB_PREFIX, purgeInstance }, { createImpClient }, { signal }] = await Promise.all([
+      import('../search_tags.ts'),
+      import('../channel_mute.ts'),
+      import('@imp/core/idb.js'),
+      import('@imp/core/host/client.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+
+    // Gate matrix.
+    const okBase = { doc: { hidden: false, visibilityState: 'visible' as const }, online: true, sync: { phase: 'live', authRequired: false }, connection: { saveData: false, effectiveType: '4g' } };
+    assert.equal(pfMod.canSwarmPrefetch(okBase), true);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, online: false }), false);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, paused: true }), false);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, authBlocked: true }), false);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, doc: { hidden: true, visibilityState: 'visible' } }), false);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, doc: { hidden: false, visibilityState: 'hidden' } }), false);
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, sync: { phase: 'live', authRequired: true } }), false);
+    for (const phase of ['offline', 'reconnecting', 'hydrating', 'paused_auth', 'auth_required', 'error']) {
+      assert.equal(pfMod.canSwarmPrefetch({ ...okBase, sync: { phase } }), false, phase);
+    }
+    assert.equal(pfMod.canSwarmPrefetch({ ...okBase, connection: { saveData: true, effectiveType: '4g' } }), false);
+    for (const effectiveType of ['slow-2g', '2g', '3g', '2G']) {
+      assert.equal(pfMod.canSwarmPrefetch({ ...okBase, connection: { saveData: false, effectiveType } }), false, effectiveType);
+    }
+
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+    const ac = new AbortController();
+    try {
+      const { doc, win } = mkDoc(1440);
+      const conn = Object.assign(new MiniTarget(), { saveData: false, effectiveType: '4g' });
+      const syncSig = signal({ storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false });
+      const partSig = signal({ instanceId: 'i1', principalHash: 'p1', dbName: 'imp-ui-v2:i1:p1:s1' });
+      let inputPending = false;
+      let busy = false;
+      const ran: string[] = [];
+      const pf = pfMod.createSwarmPrefetcher({
+        doc: doc as unknown as Document,
+        sync: syncSig,
+        getPartition: () => partSig.value,
+        getCache: () => null,
+        getConnection: () => conn,
+        isInputPending: () => inputPending,
+        isBusy: () => busy,
+        idleFallbackMs: 50,
+        signal: ac.signal,
+      });
+
+      // Suppressed states issue 0 requests across dwell, prefetchNow, and scheduleIdle.
+      for (const apply of [
+        () => { conn.saveData = true; },
+        () => { conn.saveData = false; conn.effectiveType = 'slow-2g'; },
+        () => { conn.effectiveType = '2g'; },
+        () => { conn.effectiveType = '3g'; },
+        () => { conn.effectiveType = '4g'; doc.hidden = true; },
+        () => { doc.hidden = false; pf.setPaused(true); },
+        () => { pf.setPaused(false); syncSig.value = { ...syncSig.peek(), phase: 'offline' }; },
+        () => { syncSig.value = { ...syncSig.peek(), phase: 'paused_auth' }; },
+      ]) {
+        apply();
+        assert.equal(pf.prefetchNow({ key: 'x', run: () => { ran.push('x'); } }), false);
+        pf.dwell({ key: 'y', run: () => { ran.push('y'); } });
+        pf.scheduleIdle([{ key: 'z', run: () => { ran.push('z'); } }]);
+        t.mock.timers.tick(200);
+        assert.equal(ran.length, 0);
+      }
+      syncSig.value = { storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false };
+
+      // P2 idle yields to isBusy and isInputPending.
+      busy = true;
+      pf.scheduleIdle([{ key: 'idle-ok', run: () => { ran.push('idle-ok'); } }]);
+      t.mock.timers.tick(150);
+      assert.equal(ran.length, 0);
+      busy = false;
+      inputPending = true;
+      t.mock.timers.tick(50);
+      t.mock.timers.tick(50);
+      assert.equal(ran.length, 0);
+      inputPending = false;
+      t.mock.timers.tick(50);
+      await flush();
+      assert.deepEqual(ran, ['idle-ok']);
+
+      // Synchronous cancellation of dwell + idle + in-flight across every trigger.
+      const assertCancels = async (label: string, trigger: () => void | Promise<void>, restore?: () => void) => {
+        ran.length = 0;
+        let aborted = false;
+        pf.prefetchNow({
+          key: `in-${label}`,
+          run: (s) => new Promise<void>((_, rej) => {
+            s.addEventListener('abort', () => { aborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true });
+          }),
+        });
+        pf.dwell({ key: `dw-${label}`, run: () => { ran.push(`dw-${label}`); } });
+        pf.scheduleIdle([{ key: `id-${label}`, run: () => { ran.push(`id-${label}`); } }]);
+        assert.equal(pf.activeCount, 1, label);
+        assert.equal(pf.pendingDwellCount, 1, label);
+        assert.equal(pf.queuedCount, 1, label);
+        const maybeP = trigger();
+        if (maybeP) await maybeP;
+        assert.equal(aborted, true, `${label}: aborted synchronously`);
+        assert.equal(pf.activeCount, 0, label);
+        assert.equal(pf.pendingDwellCount, 0, label);
+        assert.equal(pf.queuedCount, 0, label);
+        t.mock.timers.tick(300);
+        await flush();
+        assert.deepEqual(ran, [], `${label}: 0 leaked timers`);
+        restore?.();
+      };
+
+      await assertCancels('hidden', () => { doc.hidden = true; doc.emit('visibilitychange'); }, () => { doc.hidden = false; });
+      await assertCancels('saveData', () => { conn.saveData = true; conn.emit('change'); }, () => { conn.saveData = false; });
+      await assertCancels('2g', () => { conn.effectiveType = '2g'; conn.emit('change'); }, () => { conn.effectiveType = '4g'; });
+      await assertCancels('offline-ev', () => { win.emit('offline'); });
+      await assertCancels('pagehide', () => { win.emit('pagehide'); });
+      await assertCancels('store', () => { syncSig.value = { storeId: 's2', phase: 'live', lastSeq: 1, authRequired: false }; });
+      await assertCancels('principal', () => { partSig.value = { instanceId: 'i1', principalHash: 'p2', dbName: 'imp-ui-v2:i1:p2:s2' }; });
+      await assertCancels('instance', () => { partSig.value = { instanceId: 'i2', principalHash: 'p2', dbName: 'imp-ui-v2:i2:p2:s2' }; });
+      await assertCancels('authReq', () => { syncSig.value = { storeId: 's2', phase: 'live', lastSeq: 2, authRequired: true }; },
+        () => { syncSig.value = { storeId: 's2', phase: 'live', lastSeq: 2, authRequired: false }; });
+      await assertCancels('http-401', async () => {
+        const cl = createImpClient({ fetch: (async () => new Response('no', { status: 401 })) as typeof fetch });
+        await swr.singleFlightGet(cl, '/api/agents', { partition: { instanceId: 'i2', principalHash: 'p2', storeId: 's2' } });
+      });
+
+      // Unrelated instance purge leaves active prefetch alone; matching purge cancels immediately.
+      let keepAborted = false;
+      pf.prefetchNow({ key: 'keep', run: (s) => new Promise<void>((_, rej) => s.addEventListener('abort', () => { keepAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) });
+      await purgeInstance('other-inst', { indexedDB: null, clearLocal: false, clearSession: false });
+      assert.equal(keepAborted, false);
+      await purgeInstance('i2', { indexedDB: null, clearLocal: false, clearSession: false });
+      assert.equal(keepAborted, true);
+
+      await assertCancels('unmount', () => { ac.abort(); });
+    } finally {
+      ac.abort();
+      t.mock.timers.reset();
+    }
+
+    // Cross-tab BroadcastChannel cache-purge (real timer for async channel delivery) + late store-A write isolation.
+    const bcAc = new AbortController();
+    const { doc: bcDoc } = mkDoc(1440);
+    const bcSync = signal({ storeId: 's1', phase: 'live', lastSeq: 1, authRequired: false });
+    const bcPf = pfMod.createSwarmPrefetcher({
+      doc: bcDoc as unknown as Document,
+      sync: bcSync,
+      getPartition: () => ({ instanceId: 'bc-i1', principalHash: 'p1', dbName: 'imp-ui-v2:bc-i1:p1:s1' }),
+      getCache: () => null,
+      getConnection: () => ({ saveData: false, effectiveType: '4g' }),
+      signal: bcAc.signal,
+    });
+    let bcAborted = false;
+    bcPf.prefetchNow({ key: 'bc-1', run: (s) => new Promise<void>((_, rej) => s.addEventListener('abort', () => { bcAborted = true; rej(Object.assign(new Error('ab'), { name: 'AbortError' })); }, { once: true })) });
+    const sender = new BroadcastChannel(`${IDB_PREFIX}:cache-purge`);
+    try {
+      sender.postMessage({ instanceId: 'bc-other', dbName: 'imp-ui-v2:bc-other:p1:s1' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(bcAborted, false);
+      sender.postMessage({ instanceId: 'bc-i1', dbName: 'imp-ui-v2:bc-i1:p1:s1' });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(bcAborted, true);
+    } finally {
+      sender.close();
+      bcAc.abort();
+    }
+
+    // Late-resolving store-A thread prefetch (ignoring AbortSignal) never bleeds into store-B L1 LRU.
+    const [hist, mentions] = await Promise.all([import('../history.ts'), import('../mentions.ts')]);
+    const isoAc = new AbortController();
+    const isoBus = {};
+    const isoSync = signal({ storeId: 'store-a', phase: 'live', lastSeq: 1, authRequired: false });
+    let resolveLate: ((v: import('../history.ts').HistoryPageResult) => void) | null = null;
+    const isoHist = hist.createHistoryPager({
+      api: { fetchPage: () => new Promise((r) => { resolveLate = r; }) },
+      signal: isoAc.signal,
+    });
+    const { doc: isoDoc } = mkDoc(1440);
+    const isoWrap = isoDoc.createElement('div'), isoFeed = isoDoc.createElement('div');
+    const art = isoDoc.createElement('article'); art.className = 'swarm-entry'; art.dataset['messageId'] = 'ta';
+    const btn = isoDoc.createElement('imp-button'); btn.className = 'swarm-reply-bar'; btn.dataset['action'] = 'open-replies';
+    art.appendChild(btn); isoFeed.appendChild(art); isoWrap.appendChild(isoFeed);
+    pfMod.attachFeedThreadPrefetch({
+      doc: isoDoc as unknown as Document, wrap: isoWrap as unknown as HTMLElement, feed: isoFeed as unknown as HTMLElement,
+      ctx: { state: { sync: isoSync }, signal: isoAc.signal } as never,
+      bus: isoBus, history: isoHist,
+      inChatSig: signal(true), activeThreadSig: signal(''), activeChannelSig: signal('main'), unreadCounts: signal(new Map()),
+      getStoreId: () => '', getViewer: () => 'alice', getCache: () => null,
+      getConnection: () => ({ saveData: false, effectiveType: '4g' }),
+      getSnapshot: () => ({ channelMessages: [], graph: { messagesById: new Map(), repliesByRoot: new Map() }, completeness: 'complete', queryHasMore: true, queryNextCursor: null }),
+    });
+    isoFeed.emit('pointerdown', { target: btn, button: 0 });
+    await flush();
+    assert.ok(resolveLate);
+    isoSync.value = { storeId: 'store-b', phase: 'live', lastSeq: 1, authRequired: false };
+    resolveLate!({ root: mkWirePost('ta', 'secret-a', 1), items: [], edges: [], hasMore: false, nextCursor: null });
+    await flush();
+    assert.equal(pfMod.warmThreadLruSize(isoBus), 0);
+    assert.equal(mentions.lookupHydratedNode(isoBus, 'ta'), undefined);
+    isoAc.abort();
   });
 });

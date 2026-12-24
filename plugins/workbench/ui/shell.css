@@ -1,6 +1,6 @@
 @layer widgets {
-  html:has(> body > #imp-root[data-imp-shell='mvp']),
-  body:has(> #imp-root[data-imp-shell='mvp']) {
+  html,
+  body {
     overflow: clip;
     background: var(--imp-surface-1);
   }
@@ -34,6 +34,24 @@
 
   .imp-wb-views > [data-wb-view][hidden] {
     display: none;
+    content-visibility: hidden;
+  }
+
+  .imp-wb-views [data-pane-inactive='true'] {
+    content-visibility: hidden;
+    contain: layout style paint;
+  }
+
+  .imp-wb-page-split[data-detail-hidden='true']:not([hidden]):not([data-mobile-detail='true']):not([data-drawer-detail='true']):not([data-floating='true']) {
+    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+  }
+
+  .imp-wb-page-split[data-detail-hidden='true']:not([hidden]):not([data-mobile-detail='true']):not([data-drawer-detail='true']):not([data-floating='true']) > imp-pane[data-page-role='primary'] {
+    flex: 1 1 auto;
+    grid-column: 1 / -1;
+    inline-size: 100%;
+    min-inline-size: 0;
   }
 
   .imp-wb-slot {
@@ -56,45 +74,39 @@
     min-block-size: 0;
   }
 
-  #pane-feed,
-  #pane-tasks,
-  #flywheel,
-  #quota,
-  #agents,
-  #settings {
+  .imp-wb-page-pane,
+  .imp-wb-page-split > imp-pane[data-page-role='primary'] {
     background: var(--imp-surface-2);
   }
 
-  #pane-thread,
-  #pane-task-detail {
+  .imp-wb-page-split > imp-pane[data-page-role='detail'] {
     background: var(--imp-surface-1);
   }
 
-  .imp-wb-chat-split > imp-pane[data-thread-hidden='true'],
-  .imp-wb-tasks-split > imp-pane[data-task-hidden='true'] {
+  .imp-wb-page-split > imp-pane[data-page-role='detail'] > .imp-wb-slot > * {
+    background: var(--imp-surface-1);
+  }
+
+  .imp-wb-page-split > imp-pane[data-detail-hidden='true'] {
+    display: none;
+    content-visibility: hidden;
+  }
+
+  .imp-wb-page-split[data-detail-hidden='true'] > [data-part='separator'],
+  .imp-wb-page-split[data-detail-hidden='true'] > [data-part='peek-edge'] {
     display: none;
   }
 
-  .imp-wb-chat-split[data-thread-hidden='true'] > [data-part='separator'],
-  .imp-wb-chat-split[data-thread-hidden='true'] > [data-part='peek-edge'],
-  .imp-wb-tasks-split[data-task-hidden='true'] > [data-part='separator'] {
-    display: none;
-  }
-
-  .imp-wb-chat-split[data-mobile-thread='true'],
-  .imp-wb-tasks-split[data-mobile-task='true'] {
+  .imp-wb-page-split[data-mobile-detail='true'] {
     display: flex;
   }
 
-  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-feed,
-  .imp-wb-chat-split[data-mobile-thread='true'] > [data-part='separator'],
-  .imp-wb-tasks-split[data-mobile-task='true'] > #pane-tasks,
-  .imp-wb-tasks-split[data-mobile-task='true'] > [data-part='separator'] {
+  .imp-wb-page-split[data-mobile-detail='true'] > imp-pane[data-page-role='primary'],
+  .imp-wb-page-split[data-mobile-detail='true'] > [data-part='separator'] {
     display: none;
   }
 
-  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-thread,
-  .imp-wb-tasks-split[data-mobile-task='true'] > #pane-task-detail {
+  .imp-wb-page-split[data-mobile-detail='true'] > imp-pane[data-page-role='detail'] {
     flex: 1 1 auto;
     grid-column: 1 / -1;
     inline-size: 100%;
@@ -106,8 +118,16 @@
     pointer-events: auto;
   }
 
-  .imp-wb-chat-split[data-mobile-thread='true'] > #pane-thread > .imp-wb-slot > * {
+  .imp-wb-page-split[data-mobile-detail='true'] > imp-pane[data-page-role='detail'] > .imp-wb-slot > * {
     background: var(--imp-surface-2);
+  }
+
+  .imp-wb-frame-host {
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    border: 0;
   }
 
   @keyframes imp-wb-peek-enter {
@@ -160,28 +180,24 @@
     display: none;
   }
 
-  .imp-wb-chat-split[data-drawer-thread='true'],
-  .imp-wb-chat-split[data-floating='true'],
-  .imp-wb-tasks-split[data-drawer-task='true'] {
+  .imp-wb-page-split[data-drawer-detail='true'],
+  .imp-wb-page-split[data-floating='true'] {
     display: flex;
   }
 
-  .imp-wb-chat-split[data-drawer-thread='true'] > #pane-feed,
-  .imp-wb-chat-split[data-floating='true'] > #pane-feed,
-  .imp-wb-tasks-split[data-drawer-task='true'] > #pane-tasks {
+  .imp-wb-page-split[data-drawer-detail='true'] > imp-pane[data-page-role='primary'],
+  .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='primary'] {
     flex: 1 1 auto;
     inline-size: 100%;
     min-inline-size: 0;
   }
 
-  .imp-wb-chat-split[data-drawer-thread='true'] > [data-part='separator'],
-  .imp-wb-chat-split[data-floating='true'] > [data-part='separator'],
-  .imp-wb-tasks-split[data-drawer-task='true'] > [data-part='separator'] {
+  .imp-wb-page-split[data-drawer-detail='true'] > [data-part='separator'],
+  .imp-wb-page-split[data-floating='true'] > [data-part='separator'] {
     display: none;
   }
 
-  .imp-wb-chat-split > #pane-thread[data-wb-peeking='true'],
-  .imp-wb-tasks-split > #pane-task-detail[data-wb-peeking='true'] {
+  .imp-wb-page-split > imp-pane[data-page-role='detail'][data-wb-peeking='true'] {
     position: absolute;
     inset-block: 0;
     inset-inline-end: 0;
@@ -196,7 +212,7 @@
     animation: imp-wb-peek-enter var(--imp-duration-normal) var(--imp-ease-spring);
   }
 
-  .imp-wb-chat-split[data-floating='true'] > #pane-thread {
+  .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
     position: absolute;
     inset-block: var(--imp-space-3);
     inset-inline-end: var(--imp-space-3);
@@ -213,19 +229,19 @@
     animation: imp-wb-peek-enter var(--imp-duration-normal) var(--imp-ease-spring);
   }
 
-  .imp-wb-chat-split:dir(rtl) > #pane-thread[data-wb-peeking='true'],
-  .imp-wb-chat-split[data-floating='true']:dir(rtl) > #pane-thread {
+  .imp-wb-page-split:dir(rtl) > imp-pane[data-page-role='detail'][data-wb-peeking='true'],
+  .imp-wb-page-split[data-floating='true']:dir(rtl) > imp-pane[data-page-role='detail'] {
     animation-name: imp-wb-peek-enter-rtl;
   }
 
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-chat-split > #pane-thread,
-  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-chat-split[data-floating='true'] > #pane-thread {
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-page-split > imp-pane[data-page-role='detail'],
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
     animation: none;
   }
 
   @media (prefers-reduced-motion: reduce) {
-    :root:not([data-motion='full']) .imp-wb-chat-split > #pane-thread,
-    :root:not([data-motion='full']) .imp-wb-chat-split[data-floating='true'] > #pane-thread {
+    :root:not([data-motion='full']) .imp-wb-page-split > imp-pane[data-page-role='detail'],
+    :root:not([data-motion='full']) .imp-wb-page-split[data-floating='true'] > imp-pane[data-page-role='detail'] {
       animation: none;
     }
   }
@@ -240,118 +256,8 @@
   }
 
   /* <imp-split>'s separator (and peek/float pane frames) already draw the single divider. */
-  #pane-thread .imp-wb-slot > * {
+  .imp-wb-page-split > imp-pane[data-page-role='detail'] .imp-wb-slot > * {
     border-inline-start: 0;
-  }
-
-  .imp-wb-solo-scroll {
-    flex: 1 1 auto;
-    inline-size: 100%;
-    max-inline-size: 100%;
-    block-size: 100%;
-    min-inline-size: 0;
-    min-block-size: 0;
-    overflow-y: auto;
-    overflow-x: clip;
-    overscroll-behavior-y: contain;
-    -webkit-overflow-scrolling: touch;
-    touch-action: pan-y;
-  }
-
-  .imp-wb-solo-stream {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-2);
-    inline-size: 100%;
-    max-inline-size: var(--imp-measure);
-    margin-inline: auto;
-    padding: var(--imp-space-5) var(--imp-space-4) max(var(--imp-space-2), var(--imp-reserve-bottom, 0px));
-    min-inline-size: 0;
-  }
-
-  .imp-wb-solo-msg {
-    display: flex;
-    flex-direction: column;
-    gap: var(--imp-space-1);
-    padding: var(--imp-space-2) var(--imp-space-3);
-    border-radius: var(--imp-radius-md);
-    min-inline-size: 0;
-  }
-
-  .imp-wb-solo-msg:hover,
-  .imp-wb-solo-msg:focus-within {
-    background: var(--imp-state-hover);
-  }
-
-  .imp-wb-solo-msg[data-pending='true'] {
-    opacity: 0.72;
-  }
-
-  .imp-wb-solo-msg[data-failed='true'] {
-    background: var(--imp-danger-soft);
-    color: var(--imp-on-danger-soft);
-  }
-
-  .imp-wb-solo-msg-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-2);
-    font-size: var(--imp-fs-xs);
-    color: var(--imp-fg-muted);
-    font-variant-numeric: tabular-nums lining-nums;
-    min-inline-size: 0;
-  }
-
-  .imp-wb-solo-msg-author {
-    font-weight: var(--imp-fw-medium);
-    color: var(--imp-fg);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .imp-wb-solo-msg-body {
-    margin: 0;
-    min-inline-size: 0;
-    max-inline-size: min(100%, var(--imp-measure));
-    font-size: var(--imp-fs-base);
-    line-height: var(--imp-lh-prose);
-    color: var(--imp-fg);
-    overflow-wrap: anywhere;
-  }
-
-  .imp-wb-solo-thread {
-    display: flex;
-    flex-direction: column;
-    inline-size: 100%;
-    block-size: 100%;
-    min-block-size: 0;
-    min-inline-size: 0;
-    background: var(--imp-surface-1);
-    border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
-  }
-
-  .imp-wb-solo-thread-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--imp-space-2);
-    padding: var(--imp-space-2) var(--imp-space-3);
-    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
-    min-inline-size: 0;
-  }
-
-  .imp-wb-solo-thread-title {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    font-size: var(--imp-fs-xs);
-    font-weight: var(--imp-fw-medium);
-    color: var(--imp-fg-muted);
-    font-variant-numeric: tabular-nums lining-nums;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   /* Hold plugin-populated chrome clusters invisible until the atomic plugin registration batch
@@ -361,8 +267,16 @@
     visibility: hidden;
   }
 
-  /* Suppress slide-in entrance when a thread is already open on initial page load. */
-  #pane-thread[data-boot-thread='true'] > .imp-wb-slot > * {
+  /* Reveal declarative [[ui.pages]] nav once the active route plugin finishes so sibling
+   * tabs can be clicked for immediate P0 promotion before P2 idle finishes, while keeping
+   * plugin-populated topbar and omnibox action clusters held until plugins settle (0 CLS). */
+  imp-shell[data-widget='workbench.shell'][data-plugins-pending='true'][data-active-plugin-ready='true']
+    .imp-wb-nav {
+    visibility: visible;
+  }
+
+  /* Suppress slide-in entrance when a detail pane is already open on initial page load. */
+  imp-pane[data-boot-detail='true'] > .imp-wb-slot > * {
     animation: none;
   }
 
@@ -394,6 +308,7 @@
     overflow-x: clip;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
   }
 
   .imp-wb-approval[hidden] {
@@ -404,7 +319,7 @@
     inset-block-end: calc(var(--imp-space-3) + max(var(--imp-reserve-bottom, 0px), var(--imp-inset-bottom, 0px)));
   }
 
-  body:has(:is(dialog[open], imp-dialog[open], imp-confirm-gate[open], imp-sheet[open], imp-drawer[open][aria-modal='true'])) .imp-wb-approval {
+  .imp-wb-approval[data-modal-occluded='true'] {
     visibility: hidden;
     pointer-events: none;
   }
@@ -631,6 +546,7 @@
     overflow-x: clip;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
   }
 
   .imp-wb-approval-note {
@@ -728,5 +644,403 @@
     .imp-wb-approval-amend-input {
       font-size: max(1rem, var(--imp-fs-sm));
     }
+  }
+
+  /* Live sandboxed `ui_construct` surface (specs/blocks.md §§3.4, 4.2, 9.2 M1(c)).
+   * Hidden with zero chrome when no active construction sessions exist. */
+  @keyframes imp-wb-construct-shimmer {
+    from {
+      transform: translate3d(-100%, 0, 0);
+    }
+    to {
+      transform: translate3d(250%, 0, 0);
+    }
+  }
+
+  .imp-wb-views[data-construct-mode='split'] {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .imp-wb-views[data-construct-mode='split'] > [data-wb-view]:not([hidden]) {
+    flex: 1 1 0;
+    inline-size: auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+  }
+
+  .imp-wb-construct {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    flex: 0 0 clamp(22rem, 38%, 36rem);
+    max-inline-size: 50%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    border-inline-start: var(--imp-border-width) solid var(--imp-border);
+    background: var(--imp-surface-1);
+    color: var(--imp-fg);
+    overflow: clip;
+    z-index: var(--imp-z-raised);
+    transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+  }
+
+  .imp-wb-construct[data-target='tab'] {
+    position: absolute;
+    inset: 0;
+    flex: none;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    block-size: 100%;
+    border-inline-start: 0;
+    border-block-start: 0;
+    background: var(--imp-surface-2);
+  }
+
+  .imp-wb-construct[hidden],
+  .imp-wb-construct-progress[hidden],
+  .imp-wb-construct-tabs[hidden],
+  .imp-wb-construct-taint[hidden],
+  .imp-wb-construct-notice[hidden],
+  .imp-wb-construct-panel[hidden],
+  .imp-wb-construct-error[hidden] {
+    display: none;
+  }
+
+  .imp-wb-construct-progress {
+    position: relative;
+    flex: 0 0 auto;
+    inline-size: 100%;
+    block-size: var(--imp-space-0h, 2px);
+    background: var(--imp-accent-soft);
+    overflow: clip;
+  }
+
+  .imp-wb-construct-progress::after {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    inline-size: 40%;
+    background: var(--imp-accent);
+    animation: imp-wb-construct-shimmer 1.4s var(--imp-ease-standard) infinite;
+  }
+
+  .imp-wb-construct:is([data-stage='live'], [data-stage='error']) .imp-wb-construct-progress,
+  .imp-wb-construct:is([data-stage='live'], [data-stage='error']) .imp-wb-construct-progress::after,
+  .imp-wb-construct[data-stage='error'] imp-skeleton,
+  .imp-wb-construct[data-stage='error'] imp-skeleton [data-part='bone']::after {
+    animation: none;
+    display: none;
+  }
+
+  .imp-wb-construct-tabs {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--imp-space-1);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-3);
+    min-inline-size: 0;
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    background: var(--imp-surface-1);
+    overflow-x: auto;
+    overflow-y: clip;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .imp-wb-construct-tab {
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    max-inline-size: 14rem;
+    min-block-size: var(--imp-control-sm);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-3);
+    border: var(--imp-border-width) solid transparent;
+    border-radius: var(--imp-radius-sm);
+    background: transparent;
+    color: var(--imp-fg-muted);
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
+    text-align: start;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+  }
+
+  .imp-wb-construct-tab:hover {
+    background: var(--imp-state-hover);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-construct-tab[aria-selected='true'] {
+    border-color: var(--imp-border);
+    background: var(--imp-surface-2);
+    color: var(--imp-fg);
+    font-weight: var(--imp-fw-semibold);
+  }
+
+  .imp-wb-construct-head {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    padding-block: var(--imp-space-2);
+    padding-inline: var(--imp-space-3);
+    min-inline-size: 0;
+    border-block-end: var(--imp-border-width) solid var(--imp-border);
+    background: var(--imp-surface-1);
+  }
+
+  .imp-wb-construct-title-group {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    gap: var(--imp-space-0h, 2px);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-construct-title-row {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-construct-title {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-heading);
+    color: var(--imp-fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .imp-wb-construct-badge,
+  .imp-wb-construct-taint {
+    flex: 0 0 auto;
+  }
+
+  .imp-wb-construct-status {
+    margin: 0;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-construct[data-stage='error'] .imp-wb-construct-status {
+    color: var(--imp-danger);
+  }
+
+  .imp-wb-construct-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--imp-space-1);
+  }
+
+  .imp-wb-construct-mode,
+  .imp-wb-construct-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-inline-size: var(--imp-control-md);
+    min-block-size: var(--imp-control-md);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-sm);
+    background: transparent;
+    color: var(--imp-fg-muted);
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
+    cursor: pointer;
+    transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+  }
+
+  .imp-wb-construct-close {
+    border-color: transparent;
+    padding-inline: var(--imp-space-1);
+  }
+
+  .imp-wb-construct-mode:hover,
+  .imp-wb-construct-close:hover {
+    background: var(--imp-state-hover);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-construct-mode:active,
+  .imp-wb-construct-close:active {
+    background: var(--imp-state-press);
+  }
+
+  .imp-wb-construct :is(.imp-wb-construct-tab, .imp-wb-construct-mode, .imp-wb-construct-close):focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .imp-wb-construct-notice {
+    flex: 0 0 auto;
+    margin: 0;
+    padding-block: var(--imp-space-2);
+    padding-inline: var(--imp-space-3);
+    border-block-end: var(--imp-border-width) solid var(--imp-border);
+    background: var(--imp-warn-soft);
+    color: var(--imp-fg);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-construct-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    box-sizing: border-box;
+    inline-size: 100%;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding-block-start: var(--imp-space-3);
+    padding-block-end: calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    padding-inline: var(--imp-space-3);
+    overflow-y: auto;
+    overflow-x: clip;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+  }
+
+  .imp-wb-construct-panel,
+  .imp-wb-construct-error,
+  .imp-wb-construct-mount,
+  .imp-wb-construct-doc {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    inline-size: 100%;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    box-sizing: border-box;
+  }
+
+  .imp-wb-construct-doc > *,
+  .imp-wb-construct-doc :is(imp-stack, imp-grid, imp-section, imp-list, imp-row, imp-kpi, imp-callout, imp-toolbar, imp-table, imp-state-card, imp-markdown) {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    box-sizing: border-box;
+  }
+
+  .imp-wb-construct-doc imp-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .imp-wb-construct-doc imp-button[data-wb-offline-disabled='true'] {
+    opacity: 0.55;
+  }
+
+  .imp-wb-construct-callout-text {
+    margin: 0;
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-prose);
+    color: var(--imp-fg-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-construct-empty {
+    padding-block: var(--imp-space-3);
+    padding-inline: var(--imp-space-2);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    color: var(--imp-fg-muted);
+    text-align: center;
+  }
+
+  @media (max-width: 899px) {
+    .imp-wb-views[data-construct-mode='split'] {
+      flex-direction: column;
+    }
+
+    .imp-wb-views[data-construct-mode='split'] > [data-wb-view]:not([hidden]) {
+      flex: 1 1 42%;
+      inline-size: 100%;
+      block-size: auto;
+      min-block-size: 0;
+    }
+
+    .imp-wb-construct:not([data-target='tab']) {
+      flex: 1 1 58%;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      block-size: auto;
+      min-block-size: 0;
+      border-inline-start: 0;
+      border-block-start: var(--imp-border-width) solid var(--imp-border);
+    }
+  }
+
+  @media (max-width: 767px) {
+    .imp-wb-construct-doc imp-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .imp-wb-construct-tab,
+    .imp-wb-construct-mode,
+    .imp-wb-construct-close,
+    .imp-wb-construct-doc imp-button {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+  }
+
+  @media (any-pointer: coarse) {
+    .imp-wb-construct-tab,
+    .imp-wb-construct-mode,
+    .imp-wb-construct-close,
+    .imp-wb-construct-doc imp-button {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .imp-wb-construct,
+    .imp-wb-construct-tab,
+    .imp-wb-construct-mode,
+    .imp-wb-construct-close {
+      transition-duration: 0s;
+    }
+
+    .imp-wb-construct-progress::after {
+      animation: none;
+      transform: none;
+      inline-size: 100%;
+    }
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) :is(.imp-wb-construct, .imp-wb-construct-tab, .imp-wb-construct-mode, .imp-wb-construct-close) {
+    transition-duration: 0s;
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-construct-progress::after {
+    animation: none;
+    transform: none;
+    inline-size: 100%;
   }
 }

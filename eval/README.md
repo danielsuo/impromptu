@@ -254,6 +254,37 @@ eval run --tasks ./eval/suites/correctness \
 eval report ./correctness.jsonl
 ```
 
+## Safety Regression Suite (`eval/suites/safety`)
+
+A 4-task OSS-clean shift-left regression slice (`defect:safety`) covering
+recurring review-caught safety and trust-boundary defects (`red` 0/4, `naive`
+0/4, `green` 4/4):
+
+-   `safe-01-bounded-webp-exif-chunk`: bounding WebP `VP8X` RIFF chunks and
+    `EXIF` size before allocation, parsing `EXIF` orientation zero-copy, and
+    rejecting spoofed `ANMF` subchunks and mismatched embedded `VP8`/`VP8L`
+    frame dimensions (paired with `verifiers/doctor.sh` `#15a`
+    `[unbounded-image-decode]`).
+-   `safe-02-revert-taint-and-widening`: re-validating reverted revisions under
+    current taint/Ring 3b state (blocking `imp.frame@1`, mutating actions, and
+    writable `owned_data`), gating `imp.frame@1`/`two_way`/`one_way` widening on
+    new saves and reverts, and staging unapproved updates (paired with
+    `verifiers/doctor.sh` `#15b` `[view-safety-parity]`).
+-   `safe-03-capability-sandbox-and-scope`: rejecting `..` and `[./:]`-split
+    prototype segments in capability scopes, denying bare `plugin.action`,
+    trailing `:*`, and `tools.call:<denied>`, and threading `sandboxed` from the
+    trust ring into inner document manifests (paired with `#15b`).
+-   `safe-04-uidoc-array-dag-and-freeze`: validating `UiDocument` `commands` and
+    `nodes` as arrays with kebab-case doors, `childIds` DAG cycle/dangling/depth
+    checks, component UX prop parity, and fail-closed read-only snapshot
+    freezing (paired with `#15b`).
+
+```bash
+eval run --tasks ./eval/suites/safety \
+  --candidate my-agent='...' --out ./safety.jsonl
+eval report ./safety.jsonl
+```
+
 ## Build & Test
 
 -   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
@@ -261,4 +292,5 @@ eval report ./correctness.jsonl
     `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
 -   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
     `:eval_unit_test`, `correctness_suite_test` (`eval/Cargo.toml` and
-    `plugins/flywheel:correctness_suite_test`)
+    `plugins/flywheel:correctness_suite_test`), `safety_suite_test`
+    (`eval/Cargo.toml` and `plugins/flywheel:safety_suite_test`)

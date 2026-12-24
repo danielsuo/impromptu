@@ -22,6 +22,16 @@
     border-color: var(--imp-accent);
   }
 
+  .imp-wb-omnibox[data-composer-mode='commands'] :is(.imp-wb-attach-btn, .imp-omnibox-send) {
+    display: none;
+  }
+
+  /* Reserve the base button block-size floor so empty command-mode actions
+     do not shift the omnibox bar when composer or mic plugins mount. */
+  .imp-wb-omnibox .imp-omnibox-actions {
+    min-block-size: var(--imp-control-md);
+  }
+
   .imp-wb-omnibox-meta {
     display: flex;
     align-items: center;
@@ -442,14 +452,9 @@
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
     transition-property: opacity, transform;
-    transition-duration: var(--imp-duration-normal);
-    transition-delay: calc(var(--imp-tile-idx, 0) * 18ms * var(--imp-motion-scale, 1));
+    transition-duration: var(--imp-duration-fast);
+    transition-delay: 0ms;
     transition-timing-function: var(--imp-ease-standard);
-
-    @starting-style {
-      opacity: 0;
-      transform: translate3d(0, 6px, 0) scale(0.94);
-    }
   }
 
   .imp-wb-attach-tile:active:not(:disabled) {
@@ -968,6 +973,10 @@
   }
 
   @media (any-pointer: coarse) {
+    .imp-wb-omnibox .imp-omnibox-actions {
+      min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+    }
+
     .imp-wb-attach-btn,
     .imp-wb-attach-icon-btn {
       min-inline-size: var(--imp-touch-min);

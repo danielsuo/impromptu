@@ -16,12 +16,14 @@
     A10000000000000000000007 /* DiscoveryAndAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007 /* DiscoveryAndAuth.swift */; };
     A10000000000000000000008 /* PairingCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000008 /* PairingCoordinator.swift */; };
     A10000000000000000000009 /* ZoneAAssetResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000009 /* ZoneAAssetResolver.swift */; };
+    A10000000000000000000010 /* UIBundleManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000010 /* UIBundleManager.swift */; };
     A10000000000000000000011 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* AppDelegate.swift */; };
     A10000000000000000000012 /* ZoneAWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* ZoneAWebView.swift */; };
     A10000000000000000000013 /* InstanceViewManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* InstanceViewManager.swift */; };
     A10000000000000000000014 /* QRScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000014 /* QRScannerViewController.swift */; };
     A10000000000000000000015 /* SSOAuthController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000015 /* SSOAuthController.swift */; };
     A10000000000000000000016 /* RootViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000016 /* RootViewController.swift */; };
+    A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000017 /* EmbeddedDemoServer.swift */; };
     A10000000000000000000021 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* Assets.xcassets */; };
     A10000000000000000000022 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000022 /* PrivacyInfo.xcprivacy */; };
     A10000000000000000000031 /* libImpromptuIOSCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000091 /* libImpromptuIOSCore.a */; };
@@ -47,12 +49,14 @@
     B10000000000000000000007 /* DiscoveryAndAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryAndAuth.swift; sourceTree = "<group>"; };
     B10000000000000000000008 /* PairingCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingCoordinator.swift; sourceTree = "<group>"; };
     B10000000000000000000009 /* ZoneAAssetResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneAAssetResolver.swift; sourceTree = "<group>"; };
+    B10000000000000000000010 /* UIBundleManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIBundleManager.swift; sourceTree = "<group>"; };
     B10000000000000000000011 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
     B10000000000000000000012 /* ZoneAWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneAWebView.swift; sourceTree = "<group>"; };
     B10000000000000000000013 /* InstanceViewManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstanceViewManager.swift; sourceTree = "<group>"; };
     B10000000000000000000014 /* QRScannerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerViewController.swift; sourceTree = "<group>"; };
     B10000000000000000000015 /* SSOAuthController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSOAuthController.swift; sourceTree = "<group>"; };
     B10000000000000000000016 /* RootViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootViewController.swift; sourceTree = "<group>"; };
+    B10000000000000000000017 /* EmbeddedDemoServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedDemoServer.swift; sourceTree = "<group>"; };
     B10000000000000000000021 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
     B10000000000000000000022 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
     B10000000000000000000023 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -105,6 +109,7 @@
         B10000000000000000000014 /* QRScannerViewController.swift */,
         B10000000000000000000015 /* SSOAuthController.swift */,
         B10000000000000000000016 /* RootViewController.swift */,
+        B10000000000000000000017 /* EmbeddedDemoServer.swift */,
         B10000000000000000000021 /* Assets.xcassets */,
       );
       path = App;
@@ -122,6 +127,7 @@
         B10000000000000000000007 /* DiscoveryAndAuth.swift */,
         B10000000000000000000008 /* PairingCoordinator.swift */,
         B10000000000000000000009 /* ZoneAAssetResolver.swift */,
+        B10000000000000000000010 /* UIBundleManager.swift */,
       );
       name = ImpromptuIOSCore;
       path = Sources/ImpromptuIOSCore;
@@ -167,6 +173,7 @@
       isa = PBXNativeTarget;
       buildConfigurationList = F20000000000000000000003 /* Build configuration list for PBXNativeTarget "Impromptu" */;
       buildPhases = (
+        D50000000000000000000002 /* Build Embedded Rust Runtime */,
         D30000000000000000000002 /* Sources */,
         D10000000000000000000002 /* Frameworks */,
         D40000000000000000000001 /* Resources */,
@@ -251,6 +258,25 @@
       shellPath = /bin/bash;
       shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/sync_web_phase.sh\"\n";
     };
+    D50000000000000000000002 /* Build Embedded Rust Runtime */ = {
+      isa = PBXShellScriptBuildPhase;
+      alwaysOutOfDate = 1;
+      buildActionMask = 2147483647;
+      files = (
+      );
+      inputFileListPaths = (
+      );
+      inputPaths = (
+      );
+      name = "Build Embedded Rust Runtime";
+      outputFileListPaths = (
+      );
+      outputPaths = (
+      );
+      runOnlyForDeploymentPostprocessing = 0;
+      shellPath = /bin/bash;
+      shellScript = "set -euo pipefail\nbash \"${SRCROOT}/scripts/build_rust_phase.sh\"\n";
+    };
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -267,6 +293,7 @@
         A10000000000000000000007 /* DiscoveryAndAuth.swift in Sources */,
         A10000000000000000000008 /* PairingCoordinator.swift in Sources */,
         A10000000000000000000009 /* ZoneAAssetResolver.swift in Sources */,
+        A10000000000000000000010 /* UIBundleManager.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -280,6 +307,7 @@
         A10000000000000000000014 /* QRScannerViewController.swift */,
         A10000000000000000000015 /* SSOAuthController.swift in Sources */,
         A10000000000000000000016 /* RootViewController.swift in Sources */,
+        A10000000000000000000017 /* EmbeddedDemoServer.swift in Sources */,
       );
       runOnlyForDeploymentPostprocessing = 0;
     };
@@ -400,10 +428,23 @@
           "$(inherited)",
           "@executable_path/Frameworks",
         );
+        LIBRARY_SEARCH_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        OTHER_LDFLAGS = (
+          "$(inherited)",
+          "-limpromptu_mobile",
+          "-framework",
+          Security,
+          "-framework",
+          CoreFoundation,
+        );
         PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER)";
         PRODUCT_MODULE_NAME = Impromptu;
         PRODUCT_NAME = Impromptu;
         SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_OBJC_BRIDGING_HEADER = "../rust/include/impromptu_mobile.h";
         SWIFT_VERSION = 5.0;
       };
       name = Debug;
@@ -420,10 +461,23 @@
           "$(inherited)",
           "@executable_path/Frameworks",
         );
+        LIBRARY_SEARCH_PATHS = (
+          "$(inherited)",
+          "$(BUILT_PRODUCTS_DIR)",
+        );
+        OTHER_LDFLAGS = (
+          "$(inherited)",
+          "-limpromptu_mobile",
+          "-framework",
+          Security,
+          "-framework",
+          CoreFoundation,
+        );
         PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER)";
         PRODUCT_MODULE_NAME = Impromptu;
         PRODUCT_NAME = Impromptu;
         SWIFT_EMIT_LOC_STRINGS = NO;
+        SWIFT_OBJC_BRIDGING_HEADER = "../rust/include/impromptu_mobile.h";
         SWIFT_VERSION = 5.0;
       };
       name = Release;

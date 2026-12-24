@@ -1,4 +1,4 @@
-// Deterministic unit tests for ui/core/platform.ts (web defaults & imp-host-v1 bridge)
+// Deterministic unit tests for ui/core/host/platform.ts (web defaults & imp-host-v1 bridge)
 // and ui/shell/shell_boot.ts native failure reporting (specs/mobile-native.md §4.4).
 
 import assert from 'node:assert/strict';
@@ -9,8 +9,8 @@ import {
   type SharedPayload,
   createPlatformAdapter,
   validateExternalUrl,
-} from '../core/dist/platform.js';
-import { createImpClient } from '../core/dist/client.js';
+} from '../core/host/dist/platform.js';
+import { createImpClient } from '../core/host/dist/client.js';
 import { reportNativeShellFailed } from '../dist/shell_boot.js';
 
 function makeFakeHost(caps: readonly string[] = [
@@ -38,6 +38,7 @@ function makeFakeHost(caps: readonly string[] = [
     pause: new Set<() => void>(),
     network: new Set<(x: unknown) => void>(),
     deepLink: new Set<(x: unknown) => void>(),
+    memoryWarning: new Set<(x?: unknown) => void>(),
     insets: new Set<(x: unknown) => void>(),
     share: new Set<(x: unknown) => void>(),
   };
@@ -85,6 +86,7 @@ function makeFakeHost(caps: readonly string[] = [
       onPause: (fn: () => void) => sub(listeners.pause, fn),
       onNetworkChange: (fn: (x: unknown) => void) => sub(listeners.network, fn),
       onDeepLink: (fn: (x: unknown) => void) => sub(listeners.deepLink, fn, true),
+      onMemoryWarning: (fn: () => void) => sub(listeners.memoryWarning, fn),
     },
     insets: {
       get: () => currentInsets,
@@ -121,7 +123,7 @@ function makeFakeHost(caps: readonly string[] = [
   };
 }
 
-describe('PlatformAdapter (ui/core/platform.ts)', () => {
+describe('PlatformAdapter (ui/core/host/platform.ts)', () => {
   it('validates outbound external URLs strictly (http/https, no credentials, no control bytes)', () => {
     assert.equal(validateExternalUrl('https://example.org/a?b=1'), 'https://example.org/a?b=1');
     assert.equal(validateExternalUrl('http://127.0.0.1:7700/'), 'http://127.0.0.1:7700/');
@@ -213,6 +215,8 @@ describe('PlatformAdapter (ui/core/platform.ts)', () => {
     const u2 = p.lifecycle.onResume((i) => resumes.push(i.hiddenMs));
     const u3 = p.lifecycle.onNetworkChange((o) => nets.push(o));
     const u4 = p.insets.onChange((i) => ins.push(i));
+    let webMemWarnings = 0;
+    const u5 = p.lifecycle.onMemoryWarning(() => { webMemWarnings += 1; });
     vis = 'hidden';
     docTarget.dispatchEvent(new Event('visibilitychange'));
     clock = 4_500;
@@ -226,7 +230,8 @@ describe('PlatformAdapter (ui/core/platform.ts)', () => {
     assert.deepEqual(resumes, [3_500]);
     assert.deepEqual(nets, [false, true]);
     assert.deepEqual(ins, [{ top: 12, right: 0, bottom: 0, left: 0, keyboard: 280 }]);
-    u1(); u2(); u3(); u4();
+    assert.equal(webMemWarnings, 0);
+    u1(); u2(); u3(); u4(); u5();
 
     // Subframe ignores window.ImpHost even if present.
     const { host } = makeFakeHost();
@@ -332,10 +337,24 @@ describe('PlatformAdapter (ui/core/platform.ts)', () => {
     await p.offline.clearShellCache();
     assert.equal(fake.calls.some((c) => c.op === 'offline.clearShellCache'), true);
 
-    // Buffered deep links, incoming share sanitization, haptics, insets, switcher.
+    // Buffered deep links, memory warnings, incoming share sanitization, haptics, insets, switcher.
     const routes: DeepLinkRoute[] = [];
     p.lifecycle.onDeepLink((r) => routes.push(r));
     assert.deepEqual(routes, [{ view: 'chat', channel: 'imp::flywheel', thread: 'msg-1' }]);
+    const memArgs: number[] = [];
+    const unsubMem = p.lifecycle.onMemoryWarning((...args: unknown[]) => { memArgs.push(args.length); });
+    for (const fn of fake.listeners.memoryWarning) fn('ignored');
+    unsubMem();
+    for (const fn of fake.listeners.memoryWarning) fn();
+    assert.deepEqual(memArgs, [0]);
+    const olderHost = createPlatformAdapter({
+      host: { ...fake.host, lifecycle: {}, push: { getStatus: async () => 123 } },
+      navigator: nav,
+    });
+    olderHost.lifecycle.onMemoryWarning(() => {})();
+    assert.equal(await olderHost.push.getStatus(), 'unsupported');
+    await assert.rejects(() => p.offline.reportShellState({ status: 42 } as unknown as { status: 'ready' }));
+    await assert.rejects(() => p.offline.reportShellState({ status: 'failed', reason: 42 } as unknown as { status: 'failed' }));
     const shares: SharedPayload[] = [];
     p.share.onIncoming((s) => shares.push(s));
     for (const fn of fake.listeners.share) {

@@ -17,259 +17,304 @@ type QSpec = {
   readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[];
   readonly table?: string; readonly filters?: readonly QFilter[]; readonly orderBy?: unknown; readonly limit?: number;
 };
+export interface StateIndex {
+  readonly map: Map<EntityKey, Entity>;
+  readonly byTag: Map<string, Set<NodeRecord>>;
+  readonly byTable: Map<string, Set<TableRowRecord>>;
+  put(k: EntityKey, v?: Entity): void;
+  clear(): void;
+}
 
 let lMs = 0, lSq = 0;
-const U = undefined, N = null, O = Object, K = O.keys, H = O.hasOwn, A = Array.isArray, SC = structuredClone, mx = Math.max,
+const U = undefined, N = null, K = Object.keys, H = Object.hasOwn, A = Array.isArray,
   RK: Record<PendingStatus, number> = { acked: 0, queued: 1, inflight: 2, failed: 3, unknown: 4, conflict: 5 },
   CM: Record<string, number> = { lt: 1, eq: 2, lte: 3, gt: 4, ne: 5, gte: 6 },
-  BU = 'blob.upload',
-  isS = (v: unknown): v is string => typeof v === 'string',
-  isO = (v: unknown): v is Record<string, JsonValue> => !!v && typeof v === 'object' && !A(v),
-  fOf = (v?: Entity) => ((v as NodeRecord)?.body ?? (v as TableRowRecord)?.fields) as JsonObject | undefined,
-  kOf = (p: OpBag): EntityKey | undefined => p.table != N ? `row:${p.table}:${JSON.stringify(p.pk)}` : p.id ? `node:${p.id}` : U,
-  sOf = (k?: string) => k?.[0] === 'n' ? '*' : k?.[0] === 'r' ? k.slice(4, k.indexOf(':', 4)) : '',
-  oOf = (op: object): [string, OpBag, EntityKey | undefined, JsonObject | undefined] => {
-    let t = K(op)[0]!, p = (op as Record<string, OpBag>)[t]!;
-    return [t, p, kOf(p), (p.patch ?? p.fields) as JsonObject | undefined];
+  TC = new Map<string, string>(),
+  isS = (e: unknown): e is string => typeof e === 'string',
+  isO = (e: unknown): e is Record<string, JsonValue> => !!e && typeof e === 'object' && !A(e),
+  clV = (e: JsonValue): JsonValue => e && typeof e === 'object' ? A(e) ? e.map(clV) : clO(e as JsonObject) : e,
+  clO = (r: JsonObject): JsonObject => { let e: Record<string, JsonValue> = { ...r }; for (let n in e) { let t = e[n]!; if (t && typeof t === 'object') { if (n === '__proto__') return structuredClone(r); e[n] = clV(t); } } return e; },
+  fOf = (e?: Entity) => ((e as NodeRecord)?.body ?? (e as TableRowRecord)?.fields) as JsonObject | undefined,
+  kOf = (e: OpBag): EntityKey | undefined => e.table != N ? `row:${e.table}:${JSON.stringify(e.pk)}` : e.id ? `node:${e.id}` : U,
+  sOf = (e?: string) => e?.[0] === 'n' ? '*' : e?.[0] === 'r' ? e.slice(4, e.indexOf(':', 4)) : '',
+  oOf = (n: object): [string, OpBag, EntityKey | undefined, JsonObject | undefined] => {
+    let t = K(n)[0]!, e = (n as Record<string, OpBag>)[t]!;
+    return [t, e, kOf(e), (e.patch ?? e.fields) as JsonObject | undefined];
   },
-  eq = (a: unknown, b: unknown): boolean => {
-    if (O.is(a, b)) return !0;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || A(a) !== A(b)) return !1;
-    let ka = K(a);
-    return ka.length === K(b).length && ka.every((k) => H(b, k) && eq((a as JsonObject)[k], (b as JsonObject)[k]));
+  eq = (t: unknown, e: unknown): boolean => {
+    if (Object.is(t, e)) return !0;
+    if (!t || !e || typeof t !== 'object' || typeof e !== 'object') return !1;
+    if (A(t) || A(e)) return A(t) && A(e) && t.length === e.length && t.every((t, n) => eq(t, e[n]));
+    let n = K(t);
+    return n.length === K(e).length && n.every((n) => H(e, n) && eq((t as JsonObject)[n], (e as JsonObject)[n]));
   },
-  mkPut = (p: OpBag, d: unknown, tags?: readonly string[]): CommitOp => p.table != N
-    ? { TablePut: { table: p.table, pk: p.pk!, values: d as Record<string, SqlScalar> } }
-    : { PutNode: { id: p.id!, ...(tags?.length && { tags }), body: d as JsonObject } },
-  vPre = (p: OpBag, expected: number): Precondition => p.table != N
-    ? { TableVersion: { table: p.table, pk: p.pk!, expected } }
-    : { NodeVersion: { id: p.id!, expected } },
-  pick = (s: JsonObject | undefined, m: JsonObject, out: Record<string, JsonValue> = {}): Record<string, JsonValue> => {
-    if (s) for (let k of K(m)) if (H(s, k)) out[k] = s[k]!;
-    return out;
+  mkPut = (e: OpBag, t: unknown, n?: readonly string[]): CommitOp => e.table != N
+    ? { TablePut: { table: e.table, pk: e.pk!, values: t as Record<string, SqlScalar> } }
+    : { PutNode: { id: e.id!, ...(n?.length && { tags: n }), body: t as JsonObject } },
+  vPre = (e: OpBag, expected: number): Precondition => e.table != N
+    ? { TableVersion: { table: e.table, pk: e.pk!, expected } }
+    : { NodeVersion: { id: e.id!, expected } },
+  pick = (t: JsonObject | undefined, r: JsonObject, n: Record<string, JsonValue> = {}): Record<string, JsonValue> => {
+    if (t) for (let e of K(r)) if (H(t, e)) n[e] = t[e]!;
+    return n;
   },
   // RFC 7396 JSON Merge Patch; `cp` retains null tombstones and refuses scalar->object folds.
-  mp = (t: JsonValue, p: JsonValue, cp?: boolean): JsonValue | undefined => {
-    if (!isO(p)) return p;
-    let out: Record<string, JsonValue> = isO(t) ? { ...t } : {};
-    for (let k of K(p)) {
-      let v = p[k]!;
-      if (!cp && v === N) delete out[k];
-      else if (!isO(v)) out[k] = v;
-      else if (cp && !isO(out[k])) { if (H(out, k)) return; out[k] = v; }
-      else { let m = mp(out[k]!, v, cp); if (!m) return; out[k] = m; }
+  mp = (e: JsonValue, r: JsonValue, s?: boolean): JsonValue | undefined => {
+    if (!isO(r)) return r;
+    let t: Record<string, JsonValue> = isO(e) ? { ...e } : {};
+    for (let e of K(r)) {
+      let n = r[e]!;
+      if (!s && n === N) delete t[e];
+      else if (!isO(n)) t[e] = n;
+      else if (s && !isO(t[e])) { if (H(t, e)) return; t[e] = n; }
+      else { let r = mp(t[e]!, n, s); if (!r) return; t[e] = r; }
     }
-    return out;
+    return t;
   },
-  tOrd = (v: SqlScalar) => v === N ? 0 : ' bns'.indexOf((typeof v)[0]!),
-  cmp = (a: SqlScalar, b: SqlScalar) => tOrd(a) - tOrd(b) || +(a! > b!) - +(a! < b!),
-  normalizeTags = (tags: readonly string[]): string[] => {
-    let out = new Set<string>();
-    for (let r of tags) {
-      let s = r.toLowerCase().replace(/-?\s+-?/g, '-').replace(/^-+|-+$/g, '');
-      if (s.length <= 128 && !s.includes('://') && /^[\w./-]+(::?[\w./-]+)*$/.test(s)) out.add(s);
+  tOrd = (e: SqlScalar) => e === N ? 0 : ' bns'.indexOf((typeof e)[0]!),
+  cmp = (e: SqlScalar, t: SqlScalar) => tOrd(e) - tOrd(t) || +(e! > t!) - +(e! < t!),
+  normalizeTags = (e: readonly string[]): string[] => {
+    let t: string[] = [], r = '', s = 0;
+    for (let n of e) {
+      let e = TC.get(n);
+      if (e === U) {
+        let t = n.toLowerCase().replace(/-?\s+-?/g, '-').replace(/^-+|-+$/g, '');
+        e = t.length <= 128 && !t.includes('://') && /^[\w./-]+(::?[\w./-]+)*$/.test(t) ? t : '';
+        if (TC.size < 4096) TC.set(n, e);
+      }
+      if (e) { if (e <= r) s = 1; t.push(r = e); }
     }
-    return [...out].sort();
+    return s ? [...new Set(t)].sort() : t;
   },
-  step = (cur: Entity | undefined, tg: string, p: OpBag, updated_at: number, version = cur?.version ?? 0): Entity | undefined => {
-    if (/delete/i.test(tg)) return;
-    let tags = p.tags && normalizeTags(p.tags), n = cur as NodeRecord | undefined, row = p.values ?? p.fields;
-    return p.body ? { id: p.id!, tags: tags ?? n?.tags ?? [], owner: n?.owner ?? '', body: p.body, version, updated_at }
-      : row ? (p.values || cur) && { table: p.table!, pk: p.pk as string | number, fields: { ...(p.fields && fOf(cur)), ...row } as Record<string, SqlScalar>, version }
-      : p.patch ? n && { ...n, body: mp(n.body, p.patch) as JsonObject, version, updated_at }
-      : n && tags ? { ...n, tags: tg === 'set_tags' ? tags : tg === 'AddTags' ? normalizeTags([...n.tags, ...tags]) : n.tags.filter((t) => !tags.includes(t)), version, updated_at } : U;
+  step = (r: Entity | undefined, s: string, e: OpBag, updated_at: number, version = r?.version ?? 0): Entity | undefined => {
+    if (/delete/i.test(s)) return;
+    let n = e.tags && normalizeTags(e.tags), t = r as NodeRecord | undefined, a = e.values ?? e.fields;
+    return e.body ? { id: e.id!, tags: n ?? t?.tags ?? [], owner: t?.owner ?? '', body: e.body, version, updated_at }
+      : a ? (e.values || r) && { table: e.table!, pk: e.pk as string | number, fields: { ...(e.fields && fOf(r)), ...a } as Record<string, SqlScalar>, version }
+      : e.patch ? t && { ...t, body: mp(t.body, e.patch) as JsonObject, version, updated_at }
+      : t && n ? { ...t, tags: s === 'set_tags' ? n : s === 'AddTags' ? normalizeTags([...t.tags, ...n]) : t.tags.filter((e) => !n.includes(e)), version, updated_at } : U;
   },
-  stepAt = (c: Entity | undefined, tg: string, p: OpBag, at: number) => step(c, tg, p, mx((c as NodeRecord)?.updated_at ?? 0, at)),
-  pad = (n: number, w: number) => n.toString(16).padStart(w, '0'),
-  mintUuidV7 = (ms = Date.now()): string => {
-    let t = mx(0, Math.trunc(ms)), r = crypto.randomUUID();
-    if (t > lMs) { lMs = t; lSq = parseInt(r.slice(15, 18), 16); }
+  stepAt = (e: Entity | undefined, t: string, n: OpBag, r: number) => step(e, t, n, Math.max((e as NodeRecord)?.updated_at ?? 0, r)),
+  mintUuidV7 = (r = Date.now()): string => {
+    let e = Math.max(0, Math.trunc(r)), t = crypto.randomUUID();
+    if (e > lMs) { lMs = e; lSq = parseInt(t.slice(15, 18), 16); }
     else if (!(lSq = (lSq + 1) & 0xfff)) lMs++;
-    let h = pad(lMs, 12);
-    return `${h.slice(0, 8)}-${h.slice(8)}-7${pad(lSq, 3)}${r.slice(18)}`;
+    let n = lMs.toString(16).padStart(12, '0');
+    return `${n.slice(0, 8)}-${n.slice(8)}-7${lSq.toString(16).padStart(3, '0')}${t.slice(18)}`;
   },
-  sqlLike = (t: string, p: string): boolean => {
-    let i = 0, j = 0, s = -1, m = 0;
-    while (i < t.length) {
-      if (p[j] === '%') { s = j++; m = i; }
-      else if (p[j] === '\\' ? t[i] === p[++j] : p[j] === '_' || t[i] === p[j]) { i++; j++; }
-      else if (s < 0) return !1;
-      else { j = s + 1; i = ++m; }
+  sqlLike = (s: string, t: string): boolean => {
+    let n = 0, e = 0, r = -1, a = 0;
+    while (n < s.length) {
+      if (t[e] === '%') { r = e++; a = n; }
+      else if (t[e] === '\\' ? s[n] === t[++e] : t[e] === '_' || s[n] === t[e]) { n++; e++; }
+      else if (r < 0) return !1;
+      else { e = r + 1; n = ++a; }
     }
-    while (p[j] === '%') j++;
-    return j === p.length;
+    while (t[e] === '%') e++;
+    return e === t.length;
   },
-  tOk = (s: QSpec, ts: readonly string[]) =>
-    (!s.tags || s.tags.every((t) => ts.includes(t))) && (!s.anyTags?.length || s.anyTags.some((t) => ts.includes(t))) && !s.excludeTags?.some((t) => ts.includes(t)),
+  tOk = (e: QSpec, t: readonly string[]) =>
+    (!e.tags || e.tags.every((e) => t.includes(e))) && (!e.anyTags?.length || e.anyTags.some((e) => t.includes(e))) && !e.excludeTags?.some((e) => t.includes(e)),
   ek = (e: EdgeRecord) => `${e.src}\0${e.kind}\0${e.dst}`,
-  rmE = (m: Map<string, EdgeRecord>, s: string, d?: Handle, kd?: string, onRm?: (s: string, d: Handle) => void) => {
-    for (let [k, e] of m) if (d ? e.src === s && e.dst === d && (kd == N || e.kind === kd) : e.src === s || e.dst === 'node:' + s) {
-      m.delete(k); onRm?.(e.src, e.dst);
+  rmE = (n: Map<string, EdgeRecord>, t: string, r?: Handle, s?: string, o?: (s: string, d: Handle) => void) => {
+    for (let [a, e] of n) if (r ? e.src === t && e.dst === r && (s == N || e.kind === s) : e.src === t || e.dst === 'node:' + t) {
+      n.delete(a); o?.(e.src, e.dst);
     }
   };
 
 export const stateOps = {
-  RK, BU, isO, isS, eq, ek, rmE, fOf, kOf, sOf, oOf, mkPut, vPre, mp, step, stepAt, tOk, mintUuidV7, normalizeTags, sqlLike,
-  okId: (id: string) => /^(?!\.\.?$)[\w.:-]{1,128}$/.test(id),
-  badB: (bs?: readonly string[]) => bs?.some((b) => !isS(b) || !b),
-  buB: (e?: OutboxEntry | null) => e?.action?.kind === BU ? e.blobRefs : U,
-  mkUrl: () => globalThis.location ? {
-    read: (k: string) => new URL(location.href).searchParams.get(k),
-    write(k: string, v: string | null) { let u = new URL(location.href); v == N ? u.searchParams.delete(k) : u.searchParams.set(k, v); history.replaceState(history.state, '', u); },
-  } : N,
-  counts(sl: readonly { e: OutboxEntry }[]) {
-    let pendingCount = 0, visiblePendingCount = 0, failedCount = 0, conflictCount = 0, unknownCount = 0;
-    for (let { e } of sl) {
-      let r = RK[e.status];
-      r > 4 ? conflictCount++ : r > 3 ? unknownCount++ : r > 2 ? failedCount++ : r && (pendingCount++, e.quiet || visiblePendingCount++);
-    }
-    return { pendingCount, visiblePendingCount, failedCount, conflictCount, unknownCount };
-  },
-  evict(
-    cap: number, sl: readonly { e: OutboxEntry }[], en: Map<EntityKey, Entity>,
-    sn: Map<EntityKey, Entity>, dSq: Map<EntityKey, number>,
-    cs: Iterable<{ g: string }>, qs: Iterable<{ it: Entity[] }>,
-  ) {
-    let pin = new Set<string | undefined>();
-    for (let s of sl) for (let op of s.e.ops) pin.add(oOf(op)[2]);
-    for (let k of sn.keys()) if (!pin.has(k)) sn.delete(k);
-    for (let k of dSq.keys()) if (dSq.size > cap) dSq.delete(k); else break;
-    if (en.size <= cap) return;
-    for (let c of cs) pin.add(c.g);
-    for (let q of qs) for (let i of q.it) pin.add(kOf(i as OpBag));
-    for (let k of en.keys()) if (en.size > cap && !pin.has(k)) en.delete(k);
-  },
-  rsyReqs<R>(qL: readonly { sp: QSpec; sc: string }[], cs: Iterable<{ g: string }>): R[] {
-    let seen = new Set<string>(), reqs: unknown[] = [];
-    for (let { sp, sc } of qL) {
-      if (sp.limit == N && (sp.kind === 'nodes' ? !sp.tags?.length && !sp.anyTags?.length && !sp.excludeTags?.length && sp.owner == N : !sp.filters?.length)) seen.add(sc);
-      reqs.push(sp);
-    }
-    for (let { g: gr } of cs) {
-      if (gr[0] === 'n' && seen.has('*')) continue;
-      let k = gr[0] === 'r' ? sOf(gr) : gr;
-      if (!seen.has(k) && seen.add(k)) {
-        if (gr[0] === 'e') for (let dir of ['out', 'in'] as const) reqs.push({ kind: 'edges', nodeId: k.slice(2), dir });
-        else reqs.push(gr[0] === 'n' ? { kind: 'node', id: k.slice(5) } : { kind: 'table', table: k });
-      }
-    }
-    return reqs as R[];
-  },
-  edges(
-    id: string, dir: 'out' | 'in', kind: string | undefined, ed: Map<string, EdgeRecord>,
-    ovl: (fn: (at: number, tg: string, p: OpBag) => void) => void,
-  ): EdgeRecord[] {
-    let dst = /^(human|agent|role|node):/.test(id) ? id : 'node:' + id,
-      m = new Map<string, EdgeRecord>(),
-      add = (e: EdgeRecord) => (dir === 'in' ? e.dst === dst : e.src === id) && (kind == N || e.kind === kind) && m.set(ek(e), e);
-    ed.forEach(add);
-    ovl((at, tg, p) => tg === 'PutEdge' ? add({ src: p.src!, dst: p.dst!, kind: p.kind ?? '', created_at: at })
-      : tg === 'DeleteEdge' ? rmE(m, p.src!, p.dst, p.kind) : tg === 'DeleteNode' && rmE(m, p.id!));
-    return [...m.keys()].sort().map((k) => m.get(k)!);
-  },
-  mkQ(sp: QSpec) {
-    let isN = sp.kind === 'nodes', no = sp.orderBy as { field: string; dir: string } | undefined,
-      nf = (isN && no?.field) || 'updated_at', nd = ((isN && no?.dir) || (nf === 'id' && 'asc')) === 'asc' ? 1 : -1,
-      flt = isN ? [] : sp.filters ?? [], tO = isN ? [] : (sp.orderBy as readonly { col: string; dir: string }[] | undefined) ?? [],
-      ord: Array<[string, number]> = isN ? [[nf, nd], ['id', nd]] : [...tO.map((o): [string, number] => [o.col, o.dir === 'asc' ? 1 : -1]), ['', 1]],
-      sK = (v: Entity, f: string): SqlScalar => {
-        let r = !f ? (v as TableRowRecord).pk : isN && !f.startsWith('body.') ? (v as OpBag)[f as 'id'] : fOf(v)![isN ? f.slice(5) : f];
-        return typeof r === 'object' ? N : (r as SqlScalar) ?? N;
-      };
+  RK, isO, isS, eq, ek, rmE, fOf, kOf, sOf, oOf, mkPut, vPre, mp, step, stepAt, tOk, mintUuidV7, normalizeTags, sqlLike,
+  clE: (e: Entity): Entity => 'body' in e ? { ...e, tags: normalizeTags(e.tags), body: clO(e.body) } : { ...e, fields: { ...e.fields } },
+  mkIdx(): StateIndex {
+    let e = new Map<EntityKey, Entity>(), t = new Map<string, Set<NodeRecord>>(), n = new Map<string, Set<TableRowRecord>>(),
+      s = <T>(t: Map<string, Set<T>>, n: string, r: T, s?: boolean) => { let e = t.get(n); s ? e?.delete(r) && !e.size && t.delete(n) : e ? e.add(r) : t.set(n, new Set([r])); },
+      a = (e: Entity, r?: boolean) => { if ('body' in e) for (let n of e.tags) s(t, n, e, r); else s(n, e.table, e, r); };
     return {
-      sc: isN ? '*' : sp.table!,
-      wt: flt.length ? new Set([...flt, ...tO].map((x) => x.col)) : U,
-      run<T extends Entity>(vs: Iterable<Entity>): T[] {
-        let all: T[] = [];
-        for (let v of vs) {
-          let row = fOf(v)!;
-          if (isN ? (sp.owner == N || (v as NodeRecord).owner === sp.owner) && tOk(sp, (v as NodeRecord).tags)
-            : flt.every((f) => {
-              let fv = (row[f.col] as SqlScalar) ?? N, op = f.op;
-              return 'vals' in f ? fv !== N && f.vals!.includes(fv) : !('val' in f) ? (fv === N) === (op === 'is_null')
-                : op === 'like' ? isS(fv) && isS(f.val) && sqlLike(fv, f.val)
-                : fv === N || f.val === N ? op === 'ne' && fv !== f.val : !!(CM[op]! & (1 << (cmp(fv, f.val!) + 1)));
-            })) all.push(v as T);
-        }
-        return all.sort((a, b) => { for (let [f, d] of ord) { let c = cmp(sK(a, f), sK(b, f)); if (c) return c * d; } return 0; });
+      map: e, byTag: t, byTable: n,
+      clear() { e.clear(); t.clear(); n.clear(); },
+      put(t, n) {
+        let r = e.get(t);
+        if (r) { e.delete(t); a(r, !0); }
+        if (n) { e.set(t, n); a(n); }
       },
     };
   },
-  prep(src: readonly CommitOp[], aPre: boolean, exp: readonly Precondition[] | undefined, en: Map<EntityKey, Entity>, sn: Map<EntityKey, Entity>, getC: (k: EntityKey) => Entity | undefined, now: () => number) {
-    let ops: CommitOp[] = [], base: Record<EntityKey, JsonObject> = {}, pre = exp ? SC([...exp]) : [], seen = new Set<EntityKey>();
-    for (let ro of src) {
-      let op = SC(ro), [tg, p, k, pt] = oOf(op);
-      if (tg === 'PutNode' && !p.id) { p.id = mintUuidV7(now()); op = mkPut(p, p.body, p.tags); k = `node:${p.id}`; }
-      ops.push(op); if (!k) continue;
-      let cur = getC(k);
-      if (pt) { if (cur) sn.set(k, cur); base[k] = pick(fOf(cur), pt, { ...base[k] }); }
-      else if (p.tags && !p.body) base[k] = { ...base[k], __tags: (cur as NodeRecord)?.tags ?? [] };
-      if (aPre && !seen.has(k) && seen.add(k)) pre.push(vPre(p, en.get(k)?.version ?? 0));
+  okId: (e: string) => /^(?!\.\.?$)[\w.:-]{1,128}$/.test(e),
+  badB: (e?: readonly string[]) => e?.some((e) => !isS(e) || !e),
+  buB: (e?: OutboxEntry | null) => e?.action?.kind === 'blob.upload' ? e.blobRefs : U,
+  mkUrl: () => globalThis.location ? {
+    read: (e: string) => new URL(location.href).searchParams.get(e),
+    write(t: string, n: string | null) { let e = new URL(location.href); n == N ? e.searchParams.delete(t) : e.searchParams.set(t, n); history.replaceState(history.state, '', e); },
+  } : N,
+  counts(e: readonly { e: OutboxEntry }[]) {
+    let n = 0, r = 0, s = 0, a = 0, o = 0;
+    for (let { e: t } of e) {
+      let e = RK[t.status];
+      e > 4 ? a++ : e > 3 ? o++ : e > 2 ? s++ : e && (n++, t.quiet || r++);
     }
-    return { ops, base, pre };
+    return { pendingCount: n, visiblePendingCount: r, failedCount: s, conflictCount: a, unknownCount: o };
   },
-  keepIds: (ops: readonly CommitOp[], old: readonly CommitOp[]) => ops.map((o, i) => {
-    let eo = old[i];
-    return 'PutNode' in o && !o.PutNode.id && eo && 'PutNode' in eo && eo.PutNode.id ? mkPut(eo.PutNode, o.PutNode.body, o.PutNode.tags) : o;
+  evict(
+    n: number, i: readonly { e: OutboxEntry }[], a: StateIndex,
+    o: Map<EntityKey, Entity>, r: Map<EntityKey, number>,
+    c: Iterable<{ g: string }>, l: Iterable<{ it: Entity[] }>,
+  ) {
+    let t = a.map, e = new Set<string | undefined>(), s = 0;
+    for (let n of i) for (let t of n.e.ops) e.add(oOf(t)[2]);
+    for (let t of o.keys()) if (!e.has(t)) o.delete(t);
+    for (let e of r.keys()) if (r.size > n) r.delete(e); else break;
+    if (t.size <= n) return 0;
+    for (let t of c) e.add(t.g);
+    for (let n of l) for (let t of n.it) e.add(kOf(t as OpBag));
+    for (let r of t.keys()) if (t.size > n && !e.has(r)) { a.put(r); s = 1; }
+    return s;
+  },
+  rsyReqs<R>(t: readonly { sp: QSpec; sc: string; qk: string }[], s: Iterable<{ g: string }>): R[] {
+    let n = new Set<string>(), r: unknown[] = [];
+    for (let { sp, sc: e, qk } of t) {
+      if (qk === e) n.add(e);
+      r.push(sp);
+    }
+    for (let { g: e } of s) {
+      if (e[0] === 'n' && n.has('*')) continue;
+      let t = e[0] === 'r' ? sOf(e) : e;
+      if (!n.has(t) && n.add(t)) {
+        if (e[0] === 'e') for (let dir of ['out', 'in'] as const) r.push({ kind: 'edges', nodeId: t.slice(2), dir });
+        else r.push(e[0] === 'n' ? { kind: 'node', id: t.slice(5) } : { kind: 'table', table: t });
+      }
+    }
+    return r as R[];
+  },
+  edges(
+    n: string, o: 'out' | 'in', s: string | undefined, e: Map<string, EdgeRecord>,
+    i: (fn: (at: number, tg: string, p: OpBag) => void) => void,
+  ): EdgeRecord[] {
+    let a = /^(human|agent|role|node):/.test(n) ? n : 'node:' + n,
+      t = new Map<string, EdgeRecord>(),
+      r = (e: EdgeRecord) => (o === 'in' ? e.dst === a : e.src === n) && (s == N || e.kind === s) && t.set(ek(e), e);
+    e.forEach(r);
+    i((s, n, e) => n === 'PutEdge' ? r({ src: e.src!, dst: e.dst!, kind: e.kind ?? '', created_at: s })
+      : n === 'DeleteEdge' ? rmE(t, e.src!, e.dst, e.kind) : n === 'DeleteNode' && rmE(t, e.id!));
+    return [...t.keys()].sort().map((e) => t.get(e)!);
+  },
+  mkQ(e: QSpec) {
+    let t = e.kind === 'nodes', s = e.orderBy as { field: string; dir: string } | undefined,
+      a = t && e.tags?.length ? e.tags : U, r = t && e.anyTags?.length ? e.anyTags : U, i = t && e.excludeTags?.length ? e.excludeTags : U,
+      c = (t && s?.field) || 'updated_at', l = ((t && s?.dir) || (c === 'id' && 'asc')) === 'asc' ? 1 : -1,
+      n = t ? [] : e.filters ?? [], d = t ? [] : (e.orderBy as readonly { col: string; dir: string }[] | undefined) ?? [],
+      u = t ? '*' : e.table!,
+      p = (e.limit != N || (t ? e.owner != N || a || r || i : n.length)) && (t ? [e.owner, a, r, i, e.limit] : [n, e.limit]),
+      b: Array<[string, number]> = t ? [[c, l], ['id', l]] : [...d.map((e): [string, number] => [e.col, e.dir === 'asc' ? 1 : -1]), ['', 1]],
+      m = (n: Entity, e: string): SqlScalar => {
+        let r = !e ? (n as TableRowRecord).pk : t && !e.startsWith('body.') ? (n as OpBag)[e as 'id'] : fOf(n)![t ? e.slice(5) : e];
+        return typeof r === 'object' ? N : (r as SqlScalar) ?? N;
+      },
+      o = (r: Entity) => {
+        if (t) return (e.owner == N || (r as NodeRecord).owner === e.owner) && tOk(e, (r as NodeRecord).tags);
+        let s = fOf(r)!;
+        return n.every((e) => {
+          let t = (s[e.col] as SqlScalar) ?? N, n = e.op;
+          return 'vals' in e ? t !== N && e.vals!.includes(t) : !('val' in e) ? (t === N) === (n === 'is_null')
+            : n === 'like' ? isS(t) && isS(e.val) && sqlLike(t, e.val)
+            : t === N || e.val === N ? n === 'ne' && t !== e.val : !!(CM[n]! & (1 << (cmp(t, e.val!) + 1)));
+        });
+      };
+    return {
+      sc: u, qk: u + (p ? ':' + JSON.stringify(p) : ''), ok: o,
+      wt: n.length ? new Set([...n, ...d].map((e) => e.col)) : U,
+      run<T extends Entity>({ map, byTag: d, byTable }: StateIndex, n?: Map<EntityKey, Entity | undefined>): T[] {
+        let s: T[] = [], i = (e: Entity) => { if ((!n || !n.has(kOf(e as OpBag)!)) && o(e)) s.push(e as T); };
+        if (!t) byTable.get(e.table!)?.forEach(i);
+        else if (a) {
+          let e: Set<NodeRecord> | undefined;
+          for (let n of a) { let t = d.get(n); if (!t) { e = U; break; } if (!e || t.size < e.size) e = t; }
+          e?.forEach(i);
+        } else if (r) {
+          let t = r.length > 1 ? new Set<NodeRecord>() : U;
+          for (let n of r) for (let e of d.get(n) ?? []) if (!t || (!t.has(e) && t.add(e))) i(e);
+        } else for (let [e, t] of map) if (e[0] === 'n' && !n?.has(e) && o(t)) s.push(t as T);
+        if (n) for (let e of n.values()) if (e && o(e)) s.push(e as T);
+        return s.sort(t && c === 'updated_at'
+          ? (e, t) => ((e as NodeRecord).updated_at - (t as NodeRecord).updated_at || +((e as NodeRecord).id > (t as NodeRecord).id) - +((e as NodeRecord).id < (t as NodeRecord).id)) * l
+          : (r, s) => { for (let [t, n] of b) { let e = cmp(m(r, t), m(s, t)); if (e) return e * n; } return 0; });
+      },
+    };
+  },
+  prep(t: readonly CommitOp[], u: boolean, e: readonly Precondition[] | undefined, p: Map<EntityKey, Entity>, m: Map<EntityKey, Entity>, b: (k: EntityKey) => Entity | undefined, f: () => number) {
+    let o: CommitOp[] = [], n: Record<EntityKey, JsonObject> = {}, i = e ? structuredClone([...e]) : [], c = new Set<EntityKey>();
+    for (let d of t) {
+      let s = structuredClone(d), [l, t, e, a] = oOf(s);
+      if (l === 'PutNode' && !t.id) { t.id = mintUuidV7(f()); s = mkPut(t, t.body, t.tags); e = `node:${t.id}`; }
+      o.push(s); if (!e) continue;
+      let r = b(e);
+      if (a) { if (r) m.set(e, r); n[e] = pick(fOf(r), a, { ...n[e] }); }
+      else if (t.tags && !t.body) n[e] = { ...n[e], __tags: (r as NodeRecord)?.tags ?? [] };
+      if (u && !c.has(e) && c.add(e)) i.push(vPre(t, p.get(e)?.version ?? 0));
+    }
+    return { ops: o, base: n, pre: i };
+  },
+  keepIds: (e: readonly CommitOp[], r: readonly CommitOp[]) => e.map((e, n) => {
+    let t = r[n];
+    return 'PutNode' in e && !e.PutNode.id && t && 'PutNode' in t && t.PutNode.id ? mkPut(t.PutNode, e.PutNode.body, e.PutNode.tags) : e;
   }),
-  fold(pe: OutboxEntry, op: CommitOp, base: Record<EntityKey, JsonObject>): OutboxEntry | undefined {
-    let [tg, , k, pt] = oOf(op), [ptg, pp, , pp2] = oOf(pe.ops[0]!), iP = pp.body || pp.values, pb = pe.baseSnapshot[k!],
-      fd = pt && (iP || ptg === tg) && mp((pp.body ?? pp.values ?? pp2)!, pt, !pp.body);
-    if (!isO(fd)) return;
-    let kb = iP ? pb : { ...base[k!], ...pb };
-    if (!iP && pp2) for (let f of K(pp2)) if (!pb || !H(pb, f)) delete (kb as Record<string, JsonValue>)[f];
-    return { ...pe, baseSnapshot: { ...pe.baseSnapshot, ...(kb && { [k!]: kb }) }, ops: [iP ? mkPut(pp, fd, pp.tags) : ({ [ptg]: { ...pp, [pp.patch ? 'patch' : 'fields']: fd } } as unknown as CommitOp)] };
+  fold(r: OutboxEntry, u: CommitOp, p: Record<EntityKey, JsonObject>): OutboxEntry | undefined {
+    let [d, , s, c] = oOf(u), [l, e, , a] = oOf(r.ops[0]!), t = e.body || e.values, n = r.baseSnapshot[s!],
+      o = c && (t || l === d) && mp((e.body ?? e.values ?? a)!, c, !e.body);
+    if (!isO(o)) return;
+    let i = t ? n : { ...p[s!], ...n };
+    if (!t && a) for (let e of K(a)) if (!n || !H(n, e)) delete (i as Record<string, JsonValue>)[e];
+    return { ...r, baseSnapshot: { ...r.baseSnapshot, ...(i && { [s!]: i }) }, ops: [t ? mkPut(e, o, e.tags) : ({ [l]: { ...e, [e.patch ? 'patch' : 'fields']: o } } as unknown as CommitOp)] };
   },
-  canAnn(pe: OutboxEntry, ops: readonly CommitOp[], has: (k: EntityKey) => boolean, hasDep: (id: string) => boolean) {
-    if (pe.action || pe.ops.length !== 1 || ops.length !== 1) return !1;
-    let [tg, , k] = oOf(ops[0]!), [, pp, pk] = oOf(pe.ops[0]!);
-    return !!(k && k === pk && (pp.body || pp.values) && tg.includes('Delete') && !has(k) && pe.preconditions.every((c) => !oOf(c)[1].expected) && !hasDep(pe.clientOpId));
+  canAnn(e: OutboxEntry, r: readonly CommitOp[], o: (k: EntityKey) => boolean, i: (id: string) => boolean) {
+    if (e.action || e.ops.length !== 1 || r.length !== 1) return !1;
+    let [s, , t] = oOf(r[0]!), [, n, a] = oOf(e.ops[0]!);
+    return !!(t && t === a && (n.body || n.values) && s.includes('Delete') && !o(t) && e.preconditions.every((e) => !oOf(e)[1].expected) && !i(e.clientOpId));
   },
-  planDrop<S extends { e: OutboxEntry }>(sl: S[], root: string, can: (id: string) => string, ok: (s: S) => boolean) {
-    let drop = new Set([root]), deps: string[] = [], dOn = (o: S, id: string) => o.e.dependsOn.some((d) => can(d) === id);
-    for (let c = !0; c;) { c = !1; for (let o of sl) if (!drop.has(o.e.clientOpId) && o.e.dependsOn.some((d) => drop.has(can(d)))) { drop.add(o.e.clientOpId); deps.push(o.e.clientOpId); c = !0; } }
-    let busy = sl.some((o) => drop.has(o.e.clientOpId) && !ok(o));
-    for (let o of sl) { let id = o.e.clientOpId; if (!drop.has(id) && ok(o) && o.e.action?.kind === BU && sl.some((x) => drop.has(x.e.clientOpId) && dOn(x, id)) && !sl.some((x) => !drop.has(x.e.clientOpId) && dOn(x, id))) drop.add(id); }
-    return { drop, deps, busy };
+  planDrop<S extends { e: OutboxEntry }>(t: S[], n: string, o: (id: string) => string, i: (s: S) => boolean) {
+    let e = new Set([n]), s: string[] = [], a = (e: S, t: string) => e.e.dependsOn.some((e) => o(e) === t);
+    for (let r = !0; r;) { r = !1; for (let n of t) if (!e.has(n.e.clientOpId) && n.e.dependsOn.some((t) => e.has(o(t)))) { e.add(n.e.clientOpId); s.push(n.e.clientOpId); r = !0; } }
+    let busy = t.some((t) => e.has(t.e.clientOpId) && !i(t));
+    for (let r of t) { let n = r.e.clientOpId; if (!e.has(n) && i(r) && r.e.action?.kind === 'blob.upload' && t.some((t) => e.has(t.e.clientOpId) && a(t, n)) && !t.some((t) => !e.has(t.e.clientOpId) && a(t, n))) e.add(n); }
+    return { drop: e, deps: s, busy };
   },
-  rej(r: { status: string; code?: string; error?: string; outcome?: JsonValue }): [string, OutboxEntry['conflict'] | undefined] {
-    let oc = isO(r.outcome) ? r.outcome : U, m = r.error ?? r.status, cas = (r.code ?? oc?.code) === 'E_CAS_CONFLICT' || m.includes('E_CAS_CONFLICT');
-    return [m, cas ? { serverVersion: typeof oc?.server_version === 'number' ? oc.server_version : 0, serverFields: isO(oc?.server_record) ? oc.server_record : {}, reason: m } : U];
+  rej(t: { status: string; code?: string; error?: string; outcome?: JsonValue }): [string, OutboxEntry['conflict'] | undefined] {
+    let e = isO(t.outcome) ? t.outcome : U, n = t.error ?? t.status, r = (t.code ?? e?.code) === 'E_CAS_CONFLICT' || n.includes('E_CAS_CONFLICT');
+    return [n, r ? { serverVersion: typeof e?.server_version === 'number' ? e.server_version : 0, serverFields: isO(e?.server_record) ? e.server_record : {}, reason: n } : U];
   },
   async cas(
-    e: OutboxEntry, pre: readonly Precondition[], rb: number,
-    res: { message: string; serverVersion?: number; serverNode?: NodeRecord | null; serverRow?: TableRowRecord | null },
-    en: Map<EntityKey, Entity>, put: (r: Entity) => void, delE: (k: EntityKey) => void,
-    fetchN: (id: string) => Promise<{ node: NodeRecord | null } | undefined>, alive: () => boolean,
+    s: OutboxEntry, g: readonly Precondition[], e: number,
+    a: { message: string; serverVersion?: number; serverNode?: NodeRecord | null; serverRow?: TableRowRecord | null },
+    x: Map<EntityKey, Entity>, v: (r: Entity) => void, et: (k: EntityKey) => void,
+    en: (id: string) => Promise<{ node: NodeRecord | null } | undefined>, z: () => boolean,
   ): Promise<{ ack?: 1; pre?: Precondition[]; cf?: NonNullable<OutboxEntry['conflict']> } | undefined> {
-    let { serverNode: sN, serverRow: sR } = res, nPre: Precondition[] = [], canR = e.door !== 'one-way' && !e.action,
-      conv = canR && !!e.ops.length, sv = res.serverVersion ?? 0, sf: JsonObject | null = N, reason = res.message || 'conflict', reb = !1;
-    if (sN) put(sN); if (sR) put(sR);
-    for (let op of e.ops) {
-      let [tg, p, k, pt] = oOf(op), tL = !pt && !p.body && p.tags, p0 = pre.length === 1 ? oOf(pre[0]!) : U,
-        del = !!k && e.ops.length === 1 && (k[0] === 'n' ? sN : sR) === N && (res.serverVersion === 0 || (p0?.[0].endsWith('Version') && p0[2] === k));
-      if (k?.[0] === 'n' && !del && sN?.id !== p.id) {
-        let r = await fetchN(p.id!); if (!alive()) return;
-        if (r) r.node && !r.node.deleted ? put(r.node) : (del = !0);
+    let { serverNode: i, serverRow: c } = a, o: Precondition[] = [], m = s.door !== 'one-way' && !s.action,
+      b = m && !!s.ops.length, f = a.serverVersion ?? 0, d: JsonObject | null = N, y = a.message || 'conflict', n = !1;
+    if (i) v(i); if (c) v(c);
+    for (let ee of s.ops) {
+      let [q, t, e, r] = oOf(ee), u = !r && !t.body && t.tags, h = g.length === 1 ? oOf(g[0]!) : U,
+        o = !!e && s.ops.length === 1 && (e[0] === 'n' ? i : c) === N && (a.serverVersion === 0 || (h?.[0].endsWith('Version') && h[2] === e));
+      if (e?.[0] === 'n' && !o && i?.id !== t.id) {
+        let e = await en(t.id!); if (!z()) return;
+        if (e) e.node && !e.node.deleted ? v(e.node) : (o = !0);
       }
-      if (del) delE(k!);
-      let rec = k && !del ? en.get(k) : U, sb = fOf(rec), bs = k ? e.baseSnapshot[k] : U, st = (rec as NodeRecord)?.tags,
-        stR = k?.[0] === 'r' && sR === U && (res.serverVersion ?? 0) > (rec?.version ?? 0);
-      sv = stR ? res.serverVersion! : (rec?.version ?? (del ? 0 : sv));
-      let ok = canR && !stR && !!sb && (pt
-        ? K(pt).every((f) => eq(sb[f], p.patch && pt[f] === N ? U : mp(sb[f]!, pt[f]!)) || ((conv = !1), eq(bs?.[f], sb[f])))
-        : tL ? normalizeTags(tL).every((z) => (tg === 'AddTags') === st.includes(z) || ((conv = !1), !!(bs?.__tags as string[])?.includes(z) === st.includes(z)))
-        : e.mergePolicy === 'additive' && !!p.body && eq(sb, p.body));
-      if (!ok) { sf = !sb ? (p.body || p.values ? {} : ((reason = 'deleted'), { __deleted: !0 })) : pt ? pick(sb, pt) : tL ? { tags: st } : sb; break; }
+      if (o) et(e!);
+      let l = e && !o ? x.get(e) : U, n = fOf(l), k = e ? s.baseSnapshot[e] : U, p = (l as NodeRecord)?.tags,
+        w = e?.[0] === 'r' && c === U && (a.serverVersion ?? 0) > (l?.version ?? 0);
+      f = w ? a.serverVersion! : (l?.version ?? (o ? 0 : f));
+      let j = m && !w && !!n && (r
+        ? K(r).every((e) => eq(n[e], t.patch && r[e] === N ? U : mp(n[e]!, r[e]!)) || ((b = !1), eq(k?.[e], n[e])))
+        : u ? normalizeTags(u).every((e) => (q === 'AddTags') === p.includes(e) || ((b = !1), !!(k?.__tags as string[])?.includes(e) === p.includes(e)))
+        : s.mergePolicy === 'additive' && !!t.body && eq(n, t.body));
+      if (!j) { d = !n ? (t.body || t.values ? {} : ((y = 'deleted'), { __deleted: !0 })) : r ? pick(n, r) : u ? { tags: p } : n; break; }
     }
-    if (!alive()) return;
-    if (!sf && conv) return { ack: 1 };
-    if (!sf && canR && rb < 2) for (let c of pre) {
-      let [ct, cb, ck] = oOf(c), v = ck && ct.endsWith('Version') ? en.get(ck)?.version ?? cb.expected! : -1;
-      if (v < 0) { reb = !1; break; }
-      if (v !== cb.expected) reb = !0;
-      nPre.push(vPre(cb, v));
+    if (!z()) return;
+    if (!d && b) return { ack: 1 };
+    if (!d && m && e < 2) for (let a of g) {
+      let [s, e, r] = oOf(a), t = r && s.endsWith('Version') ? x.get(r)?.version ?? e.expected! : -1;
+      if (t < 0) { n = !1; break; }
+      if (t !== e.expected) n = !0;
+      o.push(vPre(e, t));
     }
-    return reb ? { pre: nPre } : { cf: { serverVersion: sv, serverFields: sf ?? fOf(sN ?? sR ?? U) ?? {}, reason } };
+    return n ? { pre: o } : { cf: { serverVersion: f, serverFields: d ?? fOf(i ?? c ?? U) ?? {}, reason: y } };
   },
 };

@@ -382,11 +382,17 @@ pub(crate) struct TrainHealthSummary {
     pub(crate) blocked_culprit_rev: Option<u64>,
     pub(crate) promote_last_error: Option<String>,
     pub(crate) promote_updated_at_ms: Option<i64>,
+    pub(crate) promote_paused: bool,
+    pub(crate) promote_pause_reason: Option<String>,
+    pub(crate) promote_paused_by: Option<String>,
     pub(crate) baseline_red: Option<Value>,
     pub(crate) merge_backoff_until_ms: Option<i64>,
     pub(crate) merge_consecutive_errors: u32,
     pub(crate) merge_last_error: Option<String>,
     pub(crate) merge_last_error_at_ms: Option<i64>,
+    pub(crate) merge_paused: bool,
+    pub(crate) merge_pause_reason: Option<String>,
+    pub(crate) merge_paused_by: Option<String>,
 }
 
 /// Immutable, pre-aggregated, window-independent Flywheel snapshot served on
@@ -501,6 +507,7 @@ impl Default for ParsedFlywheelConfig {
 struct TaskEventHistory {
     transitions: Vec<(i64, PipelineStage)>,
     ever_had_submitted: bool,
+    created_at_ms: Option<i64>,
     submitted_at_ms: Option<i64>,
     promoted_at_ms: Option<i64>,
     batch_tier: Option<BatchTier>,
@@ -587,6 +594,7 @@ struct StoreEntry {
     binding_gen: u64,
     db_stamp: DbFileStamp,
     checked_at: Option<Instant>,
+    last_touched: Option<Instant>,
     snapshot: Option<Arc<FlywheelBaseSnapshot>>,
     health: Option<CachedHealth>,
     index: Arc<EventTimelineIndex>,
@@ -602,6 +610,13 @@ struct StoreEntry {
     full_node_reloads: usize,
 }
 
+impl StoreEntry {
+    fn mark_checked(&mut self, now: Instant) {
+        self.checked_at = Some(now);
+        self.last_touched = Some(now);
+    }
+}
+
 type ResponseKey = (PathBuf, String, String, String, i32);
 
 #[derive(Default)]
@@ -609,6 +624,8 @@ struct FlywheelCache {
     stores: HashMap<PathBuf, StoreEntry>,
     responses: HashMap<ResponseKey, CachedResponse>,
     configs: HashMap<PathBuf, Arc<ParsedFlywheelConfig>>,
+    #[cfg(test)]
+    pinned_stores: HashSet<PathBuf>,
 }
 
 static FLYWHEEL_CACHE: OnceLock<Mutex<FlywheelCache>> = OnceLock::new();
@@ -628,8 +645,14 @@ fn evict_stores_if_needed(g: &mut FlywheelCache, keep: &Path) {
     if let Some(oldest) = g
         .stores
         .iter()
-        .filter(|(p, e)| p.as_path() != keep && !e.refreshing)
-        .min_by_key(|(_, e)| e.checked_at)
+        .filter(|(p, e)| {
+            #[cfg(test)]
+            if g.pinned_stores.contains(p.as_path()) {
+                return false;
+            }
+            p.as_path() != keep && !e.refreshing
+        })
+        .min_by_key(|(_, e)| e.last_touched.or(e.checked_at))
         .map(|(p, _)| p.clone())
     {
         g.stores.remove(&oldest);
@@ -1129,6 +1152,20 @@ fn ingest_event_into_index(idx: &mut EventTimelineIndex, ev: &StoreEvent) -> boo
         "node.deleted" => {
             normalize_task_target(&ev.target, payload)
                 .is_some_and(|tid| idx.peeled_task_at_ms.remove(&tid).is_some())
+        }
+        impromptu_tasks::EVENT_TASK_CREATED => {
+            if ev.created_at <= 0 {
+                return false;
+            }
+            let Some(tid) = normalize_task_target(&ev.target, payload) else {
+                return false;
+            };
+            let entry = idx.tasks.entry(tid).or_default();
+            if entry.created_at_ms.is_none() {
+                entry.created_at_ms = Some(ev.created_at);
+                return true;
+            }
+            false
         }
         "task.dispatched" => {
             let Some(tid) = normalize_task_target(&ev.target, payload) else {
@@ -2009,6 +2046,22 @@ fn apply_promote_state_node(slice: &mut StateSlice, p: &Node) {
         .and_then(Value::as_i64)
         .filter(|&t| t > 0)
         .or(Some(p.updated_at));
+    slice.train_health.promote_paused =
+        p.body.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    slice.train_health.promote_pause_reason = p
+        .body
+        .get("pause_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    slice.train_health.promote_paused_by = p
+        .body
+        .get("paused_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 }
 
 fn apply_merge_state_node(slice: &mut StateSlice, m: &Node) {
@@ -2042,6 +2095,22 @@ fn apply_merge_state_node(slice: &mut StateSlice, m: &Node) {
         .get("last_error_at_ms")
         .and_then(Value::as_i64)
         .filter(|&t| t > 0);
+    slice.train_health.merge_paused =
+        m.body.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    slice.train_health.merge_pause_reason = m
+        .body
+        .get("pause_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    slice.train_health.merge_paused_by = m
+        .body
+        .get("paused_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 }
 
 fn count_active_parked_tasks(
@@ -2625,6 +2694,12 @@ pub(crate) fn store_encoded_dashboard(
         return;
     }
     if g.responses.len() >= MAX_CACHED_RESPONSES {
+        #[cfg(test)]
+        {
+            let g = &mut *g;
+            g.responses.retain(|k, _| g.pinned_stores.contains(&k.0));
+        }
+        #[cfg(not(test))]
         g.responses.clear();
     }
     g.responses.insert(
@@ -2678,15 +2753,15 @@ pub(crate) fn stamp_differs(store_path: &Path, cur_stamp: DbFileStamp) -> bool {
         .is_none_or(|e| e.snapshot.is_none() || e.db_stamp != cur_stamp)
 }
 
-/// Invalidates cached dashboard/health projections after a local mutation while
-/// retaining the already-warmed `EventTimelineIndex` so the next read stays fast.
-pub(crate) fn invalidate_flywheel_store(store_path: &Path) {
-    let mut g = lock_cache();
+fn invalidate_store_in(g: &mut FlywheelCache, store_path: &Path) {
     if let Some(entry) = g.stores.get_mut(store_path) {
         entry.snapshot = None;
         entry.health = None;
         entry.nodes = None;
         entry.checked_at = None;
+        // Keep recency fresh so clearing `checked_at` does not make a just-mutated
+        // store (and its warmed `EventTimelineIndex`) the first eviction victim.
+        entry.last_touched = Some(Instant::now());
         entry.binding_gen = entry.binding_gen.wrapping_add(1);
         entry.invalidated_epoch = entry.invalidated_epoch.wrapping_add(1);
         entry.health_invalidated_epoch = entry.health_invalidated_epoch.wrapping_add(1);
@@ -2694,11 +2769,19 @@ pub(crate) fn invalidate_flywheel_store(store_path: &Path) {
     g.responses.retain(|k, _| k.0 != store_path);
 }
 
+/// Invalidates cached dashboard/health projections after a local mutation while
+/// retaining the already-warmed `EventTimelineIndex` so the next read stays fast.
+pub(crate) fn invalidate_flywheel_store(store_path: &Path) {
+    let mut g = lock_cache();
+    invalidate_store_in(&mut g, store_path);
+}
+
 /// Invalidates cached health scorecard bytes after `POST /api/flywheel/health/run`.
 pub(crate) fn invalidate_flywheel_health(store_path: &Path) {
     let mut g = lock_cache();
     if let Some(entry) = g.stores.get_mut(store_path) {
         entry.health = None;
+        entry.last_touched = Some(Instant::now());
         entry.health_invalidated_epoch = entry.health_invalidated_epoch.wrapping_add(1);
     }
 }
@@ -2786,7 +2869,7 @@ pub(crate) fn seed_dashboard_snapshot_bounded(
         entry.nodes = Some(nodes);
         entry.cfg_stamp = cfg.stamp.clone();
         entry.db_stamp = db_stamp;
-        entry.checked_at = Some(Instant::now());
+        entry.mark_checked(Instant::now());
         entry.binding_gen = entry.binding_gen.wrapping_add(1);
         entry.snapshot = Some(Arc::clone(&snap));
         if entry.health.is_none() && entry.health_invalidated_epoch == health_inv_epoch {
@@ -2847,7 +2930,7 @@ pub(crate) fn refresh_flywheel_snapshot_sync(
             let mut g = lock_cache();
             if let Some(e) = g.stores.get_mut(store_path) {
                 if e.invalidated_epoch == inv_epoch {
-                    e.checked_at = Some(Instant::now());
+                    e.mark_checked(Instant::now());
                     if let Some(ref mut h) = e.health {
                         h.checked_at = Instant::now();
                     }
@@ -2892,7 +2975,7 @@ pub(crate) fn refresh_flywheel_snapshot_sync(
                 if e.invalidated_epoch == inv_epoch {
                     e.index = idx_arc;
                     e.db_stamp = db_stamp;
-                    e.checked_at = Some(Instant::now());
+                    e.mark_checked(Instant::now());
                     if let Some(ref mut h) = e.health {
                         h.checked_at = Instant::now();
                     }
@@ -2971,7 +3054,7 @@ pub(crate) fn refresh_flywheel_snapshot_sync(
         entry.nodes = Some(nodes_arc);
         entry.cfg_stamp = cfg.stamp.clone();
         entry.db_stamp = db_stamp;
-        entry.checked_at = Some(Instant::now());
+        entry.mark_checked(Instant::now());
         if did_full_reload || defer_crossed || dirty.any_bindings() || bound_task_dirty || dirty.health
         {
             entry.binding_gen = entry.binding_gen.wrapping_add(1);
@@ -3119,8 +3202,10 @@ pub(crate) fn refresh_health_snapshot_bounded(
     evict_stores_if_needed(&mut g, store_path);
     let entry = g.stores.entry(store_path.to_path_buf()).or_default();
     if entry.health_invalidated_epoch == h_inv_epoch {
+        let now_inst = Instant::now();
+        entry.last_touched = Some(now_inst);
         entry.health = Some(CachedHealth {
-            checked_at: Instant::now(),
+            checked_at: now_inst,
             next_defer_expiry_ms: slim_built.next_defer_expiry_ms,
             slim,
             full,
@@ -3219,5 +3304,70 @@ pub(crate) fn test_mark_stale(store_path: &Path) {
         if let Some(ref mut h) = e.health {
             h.checked_at = past;
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_store(store_path: &Path) {
+    let mut g = lock_cache();
+    g.stores.remove(store_path);
+    g.responses.retain(|k, _| k.0 != store_path);
+}
+
+#[cfg(test)]
+pub(crate) struct TestStoreGuard(PathBuf);
+
+#[cfg(test)]
+impl Drop for TestStoreGuard {
+    fn drop(&mut self) {
+        let mut g = lock_cache();
+        g.pinned_stores.remove(&self.0);
+        g.stores.remove(&self.0);
+        g.responses.retain(|k, _| k.0 != self.0);
+    }
+}
+
+/// Pins `store_path` against eviction by parallel unit tests sharing the global
+/// `FLYWHEEL_CACHE`, and removes its cached entry and responses on drop.
+#[cfg(test)]
+pub(crate) fn test_pin_store(store_path: &Path) -> TestStoreGuard {
+    let path = store_path.to_path_buf();
+    lock_cache().pinned_stores.insert(path.clone());
+    TestStoreGuard(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_preserves_freshly_invalidated_and_pinned_stores() {
+        let mut c = FlywheelCache::default();
+        let base = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        for i in 0..MAX_CACHED_STORES {
+            let mut entry = StoreEntry::default();
+            entry.mark_checked(base + Duration::from_millis(i as u64));
+            c.stores.insert(PathBuf::from(format!("store_{i}.db")), entry);
+        }
+
+        // Pin the oldest store and invalidate the second-oldest; neither should
+        // be evicted ahead of the genuinely oldest idle unpinned store (`store_2.db`).
+        let pinned = PathBuf::from("store_0.db");
+        let invalidated = PathBuf::from("store_1.db");
+        let oldest_idle = PathBuf::from("store_2.db");
+        c.pinned_stores.insert(pinned.clone());
+        invalidate_store_in(&mut c, &invalidated);
+        assert!(c.stores[&invalidated].checked_at.is_none());
+
+        evict_stores_if_needed(&mut c, Path::new("incoming.db"));
+        assert!(c.stores.contains_key(&pinned), "pinned store must survive eviction");
+        assert!(
+            c.stores.contains_key(&invalidated),
+            "freshly invalidated store must keep its warmed index over older idle entries"
+        );
+        assert!(!c.stores.contains_key(&oldest_idle), "oldest idle store must be evicted");
+        assert_eq!(c.stores.len(), MAX_CACHED_STORES - 1);
     }
 }

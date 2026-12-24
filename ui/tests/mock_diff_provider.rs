@@ -262,6 +262,8 @@ fn build_provider_plugin(cfg: MockCfg) -> PluginBuilder {
 
     let (cd, cr, ci, cf, cc, cb, cbl, ccap, crd, crl, crs) =
         (c(), c(), c(), c(), c(), c(), c(), c(), c(), c(), c());
+    let head_revs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<String, u32>::new()));
+    let (hr_res, hr_cap) = (Arc::clone(&head_revs), Arc::clone(&head_revs));
 
     PluginBuilder::new(cfg.name)
         .version("0.1.0")
@@ -282,6 +284,7 @@ fn build_provider_plugin(cfg: MockCfg) -> PluginBuilder {
         })
         .rpc_method("diff_provider/resolve", move |req: Value| {
             let cfg = Arc::clone(&cr);
+            let heads = Arc::clone(&hr_res);
             async move {
                 if cfg.delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(cfg.delay_ms)).await;
@@ -289,7 +292,11 @@ fn build_provider_plugin(cfg: MockCfg) -> PluginBuilder {
                 let cref = req["change_ref"].as_str().ok_or_else(|| {
                     RpcError::new(RpcErrorCode::InvalidParams, "missing change_ref")
                 })?;
-                let rev = req.get("rev").and_then(Value::as_str).unwrap_or("s2");
+                let default_rev = {
+                    let ord = heads.lock().unwrap().get(cref).copied().unwrap_or(2);
+                    format!("s{ord}")
+                };
+                let rev = req.get("rev").and_then(Value::as_str).unwrap_or(&default_rev);
                 Ok(build_snapshot(&cfg, cref, rev, None))
             }
         })
@@ -484,12 +491,20 @@ fn build_provider_plugin(cfg: MockCfg) -> PluginBuilder {
         })
         .rpc_method("diff_provider/snapshot_capture", move |req: Value| {
             let cfg = Arc::clone(&ccap);
+            let heads = Arc::clone(&hr_cap);
             async move {
                 let cref = req["change_ref"].as_str().unwrap_or("");
+                let ord = {
+                    let mut g = heads.lock().unwrap();
+                    let next = g.get(cref).copied().unwrap_or(2) + 1;
+                    g.insert(cref.to_string(), next);
+                    next
+                };
+                let rev_id = format!("s{ord}");
                 Ok(json!({
-                    "rev_id": "s3",
-                    "ordinal": 3,
-                    "snapshot_hash": snap_hash(&cfg.id, cref, "s3"),
+                    "rev_id": rev_id,
+                    "ordinal": ord,
+                    "snapshot_hash": snap_hash(&cfg.id, cref, &rev_id),
                     "base_rev": "base1",
                     "parent_revs": [],
                     "label": req.get("label").cloned().unwrap_or(Value::Null),

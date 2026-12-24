@@ -5,7 +5,7 @@ description: >-
   breaking kernel boundaries—tying together `imp inspect` (*scratch* dry-runs,
   hooks, tools, schemas, trace), Command Palette (`Cmd+Shift+P`) LLM hacking,
   declarative extensions (SKILL.md, tools/*.toml, windows, ViewSpec /
-  ui_construct), sandboxed /widget_frame widgets, and OOP plugin.toml bundles.
+  ui_construct), sandboxed <imp-frame> widgets, and OOP plugin.toml bundles.
 tags:
   - impromptu
   - hacking
@@ -81,7 +81,7 @@ declarative zero-Rust extensions before adding Rust crates:
 | Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`specs/workflows.md`) |
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/ui-construct/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/create-layout/SKILL.md`) |
-| Custom interactive pane (zero UI rebuild) | Tier-3 `[[widgets]]` (`mode = "iframe"` `/widget_frame` or `mode = "module"`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.IMP_WIDGET` / `@imp/*`) |
+| Custom interactive pane (zero UI rebuild) | Tier-3 `[[ui.blocks]]` (`imp.frame@1` `<imp-frame>` / `/api/frame`, or 1P `imp.module@1`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.impFrame` / `@imp/*`) |
 | Stateful daemon / custom model (`[[models]]` `schemes`) / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1 + optional `[setup]`) | `[[stack]]` layer `plugins/<name>/` (`base` -> `user`; `skills/create-plugin/SKILL.md`, `plugins/README.md`, `specs/plugin-setup.md`) |
 | Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | Plain `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `plugins/<name>/` (or external `[plugins].roots`), composed in `[agents.<id>]` (`specs/agent-runtimes.md`, `skills/create-plugin/SKILL.md`) |
 
@@ -112,27 +112,36 @@ declarative zero-Rust extensions before adding Rust crates:
     `~/.config/impromptu/ui/widgets/<id>.view.json` and can be persisted in
     `~/.config/impromptu/ui/layouts/` as `.layout.json` specs.
 
-### B. Add a Custom Pane or OOP Plugin Widget (`plugin.toml` + `/widget_frame`)
+### B. Add a Custom Pane or OOP Plugin Block (`plugin.toml` + `<imp-frame>`)
 
 1.  Scaffold a new plugin directory with
     `skills/create-plugin/scripts/scaffold.py` (see
     `skills/create-plugin/SKILL.md` for `asset`, `oop`, `inproc`, `--with-ui`,
     `--with-skill`, `--contract`, `--requires-bin`, `--secret`,
     `--with-auth-probe`, `--with-config-schema`, and the mandatory `tests/` +
-    `<dir>/verifiers/verify.sh` layout), or declare `[[widgets]]` inside an
-    existing `plugin.toml`.
-2.  For `mode = "iframe"` (`/widget_frame`), build static HTML/TS assets using
-    `tokens.css` variables (no fixed hex colors) and `window.IMP_WIDGET`:
-    -   Subscribe to live allowlisted table snapshots via `onUpdate(fn)` and
-        read cached rows with `table(name)`.
-    -   Use `store(action, params)` for allowlisted Store reads/commits,
-        `action(cmd, payload)` to invoke plugin `widget_action` handlers,
-        `confirmOneWay(req)` for irreversible operations, and
-        `emit('pane.select', ...)` to sync companion panes.
-    -   Declare `tables = [...]` explicitly in `[[widgets]]` (unlisted tables
-        fail closed with `403`).
-3.  For `mode = "module"`, author strict TypeScript under
-    `plugins/*/ui/*.ts` using `@imp/{theme,core,components}`, compile via
+    `<dir>/verifiers/verify.sh` layout), or declare `[[ui.blocks]]`
+    (`specs/blocks.md` §7.1; legacy `[[widgets]]` is still adapted read-only as
+    sandboxed `imp.frame@1` and checked by `imp ui check`) inside an existing
+    `plugin.toml`.
+2.  For sandboxed `imp.frame@1` blocks (`<imp-frame>`, `POST /api/frame` ->
+    single-use `GET /api/frame/{cap}` with cap-scoped CORS assets), build
+    compiled ES2022 modules using `ui/theme/tokens.css` variables (no fixed hex
+    colors) and frozen `window.impFrame` (`ui/src/frame.rs`,
+    `ui/src/widget_sandbox.d.ts`):
+    -   Await `window.impFrame.ready`, subscribe to live updates and theme
+        changes via `onSync(fn)` and `onTheme(fn)`, and call `notifyReady()`.
+    -   Use `state(method, payload)` (`read`, `commit`, `local`, `probeOp`,
+        `sub`, `unsub`) for capability-scoped Store/local access,
+        `dispatch(command, args)` for host-mediated commands (including
+        `one-way` confirmation — guests never invoke confirmation directly),
+        `setSelection(selection)` / `open(intent)` to coordinate with the host,
+        and `registerTools(decls, state)` for frame-scoped tools.
+    -   Grant `allow = ["widgets"]` explicitly under `[plugins.<name>]`, and
+        declare explicit block capabilities (or `tables = [...]` on legacy
+        `[[widgets]]`; unlisted tables fail closed with `403`).
+3.  For first-party `imp.module@1` UIs (`trust === "first-party"` only), author
+    strict TypeScript under `plugins/*/ui/*.ts` using
+    `@imp/{theme,core,components}`, compile via
     `./ui/scripts/build_frontend.sh`, and never commit plain `.js` sources
     outside `dist/`.
 

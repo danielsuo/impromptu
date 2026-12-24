@@ -27,6 +27,7 @@ pub const INBOX_KIND_TOOL_ACCESS_REQUEST: &str = "tool_access_request";
 pub const INBOX_KIND_REVIEW_REQUEST: &str = "review_request";
 pub const INBOX_KIND_DIGEST: &str = "digest";
 pub const INBOX_KIND_ELEVATION_REQUEST: &str = "elevation_request";
+pub const INBOX_KIND_SETUP_REQUIRED: &str = "setup_required";
 
 pub const DECISION_REQUESTED_EVENT: &str = "decision.requested";
 pub const DECISION_RESOLVED_EVENT: &str = "decision.resolved";
@@ -36,6 +37,8 @@ pub const REVIEW_REQUESTED_EVENT: &str = "review.requested";
 pub const REVIEW_RESPONDED_EVENT: &str = "review.responded";
 pub const DIGEST_CREATED_EVENT: &str = "digest.created";
 pub const DIGEST_ACKNOWLEDGED_EVENT: &str = "digest.acknowledged";
+pub const SETUP_REQUIRED_EVENT: &str = "plugin.setup_required";
+pub const SETUP_RESOLVED_EVENT: &str = "plugin.setup_resolved";
 
 /// Registered target node kinds that an [`InboxSubjectEdge`] (`inbox_for`) may reference.
 pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
@@ -47,6 +50,7 @@ pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "digest",
     "branch",
     "request",
+    "plugin",
 ];
 
 const DEFAULT_INBOX_CATCHUP_INTERVAL: Duration = Duration::from_millis(500);
@@ -158,16 +162,18 @@ pub enum InboxItemKind {
     ElevationRequest,
     ReviewRequest,
     Digest,
+    SetupRequired,
 }
 
 impl InboxItemKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::InputRequest,
         Self::DecisionRequest,
         Self::ToolAccessRequest,
         Self::ElevationRequest,
         Self::ReviewRequest,
         Self::Digest,
+        Self::SetupRequired,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -178,6 +184,7 @@ impl InboxItemKind {
             Self::ElevationRequest => INBOX_KIND_ELEVATION_REQUEST,
             Self::ReviewRequest => INBOX_KIND_REVIEW_REQUEST,
             Self::Digest => INBOX_KIND_DIGEST,
+            Self::SetupRequired => INBOX_KIND_SETUP_REQUIRED,
         }
     }
 
@@ -186,7 +193,8 @@ impl InboxItemKind {
             Self::InputRequest
             | Self::DecisionRequest
             | Self::ToolAccessRequest
-            | Self::ElevationRequest => AttentionReason::Decision,
+            | Self::ElevationRequest
+            | Self::SetupRequired => AttentionReason::Decision,
             Self::ReviewRequest => AttentionReason::Review,
             Self::Digest => AttentionReason::Triage,
         }
@@ -206,7 +214,8 @@ impl InboxItemKind {
                 | "decision_request"
                 | "input_request"
                 | "tool_access_request"
-                | "elevation_request" => return AttentionReason::Decision,
+                | "elevation_request"
+                | "setup_required" => return AttentionReason::Decision,
                 _ => {}
             }
         }
@@ -221,8 +230,9 @@ impl InboxItemKind {
             "elevation_request" => Ok(Self::ElevationRequest),
             "review_request" => Ok(Self::ReviewRequest),
             "digest" | "pulse_digest" => Ok(Self::Digest),
+            "setup_required" => Ok(Self::SetupRequired),
             other => Err(format!(
-                "invalid inbox_kind '{other}' (expected input_request, decision_request, tool_access_request, elevation_request, review_request, or digest)"
+                "invalid inbox_kind '{other}' (expected input_request, decision_request, tool_access_request, elevation_request, review_request, digest, or setup_required)"
             )),
         }
     }

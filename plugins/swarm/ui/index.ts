@@ -1,11 +1,11 @@
 // plugins/swarm/ui — Single chronological Omni-Chat (`swarm.feed`, 0 channels), collapsible reply thread
 // (`swarm.thread`), passive top-right 4-mood animated cat pet (`swarm.agents_pet`), live agents roster
-// (`swarm.agents`), and `@mention` completion provider (`swarm.omnibox.mentions`) (WORKBENCH.md §§1.2, 2.3, 5.1-5.6).
+// (`swarm.agents`), and `@mention` completion provider (`swarm.omnibox.mentions`).
 
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
 import { createOmniboxVersionedCache } from '@imp/components/omnibox_helpers.js';
-import { type ReadonlySignal, effect } from '@imp/core/reactive.js';
+import { type ReadonlySignal, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord, OutboxActionExecutor } from '@imp/core/state.js';
 import type { WidgetManifest, WidgetRegistry, WidgetTrust } from '@imp/core/widgets.js';
 import '@imp/components/drawer.js';
@@ -15,6 +15,13 @@ import type { FrameHostBridge } from '@imp/components/frame.js';
 import { type ImpNavStack, defineNavStack } from '@imp/components/nav_stack.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import type { AgentsApiClient } from './agent_crud.js';
+import { type WaitingSubscribeStoreDelta, acquireWaitingStore } from './waiting.js';
+import {
+  SWARM_AGENT_DETAIL_KIND,
+  SWARM_AGENT_DETAIL_MANIFEST,
+  createSwarmAgentDetailFactory,
+  mountSwarmAgentDetail,
+} from './agent_pane.js';
 import {
   SWARM_AGENTS_KIND,
   SWARM_AGENTS_MANIFEST,
@@ -94,6 +101,8 @@ import {
   resolveWorkAssignee,
   stripAgentPrincipal,
 } from './graph.js';
+import { type SwarmOmniboxConfig, createSwarmGoProvider } from './search_tags.js';
+export { createSwarmGoProvider };
 import { resolveViewerHandle } from './tokens.js';
 import {
   SWARM_THREAD_KIND,
@@ -113,6 +122,7 @@ export const SWARM_WIDGET_MANIFESTS: readonly WidgetManifest[] = Object.freeze([
   SWARM_THREAD_MANIFEST,
   SWARM_AGENTS_PET_MANIFEST,
   SWARM_AGENTS_MANIFEST,
+  SWARM_AGENT_DETAIL_MANIFEST,
 ]);
 
 export interface RegisterSwarmWidgetsOptions extends ClassifyMoodOptions {
@@ -135,19 +145,13 @@ export interface RegisterSwarmWidgetsOptions extends ClassifyMoodOptions {
   readonly signal?: AbortSignal;
 }
 
-export interface SwarmOmniboxConfig {
-  readonly enabled?: boolean;
-  readonly nodeTags?: readonly string[];
-  readonly excludeTags?: readonly string[];
-  readonly excludeTagPrefixes?: readonly string[];
-}
-
 /** Domain-free plugin widget host interface passed by any v2 shell (`ui/core/widgets.ts`). */
 export interface SwarmPluginWidgetHost {
   readonly signal: AbortSignal;
   readonly document?: Document;
   readonly view?: ReadonlySignal<string>;
   readonly state?: AnyUiState;
+  readonly subscribeStoreDelta?: WaitingSubscribeStoreDelta;
   readonly client?: ImpClient;
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly EdgeRecord[];
@@ -166,6 +170,54 @@ export interface SwarmPluginWidgetHost {
     readonly ariaLabel: string;
     readonly viewId: string;
   }) => void;
+}
+
+export interface SwarmWorkbenchPageHook {
+  readonly id: 'chat' | 'agents';
+  readonly unread?: ReadonlySignal<{ readonly count: number; readonly mentions?: number }>;
+  readonly isDetailOpen?: (params: Readonly<Record<string, string>>) => boolean;
+  readonly onUnwindDetail?: (params: Readonly<Record<string, string>>) => Readonly<Record<string, string>> | null;
+  readonly getContextPrefill?: (params: Readonly<Record<string, string>>) => string;
+}
+
+export interface SwarmWorkbenchHost {
+  readonly document?: Document;
+  readonly navigateView: (view: string, extra?: Readonly<Record<string, string>>) => void;
+  readonly openDetail?: (value: string, opts?: { readonly pageId?: string; readonly focusOmnibox?: boolean }) => boolean;
+  readonly closeDetail?: (pageId?: string) => boolean;
+  readonly openThread?: (threadId: string, opts?: { readonly focusOmnibox?: boolean }) => void;
+  readonly closeThread?: () => boolean;
+  readonly registerPlugin: (contribution: {
+    readonly plugin: 'swarm';
+    readonly pageHooks: readonly SwarmWorkbenchPageHook[];
+    readonly composer: {
+      readonly commandId: 'swarm.message.send';
+      readonly targetPageId: 'chat';
+      readonly detailParam: 'thread';
+      readonly supportsAttachments: true;
+    };
+    readonly commands: readonly CommandSpec[];
+    readonly slashAliases: readonly {
+      readonly slash: string;
+      readonly title: string;
+      readonly commandId: string;
+      readonly description: string;
+      readonly icon?: string;
+      readonly parseArgs?: (raw: string) => Readonly<Record<string, unknown>> | null;
+    }[];
+  }) => () => void;
+}
+
+const PREFILL_HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** Computes the `@<agent> ` omnibox prefill for an `agents` detail route (empty on human profiles). */
+export function resolveSwarmAgentsPrefill(params: Readonly<Record<string, string>>): string {
+  if (params['human']) return '';
+  const raw = (params['agent'] || params['focus'] || '').trim().replace(/^@+/, '');
+  if (!raw || /^(?:human|role):/i.test(raw)) return '';
+  const stripped = raw.replace(/^agent:/i, '').trim().replace(/^@+/, '');
+  if (!stripped || stripped.includes(':') || /^(?:system|store)$/i.test(stripped)) return '';
+  return PREFILL_HANDLE_RE.test(stripped) ? `@${stripped} ` : '';
 }
 
 const DEFAULT_STORE_INCLUDE_TAGS = ['channel', 'message', 'task', 'goal', 'agent'] as const;
@@ -460,101 +512,6 @@ export function createSwarmOmniboxProvider(
   };
 }
 
-const AGENT_GO_FILTERS: readonly (readonly [string, string, string])[] = [
-  ['all', 'All agents', 'Show the full agent roster'],
-  ['attention', 'Needs attention', 'Agents waiting on input or stalled'],
-  ['working', 'Working', 'Agents running an active turn'],
-  ['idle', 'Idle', 'Online agents ready for work'],
-  ['offline', 'Offline', 'Stopped or disconnected agents'],
-];
-
-/**
- * Creates the opt-in `swarm.omnibox.go` provider (`>`) exposing visible Chat channels
- * (`main`, user, and plugin channels) plus Agents status filters and live agents.
- */
-export function createSwarmGoProvider(
-  state: AnyUiState,
-  opts: {
-    readonly signal: AbortSignal;
-    readonly document?: Document | null;
-    readonly view?: ReadonlySignal<string>;
-    readonly omniboxConfig?: SwarmOmniboxConfig;
-    readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
-  },
-): OmniboxProvider {
-  if (opts.omniboxConfig?.enabled !== true) {
-    return { id: 'swarm.omnibox.go', triggers: ['>'], query: () => [] };
-  }
-  const bus = opts.document ? acquireSwarmBus(opts.document, opts.signal) : null;
-  const chSig = queryNodes(state, undefined, opts.signal, CHANNEL_QUERY_TAGS);
-  const actorSig = queryNodes(state, undefined, opts.signal, ['actor', 'agent']);
-  return {
-    id: 'swarm.omnibox.go',
-    triggers: ['>'],
-    query: ({ query, signal }) => {
-      if (signal.aborted || opts.signal.aborted) return [];
-      const activeView = (opts.view?.peek() ?? bus?.route.peek().view ?? '').trim().toLowerCase();
-      const inChat = activeView === 'chat';
-      const inAgents = activeView === 'agents';
-      const hasQuery = query.trim().length > 0;
-      const chNodes = bus ? mergeChannelNodes(chSig.peek().items, bus.channelOverlay.peek()) : chSig.peek().items;
-      const visible = buildVisibleChannels(projectPluginChannels(chNodes), projectUserChannels(chNodes));
-      const activeCh = inChat && bus ? (bus.activeChannel.peek() || MAIN_CHANNEL) : '';
-      const out: OmniboxItem[] = visible.map((ch, idx) => ({
-        id: `swarm.go:channel:${ch.id}`,
-        label: `> ${ch.label}`,
-        description: clipText(ch.description || (ch.source === 'plugin' ? 'Plugin channel' : 'Channel'), 72),
-        category: 'Channels',
-        icon: 'inbox',
-        badge: activeCh === ch.id ? 'Current' : 'channel',
-        keywords: [ch.id, ch.label, ...(ch.plugin ? [ch.plugin] : []), 'channel'],
-        scoreBoost: (inChat ? 560 : 260) - Math.min(40, idx),
-        onSelect: () => { opts.navigate?.({ view: 'chat', channel: ch.id === MAIN_CHANNEL ? '' : ch.id, thread: '' }); },
-      }));
-      if (inAgents || hasQuery) {
-        AGENT_GO_FILTERS.forEach(([status, label, description], idx) => {
-          out.push({
-            id: `swarm.go:agents:${status}`,
-            label,
-            description,
-            category: 'Agent filters',
-            icon: 'filter',
-            badge: 'Filter',
-            keywords: [status, label, 'agent', 'agents', 'filter'],
-            scoreBoost: (inAgents ? 560 : 120) - idx,
-            onSelect: () => { opts.navigate?.({ view: 'agents', status, q: '', agent: '', human: '', focus: '' }); },
-          });
-        });
-        const seen = new Set<string>();
-        for (const node of actorSig.peek().items) {
-          if (seen.size >= 60) break;
-          const tags = Array.isArray(node.tags) ? node.tags : [];
-          if (node.deleted || !tags.includes('agent') || tags.includes('human') || node.id.startsWith('human:')) continue;
-          const body = recOf(node.body);
-          const name = stripAgentPrincipal(node.id || strOf(body, 'name'));
-          if (!name || seen.has(name)) continue;
-          seen.add(name);
-          const role = strOf(body, 'role') || strOf(recOf(body?.['spec']), 'role') || tags.find((t) => t.startsWith('role:'))?.slice(5) || '';
-          const status = strOf(body, 'status') || strOf(recOf(body?.['meta']), 'status') || (tags.includes('stopped') ? 'offline' : 'online');
-          const live = status === 'online' || status === 'working';
-          out.push({
-            id: `swarm.go:agent:${name}`,
-            label: `@${name}`,
-            description: [role, status].filter(Boolean).join(' \u00b7 ') || 'Agent',
-            category: 'Agents',
-            icon: 'bot',
-            badge: status,
-            keywords: [name, role, status, 'agent'],
-            scoreBoost: (inAgents ? 480 : 110) + (live ? 15 : 0),
-            onSelect: () => { opts.navigate?.({ view: 'agents', agent: name, human: '', focus: '' }); },
-          });
-        }
-      }
-      return out;
-    },
-  };
-}
-
 /**
  * Publishes the unified persisted Chat unread count while `swarm.feed` is unmounted (e.g. cold boot
  * on `Agents`, `Quota`, or `Settings`), yielding cleanly without flicker as soon as `swarm.feed` mounts.
@@ -745,19 +702,14 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
     ...(host?.getEdges ? { getEdges: host.getEdges } : {}),
     ...(host?.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
   });
-  host?.registerChromeWidget?.({
-    id: 'agents',
-    widgetId: SWARM_AGENTS_PET_KIND,
-    slot: 'bottom-nav',
-    order: 40,
-    icon: 'cat',
-    ariaLabel: 'Agents',
-    viewId: 'agents',
-  });
   if (host?.state && host.signal) {
     const state = host.state;
     const signal = host.signal;
     const bgDoc = host.document ?? (typeof document !== 'undefined' ? document : null);
+    if (host.subscribeStoreDelta && bgDoc) {
+      const wBus = acquireSwarmBus(bgDoc, signal);
+      acquireWaitingStore(wBus).attachStoreDelta(host.subscribeStoreDelta, signal);
+    }
     if (isSwarmOutboxState(state)) {
       const obBus = bgDoc ? acquireSwarmBus(bgDoc, signal) : null;
       if (obBus) {
@@ -974,6 +926,134 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
   }
 }
 
+/**
+ * Standard Workbench plugin entrypoint wiring `swarm`'s `chat` & `agents` page hooks,
+ * `composer` (`swarm.message.send`), and plugin-owned thread/chat commands (`specs/workbench.md` §7.3).
+ */
+export function registerWorkbenchPlugin(wb: SwarmWorkbenchHost): () => void {
+  const ac = new AbortController();
+  const doc = wb.document ?? (typeof document !== 'undefined' ? document : null);
+  const unreadSig = signal<{ readonly count: number; readonly mentions?: number }>({ count: 0, mentions: 0 });
+
+  const onUnread = (ev: Event): void => {
+    const d = (ev as CustomEvent<Record<string, unknown> | null>).detail;
+    if (!d || typeof d !== 'object' || d['view'] !== 'chat') return;
+    const rawCount = d['count'];
+    if (rawCount === null) {
+      if (unreadSig.peek().count !== 0 || (unreadSig.peek().mentions ?? 0) !== 0) {
+        unreadSig.value = { count: 0, mentions: 0 };
+      }
+      return;
+    }
+    if (typeof rawCount !== 'number' || !Number.isFinite(rawCount) || rawCount < 0) return;
+    const count = Math.floor(rawCount);
+    const rawMentions = d['mentions'];
+    const mentions =
+      typeof rawMentions === 'number' && Number.isFinite(rawMentions) && rawMentions >= 1
+        ? Math.min(count, Math.floor(rawMentions))
+        : 0;
+    const cur = unreadSig.peek();
+    if (cur.count !== count || (cur.mentions ?? 0) !== mentions) {
+      unreadSig.value = { count, mentions };
+    }
+  };
+  doc?.addEventListener(CHAT_VIEW_UNREAD_EVENT, onUnread, { signal: ac.signal });
+
+  const commands: readonly CommandSpec[] = [
+    {
+      id: 'swarm.thread.open',
+      title: 'Open reply thread',
+      description: 'Open a message reply thread in the Chat split pane.',
+      category: 'Chat',
+      door: 'two-way',
+      capabilities: [],
+      expose: { omnibox: false, webmcp: 'inspect' },
+      run: (args) => {
+        const tid = typeof args['threadId'] === 'string' ? args['threadId'].trim() : '';
+        if (!tid) return;
+        const focusOmnibox = Boolean(args['focusOmnibox']);
+        if (wb.openDetail) wb.openDetail(tid, { pageId: 'chat', focusOmnibox });
+        else wb.openThread?.(tid, { focusOmnibox });
+      },
+    },
+    {
+      id: 'swarm.thread.close',
+      title: 'Close thread',
+      description: 'Close the active reply thread pane.',
+      category: 'Chat',
+      door: 'two-way',
+      capabilities: [],
+      run: () => (wb.closeDetail ? wb.closeDetail('chat') : (wb.closeThread?.() ?? false)),
+    },
+    {
+      id: 'swarm.chat.find',
+      title: 'Find in Chat',
+      description: 'Filter Omni-Chat messages by text, @agent, or tag.',
+      category: 'Chat',
+      door: 'two-way',
+      capabilities: [],
+      run: (args) => {
+        const q = typeof args['q'] === 'string' ? args['q'] : '';
+        wb.navigateView('chat', { q });
+      },
+    },
+    {
+      id: 'swarm.chat.mark_read',
+      title: 'Mark Chat as read',
+      description: 'Clear unread Chat indicator.',
+      category: 'Chat',
+      door: 'two-way',
+      capabilities: [],
+      run: () => {
+        unreadSig.value = { count: 0, mentions: 0 };
+        doc?.dispatchEvent(new CustomEvent(CHAT_MARK_READ_EVENT, { detail: { view: 'chat' } }));
+      },
+    },
+  ];
+
+  const unregister = wb.registerPlugin({
+    plugin: 'swarm',
+    composer: {
+      commandId: 'swarm.message.send',
+      targetPageId: 'chat',
+      detailParam: 'thread',
+      supportsAttachments: true,
+    },
+    pageHooks: [
+      { id: 'chat', unread: unreadSig },
+      {
+        id: 'agents',
+        isDetailOpen: (p) => Boolean((p['human'] ?? '') || (p['agent'] ?? '') || (p['view'] === 'agents' && (p['focus'] ?? ''))),
+        onUnwindDetail: (p) => (p['human'] ? { view: 'chat', agent: '', human: '', focus: '' } : null),
+        getContextPrefill: resolveSwarmAgentsPrefill,
+      },
+    ],
+    commands,
+    slashAliases: [
+      {
+        slash: 'find',
+        title: '/find',
+        commandId: 'swarm.chat.find',
+        description: 'Filter Omni-Chat messages',
+        icon: 'search',
+        parseArgs: (raw: string) => ({ q: raw }),
+      },
+      {
+        slash: 'mark-read',
+        title: '/mark-read',
+        commandId: 'swarm.chat.mark_read',
+        description: 'Clear unread mention indicator',
+        icon: 'check',
+      },
+    ],
+  });
+
+  return () => {
+    ac.abort();
+    unregister();
+  };
+}
+
 /** Registers all 4 `plugins/swarm/ui` v0 widgets (`swarm.feed`, `swarm.thread`, `swarm.agents_pet`, `swarm.agents`). */
 export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwarmWidgetsOptions = {}): void {
   const trust: WidgetTrust = opts.trust ?? 'first-party';
@@ -1023,6 +1103,7 @@ export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwa
   registry.register(SWARM_THREAD_MANIFEST, { ...common, factory: createSwarmThreadFactory(threadOpts) });
   registry.register(SWARM_AGENTS_PET_MANIFEST, { ...common, factory: createSwarmAgentsPetFactory(petOpts) });
   registry.register(SWARM_AGENTS_MANIFEST, { ...common, factory: createSwarmAgentsFactory(agentOpts) });
+  registry.register(SWARM_AGENT_DETAIL_MANIFEST, { ...common, factory: createSwarmAgentDetailFactory() });
 }
 
 export {
@@ -1030,16 +1111,20 @@ export {
   SWARM_AGENTS_MANIFEST,
   SWARM_AGENTS_PET_KIND,
   SWARM_AGENTS_PET_MANIFEST,
+  SWARM_AGENT_DETAIL_KIND,
+  SWARM_AGENT_DETAIL_MANIFEST,
   SWARM_FEED_KIND,
   SWARM_FEED_MANIFEST,
   SWARM_THREAD_KIND,
   SWARM_THREAD_MANIFEST,
   buildThreadOmniboxContext,
+  createSwarmAgentDetailFactory,
   createSwarmAgentsFactory,
   createSwarmAgentsPetFactory,
   createSwarmFeedFactory,
   createSwarmMentionsProvider,
   createSwarmThreadFactory,
+  mountSwarmAgentDetail,
   mountSwarmAgents,
   mountSwarmAgentsPet,
   mountSwarmFeed,

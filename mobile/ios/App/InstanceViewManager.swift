@@ -207,6 +207,7 @@ protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManager(_ manager: InstanceViewManager, shareOutTitle title: String?, text: String?, url: URL?) async -> Bool
     func instanceViewManager(_ manager: InstanceViewManager, triggerHaptic kind: HapticKind)
     func instanceViewManagerDidRequestSwitcher(_ manager: InstanceViewManager)
+    func instanceViewManager(_ manager: InstanceViewManager, didDetachActiveSlot pairingId: String)
     func instanceViewManager(_ manager: InstanceViewManager, didFallback pairingId: String, reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
     func instanceViewManager(_ manager: InstanceViewManager, didUpdateRegistry registry: InstanceRegistry)
     func instanceViewManager(_ manager: InstanceViewManager, didSignOut pairingId: String, result: DisconnectResult)
@@ -214,10 +215,11 @@ protocol InstanceViewManagerDelegate: AnyObject {
     func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets
 }
 
-/// Outcome returned when `InstanceViewManager.openOffline` finishes its masked boot attempt.
+/// Outcome returned when a masked cached-shell boot attempt (`openOffline` / `beginOptimisticOpen`) settles.
 enum OfflineOpenOutcome {
     case opened
     case fallback(reason: FallbackReason, registry: InstanceRegistry)
+    case cancelled
 }
 
 /// One isolated Zone B `InstanceView` bound to a single `pairing_id` and `WKWebsiteDataStore(forIdentifier:)`.
@@ -236,10 +238,17 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var eventChannel: String
     private var eventToken: String
     private var isOfflineBootActive = false
+    private(set) var isOptimisticBootActive = false
+    private(set) var isBootCancelled = false
+    private(set) var bootGeneration: UInt64?
+    private(set) var scriptBootGeneration: UInt64?
+    private var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
+    private var isPaused = false
     private var watchdogTask: Task<Void, Never>?
     private var refreshTimerTask: Task<Void, Never>?
     private var pendingOfflineOpen: CheckedContinuation<OfflineOpenOutcome, Never>?
+    private var completedOfflineOutcome: (generation: UInt64, outcome: OfflineOpenOutcome)?
     private weak var owner: InstanceViewManager?
 
     init(
@@ -352,16 +361,28 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     ) {
         cancelWatchdog()
         if reuseIfWarm, isWarmOnline {
+            isOptimisticBootActive = false
+            isBootCancelled = false
+            bootGeneration = nil
+            completedOfflineOutcome = nil
             setLoadingMask(visible: false)
             if let route {
                 emitEvent(kind: "deepLink", payload: route.toJSONValue())
             }
             return
         }
+        cancelPendingOfflineContinuation()
         isOfflineBootActive = false
+        isOptimisticBootActive = false
+        isBootCancelled = false
         hasCompletedOnlineLoad = false
+        loadedFromCachedShell = false
+        isPaused = false
+        bootGeneration = nil
+        scriptBootGeneration = nil
+        completedOfflineOutcome = nil
         gate.activationGate.reset()
-        installBootstrapScript(initialInsets: insets, enableOfflineBootGuard: false)
+        installBootstrapScript(initialInsets: insets, enableOfflineBootGuard: false, bootGeneration: nil)
         setLoadingMask(visible: false)
 
         var request = URLRequest(url: entryURL, cachePolicy: .useProtocolCachePolicy)
@@ -375,24 +396,165 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         shellURL: URL,
         timeoutSeconds: TimeInterval,
         insets: SafeInsets,
-        fallbackRegistry: InstanceRegistry
+        generation: UInt64?
     ) async -> OfflineOpenOutcome {
-        if let prior = pendingOfflineOpen {
-            pendingOfflineOpen = nil
-            prior.resume(returning: .fallback(reason: .offlineBootLatched, registry: fallbackRegistry))
+        beginOfflineLoad(
+            shellURL: shellURL,
+            timeoutSeconds: timeoutSeconds,
+            insets: insets,
+            generation: generation,
+            optimistic: false
+        )
+        return await awaitOfflineLoad(generation: generation)
+    }
+
+    func beginOfflineLoad(
+        shellURL: URL,
+        timeoutSeconds: TimeInterval,
+        insets: SafeInsets,
+        generation: UInt64?,
+        optimistic: Bool
+    ) {
+        cancelPendingOfflineContinuation()
+        completedOfflineOutcome = nil
+        isOptimisticBootActive = optimistic
+        startOfflineRequest(
+            shellURL: shellURL,
+            timeoutSeconds: timeoutSeconds,
+            insets: insets,
+            generation: generation
+        )
+    }
+
+    func awaitOfflineLoad(generation: UInt64?) async -> OfflineOpenOutcome {
+        if let generation, bootGeneration != generation {
+            return .cancelled
         }
+        if isBootCancelled {
+            return .cancelled
+        }
+        if let generation,
+           let done = completedOfflineOutcome,
+           done.generation == generation,
+           !isOfflineBootActive {
+            return done.outcome
+        }
+        if !isOfflineBootActive {
+            return webView != nil ? .opened : .cancelled
+        }
+        cancelPendingOfflineContinuation()
         return await withCheckedContinuation { continuation in
             self.pendingOfflineOpen = continuation
-            self.startOfflineRequest(shellURL: shellURL, timeoutSeconds: timeoutSeconds, insets: insets)
         }
     }
 
-    private func startOfflineRequest(shellURL: URL, timeoutSeconds: TimeInterval, insets: SafeInsets) {
+    func reuseWarmForOptimistic(generation: UInt64) {
+        cancelWatchdog()
+        cancelPendingOfflineContinuation()
+        bootGeneration = generation
+        isBootCancelled = false
+        isOptimisticBootActive = true
+        isOfflineBootActive = false
+        completedOfflineOutcome = (generation, .opened)
+        setLoadingMask(visible: false)
+    }
+
+    func promoteToOnline(
+        generation: UInt64,
+        bufferedRoutes: [InstanceRoute],
+        insets: SafeInsets
+    ) -> Bool {
+        guard webView != nil,
+              !isBootCancelled,
+              !isOfflineBootActive,
+              bootGeneration == generation else {
+            return false
+        }
+        cancelWatchdog()
+        isOptimisticBootActive = false
+        hasCompletedOnlineLoad = true
+        setLoadingMask(visible: false)
+        // Disarm the offline guard in the live document and for any future in-page reload while
+        // preserving the live document's eventChannel/eventToken (zero reload).
+        installBootstrapScript(
+            initialInsets: insets,
+            enableOfflineBootGuard: false,
+            bootGeneration: scriptBootGeneration,
+            rotateEventChannel: false
+        )
+        emitEvent(kind: "disarmOfflineGuard", payload: nil)
+        emitEvent(kind: "insets", payload: insets.toJSONValue())
+        for route in bufferedRoutes {
+            emitEvent(kind: "deepLink", payload: route.toJSONValue())
+        }
+        // Notify Zone B to reopen SSE, drain the outbox, and schedule any background shell rewarm
+        // strictly after the caller has injected the minted session cookie.
+        if isPaused {
+            emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(0)]))
+        }
+        emitEvent(kind: "network", payload: .object(["online": .bool(true)]))
+        _ = resolveOfflineOpen(.opened)
+        return true
+    }
+
+    func settleOptimisticOffline(generation: UInt64) {
+        guard bootGeneration == generation, !isBootCancelled else { return }
+        isOptimisticBootActive = false
+        if !isOfflineBootActive {
+            setLoadingMask(visible: false)
+            if isPaused {
+                emitEvent(kind: "resume", payload: .object(["hiddenMs": .int(0)]))
+            }
+        }
+    }
+
+    func cancelOptimisticBoot(generation: UInt64) {
+        guard bootGeneration == generation else { return }
+        isOptimisticBootActive = false
+        isBootCancelled = true
+        warmer.cancel()
+        if isOfflineBootActive {
+            cancelWatchdog()
+            isOfflineBootActive = false
+            webView?.stopLoading()
+            setLoadingMask(visible: false)
+        }
+        completedOfflineOutcome = (generation, .cancelled)
+        cancelPendingOfflineContinuation()
+    }
+
+    func resolveShellStateGeneration(reported: UInt64?) -> (accepted: Bool, generation: UInt64?) {
+        guard webView != nil, !isBootCancelled else { return (false, nil) }
+        if let reported {
+            guard reported == scriptBootGeneration else { return (false, nil) }
+            return (true, bootGeneration)
+        }
+        if scriptBootGeneration != nil {
+            return (false, nil)
+        }
+        return (true, bootGeneration)
+    }
+
+    private func startOfflineRequest(
+        shellURL: URL,
+        timeoutSeconds: TimeInterval,
+        insets: SafeInsets,
+        generation: UInt64?
+    ) {
         cancelWatchdog()
         isOfflineBootActive = true
+        isBootCancelled = false
         hasCompletedOnlineLoad = false
+        loadedFromCachedShell = true
+        isPaused = false
+        bootGeneration = generation
+        scriptBootGeneration = generation
         gate.activationGate.reset()
-        installBootstrapScript(initialInsets: insets, enableOfflineBootGuard: true)
+        installBootstrapScript(
+            initialInsets: insets,
+            enableOfflineBootGuard: true,
+            bootGeneration: generation
+        )
         setLoadingMask(visible: true)
 
         let request = URLRequest(
@@ -401,7 +563,26 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             timeoutInterval: timeoutSeconds
         )
         webView?.load(request)
-        scheduleWatchdog(seconds: timeoutSeconds, isProvisional: true)
+        scheduleWatchdog(seconds: timeoutSeconds, isProvisional: true, generation: generation)
+    }
+
+    private func cancelPendingOfflineContinuation() {
+        if let prior = pendingOfflineOpen {
+            pendingOfflineOpen = nil
+            prior.resume(returning: .cancelled)
+        }
+    }
+
+    private func resolveOfflineOpen(_ outcome: OfflineOpenOutcome) -> Bool {
+        if let gen = bootGeneration {
+            completedOfflineOutcome = (gen, outcome)
+        }
+        if let pending = pendingOfflineOpen {
+            pendingOfflineOpen = nil
+            pending.resume(returning: outcome)
+            return true
+        }
+        return false
     }
 
     func cancelInFlightWarm() {
@@ -417,6 +598,11 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func emitEvent(kind: String, payload: JSONValue?) {
+        if kind == "pause" {
+            isPaused = true
+        } else if kind == "resume" {
+            isPaused = false
+        }
         guard let webView,
               let currentURL = webView.url,
               serverURL.allowsImpHost(for: currentURL) else {
@@ -438,15 +624,17 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         webView.callAsyncJavaScript(script, arguments: args, in: nil, in: .page) { _ in }
     }
 
-    func teardown(fallbackRegistry: InstanceRegistry = .empty) {
+    func teardown() {
         cancelWatchdog()
         refreshTimerTask?.cancel()
         refreshTimerTask = nil
         warmer.cancel()
-        if let pending = pendingOfflineOpen {
-            pendingOfflineOpen = nil
-            pending.resume(returning: .fallback(reason: .offlineShellFailed, registry: fallbackRegistry))
-        }
+        isBootCancelled = true
+        isOptimisticBootActive = false
+        isOfflineBootActive = false
+        hasCompletedOnlineLoad = false
+        completedOfflineOutcome = nil
+        cancelPendingOfflineContinuation()
         if let wv = webView {
             wv.stopLoading()
             wv.navigationDelegate = nil
@@ -460,17 +648,25 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         containerView.removeFromSuperview()
     }
 
-    private func installBootstrapScript(initialInsets: SafeInsets, enableOfflineBootGuard: Bool) {
+    private func installBootstrapScript(
+        initialInsets: SafeInsets,
+        enableOfflineBootGuard: Bool,
+        bootGeneration: UInt64? = nil,
+        rotateEventChannel: Bool = true
+    ) {
         guard let ucc = webView?.configuration.userContentController else { return }
-        eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        if rotateEventChannel {
+            eventChannel = "__imp_host_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+            eventToken = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        }
         ucc.removeAllUserScripts()
         let source = ImpHostScripts.makeBootstrapScript(
             pairedServer: serverURL,
             eventChannel: eventChannel,
             eventToken: eventToken,
             initialInsets: initialInsets,
-            enableOfflineBootGuard: enableOfflineBootGuard
+            enableOfflineBootGuard: enableOfflineBootGuard,
+            bootGeneration: bootGeneration
         )
         let script = WKUserScript(
             source: source,
@@ -494,13 +690,15 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         watchdogTask = nil
     }
 
-    private func scheduleWatchdog(seconds: TimeInterval, isProvisional: Bool) {
+    private func scheduleWatchdog(seconds: TimeInterval, isProvisional: Bool, generation: UInt64?) {
         cancelWatchdog()
         watchdogTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            await self.owner?.handleBootEvent(for: self) { machine in
-                isProvisional ? machine.provisionalWatchdogFired() : machine.readyWatchdogFired()
+            await self.owner?.handleBootEvent(for: self, generation: generation) { machine in
+                isProvisional
+                    ? machine.provisionalWatchdogFired(generation: generation)
+                    : machine.readyWatchdogFired(generation: generation)
             }
         }
     }
@@ -521,7 +719,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         case .none, .markNeedsRewarm, .clearOfflineShellOnly:
             return false
         case let .startReadyWatchdog(timeoutSeconds):
-            scheduleWatchdog(seconds: timeoutSeconds, isProvisional: false)
+            scheduleWatchdog(seconds: timeoutSeconds, isProvisional: false, generation: bootGeneration)
             return false
         case let .revealReady(bufferedRoutes):
             cancelWatchdog()
@@ -531,25 +729,27 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             for route in bufferedRoutes {
                 emitEvent(kind: "deepLink", payload: route.toJSONValue())
             }
-            if let pending = pendingOfflineOpen {
-                pendingOfflineOpen = nil
-                pending.resume(returning: .opened)
-            }
+            _ = resolveOfflineOpen(.opened)
             return false
         case let .reloadCachedOnce(url, _, timeoutSeconds):
-            startOfflineRequest(shellURL: url, timeoutSeconds: timeoutSeconds, insets: insets)
+            completedOfflineOutcome = nil
+            startOfflineRequest(
+                shellURL: url,
+                timeoutSeconds: timeoutSeconds,
+                insets: insets,
+                generation: bootGeneration
+            )
             return false
         case let .fallbackAndClearShell(reason):
             cancelWatchdog()
             isOfflineBootActive = false
             webView?.stopLoading()
-            setLoadingMask(visible: false)
-            if let pending = pendingOfflineOpen {
-                pendingOfflineOpen = nil
-                pending.resume(returning: .fallback(reason: reason, registry: registry))
-                return true // Caller of instance.open already receives the fallback response.
+            if !isOptimisticBootActive {
+                setLoadingMask(visible: false)
             }
-            return false
+            let resumed = resolveOfflineOpen(.fallback(reason: reason, registry: registry))
+            // Caller of instance.open handles fallback once the open (or parallel probe) settles.
+            return resumed || isOptimisticBootActive
         }
     }
 
@@ -583,13 +783,18 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             return
         }
 
+        let receivedBootGeneration = bootGeneration
         Task { @MainActor [weak self, weak owner] in
             guard let self, let owner else {
                 replyHandler(nil, BridgeError.encodeReplyError(code: "bridge_error", message: "Instance closed."))
                 return
             }
             do {
-                let reply = try await owner.dispatchImpHost(request, from: self)
+                let reply = try await owner.dispatchImpHost(
+                    request,
+                    from: self,
+                    receivedBootGeneration: receivedBootGeneration
+                )
                 try reply.validate(rejectTier1Keys: true)
                 replyHandler(reply.toFoundation(), nil)
             } catch let err as BridgeError {
@@ -630,9 +835,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         }
         decisionHandler(.cancel)
         if isOfflineBootActive {
+            let gen = bootGeneration
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.owner?.handleBootEvent(for: self) { $0.didFailProvisionalNavigation() }
+                await self.owner?.handleBootEvent(for: self, generation: gen) {
+                    $0.didFailProvisionalNavigation(generation: gen)
+                }
             }
             return
         }
@@ -655,11 +863,14 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if isOfflineBootActive {
+            let gen = bootGeneration
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.owner?.handleBootEvent(for: self) { $0.didFinishNavigation() }
+                await self.owner?.handleBootEvent(for: self, generation: gen) {
+                    $0.didFinishNavigation(generation: gen)
+                }
             }
-        } else if let url = webView.url, serverURL.allowsImpHost(for: url) {
+        } else if !loadedFromCachedShell, let url = webView.url, serverURL.allowsImpHost(for: url) {
             hasCompletedOnlineLoad = true
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -674,11 +885,14 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             return
         }
         if isOfflineBootActive {
+            let gen = bootGeneration
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.owner?.handleBootEvent(for: self) { $0.didFailProvisionalNavigation() }
+                await self.owner?.handleBootEvent(for: self, generation: gen) {
+                    $0.didFailProvisionalNavigation(generation: gen)
+                }
             }
-        } else {
+        } else if !isBootCancelled {
             let classified = HTTPTransportError.classify(error)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -693,27 +907,42 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             return
         }
         if isOfflineBootActive {
+            let gen = bootGeneration
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.owner?.handleBootEvent(for: self) { $0.didFailNavigation() }
+                await self.owner?.handleBootEvent(for: self, generation: gen) {
+                    $0.didFailNavigation(generation: gen)
+                }
             }
         }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let gen = bootGeneration
         Task { @MainActor [weak self] in
-            guard let self, let owner = self.owner else { return }
+            guard let self, let owner = self.owner, self.webView === webView else { return }
             let online = owner.currentEnvironment().isSatisfied
-            if self.hasCompletedOnlineLoad {
+            if self.hasCompletedOnlineLoad && !self.isOptimisticBootActive {
                 self.hasCompletedOnlineLoad = false
                 if online {
-                    webView.reload()
+                    if self.loadedFromCachedShell {
+                        await owner.reloadSlotOnline(self)
+                    } else {
+                        webView.reload()
+                    }
                 } else {
                     await owner.handleOnlineLoadFailed(for: self, tlsFailed: false)
                 }
                 return
             }
-            await owner.handleBootEvent(for: self) { $0.webContentProcessDidTerminate(isOnline: online) }
+            if self.hasCompletedOnlineLoad {
+                self.hasCompletedOnlineLoad = false
+            }
+            // Unpromoted cached-shell slots (including optimistic boots or transient-5xx offline
+            // sessions while NWPath is satisfied) recover via the single cached reload before fallback.
+            await owner.handleBootEvent(for: self, generation: gen) {
+                $0.webContentProcessDidTerminate(isOnline: false, generation: gen)
+            }
         }
     }
 
@@ -783,14 +1012,17 @@ final class InstanceViewManager {
         serverURL: NormalizedServerURL,
         entryURL: URL,
         session: SessionMintResult?,
-        route: InstanceRoute?
+        route: InstanceRoute?,
+        isCurrent: @MainActor () -> Bool = { true }
     ) async {
-        guard let uuid = instance.pairingUUID else { return }
+        guard isCurrent(), let uuid = instance.pairingUUID else { return }
         let slot = acquireSlot(pairingId: instance.pairingId, uuid: uuid, serverURL: serverURL)
         if let session {
             await slot.injectSessionCookie(session)
+            guard isCurrent(), slots[slot.pairingId] === slot else { return }
         }
         let proxy = await coordinator.proxyHeaders(forPairingId: instance.pairingId, serverURL: serverURL)
+        guard isCurrent(), slots[slot.pairingId] === slot else { return }
         activateSlot(slot)
         slot.loadOnline(
             entryURL: entryURL,
@@ -806,6 +1038,7 @@ final class InstanceViewManager {
         serverURL: NormalizedServerURL,
         shellURL: URL,
         timeoutSeconds: TimeInterval,
+        generation: UInt64?,
         registry: InstanceRegistry
     ) async -> OfflineOpenOutcome {
         guard let uuid = instance.pairingUUID else {
@@ -817,12 +1050,91 @@ final class InstanceViewManager {
             shellURL: shellURL,
             timeoutSeconds: timeoutSeconds,
             insets: currentInsets(),
-            fallbackRegistry: registry
+            generation: generation
         )
-        if case .fallback = outcome {
+        if case .fallback = outcome, activePairingId == slot.pairingId {
             deactivateActiveSlot()
         }
         return outcome
+    }
+
+    /// Mounts a warmed Zone B shell immediately (or reuses a warm in-memory LRU slot) while
+    /// `PairingCoordinator.completeOptimisticOpen` runs `probeServer` + `ensureSession` in parallel.
+    func beginOptimisticOpen(
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        shellURL: URL,
+        timeoutSeconds: TimeInterval,
+        generation: UInt64
+    ) async -> Bool {
+        guard let uuid = instance.pairingUUID else { return false }
+        let slot = acquireSlot(pairingId: instance.pairingId, uuid: uuid, serverURL: serverURL)
+        activateSlot(slot)
+        if slot.isWarmOnline {
+            slot.reuseWarmForOptimistic(generation: generation)
+            if let routes = await coordinator.markOptimisticWarmSlotReady(
+                pairingId: instance.pairingId,
+                generation: generation
+            ),
+               slots[slot.pairingId] === slot,
+               slot.bootGeneration == generation,
+               !slot.isBootCancelled {
+                for route in routes {
+                    slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
+                }
+            }
+            return true
+        }
+        slot.beginOfflineLoad(
+            shellURL: shellURL,
+            timeoutSeconds: timeoutSeconds,
+            insets: currentInsets(),
+            generation: generation,
+            optimistic: true
+        )
+        return true
+    }
+
+    func awaitOfflineOpen(pairingId: String, generation: UInt64) async -> OfflineOpenOutcome {
+        guard let slot = slots[pairingId.lowercased()] else { return .cancelled }
+        return await slot.awaitOfflineLoad(generation: generation)
+    }
+
+    func injectSessionCookie(
+        _ session: SessionMintResult,
+        pairingId: String,
+        generation: UInt64
+    ) async -> Bool {
+        let key = pairingId.lowercased()
+        guard let slot = slots[key],
+              slot.bootGeneration == generation,
+              !slot.isBootCancelled else {
+            return false
+        }
+        await slot.injectSessionCookie(session)
+        return slots[key] === slot && slot.bootGeneration == generation && !slot.isBootCancelled
+    }
+
+    func promoteOptimisticOpen(
+        pairingId: String,
+        generation: UInt64,
+        bufferedRoutes: [InstanceRoute]
+    ) -> Bool {
+        let key = pairingId.lowercased()
+        guard activePairingId == key, let slot = slots[key] else { return false }
+        return slot.promoteToOnline(
+            generation: generation,
+            bufferedRoutes: bufferedRoutes,
+            insets: currentInsets()
+        )
+    }
+
+    func settleOptimisticOffline(pairingId: String, generation: UInt64) {
+        slots[pairingId.lowercased()]?.settleOptimisticOffline(generation: generation)
+    }
+
+    func cancelOptimisticBoot(pairingId: String, generation: UInt64) {
+        slots[pairingId.lowercased()]?.cancelOptimisticBoot(generation: generation)
     }
 
     func deactivateActiveSlot() {
@@ -837,11 +1149,15 @@ final class InstanceViewManager {
     func destroySlot(pairingId: String) {
         let key = pairingId.lowercased()
         lru.remove(key)
-        if activePairingId == key {
+        let wasActive = activePairingId == key
+        if wasActive {
             activePairingId = nil
         }
         if let slot = slots.removeValue(forKey: key) {
             slot.teardown()
+        }
+        if wasActive {
+            delegate?.instanceViewManager(self, didDetachActiveSlot: key)
         }
     }
 
@@ -850,6 +1166,13 @@ final class InstanceViewManager {
         for id in evicted {
             evictSlot(id)
         }
+    }
+
+    func handleMemoryWarning() {
+        evictIdleSlots()
+        guard let id = activePairingId, let slot = slots[id] else { return }
+        slot.cancelInFlightWarm()
+        slot.emitEvent(kind: "memoryWarning", payload: nil)
     }
 
     func updateInsets(_ insets: SafeInsets) {
@@ -874,7 +1197,7 @@ final class InstanceViewManager {
     }
 
     func handleResume(hiddenMs: Int64) async {
-        guard let id = activePairingId, let slot = slots[id] else { return }
+        guard let id = activePairingId, let slot = slots[id], !slot.isOptimisticBootActive else { return }
         let env = currentEnvironment()
         do {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: env)
@@ -904,6 +1227,7 @@ final class InstanceViewManager {
             slot.emitEvent(kind: "network", payload: .object(["online": .bool(false)]))
             return
         }
+        guard !slot.isOptimisticBootActive else { return }
         do {
             let outcome = try await coordinator.handleReconnectOrResume(pairingId: id, environment: currentEnvironment())
             switch outcome {
@@ -928,19 +1252,29 @@ final class InstanceViewManager {
 
     fileprivate func handleBootEvent(
         for slot: InstanceWebViewSlot,
+        generation: UInt64? = nil,
         _ mutate: @escaping @Sendable (inout OfflineBootStateMachine) -> OfflineBootTransition
     ) async {
+        guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
+        if let generation, slot.bootGeneration != generation { return }
         guard let (transition, updatedRegistry) = try? await coordinator.applyBootEvent(
             pairingId: slot.pairingId,
+            generation: generation,
             mutate
         ) else {
             return
         }
+        guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
+        if let generation, slot.bootGeneration != generation { return }
         let registry: InstanceRegistry
         if let updatedRegistry {
             registry = updatedRegistry
-        } else {
+        } else if case .fallbackAndClearShell = transition {
             registry = (try? await coordinator.currentRegistry()) ?? .empty
+            guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
+            if let generation, slot.bootGeneration != generation { return }
+        } else {
+            registry = .empty
         }
         let handledByPendingOpen = slot.applyTransition(transition, registry: registry, insets: currentInsets())
         switch transition {
@@ -958,8 +1292,24 @@ final class InstanceViewManager {
         }
     }
 
+    fileprivate func reloadSlotOnline(_ slot: InstanceWebViewSlot) async {
+        guard slots[slot.pairingId] === slot,
+              let entryURL = slot.serverURL.onlineEntryURL() else { return }
+        let proxy = await coordinator.proxyHeaders(forPairingId: slot.pairingId, serverURL: slot.serverURL)
+        guard slots[slot.pairingId] === slot else { return }
+        slot.loadOnline(
+            entryURL: entryURL,
+            proxyHeaders: proxy,
+            insets: currentInsets(),
+            route: nil,
+            reuseIfWarm: false
+        )
+    }
+
     fileprivate func handleOnlineLoadFinished(for slot: InstanceWebViewSlot) async {
+        guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
+        guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         slot.emitEvent(kind: "insets", payload: currentInsets().toJSONValue())
         for route in buffered {
             slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
@@ -967,6 +1317,7 @@ final class InstanceViewManager {
     }
 
     fileprivate func handleOnlineLoadFailed(for slot: InstanceWebViewSlot, tlsFailed: Bool) async {
+        guard slots[slot.pairingId] === slot else { return }
         let registry = (try? await coordinator.currentRegistry()) ?? .empty
         if activePairingId == slot.pairingId {
             deactivateActiveSlot()
@@ -981,7 +1332,9 @@ final class InstanceViewManager {
     }
 
     fileprivate func performSilentSessionRefresh(for slot: InstanceWebViewSlot) async {
-        guard activePairingId == slot.pairingId, currentEnvironment().isSatisfied else { return }
+        guard activePairingId == slot.pairingId,
+              !slot.isOptimisticBootActive,
+              currentEnvironment().isSatisfied else { return }
         do {
             let outcome = try await coordinator.ensureSession(pairingId: slot.pairingId, forceRefresh: false)
             await handleSessionOutcome(outcome, for: slot)
@@ -999,30 +1352,42 @@ final class InstanceViewManager {
         case .stillValid:
             return true
         case let .authExpired(registry):
-            if activePairingId == slot.pairingId {
-                deactivateActiveSlot()
-            }
+            destroySlot(pairingId: slot.pairingId)
             delegate?.instanceViewManager(self, didFallback: slot.pairingId, reason: .authRequired, registry: registry, revoked: false)
             return false
         case let .revoked(result):
+            destroySlot(pairingId: slot.pairingId)
             delegate?.instanceViewManager(self, didFallback: slot.pairingId, reason: .deviceRevoked, registry: result.registry, revoked: true)
             return false
         case let .identityMismatch(registry):
-            if activePairingId == slot.pairingId {
-                deactivateActiveSlot()
-            }
+            destroySlot(pairingId: slot.pairingId)
             delegate?.instanceViewManager(self, didFallback: slot.pairingId, reason: .identityMismatch, registry: registry, revoked: false)
             return false
         }
     }
 
-    fileprivate func dispatchImpHost(_ request: ImpHostRequest, from slot: InstanceWebViewSlot) async throws -> JSONValue {
+    fileprivate func dispatchImpHost(
+        _ request: ImpHostRequest,
+        from slot: InstanceWebViewSlot,
+        receivedBootGeneration: UInt64?
+    ) async throws -> JSONValue {
+        guard slots[slot.pairingId] === slot else {
+            throw BridgeError.unauthorizedFrame("Instance view is no longer active")
+        }
         switch request {
         case .authGetSessionState:
             let state = await coordinator.sessionState(forPairingId: slot.pairingId)
             return state.toJSONValue()
 
         case .authRefreshSession:
+            // Never transmit Tier 1 tokens or race a second refresh before the parallel
+            // optimistic-boot handshake verifies `instance_id` and injects the session cookie.
+            if slot.isOptimisticBootActive {
+                throw AuthError.offlineOrTransport(
+                    message: "Waiting for parallel handshake verification.",
+                    tlsFailed: false
+                )
+            }
             let outcome = try await coordinator.ensureSession(pairingId: slot.pairingId, forceRefresh: true)
             let ok = await handleSessionOutcome(outcome, for: slot)
             return .object(["refreshed": .bool(ok)])
@@ -1054,6 +1419,9 @@ final class InstanceViewManager {
             return policy.toJSONValue()
 
         case let .offlineReportWarm(report):
+            guard !slot.isBootCancelled, !slot.isOptimisticBootActive else {
+                throw BridgeError.onlineRequired
+            }
             // Ensure top-level HTML entry is also cached in WebKit's navigation cache (§3.3).
             let env = currentEnvironment()
             if activePairingId == slot.pairingId, env.isSatisfied, !env.isLowStorage {
@@ -1063,9 +1431,17 @@ final class InstanceViewManager {
             delegate?.instanceViewManager(self, didUpdateRegistry: registry)
             return .object(["ok": .bool(true)])
 
-        case let .offlineReportShellState(status, uiVersion, reason):
-            await handleBootEvent(for: slot) {
-                $0.handleShellState(status: status, uiVersion: uiVersion, reason: reason)
+        case let .offlineReportShellState(status, uiVersion, reason, reportedGeneration):
+            guard receivedBootGeneration == slot.bootGeneration else {
+                return .object(["ok": .bool(true)])
+            }
+            let resolved = slot.resolveShellStateGeneration(reported: reportedGeneration)
+            guard resolved.accepted else {
+                return .object(["ok": .bool(true)])
+            }
+            let effectiveGen = resolved.generation
+            await handleBootEvent(for: slot, generation: effectiveGen) {
+                $0.handleShellState(status: status, uiVersion: uiVersion, reason: reason, generation: effectiveGen)
             }
             return .object(["ok": .bool(true)])
 

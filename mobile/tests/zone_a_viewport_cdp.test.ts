@@ -15,6 +15,8 @@ import { type CdpClient, connectCdp, findChromeBin, resolveTmpParent } from '../
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WWW_DIR = resolve(process.env['IMP_MOBILE_WWW_DIR'] || resolve(HERE, '../www'));
+const BUNDLE_DIR = resolve(process.env['IMP_MOBILE_BUNDLE_DIR'] || resolve(HERE, '../bundle'));
+const DEMO_BIN = process.env['IMP_MOBILE_DEMO_BIN']?.trim() || '';
 const SHOT_DIR = process.env['IMP_MOBILE_SHOT_DIR']?.trim() || '';
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = findChromeBin();
@@ -111,10 +113,6 @@ const AUDIT_EXPR = `(() => {
     'imp-row[interactive]',
     '.imp-za-icon-btn',
     '.imp-za-breadcrumb-link',
-    '.imp-za-demo-trigger',
-    '.imp-za-entry-reply',
-    '.imp-za-task-item',
-    'imp-omnibox .imp-omnibox-send',
     'imp-callout .imp-callout-dismiss',
     'imp-drawer .imp-drawer-close',
     'imp-menu .imp-menu-item',
@@ -420,15 +418,6 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     })()`);
   }
 
-  async function submitOmnibox(text: string): Promise<void> {
-    await cdp!.eval(`(() => {
-      const box = document.querySelector('[data-testid="demo-omnibox"]');
-      box.value = ${JSON.stringify(text)};
-    })()`);
-    await waitFor(`Boolean(document.querySelector('[data-testid="demo-omnibox"] .imp-omnibox-send[data-ready]'))`, 'omnibox send ready');
-    await cdp!.eval(`document.querySelector('[data-testid="demo-omnibox"] .imp-omnibox-send').click()`);
-  }
-
   async function pickSelectOption(testId: string, value: string): Promise<void> {
     await cdp!.eval(`document.querySelector('[data-testid="${testId}"] .imp-select-trigger').click()`);
     await waitFor(`Boolean(document.querySelector('[data-testid="${testId}"] [role="option"][data-value="${value}"]'))`, `option ${value}`);
@@ -485,132 +474,15 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         assert.equal(scrollCheck.hitInTopbar, true, 'status-bar/Dynamic Island zone must stay covered by topbar');
       }
 
-      // 2. Offline Try Demo: zero DOM storage writes & zero network requests.
+      // 2. Try Demo handoff: launches native embedded Impromptu UI + demo.sqlite with
+      // zero bespoke Zone A demo screens, zero DOM storage writes, and zero network requests.
       const reqCountBeforeDemo = httpRequests.length;
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="demo-messages"]'))`), false);
       await cdp.eval(`document.querySelector('[data-testid="try-demo-btn"]').click()`);
-      await waitFor(`document.querySelectorAll('[data-testid="demo-messages"] imp-message').length >= 4`, 'demo feed messages');
-      const demoChat = await checkView('demo-chat', 'demo', vp);
-      const chatComp = await cdp.eval<{
-        feed: boolean; msgCount: number; agentBadges: number; omnibox: boolean; navOrient: string; railHidden: boolean;
-      }>(`(() => ({
-        feed: Boolean(document.querySelector('imp-feed[data-testid="demo-messages"]')),
-        msgCount: document.querySelectorAll('[data-testid="demo-messages"] imp-message').length,
-        agentBadges: document.querySelectorAll('[data-testid="demo-messages"] imp-message[author-badge="Agent"]').length,
-        omnibox: Boolean(document.querySelector('imp-omnibox[data-testid="demo-omnibox"]')),
-        navOrient: document.querySelector('[data-testid="demo-nav"]')?.dataset.orientation || '',
-        railHidden: Boolean(document.querySelector('[data-slot="rail"]')?.hasAttribute('hidden')),
-      }))()`);
-      assert.equal(chatComp.feed, true);
-      assert.ok(chatComp.msgCount >= 4);
-      assert.ok(chatComp.agentBadges >= 2);
-      assert.equal(chatComp.omnibox, true);
-      assert.equal(chatComp.navOrient, vp.width >= 600 ? 'vertical' : 'horizontal');
-      assert.equal(chatComp.railHidden, vp.width < 600);
-      assert.deepEqual(demoChat.localKeys, []);
-      assert.deepEqual(demoChat.sessionKeys, []);
-
-      // Thread drill-down (and side-by-side split on >= 900px).
-      await cdp.eval(`document.querySelector('[data-testid="demo-open-thread-msg-1"]').click()`);
-      await waitFor(`document.querySelectorAll('[data-testid="demo-thread"] imp-message').length >= 3`, 'demo thread messages');
-      await checkView('demo-thread', 'demo', vp);
-      const hasSplitFeed = await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="demo-messages"]'))`);
-      assert.equal(hasSplitFeed, vp.width >= 900, `split thread parity @ ${vp.width}x${vp.height}`);
-
-      if (vp.fullFlows) {
-        // Reply in thread via <imp-omnibox>, then post in #general and exercise @ mention provider.
-        await submitOmnibox('Offline thread reply via omnibox');
-        await waitFor(`document.querySelectorAll('[data-testid="demo-thread"] imp-message').length === 4`, 'posted thread reply');
-        await cdp.eval(`document.querySelector('[data-testid="demo-nav-back"]').click()`);
-        await waitFor(`!document.querySelector('[data-testid="demo-thread"]')`, 'closed thread');
-        await cdp.eval(`document.querySelector('[data-testid="demo-omnibox"]').value = '@pl'`);
-        await waitFor(`document.querySelector('[data-testid="demo-omnibox"]').popupOpen === true`, 'mention popup');
-        await submitOmnibox('@planner Offline channel message');
-        await waitFor(`document.querySelector('[data-testid="demo-messages"]').textContent.includes('Offline channel message')`, 'posted channel message');
-
-        // Virtual keyboard inset collapses bottom chin & hides mobile nav row.
-        await applyInsets(vp.insetTop, vp.insetBottom, 300);
-        const kbCheck = await cdp.eval<{ kbOpen: boolean; padBottom: number; botBottom: number; navDisplay: string; vh: number }>(`(() => {
-          const sh = document.querySelector('imp-shell');
-          const bs = document.querySelector('[data-slot="bottombar"]');
-          const nav = document.querySelector('[data-testid="demo-nav"]');
-          return {
-            kbOpen: sh.hasAttribute('data-kb-open'),
-            padBottom: parseFloat(getComputedStyle(bs).paddingBottom) || 0,
-            botBottom: bs.getBoundingClientRect().bottom,
-            navDisplay: getComputedStyle(nav).display,
-            vh: window.innerHeight,
-          };
-        })()`);
-        assert.equal(kbCheck.kbOpen, true, 'shell must set data-kb-open');
-        assert.equal(kbCheck.padBottom, 0, 'bottombar must drop safe-area chin when keyboard open');
-        assert.ok(Math.abs((kbCheck.vh - kbCheck.botBottom) - 300) <= 1, `bottombar must sit above keyboard: ${kbCheck.botBottom}`);
-        assert.equal(kbCheck.navDisplay, 'none', 'mobile nav row must hide while keyboard open');
-        await applyInsets(vp.insetTop, vp.insetBottom, 0);
-
-        // Channels <imp-drawer>.
-        await cdp.eval(`document.querySelector('[data-testid="demo-channels-btn"]').click()`);
-        await waitFor(`Boolean(document.querySelector('imp-drawer[data-testid="demo-channels-drawer"][open] imp-row'))`, 'channels drawer');
-        await new Promise((r) => setTimeout(r, 320));
-        await checkView('demo-drawer', 'demo', vp);
-        await cdp.eval(`document.querySelector('[data-testid="demo-channel-release"]').click()`);
-        await waitFor(`document.querySelector('[data-testid="demo-messages"]').textContent.includes('Smoke checks passed')`, 'release channel');
-      } else {
-        await cdp.eval(`document.querySelector('[data-testid="demo-nav-back"]').click()`);
-      }
-
-      // Tasks tab.
-      await cdp.eval(`document.querySelector('[data-testid="demo-nav-tasks"]').click()`);
-      await waitFor(`Boolean(document.querySelector('[data-testid="demo-tasks"]'))`, 'demo tasks');
-      await checkView('demo-tasks', 'demo', vp);
-      if (vp.fullFlows) {
-        await cdp.eval(`document.querySelector('[data-testid="demo-task-filter-btn"]').click()`);
-        await waitFor(`document.querySelectorAll('[data-testid="demo-task-filters"] imp-chip').length === 5`, 'task filter chips');
-        await checkView('demo-tasks-filter', 'demo', vp, { capture: false });
-        await cdp.eval(`document.querySelector('[data-testid="demo-filter-in_review"] button').click()`);
-        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 1`, 'filtered tasks');
-        await cdp.eval(`document.querySelector('[data-testid="demo-filter-all"] button').click()`);
-        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 4`, 'unfiltered tasks');
-
-        await cdp.eval(`document.querySelector('[data-testid="demo-new-task-btn"]').click()`);
-        await waitFor(`Boolean(document.querySelector('imp-dialog[open] [data-testid="demo-task-input"]'))`, 'new task dialog');
-        await typeIntoImpInput('demo-task-input', 'Ship offline demo polish');
-        await cdp.eval(`document.querySelector('[data-testid="demo-add-task-btn"]').click()`);
-        await waitFor(`document.querySelectorAll('.imp-za-task-item').length === 5`, 'created task');
-
-        await cdp.eval(`document.querySelector('[data-testid="demo-task-task-demo-4"]').click()`);
-        await waitFor(`Boolean(document.querySelector('[data-testid="demo-task-detail"]'))`, 'task detail');
-        await pickSelectOption('demo-task-status-task-demo-4', 'done');
-        await waitFor(`document.querySelector('[data-testid="demo-task-detail"]').textContent.includes('Done')`, 'task marked done');
-        await checkView('demo-task-detail', 'demo', vp);
-        await cdp.eval(`document.querySelector('[data-testid="demo-task-back"]').click()`);
-      }
-
-      // Agents tab.
-      await cdp.eval(`document.querySelector('[data-testid="demo-nav-agents"]').click()`);
-      await waitFor(`document.querySelectorAll('imp-list[data-testid="demo-agents"] imp-row').length === 3`, 'demo agents list');
-      await checkView('demo-agents', 'demo', vp);
-      if (vp.fullFlows) {
-        await cdp.eval(`document.querySelector('[data-testid="demo-agent-agent-verifier"]').click()`);
-        await waitFor(`Boolean(document.querySelector('[data-testid="demo-agent-detail"]'))`, 'agent detail');
-        await submitOmnibox('Review the v1.0 changelog draft');
-        await waitFor(`document.querySelector('[data-testid="demo-agent-note"]').textContent.includes('Review the v1.0 changelog draft')`, 'steered agent');
-        await checkView('demo-agent-detail', 'demo', vp);
-
-        // Demo popover -> Reset Demo restores initial seed.
-        await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
-        await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover');
-        await checkView('demo-menu', 'demo', vp);
-        await cdp.eval(`document.querySelector('[data-testid="reset-demo-btn"]').click()`);
-        await waitFor(`document.querySelectorAll('imp-list[data-testid="demo-agents"] imp-row').length === 3`, 'reset agents');
-        const verifierReset = await cdp.eval<boolean>(`document.querySelector('[data-testid="demo-agent-agent-verifier"]').textContent.includes('Idle')`);
-        assert.equal(verifierReset, true, 'Reset Demo must restore agent-verifier to Idle');
-      }
-
-      // Exit Demo via topbar Demo popover.
-      await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
-      await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover exit');
-      await cdp.eval(`document.querySelector('[data-testid="exit-demo-btn"]').click()`);
-      await waitForView('onboarding');
+      await waitFor(`document.getElementById('imp-root')?.dataset.demoActive === '1'`, 'native demo handoff active');
+      await checkView('onboarding-demo-handoff', 'onboarding', vp, { capture: false });
+      await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'demo_exited' } }))`);
+      await waitFor(`!document.getElementById('imp-root')?.dataset.demoActive`, 'native demo exited');
       assert.deepEqual(await cdp.eval<string[]>(`window.__zaStorageWrites`), [], `Try Demo must make zero DOM storage writes @ ${vp.width}x${vp.height}`);
       assert.deepEqual(httpRequests.slice(reqCountBeforeDemo), [], `Try Demo must make zero network requests @ ${vp.width}x${vp.height}`);
 
@@ -688,15 +560,17 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
         await waitFor(`document.documentElement.getAttribute('data-scheme') === 'light'`, 'explicit light scheme');
         await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
         await checkView('onboarding-light', 'onboarding', vp);
-        await cdp.eval(`document.querySelector('[data-testid="try-demo-btn"]').click()`);
-        await waitFor(`document.querySelectorAll('[data-testid="demo-messages"] imp-message').length >= 4`, 'demo chat light');
-        await checkView('demo-chat-light', 'demo', vp);
-        await cdp.eval(`document.querySelector('[data-testid="demo-menu-btn"]').click()`);
-        await waitFor(`Boolean(document.querySelector('imp-popover[data-testid="demo-menu-popover"][open]'))`, 'demo popover light');
-        await cdp.eval(`document.querySelector('[data-testid="exit-demo-btn"]').click()`);
-        await waitForView('onboarding');
         await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
         await waitForView('settings');
+        // Verify Settings exposes UI Bundle hot-reload + Reset Demo Store controls with 0px overflow.
+        const settingsControls = await cdp.eval<{ check: boolean; pin: boolean; resetUi: boolean; resetDemo: boolean }>(`(() => ({
+          check: Boolean(document.querySelector('[data-testid="settings-ui-bundle-check"]')),
+          pin: Boolean(document.querySelector('[data-testid="settings-ui-bundle-pin"]')),
+          resetUi: Boolean(document.querySelector('[data-testid="settings-ui-bundle-reset"]')),
+          resetDemo: Boolean(document.querySelector('[data-testid="settings-reset-demo"]')),
+        }))()`);
+        assert.deepEqual(settingsControls, { check: true, pin: true, resetUi: true, resetDemo: true });
+        await checkView('settings-light', 'settings', vp);
         await pickSelectOption('settings-theme-select', 'dark');
         await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
       }
@@ -736,6 +610,253 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
       const errs = await cdp.eval<string[]>(`window.__zaErrs || []`);
       assert.deepEqual(errs, [], `runtime/CSP errors @ ${vp.width}x${vp.height}`);
       assert.deepEqual(httpErrors, [], `HTTP errors @ ${vp.width}x${vp.height}`);
+    }
+  });
+
+  it('boots the exact full Impromptu Web UI against seeded demo.sqlite @ 375x812 Dark + Light with 0 console/CSP errors, 0px overflow, live mutations, and clean reset', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+    const bundledStore = join(BUNDLE_DIR, 'demo.sqlite');
+    const uiBundleDir = join(BUNDLE_DIR, 'ui-bundle');
+    const manifestPath = join(uiBundleDir, 'ui-bundle-manifest.json');
+    if (!DEMO_BIN || !existsSync(DEMO_BIN) || !existsSync(bundledStore) || !existsSync(manifestPath)) {
+      t.skip('Set IMP_MOBILE_DEMO_BIN and stage mobile/bundle/ via sync_bundle.sh to run live demo UI CDP check');
+      return;
+    }
+
+    const workDir = mkdtempSync(join(resolveTmpParent(), 'imp-real-demo-'));
+    const sessionOut = join(workDir, 'session.json');
+    let demoProc: ChildProcess | undefined;
+    try {
+      demoProc = spawn(
+        DEMO_BIN,
+        [
+          'serve',
+          '--bundled-db',
+          bundledStore,
+          '--app-support-dir',
+          workDir,
+          '--ui-assets-root',
+          uiBundleDir,
+          '--app-version',
+          '0.0.1',
+          '--port',
+          '0',
+          '--session-out',
+          sessionOut,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      const started = await new Promise<{
+        base_url: string;
+        port: number;
+        cookie_name: string;
+        auth_token: string;
+        ui_version: string;
+        store_action: string;
+      }>((ok, fail) => {
+        let err = '';
+        demoProc!.stderr!.on('data', (chunk: Buffer) => {
+          err += chunk.toString('utf8');
+        });
+        const poll = setInterval(() => {
+          if (existsSync(sessionOut)) {
+            try {
+              const raw = readFileSync(sessionOut, 'utf8').trim();
+              if (raw.endsWith('}')) {
+                clearInterval(poll);
+                clearTimeout(timer);
+                ok(JSON.parse(raw));
+              }
+            } catch {
+              // wait for atomic write completion
+            }
+          }
+        }, 40);
+        const timer = setTimeout(() => {
+          clearInterval(poll);
+          fail(new Error(`imp-mobile-demo startup timeout: ${err}`));
+        }, 15_000);
+        demoProc!.once('exit', (code) => {
+          clearInterval(poll);
+          clearTimeout(timer);
+          fail(new Error(`imp-mobile-demo exited early (${code}): ${err}`));
+        });
+      });
+
+      assert.equal(started.store_action, 'copied_initial');
+      assert.match(started.base_url, /^http:\/\/127\.0\.0\.1:\d+$/);
+
+      // Authenticate via exact HttpOnly loopback session cookie matching EmbeddedDemoServer.swift.
+      const cookieHeader = `${started.cookie_name}=${started.auth_token}`;
+      const authHeaders = {
+        Cookie: cookieHeader,
+        Origin: started.base_url,
+        'Content-Type': 'application/json',
+      };
+      const manifestJson = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        ui_version: string;
+        files: Record<string, unknown>;
+      };
+      assert.equal(manifestJson.ui_version, started.ui_version);
+      assert.ok(Object.keys(manifestJson.files).length >= 10);
+
+      // Unauthenticated requests fail closed; authenticated requests read the compact Sudoku demo store.
+      assert.equal((await fetch(`${started.base_url}/api/tasks`)).status, 401);
+      const openTasksRes = await fetch(`${started.base_url}/api/tasks`, { headers: authHeaders });
+      assert.equal(openTasksRes.status, 200);
+      const openTasks = ((await openTasksRes.json()) as { tasks?: Array<{ title?: string }> }).tasks ?? [];
+      const doneTasksRes = await fetch(`${started.base_url}/api/tasks?status=done`, { headers: authHeaders });
+      assert.equal(doneTasksRes.status, 200);
+      const doneTasks = ((await doneTasksRes.json()) as { tasks?: Array<{ title?: string }> }).tasks ?? [];
+      assert.equal(openTasks.length, 3);
+      assert.equal(doneTasks.length, 2);
+      assert.ok([...openTasks, ...doneTasks].some((tk) => /puzzle generator|sudoku|4x4|solver/i.test(tk.title ?? '')));
+
+      await cdp.send('Network.enable');
+      await cdp.send('Network.setCookie', {
+        name: started.cookie_name,
+        value: started.auth_token,
+        url: started.base_url,
+        httpOnly: true,
+        sameSite: 'Strict',
+      });
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 375,
+        height: 812,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+
+      const inspectScheme = async (scheme: 'dark' | 'light', shotName: string) => {
+        await cdp!.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: scheme }],
+        });
+        await cdp!.send('Page.navigate', { url: `${started.base_url}/?channel=sudoku` });
+        await waitFor(
+          `(() => {
+            const text = document.body?.innerText || '';
+            return document.readyState === 'complete' && /9x9 Sudoku|unique-solution/i.test(text);
+          })()`,
+          `real Impromptu UI #sudoku feed hydrated (${scheme})`,
+        );
+        // Set explicit scheme attribute so both Dark and Light render deterministically.
+        await cdp!.eval(`(() => {
+          document.documentElement.setAttribute('data-scheme', ${JSON.stringify(scheme)});
+          document.documentElement.style.colorScheme = ${JSON.stringify(scheme)};
+        })()`);
+        await new Promise((r) => setTimeout(r, 450));
+
+        const audit = await cdp!.eval<{
+          title: string;
+          scheme: string;
+          theme: string;
+          docScrollW: number;
+          innerW: number;
+          bg: string;
+          fg: string;
+          hasSudokuThread: boolean;
+          visibleFileInputs: number;
+          pluginStylesheets: number;
+          textSample: string;
+          errs: string[];
+        }>(`(() => {
+          const de = document.documentElement;
+          const body = document.body;
+          const cs = getComputedStyle(body);
+          const text = body?.innerText || '';
+          const visibleFileInputs = [...document.querySelectorAll('input[type="file"]')].filter((el) => {
+            const s = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 2 && r.height > 2;
+          }).length;
+          const pluginStylesheets = [...document.querySelectorAll('link[rel="stylesheet"]')]
+            .filter((l) => (l.getAttribute('href') || '').includes('/plugin-assets/')).length;
+          return {
+            title: document.title,
+            scheme: de.getAttribute('data-scheme') || '',
+            theme: de.getAttribute('data-theme') || '',
+            docScrollW: Math.max(de.scrollWidth, body ? body.scrollWidth : 0),
+            innerW: window.innerWidth,
+            bg: cs.backgroundColor,
+            fg: cs.color,
+            hasSudokuThread: /9x9 Sudoku|unique-solution/i.test(text),
+            visibleFileInputs,
+            pluginStylesheets,
+            textSample: text.slice(0, 240),
+            errs: (window.__zaErrs || []).slice(),
+          };
+        })()`);
+
+        assert.equal(audit.scheme, scheme);
+        assert.equal(audit.hasSudokuThread, true, `expected seeded #sudoku thread in ${scheme}, got: ${audit.textSample}`);
+        assert.ok(audit.pluginStylesheets >= 2, `expected workbench+plugin CSS bundles loaded, got ${audit.pluginStylesheets}`);
+        assert.equal(audit.visibleFileInputs, 0, `workbench CSS must hide raw file inputs in ${scheme}`);
+        assert.ok(
+          audit.docScrollW <= audit.innerW,
+          `horizontal overflow in real UI (${scheme}) @ 375x812: scrollWidth=${audit.docScrollW} > innerWidth=${audit.innerW}`,
+        );
+        assert.deepEqual(audit.errs, [], `zero console/runtime/CSP errors in real UI (${scheme}) @ 375x812`);
+
+        if (SHOT_DIR) {
+          mkdirSync(SHOT_DIR, { recursive: true });
+          const shot = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, shotName), Buffer.from(shot.data, 'base64'));
+        }
+        return audit;
+      };
+
+      const darkAudit = await inspectScheme('dark', 'real_demo_375x812_dark.png');
+      const lightAudit = await inspectScheme('light', 'real_demo_375x812_light.png');
+      assert.notEqual(darkAudit.bg, lightAudit.bg, 'Dark and Light schemes must render distinct surface colors');
+
+      // Also verify Tasks and Flywheel views hydrate cleanly from demo.sqlite @ 375x812 with 0 errors & 0px overflow.
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+      await cdp.send('Page.navigate', { url: `${started.base_url}/?view=tasks` });
+      await waitFor(
+        `(() => /puzzle generator|hint/i.test(document.body?.innerText || ''))()`,
+        'real Impromptu Tasks view hydrated',
+      );
+      await new Promise((r) => setTimeout(r, 350));
+      const tasksViewAudit = await cdp.eval<{ scrollW: number; innerW: number; errs: string[] }>(`(() => ({
+        scrollW: Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0),
+        innerW: window.innerWidth,
+        errs: (window.__zaErrs || []).slice(),
+      }))()`);
+      assert.ok(tasksViewAudit.scrollW <= tasksViewAudit.innerW, `Tasks overflow: ${tasksViewAudit.scrollW} > ${tasksViewAudit.innerW}`);
+      assert.deepEqual(tasksViewAudit.errs, [], 'zero errors on real Tasks view');
+      if (SHOT_DIR) {
+        const shot = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(SHOT_DIR, 'real_demo_tasks_375x812_dark.png'), Buffer.from(shot.data, 'base64'));
+      }
+
+      // Verify live offline mutation against the writable Application Support copy of demo.sqlite.
+      const createRes = await fetch(`${started.base_url}/api/tasks`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: 'User-created offline Sudoku check on iPhone',
+          status: 'todo',
+          priority: 2,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const afterCreate = (await (await fetch(`${started.base_url}/api/tasks`, { headers: authHeaders })).json()) as {
+        tasks?: unknown[];
+      };
+      assert.equal(afterCreate.tasks?.length, 4);
+
+      await cdp.send('Network.deleteCookies', { name: started.cookie_name, url: started.base_url });
+    } finally {
+      if (demoProc && demoProc.exitCode === null) {
+        const exited = new Promise<void>((ok) => demoProc!.once('exit', () => ok()));
+        demoProc.kill('SIGTERM');
+        await exited;
+      }
+      rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

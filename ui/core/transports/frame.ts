@@ -1,7 +1,7 @@
 // Canonical `{ v: 1, type }` FrameBridgeMsg envelope, port guard & SyncTransport (ui/SPEC.md §7.2.6, specs/blocks.md §4.2).
 
 import type { JsonObject, JsonValue } from '../idb.js';
-import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, TransportCommitResult, TransportReadQuery } from './store.js';
+import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, TransportCommitResult, TransportReadQuery } from './types.js';
 
 export type EscapeFocusDir = 'prev' | 'next' | 'region';
 export type FrameChord = 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f';

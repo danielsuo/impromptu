@@ -29,7 +29,7 @@ runtime code modified yet).
 |---|---|---|---|
 | **Ring 0: Core & Host** | Unconditional TCB | `core/` (`impromptu_core`, 4 files), `host/` (`impromptu_host`), `ui/tmux/` (`impromptu_tmux`) | `host::config` & `host::plugin::discovery` perform policy defaults inline; no explicit `TrustRing` enum across plugins/skills/assets/store callers. |
 | **Ring 1: 1P Plugins** | First-party OSS & distro bundles | `plugins/*` (16 crates), downstream vendor adapters (`<vendor>/plugins/*`) | Split between compile-time linked (`services`, `store`, `swarm`, `turn` in `imp/`; 6 crates in `ui/`) and OOP `plugin.toml` (`compaction`, `fs`, `shell`, etc.). `plugins/skills/` hardcodes legacy host config paths (`.config/swarm`, `.gemini`). |
-| **Ring 2: 3P Plugins** | Untrusted-by-default external code | `plugins/registry.toml`, `plugins/mcp/`, `[plugins].paths`, `PluginPolicyConfig` (`grant_manifest = false`), `/widget_frame` CSP | User `[plugins].paths` resolves *before* `builtin_roots` in `seen_names` (`core/src/plugin/discovery.rs`), allowing external/user names to shadow Ring 1 built-ins; no static pre-load audit or reserved-namespace guard. |
+| **Ring 2: 3P Plugins** | Untrusted-by-default external code | `plugins/registry.toml`, `plugins/mcp/`, `[plugins].paths`, `PluginPolicyConfig` (`grant_manifest = false`), `<imp-frame>` (`/api/frame/{cap}`) CSP | User `[plugins].paths` resolves *before* `builtin_roots` in `seen_names` (`core/src/plugin/discovery.rs`), allowing external/user names to shadow Ring 1 built-ins; no static pre-load audit or reserved-namespace guard. |
 | **Ring 3: User & Workspace** | Operator config + repo-local extensions | `~/.config/impromptu/{config.toml,agents.md,instructions.md,ui/*}`, `[skills].paths`, `[tools]`/`[hooks]`, `[panes]`/`[windows]`/`[themes]`, cwd `.agents/skills/` & `AGENTS.md` | Fragmented across 5 independent loaders; `inline_specs` (`[[tools]]`, `[[hooks]]`) default `enabled = true`; repo-local `.agents/skills/` & `AGENTS.md` load without an explicit Ring 3a (operator) vs Ring 3b (untrusted repo) boundary. |
 
 <!-- mdformat on -->
@@ -114,8 +114,8 @@ import, hardcode paths for, or delegate trust decisions to outer rings.
     -   **Fail-closed defaults**: `TrustRing::ThirdParty`,
         `grant_manifest = false`, `allow_in_subagent = false`, zero default
         `tables_allow`/`emit_allow`/`tools`, Tier 3 keys forbidden, and UI
-        rendered strictly via `/widget_frame` (`mode = "iframe"`) or validated
-        `ViewSpec` (`mode = "spec"`).
+        rendered strictly via `<imp-frame>` (`imp.frame@1`, `/api/frame/{cap}`)
+        or validated `ViewSpec` (`imp.view@1` / `mode = "spec"`).
     -   **Anti-shadowing**: Cannot claim a Ring 0/1 reserved plugin ID, tool
         name, `EmitRouter` scheme, or core `Store` table unless an explicit Ring
         3a operator override (`replace = true`) permits it.

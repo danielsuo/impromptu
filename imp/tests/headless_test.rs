@@ -587,7 +587,7 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
         &format!(
             "[gemini]\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\nstream = false\nthinking_budget = 256\ntier = \"paid\"\n\n{}\n",
             srv.base_url,
-            oss_plugins_toml(&["models", "telemetry"])
+            oss_plugins_toml(&["gemini", "models", "telemetry"])
         ),
     );
     let out = tokio::task::spawn_blocking({
@@ -809,7 +809,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
     let cfg = write_file(
         &h.join("gemini.toml"),
         &format!(
-            "[gemini]\ndefault_model = \"gemini-2.5-flash\"\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\nstream = false\ntier = \"paid\"\n\n[gemini.retry]\nmax_retries = 0\n\n{}\n",
+            "[gemini]\ndefault_model = \"gemini-2.5-flash\"\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\nstream = false\ntier = \"paid\"\n\n[gemini.retry]\nmax_retries = 0\n\n{}\n[plugins.gemini]\nenabled = true\ngrant_manifest = true\n",
             srv.base_url,
             oss_plugins_toml(&["models"])
         ),
@@ -941,7 +941,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
     let bad_cfg = write_file(
         &h.join("bad_gemini.toml"),
         &format!(
-            "[gemini]\nbase_url = \"http://remote.example.com\"\napi_key = \"k\"\n\n{}\n",
+            "[gemini]\nbase_url = \"http://remote.example.com\"\napi_key = \"k\"\n\n{}\n[plugins.gemini]\nenabled = true\ngrant_manifest = true\n",
             oss_plugins_toml(&["models"])
         ),
     );
@@ -1010,7 +1010,7 @@ async fn imp_gemini_startup_discovers_models_into_store_for_live_lead() {
     let cfg = write_file(
         &h.join("gemini.toml"),
         &format!(
-            "[gemini]\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\ntier = \"paid\"\n\n{}\n",
+            "[gemini]\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\ntier = \"paid\"\n\n{}\n[plugins.gemini]\nenabled = true\ngrant_manifest = true\n",
             srv.base_url,
             oss_plugins_toml(&["models", "store"])
         ),

@@ -4,14 +4,18 @@
 //! existing Store [`Node`] (orthogonal to `depends_on` edges and node status),
 //! paired atomically with `wait.opened` / `wait.resolved` Store events.
 
-use crate::actors::{actor_get, TAG_ACTOR};
+use crate::actors::{actor_get, TAG_ACTOR, TAG_HUMAN};
 use crate::conversation::{
     is_diff_review_entity_node, is_reply_edge_kind, parent_thread_ref, DIFF_COMMENT_TAG,
     DIFF_REVIEW_TAG, MESSAGE_TAG,
 };
 use crate::dedup::EVENT_TAGS_MERGED;
 use crate::edges::workflow::de_null_vec;
-use crate::edges::{swarm_protected_writes_rules, EDGE_KIND_DERIVED_FROM};
+use crate::edges::{
+    swarm_protected_writes_rules, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
+    EDGE_KIND_DERIVED_FROM, EDGE_KIND_REQUESTS_CHANGES, TAG_TASK,
+};
+use crate::review_gate::{STATUS_APPROVED_NAME, STATUS_IN_REVIEW_NAME};
 use crate::store_util::{parse_after_event, read_edges, read_node, read_state_typed, statuses_of};
 use crate::tool_access_wait::{
     build_explicit_wait_claim_op, is_tool_access_request_node, tool_access_event_inbox_id,
@@ -86,6 +90,9 @@ const TERMINAL_INBOX_STATUSES: &[&str] = &[
     "consumed",
     "canceled",
 ];
+
+/// Canonical `plugins/tasks` review completion event reconciled solely by `plugins/swarm`.
+const EVENT_TASK_REVIEWED: &str = "task.reviewed";
 
 /// Canonical `plugins/diff` lifecycle events whose `await_targets` are mapped solely by
 /// `plugins/swarm` into typed [`WaitTarget`] tags (`specs/diff-mode.md` §7.3).
@@ -2292,7 +2299,8 @@ fn resolve_event_reason(ev: &StoreEvent) -> &'static str {
         "elevation.dropped" => "dropped",
         "elevation.expired" => "expired",
         "elevation.consumed" => "consumed",
-        "review.responded" | "task.reviewed" => "responded",
+        "review.responded" => "responded",
+        EVENT_TASK_REVIEWED => WAIT_REASON_REVIEWED,
         "decision.resolved" | "task.decided" => WAIT_REASON_DECIDED,
         "digest.acknowledged" => "resolved",
         _ => WAIT_REASON_CLOSED,
@@ -2710,6 +2718,227 @@ async fn caller_matches_wait_target_async(sf: &StateFn, caller: &str, tag: &str)
     }
 }
 
+async fn resolve_actor_wait_tag_async(sf: &StateFn, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_store_principal(trimmed) {
+        return None;
+    }
+    let target = if trimmed.contains(':') {
+        WaitTarget::parse(&trimmed.to_ascii_lowercase()).ok()?
+    } else {
+        let low = trimmed.to_ascii_lowercase();
+        let human_id = format!("human:{low}");
+        let is_human = read_node(sf, &human_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|n| !n.deleted && n.has_tag(TAG_HUMAN));
+        let qual = if is_human { human_id } else { format!("agent:{low}") };
+        WaitTarget::parse(&qual).ok()?
+    };
+    matches!(target.kind(), WaitTargetKind::Human | WaitTargetKind::Agent | WaitTargetKind::Role)
+        .then(|| target.to_tag())
+}
+
+async fn current_task_assignee_async(sf: &StateFn, task: &Node) -> Result<Option<String>, String> {
+    for edge in read_edges(sf, &format!("edges?src={}&kind={EDGE_KIND_ASSIGNED_TO}", task.id)).await?
+    {
+        let dst = edge.dst.trim();
+        if !dst.is_empty() && !is_store_principal(dst) {
+            return Ok(Some(dst.to_string()));
+        }
+    }
+    for edge in
+        read_edges(sf, &format!("edges?dst=node:{}&kind={EDGE_KIND_ASSIGNED_TO}", task.id)).await?
+    {
+        let src = edge.src.trim();
+        if !src.is_empty() && !is_store_principal(src) {
+            return Ok(Some(src.to_string()));
+        }
+    }
+    if let Some(owner) = non_empty_str(&task.body, "owner").filter(|s| !is_store_principal(s)) {
+        return Ok(Some(owner.to_string()));
+    }
+    Ok(None)
+}
+
+async fn reconcile_task_reviewed_after_commit(
+    ev: &StoreEvent,
+    sf: &StateFn,
+) -> Result<Option<Event>, String> {
+    let Some(node_id) = request_event_node_id(ev) else {
+        return Ok(None);
+    };
+    let Some(node) = read_node(sf, &node_id).await?.filter(|n| !n.deleted && n.has_tag(TAG_TASK))
+    else {
+        return Ok(None);
+    };
+    let actor = ev.actor.trim();
+    let is_privileged = is_human_principal(actor) || is_store_principal(actor);
+    let reviewer = if is_store_principal(actor) {
+        ["reviewer", "resolved_by", "responded_by", "approved_by"]
+            .into_iter()
+            .find_map(|k| non_empty_str(&ev.payload, k))
+            .unwrap_or(actor)
+    } else {
+        actor
+    };
+    if node_should_clear_waits(&node.tags, &node.body) {
+        let reason = terminal_clear_reason(&node.tags, &node.body);
+        return build_clear_waits_commit(node, sf, reviewer, reason, WaitClearScope::All, true)
+            .await;
+    }
+    let verdict = non_empty_str(&ev.payload, "verdict").map(str::to_ascii_lowercase);
+    let is_changes = matches!(verdict.as_deref(), Some("changes" | "request_changes"));
+    let is_approve = matches!(verdict.as_deref(), Some("approve" | "approved"));
+    if !is_changes && !is_approve {
+        if !is_privileged {
+            return Ok(None);
+        }
+        return build_clear_waits_commit(
+            node,
+            sf,
+            reviewer,
+            WAIT_REASON_REVIEWED,
+            WaitClearScope::AllHumans,
+            true,
+        )
+        .await;
+    }
+    // Fail-closed for non-privileged callers: verify the matching canonical verdict edge exists on
+    // the task so a spoofed `task.reviewed` event cannot mutate `waiting:*` without a real review.
+    if !is_privileged {
+        if reviewer.is_empty() {
+            return Ok(None);
+        }
+        let want_kind = if is_changes { EDGE_KIND_REQUESTS_CHANGES } else { EDGE_KIND_APPROVES };
+        let want_dst = format!("node:{}", node.id);
+        let has_edge = read_edges(
+            sf,
+            &format!("edges?src={reviewer}&dst={want_dst}&kind={want_kind}"),
+        )
+        .await?
+        .into_iter()
+        .any(|e| e.src == reviewer && e.dst == want_dst && e.kind == want_kind);
+        if !has_edge {
+            return Ok(None);
+        }
+    }
+
+    let cur = collect_waiting_tags(&node.tags);
+    let mut desired = cur.clone();
+    let rev_tag = resolve_actor_wait_tag_async(sf, reviewer).await;
+    if let Some(ref tag) = rev_tag {
+        desired.remove(tag);
+    }
+    let statuses = statuses_of(&node.tags, &node.body);
+    let payload_quorum = ev.payload.get("quorum_met").and_then(Value::as_bool).unwrap_or(false);
+    let quorum_met = statuses.contains(STATUS_APPROVED_NAME)
+        || (payload_quorum && (is_privileged || !statuses.contains(STATUS_IN_REVIEW_NAME)));
+    if is_changes || quorum_met {
+        desired.remove("waiting:role:reviewer");
+        if is_human_principal(reviewer) {
+            desired.remove("waiting:role:human");
+        }
+    }
+    let cur_owner = current_task_assignee_async(sf, &node).await?;
+    if is_changes {
+        let owner_raw = cur_owner.as_deref().unwrap_or(node.owner.as_str());
+        if let Some(owner_tag) = resolve_actor_wait_tag_async(sf, owner_raw).await {
+            if rev_tag.as_deref() != Some(owner_tag.as_str()) {
+                desired.insert(owner_tag);
+            }
+        }
+    }
+
+    let delta = WaitTagDelta::from_sets(&cur, &desired)?;
+    if delta.is_empty() {
+        return Ok(None);
+    }
+
+    let mut tag_sources = BTreeMap::new();
+    if !delta.removed.is_empty() {
+        if let Ok(Some(entries)) =
+            read_state_typed::<Vec<NodeTagEntry>>(sf, &format!("tag_entries:{}", node.id)).await
+        {
+            for entry in entries {
+                if is_waiting_tag(&entry.tag) && !entry.source.trim().is_empty() {
+                    tag_sources.insert(entry.tag, entry.source);
+                }
+            }
+        }
+    }
+    let resolve_fallback = cur_owner
+        .filter(|s| !is_store_principal(s))
+        .or_else(|| node_wait_requester(&node));
+    let open_requester = (!reviewer.is_empty() && !is_store_principal(reviewer))
+        .then_some(reviewer)
+        .or(resolve_fallback.as_deref());
+    let mut ops = Vec::new();
+    if !delta.removed.is_empty() {
+        let removed_only = WaitTagDelta {
+            added: Vec::new(),
+            removed: delta.removed.clone(),
+            remaining: delta.remaining.clone(),
+        };
+        ops.extend(removed_only.tag_ops(&node.id, STORE_PRINCIPAL));
+    }
+    if !delta.added.is_empty() {
+        let add_actor = if !reviewer.is_empty() && !is_store_principal(reviewer) {
+            reviewer
+        } else {
+            STORE_PRINCIPAL
+        };
+        ops.push(CommitOp::AddTags {
+            id: node.id.clone(),
+            tags: delta.added.clone(),
+            actor: add_actor.to_string(),
+        });
+    }
+    if !delta.removed.is_empty() {
+        let removed_only = WaitTagDelta {
+            added: Vec::new(),
+            removed: delta.removed,
+            remaining: delta.remaining.clone(),
+        };
+        ops.extend(removed_only.event_ops(&WaitEventCtx {
+            node_id: &node.id,
+            actor: STORE_PRINCIPAL,
+            resolved_by: (!reviewer.is_empty()).then_some(reviewer),
+            open_reason: None,
+            resolve_reason: Some(WAIT_REASON_REVIEWED),
+            tag_sources: Some(&tag_sources),
+            fallback_requester: resolve_fallback.as_deref(),
+            wake_via_lifecycle: true,
+        }));
+    }
+    if !delta.added.is_empty() {
+        let added_only = WaitTagDelta {
+            added: delta.added,
+            removed: Vec::new(),
+            remaining: delta.remaining,
+        };
+        ops.extend(added_only.event_ops(&WaitEventCtx {
+            node_id: &node.id,
+            actor: STORE_PRINCIPAL,
+            resolved_by: None,
+            open_reason: Some(WAIT_REASON_CHANGES_REQUESTED),
+            resolve_reason: None,
+            tag_sources: None,
+            fallback_requester: open_requester,
+            wake_via_lifecycle: true,
+        }));
+    }
+    Ok(Some(
+        StoreAfterCommit {
+            preconditions: vec![Precondition::NodeVersion { id: node.id, expected: node.version }],
+            ops,
+            on_ok_emit: Vec::new(),
+        }
+        .into_event(),
+    ))
+}
+
 async fn reconcile_diff_wait_after_commit(
     ev: &StoreEvent,
     sf: &StateFn,
@@ -2996,6 +3225,7 @@ pub async fn reconcile_waiting_after_commit(
             )
             .await
         }
+        EVENT_TASK_REVIEWED => reconcile_task_reviewed_after_commit(&ev, sf).await,
         "input.responded"
         | EVENT_TOOL_ACCESS_RESOLVED
         | "elevation.approved"
@@ -3003,20 +3233,14 @@ pub async fn reconcile_waiting_after_commit(
         | "elevation.expired"
         | "elevation.consumed"
         | "review.responded"
-        | "digest.acknowledged"
-        | "task.reviewed" => {
+        | "digest.acknowledged" => {
             let Some(node_id) = request_event_node_id(&ev) else {
                 return Ok(None);
             };
             let Some(node) = read_node(sf, &node_id).await?.filter(|n| !n.deleted) else {
                 return Ok(None);
             };
-            let human_only = ev.kind == "task.reviewed";
-            if human_only {
-                if !node.has_tag("task") {
-                    return Ok(None);
-                }
-            } else if !is_inbox_or_digest(&node.tags) {
+            if !is_inbox_or_digest(&node.tags) {
                 return Ok(None);
             }
             if !node_should_clear_waits(&node.tags, &node.body) {
@@ -3036,11 +3260,17 @@ pub async fn reconcile_waiting_after_commit(
                 .find_map(|k| non_empty_str(&ev.payload, k))
                 .unwrap_or(ev.actor.as_str())
                 .to_string();
-            let scope = if human_only { WaitClearScope::AllHumans } else { WaitClearScope::All };
             let wake_via_lifecycle =
                 ev.kind == EVENT_TOOL_ACCESS_RESOLVED || is_tool_access_request_node(&node);
-            build_clear_waits_commit(node, sf, &resolved_by, reason, scope, wake_via_lifecycle)
-                .await
+            build_clear_waits_commit(
+                node,
+                sf,
+                &resolved_by,
+                reason,
+                WaitClearScope::All,
+                wake_via_lifecycle,
+            )
+            .await
         }
         EVENT_DIFF_REVIEW_SYNCED
         | EVENT_DIFF_COMMENT_PUBLISHED

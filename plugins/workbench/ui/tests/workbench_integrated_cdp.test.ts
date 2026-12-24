@@ -787,7 +787,7 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
     {
       PutNode: {
         id: docId,
-        tags: ['knowledge', 'doc', 'kind:doc'],
+        tags: ['artifact', 'knowledge', 'doc', 'kind:doc'],
         body: {
           kind: 'doc',
           title: 'Workbench Minimal Architecture',
@@ -906,12 +906,23 @@ async function seedRealisticWorkspace(baseUrl: string): Promise<{
         },
       },
     },
-    // Actor `working_on` edges pointing to the root thread
-    { PutEdge: { src: 'lead', dst: `node:${rootThreadId}`, kind: 'working_on' } },
-    { PutEdge: { src: 'builder', dst: `node:${rootThreadId}`, kind: 'working_on' } },
-    { PutEdge: { src: 'bench', dst: `node:${rootThreadId}`, kind: 'working_on' } },
   ];
   await commitOps(baseUrl, graphOps);
+  // Seed actor-subject `working_on` edges directly in `store.db` (protected from `human:owner` HTTP commits).
+  const storeDb = new DatabaseSync(primaryStorePath);
+  try {
+    const insEdge = storeDb.prepare(
+      `INSERT OR IGNORE INTO edges (src, dst, kind, created_at) VALUES (?, ?, ?, ?)`,
+    );
+    for (const agentId of ['lead', 'builder', 'bench']) {
+      insEdge.run(agentId, `node:${rootThreadId}`, 'working_on', now);
+    }
+    storeDb
+      .prepare(`INSERT INTO events (kind, actor, target, payload, created_at) VALUES (?, ?, ?, ?, ?)`)
+      .run('edge.put', 'store', `node:${rootThreadId}`, '{}', now);
+  } finally {
+    storeDb.close();
+  }
 
   // 3. Seed sibling `telemetry.db` (`quota_profiles`, `quota_snapshots`, `usage_events`, `usage_rollup_1m`) covering every compositional constraint kind.
   const resetIn3h = now + 3 * 3_600_000;
@@ -1428,6 +1439,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       petTop: number;
       quotaVisibleText: string;
       petVisibleText: string;
+      quotaNavLabel: string;
+      petNavLabel: string;
       quotaAria: string;
       petAria: string;
       petMood: string;
@@ -1446,7 +1459,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const petBtn = pet.querySelector('button') || pet;
       const visibleText = (root) => {
         const clone = root.cloneNode(true);
-        for (const sr of clone.querySelectorAll('.imp-sr-only, [data-sr-only], [data-part="count"], imp-popover, [popover], style')) sr.remove();
+        for (const sr of clone.querySelectorAll('.imp-sr-only, [data-sr-only], [data-part="count"], [data-part="nav-label"], imp-popover, [popover], style')) sr.remove();
         return (clone.textContent || '').trim();
       };
       const qpRect = qpBtn.getBoundingClientRect();
@@ -1457,7 +1470,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const bbBtns = nav ? [...nav.querySelectorAll('button[data-slot-id]')] : [];
       const backBtn = nav ? nav.querySelector('button[data-slot-id="back"]') : null;
       const omni = bb.querySelector('imp-omnibox');
-      const threadPane = document.querySelector('#pane-thread');
+      const threadPane = document.querySelector('#pane-chat-detail');
       return {
         quotaLeft: qpRect.left,
         quotaTop: qpRect.top,
@@ -1465,6 +1478,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         petTop: petRect.top,
         quotaVisibleText: visibleText(qpBtn),
         petVisibleText: visibleText(petBtn),
+        quotaNavLabel: (qpBtn.querySelector('[data-part="nav-label"]')?.innerText || '').trim(),
+        petNavLabel: (petBtn.querySelector('[data-part="nav-label"]')?.innerText || '').trim(),
         quotaAria: qpBtn.getAttribute('aria-label') || qp.getAttribute('aria-label') || '',
         petAria: petBtn.getAttribute('aria-label') || pet.getAttribute('aria-label') || '',
         petMood: pet.dataset.mood || petBtn.dataset.mood || pet.querySelector('[data-mood]')?.dataset.mood || '',
@@ -1483,12 +1498,18 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(chromeAudit.topbarNavCount, 0, 'topbar must contain zero global nav buttons');
     assert.ok(chromeAudit.petTop > 0 && chromeAudit.petTop < chromeAudit.quotaTop, `swarm.agents_pet (order 40, top=${chromeAudit.petTop}) must sit above models.quota_pill (order 50, top=${chromeAudit.quotaTop}) on desktop rail`);
     assert.match(chromeAudit.quotaVisibleText, /^(—|\d+%)$/, 'models.quota_pill displays centered rounded threshold % or —');
-    assert.equal(chromeAudit.petVisibleText, '', 'swarm.agents_pet must be strictly icon-only (0 visible label text)');
+    assert.equal(chromeAudit.petVisibleText, '', 'swarm.agents_pet widget glyph stays icon-only outside the rail label');
+    assert.equal(chromeAudit.quotaNavLabel, 'Quota', 'expanded desktop rail renders Quota label');
+    assert.equal(chromeAudit.petNavLabel, 'Agents', 'expanded desktop rail renders Agents label');
     assert.ok(chromeAudit.quotaAria.length > 0, 'models.quota_pill must expose accessible label');
     assert.ok(chromeAudit.petAria.length > 0, 'swarm.agents_pet must expose accessible label');
     assert.equal(chromeAudit.petHasSvg, true, 'swarm.agents_pet must render animated cat SVG');
     assert.equal(chromeAudit.petMood, 'attention', 'with 1 error agent + 2 working agents, cat mood must be attention');
-    assert.deepEqual(chromeAudit.bottomSlots, ['back', 'chat', 'swarm.agents_pet', 'models.quota_pill', 'settings'], 'exact 5 unified nav controls');
+    assert.deepEqual(
+      chromeAudit.bottomSlots.filter((id) => id !== 'tasks' && id !== 'flywheel' && id !== 'views'),
+      ['back', 'chat', 'agents', 'quota', 'settings'],
+      'unified nav renders back, chat, [tasks, flywheel], agents, [views], quota, settings in navOrder',
+    );
     assert.equal(chromeAudit.backDisabledAtRoot, true, '← Back disabled at root');
     assert.ok(chromeAudit.backWidthAtRoot >= 28, 'disabled ← Back remains rendered in place (never removed)');
     assert.ok(chromeAudit.omniboxWidth >= 240, 'bottom-bar omnibox rendered cleanly');
@@ -1582,7 +1603,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     await navigateAndWaitReady(cdp, `${srv.baseUrl}/?thread=${seeded.rootThreadId}`);
     await waitFor(
       cdp,
-      `document.querySelector('[data-widget="swarm.thread"]') && document.querySelector('#pane-thread').getBoundingClientRect().width > 250`,
+      `document.querySelector('[data-widget="swarm.thread"]') && document.querySelector('#pane-chat-detail').getBoundingClientRect().width > 250`,
       8_000,
       'desktop split thread open',
     );
@@ -1597,17 +1618,17 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     // 2a. Drag split handle to resize, verify persistence across F5 reload, and reverse with `/undo`.
     const resized = await evalJs<{ before: number; after: number }>(cdp, `(async () => {
       const split = document.querySelector('[data-widget="workbench.shell"] imp-split');
-      const before = Math.round(document.querySelector('#pane-feed').getBoundingClientRect().width);
+      const before = Math.round(document.querySelector('#pane-chat').getBoundingClientRect().width);
       split.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, composed: true, detail: { sizes: [0.5, 0.5], collapsed: [], mode: 'split' } }));
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const after = Math.round(document.querySelector('#pane-feed').getBoundingClientRect().width);
+      const after = Math.round(document.querySelector('#pane-chat').getBoundingClientRect().width);
       return { before, after };
     })()`);
     assert.ok(resized.before - resized.after >= 120, `split resize changed feed width (${resized.before} -> ${resized.after})`);
 
     // Reload F5 -> resized 50/50 split persists!
     await navigateAndWaitReady(cdp, `${srv.baseUrl}/?thread=${seeded.rootThreadId}`);
-    await waitFor(cdp, `document.querySelector('#pane-thread').getBoundingClientRect().width > 500`, 6_000, 'resized split persisted across reload');
+    await waitFor(cdp, `document.querySelector('#pane-chat-detail').getBoundingClientRect().width > 500`, 6_000, 'resized split persisted across reload');
 
     // Collapse to 8px edge-peek, then click `[data-part="peek-edge"]` to restore!
     const peekCheck = await evalJs<{ peekWidth: number; restoredWidth: number }>(cdp, `(async () => {
@@ -1619,7 +1640,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const peekWidth = peek && !peek.hidden ? Math.round(peek.getBoundingClientRect().width) : 0;
       if (peek) peek.click();
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const restoredWidth = Math.round(document.querySelector('#pane-thread').getBoundingClientRect().width);
+      const restoredWidth = Math.round(document.querySelector('#pane-chat-detail').getBoundingClientRect().width);
       return { peekWidth, restoredWidth };
     })()`);
     assert.equal(peekCheck.peekWidth, 8, 'collapsed thread exposes 8px restore peek-edge');
@@ -1643,12 +1664,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         await new Promise((r) => setTimeout(r, 60));
       };
       await runSlash('/swap');
-      const swappedOk = document.querySelector('#pane-thread').getBoundingClientRect().left < document.querySelector('#pane-feed').getBoundingClientRect().left;
+      const swappedOk = document.querySelector('#pane-chat-detail').getBoundingClientRect().left < document.querySelector('#pane-chat').getBoundingClientRect().left;
       await runSlash('/undo');
-      const undoSwapOk = document.querySelector('#pane-feed').getBoundingClientRect().left < document.querySelector('#pane-thread').getBoundingClientRect().left;
+      const undoSwapOk = document.querySelector('#pane-chat').getBoundingClientRect().left < document.querySelector('#pane-chat-detail').getBoundingClientRect().left;
       await runSlash('/float');
       const floatOk = (() => {
-        const tp = document.querySelector('#pane-thread');
+        const tp = document.querySelector('#pane-chat-detail');
         if (!tp || tp.dataset.wbFloating !== 'true' || tp.inert) return false;
         const cs = getComputedStyle(tp);
         const r = tp.getBoundingClientRect();
@@ -1656,7 +1677,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       })();
       await runSlash('/layout reset');
       const split = document.querySelector('[data-widget="workbench.shell"] imp-split');
-      const resetOk = split.getAttribute('sizes') === '0.64 0.36' && document.querySelector('#pane-thread').dataset.wbFloating === 'false' && !localStorage.getItem('imp.wb.layout.v1');
+      const resetOk = split.getAttribute('sizes') === '0.64 0.36' && document.querySelector('#pane-chat-detail').dataset.wbFloating === 'false' && !localStorage.getItem('imp.wb.layout.v1');
       return { swappedOk, undoSwapOk, floatOk, resetOk };
     })()`);
     assert.equal(layoutOps.swappedOk, true, '/swap places thread left of feed');
@@ -1763,7 +1784,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         document.activeElement?.blur?.();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       })()`);
-      await waitFor(cdp, `!window.__impWorkbench.params.peek().thread && document.querySelector('#pane-thread').getBoundingClientRect().width === 0`, 4_000, 'Escape closed thread to 0 px');
+      await waitFor(cdp, `!window.__impWorkbench.params.peek().thread && document.querySelector('#pane-chat-detail').getBoundingClientRect().width === 0`, 4_000, 'Escape closed thread to 0 px');
     } finally {
       await extraTab.close();
     }
@@ -1991,8 +2012,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const opusBtn = root.querySelector('[data-part="inspect-btn"][data-model-id="claude-opus-4-6"]') || root.querySelector('[data-part="inspect-btn"]');
       opusBtn?.click();
       await new Promise((r) => setTimeout(r, 120));
-      const hasPlot = Boolean(root.querySelector('imp-models-quota-drawer imp-plot, imp-models-quota-drawer svg'));
-      root.querySelector('imp-models-quota-drawer')?.close();
+      const hasPlot = Boolean(document.querySelector('#quota imp-models-quota-drawer imp-plot, #quota imp-models-quota-drawer svg'));
+      document.querySelector('#quota imp-models-quota-drawer')?.close();
       await new Promise((r) => setTimeout(r, 80));
       return { text: text.slice(0, 400), hasOpus74, hasSonnet7Guarded, hasSharedGemini, hasUnmeteredLocal, o3NeverZeroPct, hasStaleIndicator, hasPlot };
     })()`);
@@ -2004,22 +2025,21 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(quotaAudit.hasStaleIndicator, true, 'stale >15m bucket renders Stale indicator');
     assert.equal(quotaAudit.hasPlot, true, 'Quota renders visual burn/history plot');
 
-    // Verify untainted callers without `plugin.action:models` are denied `models.set_default`, `workbench.model.set`, and `models.refresh`!
+    // Verify untainted callers without `plugin.action:models` are denied `models.set_default` and `models.refresh`!
     const beforeToml = readFileSync(srv.configPath, 'utf8');
-    const capGate = await evalJs<{ setDefault: string; wbModelSet: string; refresh: string }>(cdp, `(async () => {
+    const capGate = await evalJs<{ setDefault: string; refresh: string }>(cdp, `(async () => {
       const lowPriv = {
         source: 'widget',
         manifest: { schemaVersion: 1, kind: 'test.low_priv', title: 'Low', mode: 'module', capabilities: ['ui.read'] },
         tainted: false,
       };
       const r1 = await window.__impWorkbench.dispatcher.dispatch('models.set_default', { model: 'claude-opus-4-6' }, lowPriv);
-      const r2 = await window.__impWorkbench.dispatcher.dispatch('workbench.model.set', { model: 'claude-opus-4-6' }, lowPriv);
       const r3 = await window.__impWorkbench.dispatcher.dispatch('models.refresh', {}, lowPriv);
-      return { setDefault: r1.ok ? 'OK' : r1.code, wbModelSet: r2.ok ? 'OK' : r2.code, refresh: r3.ok ? 'OK' : r3.code };
+      return { setDefault: r1.ok ? 'OK' : r1.code, refresh: r3.ok ? 'OK' : r3.code };
     })()`);
     assert.deepEqual(
       capGate,
-      { setDefault: 'E_CAP_DENIED', wbModelSet: 'E_CAP_DENIED', refresh: 'E_CAP_DENIED' },
+      { setDefault: 'E_CAP_DENIED', refresh: 'E_CAP_DENIED' },
       'model mutation/refresh commands must require plugin.action:models capability',
     );
     assert.equal(readFileSync(srv.configPath, 'utf8'), beforeToml, 'denied low-privilege dispatch must not touch config.toml');
@@ -2085,7 +2105,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     await waitFor(
       cdp,
       `(() => {
-        const tp = document.querySelector('#pane-thread');
+        const tp = document.querySelector('#pane-chat-detail');
         if (!tp || tp.dataset.wbPeeking !== 'true' || tp.inert) return false;
         const cs = getComputedStyle(tp);
         const r = tp.getBoundingClientRect();
@@ -2098,7 +2118,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     await setViewport(cdp, 390, 844, true);
     await sleep(120);
     const mobileVisible = await evalJs<boolean>(cdp, `(() => {
-      const pane = document.querySelector('#pane-thread');
+      const pane = document.querySelector('#pane-chat-detail');
       if (!pane) return false;
       const r = pane.getBoundingClientRect();
       return getComputedStyle(pane).visibility === 'visible' && r.width >= 320 && r.height >= 400;
@@ -2106,7 +2126,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(mobileVisible, true, 'mobile 390x844 thread pane must be visibly painted full-width');
     await capturePng(cdp, '08-mobile-thread-390x844');
     const swipedBack = await evalJs<boolean>(cdp, `(async () => {
-      const tp = document.querySelector('#pane-thread');
+      const tp = document.querySelector('#pane-chat-detail');
       const r = tp.getBoundingClientRect();
       tp.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: r.left + 8, clientY: r.top + 200 }));
       tp.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: r.left + 120, clientY: r.top + 204 }));
@@ -2121,15 +2141,18 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     try {
       await navigateAndWaitReady(cdp, `${noSwarmSrv.baseUrl}/`, { expectPlugins: false });
       await waitFor(cdp, `document.querySelector('[data-widget="models.quota_pill"]')`, 6_000, 'models.quota_pill still mounts when only swarm is disabled');
-      const noSwarm = await evalJs<{ noPet: boolean; chatCard: boolean; agentsCard: boolean }>(cdp, `(async () => {
-        const noPet = !document.querySelector('[data-widget="swarm.agents_pet"]');
-        const chatCard = /swarm disabled/i.test(document.querySelector('#pane-feed imp-state-card')?.textContent || '');
+      const noSwarm = await evalJs<{ noPet: boolean; noChatPane: boolean; noAgentsPane: boolean; commandsOnly: boolean; fallbackOk: boolean }>(cdp, `(async () => {
+        const noPet = !document.querySelector('[data-widget="swarm.agents_pet"]') && !document.querySelector('[data-slot-id="chat"]') && !document.querySelector('[data-slot-id="agents"]');
+        const noChatPane = !document.querySelector('#chat, #pane-chat, [data-wb-view="chat"]');
+        const noAgentsPane = !document.querySelector('#agents, [data-wb-view="agents"]');
+        const commandsOnly = document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.composerMode === 'commands';
+        const curView = window.__impWorkbench.params.peek().view;
         window.__impWorkbench.navigateView('agents');
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const agentsCard = /swarm disabled/i.test(document.querySelector('[data-wb-view="agents"] imp-state-card')?.textContent || '');
-        return { noPet, chatCard, agentsCard };
+        const fallbackOk = curView !== 'chat' && curView !== 'agents' && window.__impWorkbench.params.peek().view !== 'agents';
+        return { noPet, noChatPane, noAgentsPane, commandsOnly, fallbackOk };
       })()`);
-      assert.deepEqual(noSwarm, { noPet: true, chatCard: true, agentsCard: true }, 'disabling swarm omits pet and renders "Swarm disabled" in both Chat and Agents');
+      assert.deepEqual(noSwarm, { noPet: true, noChatPane: true, noAgentsPane: true, commandsOnly: true, fallbackOk: true }, 'disabling swarm cleanly omits chat/agents pages+nav and switches omnibox to commands mode');
     } finally {
       await noSwarmSrv.stop();
     }
@@ -2138,11 +2161,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     try {
       await navigateAndWaitReady(cdp, `${noModelsSrv.baseUrl}/?view=quota`, { expectPlugins: false });
       await waitFor(cdp, `document.querySelector('[data-widget="swarm.agents_pet"]')`, 6_000, 'swarm.agents_pet still mounts when only models is disabled');
-      const noModels = await evalJs<{ noPill: boolean; quotaCard: boolean }>(cdp, `(() => ({
-        noPill: !document.querySelector('[data-widget="models.quota_pill"]'),
-        quotaCard: /models disabled/i.test(document.querySelector('[data-wb-view="quota"] imp-state-card')?.textContent || ''),
+      const noModels = await evalJs<{ noPill: boolean; noQuotaPane: boolean; redirectedToChat: boolean }>(cdp, `(() => ({
+        noPill: !document.querySelector('[data-widget="models.quota_pill"]') && !document.querySelector('[data-slot-id="quota"]'),
+        noQuotaPane: !document.querySelector('#quota, [data-wb-view="quota"]'),
+        redirectedToChat: window.__impWorkbench.params.peek().view === 'chat' && location.search === '',
       }))()`);
-      assert.deepEqual(noModels, { noPill: true, quotaCard: true }, 'disabling models omits quota_pill and renders "Models disabled" in Quota');
+      assert.deepEqual(noModels, { noPill: true, noQuotaPane: true, redirectedToChat: true }, 'disabling models cleanly omits quota_pill + quota page and redirects stale /?view=quota to chat');
     } finally {
       await noModelsSrv.stop();
     }
@@ -2432,7 +2456,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         if (thrArts > mon.maxThrVis) mon.maxThrVis = thrArts;
         else if (mon.maxThrVis > 0 && thrArts === 0 && isRaf) mon.thrDrops++;
         if (!isRaf) return;
-        for (const sc of document.querySelectorAll('#pane-feed imp-state-card')) {
+        for (const sc of document.querySelectorAll('#pane-chat imp-state-card')) {
           if (isVis(sc)) {
             mon.emptyFrames++;
             const title = sc.title || sc.getAttribute('title') || '';
@@ -2442,7 +2466,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         const clrBtn = document.querySelector('.swarm-feed-state imp-button');
         const hasQ = Boolean(new URL(location.href).searchParams.get('q'));
         if (clrBtn && !hasQ && isVis(clrBtn)) mon.clearFilterLeaks++;
-        const skel = document.querySelector('#pane-feed imp-skeleton, .swarm-feed-skeleton');
+        const skel = document.querySelector('#pane-chat imp-skeleton, .swarm-feed-skeleton');
         if (skel && isVis(skel)) mon.skelFrames++;
         const feedEmpty = document.querySelector('imp-feed.swarm-feed-stream [data-part="empty"]');
         if (feedEmpty && isVis(feedEmpty)) mon.feedEmptyOverlayFrames++;
@@ -3912,7 +3936,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           };
         })()`,
       );
-    const assertCompactGap = (m: GapMeasurement, label: string): void => {
+    const assertCompactGap = (m: GapMeasurement, label: string, floating = false): void => {
       assert.ok(
         m.gapToBar >= 4 && m.gapToBar <= 24,
         `${label}: expected compact bottombar.top - lastMsg.bottom in [4, 24]px, got ${JSON.stringify(m)}`,
@@ -3921,7 +3945,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         m.gapToOmnibox >= 4 && m.gapToOmnibox <= 24,
         `${label}: expected compact omnibox.top - lastMsg.bottom in [4, 24]px, got ${JSON.stringify(m)}`,
       );
-      assert.equal(m.localReserve, 0, `${label}: local --imp-reserve-bottom must be 0px when docked bottombar is present`);
+      if (floating) {
+        assert.equal(m.localReserve, m.shellReserve, `${label}: floating >768px bottombar must reserve full overlap in local --imp-reserve-bottom`);
+      } else {
+        assert.equal(m.localReserve, 0, `${label}: local --imp-reserve-bottom must be 0px when docked bottombar is present`);
+      }
       assert.ok(m.shellReserve > 0, `${label}: shell root must keep viewport --imp-reserve-bottom`);
       assert.equal(m.spacerBotH, 0, `${label}: trailing virtualizer spacer must be 0px at tail`);
       assert.ok(m.distBottom <= 2, `${label}: scroller must sit at max scrollTop (dist=${m.distBottom}px)`);
@@ -3939,7 +3967,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const emptyMob = await evalJs<{ hasState: boolean; emptyCenterY: number; barTop: number }>(
         cdp,
         `(() => {
-          const st = document.querySelector('#pane-feed .swarm-feed-state');
+          const st = document.querySelector('#pane-chat .swarm-feed-state');
           const bar = document.getElementById('pane-bottombar');
           const sr = st && !st.hidden ? st.getBoundingClientRect() : null;
           return {
@@ -3955,7 +3983,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       // 2. Short feed (2 messages) on mobile 443x862 & desktop 1440x900: clean top-aligned layout, 0 clipping.
       const baseNow = Date.now() - 600_000;
       await batch(feedSrv.baseUrl, [
-        { PutNode: { id: 'doc-chip-1', tags: ['knowledge'], body: { kind: 'doc', title: 'node-1797433230686-22', summary: 'Live verification note', format: 'markdown', body: '# ok', updated_at: baseNow } } },
+        { PutNode: { id: 'doc-chip-1', tags: ['artifact', 'knowledge'], body: { kind: 'doc', title: 'node-1797433230686-22', summary: 'Live verification note', format: 'markdown', body: '# ok', updated_at: baseNow } } },
         { PutNode: { id: 'short-1', tags: ['message'], body: { author: 'alice', role: 'user', seq: 1, created_at: baseNow, text: 'Quick check on short feed alignment.' } } },
         { PutNode: { id: 'short-2', tags: ['message'], body: { author: 'lead', role: 'lead', seq: 2, created_at: baseNow + 1000, text: 'Confirmed short feed lays out cleanly with aux://doc-chip-1.' } } },
       ]);
@@ -3964,22 +3992,27 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       for (const [w, h, mob] of [[443, 862, true], [1440, 900, false]] as const) {
         await setVp(w, h, mob);
         await waitFrames(3);
-        const shortCheck = await evalJs<{ firstTop: number; lastBottom: number; barTop: number; localReserve: number }>(
+        const shortCheck = await evalJs<{ firstTop: number; lastBottom: number; barTop: number; localReserve: number; shellReserve: number }>(
           cdp,
           `(() => {
-            const log = document.querySelector('#pane-feed .imp-feed-log');
+            const log = document.querySelector('#pane-chat .imp-feed-log');
             const items = Array.from(log.querySelectorAll('.imp-feed-item'));
             return {
               firstTop: items[0].getBoundingClientRect().top,
               lastBottom: items[items.length - 1].getBoundingClientRect().bottom,
               barTop: document.getElementById('pane-bottombar').getBoundingClientRect().top,
               localReserve: parseFloat(getComputedStyle(log).getPropertyValue('--imp-reserve-bottom')) || 0,
+              shellReserve: parseFloat(getComputedStyle(document.querySelector('imp-shell')).getPropertyValue('--imp-reserve-bottom')) || 0,
             };
           })()`,
         );
         assert.ok(shortCheck.firstTop < 120, `short feed ${w}x${h} starts near top (${shortCheck.firstTop}px), not floating mid-screen`);
         assert.ok(shortCheck.lastBottom < shortCheck.barTop - 4, `short feed ${w}x${h} never clips against composer`);
-        assert.equal(shortCheck.localReserve, 0, `short feed ${w}x${h} local reserve is 0px`);
+        if (w > 768) {
+          assert.ok(shortCheck.shellReserve > 0 && shortCheck.localReserve === shortCheck.shellReserve, `short feed ${w}x${h} floating local reserve matches shell (${shortCheck.localReserve} vs ${shortCheck.shellReserve})`);
+        } else {
+          assert.equal(shortCheck.localReserve, 0, `short feed ${w}x${h} local reserve is 0px`);
+        }
       }
 
       // 3. Long variable-height feed (120 multi-line + code block + aux:// attachment-chip messages,
@@ -4059,8 +4092,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           })()`,
         );
         await waitFrames(5);
-        const m = await measureGap('#pane-feed');
-        assertCompactGap(m, c.label);
+        const m = await measureGap('#pane-chat');
+        assertCompactGap(m, c.label, c.w > 768);
         if (c.shot) {
           const cap = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data?: string };
           assert.ok(cap.data, 'expected PNG screenshot data');
@@ -4079,7 +4112,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitFrames(4);
 
       // (a) Composer auto-grow to 4 lines
-      const beforeBarTop = (await measureGap('#pane-feed')).barTop;
+      const beforeBarTop = (await measureGap('#pane-chat')).barTop;
       await evalJs(
         cdp,
         `(() => {
@@ -4090,7 +4123,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         })()`,
       );
       await waitFrames(5);
-      const afterGrow = await measureGap('#pane-feed');
+      const afterGrow = await measureGap('#pane-chat');
       assert.ok(afterGrow.barTop < beforeBarTop - 20, `composer grew upward (${beforeBarTop} -> ${afterGrow.barTop})`);
       assertCompactGap(afterGrow, 'mobile-443x862-composer-autogrow');
       await evalJs(
@@ -4108,15 +4141,15 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await batch(feedSrv.baseUrl, [
         { PutNode: { id: 'chat-msg-121', tags: ['message'], body: { author: 'worker1', role: 'worker', seq: 121, created_at: Date.now(), text: 'Live appended multi-line message verifying follow-bottom gap stays compact.\nSecond line with aux://doc-chip-1.' } } },
       ]);
-      await waitFor(cdp, `Boolean(document.querySelector('#pane-feed [data-key="chat-msg-121"]'))`, 6_000, 'live append msg-121');
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-chat [data-key="chat-msg-121"]'))`, 6_000, 'live append msg-121');
       await waitFrames(4);
-      assertCompactGap(await measureGap('#pane-feed'), 'mobile-443x862-live-append');
+      assertCompactGap(await measureGap('#pane-chat'), 'mobile-443x862-live-append');
 
       // (c) Scroll up, append unseen message, verify jump-to-latest pill stays near composer (not 105px+ high), click pill
       await evalJs(
         cdp,
         `(() => {
-          const sc = document.querySelector('#pane-feed imp-feed imp-scroll');
+          const sc = document.querySelector('#pane-chat imp-feed imp-scroll');
           sc.scrollTop = Math.max(0, sc.scrollTop - 600);
           sc.dispatchEvent(new Event('scroll'));
         })()`,
@@ -4127,28 +4160,28 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       ]);
       await waitFor(
         cdp,
-        `(() => { const b = document.querySelector('#pane-feed .imp-feed-jump'); return Boolean(b && !b.hidden && b.getBoundingClientRect().height > 0); })()`,
+        `(() => { const b = document.querySelector('#pane-chat .imp-feed-jump'); return Boolean(b && !b.hidden && b.getBoundingClientRect().height > 0); })()`,
         6_000,
         'jump-to-latest pill visible',
       );
       const pillGap = await evalJs<number>(
         cdp,
         `(() => {
-          const b = document.querySelector('#pane-feed .imp-feed-jump').getBoundingClientRect();
+          const b = document.querySelector('#pane-chat .imp-feed-jump').getBoundingClientRect();
           const bar = document.getElementById('pane-bottombar').getBoundingClientRect();
           return Math.round((bar.top - b.bottom) * 10) / 10;
         })()`,
       );
       assert.ok(pillGap >= 4 && pillGap <= 28, `jump-to-latest pill must sit compactly above composer, got ${pillGap}px`);
-      await evalJs(cdp, `document.querySelector('#pane-feed .imp-feed-jump').click(); true`);
+      await evalJs(cdp, `document.querySelector('#pane-chat .imp-feed-jump').click(); true`);
       await waitFrames(5);
-      assertCompactGap(await measureGap('#pane-feed'), 'mobile-443x862-jump-pill');
+      assertCompactGap(await measureGap('#pane-chat'), 'mobile-443x862-jump-pill');
 
       // (d) Manual scroll up and back down to max scrollTop
       await evalJs(
         cdp,
         `(() => {
-          const sc = document.querySelector('#pane-feed imp-feed imp-scroll');
+          const sc = document.querySelector('#pane-chat imp-feed imp-scroll');
           sc.scrollTop = 200;
           sc.dispatchEvent(new Event('scroll'));
         })()`,
@@ -4157,13 +4190,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(
         cdp,
         `(() => {
-          const sc = document.querySelector('#pane-feed imp-feed imp-scroll');
+          const sc = document.querySelector('#pane-chat imp-feed imp-scroll');
           sc.scrollTop = sc.scrollHeight;
           sc.dispatchEvent(new Event('scroll'));
         })()`,
       );
       await waitFrames(5);
-      assertCompactGap(await measureGap('#pane-feed'), 'mobile-443x862-manual-scroll-bottom');
+      assertCompactGap(await measureGap('#pane-chat'), 'mobile-443x862-manual-scroll-bottom');
 
       // (e) Thread pane at desktop 1440x900, tablet 900x800, and mobile 443x862
       for (const [label, w, h, mob] of [
@@ -4180,7 +4213,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           `${label} replies mounted`,
         );
         await waitFrames(5);
-        assertCompactGap(await measureGap('[data-widget="swarm.thread"]'), label);
+        assertCompactGap(await measureGap('[data-widget="swarm.thread"]'), label, w > 768);
       }
 
       assertZeroRuntimeErrors('Oracle #11 chat/thread composer seam');
@@ -4246,7 +4279,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
             ? [...nav.querySelectorAll('button[data-slot-id]')].map((b) => ({ id: b.dataset.slotId || '', ...toR(b) }))
             : [];
           let feedGap = null;
-          const feedItems = [...document.querySelectorAll('#pane-feed .imp-feed-item')];
+          const feedItems = [...document.querySelectorAll('#pane-chat .imp-feed-item')];
           if (feedItems.length > 0 && !document.getElementById('chat')?.hidden) {
             const last = feedItems[feedItems.length - 1].getBoundingClientRect();
             const br = bot.getBoundingClientRect();
@@ -4274,7 +4307,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(m.topbarNavCount, 0, `${label}: topbar must have 0 global nav buttons (found ${m.topbarNavCount})`);
       assert.deepEqual(
         m.btns.map((b) => b.id),
-        ['back', 'chat', 'swarm.agents_pet', 'models.quota_pill', 'settings'],
+        ['back', 'chat', 'agents', 'quota', 'settings'],
         `${label}: expected unified 5-item nav order`,
       );
 
@@ -4324,7 +4357,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         }
       } else {
         assert.equal(m.railHidden, false, `${label}: >=600px shows unified vertical rail`);
-        assert.ok(m.railRect && m.railRect.width >= 44 && m.railRect.width <= 72, `${label}: rail width ${m.railRect?.width}px`);
+        const [minRailW, maxRailW] = width >= 1024 ? [180, 208] : [44, 72];
+        assert.ok(m.railRect && m.railRect.width >= minRailW && m.railRect.width <= maxRailW, `${label}: rail width ${m.railRect?.width}px (expected ${minRailW}..${maxRailW})`);
         assert.equal(m.navOrientation, 'vertical', `${label}: >=600px nav is vertical`);
         assert.equal(m.botNavCount, 0, `${label}: >=600px bottombar has zero nav buttons`);
         if (m.dir === 'rtl') {
@@ -4406,7 +4440,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const roving = await evalJs<{ afterDown: string; afterEnd: string; afterUp: string; afterHome: string }>(
         cdp,
         `(() => {
-          const chatBtn = document.getElementById('imp-wb-btn-chat');
+          const chatBtn = document.getElementById('imp-wb-nav-chat');
           chatBtn.focus();
           const press = (key) => {
             document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
@@ -4419,9 +4453,9 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           return { afterDown, afterEnd, afterUp, afterHome };
         })()`,
       );
-      assert.equal(roving.afterDown, 'swarm.agents_pet', 'vertical rail ArrowDown advances Chat -> Agents');
+      assert.equal(roving.afterDown, 'agents', 'vertical rail ArrowDown advances Chat -> Agents');
       assert.equal(roving.afterEnd, 'settings', 'vertical rail End jumps to Settings');
-      assert.equal(roving.afterUp, 'models.quota_pill', 'vertical rail ArrowUp moves Settings -> Quota');
+      assert.equal(roving.afterUp, 'quota', 'vertical rail ArrowUp moves Settings -> Quota');
       assert.equal(roving.afterHome, 'chat', 'vertical rail Home jumps to first enabled button (Chat at root)');
 
       // (d) Active state (`aria-current="page"`) & live 599 <-> 600px DOM identity + omnibox focus preservation.
@@ -4430,8 +4464,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         cdp,
         `[...document.querySelectorAll('[data-widget="workbench.nav"] button[aria-current="page"]')].map((b) => b.dataset.slotId || '')`,
       );
-      assert.deepEqual(activeQuota, ['models.quota_pill'], 'opening ?view=quota highlights Quota only');
-      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      assert.deepEqual(activeQuota, ['quota'], 'opening ?view=quota highlights Quota only');
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]').click()`);
       await waitFor(cdp, `!location.search.includes('focus=')`, 3_000, 'Quota re-click clears focus=');
 
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
@@ -4439,7 +4473,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         cdp,
         `[...document.querySelectorAll('[data-widget="workbench.nav"] button[aria-current="page"]')].map((b) => b.dataset.slotId || '')`,
       );
-      assert.deepEqual(activeAgents, ['swarm.agents_pet'], 'opening ?view=agents highlights Agents only');
+      assert.deepEqual(activeAgents, ['agents'], 'opening ?view=agents highlights Agents only');
 
       const resizeCheck = await evalJs<{ preservedQuota: boolean; preservedAgents: boolean; focusPreserved: boolean }>(
         cdp,
@@ -4492,7 +4526,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
         await waitFor(
           cdp,
-          `Boolean(document.querySelector('#agents .swarm-agent-detail header:not([hidden]) h2'))`,
+          `Boolean(document.querySelector('#pane-agents-detail .swarm-agent-detail header:not([hidden]) h2'))`,
           6_000,
           `${label} cold deep-link agent detail rendered`,
         );
@@ -4505,7 +4539,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           backAriaDisabled: string | null;
           overflowX: number;
         }>(cdp, `(() => {
-          const agents = document.querySelector('#agents .swarm-agents');
+          const agents = document.querySelector('#pane-agents-detail .swarm-agent-pane');
           const detail = agents.querySelector('.swarm-agent-detail');
           const nav = detail.querySelector(':scope > imp-stack > nav');
           const head = detail.querySelector('header');
@@ -4550,7 +4584,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           4_000,
           `${label} in-app Agents -> Agent Detail`,
         );
-        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="swarm.agents_pet"]').click()`);
+        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]').click()`);
         await waitFor(
           cdp,
           `!location.search.includes('agent=') && document.querySelector('#agents .swarm-agents')?.dataset?.mode === 'roster'`,
@@ -4560,7 +4594,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
 
         // In-app Chat -> Agent Detail -> nav-bar <- pops back to Chat!
         await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat`);
-        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="swarm.agents_pet"]').click()`);
+        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]').click()`);
         await waitFor(
           cdp,
           `location.search.includes('view=agents') && Boolean(document.querySelector('#agents .swarm-agents-mobile-row, #agents [data-agent-id]'))`,
@@ -4607,11 +4641,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         btn.click();
         await new Promise((r) => setTimeout(r, 60));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const qd = view.querySelector('imp-models-quota-drawer');
+        const qd = document.querySelector('#pane-quota-detail imp-models-quota-drawer') || view.drawerElement;
         const impDrw = qd.querySelector('imp-drawer');
         const head = impDrw.querySelector(':scope > .imp-drawer-head');
         const closeBtn = qd.querySelector('[data-part="drawer-close"]');
         const drwHeader = qd.querySelector('[data-part="drawer-header"]');
+        const quotaHost = document.getElementById('pane-quota-detail') || view;
         const back = document.getElementById('imp-wb-btn-back');
         const bb = document.getElementById('pane-bottombar');
         return {
@@ -4625,7 +4660,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           closeBtnDisplay: getComputedStyle(closeBtn).display,
           closeBtnHeight: Math.round(closeBtn.getBoundingClientRect().height),
           bottombarInert: Boolean(bb?.inert),
-          titleTopDelta: Math.round(drwHeader.getBoundingClientRect().top - view.getBoundingClientRect().top),
+          titleTopDelta: Math.round(drwHeader.getBoundingClientRect().top - quotaHost.getBoundingClientRect().top),
           backDisabled: Boolean(back.disabled),
           backAriaDisabled: back.getAttribute('aria-disabled'),
           searchAfterClick: location.search,
@@ -4684,7 +4719,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       // --- (C) Chat Thread & Settings section cold deep-links + active Chat tab return at 443x511 ---
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
       await waitFor(cdp, `document.getElementById('imp-wb-btn-back')?.disabled === false`, 4_000, 'cold thread enables <-');
-      await evalJs(cdp, `document.getElementById('imp-wb-btn-chat').click()`);
+      await evalJs(cdp, `document.getElementById('imp-wb-nav-chat').click()`);
       await waitFor(cdp, `!location.search.includes('thread=')`, 4_000, 'tapping active Chat tab closes thread back to Chat feed');
 
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=settings&section=models`);
@@ -4692,12 +4727,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
       await waitFor(cdp, `!location.search.includes('section=') && location.search.includes('view=settings')`, 4_000, 'cold settings&section <- returns to ?view=settings');
 
-      // --- (D) Desktop 1440x900: topbar breadcrumb replaces redundant <- Agents; Quota modal drawer x/Close remain intact ---
+      // --- (D) Desktop 1440x900: topbar breadcrumb replaces redundant <- Agents; Quota docked side pane x/Close remain intact ---
       await setVp(1440, 900, false);
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
-      await waitFor(cdp, `Boolean(document.querySelector('#agents .swarm-agent-detail header:not([hidden]) h2'))`, 6_000, 'desktop agent detail ready');
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-agents-detail .swarm-agent-detail header:not([hidden]) h2'))`, 6_000, 'desktop agent detail ready');
       const desktopAgent = await evalJs<{ navDisplay: string; navHeight: number; crumbParent: string; crumbCurrent: string }>(cdp, `(() => {
-        const agents = document.querySelector('#agents .swarm-agents');
+        const agents = document.querySelector('#pane-agents-detail .swarm-agent-pane');
         const nav = agents.querySelector('.swarm-agent-detail > imp-stack > nav');
         const topbar = document.querySelector('#pane-topbar [data-part="context-title"]');
         return {
@@ -4721,7 +4756,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         view.querySelector('[data-part="inspect-btn"]').click();
         await new Promise((r) => setTimeout(r, 60));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const qd = view.querySelector('imp-models-quota-drawer');
+        const qd = document.querySelector('#pane-quota-detail imp-models-quota-drawer');
         const impDrw = qd.querySelector('imp-drawer');
         return {
           mobileDocked: qd.dataset.mobileDocked || '',
@@ -4731,7 +4766,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         };
       })()`);
       assert.equal(desktopQuota.mobileDocked, 'false', 'desktop quota drawer is not mobile-docked');
-      assert.equal(desktopQuota.pin, 'none', 'desktop quota drawer stays modal slide-over (pin="none")');
+      assert.equal(desktopQuota.pin, 'docked', 'desktop quota drawer docks side by side in #pane-quota-detail (pin="docked")');
       assert.ok(desktopQuota.headHeight >= 24, 'desktop quota drawer keeps .imp-drawer-head x button visible');
       assert.ok(desktopQuota.closeHeight >= 24, 'desktop quota drawer keeps footer Close button visible');
       await evalJs(cdp, `document.querySelector('#quota imp-models-quota-drawer [data-part="drawer-close"]').click()`);
@@ -5067,7 +5102,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
       await waitFor(
         cdp,
-        `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#quota imp-models-quota-drawer')?.open)`,
+        `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#pane-quota-detail imp-models-quota-drawer')?.open)`,
         4_000,
         'desktop quota drawer opened with breadcrumb',
       );
@@ -5709,7 +5744,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitForSlots('cold mobile /?view=quota&channel=imp::flywheel lands on Slots (4)');
       await applyTheme('light');
       const mob443 = await readQuotaState();
-      assert.equal(mob443.search, '?view=quota&channel=imp%3A%3Aflywheel');
+      assert.equal(mob443.search, '?view=quota');
       assert.equal(mob443.paramTab, '');
       assert.equal(mob443.scope, 'shared-slot');
       assert.equal(mob443.tabValue, 'shared-slot');
@@ -5717,7 +5752,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(mob443.titlebarHidden, true);
       assert.equal(mob443.compact, true);
       assert.equal(mob443.compactCards, 4);
-      assert.deepEqual(mob443.activeNav, ['models.quota_pill']);
+      assert.deepEqual(mob443.activeNav, ['quota']);
       assert.ok(mob443.overflowX <= 1 && mob443.viewOverflowX <= 1, `443x862 overflow: ${JSON.stringify(mob443)}`);
       await capturePng(cdp, '16a-quota-default-slots-443x862-terminal-light');
 
@@ -5737,7 +5772,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       // 3. Tapping mobile bottom-bar Quota from Chat -> Slots (4).
       await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="chat"]').click()`);
       await waitFor(cdp, `window.__impWorkbench.params.peek().view === 'chat'`, 4_000, 'switch to chat');
-      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]').click()`);
       await waitForSlots('mobile bottom-bar Quota tap lands on Slots (4)');
       assert.equal((await readQuotaState()).paramTab, '');
 
@@ -5777,7 +5812,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await waitFor(cdp, `location.search.includes('tab=models') && !location.search.includes('scope=') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models'`, 4_000, 'workbench.view.quota tab=models stays on Models');
 
       // Re-tapping Quota clears tab=models and returns to Slots (4); history.back()/forward() round-trips.
-      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]').click()`);
       await waitForSlots('re-tapping Quota returns to Slots (4)');
       assert.equal((await readQuotaState()).search.includes('tab='), false);
       await evalJs(cdp, `history.back()`);
@@ -5802,7 +5837,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await setViewport(cdp, 1440, 900, false);
       await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/`);
       await applyTheme('light');
-      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]').click()`);
       await waitForSlots('desktop rail Quota tap lands on Slots (4)');
       const deskLight = await readQuotaState();
       assert.equal(deskLight.paramTab, '');

@@ -8,7 +8,7 @@ use crate::events::{
 use crate::usage_events_store::{query_quota_snapshots_on_target, QuotaSnapshotRecord};
 use impromptu_core::redact::redact_secrets;
 use impromptu_store::{Caller, CommitOp, Filter, OrderBy, Store, TableQuery};
-use impromptu_turn::QuotaWindow;
+use impromptu_models::wire::QuotaWindow;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +31,7 @@ pub const MAX_ETA_EXHAUST_MS: i64 = 30 * 86_400_000;
 
 /// Canonical trailing-5-minute evaluation window (`300_000 ms`) for shared-pool guardrails & dials.
 pub const TRAILING_5M_WINDOW_MS: i64 = 5 * 60_000;
-pub use impromptu_turn::quota_contract::QUOTA_SNAPSHOT_RETENTION_MS;
+pub use impromptu_models::wire::QUOTA_SNAPSHOT_RETENTION_MS;
 /// Maximum retained `quota_snapshots` rows per `(bucket_key, constraint_id)` pair.
 pub const MAX_QUOTA_SNAPSHOTS_PER_CONSTRAINT: usize = 2_000;
 /// Hard ceiling on per-query `quota_snapshots` rows returned over RPC/HTTP.
@@ -424,7 +424,7 @@ pub fn overlay_local_mine_from_rollups(
     Ok(())
 }
 
-pub use impromptu_turn::quota_contract::snapshots_from_profile;
+pub use impromptu_models::wire::snapshots_from_profile;
 
 pub(crate) fn enforce_quota_snapshot_retention(
     target: &Store,

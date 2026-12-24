@@ -12,11 +12,16 @@ use crate::promote_train::{
     run_batch_subcmd_cancellable, run_task_subcmd_with_extra, scopes_overlap, task_pending_cl_str,
     BatchTier, BoxFuture, PreSubmitCheckScope, PromoteCmdError, SubcmdError,
 };
+use crate::proof_receipt::{
+    policy_from_config, proof_cache_env_from_config, tasks_in_proof_scope, CheckRunRecord,
+    CheckSpec, CheckSuiteSpec, ProofBeginOutcome, ProofRunOutcome,
+};
+use impromptu_turn::DoorClass;
 
 use super::{
-    classify_stack_tier, trim_non_empty, CandidatePrepOutcome, HeadRebaseOutcome,
-    IntegrationPrepReceipt, IntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome,
-    CHECK_BLOCKING_HEALTH_GATES, CHECK_DOC_HYGIENE, CHECK_VERIFY_JOIN,
+    clamp_to_op_deadline, classify_stack_tier, trim_non_empty, CandidatePrepOutcome,
+    HeadRebaseOutcome, IntegrationPrepReceipt, IntegrationWorkspaceOps, StackCandidateOutcome,
+    VerifyStackOutcome, CHECK_BLOCKING_HEALTH_GATES, CHECK_DOC_HYGIENE, CHECK_VERIFY_JOIN,
 };
 
 /// Default shell-backed implementation delegating to `[flywheel.landing].integration_*` and
@@ -89,6 +94,80 @@ fn verify_cmd_label(idx: usize, argv: &[String]) -> String {
         .unwrap_or_else(|| format!("verify#{idx}"))
 }
 
+impl ShellIntegrationWorkspaceOps {
+    async fn run_reset_and_prepare(
+        base_rev: Option<u64>,
+        cfg: &FlywheelConfig,
+    ) -> Result<IntegrationPrepReceipt, PromoteCmdError> {
+        let repo_root = Self::resolve_repo_root(cfg);
+        let explicit_root = Self::resolve_workspace_root(cfg);
+        let mut root = explicit_root.clone().unwrap_or_default();
+        let mut resolved_rev = base_rev;
+        if let Some(argv) = cfg.landing.integration_prepare_cmd.as_ref() {
+            let mut env = vec![("FLYWHEEL_REPO_ROOT", repo_root.display().to_string())];
+            if let Some(ref ws_root) = explicit_root {
+                env.push((
+                    "FLYWHEEL_INTEGRATION_WORKSPACE",
+                    ws_root.display().to_string(),
+                ));
+            }
+            if let Some(rev) = base_rev {
+                env.push(("FLYWHEEL_BASE_REV", rev.to_string()));
+            }
+            let timeout =
+                clamp_to_op_deadline(Duration::from_secs(cfg.landing.submit_timeout_secs.max(1)));
+            let out = run_batch_subcmd(argv, &env, "integration_prepare", timeout).await?;
+            if let Ok(val) = serde_json::from_str::<Value>(&out) {
+                if let Some(ws) = opt_trimmed_str(val.get("workspace_root").and_then(Value::as_str))
+                {
+                    root = PathBuf::from(ws);
+                }
+                if let Some(rev) = val.get("base_rev").and_then(Value::as_u64) {
+                    resolved_rev = Some(rev);
+                }
+            }
+        } else if explicit_root.is_none() {
+            return Err(PromoteCmdError::Fatal(
+                "flywheel.landing.integration_workspace_root or integration_prepare_cmd must be configured"
+                    .to_string(),
+            ));
+        }
+        if !root.as_os_str().is_empty() {
+            if cfg
+                .workspace
+                .root
+                .as_deref()
+                .and_then(trim_non_empty)
+                .is_some()
+                && paths_alias_or_nest(&root.to_string_lossy(), &repo_root.to_string_lossy())
+            {
+                return Err(PromoteCmdError::Fatal(format!(
+                    "refusing to run integration workspace inside live repo root: `{}` overlaps `{}`",
+                    root.display(),
+                    repo_root.display()
+                )));
+            }
+            if let Some(prom_root) = cfg
+                .promotion
+                .workspace_root
+                .as_deref()
+                .and_then(trim_non_empty)
+            {
+                if paths_alias_or_nest(&root.to_string_lossy(), prom_root) {
+                    return Err(PromoteCmdError::Fatal(format!(
+                        "refusing to run integration workspace inside promotion workspace root: `{}` overlaps `{prom_root}`",
+                        root.display()
+                    )));
+                }
+            }
+        }
+        Ok(IntegrationPrepReceipt {
+            workspace_root: root,
+            base_rev: resolved_rev,
+        })
+    }
+}
+
 impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
     fn reset_and_prepare<'a>(
         &'a self,
@@ -96,75 +175,18 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
         cfg: &'a FlywheelConfig,
     ) -> BoxFuture<'a, Result<IntegrationPrepReceipt, String>> {
         Box::pin(async move {
-            let repo_root = Self::resolve_repo_root(cfg);
-            let explicit_root = Self::resolve_workspace_root(cfg);
-            let mut root = explicit_root.clone().unwrap_or_default();
-            let mut resolved_rev = base_rev;
-            if let Some(argv) = cfg.landing.integration_prepare_cmd.as_ref() {
-                let mut env = vec![(
-                    "FLYWHEEL_REPO_ROOT",
-                    repo_root.display().to_string(),
-                )];
-                if let Some(ref ws_root) = explicit_root {
-                    env.push((
-                        "FLYWHEEL_INTEGRATION_WORKSPACE",
-                        ws_root.display().to_string(),
-                    ));
-                }
-                if let Some(rev) = base_rev {
-                    env.push(("FLYWHEEL_BASE_REV", rev.to_string()));
-                }
-                let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
-                let out = run_batch_subcmd(argv, &env, "integration_prepare", timeout)
-                    .await
-                    .map_err(|e| e.message().to_string())?;
-                if let Ok(val) = serde_json::from_str::<Value>(&out) {
-                    if let Some(ws) =
-                        opt_trimmed_str(val.get("workspace_root").and_then(Value::as_str))
-                    {
-                        root = PathBuf::from(ws);
-                    }
-                    if let Some(rev) = val.get("base_rev").and_then(Value::as_u64) {
-                        resolved_rev = Some(rev);
-                    }
-                }
-            } else if explicit_root.is_none() {
-                return Err(
-                    "flywheel.landing.integration_workspace_root or integration_prepare_cmd must be configured"
-                        .to_string(),
-                );
-            }
-            if !root.as_os_str().is_empty() {
-                if cfg
-                    .workspace
-                    .root
-                    .as_deref()
-                    .and_then(trim_non_empty)
-                    .is_some()
-                    && paths_alias_or_nest(&root.to_string_lossy(), &repo_root.to_string_lossy())
-                {
-                    return Err(format!(
-                        "refusing to run integration workspace inside live repo root: `{}` overlaps `{}`",
-                        root.display(),
-                        repo_root.display()
-                    ));
-                }
-                if let Some(prom_root) =
-                    cfg.promotion.workspace_root.as_deref().and_then(trim_non_empty)
-                {
-                    if paths_alias_or_nest(&root.to_string_lossy(), prom_root) {
-                        return Err(format!(
-                            "refusing to run integration workspace inside promotion workspace root: `{}` overlaps `{prom_root}`",
-                            root.display()
-                        ));
-                    }
-                }
-            }
-            Ok(IntegrationPrepReceipt {
-                workspace_root: root,
-                base_rev: resolved_rev,
-            })
+            Self::run_reset_and_prepare(base_rev, cfg)
+                .await
+                .map_err(|e| e.message().to_string())
         })
+    }
+
+    fn reset_and_prepare_checked<'a>(
+        &'a self,
+        base_rev: Option<u64>,
+        cfg: &'a FlywheelConfig,
+    ) -> BoxFuture<'a, Result<IntegrationPrepReceipt, PromoteCmdError>> {
+        Box::pin(Self::run_reset_and_prepare(base_rev, cfg))
     }
 
     fn prepare_candidate_disjoint<'a>(
@@ -176,15 +198,19 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
             let Some(argv) = cfg.landing.pre_submit_guard_cmd.as_ref() else {
                 return Ok(CandidatePrepOutcome::Ready);
             };
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+            let timeout =
+                clamp_to_op_deadline(Duration::from_secs(cfg.landing.submit_timeout_secs.max(1)));
             let scopes = extract_task_scopes(task).join(",");
-            let extra = vec![
+            let mut extra = vec![
                 (
                     "FLYWHEEL_REPO_ROOT",
                     Self::resolve_repo_root(cfg).display().to_string(),
                 ),
                 ("FLYWHEEL_FILE_SCOPES", scopes),
             ];
+            if tasks_in_proof_scope(cfg, &[task]) {
+                extra.extend(proof_cache_env_from_config(cfg));
+            }
             match run_task_subcmd_with_extra(argv, task, &extra, "pre_submit_guard", timeout).await
             {
                 Ok(_) => Ok(CandidatePrepOutcome::Ready),
@@ -221,7 +247,8 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
             };
             let mut env = Self::base_env(prep, cfg);
             env.push(("FLYWHEEL_FILE_SCOPES", extract_task_scopes(task).join(",")));
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+            let timeout =
+                clamp_to_op_deadline(Duration::from_secs(cfg.landing.submit_timeout_secs.max(1)));
             match run_task_subcmd_with_extra(argv, task, &env, "integration_stack", timeout).await {
                 Ok(out) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&out) {
@@ -339,7 +366,8 @@ impl IntegrationWorkspaceOps for ShellIntegrationWorkspaceOps {
             let mut env = Self::base_env(prep, cfg);
             env.push(("FLYWHEEL_BATCH_TASKS", task_ids));
             env.push(("FLYWHEEL_TOUCHED_FILES", touched_files.join(",")));
-            let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
+            let timeout =
+                clamp_to_op_deadline(Duration::from_secs(cfg.landing.submit_timeout_secs.max(1)));
             match run_batch_subcmd(argv, &env, "integration_rebase", timeout).await {
                 Ok(out) => {
                     let val: Value = parse_json_or_summary(&out);
@@ -460,6 +488,9 @@ async fn run_shell_verify(
         checks.push(CHECK_DOC_HYGIENE.to_string());
     }
 
+    let verify_budget = clamp_to_op_deadline(Duration::from_secs(
+        cfg.landing.effective_verify_timeout_secs(),
+    ));
     let ws_override =
         (!prep.workspace_root.as_os_str().is_empty()).then_some(prep.workspace_root.as_path());
     if !selected_cmds.is_empty() {
@@ -484,87 +515,224 @@ async fn run_shell_verify(
         base_env.push(("FLYWHEEL_TOUCHED_FILES", touched_files.join(",")));
         base_env.push(("FLYWHEEL_BATCH_TASKS", task_ids));
         base_env.push(("FLYWHEEL_BATCH_CLS", pending_cls));
-        let timeout = Duration::from_secs(cfg.landing.effective_verify_timeout_secs());
-
-        // Cancel in-flight sibling process groups as soon as any gate fails fatally so a 15s
-        // static/doctor failure never blocks for minutes waiting on slow sibling test suites,
-        // while draining the JoinSet so no orphan child outlives workspace teardown.
-        let cancel = CancellationToken::new();
-        let mut join_set: JoinSet<(String, Result<String, SubcmdError>)> = JoinSet::new();
-        for (label, argv) in selected_cmds {
-            checks.push(label.clone());
-            let argv_c = argv.clone();
-            let env_c: Vec<(&'static str, String)> = base_env.clone();
-            let cancel_c = cancel.clone();
-            join_set.spawn(async move {
-                let res =
-                    run_batch_subcmd_cancellable(&argv_c, &env_c, &label, timeout, Some(&cancel_c))
-                        .await;
-                (label, res)
-            });
+        let in_proof_scope = tasks_in_proof_scope(cfg, stacked);
+        if in_proof_scope {
+            base_env.extend(proof_cache_env_from_config(cfg));
         }
 
-        let mut first_fail: Option<(String, String)> = None;
-        let mut first_tempfail: Option<String> = None;
-        let mut first_timeout: Option<String> = None;
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok((_label, Ok(_))) => {}
-                Ok((label, Err(SubcmdError::TempFail(e)))) => {
-                    first_tempfail.get_or_insert_with(|| format!("{label}: {e}"));
+        let mut sorted_touched: Vec<String> = touched_files
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        sorted_touched.sort();
+        sorted_touched.dedup();
+
+        let proof_policy = if in_proof_scope {
+            policy_from_config(cfg)
+        } else {
+            None
+        };
+        let mut cache_hit = false;
+        let mut pending_proof = None;
+        if let (Some(ref policy), Some(ws)) = (&proof_policy, ws_override) {
+            let touched_ctx = sorted_touched.join("\n");
+            let specs = selected_cmds
+                .iter()
+                .map(|(label, argv)| {
+                    CheckSpec::new(label.clone(), (*argv).clone())
+                        .with_context("scope", scope_label)
+                        .with_context("touched_files", touched_ctx.clone())
+                })
+                .collect();
+            let suite = CheckSuiteSpec::new("flywheel.pre_submit", specs);
+            let overrides = policy.select_env_overrides(&base_env);
+            match policy
+                .begin_async(ws.to_path_buf(), suite, prep.base_rev, true, overrides)
+                .await
+            {
+                ProofBeginOutcome::Hit(_) => {
+                    for (label, _) in &selected_cmds {
+                        checks.push(label.clone());
+                    }
+                    cache_hit = true;
                 }
-                Ok((label, Err(SubcmdError::TimedOut(e)))) => {
-                    first_timeout.get_or_insert_with(|| format!("{label}: {e}"));
-                }
-                Ok((label, Err(SubcmdError::Fatal(e)))) => {
-                    first_fail.get_or_insert((label, e));
-                    cancel.cancel();
-                }
-                Err(e) => {
-                    first_fail
-                        .get_or_insert_with(|| (CHECK_VERIFY_JOIN.to_string(), e.to_string()));
-                    cancel.cancel();
+                ProofBeginOutcome::Miss { pending, .. } => {
+                    pending_proof = pending;
                 }
             }
         }
-        if let Some((failing_check, error)) = first_fail {
-            return Ok(VerifyStackOutcome::Failed {
-                failing_check,
-                error,
-            });
-        }
-        // Prefer non-timeout TempFail (e.g. EX_TEMPFAIL infra/lock busy) over a concurrent timeout
-        // so the batch defers cleanly instead of shrinking into futile re-runs.
-        if let Some(error) = first_tempfail {
-            return Ok(VerifyStackOutcome::TempFail {
-                error,
-                timed_out: false,
-            });
-        }
-        if let Some(error) = first_timeout {
-            return Ok(VerifyStackOutcome::TempFail {
-                error,
-                timed_out: true,
-            });
+
+        if !cache_hit {
+            let timeout = if proof_policy.is_some() {
+                verify_budget.saturating_sub(started.elapsed())
+            } else {
+                verify_budget
+            };
+            if timeout.is_zero() {
+                return Ok(VerifyStackOutcome::TempFail {
+                    error: format!(
+                        "pre_submit_verify timed out after {}s",
+                        verify_budget.as_secs().max(1)
+                    ),
+                    timed_out: true,
+                });
+            }
+
+            // Cancel in-flight sibling process groups as soon as any gate fails fatally (or if this
+            // future is aborted by an outer phase deadline) so a fast failure never blocks on slow
+            // sibling test suites and no orphan child PGID outlives workspace teardown.
+            struct VerifyCmdResult {
+                label: String,
+                argv: Vec<String>,
+                elapsed_ms: u64,
+                result: Result<String, SubcmdError>,
+            }
+            let cancel = CancellationToken::new();
+            let _cancel_guard = cancel.clone().drop_guard();
+            let mut join_set: JoinSet<VerifyCmdResult> = JoinSet::new();
+            for (label, argv) in selected_cmds {
+                checks.push(label.clone());
+                let argv_c = argv.clone();
+                let env_c: Vec<(&'static str, String)> = base_env.clone();
+                let cancel_c = cancel.clone();
+                join_set.spawn(async move {
+                    let cmd_started = std::time::Instant::now();
+                    let result = run_batch_subcmd_cancellable(
+                        &argv_c,
+                        &env_c,
+                        &label,
+                        timeout,
+                        Some(&cancel_c),
+                    )
+                    .await;
+                    let elapsed_ms =
+                        cmd_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    VerifyCmdResult {
+                        label,
+                        argv: argv_c,
+                        elapsed_ms,
+                        result,
+                    }
+                });
+            }
+
+            let mut first_fail: Option<(String, String)> = None;
+            let mut first_tempfail: Option<String> = None;
+            let mut first_timeout: Option<String> = None;
+            let mut run_records = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(VerifyCmdResult {
+                        label,
+                        argv,
+                        elapsed_ms,
+                        result: Ok(_),
+                    }) => {
+                        run_records.push(CheckRunRecord::passed_spec(
+                            &CheckSpec::new(label, argv),
+                            elapsed_ms,
+                        ));
+                    }
+                    Ok(VerifyCmdResult {
+                        label,
+                        result: Err(SubcmdError::TempFail(e)),
+                        ..
+                    }) => {
+                        first_tempfail.get_or_insert_with(|| format!("{label}: {e}"));
+                    }
+                    Ok(VerifyCmdResult {
+                        label,
+                        result: Err(SubcmdError::TimedOut(e)),
+                        ..
+                    }) => {
+                        first_timeout.get_or_insert_with(|| format!("{label}: {e}"));
+                    }
+                    Ok(VerifyCmdResult {
+                        label,
+                        result: Err(SubcmdError::Fatal(e)),
+                        ..
+                    }) => {
+                        first_fail.get_or_insert((label, e));
+                        cancel.cancel();
+                    }
+                    Err(e) => {
+                        first_fail
+                            .get_or_insert_with(|| (CHECK_VERIFY_JOIN.to_string(), e.to_string()));
+                        cancel.cancel();
+                    }
+                }
+            }
+            if let Some((failing_check, error)) = first_fail {
+                return Ok(VerifyStackOutcome::Failed {
+                    failing_check,
+                    error,
+                });
+            }
+            // Prefer non-timeout TempFail (e.g. EX_TEMPFAIL infra/lock busy) over a concurrent timeout
+            // so the batch defers cleanly instead of shrinking into futile re-runs.
+            if let Some(error) = first_tempfail {
+                return Ok(VerifyStackOutcome::TempFail {
+                    error,
+                    timed_out: false,
+                });
+            }
+            if let Some(error) = first_timeout {
+                return Ok(VerifyStackOutcome::TempFail {
+                    error,
+                    timed_out: true,
+                });
+            }
+            if let (Some(policy), Some(pending)) = (proof_policy, pending_proof) {
+                let outcome = ProofRunOutcome {
+                    checks_run: run_records,
+                    checks_skipped: Vec::new(),
+                    door_class: DoorClass::Read,
+                    touched_paths: sorted_touched,
+                    undo_ref: None,
+                    tape_seq_range: None,
+                };
+                if let Err(reason) = policy.commit_async(*pending, outcome).await {
+                    eprintln!("[flywheel] skipping pre-submit proof receipt write: {reason}");
+                }
+            }
         }
     }
 
     if run_health {
         // Enforce `gate = "blocking"` health ratchets pre-submit on the staged integration
-        // workspace (strictly outside `StoreHooks::commit_gate`).
-        match crate::health::run_blocking_health_gates_for_workspace(
-            cfg,
-            ws_override,
-            touched_files,
+        // workspace (strictly outside `StoreHooks::commit_gate`), bounded by remaining budget.
+        let remaining = verify_budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Ok(VerifyStackOutcome::TempFail {
+                error: format!(
+                    "{CHECK_BLOCKING_HEALTH_GATES} timed out after {}s",
+                    verify_budget.as_secs().max(1)
+                ),
+                timed_out: true,
+            });
+        }
+        match tokio::time::timeout(
+            remaining,
+            crate::health::run_blocking_health_gates_for_workspace(cfg, ws_override, touched_files),
         )
         .await
         {
-            Ok(ran) if ran > 0 => checks.push(CHECK_BLOCKING_HEALTH_GATES.to_string()),
-            Ok(_) => {}
-            Err(error) => {
+            Ok(Ok(ran)) if ran > 0 => checks.push(CHECK_BLOCKING_HEALTH_GATES.to_string()),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
                 return Ok(VerifyStackOutcome::Failed {
                     failing_check: CHECK_BLOCKING_HEALTH_GATES.to_string(),
                     error,
+                });
+            }
+            Err(_) => {
+                return Ok(VerifyStackOutcome::TempFail {
+                    error: format!(
+                        "{CHECK_BLOCKING_HEALTH_GATES} timed out after {}s",
+                        verify_budget.as_secs().max(1)
+                    ),
+                    timed_out: true,
                 });
             }
         }

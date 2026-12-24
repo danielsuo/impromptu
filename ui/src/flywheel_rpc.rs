@@ -1,33 +1,45 @@
-//! Thin HTTP-to-OOP `PluginHost` relay for Flywheel Human Triage Queue endpoints:
+//! Thin HTTP-to-OOP `PluginHost` relay for Flywheel Human Triage & Control endpoints:
 //! - `GET  /api/flywheel/triage?status=<pending|accepted|rejected|deferred|all>&source=<all|id>`
-//! - `POST /api/flywheel/triage/{binding_id}`
+//! - `POST /api/flywheel/triage/{binding_id}` (`accept | defer | reject | reopen`)
+//! - `POST /api/flywheel/control` (`flywheel/control`)
+//! - `POST /api/flywheel/health/findings` (`flywheel/health_findings`)
 //!
-//! Enforces human-only authorization + device-owner scope + `Store` targeting at the HTTP
-//! boundary and delegates all domain logic, CAS state transitions, and dispatch to the
-//! out-of-process `impromptu-flywheel` plugin (`flywheel/triage`).
+//! Enforces fail-closed human + `DeviceScope::Owner` + multi-user owner/admin RBAC, `client_op_id`
+//! idempotency via `run_reserved_op_sync`, and `Store` targeting at the HTTP boundary while
+//! delegating all domain logic, CAS transitions, and `ProofReceipt` generation to `flywheel`.
 
+use crate::api_ops::{
+    bounded_op_outcome, extract_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx,
+    ReservedOpResult,
+};
 use crate::auth::{is_http_untrusted, resolve_http_caller, AuthContext};
 use crate::device_auth::DeviceScope;
-use crate::flywheel_index::{current_binding_gen, invalidate_flywheel_store, EncodedPayload};
+use crate::flywheel_index::{
+    current_binding_gen, invalidate_flywheel_health, invalidate_flywheel_store, EncodedPayload,
+};
 use crate::multistore::{extract_store_id_param, resolve_target_store, MountedStore};
 use crate::plugins::disabled_plugin_names_or_warn;
-use crate::server::{blocking, build_json_etag_response, ApiErr, AppState};
+use crate::server::{blocking, build_json_etag_response, parse_req_json, ApiErr, AppState};
 use crate::tasks_cache::encode_json_payload;
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use impromptu_services::plugin_host::PluginRunState;
-use impromptu_store::Caller;
-use serde::Deserialize;
+use impromptu_store::{sha256_hex_json, Caller, Store};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const METHOD_FLYWHEEL_TRIAGE: &str = "flywheel/triage";
+const METHOD_FLYWHEEL_CONTROL: &str = "flywheel/control";
+const METHOD_FLYWHEEL_HEALTH_FINDINGS: &str = "flywheel/health_findings";
 const FLYWHEEL_TRIAGE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const FLYWHEEL_CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const FLYWHEEL_TRIAGE_ENRICH_TIMEOUT: Duration = Duration::from_millis(1500);
 const TRIAGE_CACHE_FRESH_TTL: Duration = Duration::from_secs(2);
 const TRIAGE_CACHE_MAX_STALE: Duration = Duration::from_secs(15);
@@ -447,21 +459,6 @@ pub(crate) fn clear_triage_refreshing_for_test(key: &TriageCacheKey) {
     lock_triage_cache().refreshing.remove(key);
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub(crate) struct TriageActionRequest {
-    action: String,
-    #[serde(default)]
-    expected_revision: Option<String>,
-    #[serde(default)]
-    executor: Option<String>,
-    #[serde(default)]
-    note: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    defer_until_ms: Option<i64>,
-}
-
 fn require_verified_human_caller(
     headers: &HeaderMap,
     auth_ctx: Option<&AuthContext>,
@@ -469,37 +466,182 @@ fn require_verified_human_caller(
     if is_http_untrusted(headers) {
         return Err(ApiErr(
             StatusCode::FORBIDDEN,
-            "permission denied: untrusted provenance cannot triage flywheel items".into(),
+            "permission denied: untrusted provenance cannot access flywheel controls".into(),
         ));
     }
+    let header_caller = resolve_http_caller(headers)?;
     if let Some(AuthContext::Device(dev)) = auth_ctx {
+        let dev_principal = dev.principal.trim();
         if !dev.has_scope(DeviceScope::Owner)
-            || !impromptu_store::is_human_principal(&dev.principal)
+            || !impromptu_store::is_human_principal(dev_principal)
         {
             return Err(ApiErr(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "permission denied: principal '{}' lacks owner human scope for flywheel triage",
+                    "permission denied: principal '{}' lacks owner human scope for flywheel controls",
                     dev.principal
                 ),
             ));
         }
+        if !header_caller.is_human()
+            || (header_caller.principal != "human" && header_caller.principal != dev_principal)
+        {
+            return Err(ApiErr(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission denied: header principal '{}' does not match authenticated device principal '{dev_principal}'",
+                    header_caller.principal
+                ),
+            ));
+        }
+        let dev_caller = if dev_principal == "human" {
+            impromptu_store::human_caller()
+        } else {
+            Caller::from_external(dev_principal).map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?
+        };
+        return Ok(dev_caller);
     }
-    let caller = resolve_http_caller(headers)?;
-    if !caller.is_human() {
+    if !header_caller.is_human() {
         return Err(ApiErr(
             StatusCode::FORBIDDEN,
             format!(
-                "permission denied: principal '{}' is not human; only human principals may triage flywheel items",
-                caller.principal
+                "permission denied: principal '{}' is not human; only human principals may access flywheel controls",
+                header_caller.principal
             ),
         ));
     }
-    Ok(caller)
+    Ok(header_caller)
+}
+
+/// Flywheel read, triage, health, and inline control routes merged into [`crate::api::routes`].
+pub(crate) fn flywheel_routes() -> axum::Router<AppState> {
+    use axum::routing::{get, post};
+    axum::Router::new()
+        .route("/api/flywheel/dashboard", get(crate::api_flywheel_hot::handle_get_flywheel_dashboard))
+        .route("/api/flywheel/control", post(handle_post_flywheel_control))
+        .route("/api/flywheel/triage", get(handle_get_flywheel_triage))
+        .route("/api/flywheel/triage/{binding_id}", post(handle_post_flywheel_triage))
+        .route("/api/flywheel/health", get(crate::api_flywheel_health_hot::handle_get_flywheel_health))
+        .route("/api/flywheel/health/findings", post(handle_post_flywheel_health_findings))
+        .route("/api/flywheel/health/run", post(crate::api_flywheel_health_hot::handle_post_flywheel_health_run))
+}
+
+/// Fail-closed authorization gate shared across EVERY `POST /api/flywheel/*` route
+/// (`control`, `triage/{binding_id}`, `health/findings`, `health/run` — `specs/flywheel.md` §3.2,
+/// §5.1 Edge Case #8, `OD-7`):
+/// 1. Rejects untrusted provenance (`is_http_untrusted`) -> `403`.
+/// 2. Rejects non-owner `DeviceScope` and header/device principal mismatches -> `403`.
+/// 3. Rejects non-human (`agent:*`, `role:*`, `store`, etc.) principals -> `403`.
+/// 4. In `multi_user` tenancy, requires an explicit `Owner` or `Admin` role (or active
+///    `roster_admin` elevation) -> `403` for `member`, `guest`, unrostered, or anonymous callers.
+/// 5. In `single_user` tenancy when `rbac.enabled = true`, requires the configured `Owner` -> `403`.
+pub(crate) fn require_flywheel_write_caller(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    headers: &HeaderMap,
+    auth_ctx: Option<&AuthContext>,
+) -> Result<Caller, ApiErr> {
+    let caller = require_verified_human_caller(headers, auth_ctx)?;
+    let rbac = impromptu_services::Rbac::from_config_path(cfg.config_path.as_deref())
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, format!("permission denied: rbac load: {e}")))?;
+    let p = caller.principal.trim();
+    match rbac.config.tenancy.clone() {
+        Some(tenancy @ impromptu_services::TenancyMode::MultiUser { .. }) => {
+            let raw_hdr = headers
+                .get("x-impromptu-principal")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or("");
+            let unverified_anon = !matches!(auth_ctx, Some(AuthContext::Device(_)))
+                && (raw_hdr.is_empty() || raw_hdr.eq_ignore_ascii_case("human"));
+            if p == "human" || unverified_anon {
+                return Err(ApiErr(
+                    StatusCode::FORBIDDEN,
+                    "permission denied: multi_user flywheel mutations require an explicit owner or admin human principal"
+                        .into(),
+                ));
+            }
+            let role = tenancy.role_for(p);
+            if matches!(
+                role,
+                impromptu_services::PrincipalRole::Owner
+                    | impromptu_services::PrincipalRole::Admin
+            ) {
+                return Ok(caller);
+            }
+            if rbac.config.enabled {
+                let tctx = impromptu_services::TrustedContext::for_turn(
+                    p.to_string(),
+                    p.to_string(),
+                    None,
+                    false,
+                    tenancy,
+                );
+                if let Ok(impromptu_services::AccessDecision::Allow { .. }) =
+                    impromptu_services::ScopedStoreGuard::new(store).check(
+                        &tctx,
+                        &impromptu_services::StoreOperation::ManageAgents,
+                        store.now_ms(),
+                    )
+                {
+                    return Ok(caller);
+                }
+            }
+            Err(ApiErr(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission denied: principal '{p}' (role '{}') requires owner or admin role for flywheel mutations",
+                    role.as_str()
+                ),
+            ))
+        }
+        Some(tenancy @ impromptu_services::TenancyMode::SingleUser { .. })
+            if rbac.config.enabled =>
+        {
+            let owner = match &tenancy {
+                impromptu_services::TenancyMode::SingleUser { owner } => owner.clone(),
+                impromptu_services::TenancyMode::MultiUser { .. } => unreachable!(),
+            };
+            let raw_principal_hdr = headers
+                .get("x-impromptu-principal")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_unnamed_human_session = !matches!(auth_ctx, Some(AuthContext::Device(_)))
+                && (raw_principal_hdr.is_none() || raw_principal_hdr == Some("human"));
+            let acting = if p == "human" || is_unnamed_human_session {
+                owner
+            } else {
+                p.to_string()
+            };
+            let tctx = impromptu_services::TrustedContext::for_turn(
+                acting.clone(),
+                acting,
+                None,
+                false,
+                tenancy,
+            );
+            if tctx.effective_role() != impromptu_services::PrincipalRole::Owner {
+                return Err(ApiErr(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "permission denied: principal '{p}' is not the configured board owner for flywheel mutations"
+                    ),
+                ));
+            }
+            Caller::from_external(tctx.acting_principal())
+                .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))
+        }
+        _ => Ok(caller),
+    }
 }
 
 fn map_rpc_err(err: String) -> ApiErr {
-    if err.contains("rpc error -32001:") {
+    if err.starts_with("plugin '")
+        && (err.contains("is not running") || err.contains("not found or disabled"))
+    {
+        ApiErr(StatusCode::SERVICE_UNAVAILABLE, err)
+    } else if err.contains("rpc error -32001:") {
         ApiErr(StatusCode::FORBIDDEN, err)
     } else if err.contains("rpc error -32007:") {
         ApiErr(StatusCode::UNAUTHORIZED, err)
@@ -509,10 +651,6 @@ fn map_rpc_err(err: String) -> ApiErr {
         ApiErr(StatusCode::CONFLICT, err)
     } else if err.contains("rpc error -32602:") || err.contains("rpc error -32600:") {
         ApiErr::bad(err)
-    } else if err.starts_with("plugin '")
-        && (err.contains("is not running") || err.contains("not found or disabled"))
-    {
-        ApiErr(StatusCode::SERVICE_UNAVAILABLE, err)
     } else {
         ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err)
     }
@@ -598,110 +736,597 @@ pub(crate) async fn handle_get_flywheel_triage(
     ))
 }
 
+fn compact_flywheel_op_outcome(payload: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "ok",
+        "action",
+        "changed",
+        "created",
+        "binding_id",
+        "snapshot_id",
+        "snapshot_version",
+        "cancelled_execution_id",
+        "receipt",
+    ] {
+        if let Some(v) = payload.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+const GUARDED_TASK_UNPARK_FIELDS: [&str; 5] = [
+    "unpark_epoch",
+    "unpark_at_ms",
+    "unpark_by",
+    "last_unpark",
+    "circuit_reset_at_ms",
+];
+
+/// Rejects caller-supplied operator-only unpark latch fields (`unpark_epoch`, `unpark_at_ms`,
+/// `unpark_by`, `last_unpark`, `circuit_reset_at_ms`) on `POST /api/tasks` and
+/// `PATCH /api/tasks/{id}`: fails closed with `403` for any caller that does not satisfy
+/// [`require_flywheel_write_caller`], and `400` otherwise because those fields are server-managed.
+pub(crate) fn enforce_task_unpark_json_guard(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    headers: &HeaderMap,
+    auth_ctx: Option<&AuthContext>,
+    body: &Value,
+) -> Result<(), ApiErr> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    let Some(field) = GUARDED_TASK_UNPARK_FIELDS
+        .iter()
+        .copied()
+        .find(|f| obj.contains_key(*f))
+    else {
+        return Ok(());
+    };
+    require_flywheel_write_caller(cfg, store, headers, auth_ctx)?;
+    Err(ApiErr::bad(format!(
+        "field '{field}' is server-managed; use POST /api/flywheel/control (unpark_task) or reset_retry"
+    )))
+}
+
+fn has_task_or_goal_tag(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t.eq_ignore_ascii_case("task") || t.eq_ignore_ascii_case("goal"))
+}
+
+enum UnparkGuardCandidate {
+    Put {
+        id: Option<String>,
+        tagged: bool,
+        body: Value,
+    },
+    Patch {
+        id: String,
+        tagged: bool,
+        patch: Value,
+    },
+}
+
+/// Rejects direct `/api/commit` mutations (`PutNode` or `PatchNode`) to operator-only task unpark
+/// fields (`unpark_epoch`, `unpark_at_ms`, `unpark_by`, `last_unpark`) unless the caller satisfies
+/// [`require_flywheel_write_caller`]. Preserving unchanged values across task updates is allowed.
+pub(crate) async fn enforce_task_unpark_commit_guard(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    headers: &HeaderMap,
+    auth_ctx: Option<&AuthContext>,
+    ops: &[impromptu_store::CommitOp],
+) -> Result<(), ApiErr> {
+    let mut batch_task_ids = std::collections::HashSet::<&str>::new();
+    for op in ops {
+        match op {
+            impromptu_store::CommitOp::PutNode {
+                id: Some(id), tags, ..
+            }
+            | impromptu_store::CommitOp::AddTags { id, tags, .. }
+                if has_task_or_goal_tag(tags) =>
+            {
+                batch_task_ids.insert(id.as_str());
+            }
+            _ => {}
+        }
+    }
+    let candidates: Vec<UnparkGuardCandidate> = ops
+        .iter()
+        .filter_map(|op| match op {
+            impromptu_store::CommitOp::PutNode { id, tags, body, .. } => {
+                let tagged = has_task_or_goal_tag(tags)
+                    || id.as_deref().is_some_and(|i| batch_task_ids.contains(i));
+                let has_field = GUARDED_TASK_UNPARK_FIELDS
+                    .iter()
+                    .any(|f| body.get(*f).is_some_and(|v| !v.is_null()));
+                (tagged || has_field).then(|| UnparkGuardCandidate::Put {
+                    id: id.clone(),
+                    tagged,
+                    body: body.clone(),
+                })
+            }
+            impromptu_store::CommitOp::PatchNode { id, patch, .. } => {
+                let touches = patch.as_object().is_some_and(|o| {
+                    GUARDED_TASK_UNPARK_FIELDS
+                        .iter()
+                        .any(|f| o.contains_key(*f))
+                });
+                touches.then(|| UnparkGuardCandidate::Patch {
+                    id: id.clone(),
+                    tagged: batch_task_ids.contains(id.as_str()),
+                    patch: patch.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let st = store.clone();
+    let mutated: bool = blocking(move || {
+        for cand in &candidates {
+            let (id, tagged) = match cand {
+                UnparkGuardCandidate::Put { id, tagged, .. } => (id.as_deref(), *tagged),
+                UnparkGuardCandidate::Patch { id, tagged, .. } => (Some(id.as_str()), *tagged),
+            };
+            let prev = match id {
+                Some(nid) => st
+                    .node_get(nid)
+                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                    .filter(|n| !n.deleted),
+                None => None,
+            };
+            let is_task = tagged || prev.as_ref().is_some_and(|p| has_task_or_goal_tag(&p.tags));
+            if !is_task {
+                continue;
+            }
+            match cand {
+                UnparkGuardCandidate::Put { body, .. } => {
+                    for field in GUARDED_TASK_UNPARK_FIELDS {
+                        let prev_val = prev
+                            .as_ref()
+                            .and_then(|p| p.body.get(field))
+                            .filter(|v| !v.is_null());
+                        let next_val = body.get(field).filter(|v| !v.is_null());
+                        if prev_val != next_val {
+                            return Ok(true);
+                        }
+                    }
+                }
+                UnparkGuardCandidate::Patch { patch, .. } => {
+                    let Some(obj) = patch.as_object() else {
+                        continue;
+                    };
+                    for field in GUARDED_TASK_UNPARK_FIELDS {
+                        let Some(raw_next) = obj.get(field) else {
+                            continue;
+                        };
+                        let prev_val = prev
+                            .as_ref()
+                            .and_then(|p| p.body.get(field))
+                            .filter(|v| !v.is_null());
+                        let next_val = (!raw_next.is_null()).then_some(raw_next);
+                        if prev_val != next_val {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if mutated {
+        require_flywheel_write_caller(cfg, store, headers, auth_ctx)?;
+    }
+    Ok(())
+}
+
+struct ReservedFlywheelRpc {
+    mounted: MountedStore,
+    caller: Caller,
+    client_op_id: Option<String>,
+    hash_payload: Value,
+    method: &'static str,
+    rpc_params: Value,
+    timeout: Duration,
+    unwrap_ui_payload: bool,
+    invalidate_health: bool,
+}
+
+async fn execute_reserved_flywheel_rpc(
+    s: &AppState,
+    call: ReservedFlywheelRpc,
+) -> Result<Response, ApiErr> {
+    let ReservedFlywheelRpc {
+        mounted,
+        caller,
+        client_op_id,
+        hash_payload,
+        method,
+        rpc_params,
+        timeout,
+        unwrap_ui_payload,
+        invalidate_health,
+    } = call;
+    if is_flywheel_disabled(&mounted.store, s.cfg.config_path.as_deref()).await? {
+        return Err(ApiErr(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin 'flywheel' is disabled".into(),
+        ));
+    }
+    let store_path = mounted.store_path.clone();
+    let plugin_host = Arc::clone(&s.plugin_host);
+    let boot_id = s.boot_id.clone();
+    let presence = Arc::clone(&s.presence);
+    let rt = tokio::runtime::Handle::current();
+    let req_hash = client_op_id.as_ref().map(|_| {
+        sha256_hex_json(&json!({
+            "store_id": mounted.store_id,
+            "method": method,
+            "req": hash_payload,
+        }))
+    });
+
+    let outcome = blocking(move || -> Result<Result<ReservedOpResult<()>, (StatusCode, Value)>, ApiErr> {
+        let structured_err: RefCell<Option<(StatusCode, Value)>> = RefCell::new(None);
+        let ctx = ReservedOpCtx {
+            store: &mounted.store,
+            store_id: &mounted.store_id,
+            caller: &caller,
+            boot_id: &boot_id,
+            presence: &presence,
+            client_op: client_op_id.as_deref().zip(req_hash.as_deref()),
+        };
+        let res = run_reserved_op_sync(&ctx, || {
+            let raw = rt
+                .block_on(plugin_host.call_rpc("flywheel", method, rpc_params, Some(timeout)))
+                .map_err(|err| {
+                    if err.contains("not running") {
+                        let st = plugin_host
+                            .status("flywheel")
+                            .map(|st| format!("state={:?}, last_error={:?}", st.state, st.last_error))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "statuses={:?}",
+                                    plugin_host.statuses().keys().collect::<Vec<_>>()
+                                )
+                            });
+                        map_rpc_err(format!("{err} ({st})"))
+                    } else {
+                        map_rpc_err(err)
+                    }
+                })?;
+            let mut payload = if unwrap_ui_payload {
+                raw.get("ui_payload").cloned().ok_or_else(|| {
+                    ApiErr(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{method} RPC omitted ui_payload"),
+                    )
+                })?
+            } else {
+                raw
+            };
+            if let Some(code_u16) = payload
+                .as_object_mut()
+                .and_then(|o| o.remove("http_status"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+            {
+                let status =
+                    StatusCode::from_u16(code_u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                if !status.is_success() {
+                    let msg = payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("flywheel operation rejected")
+                        .to_string();
+                    *structured_err.borrow_mut() = Some((status, payload));
+                    return Err(ApiErr(status, msg));
+                }
+            }
+            if payload.get("code").and_then(Value::as_str) == Some("revision_conflict") {
+                let msg = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("revision conflict")
+                    .to_string();
+                *structured_err.borrow_mut() = Some((StatusCode::CONFLICT, payload));
+                return Err(ApiErr(StatusCode::CONFLICT, msg));
+            }
+            let seq = payload
+                .get("receipt")
+                .and_then(|r| r.get("store_seq"))
+                .and_then(Value::as_u64);
+            let stored_outcome =
+                bounded_op_outcome(&payload, || compact_flywheel_op_outcome(&payload));
+            Ok(OpExecOk {
+                status: StatusCode::OK,
+                body: payload,
+                stored_outcome,
+                seq,
+                extra: (),
+            })
+        });
+        match res {
+            Ok(ok) => Ok(Ok(ok)),
+            Err(err) => {
+                if let Some(rich) = structured_err.into_inner() {
+                    Ok(Err(rich))
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    })
+    .await?;
+
+    match outcome {
+        Ok(res) => {
+            let executed = matches!(res, ReservedOpResult::Executed { .. });
+            let (status, payload) = res.into_pair();
+            let is_read_only = payload
+                .get("receipt")
+                .and_then(|r| r.get("door"))
+                .and_then(Value::as_str)
+                == Some("read");
+            if executed && !is_read_only {
+                invalidate_triage_cache(&store_path);
+                s.read_cache.tasks.invalidate_store(&store_path);
+                invalidate_flywheel_store(&store_path);
+                crate::api_flywheel_health_hot::invalidate_enriched_health_cache(&store_path);
+                if invalidate_health {
+                    invalidate_flywheel_health(&store_path);
+                }
+            }
+            Ok(no_store_json_response(status, payload))
+        }
+        Err((status, payload)) => {
+            if status == StatusCode::CONFLICT {
+                invalidate_triage_cache(&store_path);
+                s.read_cache.tasks.invalidate_store(&store_path);
+                crate::api_flywheel_health_hot::invalidate_enriched_health_cache(&store_path);
+                if invalidate_health {
+                    invalidate_flywheel_health(&store_path);
+                }
+            }
+            Ok(no_store_json_response(status, payload))
+        }
+    }
+}
+
 pub(crate) async fn handle_post_flywheel_triage(
     State(s): State<AppState>,
     headers: HeaderMap,
     auth_ctx: Option<Extension<AuthContext>>,
     AxumPath(binding_id): AxumPath<String>,
     Query(params): Query<HashMap<String, String>>,
-    Json(body): Json<TriageActionRequest>,
+    raw_body: Bytes,
 ) -> Result<Response, ApiErr> {
-    let caller = require_verified_human_caller(&headers, auth_ctx.as_ref().map(|e| &e.0))?;
+    let parsed = parse_req_json(&raw_body, "flywheel request");
+    let store_id = extract_store_id_param(&params, parsed.as_ref().ok())?;
+    let mounted = resolve_target_store(&s, store_id.as_deref())?;
+    let caller = require_flywheel_write_caller(
+        &s.cfg,
+        &mounted.store,
+        &headers,
+        auth_ctx.as_ref().map(|e| &e.0),
+    )?;
+    let mut val = parsed?;
+    let client_op_id = extract_client_op_id(&headers, &mut val, &[])?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ApiErr::bad("request body must be a JSON object"))?;
+
     let binding_id = binding_id.trim().to_string();
     if binding_id.is_empty() {
         return Err(ApiErr::bad("missing binding_id"));
     }
-    let action_lc = body.action.trim().to_ascii_lowercase();
-    if !matches!(action_lc.as_str(), "accept" | "reject" | "defer") {
+    let action_raw = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiErr::bad("missing required string field 'action'"))?;
+    let action_lc = action_raw.trim().to_ascii_lowercase();
+    if !matches!(action_lc.as_str(), "accept" | "reject" | "defer" | "reopen") {
         return Err(ApiErr::bad(format!(
-            "unsupported triage action '{}': expected accept, reject, or defer",
-            body.action
+            "unsupported triage action '{action_raw}': expected accept, reject, defer, or reopen"
         )));
     }
-    let expected_revision = body
-        .expected_revision
-        .as_deref()
+    let expected_revision = obj
+        .get("expected_revision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let expected_version = match obj.get("expected_version") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| ApiErr::bad("expected_version must be a non-negative integer"))?,
+        ),
+    };
+    if expected_revision.is_none()
+        && (matches!(action_lc.as_str(), "accept" | "reopen") || expected_version.is_none())
+    {
+        return Err(ApiErr::bad(
+            "expected_revision is required so stale reviews cannot dispatch modified items",
+        ));
+    }
+    let priority = match obj.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiErr::bad("priority must be an integer in 0..=4"))?,
+        ),
+    };
+    let until_ms = match obj.get("until_ms").or_else(|| obj.get("defer_until_ms")) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| ApiErr::bad("until_ms must be an integer epoch timestamp (ms)"))?,
+        ),
+    };
+    let note = obj
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let reason = obj
+        .get("reason")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
-        .ok_or_else(|| {
-            ApiErr::bad(
-                "expected_revision is required so stale reviews cannot dispatch modified items",
-            )
-        })?;
-
-    let store_id = extract_store_id_param(&params, None)?;
-    let MountedStore {
-        store, store_path, ..
-    } = resolve_target_store(&s, store_id.as_deref())?;
-    if is_flywheel_disabled(&store, s.cfg.config_path.as_deref()).await? {
-        return Err(ApiErr(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "plugin 'flywheel' is disabled".into(),
-        ));
-    }
-    let reason = body
-        .note
-        .as_deref()
-        .or(body.reason.as_deref())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string);
-    let executor = body
-        .executor
-        .as_deref()
+        .or_else(|| note.clone());
+    let executor = obj
+        .get("executor")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
 
+    let hash_payload = json!({
+        "binding_id": binding_id,
+        "action": action_lc,
+        "expected_revision": expected_revision,
+        "expected_version": expected_version,
+        "executor": executor,
+        "priority": priority,
+        "reason": reason,
+        "note": note,
+        "until_ms": until_ms,
+    });
     let rpc_params = json!({
         "action": action_lc,
         "binding_id": binding_id,
         "expected_revision": expected_revision,
+        "expected_version": expected_version,
         "executor": executor,
+        "priority": priority,
         "reason": reason,
-        "until_ms": body.defer_until_ms,
+        "note": note,
+        "until_ms": until_ms,
+        "client_op_id": client_op_id,
         "caller_principal": caller.principal,
         "detailed": true,
-        "store_path": store_path.to_string_lossy(),
+        "store_path": mounted.store_path.to_string_lossy(),
     });
-    let val = s
-        .plugin_host
-        .call_rpc(
-            "flywheel",
-            METHOD_FLYWHEEL_TRIAGE,
+    execute_reserved_flywheel_rpc(
+        &s,
+        ReservedFlywheelRpc {
+            mounted,
+            caller,
+            client_op_id,
+            hash_payload,
+            method: METHOD_FLYWHEEL_TRIAGE,
             rpc_params,
-            Some(FLYWHEEL_TRIAGE_RPC_TIMEOUT),
-        )
-        .await
-        .map_err(|err| {
-            if err.contains("not running") {
-                let st = s
-                    .plugin_host
-                    .status("flywheel")
-                    .map(|st| format!("state={:?}, last_error={:?}", st.state, st.last_error))
-                    .unwrap_or_else(|| format!("statuses={:?}", s.plugin_host.statuses().keys().collect::<Vec<_>>()));
-                map_rpc_err(format!("{err} ({st})"))
-            } else {
-                map_rpc_err(err)
-            }
-        })?;
-    let payload = val.get("ui_payload").cloned().ok_or_else(|| {
-        ApiErr(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "flywheel/triage RPC omitted ui_payload".into(),
-        )
-    })?;
-    let is_conflict = payload.get("code").and_then(Value::as_str) == Some("revision_conflict");
-    let status = if is_conflict {
-        StatusCode::CONFLICT
-    } else {
-        StatusCode::OK
-    };
-    invalidate_triage_cache(&store_path);
-    s.read_cache.tasks.invalidate_store(&store_path);
-    if !is_conflict {
-        invalidate_flywheel_store(&store_path);
+            timeout: FLYWHEEL_TRIAGE_RPC_TIMEOUT,
+            unwrap_ui_payload: true,
+            invalidate_health: true,
+        },
+    )
+    .await
+}
+
+async fn relay_flywheel_json_post(
+    s: &AppState,
+    headers: HeaderMap,
+    auth_ctx: Option<Extension<AuthContext>>,
+    params: HashMap<String, String>,
+    raw_body: Bytes,
+    method: &'static str,
+    timeout: Duration,
+) -> Result<Response, ApiErr> {
+    let parsed = parse_req_json(&raw_body, "flywheel request");
+    let store_id = extract_store_id_param(&params, parsed.as_ref().ok())?;
+    let mounted = resolve_target_store(s, store_id.as_deref())?;
+    let caller = require_flywheel_write_caller(
+        &s.cfg,
+        &mounted.store,
+        &headers,
+        auth_ctx.as_ref().map(|e| &e.0),
+    )?;
+    let mut val = parsed?;
+    let client_op_id = extract_client_op_id(&headers, &mut val, &[])?;
+    let obj = val
+        .as_object_mut()
+        .ok_or_else(|| ApiErr::bad("request body must be a JSON object"))?;
+    // Strip routing and caller-supplied privileged transport fields before hashing or forwarding.
+    obj.remove("store_id");
+    obj.remove("store");
+    obj.remove("caller_principal");
+    obj.remove("store_path");
+    obj.remove("http_envelope");
+    let hash_payload = Value::Object(obj.clone());
+    if let Some(ref op_id) = client_op_id {
+        obj.insert("client_op_id".into(), Value::String(op_id.clone()));
     }
-    Ok(no_store_json_response(status, payload))
+    obj.insert(
+        "caller_principal".into(),
+        Value::String(caller.principal.clone()),
+    );
+    obj.insert(
+        "store_path".into(),
+        Value::String(mounted.store_path.to_string_lossy().into_owned()),
+    );
+    obj.insert("http_envelope".into(), Value::Bool(true));
+
+    execute_reserved_flywheel_rpc(
+        s,
+        ReservedFlywheelRpc {
+            mounted,
+            caller,
+            client_op_id,
+            hash_payload,
+            method,
+            rpc_params: val,
+            timeout,
+            unwrap_ui_payload: false,
+            invalidate_health: true,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn handle_post_flywheel_control(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Query(params): Query<HashMap<String, String>>,
+    raw_body: Bytes,
+) -> Result<Response, ApiErr> {
+    relay_flywheel_json_post(
+        &s,
+        headers,
+        auth_ctx,
+        params,
+        raw_body,
+        METHOD_FLYWHEEL_CONTROL,
+        FLYWHEEL_CONTROL_RPC_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn handle_post_flywheel_health_findings(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    auth_ctx: Option<Extension<AuthContext>>,
+    Query(params): Query<HashMap<String, String>>,
+    raw_body: Bytes,
+) -> Result<Response, ApiErr> {
+    relay_flywheel_json_post(
+        &s,
+        headers,
+        auth_ctx,
+        params,
+        raw_body,
+        METHOD_FLYWHEEL_HEALTH_FINDINGS,
+        FLYWHEEL_TRIAGE_RPC_TIMEOUT,
+    )
+    .await
 }

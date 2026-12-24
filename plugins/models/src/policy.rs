@@ -8,7 +8,8 @@ use crate::advisor::{Advisor, AdvisorConfig};
 use crate::catalog::apply_catalog_delta_value;
 use crate::models::{extract_effective_bucket_keys, list_active_models, Model as StoreModel};
 use crate::quota_io::get_quota_profile;
-use impromptu_turn::{QuotaConstraint, QuotaProfile};
+use crate::wire::{QuotaConstraint, QuotaProfile};
+pub use crate::wire::{is_content_safety_block_str, is_safety_finish_reason};
 use crate::router::{ActiveModelMeta, ModelRouter};
 use crate::virtual_model::{
     fork_branch_virtual_state, load_branch_virtual_state, resolve_branch_lineage_from_state,
@@ -2120,59 +2121,6 @@ pub(crate) fn classify_quota_error_str(err: &str) -> Option<(u16, String, Option
     } else {
         None
     }
-}
-
-/// Returns `true` when `reason` is a response-side safety or content-filter termination code
-/// (`SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`, `RECITATION`, `SPII`, `IMAGE_SAFETY`).
-pub fn is_safety_finish_reason(reason: &str) -> bool {
-    matches!(
-        reason.trim().to_ascii_uppercase().as_str(),
-        "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION" | "SPII" | "IMAGE_SAFETY"
-    )
-}
-
-/// Returns `true` when an error string represents a response-side content-safety-filter refusal
-/// (such as HTTP/SSE 400 `"The response was blocked by content safety filters."` or an empty
-/// `finishReason: SAFETY` / `PROHIBITED_CONTENT` / `promptFeedback.blockReason` block) rather than
-/// a genuinely malformed client request.
-pub fn is_content_safety_block_str(err: &str) -> bool {
-    let lc = err.to_ascii_lowercase();
-    if lc.contains("blocked by content safety filters")
-        || lc.contains("blocked by safety")
-        || lc.contains("blocked by content filter")
-        || lc.contains("response blocked by content safety")
-        || lc.contains("prohibited_content")
-        || lc.contains("image_safety")
-        || lc.contains("prompt blocked (")
-    {
-        return true;
-    }
-    const REASONS: [&str; 6] = [
-        "safety",
-        "prohibited_content",
-        "blocklist",
-        "recitation",
-        "spii",
-        "image_safety",
-    ];
-    for r in REASONS {
-        if lc.contains(&format!("finishreason={r}"))
-            || lc.contains(&format!("finish_reason={r}"))
-            || lc.contains(&format!("finishreason: {r}"))
-            || lc.contains(&format!("finish_reason: {r}"))
-            || lc.contains(&format!("\"finishreason\":\"{r}\""))
-            || lc.contains(&format!("\"finishreason\": \"{r}\""))
-            || lc.contains(&format!("\"finish_reason\":\"{r}\""))
-            || lc.contains(&format!("\"finish_reason\": \"{r}\""))
-        {
-            return true;
-        }
-    }
-    lc.contains("promptfeedback.blockreason=")
-        || lc.contains("\"blockreason\":\"safety\"")
-        || lc.contains("\"blockreason\": \"safety\"")
-        || lc.contains("\"blockreason\":\"blocklist\"")
-        || lc.contains("\"blockreason\": \"blocklist\"")
 }
 
 fn parse_retry_after_ms_from_error(err: &str) -> Option<u64> {

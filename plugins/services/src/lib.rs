@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod plugin_bridge;
 pub mod plugin_config;
 pub mod plugin_host;
+pub mod plugin_setup;
 pub mod policy;
 pub mod rbac;
 pub mod rpc {
@@ -23,6 +24,7 @@ pub mod rpc {
         ui_prompt_method_spec, UiPromptRequest, UiPromptResponse, METHOD_UI_PROMPT,
     };
 }
+pub mod secrets;
 pub mod services;
 pub mod settings;
 pub mod settings_patch;
@@ -65,8 +67,10 @@ pub use inbox::{
     InboxSubjectEdge, ATTENTION_TAG_PREFIX, DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,
     DIGEST_ACKNOWLEDGED_EVENT, DIGEST_CREATED_EVENT, EDGE_KIND_INBOX_FOR,
     INBOX_KIND_DECISION_REQUEST, INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST,
-    INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST,
+    INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_SETUP_REQUIRED,
+    INBOX_KIND_TOOL_ACCESS_REQUEST,
     INBOX_NODE_KIND, INBOX_SUBJECT_NODE_KINDS, REVIEW_REQUESTED_EVENT, REVIEW_RESPONDED_EVENT,
+    SETUP_REQUIRED_EVENT, SETUP_RESOLVED_EVENT,
     TOOL_ACCESS_REQUESTED_EVENT, TOOL_ACCESS_RESOLVED_EVENT,
 };
 pub use input_bridge::{

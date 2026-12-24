@@ -191,6 +191,19 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     loud config errors, zero `Mock*`/lint-suppression creep, Two-Edit tests; on
     UI diffs, OKLCH tokens, `@imp/*` composition, `<= 220ms` motion, `<= 768px`
     non-clipping layout, honest states, and fail-closed `IMP_REQUIRE_CDP=1`.
+    -   *`0 ms` optimistic UI/toast gate* (`ui/skills/ui-interactions/SKILL.md`
+        §2): Reject (`P1`) new await-before-paint delays, missing rollback, lost
+        drafts, or faked `one-way` completion. Reversible (`two-way`) actions
+        apply on the click frame (`0 ms`) via non-destructive per-item overlays
+        (preserving newer SSE state, `preserveDom`, focus handoff, single-flight
+        dedup) and cue one `<imp-toast>` (`createWorkingToasts`, `title` +
+        `description`) morphing to `ok`/`neutral` (+ `Undo`), `(queued)` when
+        outbox-backed offline, or rollback + `warn` (`409` + re-sync) / `danger`
+        (`4xx`/`5xx`/network). Irreversible (`one-way`) actions confirm upfront
+        (`<imp-confirm-gate>`), shift immediately on confirm to an explicit
+        in-progress/dismissed state + feedback, and fail closed offline
+        (`E_OFFLINE_ONE_WAY`). Require gated slow-response + `500`/`409`
+        rollback tests for stateful UI mutations.
 2.  **Swarm Coordination Axioms & Typed Graph Checklist** (apply on-demand when
     diffs touch `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
     `agents/*/AGENT.md`, or skills; reject violations as `P0`/`P1`):

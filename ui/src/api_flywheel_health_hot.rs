@@ -7,27 +7,34 @@
 //! `POST /api/flywheel/health/run` delegates to the `flywheel` plugin RPC and
 //! invalidates the cached scorecard for immediate read-your-writes consistency.
 
-use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::flywheel_index::{
     invalidate_flywheel_health, lookup_health_swr, refresh_health_snapshot_bounded,
     spawn_flywheel_bg_refresh,
 };
 use crate::flywheel_rpc::invalidate_triage_cache;
 use crate::multistore::{extract_store_id_param, resolve_target_store};
-use crate::server::{
-    blocking, build_json_etag_response, json_ok, parse_req_json, ApiErr, AppState,
+use crate::server::etag_cache::{
+    build_stripped_health_response, invalidate_stripped_health, lookup_stripped_health,
+    strip_and_cache_health,
 };
+use crate::server::{blocking, json_ok, parse_req_json, ApiErr, AppState};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
-use impromptu_store::{epoch_now_ms, is_human_principal};
+use impromptu_store::epoch_now_ms;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 mod policy;
+
+pub(crate) fn invalidate_enriched_health_cache(store_path: &Path) {
+    policy::invalidate_enriched_cache(store_path);
+    invalidate_stripped_health(store_path);
+}
 
 const HEALTH_RUN_METHOD: &str = "flywheel/health_run";
 
@@ -74,6 +81,7 @@ pub(crate) async fn handle_get_flywheel_health(
     State(s): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let store_id = extract_health_store_id(&q, None, None)?;
@@ -83,7 +91,7 @@ pub(crate) async fn handle_get_flywheel_health(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
 
     let now_ms = epoch_now_ms();
-    let (payload, needs_refresh) =
+    let (slot, needs_refresh) =
         if let Some((base, base_stale)) = lookup_health_swr(&mounted.store_path, detail_full) {
             if let Some((enriched, policy_stale)) =
                 policy::lookup_enriched_swr(&mounted.store_path, detail_full, &base)
@@ -97,46 +105,53 @@ pub(crate) async fn handle_get_flywheel_health(
                         now_ms,
                     );
                 }
-                (enriched, base_stale)
+                let stripped = match lookup_stripped_health(&mounted.store_path, detail_full, &enriched) {
+                    Some(hit) => hit,
+                    None => {
+                        let (store_b, path_b) = (mounted.store.clone(), mounted.store_path.clone());
+                        blocking(move || {
+                            strip_and_cache_health(&path_b, detail_full, &enriched, &store_b)
+                                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+                        })
+                        .await?
+                    }
+                };
+                (stripped, base_stale)
             } else {
-                let store_b = mounted.store.clone();
-                let path_b = mounted.store_path.clone();
-                let enriched = blocking(move || {
-                    policy::refresh_enriched_bounded(&path_b, detail_full, &base, &store_b, now_ms)
+                let (store_b, path_b) = (mounted.store.clone(), mounted.store_path.clone());
+                let stripped = blocking(move || {
+                    let enriched =
+                        policy::refresh_enriched_bounded(&path_b, detail_full, &base, &store_b, now_ms)
+                            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                    strip_and_cache_health(&path_b, detail_full, &enriched, &store_b)
                         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
                 })
                 .await?;
-                (enriched, base_stale)
+                (stripped, base_stale)
             }
         } else {
-            let cfg_path = s.cfg.config_path.clone();
-            let store_b = mounted.store.clone();
-            let path_b = mounted.store_path.clone();
-            let fresh = blocking(move || {
+            let (cfg_path, store_b, path_b) =
+                (s.cfg.config_path.clone(), mounted.store.clone(), mounted.store_path.clone());
+            let stripped = blocking(move || {
                 let base = refresh_health_snapshot_bounded(
-                    cfg_path.as_deref(),
-                    &store_b,
-                    &path_b,
-                    now_ms,
-                    detail_full,
+                    cfg_path.as_deref(), &store_b, &path_b, now_ms, detail_full,
                 )
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-                policy::refresh_enriched_bounded(&path_b, detail_full, &base, &store_b, now_ms)
+                let enriched =
+                    policy::refresh_enriched_bounded(&path_b, detail_full, &base, &store_b, now_ms)
+                        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                strip_and_cache_health(&path_b, detail_full, &enriched, &store_b)
                     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
             })
             .await?;
-            (fresh, false)
+            (stripped, false)
         };
 
     if needs_refresh {
         spawn_flywheel_bg_refresh(&s.cfg, &mounted.store, &mounted.store_path);
     }
-
-    Ok(build_json_etag_response(
-        &method,
-        &headers,
-        payload.raw,
-        payload.gzip,
+    Ok(build_stripped_health_response(
+        &s.cfg, &method, &headers, auth_ctx.as_ref().map(|e| &e.0), &mounted.store_id, slot, now_ms,
     ))
 }
 
@@ -144,33 +159,26 @@ pub(crate) async fn handle_post_flywheel_health_run(
     State(s): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     body: Bytes,
 ) -> Result<Response, ApiErr> {
-    if is_http_untrusted(&headers) {
-        return Err(ApiErr(
-            StatusCode::FORBIDDEN,
-            "untrusted caller cannot trigger flywheel health runs".to_string(),
-        ));
-    }
-    let caller = resolve_http_caller(&headers)?;
-    if !is_human_principal(&caller.principal) {
-        return Err(ApiErr(
-            StatusCode::FORBIDDEN,
-            format!(
-                "principal '{}' is not permitted to trigger flywheel health runs",
-                caller.principal
-            ),
-        ));
-    }
-    let req: HealthRunHttpReq = if body.is_empty() {
-        HealthRunHttpReq::default()
+    let auth_ref = auth_ctx.as_ref().map(|e| &e.0);
+    let parsed_req: Result<HealthRunHttpReq, ApiErr> = if body.is_empty() {
+        Ok(HealthRunHttpReq::default())
     } else {
-        let raw = parse_req_json(&body, "flywheel health run")?;
-        serde_json::from_value(raw)
-            .map_err(|e| ApiErr::bad(format!("invalid flywheel health run request: {e}")))?
+        parse_req_json(&body, "flywheel health run").and_then(|raw| {
+            serde_json::from_value(raw)
+                .map_err(|e| ApiErr::bad(format!("invalid flywheel health run request: {e}")))
+        })
     };
-    let store_id = extract_health_store_id(&q, req.store_id.as_deref(), req.store.as_deref())?;
+    let (body_sid, body_store) = match parsed_req.as_ref() {
+        Ok(r) => (r.store_id.as_deref(), r.store.as_deref()),
+        Err(_) => (None, None),
+    };
+    let store_id = extract_health_store_id(&q, body_sid, body_store)?;
     let mounted = resolve_target_store(&s, store_id.as_deref())?;
+    crate::flywheel_rpc::require_flywheel_write_caller(&s.cfg, &mounted.store, &headers, auth_ref)?;
+    let req = parsed_req?;
     if s.plugin_host.lock_held() {
         return Err(ApiErr(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -207,7 +215,7 @@ pub(crate) async fn handle_post_flywheel_health_run(
         .await
         .map_err(|e| ApiErr(StatusCode::BAD_GATEWAY, e))?;
     invalidate_flywheel_health(&mounted.store_path);
-    policy::invalidate_enriched_cache(&mounted.store_path);
+    invalidate_enriched_health_cache(&mounted.store_path);
     invalidate_triage_cache(&mounted.store_path);
     spawn_flywheel_bg_refresh(&s.cfg, &mounted.store, &mounted.store_path);
     Ok(json_ok(StatusCode::OK, out))

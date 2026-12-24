@@ -18,8 +18,8 @@
 //!      network, and horizontal-overflow errors.
 
 use crate::diff_stat::{
-    collect_vcs_diff_stat, format_diff_stat_text, format_output_tail, run_bounded_output,
-    DiffStatOutput, DiffStatSummary, VcsDiffOptions, VcsKind,
+    collect_vcs_diff_stat, format_output_tail, run_bounded_output, DiffStatSummary, VcsDiffOptions,
+    VcsKind,
 };
 use crate::ui_assets::{
     classify_ui_only_diff_with_plugin_roots, compute_ui_assets_dir_sha256_with_plugin_roots,
@@ -27,7 +27,6 @@ use crate::ui_assets::{
     verify_asset_manifest, RepoChangedFile, UiDiffClassification, DEFAULT_PLUGIN_ROOT_PREFIXES,
     UI_ASSETS_ROOT_ENV,
 };
-use clap::{Args, Parser, Subcommand};
 use impromptu_core::child::ChildProcessGroup;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -582,6 +581,12 @@ pub fn select_ui_cdp_invariant_tags(changed_files: &[RepoChangedFile]) -> Vec<&'
     tags
 }
 
+/// Returns the `--test-name-pattern` alternation for `ui/tests/invariants_cdp.test.ts`, if any.
+pub fn select_ui_cdp_invariant_pattern(changed_files: &[RepoChangedFile]) -> Option<String> {
+    let tags = select_ui_cdp_invariant_tags(changed_files);
+    (!tags.is_empty()).then(|| tags.join("|"))
+}
+
 fn select_tsconfigs(
     repo_root: &Path,
     changed_files: &[RepoChangedFile],
@@ -692,7 +697,7 @@ fn node_candidates(explicit: Option<&Path>, env_val: Option<&OsStr>) -> Vec<Path
     cands
 }
 
-fn resolve_node_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_node_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if is_executable_file(p) {
             return Ok(p.to_path_buf());
@@ -706,7 +711,7 @@ fn resolve_node_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
         .ok_or_else(|| "missing Node.js runtime (set NODE_BIN or add node to PATH)".to_string())
 }
 
-fn node_supports_strip_types_and_test(node: &Path) -> bool {
+pub(crate) fn node_supports_strip_types_and_test(node: &Path) -> bool {
     if !is_executable_file(node) {
         return false;
     }
@@ -1041,11 +1046,11 @@ fn build_child_path_env(bin: &Path) -> Option<OsString> {
     std::env::join_paths(entries).ok()
 }
 
-struct EphemeralUiGuard {
+pub(crate) struct EphemeralUiGuard {
     group: Option<ChildProcessGroup>,
     pid: u32,
-    port: u16,
-    base_url: String,
+    pub(crate) port: u16,
+    pub(crate) base_url: String,
     root_dir: PathBuf,
     store_path: PathBuf,
     store_socket: Option<PathBuf>,
@@ -1054,7 +1059,7 @@ struct EphemeralUiGuard {
 }
 
 impl EphemeralUiGuard {
-    async fn spawn(
+    pub(crate) async fn spawn(
         imp_bin: &Path,
         repo_root: &Path,
         extra_env: &[(String, String)],
@@ -1229,7 +1234,7 @@ impl EphemeralUiGuard {
         }
     }
 
-    async fn shutdown(mut self) {
+    pub(crate) async fn shutdown(mut self) {
         if let Some(mut group) = self.group.take() {
             if matches!(group.try_wait(), Ok(None)) {
                 group.signal_term();
@@ -1969,137 +1974,9 @@ pub fn format_ui_fast_receipt_text(receipt: &UiFastReceipt) -> String {
     line
 }
 
-/// OSS `imp flywheel` / `impromptu-flywheel` CLI surface.
-#[derive(Debug, Parser)]
-#[command(name = "imp flywheel", about = "OSS fast-landing flywheel commands (diff-stat, ui-fast)")]
-pub struct FlywheelCli {
-    #[command(subcommand)]
-    pub command: FlywheelSubcommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum FlywheelSubcommand {
-    /// Collect and classify a portable `git` or `jj` diff-stat report.
-    DiffStat(FlywheelDiffStatArgs),
-    /// Run one-shot, lock-free ephemeral UI build, typecheck, tests, and CDP capture.
-    UiFast(FlywheelUiFastArgs),
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct FlywheelDiffStatArgs {
-    /// Repository root directory (defaults to current working directory).
-    #[arg(long)]
-    pub root: Option<PathBuf>,
-    /// Optional VCS revision/commit (defaults to `@` for `jj`, working tree vs `HEAD` for `git`).
-    #[arg(long)]
-    pub rev: Option<String>,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-    /// Emit the strict `{ change_id, snapshot_hash, files }` wire JSON for `review_fast_track`.
-    #[arg(long)]
-    pub wire: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct FlywheelUiFastArgs {
-    /// Repository root directory (defaults to current working directory).
-    #[arg(long)]
-    pub root: Option<PathBuf>,
-    /// Optional VCS revision/commit (defaults to working tree / `@`).
-    #[arg(long)]
-    pub rev: Option<String>,
-    /// Comma-separated UI routes to capture (each starting with `/`).
-    #[arg(long, default_value = DEFAULT_UI_FAST_PATHS)]
-    pub paths: String,
-    /// Comma-separated `WxH` browser viewports to capture.
-    #[arg(long, default_value = DEFAULT_UI_FAST_VIEWPORTS)]
-    pub viewports: String,
-    /// Directory for captured PNG screenshots (defaults to a fresh temp directory).
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-    /// Explicit `imp` executable for the isolated ephemeral UI server.
-    #[arg(long)]
-    pub imp_bin: Option<PathBuf>,
-    /// Explicit Chrome/Chromium executable for headless CDP capture.
-    #[arg(long)]
-    pub chrome: Option<PathBuf>,
-    /// Overall wall-clock timeout in seconds.
-    #[arg(long, default_value_t = DEFAULT_UI_FAST_TIMEOUT_SECS)]
-    pub timeout_secs: u64,
-    /// Emit compact machine-readable JSON receipt.
-    #[arg(long)]
-    pub json: bool,
-}
-
-/// Parses and executes `imp flywheel <args...>` / `impromptu-flywheel <args...>`.
-pub async fn run_cli_from_args(args: &[String], json_default: bool) -> Result<(), String> {
-    let argv = std::iter::once("imp flywheel").chain(args.iter().map(String::as_str));
-    let parsed = match FlywheelCli::try_parse_from(argv) {
-        Ok(cli) => cli,
-        Err(err) => {
-            use clap::error::ErrorKind;
-            if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-                print!("{err}");
-                return Ok(());
-            }
-            return Err(err.to_string());
-        }
-    };
-    match parsed.command {
-        FlywheelSubcommand::DiffStat(a) => {
-            let root = match a.root {
-                Some(r) => r,
-                None => std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?,
-            };
-            let opts = VcsDiffOptions { revision: a.rev, ..VcsDiffOptions::default() };
-            let collected = tokio::task::spawn_blocking(move || collect_vcs_diff_stat(&root, &opts))
-                .await
-                .map_err(|e| format!("diff-stat task panicked: {e}"))??;
-            if a.wire {
-                println!(
-                    "{}",
-                    serde_json::to_string(&collected.report).map_err(|e| e.to_string())?
-                );
-            } else if a.json || json_default {
-                let out = DiffStatOutput::from_parts(
-                    collected.report,
-                    collected.summary,
-                    Some(collected.vcs.as_str()),
-                );
-                println!("{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
-            } else {
-                println!("{}", format_diff_stat_text(&collected.report, &collected.summary));
-            }
-            Ok(())
-        }
-        FlywheelSubcommand::UiFast(a) => {
-            let root = match a.root {
-                Some(r) => r,
-                None => std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?,
-            };
-            let mut cfg = UiFastConfig::new(root);
-            cfg.paths = parse_ui_fast_paths(&a.paths)?;
-            cfg.viewports = parse_ui_fast_viewports(&a.viewports)?;
-            cfg.out_dir = a.out;
-            cfg.revision = a.rev;
-            cfg.imp_bin = a.imp_bin;
-            cfg.chrome_bin = a.chrome;
-            cfg.timeout = Duration::from_secs(a.timeout_secs.max(1));
-            let receipt = run_ui_fast(cfg).await?;
-            if a.json || json_default {
-                println!("{}", serde_json::to_string(&receipt).map_err(|e| e.to_string())?);
-            } else {
-                println!("{}", format_ui_fast_receipt_text(&receipt));
-            }
-            if receipt.passed {
-                Ok(())
-            } else {
-                Err(format!("ui-fast failed: {}", receipt.failures.join("; ")))
-            }
-        }
-    }
-}
+pub use crate::cli::{
+    run_cli_from_args, FlywheelCli, FlywheelDiffStatArgs, FlywheelSubcommand, FlywheelUiFastArgs,
+};
 
 #[cfg(test)]
 mod tests {

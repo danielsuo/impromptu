@@ -65,7 +65,8 @@ async fn pwa_shell_security_and_cli() {
         );
         assert!(
             !h.contains("access-control-allow-origin")
-                && (!matches!(p, "/" | "/manifest.webmanifest" | "/sw.js")
+                && (p != "/" || h.contains("cache-control: private, max-age=0, must-revalidate"))
+                && (!matches!(p, "/manifest.webmanifest" | "/sw.js")
                     || h.contains("cache-control: no-store")),
             "{p}: headers={h}"
         );
@@ -197,10 +198,10 @@ async fn pwa_shell_security_and_cli() {
         )
         .await;
     assert_eq!(ssr_root.status, 200);
-    assert!(ssr_root
-        .headers
-        .to_ascii_lowercase()
-        .contains("vary: cookie"));
+    assert_eq!(
+        find_header(&ssr_root.headers, "vary"),
+        Some("Accept-Encoding, Cookie, Authorization")
+    );
     check_html(
         ssr_root.body(),
         r##"data-theme="terminal" ;; data-scheme="dark" ;; data-contrast="more" ;; <meta name="color-scheme" content="dark"> ;; <meta name="theme-color" content="#050607"> ;; href="/manifest.webmanifest?theme=terminal&scheme=dark&contrast=more""##,
@@ -1052,6 +1053,7 @@ fn frontend_and_backend_route_coverage() {
     fn extract_frontend_paths(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let bytes = src.as_bytes();
+        // Keep retired `/widget_frame` scanned so any stale frontend reference fails as unregistered.
         let prefixes = ["/api/", "/widgets/", "/widget_frame"];
         let mut i = 0;
         while i < bytes.len() {
@@ -1190,12 +1192,16 @@ fn frontend_and_backend_route_coverage() {
         }
     }
     for extra in [
+        "src/agents_rpc.rs",
         "src/api_config.rs",
         "src/api_ops.rs",
         "src/api_ui_drive.rs",
         "src/auth.rs",
         "src/device_auth.rs",
+        "src/diff_rpc.rs",
+        "src/flywheel_rpc.rs",
         "src/sse.rs",
+        "src/views_rpc.rs",
     ] {
         let ep = manifest.join(extra);
         if ep.is_file() {
@@ -1206,6 +1212,11 @@ fn frontend_and_backend_route_coverage() {
             }
         }
     }
+
+    assert!(
+        !backend_routes.contains("/widget_frame"),
+        "retired /widget_frame must not be registered in backend routes"
+    );
 
     let mut ts_files = Vec::new();
     for subdir in ["components", "core", "theme"] {
@@ -2170,21 +2181,83 @@ async fn remote_auth_token_and_sandboxed_widget_csp_host() {
             "expected 200 with cookie for {p}"
         );
     }
-    // 3. Sandboxed widget host (/widget_frame) enforces strict CSP & isolation headers.
+    // 3. Retired `/widget_frame` has no auth exemption (401 unauth, 404 authed);
+    //    `<imp-frame>` (`POST /api/frame` -> single-use `GET /api/frame/{cap}`)
+    //    enforces strict CSP & isolation headers.
     {
-        let wf = u.http("GET", "/widget_frame", &[], None).await;
-        assert_eq!(wf.status, 200);
-        let wh = wf.headers.to_ascii_lowercase();
+        for retired_wf in ["/widget_frame", "/widget_frame/foo"] {
+            assert_eq!(u.http("GET", retired_wf, &[], None).await.status, 401);
+            let authed_wf = u
+                .http("GET", retired_wf, &[("Cookie", cookie_hdr.as_str())], None)
+                .await;
+            assert_eq!(authed_wf.status, 404);
+            assert!(!authed_wf.body().contains("<!doctype html>"));
+        }
+        assert_eq!(
+            u.http(
+                "POST",
+                "/api/frame",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Origin", orig.as_str()),
+                    ("Sec-Fetch-Site", "same-origin"),
+                ],
+                Some(r#"{"title":"unauth","srcHtml":"<p>no</p>"}"#),
+            )
+            .await
+            .status,
+            401
+        );
+        let mint = u
+            .http(
+                "POST",
+                "/api/frame",
+                &[
+                    ("Cookie", cookie_hdr.as_str()),
+                    ("Content-Type", "application/json"),
+                    ("Origin", orig.as_str()),
+                    ("Sec-Fetch-Site", "same-origin"),
+                ],
+                Some(r#"{"title":"auth-frame","srcHtml":"<p>hi</p>"}"#),
+            )
+            .await;
+        assert_eq!(mint.status, 201, "POST /api/frame: {}", mint.body());
+        let mint_json: Value = serde_json::from_str(mint.body()).unwrap();
+        let frame_url = mint_json["url"].as_str().expect("frame url");
+        let frame_hdrs = [
+            ("Sec-Fetch-Dest", "iframe"),
+            ("Sec-Fetch-Site", "same-origin"),
+        ];
+        let fr = u.http("GET", frame_url, &frame_hdrs, None).await;
+        assert_eq!(fr.status, 200, "GET {frame_url}: {}", fr.body());
+        let fh = fr.headers.to_ascii_lowercase();
+        let expected_fa = format!("frame-ancestors {}", orig.to_ascii_lowercase());
         assert!(
-            wh.contains("content-security-policy:")
-                && wh.contains("default-src 'none'")
-                && wh.contains("connect-src 'none'")
-                && wh.contains("frame-ancestors 'self'")
-                && wh.contains("x-content-type-options: nosniff")
-                && wh.contains("referrer-policy: no-referrer")
+            fh.contains("content-security-policy:")
+                && fh.contains("default-src 'none'")
+                && fh.contains("connect-src 'none'")
+                && fh.contains("sandbox allow-scripts")
+                && fh.contains(&expected_fa)
+                && !fh.contains("blob:")
+                && !fh.contains("unsafe-inline")
+                && !fh.contains("unsafe-eval")
+                && fh.contains("x-content-type-options: nosniff")
+                && fh.contains("referrer-policy: no-referrer")
+                && fh.contains("cache-control: no-store")
+                && fh.contains("permissions-policy:"),
+            "headers={}",
+            fr.headers
         );
         assert!(
-            wf.body().contains("ev.source !== window.parent") && wf.body().contains("widget.ready")
+            fr.body().contains("ev.source!==parentWin")
+                && fr.body().contains("frame.hello")
+                && fr.body().contains("frame.ready")
+                && fr.body().contains("Object.defineProperty(win,'impFrame'")
+        );
+        assert_eq!(
+            u.http("GET", frame_url, &frame_hdrs, None).await.status,
+            404,
+            "second GET /api/frame/{{cap}} must return 404"
         );
     }
 
@@ -2446,7 +2519,7 @@ async fn sse_reconnect_and_401_auth_recovery() {
 
     // 1. Hermetic checks: canonical `/` serves nonced Workbench shell behind auth cookie (and
     //    `/guardrails` requires auth then redirects `303 -> /?view=guardrails`), while
-    //    `@imp/core/transports/sse_worker.js` probes `/api/auth/status` on SSE close.
+    //    `@imp/core/host/sse_worker.js` probes `/api/auth/status` on SSE close.
     let unauth_gr = raw_http(addr, "GET", "/guardrails", &[], None).await;
     assert_eq!(unauth_gr.status, 401);
     assert!(unauth_gr.body().contains("/api/auth/login"));
@@ -2474,12 +2547,38 @@ async fn sse_reconnect_and_401_auth_recovery() {
     let sse_worker_resp = raw_http(
         addr,
         "GET",
-        &format!("/assets/{mhash}/ui/core/transports/sse_worker.js"),
+        &format!("/assets/{mhash}/ui/core/host/sse_worker.js"),
         &[],
         None,
     )
     .await;
     assert_eq!(sse_worker_resp.status, 200);
+    assert_eq!(
+        find_header(&sse_worker_resp.headers, "access-control-allow-origin"),
+        None,
+        "host-only core module must withhold wildcard CORS from opaque-origin frames"
+    );
+    assert_eq!(
+        find_header(&sse_worker_resp.headers, "cross-origin-resource-policy"),
+        Some("same-origin"),
+    );
+    for host_asset in ["ui/core/host/client.js", "ui/core/sw.js"] {
+        let opt = raw_http(
+            addr,
+            "OPTIONS",
+            &format!("/assets/{mhash}/{host_asset}"),
+            &[("Origin", "null")],
+            None,
+        )
+        .await;
+        assert_eq!(opt.status, 204, "OPTIONS {host_asset}");
+        assert_eq!(find_header(&opt.headers, "access-control-allow-origin"), None, "{host_asset}");
+        assert_eq!(
+            find_header(&opt.headers, "cross-origin-resource-policy"),
+            Some("same-origin"),
+            "{host_asset}"
+        );
+    }
     check_html(
         sse_worker_resp.body(),
         "/api/events ;; /api/auth/status ;; auth_required",
@@ -4470,8 +4569,11 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
             Some("text/html; charset=utf-8")
         );
         let cc = find_header(&res.headers, "cache-control").expect("Cache-Control");
-        assert!(cc.contains("no-store"), "expected no-store on /: {cc}");
-        assert!(!cc.contains("immutable"));
+        assert_eq!(
+            cc, "private, max-age=0, must-revalidate",
+            "expected auth-fenced bfcache Cache-Control on /: {cc}"
+        );
+        assert!(!cc.contains("immutable") && !cc.contains("no-store"));
         assert_eq!(
             find_header(&res.headers, "x-content-type-options"),
             Some("nosniff")
@@ -4590,10 +4692,13 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
     // Canonical `/` serves the nonced Workbench shell with top-level hardening headers.
     let root = u.http("GET", "/", &[], None).await;
     assert_eq!(root.status, 200);
-    assert!(
-        find_header(&root.headers, "cache-control")
-            .unwrap_or("")
-            .contains("no-store")
+    assert_eq!(
+        find_header(&root.headers, "cache-control"),
+        Some("private, max-age=0, must-revalidate")
+    );
+    assert_eq!(
+        find_header(&root.headers, "vary"),
+        Some("Accept-Encoding, Cookie, Authorization")
     );
     assert_eq!(
         find_header(&root.headers, "x-content-type-options"),
@@ -5139,8 +5244,8 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         std::fs::write(root.join("plugins/README.md"), "# Plugins\n").unwrap();
         std::fs::write(root.join("ui/theme/tokens.css"), "@layer tokens{}\n").unwrap();
         std::fs::write(
-            root.join("ui/src/sse.rs"),
-            "const WIDGET_FRAME_CSP: &str = \"default-src 'none'; connect-src 'none'\";\n",
+            root.join("ui/src/frame.rs"),
+            "fn build_frame_csp_with_base_path() -> Result<String, String> { Ok(format!(\"default-src 'none'; connect-src 'none'; sandbox allow-scripts\")) }\n",
         )
         .unwrap();
         let path_with_stub = {
@@ -5226,6 +5331,11 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
     std::fs::copy(
         ui_manifest_dir.join("src/sse.rs"),
         root.join("ui/src/sse.rs"),
+    )
+    .unwrap();
+    std::fs::copy(
+        ui_manifest_dir.join("src/frame.rs"),
+        root.join("ui/src/frame.rs"),
     )
     .unwrap();
 
@@ -6605,10 +6715,19 @@ async fn hot_reload_live_chrome_cdp_auto_reload_busy_defer_and_settings_button()
     let pr = plug_tmp.path().to_path_buf();
 
     let u = Ui::start_cfg("hot_reload_cdp.db", move |c| {
-        let mut c = c.with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
-            plugin: "workbench",
-            assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
-        }]);
+        // Include `models` (`quota`, default_priority 50) so `settings` (1000) is
+        // non-default and `/?view=settings` is retained rather than elided to `/`
+        // (specs/workbench.md §7.3 #2-#3).
+        let mut c = c.with_embedded_plugin_assets([
+            impromptu_ui::EmbeddedPluginAssetPack {
+                plugin: "workbench",
+                assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+            },
+            impromptu_ui::EmbeddedPluginAssetPack {
+                plugin: "models",
+                assets: impromptu_models::EMBEDDED_UI_ASSETS,
+            },
+        ]);
         c.hot_reload = true;
         c.poll_ms = 25;
         c.plugin_roots.push(pr);
@@ -6903,5 +7022,388 @@ with tempfile.TemporaryDirectory(dir=swarm_tmp, ignore_cleanup_errors=True) as p
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+/// Real Chromium 5-tab HTTP/1.1 connection-budget & heartbeat-storm oracle (`task-6730`):
+/// 1. 5 simultaneous tabs (`chat`, `tasks`, `agents`, `models`, `settings`) on the same HTTP/1.1
+///    origin share 1 `SharedWorker('imp-sse-v2')` `/api/events` SSE connection and open 0
+///    per-tab `/api/events` streams (leaving 5/6 HTTP/1.1 slots free instead of deadlocking at
+///    `1 + 5 = 6/6`).
+/// 2. 12 agent heartbeat writes + 5 plain chat messages across the live store trigger 0
+///    `/api/events`, 0 `/api/waiting`, 0 `/api/quota/summary`, 0 `/api/tasks`, 0
+///    `/api/tasks/summary`, and 0 `/api/roles/pools` refetch storms across all 5 tabs.
+/// 3. 6 parallel interactive API fetches + live `waiting:human:owner` mutation succeed promptly
+///    with 0 stalled/failed requests and 0 uncaught JS errors.
+#[tokio::test]
+async fn sse_five_tabs_single_shared_stream_zero_api_events_and_no_heartbeat_storm_cdp() {
+    let u = Ui::start_seeded(
+        "five_tabs_conn_budget_cdp.db",
+        |store, _| {
+            let owner = impromptu_store::Caller::new("human:owner");
+            for i in 1..=3 {
+                store
+                    .node_put(
+                        &owner,
+                        impromptu_store::NodePutReq {
+                            id: Some(format!("agent:w{i}")),
+                            tags: vec!["actor".into(), "agent".into()],
+                            body: json!({"name": format!("w{i}"), "role": "worker", "model": "gemini-pro", "heartbeat_ms": 1_000}),
+                            expected_version: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            store
+                .node_put(
+                    &owner,
+                    impromptu_store::NodePutReq {
+                        id: Some("task-seed-1".into()),
+                        tags: vec!["task".into(), "status:in_progress".into()],
+                        body: json!({"title": "Seed task", "priority": 1}),
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+        },
+        |c| {
+            let mut c = c.with_embedded_plugin_assets([
+                impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "workbench",
+                    assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                },
+                impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "swarm",
+                    assets: impromptu_swarm::EMBEDDED_UI_ASSETS,
+                },
+                impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "tasks",
+                    assets: impromptu_tasks::EMBEDDED_UI_ASSETS,
+                },
+                impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "models",
+                    assets: impromptu_models::EMBEDDED_UI_ASSETS,
+                },
+            ]);
+            c.poll_ms = 25;
+            c
+        },
+    )
+    .await;
+
+    let base_url = format!("http://{}", u.addr);
+    let py = r#"
+import asyncio, collections, json, os, subprocess, sys, tempfile, time, urllib.parse, urllib.request, websockets
+
+base_url = sys.argv[1]
+chrome = os.environ.get("CHROME_BIN") or "/usr/bin/google-chrome"
+swarm_tmp = os.environ.get("SWARM_TMP_ROOT") or os.environ.get("TEST_TMPDIR") or f"/tmp/swarm-{os.getuid()}"
+os.makedirs(swarm_tmp, exist_ok=True)
+
+def post_commit(ops):
+    body = json.dumps({"store_id": "default", "ops": ops}).encode()
+    req = urllib.request.Request(
+        f"{base_url}/api/commit",
+        data=body,
+        headers={"Content-Type": "application/json", "Origin": base_url},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        assert r.status == 200, r.status
+        return json.loads(r.read())
+
+with tempfile.TemporaryDirectory(dir=swarm_tmp, ignore_cleanup_errors=True) as prof:
+    proc = subprocess.Popen(
+        [
+            chrome,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={prof}",
+            "--window-size=1280,800",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        port = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            pf = os.path.join(prof, "DevToolsActivePort")
+            if os.path.exists(pf):
+                lines = open(pf).read().splitlines()
+                if len(lines) >= 2 and lines[0].strip().isdigit():
+                    port = int(lines[0].strip())
+                    browser_ws = f"ws://127.0.0.1:{port}{lines[1].strip()}"
+                    break
+            time.sleep(0.05)
+        assert port, "Chrome DevToolsActivePort did not appear"
+
+        async def run():
+            async with websockets.connect(browser_ws, max_size=16 * 1024 * 1024) as ws:
+                seq = 0
+                pending = {}
+                counts = collections.Counter()
+                sw_streams = 0
+                page_streams = 0
+                net_failures = []
+                js_errors = []
+                session_types = {}
+                seen_req_ids = set()
+                req_log = []
+
+                async def cdp(method, params=None, session_id=None):
+                    nonlocal seq
+                    seq += 1
+                    fut = asyncio.get_running_loop().create_future()
+                    pending[seq] = fut
+                    msg = {"id": seq, "method": method, "params": params or {}}
+                    if session_id:
+                        msg["sessionId"] = session_id
+                    await ws.send(json.dumps(msg))
+                    res = await asyncio.wait_for(fut, timeout=15)
+                    if "error" in res:
+                        raise RuntimeError(f"CDP {method} error: {res['error']}")
+                    return res.get("result", {})
+
+                async def attach_session(sid, ttype):
+                    session_types[sid] = ttype
+                    try:
+                        await cdp("Network.enable", {}, sid)
+                    except Exception:
+                        pass
+                    if ttype in ("page", "shared_worker"):
+                        try:
+                            await cdp("Runtime.enable", {}, sid)
+                            await cdp("Runtime.runIfWaitingForDebugger", {}, sid)
+                        except Exception:
+                            pass
+
+                async def reader():
+                    nonlocal sw_streams, page_streams
+                    async for raw in ws:
+                        msg = json.loads(raw)
+                        if "id" in msg and msg["id"] in pending:
+                            f = pending.pop(msg["id"])
+                            if not f.done():
+                                f.set_result(msg)
+                            continue
+                        m = msg.get("method")
+                        p = msg.get("params", {})
+                        sid = msg.get("sessionId")
+                        if m == "Target.attachedToTarget":
+                            new_sid = p.get("sessionId")
+                            ttype = p.get("targetInfo", {}).get("type", "")
+                            if new_sid and new_sid not in session_types:
+                                asyncio.create_task(attach_session(new_sid, ttype))
+                        elif m == "Network.requestWillBeSent":
+                            url = p.get("request", {}).get("url", "")
+                            if not url.startswith(base_url):
+                                continue
+                            rid = p.get("requestId")
+                            if rid and rid in seen_req_ids:
+                                continue
+                            if rid:
+                                seen_req_ids.add(rid)
+                            path = urllib.parse.urlsplit(url).path
+                            counts[path] += 1
+                            if path.startswith("/api/"):
+                                req_log.append((round(time.time(), 2), sid[:6] if sid else "", path))
+                            if path == "/api/events":
+                                if session_types.get(sid) == "shared_worker":
+                                    sw_streams += 1
+                                else:
+                                    page_streams += 1
+                        elif m == "Network.eventSourceMessageReceived":
+                            en = p.get("eventName", "")
+                            if en in ("resync", "hello", "store_event"):
+                                req_log.append((round(time.time(), 2), "SSE", f"{en}:{str(p.get('data',''))[:90]}"))
+                        elif m == "Network.loadingFailed":
+                            if not p.get("canceled"):
+                                err = p.get("errorText", "")
+                                if "ABORTED" not in err:
+                                    net_failures.append(p)
+                        elif m == "Runtime.exceptionThrown":
+                            js_errors.append(p.get("exceptionDetails", {}))
+
+                reader_task = asyncio.create_task(reader())
+                await cdp("Target.setDiscoverTargets", {"discover": True})
+                await cdp("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
+
+                # Open 5 simultaneous tabs on the same HTTP/1.1 origin across all major views.
+                views = ["chat", "tasks", "agents", "models", "settings"]
+                page_sids = []
+                for v in views:
+                    t = await cdp("Target.createTarget", {"url": f"{base_url}/?view={v}"})
+                    a = await cdp("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True})
+                    sid = a["sessionId"]
+                    await attach_session(sid, "page")
+                    page_sids.append((v, sid))
+
+                async def ev(sid, expr):
+                    r = await cdp("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True}, sid)
+                    if "exceptionDetails" in r:
+                        raise RuntimeError(f"JS error: {r['exceptionDetails']}")
+                    return r.get("result", {}).get("value")
+
+                # Wait for all 5 tabs to finish mounting the workbench shell + live store sync.
+                for v, sid in page_sids:
+                    for _ in range(160):
+                        ok = await ev(sid, "Boolean(document.querySelector('imp-shell[data-widget=\"workbench.shell\"]') || document.querySelector('[data-surface=\"workbench.shell\"]') || document.querySelector('imp-topbar'))")
+                        if ok:
+                            break
+                        await asyncio.sleep(0.05)
+                    else:
+                        diag = await ev(sid, "document.body?.innerHTML?.slice(0, 400) || ''")
+                        raise AssertionError(f"tab {v} failed to mount shell: {diag}")
+
+                # Wait for the SharedWorker target to appear and confirm exactly 1 across all 5 tabs.
+                sw_targets = []
+                for _ in range(100):
+                    all_targets = (await cdp("Target.getTargets")).get("targetInfos", [])
+                    sw_targets = [t for t in all_targets if t.get("type") == "shared_worker" and "sse_worker" in t.get("url", "")]
+                    if sw_targets:
+                        break
+                    await asyncio.sleep(0.05)
+                assert len(sw_targets) == 1, f"expected 1 shared sse_worker across 5 tabs, got {sw_targets}"
+                # Also keep a non-duplicate attach (don't double-attach an already-attached SharedWorker)
+                # and verify via Target.getTargets + a live Python SSE stream.
+                for swt in sw_targets:
+                    if not swt.get("attached"):
+                        try:
+                            a = await cdp("Target.attachToTarget", {"targetId": swt["targetId"], "flatten": True})
+                            await attach_session(a["sessionId"], "shared_worker")
+                        except Exception:
+                            pass
+
+                # Let initial mount requests settle cleanly.
+                await asyncio.sleep(1.5)
+                assert page_streams == 0, f"per-tab /api/events must be 0 when SharedWorker is active (got {page_streams})"
+                assert sw_streams <= 1, f"SharedWorker must hold <=1 /api/events across 5 tabs (got {sw_streams})"
+
+                # Record steady-state post-boot request counters, then emit 12 agent heartbeats + 5 messages.
+                watched = [
+                    "/api/events",
+                    "/api/waiting",
+                    "/api/quota/summary",
+                    "/api/tasks",
+                    "/api/tasks/summary",
+                    "/api/roles/pools",
+                ]
+                # Foreground `chat` (and verify visible) so the heartbeat storm exercises an active
+                # foreground tab with all chrome/waiting/quota/tasks watchers live, not just hidden tabs.
+                await cdp("Page.bringToFront", {}, page_sids[0][1])
+                # Warm one message commit so lazy first-message client/server table init (e.g.
+                # read-marker schema_version bump on a fresh empty DB) completes before baseline.
+                post_commit([{
+                    "PutNode": {
+                        "id": "msg-warmup-0",
+                        "tags": ["message", "channel:general"],
+                        "owner": "human:owner",
+                        "body": {"text": "warmup", "author": "agent:w1"},
+                    },
+                }])
+                # Wait until ALL initial/boot API requests (incl. server catalog sync resync) settle for 1.5s.
+                for _ in range(12):
+                    snap0 = sum(v for k, v in counts.items() if k.startswith("/api/"))
+                    await asyncio.sleep(1.5)
+                    if sum(v for k, v in counts.items() if k.startswith("/api/")) == snap0:
+                        break
+                await ev(page_sids[0][1], "(() => { window.__wbEvs = []; window.__impWorkbench?.subscribeStoreDelta?.((e) => window.__wbEvs.push(e.kind === 'delta' ? [e.lastSeq, e.ops.map(o => [o.kind, o.node?.id || o.id || o.eventKind, o.node?.tags])] : [e.kind, e.reason])); })()")
+                baseline = {p: counts[p] for p in watched}
+                for i in range(12):
+                    aid = f"agent:w{(i % 3) + 1}"
+                    post_commit([{
+                        "PutNode": {
+                            "id": aid,
+                            "tags": ["actor", "agent"],
+                            "owner": "human:owner",
+                            "body": {"name": aid.split(":")[1], "role": "worker", "model": "gemini-pro", "heartbeat_ms": 5_000 + i},
+                        },
+                    }])
+                for i in range(5):
+                    post_commit([{
+                        "PutNode": {
+                            "id": f"msg-noise-{i}",
+                            "tags": ["message", "channel:general"],
+                            "owner": "human:owner",
+                            "body": {"text": f"heartbeat chatter {i}", "author": "agent:w1"},
+                        },
+                    }])
+
+                # Wait past all debounce/min-interval windows (1.8s), confirm all 17 deltas were
+                # delivered live over subscribeStoreDelta, and assert ZERO refetch storm across all 5 tabs.
+                await asyncio.sleep(1.8)
+                wb_evs = await ev(page_sids[0][1], "window.__wbEvs")
+                assert len(wb_evs) >= 17, f"expected >=17 live SSE deltas delivered to chat tab, got {wb_evs}"
+                deltas = {p: counts[p] - baseline[p] for p in watched}
+                assert all(v == 0 for v in deltas.values()), (
+                    f"heartbeat/message churn triggered background API refetches across 5 tabs: {deltas} (baseline={baseline}, sse={[x for x in req_log if x[1]=='SSE'][-25:]}, wb_evs={wb_evs})"
+                )
+
+                # With 5 tabs open + live SSE, 6 parallel interactive fetches in tab #5 must return 200 promptly (no 6-conn deadlock).
+                probe = await ev(page_sids[-1][1], """(async () => {
+                    const paths = ['/readyz', '/api/tasks', '/api/tasks/summary', '/api/waiting', '/api/models/catalog', '/api/quota/summary', '/api/roles/pools'];
+                    const t0 = performance.now();
+                    const res = await Promise.all(paths.map(async (p) => {
+                        const r = await fetch(p, { credentials: 'include' });
+                        return { p, status: r.status };
+                    }));
+                    return { elapsedMs: performance.now() - t0, res };
+                })()""")
+                assert all(r["status"] == 200 for r in probe["res"]), f"parallel fetch failed under 5-tab load: {probe}"
+                assert probe["elapsedMs"] < 3000, f"parallel fetches stalled under 5-tab HTTP/1.1 budget: {probe}"
+
+                # Positive control: foreground the `chat` tab (which mounts the waiting watcher;
+                # background tabs intentionally defer while `visibilityState === 'hidden'`), then
+                # verify a real `waiting:human:owner` commit refreshes `/api/waiting` promptly.
+                await cdp("Page.bringToFront", {}, page_sids[0][1])
+                await asyncio.sleep(0.3)
+                wait_before = counts["/api/waiting"]
+                post_commit([{
+                    "PutNode": {
+                        "id": "msg-need-owner",
+                        "tags": ["message", "channel:general", "waiting:human:owner"],
+                        "owner": "human:owner",
+                        "body": {"text": "Need sign-off", "author": "agent:w1"},
+                    },
+                }])
+                deadline_w = time.time() + 4.0
+                while time.time() < deadline_w and counts["/api/waiting"] == wait_before:
+                    await asyncio.sleep(0.05)
+                if counts["/api/waiting"] == wait_before:
+                    vis = await ev(page_sids[0][1], "document.visibilityState")
+                    all_sync = {v: await ev(s, "window.__impWorkbench?.state?.sync?.peek?.()?.lastSeq") for v, s in page_sids}
+                    raise AssertionError(
+                        f"real waiting:human:owner delta must promptly refresh /api/waiting (vis={vis}, all_sync={all_sync}, net_fail={net_failures}, sse_req={[x for x in req_log if 'events' in x[2] or x[1]=='SSE'][-10:]})"
+                    )
+                with urllib.request.urlopen(f"{base_url}/api/waiting", timeout=5) as wr:
+                    wbody = wr.read().decode()
+                    assert "msg-need-owner" in wbody, f"GET /api/waiting missing msg-need-owner: {wbody}"
+                assert page_streams == 0, f"per-tab /api/events must remain 0 (got {page_streams})"
+                assert not js_errors, f"uncaught JS errors: {js_errors}"
+                assert not net_failures, f"network failures: {net_failures}"
+                print(json.dumps({"sw_targets": len(sw_targets), "sw_streams": sw_streams, "page_streams": page_streams, "deltas": deltas, "probe_ms": round(probe["elapsedMs"], 1), "wait_refreshed": counts["/api/waiting"] - wait_before}))
+
+                reader_task.cancel()
+
+        asyncio.run(run())
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+"#;
+
+    let out = crate::common::run_cdp_python_script(py, &[&base_url]).await;
+    u.end().await;
+    if let Some(out) = out {
+        assert!(
+            out.status.success(),
+            "sse_five_tabs_single_shared_stream failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        eprintln!("[five_tabs_cdp] {}", String::from_utf8_lossy(&out.stdout).trim());
     }
 }

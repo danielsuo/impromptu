@@ -1,0 +1,34 @@
+[package]
+name = "impromptu_views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-views"
+path = "src/bin/impromptu_views.rs"
+
+[[test]]
+name = "views_test"
+path = "tests/views_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

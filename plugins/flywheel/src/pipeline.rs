@@ -192,6 +192,15 @@ impl FlywheelPipeline {
         let Some(handle) = binding.execution_handle() else {
             return Ok(());
         };
+        self.cancel_execution_handle(&handle, reason).await
+    }
+
+    /// Cancels a detached [`crate::triage::ExecutionHandle`] (e.g., after `TriageAction::Reopen`).
+    pub async fn cancel_execution_handle(
+        &self,
+        handle: &crate::triage::ExecutionHandle,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
         let cfg = self
             .config
             .read()
@@ -199,7 +208,7 @@ impl FlywheelPipeline {
             .clone();
         let executors = build_configured_executors(&cfg)?;
         if let Some(exec) = executors.get(&handle.executor_name.trim().to_ascii_lowercase()) {
-            exec.cancel(&self.store, &self.caller, &handle, reason).await?;
+            exec.cancel(&self.store, &self.caller, handle, reason).await?;
         }
         Ok(())
     }

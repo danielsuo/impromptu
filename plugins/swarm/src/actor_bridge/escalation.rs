@@ -249,8 +249,8 @@ fn emit_worker_err(st: &Store, caller: &Caller, err: WorkerErr<'_>) {
     let me = caller.principal.as_str();
     let short_me = strip_agent_prefix(me);
     let me_actor = actor_get(st, me).ok().flatten();
-    let routed_pm = if crate::goal_pm::is_lead_target_sync(st, sp) {
-        crate::goal_pm::resolve_active_pm_for_actor_sync(st, me, me_actor.as_ref(), hint_node_id)
+    let routed_pm = if crate::task_shepherd::is_lead_target_sync(st, sp) {
+        crate::task_shepherd::resolve_active_pm_for_actor_sync(st, me, me_actor.as_ref(), hint_node_id)
     } else {
         None
     };

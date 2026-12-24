@@ -1142,14 +1142,18 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
 
     assert.equal(reg.has('models.quota_pill'), true);
     assert.equal(reg.has('models.quota'), true);
+    assert.equal(reg.has('models.quota_detail'), true);
     assert.equal(reg.get('models.quota_pill')?.slot, 'bottom-nav');
     assert.equal(reg.get('models.quota_pill')?.order, 50);
     assert.equal(reg.get('models.quota')?.slot, 'main');
     assert.equal(reg.get('models.quota')?.order, 20);
+    assert.equal(reg.get('models.quota_detail')?.slot, 'main');
+    assert.equal(reg.get('models.quota_detail')?.order, 21);
 
     ac.abort();
     assert.equal(reg.has('models.quota_pill'), false);
     assert.equal(reg.has('models.quota'), false);
+    assert.equal(reg.has('models.quota_detail'), false);
   });
 
   it('coordinates controller reload, refresh, reversible default switch & transient error recovery', async () => {
@@ -1301,25 +1305,51 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
     assert.match(toml, /^\[\[ui\.blocks\]\]/m);
     assert.match(toml, /^kind\s*=\s*"models\.quota_pill"/m);
     assert.match(toml, /^kind\s*=\s*"models\.quota"/m);
+    assert.match(toml, /^kind\s*=\s*"models\.quota_detail"/m);
     assert.match(toml, /paradigm\s*=\s*"imp\.module@1"/);
     assert.match(toml, /providers\s*=\s*\["models\.omnibox\.models"\]/);
-    assert.match(toml, /route\s*=\s*"\?view=quota"/);
-    assert.match(toml, /widget\s*=\s*"models\.quota_pill"/);
+    assert.match(toml, /^\[\[ui\.pages\]\]/m);
+    assert.match(toml, /^id\s*=\s*"quota"/m);
+    assert.match(toml, /^nav_widget\s*=\s*"models\.quota_pill"/m);
+    assert.match(toml, /^widget\s*=\s*"models\.quota"/m);
+    assert.match(toml, /^layout\s*=\s*"split"/m);
+    assert.match(toml, /^detail_widget\s*=\s*"models\.quota_detail"/m);
+    assert.match(toml, /^detail_param\s*=\s*"focus"/m);
+    assert.match(toml, /^persist_key\s*=\s*"models\.quota\.split"/m);
+    assert.match(toml, /^\[\[ui\.pages\.aliases\]\][\s\S]*?id\s*=\s*"guardrails"/m);
     // No legacy [[widgets]] / [ui].widgets / [[ui.widgets]] and no invalid [[commands]] kinds (P1-5).
     assert.doesNotMatch(toml, /^\[\[(?:ui\.)?widgets\]\]/m);
     assert.doesNotMatch(toml, /^widgets\s*=/m);
     assert.doesNotMatch(toml, /^kind\s*=\s*"(?:navigate|action)"/m);
-    // All 3 groups + models sections carry ordered schema labels + secret masking on api_key.
-    for (const group of ['name = "models"', 'name = "gemini"', 'name = "quota_guard"']) {
-      assert.ok(toml.includes(group), `missing group ${group}`);
+    // models keeps 2 groups (models, quota_guard) and gemini lives in peer plugins/gemini/plugin.toml;
+    // all 3 groups + config_schema sections carry ordered schema labels + secret masking on api_key.
+    const geminiToml = readFileSync(join(REPO_ROOT, 'plugins/gemini/plugin.toml'), 'utf8');
+    const groupNames = (src: string) =>
+      [...src.matchAll(/^\[\[groups\]\][ \t]*\r?\n(?:(?!\s*\[)[^\r\n]*\r?\n)*?name\s*=\s*"([^"]+)"/gm)].map((m) => m[1]);
+    const modelsGroups = groupNames(toml);
+    const geminiGroups = groupNames(geminiToml);
+    for (const group of ['models', 'quota_guard']) {
+      assert.ok(modelsGroups.includes(group), `plugins/models/plugin.toml missing [[groups]] name = "${group}"`);
     }
-    for (const sec of ['"x-section" = "models"', '"x-section" = "models.policy"', '"x-section" = "models.retry"', '"x-section" = "models.entries"', '"x-section" = "gemini"', '"x-title" = "Quota Guard"']) {
+    assert.ok(!modelsGroups.includes('gemini'), 'plugins/models/plugin.toml must not bundle extracted gemini group');
+    assert.ok(geminiGroups.includes('gemini'), 'plugins/gemini/plugin.toml missing [[groups]] name = "gemini"');
+    for (const sec of ['"x-section" = "models"', '"x-section" = "models.policy"', '"x-section" = "models.retry"', '"x-section" = "models.entries"', '"x-title" = "Quota Guard"']) {
       assert.ok(toml.includes(sec), `missing config_schema section ${sec}`);
     }
-    const apiKeyLines = toml.split('\n').filter((l) => /^api_key\s*=/.test(l.trim()));
-    assert.ok(apiKeyLines.length >= 2, 'expected api_key entries in models.entries and gemini');
-    for (const l of apiKeyLines) {
-      assert.match(l, /"x-secret"\s*=\s*true/, `api_key missing x-secret: ${l}`);
+    assert.ok(!toml.includes('"x-section" = "gemini"'), 'plugins/models/plugin.toml must not declare extracted gemini config_schema section');
+    for (const sec of ['"x-section" = "gemini"', '"x-category" = "models"', '"x-title" = "Gemini"']) {
+      assert.ok(geminiToml.includes(sec), `plugins/gemini/plugin.toml missing config_schema entry ${sec}`);
+    }
+    assert.match(geminiToml, /^"x-order"\s*=\s*\d+/m, 'plugins/gemini/plugin.toml missing config_schema x-order');
+    for (const [label, src] of [
+      ['plugins/models/plugin.toml (models.entries)', toml],
+      ['plugins/gemini/plugin.toml (gemini)', geminiToml],
+    ] as const) {
+      const apiKeyLines = src.split('\n').filter((l) => /^api_key\s*=/.test(l.trim()));
+      assert.ok(apiKeyLines.length >= 1, `expected api_key entry in ${label}`);
+      for (const l of apiKeyLines) {
+        assert.match(l, /"x-secret"\s*=\s*true/, `${label} api_key missing x-secret: ${l}`);
+      }
     }
 
     // Strict DAG + forbidden runtime APIs across all plugins/models/ui/*.ts
@@ -5790,5 +5820,1170 @@ describe('M4 Compositional QuotaProfile, 3-Series GuardrailAxis & Legacy Hard Cu
       epMod.filterModelEndpoints(rows, { query: '#excluded' }).map((r: { model: { id: string } }) => r.model.id).sort(),
       ['beta:drop', 'gamma:old'],
     );
+  });
+
+  it('resolves models.quota_detail responsive layout bands and docks/releases cleanly (task-334)', async () => {
+    const drwMod = await import('../dist/quota_drawer.js');
+    assert.equal(drwMod.MODELS_QUOTA_DETAIL_ID, 'models.quota_detail');
+    assert.equal(validateWidgetManifest(drwMod.MODELS_QUOTA_DETAIL_MANIFEST, 'first-party').ok, true);
+    assert.equal(drwMod.resolveQuotaDetailLayout(375), 'stack');
+    assert.equal(drwMod.resolveQuotaDetailLayout(767), 'stack');
+    assert.equal(drwMod.resolveQuotaDetailLayout(768), 'drawer');
+    assert.equal(drwMod.resolveQuotaDetailLayout(1024), 'drawer');
+    assert.equal(drwMod.resolveQuotaDetailLayout(1119), 'drawer');
+    assert.equal(drwMod.resolveQuotaDetailLayout(1120), 'split');
+    assert.equal(drwMod.resolveQuotaDetailLayout(1440), 'split');
+
+    const shellScope = {};
+    const mkNode = () => ({ ownerDocument: {}, closest: () => shellScope }) as unknown as HTMLElement;
+    const dockA = drwMod.acquireQuotaDetailDock(mkNode());
+    const dockB = drwMod.acquireQuotaDetailDock(mkNode());
+    assert.equal(dockA, dockB);
+
+    const events: string[] = [];
+    const srcAc = new AbortController();
+    const hostAc = new AbortController();
+    const hostEl = mkNode();
+    dockA.attachSource({
+      onHostChange: (h: HTMLElement | null) => { events.push(h ? 'attach' : 'detach'); },
+      release: (h: HTMLElement | null) => { events.push(h ? 'release' : 'release-null'); },
+    }, srcAc.signal);
+    dockB.attachHost(hostEl, hostAc.signal);
+    assert.equal(dockA.host(), hostEl);
+    hostAc.abort();
+    assert.equal(dockA.host(), null);
+    assert.deepEqual(events, ['attach', 'release', 'detach']);
+    srcAc.abort();
+
+    // registerWorkbenchPlugin owns quota split detail gating (focus/pool, not bare model) and 1-step unwind.
+    const idxMod = await import('../dist/index.js');
+    let hook: {
+      isDetailOpen: (p: Readonly<Record<string, string>>) => boolean;
+      onUnwindDetail: (p: Readonly<Record<string, string>>) => Readonly<Record<string, string>> | null;
+    } | undefined;
+    const disposeWb = idxMod.registerWorkbenchPlugin({
+      navigateView: () => {},
+      registerPlugin: (c: { pageHooks: readonly [typeof hook & object] }) => {
+        hook = c.pageHooks[0];
+        return () => {};
+      },
+    });
+    assert.ok(hook, 'quota page hook must be registered');
+    assert.equal(hook.isDetailOpen({ view: 'quota', focus: 'slot:a', pool: '', model: '' }), true);
+    assert.equal(hook.isDetailOpen({ view: 'quota', focus: '', pool: 'slot:a', model: '' }), true);
+    assert.equal(hook.isDetailOpen({ view: 'quota', focus: '', pool: '', model: 'm-1' }), false);
+    assert.equal(hook.isDetailOpen({ view: 'agents', focus: 'lead', pool: '', model: '' }), false);
+    assert.deepEqual(hook.onUnwindDetail({ view: 'quota', focus: 'slot:a', model: 'm-1', q: 'keep' }), { focus: '', pool: '', model: '' });
+    assert.equal(hook.onUnwindDetail({ view: 'quota', tab: 'models', q: 'keep' }), null);
+    disposeWb();
+  });
+  it('coalesces reactive quotaVersion bursts into one summary fetch and pauses while tab is hidden', async () => {
+    let summaryFetches = 0;
+    let catalogFetches = 0;
+    const client = {
+      json: async (url: string) => {
+        if (url.includes('/api/quota/summary')) {
+          summaryFetches += 1;
+          return {
+            window: '24h',
+            fetched_at_ms: NOW + summaryFetches,
+            quota_profiles: [],
+            buckets: [],
+            totals: {},
+          };
+        }
+        if (url.includes('/api/models/catalog')) {
+          catalogFetches += 1;
+          return { models: [], providers: [], default_model: null };
+        }
+        return {};
+      },
+    };
+
+    const listeners = new Map<string, Set<() => void>>();
+    const fakeView: Record<string, unknown> = {
+      readOnly: false,
+      refreshing: false,
+      error: '',
+      window: '24h',
+      scope: 'shared-slot',
+      loading: false,
+      snapshot: { profiles: [], buckets: [], models: [] },
+      applyRoute() {},
+      addEventListener() {},
+      closeDrawer() {},
+    };
+    const fakeDoc = {
+      visibilityState: 'visible' as 'visible' | 'hidden',
+      createElement: () => fakeView,
+      addEventListener(ev: string, fn: () => void, opts?: { signal?: AbortSignal }) {
+        let s = listeners.get(ev);
+        if (!s) { s = new Set(); listeners.set(ev, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => s?.delete(fn), { once: true });
+      },
+      removeEventListener(ev: string, fn: () => void) { listeners.get(ev)?.delete(fn); },
+    };
+    const setVis = (v: 'visible' | 'hidden') => {
+      fakeDoc.visibilityState = v;
+      for (const fn of [...(listeners.get('visibilitychange') ?? [])]) fn();
+    };
+    const attrs = new Map<string, string>();
+    const fakeRoot = {
+      ownerDocument: fakeDoc,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      closest: () => null,
+      replaceChildren() {},
+      addEventListener() {},
+    } as unknown as HTMLElement;
+
+    const quotaVersion = signal(0);
+    const catalogVersion = signal(0);
+    const emptySig = signal({ items: [], completeness: 'complete' as const });
+    const state = {
+      sync: signal({ phase: 'live' as const, storeId: 'default', lastSeq: 1 }),
+      queryTable: () => emptySig,
+      mutate: async () => ({ ok: true }),
+      local: <T,>(_s: string, _k: string, fb: T) => signal(fb),
+    };
+    const theme = signal({
+      id: 'default', scheme: 'dark' as const, contrast: 'normal' as const,
+      density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false,
+    });
+    const ac2 = new AbortController();
+    type RegState = Parameters<typeof createWidgetRegistry>[0]['state'];
+    type RegClient = NonNullable<Parameters<typeof registerModelsWidgets>[1]>['client'];
+    const reg = createWidgetRegistry({ state: state as unknown as RegState, theme, allowFirstParty: true });
+    registerModelsWidgets(reg, {
+      client: client as unknown as RegClient,
+      quotaVersion,
+      catalogVersion,
+      signal: ac2.signal,
+      document: fakeDoc as unknown as Document,
+      reactiveMinIntervalMs: 60,
+      tickMs: 0,
+      notify: false,
+    });
+    const mounted = await reg.mount({ kind: 'models.quota', paneId: 'pane-q-coalesce', root: fakeRoot, signal: ac2.signal });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(summaryFetches, 1, 'single initial /api/quota/summary fetch');
+    assert.equal(catalogFetches, 1, 'single initial /api/models/catalog fetch');
+
+    // Burst of 15 rapid quotaVersion ticks within reactiveMinIntervalMs coalesces into 1 trailing summary fetch (0 catalog fetches).
+    for (let i = 1; i <= 15; i++) quotaVersion.value = i;
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(summaryFetches, 2, '15 rapid quotaVersion ticks coalesce into 1 trailing fetch');
+    assert.equal(catalogFetches, 1, 'quotaVersion ticks do not refetch model catalog');
+
+    // Hidden tab suppresses all background summary fetches until foregrounded, then issues 1 catch-up fetch.
+    setVis('hidden');
+    for (let i = 16; i <= 25; i++) quotaVersion.value = i;
+    await new Promise((r) => setTimeout(r, 110));
+    assert.equal(summaryFetches, 2, 'zero /api/quota/summary fetches while tab is hidden');
+
+    setVis('visible');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(summaryFetches, 3, 'single catch-up summary fetch when tab returns to foreground');
+
+    mounted.unmount();
+    ac2.abort();
+  });
+});
+
+describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPage SWR & scoped wipes (task-343)', () => {
+  const CACHE_SYM = Symbol.for('imp.offlineCache.v1');
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  const flush = async () => {
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    await sleep(0);
+  };
+  type SnapLike = {
+    buckets: Array<{ bucketKey: string; displayName: string; requestsWindow: number; userQuota429Count1h: number | null; meta?: Record<string, unknown> }>;
+    models: Array<{ id: string; requestsWindow: number }>;
+    usage: unknown[];
+    snapshots: unknown[];
+    defaultModel: string | null;
+    windowId: string;
+  };
+  const mkTheme = () => signal({
+    id: 'default', scheme: 'dark' as const, contrast: 'normal' as const,
+    density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false,
+  });
+  const mkHost = () => {
+    const writes: string[] = [];
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    let curLoading = false;
+    let curSnap: SnapLike = { buckets: [], models: [], usage: [], snapshots: [], defaultModel: null, windowId: '5m' };
+    let connected = false;
+    let snapAtConnect: { loading: boolean; buckets: number; models: number } | null = null;
+    const el: Record<string, unknown> = {
+      readOnly: false,
+      refreshing: false,
+      offline: false,
+      error: '',
+      window: '5m',
+      scope: 'shared-slot',
+      query: '',
+      dataset: {} as Record<string, string>,
+      get loading() { return curLoading; },
+      set loading(v: boolean) { curLoading = v; writes.push(`loading:${v}`); },
+      get snapshot() { return curSnap; },
+      set snapshot(v: SnapLike) { curSnap = v; writes.push(`snap:${v.buckets.length}/${v.models.length}`); },
+      applyRoute() {},
+      closePopover() {},
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const arr = listeners.get(type) ?? [];
+        arr.push(fn);
+        listeners.set(type, arr);
+      },
+    };
+    const attrs = new Map<string, string>();
+    const root = {
+      ownerDocument: { createElement: () => el },
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      closest: () => null,
+      replaceChildren(...nodes: unknown[]) {
+        if (nodes.length > 0 && !connected) {
+          connected = true;
+          snapAtConnect = { loading: curLoading, buckets: curSnap.buckets.length, models: curSnap.models.length };
+          writes.push('connect');
+        }
+      },
+      addEventListener() {},
+    } as unknown as HTMLElement;
+    const emit = (type: string, detail?: unknown) => {
+      for (const fn of listeners.get(type) ?? []) fn({ detail });
+    };
+    return {
+      root,
+      el,
+      writes,
+      emit,
+      get snap() { return curSnap; },
+      get loading() { return curLoading; },
+      get snapAtConnect() { return snapAtConnect; },
+    };
+  };
+  const mkState = (opts?: {
+    storeId?: string;
+    phase?: 'live' | 'offline' | 'reconnecting' | 'paused_auth' | 'error';
+    authRequired?: boolean;
+    tables?: Record<string, Record<string, unknown>[]>;
+  }) => {
+    const sync = signal({
+      storeId: opts?.storeId ?? 'default',
+      phase: (opts?.phase ?? 'live') as 'live' | 'offline' | 'reconnecting' | 'paused_auth' | 'error',
+      lastSeq: 1,
+      pendingCount: 0,
+      conflictCount: 0,
+      unknownCount: 0,
+      authRequired: opts?.authRequired ?? false,
+    });
+    const queries: Array<{ table: string; limit?: number; orderBy?: unknown }> = [];
+    const state = {
+      sync,
+      queryTable: (spec: { table: string; limit?: number; orderBy?: unknown }) => {
+        queries.push({ table: spec.table, limit: spec.limit, orderBy: spec.orderBy });
+        return signal({ items: opts?.tables?.[spec.table] ?? [], completeness: 'complete' as const });
+      },
+      query: () => signal({ items: [] as Record<string, unknown>[], completeness: 'complete' as const }),
+      row: () => signal(undefined),
+      mutate: async () => ({ ok: true }),
+      local: <T,>(_s: string, _k: string, fb: T) => signal(fb),
+    };
+    return { sync, queries, state };
+  };
+  const mkFakeCache = (
+    part: { instanceId: string; principalHash: string; storeId: string } | null,
+    opts?: { getDelayMs?: number },
+  ) => {
+    const l1 = new Map<string, { payload: unknown }>();
+    const idb = new Map<string, { payload: unknown }>();
+    const counts = { peek: 0, get: 0, put: 0, del: 0, authWipe: 0 };
+    const partition = part
+      ? {
+          ...part,
+          dbName: `imp-ui-v2:${encodeURIComponent(part.instanceId)}:${encodeURIComponent(part.principalHash)}:${encodeURIComponent(part.storeId)}`,
+        }
+      : undefined;
+    const cache = {
+      ...(partition ? { partition } : {}),
+      peekPage: (k: string, pOpts?: { instanceId?: string; principalHash?: string; storeId?: string }) => {
+        counts.peek += 1;
+        if (
+          partition &&
+          ((pOpts?.instanceId !== undefined && pOpts.instanceId !== partition.instanceId) ||
+            (pOpts?.principalHash !== undefined && pOpts.principalHash !== partition.principalHash) ||
+            (pOpts?.storeId !== undefined && pOpts.storeId !== partition.storeId))
+        ) {
+          return null;
+        }
+        return l1.get(k) ?? null;
+      },
+      getPage: async (k: string) => {
+        counts.get += 1;
+        if (opts?.getDelayMs) await sleep(opts.getDelayMs);
+        const hit = idb.get(k) ?? null;
+        if (hit) l1.set(k, hit);
+        return hit;
+      },
+      putPage: async (inp: { key: string; payload: unknown }) => {
+        counts.put += 1;
+        const rec = { payload: inp['payload'] };
+        l1.set(inp['key'], rec);
+        idb.set(inp['key'], rec);
+        return true;
+      },
+      deletePage: async (k: string) => {
+        counts.del += 1;
+        l1.delete(k);
+        idb.delete(k);
+      },
+      handleAuthRequired: async () => {
+        counts.authWipe += 1;
+        l1.clear();
+        idb.clear();
+      },
+    };
+    return { cache, l1, idb, counts };
+  };
+  const mkDeferred = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const mkClient = (
+    handler: (url: string, init?: RequestInit) => Promise<unknown>,
+    instanceId = 'inst_s5c',
+  ) => ({
+    baseUrl: '',
+    instanceId,
+    json: <T,>(url: string, init?: RequestInit) => handler(url, init) as Promise<T>,
+  }) as unknown as NonNullable<Parameters<typeof createHttpQuotaTransport>[0]>['client'] & object;
+  const mkPool = (key: string, name: string, rem = 0.8) =>
+    mkProfile({ bucket_key: key, display_name: name, provider: 'alpha', remaining_fraction: rem, updated_ms: NOW - MIN });
+
+  it('drops usage_events(2000) in HTTP mode while keeping Store-only fallback projection intact', async () => {
+    const idxMod = await import('../dist/index.js');
+    const calls: string[] = [];
+    const client = mkClient(async (url) => {
+      calls.push(url);
+      if (url.startsWith('/api/quota/summary')) {
+        return { ok: true, default_model: 'alpha:m1', quota_profiles: [mkPool('alpha:p1', 'HTTP Pool')] };
+      }
+      if (url.startsWith('/api/models/catalog')) {
+        return { default_model: 'alpha:m1', models: [{ id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true }] };
+      }
+      return { ok: true };
+    });
+    const httpEnv = mkState({
+      tables: {
+        usage_events: [{ ts_ms: NOW - 1_000, quota_bucket: 'alpha:p1', model_id: 'alpha:m1', requests: 99, errors_429: 5 }],
+      },
+    });
+    const ac = new AbortController();
+    const reg = createWidgetRegistry({ state: httpEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(reg, { now: () => NOW, tickMs: 0, signal: ac.signal, client, offlineCache: null });
+    const pillH = mkHost();
+    const viewH = mkHost();
+    const mp = await reg.mount({ kind: 'models.quota_pill', paneId: 'p-pill', root: pillH.root, signal: ac.signal });
+    const mv = await reg.mount({ kind: 'models.quota', paneId: 'p-view', root: viewH.root, signal: ac.signal });
+    await flush();
+
+    const httpTables = httpEnv.queries.map((q) => q.table);
+    assert.equal(httpTables.filter((t) => t === 'usage_events').length, 0, `unexpected usage_events query: ${httpTables.join(',')}`);
+    assert.equal(httpTables.filter((t) => t === 'quota_profiles' || t === 'models' || t === 'quota_snapshots').length, 0);
+    assert.equal(pillH.snap.buckets[0]?.displayName, 'HTTP Pool');
+    assert.equal(viewH.snap.buckets[0]?.displayName, 'HTTP Pool');
+    assert.equal(viewH.snap.models[0]?.id, 'alpha:m1');
+    assert.equal(viewH.snap.usage.length, 0);
+
+    // registerWorkbenchPlugin skips usage_events refreshTables while an HTTP feed is active, keeps it when none is active.
+    const refreshedTables: Array<readonly string[]> = [];
+    let refreshCmd: (() => Promise<unknown>) | undefined;
+    const disposeWb = idxMod.registerWorkbenchPlugin({
+      client,
+      state: { sync: httpEnv.sync },
+      navigateView: () => {},
+      refreshTables: async (tables: readonly string[]) => { refreshedTables.push(tables); },
+      registerPlugin: (c: { commands: ReadonlyArray<{ id: string; run: () => Promise<unknown> }> }) => {
+        refreshCmd = c.commands.find((cmd) => cmd.id === 'models.refresh')?.run;
+        return () => {};
+      },
+    });
+    await refreshCmd!();
+    assert.deepEqual(refreshedTables[0], []);
+    mv.unmount();
+    mp.unmount();
+    await refreshCmd!();
+    assert.ok(refreshedTables[1]?.includes('usage_events'), 'Store-only refresh still requests usage_events');
+    disposeWb();
+    ac.abort();
+
+    // Pure Store-only fallback mode (no client) queries usage_events(2000) and projects counts/429s identically.
+    const storeEnv = mkState({
+      tables: {
+        quota_profiles: [mkProfile({
+          bucket_key: 'alpha:p1', display_name: 'Store Pool', provider: 'alpha',
+          remaining_fraction: 0.7, updated_ms: NOW - MIN, meta: { errors429Tracked: true },
+        })],
+        models: [{ id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true }],
+        usage_events: [{
+          ts_ms: NOW - 10_000, quota_bucket: 'alpha:p1', model_id: 'alpha:m1',
+          requests: 7, input_tokens: 1000, output_tokens: 200, errors_429: 2,
+        }],
+      },
+    });
+    const sac = new AbortController();
+    const sreg = createWidgetRegistry({ state: storeEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(sreg, { now: () => NOW, tickMs: 0, signal: sac.signal });
+    const sView = mkHost();
+    const smv = await sreg.mount({ kind: 'models.quota', paneId: 's-view', root: sView.root, signal: sac.signal });
+    await flush();
+    const uq = storeEnv.queries.filter((q) => q.table === 'usage_events');
+    assert.equal(uq.length, 1);
+    assert.equal(uq[0]?.limit, 2000);
+    assert.deepEqual(
+      (uq[0]?.orderBy as Array<Record<string, unknown>>).map((o) => ({ ...o })),
+      [{ col: 'ts_ms', dir: 'desc' }],
+    );
+    assert.equal(sView.snap.usage.length, 1);
+    assert.equal(sView.snap.buckets[0]?.requestsWindow, 7);
+    assert.equal(sView.snap.buckets[0]?.userQuota429Count1h, 2);
+    assert.equal(sView.snap.models[0]?.requestsWindow, 7);
+    smv.unmount();
+    sac.abort();
+  });
+
+  it('coalesces concurrent transport GETs with ref-counted abort safety and bypasses stale in-flight on POST /api/models/refresh', async () => {
+    const reqs: Array<{ url: string; method: string; signal: AbortSignal | undefined; d: ReturnType<typeof mkDeferred<unknown>> }> = [];
+    const client = mkClient((url, init) => {
+      const d = mkDeferred<unknown>();
+      reqs.push({ url, method: init?.method ?? 'GET', signal: init?.signal ?? undefined, d });
+      init?.signal?.addEventListener('abort', () => d.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+      return d.promise;
+    });
+    const t = createHttpQuotaTransport({ client, offlineCache: null, getStoreId: () => 'default' });
+
+    // Pre-aborted caller issues 0 requests.
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(() => t.load('5m', pre.signal), { name: 'AbortError' });
+    assert.equal(reqs.length, 0);
+
+    // Concurrent callers share 1 summary (per window), 1 catalog, and 1 series GET.
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const ac24 = new AbortController();
+    const h1 = new AbortController();
+    const h2 = new AbortController();
+    const p1 = t.load('5m', ac1.signal);
+    const p2 = t.load('5m', ac2.signal);
+    const p24 = t.load('24h', ac24.signal);
+    const ph1 = t.loadBucketHistory!('slot:a', '5m', h1.signal);
+    const ph2 = t.loadBucketHistory!('slot:a', '5m', h2.signal);
+    assert.deepEqual(reqs.map((r) => r.url), [
+      '/api/quota/summary?window=5m',
+      '/api/models/catalog?include_unavailable=true',
+      '/api/quota/summary?window=24h',
+      '/api/usage/series?window=5m&bucket=slot%3Aa',
+    ]);
+
+    // Aborting one caller rejects only that caller and keeps sibling + upstream alive.
+    ac1.abort();
+    h1.abort();
+    await assert.rejects(() => p1, { name: 'AbortError' });
+    await assert.rejects(() => ph1, { name: 'AbortError' });
+    assert.equal(reqs.some((r) => r.signal?.aborted), false);
+
+    reqs[0]!.d.resolve({ default_model: 'm1', quota_profiles: [mkPool('a:1', 'V1-5m')] });
+    reqs[1]!.d.resolve({ default_model: 'm1', models: [{ id: 'm1' }] });
+    reqs[2]!.d.resolve({ default_model: 'm1', quota_profiles: [mkPool('a:1', 'V1-24h')] });
+    reqs[3]!.d.resolve({ quota_snapshots: [{ ts_ms: NOW }], quota_profiles: [] });
+    const [r2, r24, rh2] = await Promise.all([p2, p24, ph2]);
+    assert.equal(r2.profiles?.[0]?.['display_name'], 'V1-5m');
+    assert.equal(r24.profiles?.[0]?.['display_name'], 'V1-24h');
+    assert.equal(rh2.snapshots.length, 1);
+
+    // Aborting ALL callers aborts the underlying request.
+    reqs.length = 0;
+    const x1 = new AbortController();
+    const x2 = new AbortController();
+    const px1 = t.loadBucketHistory!('slot:b', '5m', x1.signal);
+    const px2 = t.loadBucketHistory!('slot:b', '5m', x2.signal);
+    x1.abort();
+    assert.equal(reqs[0]!.signal?.aborted, false);
+    x2.abort();
+    assert.equal(reqs[0]!.signal?.aborted, true);
+    await assert.rejects(() => px1, { name: 'AbortError' });
+    await assert.rejects(() => px2, { name: 'AbortError' });
+
+    // POST /api/models/refresh detaches stale in-flight GETs so next load gets fresh v2.
+    reqs.length = 0;
+    const staleP = t.load('5m', new AbortController().signal);
+    const refP = t.refresh(new AbortController().signal);
+    assert.equal(reqs[2]?.method, 'POST');
+    assert.equal(reqs[2]?.url, '/api/models/refresh');
+    reqs[2]!.d.resolve({ ok: true });
+    await refP;
+    const freshP = t.load('5m', new AbortController().signal);
+    assert.equal(reqs.length, 5, 'post-refresh load must bypass pre-refresh in-flight summary & catalog');
+    reqs[0]!.d.resolve({ quota_profiles: [mkPool('a:1', 'Stale')] });
+    reqs[1]!.d.resolve({ models: [{ id: 'm-stale' }] });
+    reqs[3]!.d.resolve({ quota_profiles: [mkPool('a:1', 'Fresh')] });
+    reqs[4]!.d.resolve({ models: [{ id: 'm-fresh' }] });
+    assert.equal((await staleP).profiles?.[0]?.['display_name'], 'Stale');
+    assert.equal((await freshP).profiles?.[0]?.['display_name'], 'Fresh');
+  });
+
+  it('dedups pill+page across registries, reuses catalog on window switch, debounces SSE bursts & reconnects, and bypasses L1 on refresh', async () => {
+    const idxMod = await import('../dist/index.js');
+    const { createDispatcher } = await import('../../../../ui/core/dist/dispatch.js');
+    let version = 1;
+    let delayMs = 40;
+    const calls: string[] = [];
+    const active = new Map<string, number>();
+    let maxPerUrl = 0;
+    const client = mkClient(async (url, init) => {
+      const method = init?.method ?? 'GET';
+      calls.push(`${method} ${url}`);
+      if (method === 'POST') {
+        version += 1;
+        return { ok: true };
+      }
+      const n = (active.get(url) ?? 0) + 1;
+      active.set(url, n);
+      maxPerUrl = Math.max(maxPerUrl, n);
+      try {
+        await new Promise<void>((res, rej) => {
+          const tm = setTimeout(res, delayMs);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(tm);
+            rej(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+        const v = version;
+        if (url.startsWith('/api/quota/summary')) {
+          return { ok: true, default_model: `m-${v}`, quota_profiles: [mkPool('slot:a', `Pool v${v}`)] };
+        }
+        if (url.startsWith('/api/models/catalog')) {
+          return { default_model: `m-${v}`, models: [{ id: `m-${v}`, provider: 'alpha', bucket_keys: ['slot:a'], available: true }] };
+        }
+        return { quota_snapshots: [{ bucket_key: 'slot:a', ts_ms: NOW - 1_000, remaining_fraction: 0.7 }], quota_profiles: [] };
+      } finally {
+        active.set(url, Math.max(0, (active.get(url) ?? 1) - 1));
+      }
+    });
+
+    const env = mkState();
+    const qVer = signal(0);
+    const cVer = signal(0);
+    const ac = new AbortController();
+    const disp = createDispatcher();
+    const reg1 = createWidgetRegistry({ state: env.state as never, theme: mkTheme(), dispatcher: disp, allowFirstParty: true });
+    const reg2 = createWidgetRegistry({ state: env.state as never, theme: mkTheme(), dispatcher: disp, allowFirstParty: true });
+    const sharedOpts = {
+      now: () => NOW, tickMs: 0, notify: false, signal: ac.signal, client,
+      offlineCache: null, quotaVersion: qVer, catalogVersion: cVer, getStoreId: () => 'default',
+      reactiveMinIntervalMs: 150,
+    };
+    registerModelsWidgets(reg1, sharedOpts);
+    registerModelsWidgets(reg2, sharedOpts);
+    const disposeWb = idxMod.registerWorkbenchPlugin({
+      client,
+      state: { sync: env.sync },
+      navigateView: () => {},
+      registerPlugin: (c: { commands: readonly Parameters<typeof disp.registerCommand>[1][] }) => {
+        for (const cmd of c.commands) disp.registerCommand(null, cmd, ac.signal);
+        return () => {};
+      },
+    });
+
+    const pillH = mkHost();
+    const viewH = mkHost();
+    const view2H = mkHost();
+    const mp = await reg1.mount({ kind: 'models.quota_pill', paneId: 'pill', root: pillH.root, signal: ac.signal });
+    const mv = await reg1.mount({ kind: 'models.quota', paneId: 'view', root: viewH.root, signal: ac.signal });
+    const mv2 = await reg2.mount({ kind: 'models.quota', paneId: 'view2', root: view2H.root, signal: ac.signal });
+    assert.deepEqual(calls, [
+      'GET /api/quota/summary?window=5m',
+      'GET /api/models/catalog?include_unavailable=true',
+    ]);
+    await sleep(70);
+    assert.equal(viewH.snap.buckets[0]?.displayName, 'Pool v1');
+    assert.equal(view2H.snap.buckets[0]?.displayName, 'Pool v1');
+    mv2.unmount();
+
+    // Unmount + remount page while pill remains mounted: 0 extra GETs, frame-0 snapshot.
+    calls.length = 0;
+    mv.unmount();
+    const revisitH = mkHost();
+    const mvR = await reg1.mount({ kind: 'models.quota', paneId: 'view-r', root: revisitH.root, signal: ac.signal });
+    assert.deepEqual(revisitH.snapAtConnect, { loading: false, buckets: 1, models: 1 });
+    assert.deepEqual(calls, []);
+
+    // Second registry mounting within fresh L1 window shares cached summary+catalog with 0 extra GETs.
+    const view3H = mkHost();
+    const mv3 = await reg2.mount({ kind: 'models.quota', paneId: 'view3', root: view3H.root, signal: ac.signal });
+    assert.deepEqual(view3H.snapAtConnect, { loading: false, buckets: 1, models: 1 });
+    assert.deepEqual(calls, []);
+    mv3.unmount();
+
+    // Burst of 8 quotaVersion + 4 catalogVersion bumps coalesces into 1 summary + 1 catalog.
+    calls.length = 0;
+    version = 2;
+    for (let i = 0; i < 8; i++) {
+      qVer.value += 1;
+      if (i % 2 === 0) cVer.value += 1;
+      await sleep(15);
+    }
+    await sleep(260);
+    assert.deepEqual(calls, [
+      'GET /api/quota/summary?window=5m',
+      'GET /api/models/catalog?include_unavailable=true',
+    ]);
+    assert.equal(revisitH.snap.buckets[0]?.displayName, 'Pool v2');
+
+    // Targeted single-signal bumps skip the untouched endpoint.
+    calls.length = 0;
+    qVer.value += 1;
+    await sleep(240);
+    assert.deepEqual(calls, ['GET /api/quota/summary?window=5m']);
+    calls.length = 0;
+    cVer.value += 1;
+    await sleep(240);
+    assert.deepEqual(calls, ['GET /api/models/catalog?include_unavailable=true']);
+
+    // Reconnect + resync version bumps with both pill and page mounted -> 1 summary + 1 catalog.
+    calls.length = 0;
+    env.sync.value = { ...env.sync.peek(), phase: 'reconnecting' };
+    await sleep(10);
+    env.sync.value = { ...env.sync.peek(), phase: 'live' };
+    qVer.value += 1;
+    cVer.value += 1;
+    await sleep(260);
+    assert.deepEqual(calls, [
+      'GET /api/quota/summary?window=5m',
+      'GET /api/models/catalog?include_unavailable=true',
+    ]);
+
+    // Duplicate concurrent /api/usage/series requests (setParams + imp-quota-inspect) coalesce to 1.
+    calls.length = 0;
+    mvR.setParams({ view: 'quota', focus: 'slot:a' });
+    revisitH.emit('imp-quota-inspect', { bucketKey: 'slot:a', window: '5m' });
+    revisitH.emit('imp-quota-inspect', { bucketKey: 'slot:a', window: '5m' });
+    await sleep(80);
+    assert.deepEqual(calls, ['GET /api/usage/series?window=5m&bucket=slot%3Aa']);
+
+    // Explicit refresh (POST /api/models/refresh) bypasses fresh L1 cache and cancels pending debounce.
+    calls.length = 0;
+    qVer.value += 1;
+    revisitH.emit('imp-quota-refresh');
+    await sleep(260);
+    assert.deepEqual(calls, [
+      'POST /api/models/refresh',
+      'GET /api/quota/summary?window=5m',
+      'GET /api/models/catalog?include_unavailable=true',
+    ]);
+    assert.equal(revisitH.snap.buckets[0]?.displayName, 'Pool v3');
+    assert.equal(maxPerUrl, 1, `expected max 1 concurrent GET per URL, got ${maxPerUrl}`);
+
+    mvR.unmount();
+    mp.unmount();
+    disposeWb();
+    ac.abort();
+
+    // Window switch while catalog is still in flight reuses the single catalog GET without aborting it.
+    calls.length = 0;
+    delayMs = 60;
+    const wac = new AbortController();
+    const wEnv = mkState();
+    const wReg = createWidgetRegistry({ state: wEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(wReg, { now: () => NOW, tickMs: 0, signal: wac.signal, client, offlineCache: null });
+    const wp = await wReg.mount({ kind: 'models.quota_pill', paneId: 'wp', root: mkHost().root, signal: wac.signal });
+    await sleep(10);
+    const wvH = mkHost();
+    const wv = await wReg.mount({ kind: 'models.quota', paneId: 'wv', root: wvH.root, params: { view: 'quota', window: '24h' }, signal: wac.signal });
+    await sleep(100);
+    assert.deepEqual(calls, [
+      'GET /api/quota/summary?window=5m',
+      'GET /api/models/catalog?include_unavailable=true',
+      'GET /api/quota/summary?window=24h',
+    ]);
+    assert.equal(wvH.snap.models.length, 1);
+    wv.unmount();
+    wp.unmount();
+    wac.abort();
+  });
+
+  it('hydrates synchronously on frame 0 via peekPage SWR, falls back to parallel getPage on cold L1 miss, and rejects mismatched/dropped caches', async () => {
+    const part = { instanceId: 'inst_swr', principalHash: 'a'.repeat(32), storeId: 'default' };
+    const fc = mkFakeCache(part, { getDelayMs: 20 });
+    const seed = {
+      store_id: 'default',
+      instance_id: 'inst_swr',
+      principal_hash: 'a'.repeat(32),
+      viewer: 'alice',
+      window: '5m',
+      default_model: 'm-cached',
+      quota_profiles: [mkPool('slot:c', 'Cached Pool')],
+      models: [{ id: 'm-cached', provider: 'alpha', bucket_keys: ['slot:c'], available: true }],
+    };
+    fc.l1.set('snap:quota_summary', { payload: seed });
+    fc.idb.set('snap:quota_summary', { payload: seed });
+
+    const netGate = mkDeferred<void>();
+    let warming = true;
+    const calls: string[] = [];
+    const client = mkClient(async (url) => {
+      calls.push(url);
+      await netGate.promise;
+      if (url.startsWith('/api/quota/summary')) {
+        return { ok: true, default_model: 'm-live', quota_profiles: [mkPool('slot:c', 'Live Pool')] };
+      }
+      return { warming, default_model: 'm-live', models: [{ id: 'm-live', provider: 'alpha', bucket_keys: ['slot:c'], available: true }] };
+    }, 'inst_swr');
+
+    const env = mkState();
+    const ac = new AbortController();
+    const reg = createWidgetRegistry({ state: env.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(reg, {
+      now: () => NOW, tickMs: 0, signal: ac.signal, client,
+      offlineCache: fc.cache, getStoreId: () => 'default', getViewerUserName: () => 'alice',
+    });
+    const vh = mkHost();
+    const mv = await reg.mount({ kind: 'models.quota', paneId: 'swr-v', root: vh.root, signal: ac.signal });
+    assert.deepEqual(vh.snapAtConnect, { loading: false, buckets: 1, models: 1 });
+    assert.equal(vh.writes.includes('loading:true'), false, `unexpected loading flash: ${vh.writes.join(',')}`);
+    assert.equal(vh.snap.buckets[0]?.displayName, 'Cached Pool');
+    assert.equal(fc.counts.get, 0, 'warm peekPage hit must skip async getPage');
+    assert.equal(calls.length, 2, 'SWR revalidation starts immediately');
+
+    // Warming response updates view but is NOT persisted to offline cache.
+    netGate.resolve();
+    await flush();
+    assert.equal(vh.snap.buckets[0]?.displayName, 'Live Pool');
+    assert.equal(fc.counts.put, 0, 'warming catalog must not be persisted');
+    mv.unmount();
+    ac.abort();
+
+    // Cold L1 miss: network starts in parallel with getPage, getPage hydrates first, then non-warming network writes putPage.
+    fc.l1.clear();
+    warming = false;
+    calls.length = 0;
+    const coldGate = mkDeferred<void>();
+    const coldClient = mkClient(async (url) => {
+      calls.push(url);
+      await coldGate.promise;
+      if (url.startsWith('/api/quota/summary')) {
+        return { ok: true, default_model: 'm-fresh', quota_profiles: [mkPool('slot:c', 'Fresh Pool')] };
+      }
+      return { default_model: 'm-fresh', models: [{ id: 'm-fresh', provider: 'alpha', bucket_keys: ['slot:c'], available: true }] };
+    }, 'inst_swr');
+    const cac = new AbortController();
+    const cReg = createWidgetRegistry({ state: mkState().state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(cReg, {
+      now: () => NOW, tickMs: 0, signal: cac.signal, client: coldClient,
+      offlineCache: fc.cache, getStoreId: () => 'default', getViewerUserName: () => 'alice',
+    });
+    const cvh = mkHost();
+    const cmv = await cReg.mount({ kind: 'models.quota', paneId: 'cold-v', root: cvh.root, signal: cac.signal });
+    assert.equal(cvh.loading, true);
+    assert.equal(calls.length, 2, 'network must not wait behind cold async getPage');
+    await sleep(35);
+    assert.equal(cvh.loading, false);
+    assert.equal(cvh.snap.buckets[0]?.displayName, 'Cached Pool');
+    coldGate.resolve();
+    await flush();
+    assert.equal(cvh.snap.buckets[0]?.displayName, 'Fresh Pool');
+    assert.equal(fc.counts.put, 1);
+
+    // Dropping the entry from host L1 prevents resurrection when a sibling mounts.
+    fc.l1.clear();
+    fc.idb.clear();
+    const sibH = mkHost();
+    const sib = await cReg.mount({ kind: 'models.quota_pill', paneId: 'sib-p', root: sibH.root, signal: cac.signal });
+    assert.equal(sibH.snapAtConnect?.buckets, 0, 'dropped host L1 entry must not be resurrected');
+    sib.unmount();
+    cmv.unmount();
+    cac.abort();
+
+    // Mismatched viewer envelope and mismatched partition are rejected fail-closed.
+    fc.l1.set('snap:quota_summary', { payload: seed });
+    fc.idb.set('snap:quota_summary', { payload: seed });
+    const badAc = new AbortController();
+    const badGate = mkDeferred<void>();
+    const badClient = mkClient(async () => { await badGate.promise; return {}; }, 'inst_other');
+    const badReg = createWidgetRegistry({ state: mkState().state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(badReg, {
+      now: () => NOW, tickMs: 0, signal: badAc.signal, client: badClient,
+      offlineCache: fc.cache, getStoreId: () => 'default', getViewerUserName: () => 'alice',
+    });
+    const badH = mkHost();
+    const badM = await badReg.mount({ kind: 'models.quota', paneId: 'bad-v', root: badH.root, signal: badAc.signal });
+    await sleep(30);
+    assert.equal(badH.snap.buckets.length, 0, 'cross-instance cache partition must be ignored');
+    badM.unmount();
+
+    const viewerReg = createWidgetRegistry({ state: mkState().state as never, theme: mkTheme(), allowFirstParty: true });
+    const viewerClient = mkClient(async () => { await badGate.promise; return {}; }, 'inst_swr');
+    registerModelsWidgets(viewerReg, {
+      now: () => NOW, tickMs: 0, signal: badAc.signal, client: viewerClient,
+      offlineCache: fc.cache, getStoreId: () => 'default', getViewerUserName: () => 'bob',
+    });
+    const bobH = mkHost();
+    const bobM = await viewerReg.mount({ kind: 'models.quota', paneId: 'bob-v', root: bobH.root, signal: badAc.signal });
+    await sleep(30);
+    assert.equal(bobH.snap.buckets.length, 0, 'cross-viewer cached envelope must be ignored');
+    bobM.unmount();
+    badAc.abort();
+
+    // Offline legacy envelope via Symbol.for('imp.offlineCache.v1') with empty client.instanceId hydrates frame 0 with 0 GETs.
+    const legFc = mkFakeCache({ instanceId: 'inst_leg', principalHash: 'd'.repeat(32), storeId: 'default' });
+    legFc.l1.set('snap:quota_summary', {
+      payload: { store_id: 'default', window: '24h', quota_profiles: [mkPool('leg:1', 'Legacy')], models: [{ id: 'm1', provider: 'alpha' }] },
+    });
+    const g = globalThis as Record<symbol, unknown>;
+    const prevG = g[CACHE_SYM];
+    g[CACHE_SYM] = legFc.cache;
+    try {
+      let offCalls = 0;
+      const offClient = mkClient(async () => { offCalls += 1; throw new Error('offline'); }, '');
+      const offEnv = mkState({ phase: 'offline' });
+      const oac = new AbortController();
+      const oReg = createWidgetRegistry({ state: offEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+      registerModelsWidgets(oReg, {
+        now: () => NOW, tickMs: 0, signal: oac.signal, client: offClient,
+        isOffline: () => true, getStoreId: () => 'default',
+      });
+      const oh = mkHost();
+      const om = await oReg.mount({ kind: 'models.quota', paneId: 'off-v', root: oh.root, signal: oac.signal });
+      assert.deepEqual(oh.snapAtConnect, { loading: false, buckets: 1, models: 1 });
+      assert.equal(offCalls, 0);
+      om.unmount();
+      oac.abort();
+    } finally {
+      if (prevG === undefined) delete g[CACHE_SYM]; else g[CACHE_SYM] = prevG;
+    }
+  });
+
+  it('isolates (instanceId, principalHash, storeId) and wipes synchronously on store switch, 401, authRequired/paused_auth, purgeInstance & unmount', async () => {
+    const { purgeInstance } = await import('../../../../ui/core/dist/idb.js');
+    const authErr = () => Object.assign(new Error('Unauthorized'), { name: 'AuthRequiredError', status: 401, code: 'auth_required' });
+
+    // 1. Store switch aborts prior in-flight GET, wipes synchronously, and rejects late resolution bleed.
+    let curStore = 'store-a';
+    const pending: Array<{ url: string; sig: AbortSignal | undefined; d: ReturnType<typeof mkDeferred<unknown>> }> = [];
+    const sClient = mkClient((url, init) => {
+      const d = mkDeferred<unknown>();
+      pending.push({ url, sig: init?.signal ?? undefined, d });
+      return d.promise;
+    }, 'inst_st');
+    const sEnv = mkState({ storeId: 'store-a' });
+    const sac = new AbortController();
+    const sReg = createWidgetRegistry({ state: sEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(sReg, {
+      now: () => NOW, tickMs: 0, signal: sac.signal, client: sClient,
+      offlineCache: null, getStoreId: () => curStore,
+    });
+    const sh = mkHost();
+    const sm = await sReg.mount({ kind: 'models.quota', paneId: 'st-v', root: sh.root, signal: sac.signal });
+    pending[0]!.d.resolve({ quota_profiles: [mkPool('a:1', 'Store A Pool')] });
+    pending[1]!.d.resolve({ models: [{ id: 'a:m1', provider: 'alpha' }] });
+    await flush();
+    assert.equal(sh.snap.buckets[0]?.displayName, 'Store A Pool');
+
+    // Start an in-flight store-a request, then switch to store-b.
+    sh.emit('imp-quota-window-change', { window: '1h' });
+    const storeAReq = pending.at(-1)!;
+    assert.match(storeAReq.url, /store_id=store-a/);
+    curStore = 'store-b';
+    sEnv.sync.value = { ...sEnv.sync.peek(), storeId: 'store-b' };
+    assert.equal(sh.snap.buckets.length, 0, 'store switch must wipe prior store snapshot synchronously');
+    assert.equal(storeAReq.sig?.aborted, true, 'store switch must abort prior store in-flight GET');
+    // Late resolution of store-a cannot bleed into store-b.
+    storeAReq.d.resolve({ quota_profiles: [mkPool('a:late', 'Leaked A')] });
+    await flush();
+    assert.equal(sh.snap.buckets.length, 0);
+    const bSum = pending.find((p) => p.url.includes('quota/summary') && p.url.includes('store_id=store-b'))!;
+    const bCat = pending.find((p) => p.url.includes('models/catalog') && p.url.includes('store_id=store-b'))!;
+    bSum.d.resolve({ quota_profiles: [mkPool('b:1', 'Store B Pool')] });
+    bCat.d.resolve({ models: [{ id: 'b:m1', provider: 'beta' }] });
+    await flush();
+    assert.equal(sh.snap.buckets[0]?.displayName, 'Store B Pool');
+
+    // Unmount wipes in-memory L1 so remount (with no offlineCache) starts empty and re-fetches.
+    const beforeRemount = pending.length;
+    sm.unmount();
+    const sh2 = mkHost();
+    const sm2 = await sReg.mount({ kind: 'models.quota', paneId: 'st-v2', root: sh2.root, signal: sac.signal });
+    assert.deepEqual(sh2.snapAtConnect, { loading: true, buckets: 0, models: 0 });
+    assert.equal(pending.length, beforeRemount + 2);
+    sm2.unmount();
+    sac.abort();
+
+    // 2. Principal isolation + HTTP 401 wipes only alice (and preserves AuthRequiredError on transport.load).
+    let failAlice = false;
+    let nextLabel = 'alice';
+    const pCalls: string[] = [];
+    const pClient = mkClient(async (url) => {
+      const who = nextLabel;
+      pCalls.push(`${who}:${url}`);
+      if (failAlice && who === 'alice' && url.startsWith('/api/quota/summary')) throw authErr();
+      await sleep(10);
+      if (url.startsWith('/api/quota/summary')) return { quota_profiles: [mkPool(`${who}:p`, `${who} Pool`)] };
+      return { models: [{ id: `${who}:m`, provider: who }] };
+    }, 'inst_p');
+    const aliceCache = mkFakeCache({ instanceId: 'inst_p', principalHash: 'a'.repeat(32), storeId: 'default' });
+    const bobCache = mkFakeCache({ instanceId: 'inst_p', principalHash: 'b'.repeat(32), storeId: 'default' });
+    const pac = new AbortController();
+    const aEnv = mkState();
+    const bEnv = mkState();
+    const aReg = createWidgetRegistry({ state: aEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    const bReg = createWidgetRegistry({ state: bEnv.state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(aReg, { now: () => NOW, tickMs: 0, signal: pac.signal, client: pClient, offlineCache: aliceCache.cache });
+    registerModelsWidgets(bReg, { now: () => NOW, tickMs: 0, signal: pac.signal, client: pClient, offlineCache: bobCache.cache });
+    const ah = mkHost();
+    const bh = mkHost();
+    nextLabel = 'alice';
+    const am = await aReg.mount({ kind: 'models.quota', paneId: 'a', root: ah.root, signal: pac.signal });
+    nextLabel = 'bob';
+    const bm = await bReg.mount({ kind: 'models.quota', paneId: 'b', root: bh.root, signal: pac.signal });
+    assert.equal(pCalls.length, 4, 'distinct principalHash scopes must never coalesce GETs');
+    await sleep(30);
+    assert.equal(ah.snap.buckets[0]?.displayName, 'alice Pool');
+    assert.equal(bh.snap.buckets[0]?.displayName, 'bob Pool');
+
+    failAlice = true;
+    nextLabel = 'alice';
+    const aTransport = createHttpQuotaTransport({ client: pClient, offlineCache: aliceCache.cache });
+    await assert.rejects(() => aTransport.load('5m', new AbortController().signal), { name: 'AuthRequiredError' });
+    assert.equal(ah.snap.buckets.length, 0, '401 wipes alice snapshot');
+    assert.match(String(ah.el['error']), /Authentication required/);
+    assert.equal(aliceCache.counts.authWipe, 1);
+    assert.equal(aliceCache.l1.size, 0);
+    assert.equal(bh.snap.buckets[0]?.displayName, 'bob Pool', 'alice 401 must not wipe bob');
+    assert.equal(bobCache.counts.authWipe, 0);
+
+    // 3. paused_auth / authRequired synchronously wipes bob.
+    bEnv.sync.value = { ...bEnv.sync.peek(), phase: 'paused_auth' };
+    assert.equal(bh.snap.buckets.length, 0);
+    assert.match(String(bh.el['error']), /Authentication required/);
+    assert.equal(bobCache.counts.authWipe, 1);
+    am.unmount();
+    bm.unmount();
+    pac.abort();
+
+    // 4. purgeInstance('inst_a') synchronously wipes inst_a while leaving inst_b intact.
+    const iClient = mkClient(async (url) => (
+      url.startsWith('/api/quota/summary')
+        ? { quota_profiles: [mkPool('x:1', 'Inst Pool')] }
+        : { models: [{ id: 'x:m', provider: 'x' }] }
+    ), '');
+    const iac = new AbortController();
+    const iaReg = createWidgetRegistry({ state: mkState().state as never, theme: mkTheme(), allowFirstParty: true });
+    const ibReg = createWidgetRegistry({ state: mkState().state as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(iaReg, { now: () => NOW, tickMs: 0, signal: iac.signal, client: iClient, offlineCache: null, getInstanceId: () => 'inst_a' });
+    registerModelsWidgets(ibReg, { now: () => NOW, tickMs: 0, signal: iac.signal, client: iClient, offlineCache: null, getInstanceId: () => 'inst_b' });
+    const iah = mkHost();
+    const ibh = mkHost();
+    const iam = await iaReg.mount({ kind: 'models.quota', paneId: 'ia', root: iah.root, signal: iac.signal });
+    const ibm = await ibReg.mount({ kind: 'models.quota', paneId: 'ib', root: ibh.root, signal: iac.signal });
+    await flush();
+    assert.equal(iah.snap.buckets.length, 1);
+    assert.equal(ibh.snap.buckets.length, 1);
+    const purgeP = purgeInstance('inst_a', { indexedDB: null, clearLocal: false, clearSession: false });
+    assert.equal(iah.snap.buckets.length, 0, 'purgeInstance must wipe inst_a synchronously');
+    assert.equal(ibh.snap.buckets.length, 1, 'purgeInstance must leave inst_b intact');
+    await purgeP;
+    iam.unmount();
+    ibm.unmount();
+    iac.abort();
+  });
+
+  it('task-365: applies default model at 0ms with single-flight dedup, 409/500/E_TAINT_BLOCKED rollback (preserving newer SSE), offline gate & 401/abort cleanup', async () => {
+    const idxMod = await import('../dist/index.js');
+    const { createDispatcher } = await import('../../../../ui/core/dist/dispatch.js');
+    const { MODELS_QUOTA_CAPABILITIES } = idxMod;
+
+    // 1. Store-mode: 0ms overlay across pill+view, strips stale is_default, dedups double-tap,
+    //    preserves newer SSE config on 500 rollback, clamps readOnly on E_TAINT_BLOCKED, fails closed offline.
+    const cfgSig = signal<Record<string, unknown>>({ default: 'alpha:m1' });
+    const sEnv = mkState({
+      tables: {
+        quota_profiles: [mkPool('alpha:p1', 'Alpha Pool')],
+        models: [
+          { id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true, is_default: true },
+          { id: 'alpha:m2', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true },
+          { id: 'alpha:m3', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true },
+        ],
+      },
+    });
+    const stateWithCfg = { ...sEnv.state, row: (t: string) => (t === 'config' ? cfgSig : signal(undefined)) };
+    const setCalls: Array<{ id: string; prev: string | null; d: ReturnType<typeof mkDeferred<void>> }> = [];
+    const sac = new AbortController();
+    const sDisp = createDispatcher();
+    const sReg = createWidgetRegistry({ state: stateWithCfg as never, theme: mkTheme(), dispatcher: sDisp, allowFirstParty: true });
+    registerModelsWidgets(sReg, {
+      now: () => NOW,
+      tickMs: 0,
+      notify: false,
+      signal: sac.signal,
+      onSetDefaultModel: (id: string, prev: string | null) => {
+        const d = mkDeferred<void>();
+        setCalls.push({ id, prev, d });
+        return d.promise;
+      },
+    });
+    const sp = mkHost();
+    const sv = mkHost();
+    const msp = await sReg.mount({ kind: 'models.quota_pill', paneId: 't365-sp', root: sp.root, signal: sac.signal });
+    const msv = await sReg.mount({ kind: 'models.quota', paneId: 't365-sv', root: sv.root, signal: sac.signal });
+    assert.equal(sv.snap.defaultModel, 'alpha:m1');
+
+    sv.emit('imp-model-set-default', { modelId: 'alpha:m2', previousModelId: 'alpha:m1' });
+    sv.emit('imp-model-set-default', { modelId: 'alpha:m2', previousModelId: 'alpha:m1' });
+    assert.equal(setCalls.length, 1, 'double-tap on same target model dedups single-flight');
+    assert.equal(sv.snap.defaultModel, 'alpha:m2', 'view updates synchronously at 0ms');
+    assert.equal(sp.snap.defaultModel, 'alpha:m2', 'sibling pill updates synchronously at 0ms');
+    const defaultsAt0 = (sv.snap.models as Array<{ id: string; isDefault?: boolean }>).filter((m) => m.isDefault).map((m) => m.id);
+    assert.deepEqual(defaultsAt0, ['alpha:m2'], 'stale is_default flag must not stay active during overlay');
+
+    // Newer SSE config arrives while m2 is in flight; 500 rolls back to m3 (never stale m1).
+    cfgSig.value = { default: 'alpha:m3' };
+    assert.equal(sv.snap.defaultModel, 'alpha:m2', 'pending overlay holds until response');
+    setCalls[0]!.d.reject(Object.assign(new Error('boom 500'), { status: 500 }));
+    await flush();
+    assert.equal(sv.snap.defaultModel, 'alpha:m3', 'rollback preserves newer SSE default model');
+    assert.equal(sp.snap.defaultModel, 'alpha:m3');
+    assert.equal(sv.el['readOnly'], false);
+
+    // E_TAINT_BLOCKED rolls back and latches readOnly.
+    sv.emit('imp-model-set-default', { modelId: 'alpha:m2', previousModelId: 'alpha:m3' });
+    assert.equal(sv.snap.defaultModel, 'alpha:m2');
+    setCalls[1]!.d.reject(Object.assign(new Error('tainted'), { code: 'E_TAINT_BLOCKED' }));
+    await flush();
+    assert.equal(sv.snap.defaultModel, 'alpha:m3');
+    assert.equal(sv.el['readOnly'], true);
+
+    // Offline gate fails fast with E_OFFLINE_ONE_WAY without applying overlay.
+    sEnv.sync.value = { ...sEnv.sync.peek(), phase: 'offline' };
+    Object.assign(sv.root, { nodeType: 1, parentElement: null });
+    const offRes = await sDisp.dispatch('models.set_default', { model: 'alpha:m1' }, { target: sv.root, manifest: MODELS_QUOTA_CAPABILITIES });
+    assert.equal(offRes.ok, false);
+    if (!offRes.ok) assert.equal(offRes.code, 'E_OFFLINE_ONE_WAY');
+    assert.equal(setCalls.length, 2);
+    assert.equal(sv.snap.defaultModel, 'alpha:m3');
+    msv.unmount();
+    msp.unmount();
+    sac.abort();
+
+    // 2. HTTP-mode + registerWorkbenchPlugin models.set_default: 0ms overlay on direct command,
+    //    409 (both structured and lossy baseHash message) rolls back + hydrates settings + single re-sync,
+    //    ok holds overlay across slow reload without flicker, 401 wipes auth & clears overlay, abort drops overlay.
+    let serverDefault = 'alpha:m1';
+    let hydrateCalls = 0;
+    const httpGets: string[] = [];
+    let reloadGate: ReturnType<typeof mkDeferred<void>> | null = null;
+    const hClient = mkClient(async (url) => {
+      httpGets.push(url);
+      if (reloadGate) await reloadGate.promise;
+      if (url.startsWith('/api/quota/summary')) {
+        return { ok: true, default_model: serverDefault, quota_profiles: [mkPool('alpha:p1', 'HTTP Pool')] };
+      }
+      return {
+        default_model: serverDefault,
+        models: [
+          { id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true, is_default: serverDefault === 'alpha:m1' },
+          { id: 'alpha:m2', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true, is_default: serverDefault === 'alpha:m2' },
+          { id: 'alpha:m3', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true, is_default: serverDefault === 'alpha:m3' },
+        ],
+      };
+    }, 'inst_t365');
+    type PersistRes = { ok: boolean; error?: string; status?: number; code?: string; prevModified?: boolean; prevValue?: unknown };
+    const persistCalls: Array<{ value: unknown; reset: boolean; d: ReturnType<typeof mkDeferred<PersistRes>> }> = [];
+    const hEnv = mkState();
+    const hac = new AbortController();
+    const hDisp = createDispatcher();
+    const hReg = createWidgetRegistry({ state: hEnv.state as never, theme: mkTheme(), dispatcher: hDisp, allowFirstParty: true });
+    registerModelsWidgets(hReg, { now: () => NOW, tickMs: 0, notify: false, signal: hac.signal, client: hClient, offlineCache: null, getStoreId: () => 'default' });
+    const disposeWb = idxMod.registerWorkbenchPlugin({
+      client: hClient,
+      dispatcher: hDisp,
+      state: { sync: hEnv.sync },
+      offlineCache: null,
+      getStoreId: () => 'default',
+      navigateView: () => {},
+      hydrateSettings: async () => { hydrateCalls += 1; },
+      persistSetting: (_path: string, value: unknown, pOpts?: { reset?: boolean }) => {
+        const d = mkDeferred<PersistRes>();
+        persistCalls.push({ value, reset: pOpts?.reset === true, d });
+        return d.promise;
+      },
+      registerPlugin: (c: { commands: readonly Parameters<typeof hDisp.registerCommand>[1][] }) => {
+        for (const cmd of c.commands) hDisp.registerCommand(null, cmd, hac.signal);
+        return () => {};
+      },
+    });
+    const hv = mkHost();
+    const mhv = await hReg.mount({ kind: 'models.quota', paneId: 't365-hv', root: hv.root, signal: hac.signal });
+    await flush();
+    assert.equal(hv.snap.defaultModel, 'alpha:m1');
+
+    // Direct models.set_default -> 0ms overlay, then 200 holds overlay while post-200 reload is gated.
+    httpGets.length = 0;
+    const okP = hDisp.dispatch('models.set_default', { model: 'alpha:m2' }, { manifest: MODELS_QUOTA_CAPABILITIES });
+    assert.equal(hv.snap.defaultModel, 'alpha:m2', 'models.set_default applies overlay at 0ms');
+    reloadGate = mkDeferred<void>();
+    serverDefault = 'alpha:m2';
+    persistCalls[0]!.d.resolve({ ok: true, prevModified: true, prevValue: 'alpha:m1' });
+    const okRes = await okP;
+    assert.equal(okRes.ok, true);
+    assert.equal(hv.snap.defaultModel, 'alpha:m2', 'overlay stays pinned during post-200 reload');
+    reloadGate.resolve();
+    reloadGate = null;
+    await flush();
+    assert.equal(hv.snap.defaultModel, 'alpha:m2');
+    assert.equal(httpGets.length, 2);
+
+    // Widget-triggered 409 (lossy shell.ts baseHash error) -> rolls back, hydrates settings, single summary+catalog re-sync.
+    httpGets.length = 0;
+    hv.emit('imp-model-set-default', { modelId: 'alpha:m1', previousModelId: 'alpha:m2' });
+    assert.equal(hv.snap.defaultModel, 'alpha:m1');
+    serverDefault = 'alpha:m3';
+    persistCalls[1]!.d.resolve({ ok: false, error: 'config.toml changed on disk since baseHash was read; reload and retry' });
+    await flush();
+    assert.equal(hydrateCalls, 1, '409 must call hydrateSettings');
+    assert.equal(httpGets.length, 2, '409 re-sync must share one summary+catalog reload');
+    assert.equal(hv.snap.defaultModel, 'alpha:m3', '409 re-sync lands fresh server default');
+
+    // Abort mid-flight drops overlay immediately and ignores late response.
+    const cmdAc = new AbortController();
+    const abP = hDisp.dispatch('models.set_default', { model: 'alpha:m1' }, { manifest: MODELS_QUOTA_CAPABILITIES, signal: cmdAc.signal });
+    assert.equal(hv.snap.defaultModel, 'alpha:m1');
+    cmdAc.abort();
+    assert.equal(hv.snap.defaultModel, 'alpha:m3');
+    persistCalls[2]!.d.resolve({ ok: true, prevModified: true, prevValue: 'alpha:m3' });
+    const abRes = await abP;
+    assert.equal(abRes.ok, false);
+    assert.equal(hv.snap.defaultModel, 'alpha:m3');
+
+    // 401 wipes auth and clears overlay.
+    hv.emit('imp-model-set-default', { modelId: 'alpha:m2', previousModelId: 'alpha:m3' });
+    assert.equal(hv.snap.defaultModel, 'alpha:m2');
+    persistCalls[3]!.d.resolve({ ok: false, status: 401, code: 'auth_required', error: 'session expired' });
+    await flush();
+    assert.equal(hv.snap.defaultModel, null);
+    assert.equal(hv.snap.buckets.length, 0);
+    assert.match(String(hv.el['error']), /Authentication required/);
+
+    mhv.unmount();
+    disposeWb();
+    hac.abort();
   });
 });

@@ -9,9 +9,7 @@ use crate::hot_reload::{
 };
 use crate::multistore::{mount_configured_stores, MountedStore};
 use crate::services::{UiCachesHook, UiReadCache};
-use crate::sse::{
-    handle_get_agent_trajectory, handle_get_events, handle_widget_frame, spawn_trace_tailer,
-};
+use crate::sse::{handle_get_agent_trajectory, handle_get_events, spawn_trace_tailer};
 use crate::trace_rpc::TraceEntry;
 use crate::{
     api, api_skills, read_asset,
@@ -79,6 +77,7 @@ pub(crate) struct AppState {
     pub(crate) read_cache: Arc<UiReadCache>,
     pub(crate) settings_state: Arc<crate::api_settings::SettingsRuntimeState>,
     pub(crate) transcribe: Arc<impromptu_speech2text::Speech2TextService>,
+    pub(crate) agents: Arc<crate::agents_rpc::AgentsHostState>,
 }
 
 pub(crate) struct ApiErr(pub(crate) StatusCode, pub(crate) String);
@@ -505,6 +504,7 @@ fn spawn_update_poller(ctx: UpdatePollerCtx) {
 struct UiPluginHostHandle {
     host: Arc<impromptu_services::plugin_host::PluginHost>,
     bridge: Arc<crate::plugins::UiPluginBridge>,
+    agents: Arc<crate::agents_rpc::AgentsHostState>,
     task: JoinHandle<()>,
 }
 
@@ -599,6 +599,21 @@ fn spawn_ui_plugin_host(
         Some(bridge.clone()),
     ));
     host.attach_store(bridge.as_ref())?;
+    let setup_rt = match &cfg.plugin_setup {
+        Some(custom) => {
+            let mut rt = (*custom.0).clone();
+            if rt.inbox_store.is_none() {
+                rt.inbox_store = Some(Arc::new(act.store.clone()));
+            }
+            rt
+        }
+        None => impromptu_services::plugin_host::PluginHostSetup::system(
+            Arc::new(impromptu_services::secrets::SecretStore::default_host()),
+            Some(Arc::new(act.store.clone())),
+        ),
+    };
+    host.attach_setup(setup_rt);
+    let agents = crate::agents_rpc::AgentsHostState::attach(&host);
     let host_loop_task = host.spawn_loop(stop.clone());
     let mut active_rx = active.subscribe();
     let wake = host.wake_handle();
@@ -638,6 +653,7 @@ fn spawn_ui_plugin_host(
     Ok(UiPluginHostHandle {
         host,
         bridge,
+        agents,
         task: host_loop_task,
     })
 }
@@ -824,6 +840,7 @@ pub async fn start_server_with(
     let UiPluginHostHandle {
         host: plugin_host,
         bridge: plugin_bridge,
+        agents: agents_state,
         task: host_loop_task,
     } = spawn_ui_plugin_host(&active, &cfg, &frontend_gen, &fs_wake, &stop)?;
     let trace_ready = spawn_trace_and_usage_workers(
@@ -895,6 +912,7 @@ pub async fn start_server_with(
         restart_target: Arc::clone(&restart_target),
         plugin_host: Arc::clone(&plugin_host),
         plugin_bridge: Arc::clone(&plugin_bridge),
+        agents: agents_state,
         presence: Arc::new(crate::api_presence::PresenceRegistry::default()),
         frames: Arc::clone(&frames),
         ui_drive: Arc::clone(&ui_drive),
@@ -972,7 +990,7 @@ pub async fn start_server_with(
         }
     });
     let base_path = state.cfg.base_path.clone();
-    let inner = api::routes()
+    let inner = api::routes(&state)
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
         .route("/.well-known/impromptu", get(handle_hello))
@@ -994,7 +1012,6 @@ pub async fn start_server_with(
             "/api/agents/{id}/trajectory",
             get(handle_get_agent_trajectory),
         )
-        .route("/widget_frame", get(handle_widget_frame))
         .route("/guardrails", get(handle_guardrails_redirect))
         .route("/__gallery", get(crate::asset_pack::handle_dev_gallery))
         .route(
@@ -1104,23 +1121,35 @@ pub async fn start_server_with(
         .layer(middleware::from_fn_with_state(
             state,
             trusted_proxy_middleware,
-        ));
+        ))
+        .layer(middleware::from_fn(normalize_http2_authority_middleware));
     let sc = stop.clone();
     let task_stores = stores.clone();
     let task = tokio::spawn(async move {
         let _keep_upd_rx = update_status_rx;
         let shutdown_stores = task_stores.clone();
-        drop(
+        let drain_stop = sc.clone();
+        let listener = axum::serve::ListenerExt::tap_io(ln, |tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
+        let serve_fut = std::future::IntoFuture::into_future(
             axum::serve(
-                ln,
+                listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
                 sc.cancelled().await;
                 shutdown_stores.cancel_reconnects();
-            })
-            .await,
+            }),
         );
+        tokio::pin!(serve_fut);
+        tokio::select! {
+            res = &mut serve_fut => drop(res),
+            () = async {
+                drain_stop.cancelled().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } => {}
+        }
         task_stores.cancel_reconnects();
         let _ = host_loop_task.await;
         plugin_host.shutdown().await;
@@ -1349,9 +1378,1184 @@ async fn warm_read_caches(state: &AppState) {
     cache.mark_prewarmed(&act.store_path);
 }
 
+pub(crate) const PRIVATE_API_VARY: &str = "Accept-Encoding, Cookie, Authorization";
+pub(crate) const PRIVATE_API_CACHE_CONTROL: &str = "private, no-cache";
+
 pub(crate) fn compute_bundle_etag(body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("\"{}\"", hex::encode(&Sha256::digest(body)[..12]))
+}
+
+fn strip_weak_etag(tag: &str) -> Option<&str> {
+    let t = tag.trim();
+    let core = t.strip_prefix("W/").unwrap_or(t);
+    (core.len() >= 2 && core.starts_with('"') && core.ends_with('"')).then_some(core)
+}
+
+/// RFC 9110 §8.8.3.2 weak entity-tag comparison for `If-None-Match` (handles `W/"..."`, strong
+/// `"..."`, quoted comma-separated lists, and `*`).
+pub(crate) fn if_none_match_weak(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(want) = strip_weak_etag(etag) else {
+        return false;
+    };
+    for val in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut start = 0usize;
+        let bytes = raw.as_bytes();
+        for i in 0..=bytes.len() {
+            let at_end = i == bytes.len();
+            let b = if at_end { b',' } else { bytes[i] };
+            if !at_end && in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
+            if !at_end && b == b'"' {
+                in_quotes = true;
+                continue;
+            }
+            if b == b',' {
+                let part = raw[start..i].trim();
+                if part == "*" || strip_weak_etag(part) == Some(want) {
+                    return true;
+                }
+                start = i + 1;
+            }
+        }
+    }
+    false
+}
+
+/// Computes an opaque 16-hex per-request viewer/credential scope from verified `AuthContext`,
+/// raw `Authorization` / `Cookie` credentials, caller principal, taint, and proxy user headers so
+/// distinct sessions, bearer tokens, or principals never share a `304 Not Modified`.
+pub(crate) fn compute_viewer_etag_scope(
+    cfg: &crate::ServerConfig,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"imp-viewer-etag-v1\0");
+    let put = |h: &mut Sha256, tag: &[u8], val: &[u8]| {
+        h.update(tag);
+        h.update((val.len() as u32).to_le_bytes());
+        h.update(val);
+    };
+    match auth {
+        Some(crate::auth::AuthContext::Static { via }) => {
+            put(&mut h, b"as", format!("{via:?}").as_bytes());
+        }
+        Some(crate::auth::AuthContext::Device(d)) => {
+            put(&mut h, b"ad", d.device_id.as_bytes());
+            put(&mut h, b"ap", d.principal.as_bytes());
+            put(&mut h, b"av", format!("{:?}:{:?}", d.via, d.scopes).as_bytes());
+            put(&mut h, b"ah", d.session_hash.as_deref().unwrap_or("").as_bytes());
+            put(
+                &mut h,
+                b"ag",
+                format!("{}:{}", d.store_revocation_gen, d.device_revocation_gen).as_bytes(),
+            );
+        }
+        None => put(&mut h, b"an", b""),
+    }
+    for v in headers.get_all(header::AUTHORIZATION) {
+        put(&mut h, b"au", v.as_bytes());
+    }
+    for v in headers.get_all(header::COOKIE) {
+        put(&mut h, b"ck", v.as_bytes());
+    }
+    if let Ok(caller) = crate::auth::resolve_http_caller(headers) {
+        put(&mut h, b"cp", caller.principal.as_bytes());
+    }
+    let (human, from_hdr) = crate::resolve_request_human_user_with_source(cfg, headers);
+    put(&mut h, b"hu", human.as_bytes());
+    put(&mut h, b"hf", &[u8::from(from_hdr), u8::from(crate::auth::is_http_untrusted(headers))]);
+    for name in [
+        "x-impromptu-principal",
+        "x-forwarded-user",
+        "x-remote-user",
+        "remote-user",
+        "x-auth-request-user",
+        "x-auth-request-email",
+        "x-forwarded-email",
+        "x-impromptu-taint",
+        "x-impromptu-untrusted",
+    ] {
+        for v in headers.get_all(name) {
+            put(&mut h, name.as_bytes(), v.as_bytes());
+        }
+    }
+    hex::encode(&h.finalize()[..8])
+}
+
+fn sanitize_etag_token(raw: &str, max_len: usize) -> String {
+    let out: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_'))
+        .take(max_len)
+        .collect();
+    if out.is_empty() { "0".to_string() } else { out }
+}
+
+pub(crate) fn weak_content_etag(prefix: &str, viewer_scope: &str, extra: &[&str], body: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"imp-weak-etag-v1\0");
+    h.update(prefix.as_bytes());
+    h.update(b"\0");
+    h.update(viewer_scope.as_bytes());
+    for part in extra {
+        h.update(b"\0");
+        h.update((part.len() as u32).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(b"\0");
+    h.update((body.len() as u64).to_le_bytes());
+    h.update(body);
+    let digest = hex::encode(&h.finalize()[..8]);
+    let pfx = sanitize_etag_token(prefix, 20);
+    format!("W/\"{pfx}:{viewer_scope}:{digest}\"")
+}
+
+pub(crate) fn store_weak_etag(
+    store_id: &str,
+    meta: &impromptu_store::backend::StoreSyncMeta,
+    viewer_scope: &str,
+    body: &[u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"imp-store-etag-v2\0");
+    for s in [store_id, meta.store_uid.as_str(), viewer_scope] {
+        h.update((s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update(meta.schema_version.to_le_bytes());
+    h.update((body.len() as u64).to_le_bytes());
+    h.update(body);
+    let digest = hex::encode(&h.finalize()[..8]);
+    let uid = sanitize_etag_token(&meta.store_uid, 12);
+    format!("W/\"{uid}:s{}:{viewer_scope}:{digest}\"", meta.schema_version)
+}
+
+pub(crate) fn build_private_weak_etag_response(
+    method: &axum::http::Method,
+    req_headers: &HeaderMap,
+    weak_etag: String,
+    raw: axum::body::Bytes,
+    precomputed_gzip: Option<axum::body::Bytes>,
+) -> axum::response::Response {
+    debug_assert!(weak_etag.starts_with("W/\""));
+    let is_head = *method == axum::http::Method::HEAD;
+    let not_modified =
+        (*method == axum::http::Method::GET || is_head) && if_none_match_weak(req_headers, &weak_etag);
+    let want_gzip =
+        (*method == axum::http::Method::GET || is_head) && crate::asset_pack::accepts_gzip(req_headers);
+    let gz = if want_gzip && !not_modified {
+        precomputed_gzip.or_else(|| crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast()))
+    } else {
+        None
+    };
+    let use_gzip = gz.is_some();
+    let wire = gz.unwrap_or(raw);
+    let byte_len = wire.len();
+    let body = if not_modified || is_head {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(wire)
+    };
+    let mut resp = axum::response::Response::new(body);
+    *resp.status_mut() = if not_modified { StatusCode::NOT_MODIFIED } else { StatusCode::OK };
+    let h = resp.headers_mut();
+    if !not_modified {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(byte_len));
+        if use_gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+    }
+    h.insert(header::VARY, HeaderValue::from_static(PRIVATE_API_VARY));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(PRIVATE_API_CACHE_CONTROL));
+    if let Ok(v) = HeaderValue::from_str(&weak_etag) {
+        h.insert(header::ETAG, v);
+    }
+    resp
+}
+
+pub(crate) async fn run_conditional_json_for_store<T: serde::Serialize + Send + 'static>(
+    s: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    store_id: Option<&str>,
+    f: impl FnOnce(
+            &crate::ServerConfig,
+            &crate::multistore::MountedStore,
+        ) -> Result<(StatusCode, T), ApiErr>
+        + Send
+        + 'static,
+) -> Result<axum::response::Response, ApiErr> {
+    run_conditional_json_for_store_inner::<T, fn(&mut T)>(s, method, headers, auth, store_id, None, f)
+        .await
+}
+
+/// Like [`run_conditional_json_for_store`], but omits top-level wall-clock fields (e.g. `/api/feed`
+/// `head_ts`, which floors to `store.now_ms()`) from the weak-ETag digest while preserving every
+/// field verbatim in the `200` wire body. Unrelated Store commits advancing `head_seq` keep the
+/// ETag stable; any change to `(store_id, store_uid, viewer_scope, schema_version)` or remaining
+/// response content rotates the ETag immediately.
+pub(crate) async fn run_conditional_json_for_store_ignoring(
+    s: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    store_id: Option<&str>,
+    omit_etag_keys: &'static [&'static str],
+    f: impl FnOnce(
+            &crate::ServerConfig,
+            &crate::multistore::MountedStore,
+        ) -> Result<(StatusCode, serde_json::Value), ApiErr>
+        + Send
+        + 'static,
+) -> Result<axum::response::Response, ApiErr> {
+    if omit_etag_keys.is_empty() {
+        return run_conditional_json_for_store(s, method, headers, auth, store_id, f).await;
+    }
+    run_conditional_json_for_store_normalized(
+        s,
+        method,
+        headers,
+        auth,
+        store_id,
+        move |jv| {
+            if let Some(obj) = jv.as_object_mut() {
+                for k in omit_etag_keys {
+                    obj.remove(*k);
+                }
+            }
+        },
+        f,
+    )
+    .await
+}
+
+/// Like [`run_conditional_json_for_store`], applying `normalize_for_etag` in place to strip
+/// wall-clock-only fields (top-level or nested) before hashing the ETag digest, without altering
+/// the serialized `200` response body.
+pub(crate) async fn run_conditional_json_for_store_normalized(
+    s: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    store_id: Option<&str>,
+    normalize_for_etag: impl FnOnce(&mut serde_json::Value) + Send + 'static,
+    f: impl FnOnce(
+            &crate::ServerConfig,
+            &crate::multistore::MountedStore,
+        ) -> Result<(StatusCode, serde_json::Value), ApiErr>
+        + Send
+        + 'static,
+) -> Result<axum::response::Response, ApiErr> {
+    run_conditional_json_for_store_inner(
+        s,
+        method,
+        headers,
+        auth,
+        store_id,
+        Some(normalize_for_etag),
+        f,
+    )
+    .await
+}
+
+async fn run_conditional_json_for_store_inner<
+    T: serde::Serialize + Send + 'static,
+    N: FnOnce(&mut T) + Send + 'static,
+>(
+    s: &AppState,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    store_id: Option<&str>,
+    normalize_for_etag: Option<N>,
+    f: impl FnOnce(
+            &crate::ServerConfig,
+            &crate::multistore::MountedStore,
+        ) -> Result<(StatusCode, T), ApiErr>
+        + Send
+        + 'static,
+) -> Result<axum::response::Response, ApiErr> {
+    let target = crate::multistore::resolve_target_store(s, store_id)?;
+    let resolved_sid = target.store_id.clone();
+    let cfg = s.cfg.clone();
+    let viewer = compute_viewer_etag_scope(&s.cfg, headers, auth);
+    let (status, raw, etag) = blocking(move || {
+        let pre = target.store.sync_meta().ok();
+        let (st, mut val) = f(&cfg, &target)?;
+        let raw = axum::body::Bytes::from(
+            serde_json::to_vec(&val)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        );
+        let post = target.store.sync_meta().ok();
+        let uid_stable = matches!(
+            (&pre, &post),
+            (Some(p), Some(q)) if p.store_uid == q.store_uid
+        ) || (pre.is_none() && post.is_some())
+            || (pre.is_some() && post.is_none());
+        let meta = match (pre, post) {
+            (Some(p), Some(q)) if p.store_uid == q.store_uid => Some((target.store_id, q)),
+            (Some(p), _) => Some((target.store_id, p)),
+            (None, Some(q)) => Some((target.store_id, q)),
+            (None, None) => None,
+        };
+        let stripped = match normalize_for_etag {
+            Some(norm) if st == StatusCode::OK && uid_stable => {
+                norm(&mut val);
+                Some(
+                    serde_json::to_vec(&val)
+                        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+        let hash_bytes = stripped.as_deref().unwrap_or(&raw);
+        let etag = match meta {
+            Some((ref sid, ref m)) => store_weak_etag(sid, m, &viewer, hash_bytes),
+            None => weak_content_etag("store", &viewer, &[&resolved_sid], hash_bytes),
+        };
+        Ok::<_, ApiErr>((st, raw, etag))
+    })
+    .await?;
+    if status != StatusCode::OK {
+        return Ok((
+            status,
+            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"))],
+            raw,
+        )
+            .into_response());
+    }
+    Ok(build_private_weak_etag_response(method, headers, etag, raw, None))
+}
+
+/// Serializes an already-assembled `200 OK` JSON value for a mounted Store and serves it with a
+/// viewer-scoped [`store_weak_etag`] (`Cache-Control: private, no-cache`, `If-None-Match` -> `304`,
+/// `Vary: Accept-Encoding, Cookie, Authorization`, optional gzip).
+pub(crate) async fn build_store_json_etag_response<T: serde::Serialize>(
+    s: &AppState,
+    target: &crate::multistore::MountedStore,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth::AuthContext>,
+    val: &T,
+) -> Result<axum::response::Response, ApiErr> {
+    let raw = axum::body::Bytes::from(
+        serde_json::to_vec(val)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+    );
+    let viewer = compute_viewer_etag_scope(&s.cfg, headers, auth);
+    let store = target.store.clone();
+    let meta = blocking(move || Ok(store.sync_meta().ok())).await?;
+    let etag = match meta {
+        Some(ref m) => store_weak_etag(&target.store_id, m, &viewer, &raw),
+        None => weak_content_etag("store", &viewer, &[&target.store_id], &raw),
+    };
+    Ok(build_private_weak_etag_response(method, headers, etag, raw, None))
+}
+
+/// Shared revision-keyed & volatile-field-stripped HTTP ETag memoization (`M0.3`).
+pub(crate) mod etag_cache {
+    use super::*;
+    use crate::api_agents::AggregatedModelCatalog;
+    use crate::flywheel_index::EncodedPayload;
+    use crate::services::{
+        config_content_stamp, db_file_stamp, hash_plugin_registry_paths, path_lstat_stamp,
+        ConfigFileStamp, PathMetaStamp, SqliteFileStamp, UiReadCache,
+    };
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+    use axum::response::Response;
+    use impromptu_core::plugin::{ObjectDescriptor, TableAccessDecl, TableDecl};
+    use impromptu_services::plugin_bridge::{exec_store_table_rpc, PluginRecord, RowFormat};
+    use impromptu_store::rpc::METHOD_STORE_TABLE_QUERY;
+    use impromptu_store::{
+        Node, NodeQuery, SqlVal, Store, StoreRead, StoreReadResult, StoreRecord, TableQuery,
+        TableSpec,
+    };
+    use impromptu_turn::plugin::ExecPlugins;
+    use serde_json::{json, Map, Value};
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeSet, HashMap};
+    use std::hash::{Hash, Hasher};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(crate) const MAX_PLUGIN_MODEL_ROWS: usize = 1000;
+    const MAX_CATALOG_CACHE_ENTRIES: usize = 32;
+    const FALLBACK_MODEL_HOOK_TTL_MS: i64 = 5_000;
+    const MAX_STRIPPED_STORES: usize = 16;
+    pub(crate) const SERVER_NOW_MS_HEADER: &str = "x-imp-server-now-ms";
+
+    #[derive(Clone)]
+    pub(crate) struct StrippedPayloadSlot {
+        source_raw: Bytes,
+        store_uid: String,
+        schema_version: u64,
+        payload: EncodedPayload,
+        body_digest: String,
+        cached_at: Instant,
+    }
+
+    #[derive(Default)]
+    struct StrippedStoreSlots {
+        invalidated_epoch: u64,
+        slim: Option<StrippedPayloadSlot>,
+        full: Option<StrippedPayloadSlot>,
+    }
+
+    fn stripped_cache() -> &'static Mutex<HashMap<PathBuf, StrippedStoreSlots>> {
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, StrippedStoreSlots>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn invalidate_stripped_health(store_path: &Path) {
+        if let Ok(mut g) = stripped_cache().lock() {
+            if let Some(e) = g.get_mut(store_path) {
+                e.invalidated_epoch = e.invalidated_epoch.wrapping_add(1);
+                e.slim = None;
+                e.full = None;
+            }
+        }
+    }
+
+    pub(crate) fn lookup_stripped_health(
+        store_path: &Path, detail_full: bool, source: &EncodedPayload,
+    ) -> Option<StrippedPayloadSlot> {
+        let g = stripped_cache().lock().ok()?;
+        let e = g.get(store_path)?;
+        let slot = if detail_full { e.full.as_ref()? } else { e.slim.as_ref()? };
+        (std::ptr::eq(slot.source_raw.as_ptr(), source.raw.as_ptr())
+            && slot.source_raw.len() == source.raw.len())
+        .then(|| slot.clone())
+    }
+
+    pub(crate) fn strip_and_cache_health(
+        store_path: &Path, detail_full: bool, source: &EncodedPayload, store: &Store,
+    ) -> Result<StrippedPayloadSlot, String> {
+        let inv = stripped_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(store_path).map(|e| e.invalidated_epoch))
+            .unwrap_or(0);
+        let mut val: Value = serde_json::from_slice(&source.raw)
+            .map_err(|e| format!("decode health scorecard json: {e}"))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("now_ms");
+        }
+        let raw = Bytes::from(
+            serde_json::to_vec(&val).map_err(|e| format!("encode health scorecard json: {e}"))?,
+        );
+        let gzip = crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast());
+        let body_digest = hex::encode(&Sha256::digest(&raw)[..16]);
+        let (store_uid, schema_version) =
+            store.sync_meta().ok().map(|m| (m.store_uid, m.schema_version)).unwrap_or_default();
+        let slot = StrippedPayloadSlot {
+            source_raw: source.raw.clone(),
+            store_uid,
+            schema_version,
+            payload: EncodedPayload { raw, gzip },
+            body_digest,
+            cached_at: Instant::now(),
+        };
+        if let Ok(mut g) = stripped_cache().lock() {
+            if !g.contains_key(store_path) && g.len() >= MAX_STRIPPED_STORES {
+                let oldest = g
+                    .iter()
+                    .min_by_key(|(_, e)| {
+                        e.slim.as_ref().or(e.full.as_ref()).map(|s| s.cached_at)
+                    })
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    g.remove(&k);
+                }
+            }
+            let entry = g.entry(store_path.to_path_buf()).or_default();
+            if entry.invalidated_epoch == inv {
+                if detail_full { entry.full = Some(slot.clone()); } else { entry.slim = Some(slot.clone()); }
+            }
+        }
+        Ok(slot)
+    }
+
+    pub(crate) fn build_stripped_health_response(
+        cfg: &crate::ServerConfig, method: &Method, headers: &HeaderMap,
+        auth: Option<&crate::auth::AuthContext>, store_id: &str,
+        slot: StrippedPayloadSlot, now_ms: i64,
+    ) -> Response {
+        let viewer = compute_viewer_etag_scope(cfg, headers, auth);
+        let etag = weak_content_etag(
+            "fwh", &viewer, &[store_id, &slot.store_uid, &slot.body_digest],
+            &slot.schema_version.to_le_bytes(),
+        );
+        let mut resp = build_private_weak_etag_response(
+            method, headers, etag, slot.payload.raw, slot.payload.gzip,
+        );
+        resp.headers_mut().insert(
+            HeaderName::from_static(SERVER_NOW_MS_HEADER),
+            HeaderValue::from(now_ms),
+        );
+        resp
+    }
+
+    /// Reads a content + row-version/updated_at digest over the `plugins` registry table.
+    pub(crate) fn read_plugins_table_full_rev(store: &Store) -> Result<(bool, u64), String> {
+        let spec = TableSpec::from(&PluginRecord::SCHEMA);
+        let req = StoreRead::TableQuery {
+            table: PluginRecord::SCHEMA.name.to_string(),
+            query: TableQuery::new(),
+        };
+        let Some(res) = store.try_read_table_spec(&spec, req)? else {
+            return Ok((false, 0));
+        };
+        let StoreReadResult::TableRows(rows) = res else {
+            return Err("unexpected read result for table 'plugins'".into());
+        };
+        let base = crate::plugins::hash_plugin_table_rows(&rows);
+        let mut versions: Vec<(&str, u64, i64)> = rows
+            .iter()
+            .map(|r| {
+                let name = match r.columns.get("name") {
+                    Some(SqlVal::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                (name, r.version.unwrap_or(0), r.updated_at.unwrap_or(0))
+            })
+            .collect();
+        versions.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut h);
+        versions.hash(&mut h);
+        Ok((true, h.finish()))
+    }
+
+    fn read_models_table_rev(store: &Store) -> Result<(bool, u64), String> {
+        let spec = TableSpec::from(&impromptu_models::Model::SCHEMA);
+        let req = StoreRead::TableQuery {
+            table: impromptu_models::Model::SCHEMA.name.to_string(),
+            query: TableQuery::new(),
+        };
+        let Some(res) = store.try_read_table_spec(&spec, req)? else { return Ok((false, 0)) };
+        let StoreReadResult::TableRows(mut rows) = res else {
+            return Err("unexpected read result for table 'models'".into());
+        };
+        rows.sort_by(|a, b| {
+            let sa = match a.columns.get("id") { Some(SqlVal::Text(s)) => s.as_str(), _ => "" };
+            let sb = match b.columns.get("id") { Some(SqlVal::Text(s)) => s.as_str(), _ => "" };
+            sa.cmp(sb)
+        });
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        rows.len().hash(&mut h);
+        for r in &rows {
+            (r.version, r.updated_at, r.columns.len()).hash(&mut h);
+            for (k, v) in &r.columns {
+                k.hash(&mut h);
+                match v {
+                    SqlVal::Null => 0u8.hash(&mut h),
+                    SqlVal::Bool(b) => (1u8, *b).hash(&mut h),
+                    SqlVal::Int(i) => (2u8, *i).hash(&mut h),
+                    SqlVal::Real(f) => (3u8, f.to_bits()).hash(&mut h),
+                    SqlVal::Text(s) => (4u8, s.as_str()).hash(&mut h),
+                    SqlVal::Blob(b) => (5u8, b.as_slice()).hash(&mut h),
+                    SqlVal::Json(j) => (6u8, j.to_string()).hash(&mut h),
+                }
+            }
+        }
+        Ok((true, h.finish()))
+    }
+
+    fn collect_manifest_watch_paths(
+        cfg: &crate::ServerConfig, store: &Store, models_empty: bool, extra: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut paths = BTreeSet::new();
+        let mut add_root = |root: &Path| {
+            if root.as_os_str().is_empty() { return; }
+            paths.insert(root.to_path_buf());
+            if root.file_name().is_some_and(|n| n == "plugin.toml") { return; }
+            let rm = root.join("plugin.toml");
+            if rm.exists() {
+                paths.insert(rm);
+            } else if let Ok(rd) = std::fs::read_dir(root) {
+                for mp in rd.flatten().map(|e| e.path().join("plugin.toml")).filter(|p| p.exists()) {
+                    paths.insert(mp);
+                }
+            }
+        };
+        for r in cfg.plugin_roots.iter().chain(cfg.builtin_plugin_roots.iter()) {
+            add_root(r);
+        }
+        let disc = impromptu_core::plugin::discover_config_and_root_plugins_tolerant(
+            cfg.config_path.as_deref(), &[],
+        );
+        for (spec, _, _) in &disc.plugins { add_root(&spec.root_dir); }
+        for issue in &disc.issues {
+            if let Some(ref p) = issue.path {
+                paths.insert(if p.is_dir() { p.join("plugin.toml") } else { p.clone() });
+            }
+        }
+        for p in extra.iter().filter(|p| !p.as_os_str().is_empty()) {
+            paths.insert(if p.file_name().is_some_and(|n| n == "plugin.toml") {
+                p.clone()
+            } else {
+                p.join("plugin.toml")
+            });
+        }
+        if models_empty {
+            if let Some(db) = store.path() {
+                let dir = db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                paths.insert(dir.join("models.json"));
+            }
+        }
+        paths.into_iter().collect()
+    }
+
+    fn hash_runtime_objects(runtime_objects: &[ObjectDescriptor]) -> u64 {
+        let mut ord: Vec<_> = runtime_objects.iter().collect();
+        ord.sort_by(|a, b| (&a.plugin, &a.id).cmp(&(&b.plugin, &b.id)));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ord.len().hash(&mut h);
+        for d in ord {
+            if let Ok(b) = serde_json::to_vec(d) { b.hash(&mut h); }
+        }
+        h.finish()
+    }
+
+    fn read_table_digest(
+        store: &Store, plugin: &str, table: &str,
+        decl: Option<&TableDecl>, access: Option<&TableAccessDecl>,
+    ) -> (Option<Value>, Option<u64>) {
+        let Ok(val) = exec_store_table_rpc(
+            store, plugin, decl, access, METHOD_STORE_TABLE_QUERY,
+            json!({ "table": table, "limit": MAX_PLUGIN_MODEL_ROWS }), RowFormat::Flat,
+        ) else {
+            return (None, None);
+        };
+        let Ok(bytes) = serde_json::to_vec(&val) else { return (Some(val), None) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        (Some(val), Some(h.finish()))
+    }
+
+    fn read_tags_digest(store: &Store, tags: &[String]) -> (Vec<Node>, Option<u64>) {
+        let Ok(nodes) = store.node_query(NodeQuery {
+            tags: tags.to_vec(), limit: Some(MAX_PLUGIN_MODEL_ROWS), ..Default::default()
+        }) else {
+            return (Vec::new(), None);
+        };
+        let mut revs: Vec<_> =
+            nodes.iter().map(|n| (n.id.as_str(), n.version, n.updated_at, n.deleted)).collect();
+        revs.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        revs.hash(&mut h);
+        (nodes, Some(h.finish()))
+    }
+
+    fn hash_manifest_contents(paths: &[PathBuf]) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        paths.len().hash(&mut h);
+        for p in paths {
+            p.hash(&mut h);
+            let ls = path_lstat_stamp(p);
+            ls.hash(&mut h);
+            if let Ok(bytes) = std::fs::read(p) {
+                (1u8, bytes.len()).hash(&mut h);
+                bytes.hash(&mut h);
+            } else if let Ok(rd) = std::fs::read_dir(p) {
+                let mut names: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
+                names.sort_unstable();
+                (2u8, names).hash(&mut h);
+            } else {
+                0u8.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    fn extras_still_match(extras: &[ExtraSourceRev], store: &Store) -> bool {
+        extras.iter().all(|ex| match ex {
+            ExtraSourceRev::Table { plugin, table, decl, access, digest } => {
+                read_table_digest(store, plugin, table, decl.as_deref(), access.as_deref()).1 == Some(*digest)
+            }
+            ExtraSourceRev::Tags { tags, digest } => read_tags_digest(store, tags).1 == Some(*digest),
+        })
+    }
+
+    fn settle_catalog_tables(cfg: &crate::ServerConfig, store: &Store, now_ms: i64) {
+        if matches!(read_plugins_table_full_rev(store), Ok((false, _))) {
+            let _ = impromptu_services::plugin_bridge::ensure_plugin_registry_tables(store);
+        }
+        if matches!(read_models_table_rev(store), Ok((false, _))) {
+            let models_disabled = store
+                .table_query_versioned::<PluginRecord>(TableQuery::new())
+                .ok()
+                .and_then(|rs| {
+                    crate::plugins::disabled_plugin_names_from_records(&rs, cfg.config_path.as_deref()).ok()
+                })
+                .is_some_and(|d| d.contains(impromptu_models::PLUGIN_NAME));
+            if !models_disabled {
+                let _ = impromptu_models::list_active_models(store, now_ms);
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum ExtraSourceRev {
+        Table {
+            plugin: String, table: String, decl: Option<Box<TableDecl>>,
+            access: Option<Box<TableAccessDecl>>, digest: u64,
+        },
+        Tags { tags: Vec<String>, digest: u64 },
+    }
+
+    #[derive(Default)]
+    pub(crate) struct CatalogRevTracker {
+        next_expiry_ms: Option<i64>,
+        models_nonempty: bool,
+        used_fallback_hook: bool,
+        had_error: bool,
+        extras: Vec<ExtraSourceRev>,
+    }
+
+    impl CatalogRevTracker {
+        pub(crate) fn bump_expiry(&mut self, candidate: i64, now_ms: i64) {
+            if candidate > now_ms {
+                self.next_expiry_ms = Some(self.next_expiry_ms.map_or(candidate, |c| c.min(candidate)));
+            }
+        }
+        pub(crate) fn bump_ttl(&mut self, updated_at: i64, ttl_ms: i64, now_ms: i64) {
+            self.bump_expiry(updated_at.saturating_add(ttl_ms.max(0)), now_ms);
+        }
+        pub(crate) fn mark_models_nonempty(&mut self) { self.models_nonempty = true; }
+        pub(crate) fn mark_fallback_hook(&mut self, now_ms: i64) {
+            self.used_fallback_hook = true;
+            self.bump_expiry(now_ms.saturating_add(FALLBACK_MODEL_HOOK_TTL_MS), now_ms);
+        }
+        pub(crate) fn record_row_expiry(&mut self, obj: &Map<String, Value>, now_ms: i64) {
+            if let (Some(ttl), Some(upd)) =
+                (obj.get("ttl_ms").and_then(Value::as_i64), obj.get("updated_at").and_then(Value::as_i64))
+            {
+                self.bump_ttl(upd, ttl, now_ms);
+            }
+            if let Some(cd) = obj.get("cooldown_until").and_then(Value::as_i64) {
+                self.bump_expiry(cd, now_ms);
+            }
+        }
+        pub(crate) fn read_table(
+            &mut self, store: &Store, plugin: &str, table: &str,
+            decl: Option<&TableDecl>, access: Option<&TableAccessDecl>,
+        ) -> Option<Value> {
+            let (res, digest) = read_table_digest(store, plugin, table, decl, access);
+            if let Some(digest) = digest {
+                self.extras.push(ExtraSourceRev::Table {
+                    plugin: plugin.into(), table: table.into(),
+                    decl: decl.cloned().map(Box::new), access: access.cloned().map(Box::new), digest,
+                });
+            } else {
+                self.had_error = true;
+            }
+            res
+        }
+        pub(crate) fn read_tags(&mut self, store: &Store, tags: &[String]) -> Vec<Node> {
+            let (nodes, digest) = read_tags_digest(store, tags);
+            if let Some(digest) = digest {
+                self.extras.push(ExtraSourceRev::Tags { tags: tags.to_vec(), digest });
+            } else {
+                self.had_error = true;
+            }
+            nodes
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct CatalogCacheKey {
+        store_path: PathBuf,
+        cfg_path: Option<PathBuf>,
+        user_cfg_path: Option<PathBuf>,
+        plugin_roots: Vec<PathBuf>,
+        builtin_plugin_roots: Vec<PathBuf>,
+        hook_id: Option<usize>,
+    }
+
+    impl CatalogCacheKey {
+        fn capture(cfg: &crate::ServerConfig, store_path: &Path) -> Self {
+            Self {
+                store_path: store_path.to_path_buf(),
+                cfg_path: cfg.config_path.clone(),
+                user_cfg_path: cfg.user_config_path.clone(),
+                plugin_roots: cfg.plugin_roots.clone(),
+                builtin_plugin_roots: cfg.builtin_plugin_roots.clone(),
+                hook_id: cfg.model_catalog.as_ref().map(|h| Arc::as_ptr(&h.0) as *const () as usize),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CheckedDb {
+        stamp: SqliteFileStamp,
+        lstat: PathMetaStamp,
+        rc_id: usize,
+        mvp_epoch: u64,
+        settings_epoch: u64,
+    }
+
+    fn capture_db(store_path: &Path, rc: Option<&UiReadCache>) -> Option<CheckedDb> {
+        let (stamp, lstat) = (db_file_stamp(store_path)?, path_lstat_stamp(store_path)?);
+        let (rc_id, mvp_epoch, settings_epoch) = rc
+            .map(|c| (std::ptr::from_ref(c) as usize, c.mvp_plugins_epoch(), c.settings_epoch()))
+            .unwrap_or_default();
+        Some(CheckedDb { stamp, lstat, rc_id, mvp_epoch, settings_epoch })
+    }
+
+    #[derive(Clone)]
+    struct EncodedVariant {
+        store_id: String,
+        raw: Bytes,
+        /// `None` = not yet attempted; `Some(None)` = below threshold / incompressible; `Some(Some(gz))` = gzipped.
+        gzip: Option<Option<Bytes>>,
+        body_digest: String,
+    }
+
+    pub(crate) struct CachedCatalogEntry {
+        build_seq: u64,
+        store_uid: String,
+        schema_version: u64,
+        cfg_stamp: ConfigFileStamp,
+        user_cfg_stamp: ConfigFileStamp,
+        rt_hash: u64,
+        manifest_paths: Vec<PathBuf>,
+        manifest_stamp: u64,
+        models_rev: (bool, u64),
+        plugins_rev: (bool, u64),
+        extras: Vec<ExtraSourceRev>,
+        next_expiry_ms: Option<i64>,
+        used_fallback_hook: bool,
+        hook_epochs: Option<(usize, u64, u64)>,
+        checked_db: Mutex<Option<CheckedDb>>,
+        base: AggregatedModelCatalog,
+        variants: Mutex<[Option<EncodedVariant>; 4]>,
+        cached_at: Instant,
+    }
+
+    impl CachedCatalogEntry {
+        pub(crate) fn project(&self, include_unavailable: bool) -> AggregatedModelCatalog {
+            let models: Vec<_> = self.base.all_models.iter()
+                .filter(|m| include_unavailable || m.available)
+                .cloned()
+                .collect();
+            let mut src = BTreeSet::new();
+            for m in &models {
+                src.insert(m.source_plugin.clone());
+                src.extend(m.sources.iter().cloned());
+            }
+            AggregatedModelCatalog {
+                models,
+                default_model: self.base.default_model.clone(),
+                source_plugins: src.into_iter().collect(),
+                all_models: self.base.all_models.clone(),
+            }
+        }
+
+        fn vidx(inc: bool, full: bool) -> usize { (usize::from(inc) << 1) | usize::from(full) }
+
+        fn peek(&self, store_id: &str, inc: bool, full: bool) -> Option<EncodedVariant> {
+            self.variants.lock().ok()?.get(Self::vidx(inc, full))?.as_ref()
+                .filter(|v| v.store_id == store_id).cloned()
+        }
+
+        fn get_or_encode(
+            &self, store_id: &str, inc: bool, full: bool, want_gzip: bool,
+        ) -> Result<EncodedVariant, String> {
+            let idx = Self::vidx(inc, full);
+            if let Ok(mut g) = self.variants.lock() {
+                if let Some(ref mut hit) = g[idx] {
+                    if hit.store_id == store_id {
+                        if want_gzip && hit.gzip.is_none() {
+                            hit.gzip = Some(crate::asset_pack::gzip_bytes(&hit.raw, flate2::Compression::fast()));
+                        }
+                        return Ok(hit.clone());
+                    }
+                }
+            }
+            let mut cat = self.project(inc);
+            let total = cat.all_models.len();
+            if !full { for m in &mut cat.models { m.source_links.clear(); } }
+            let raw = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "store_id": store_id, "models": cat.models, "default_model": cat.default_model,
+                    "source_plugins": cat.source_plugins, "total_registered": total,
+                })).map_err(|e| e.to_string())?,
+            );
+            let body_digest = hex::encode(&Sha256::digest(&raw)[..16]);
+            let gzip = want_gzip.then(|| crate::asset_pack::gzip_bytes(&raw, flate2::Compression::fast()));
+            let enc = EncodedVariant { store_id: store_id.into(), raw, gzip, body_digest };
+            if let Ok(mut g) = self.variants.lock() { g[idx] = Some(enc.clone()); }
+            Ok(enc)
+        }
+
+        fn etag(&self, viewer: &str, store_id: &str, digest: &str) -> String {
+            weak_content_etag(
+                "mcat", viewer, &[store_id, &self.store_uid, digest], &self.schema_version.to_le_bytes(),
+            )
+        }
+
+        fn non_store_fresh(
+            &self, cfg_s: &ConfigFileStamp, ucfg_s: &ConfigFileStamp,
+            rt_hash: u64, now_ms: i64, rc: Option<&UiReadCache>,
+        ) -> bool {
+            if self.cfg_stamp != *cfg_s || self.user_cfg_stamp != *ucfg_s
+                || self.rt_hash != rt_hash || self.next_expiry_ms.is_some_and(|e| now_ms >= e)
+            {
+                return false;
+            }
+            if self.used_fallback_hook {
+                if let (Some((id, me, se)), Some(c)) = (self.hook_epochs, rc) {
+                    if std::ptr::from_ref(c) as usize == id
+                        && (c.mvp_plugins_epoch() != me || c.settings_epoch() != se)
+                    {
+                        return false;
+                    }
+                }
+            }
+            hash_plugin_registry_paths(&self.manifest_paths) == self.manifest_stamp
+        }
+
+        fn store_fresh(&self, store: &Store) -> bool {
+            let Ok(sm) = store.sync_meta() else { return false };
+            if sm.store_uid != self.store_uid || sm.schema_version != self.schema_version
+                || read_models_table_rev(store).ok() != Some(self.models_rev)
+                || read_plugins_table_full_rev(store).ok() != Some(self.plugins_rev)
+            {
+                return false;
+            }
+            extras_still_match(&self.extras, store)
+        }
+    }
+
+    fn catalog_cache() -> &'static Mutex<HashMap<CatalogCacheKey, Arc<CachedCatalogEntry>>> {
+        static CACHE: OnceLock<Mutex<HashMap<CatalogCacheKey, Arc<CachedCatalogEntry>>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn next_catalog_build_seq() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    fn read_cache_epochs(rc: Option<&UiReadCache>) -> Option<(usize, u64, u64)> {
+        rc.map(|c| (std::ptr::from_ref(c) as usize, c.mvp_plugins_epoch(), c.settings_epoch()))
+    }
+
+    pub(crate) fn get_or_build_catalog(
+        cfg: &crate::ServerConfig, store: &Store, store_path: &Path, now_ms: i64,
+        runtime_objects: &[ObjectDescriptor], rc: Option<&UiReadCache>,
+        build: impl FnOnce(&mut CatalogRevTracker) -> Result<(ExecPlugins, AggregatedModelCatalog), String>,
+    ) -> Result<Arc<CachedCatalogEntry>, String> {
+        let key = CatalogCacheKey::capture(cfg, store_path);
+        let cfg_stamp = config_content_stamp(cfg.config_path.as_deref());
+        let user_cfg_stamp = config_content_stamp(cfg.user_config_path.as_deref());
+        let rt_hash = hash_runtime_objects(runtime_objects);
+        let cur_db = capture_db(store_path, rc);
+        if let Some(hit) = catalog_cache().lock().ok().and_then(|g| g.get(&key).cloned()) {
+            if hit.non_store_fresh(&cfg_stamp, &user_cfg_stamp, rt_hash, now_ms, rc) {
+                if cur_db.is_some() && hit.checked_db.lock().ok().and_then(|g| *g) == cur_db {
+                    return Ok(hit);
+                }
+                if hit.store_fresh(store) {
+                    if let (Some(db), Ok(mut g)) = (cur_db, hit.checked_db.lock()) { *g = Some(db); }
+                    return Ok(hit);
+                }
+            }
+        }
+        // Settle idempotent first-call registry/models DDL before fencing pre-build stamps so
+        // concurrent config, manifest, or Store writes during `build()` are detected without TOCTOU.
+        settle_catalog_tables(cfg, store, now_ms);
+        let build_seq = next_catalog_build_seq();
+        let pre_cfg = config_content_stamp(cfg.config_path.as_deref());
+        let pre_ucfg = config_content_stamp(cfg.user_config_path.as_deref());
+        let pre_epochs = read_cache_epochs(rc);
+        let pre_plugin_paths: Option<Vec<PathBuf>> = store
+            .try_table_query::<PluginRecord>(TableQuery::new())
+            .ok()
+            .map(|rs| rs.into_iter().filter(|r| !r.path.is_empty()).map(|r| PathBuf::from(r.path)).collect());
+        let pre_manifest_paths = collect_manifest_watch_paths(
+            cfg, store, true, pre_plugin_paths.as_deref().unwrap_or(&[]),
+        );
+        let pre_manifest_content = hash_manifest_contents(&pre_manifest_paths);
+        let pre_db = capture_db(store_path, rc);
+        let pre_sm = store.sync_meta().ok();
+        let pre_models = read_models_table_rev(store).ok();
+        let pre_plugins = read_plugins_table_full_rev(store).ok();
+
+        let mut rev = CatalogRevTracker::default();
+        let (plugins, base) = build(&mut rev)?;
+
+        // Capture `post_db` strictly BEFORE reading post-build Store revisions so any write
+        // landing after the revision checks has a newer WAL stamp than `checked_db`.
+        let post_db = capture_db(store_path, rc);
+        let post_sm = store.sync_meta().ok();
+        let post_models = read_models_table_rev(store).ok();
+        let post_plugins = read_plugins_table_full_rev(store).ok();
+        let post_cfg = config_content_stamp(cfg.config_path.as_deref());
+        let post_ucfg = config_content_stamp(cfg.user_config_path.as_deref());
+        let post_epochs = read_cache_epochs(rc);
+        let extras_ok = !rev.had_error
+            && (post_db.is_some() && post_db == pre_db || extras_still_match(&rev.extras, store));
+        let mut extra_paths = pre_plugin_paths.clone().unwrap_or_default();
+        extra_paths.extend(
+            plugins.specs().iter().filter(|s| !s.root_dir.as_os_str().is_empty()).map(|s| s.root_dir.clone()),
+        );
+        let manifest_paths = collect_manifest_watch_paths(cfg, store, !rev.models_nonempty, &extra_paths);
+        let pre_watch_set: BTreeSet<&PathBuf> = pre_manifest_paths.iter().collect();
+        let manifest_stamp = hash_plugin_registry_paths(&manifest_paths);
+        let manifests_stable = pre_plugin_paths.is_some()
+            && manifest_paths.iter().all(|p| pre_watch_set.contains(p))
+            && hash_manifest_contents(&pre_manifest_paths) == pre_manifest_content;
+        let cacheable = match (&pre_sm, &post_sm, post_models, post_plugins) {
+            (Some(a), Some(b), Some(mr), Some(pr)) => {
+                !b.store_uid.is_empty()
+                    && a.store_uid == b.store_uid
+                    && a.schema_version == b.schema_version
+                    && pre_models == Some(mr)
+                    && pre_plugins == Some(pr)
+                    && post_cfg == pre_cfg
+                    && post_ucfg == pre_ucfg
+                    && post_epochs == pre_epochs
+                    && manifests_stable
+                    && extras_ok
+            }
+            _ => false,
+        };
+        let (store_uid, schema_version) =
+            post_sm.map(|m| (m.store_uid, m.schema_version)).unwrap_or_default();
+        let checked_db = if cacheable
+            && post_db.is_some()
+            && (post_db == pre_db || capture_db(store_path, rc) == post_db)
+        {
+            post_db
+        } else {
+            None
+        };
+        let entry = Arc::new(CachedCatalogEntry {
+            build_seq,
+            store_uid,
+            schema_version,
+            cfg_stamp: pre_cfg,
+            user_cfg_stamp: pre_ucfg,
+            rt_hash,
+            manifest_paths,
+            manifest_stamp,
+            models_rev: post_models.unwrap_or((false, 0)),
+            plugins_rev: post_plugins.unwrap_or((false, 0)),
+            extras: rev.extras,
+            next_expiry_ms: rev.next_expiry_ms,
+            used_fallback_hook: rev.used_fallback_hook,
+            hook_epochs: pre_epochs,
+            checked_db: Mutex::new(checked_db),
+            base,
+            variants: Mutex::new([None, None, None, None]),
+            cached_at: Instant::now(),
+        });
+        if cacheable {
+            if let Ok(mut g) = catalog_cache().lock() {
+                if read_cache_epochs(rc) == pre_epochs
+                    && g.get(&key).is_none_or(|cur| cur.build_seq < build_seq)
+                {
+                    if !g.contains_key(&key) && g.len() >= MAX_CATALOG_CACHE_ENTRIES {
+                        if let Some(k) = g.iter().min_by_key(|(_, e)| e.cached_at).map(|(k, _)| k.clone()) {
+                            g.remove(&k);
+                        }
+                    }
+                    g.insert(key, Arc::clone(&entry));
+                }
+            }
+        }
+        Ok(entry)
+    }
+
+    /// Serves `GET /api/models/catalog`, pre-checking `If-None-Match` against the revision-keyed
+    /// cache before touching the blocking pool or recomputing the catalog (`M0.3`).
+    pub(crate) async fn serve_cached_model_catalog(
+        state: &AppState, sid: Option<&str>, method: &Method,
+        headers: &HeaderMap, auth: Option<&crate::auth::AuthContext>,
+        opts: (bool, bool),
+        build: impl FnOnce(
+                &crate::ServerConfig, &Store, &Path, i64, &[ObjectDescriptor], &mut CatalogRevTracker,
+            ) -> Result<(ExecPlugins, AggregatedModelCatalog), String>
+            + Send + 'static,
+    ) -> Result<Response, ApiErr> {
+        let (include_unavailable, full_detail) = opts;
+        let runtime_objects = state.plugin_host.object_descriptors();
+        let target = crate::multistore::resolve_target_store(state, sid)?;
+        let now_ms = impromptu_store::epoch_now_ms();
+        let viewer = compute_viewer_etag_scope(&state.cfg, headers, auth);
+        let is_read = *method == Method::GET || *method == Method::HEAD;
+        let want_gzip = is_read && crate::asset_pack::accepts_gzip(headers);
+        let key = CatalogCacheKey::capture(&state.cfg, &target.store_path);
+        if let Some(hit) = catalog_cache().lock().ok().and_then(|g| g.get(&key).cloned()) {
+            let cfg_s = config_content_stamp(state.cfg.config_path.as_deref());
+            let ucfg_s = config_content_stamp(state.cfg.user_config_path.as_deref());
+            let rt_h = hash_runtime_objects(&runtime_objects);
+            let rc = state.read_cache.as_ref();
+            let cur_db = capture_db(&target.store_path, Some(rc));
+            if cur_db.is_some()
+                && hit.checked_db.lock().ok().and_then(|g| *g) == cur_db
+                && hit.non_store_fresh(&cfg_s, &ucfg_s, rt_h, now_ms, Some(rc))
+            {
+                if let Some(var) = hit.peek(&target.store_id, include_unavailable, full_detail) {
+                    let etag = hit.etag(&viewer, &target.store_id, &var.body_digest);
+                    if is_read && if_none_match_weak(headers, &etag) {
+                        return Ok(build_private_weak_etag_response(method, headers, etag, Bytes::new(), None));
+                    }
+                    if !want_gzip || var.gzip.is_some() {
+                        return Ok(build_private_weak_etag_response(
+                            method, headers, etag, var.raw, var.gzip.flatten(),
+                        ));
+                    }
+                }
+            }
+        }
+        let (cfg, rc, hdrs) = (state.cfg.clone(), Arc::clone(&state.read_cache), headers.clone());
+        let (etag, raw, gzip) = blocking(move || {
+            let entry = get_or_build_catalog(
+                &cfg, &target.store, &target.store_path, now_ms, &runtime_objects, Some(rc.as_ref()),
+                |rev| build(&cfg, &target.store, &target.store_path, now_ms, &runtime_objects, rev),
+            ).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            if let Some(var) = entry.peek(&target.store_id, include_unavailable, full_detail) {
+                let etag = entry.etag(&viewer, &target.store_id, &var.body_digest);
+                if is_read && if_none_match_weak(&hdrs, &etag) {
+                    return Ok::<_, ApiErr>((etag, Bytes::new(), None));
+                }
+            }
+            let var = entry.get_or_encode(&target.store_id, include_unavailable, full_detail, want_gzip)
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let etag = entry.etag(&viewer, &target.store_id, &var.body_digest);
+            Ok((etag, var.raw, var.gzip.flatten()))
+        }).await?;
+        Ok(build_private_weak_etag_response(method, headers, etag, raw, gzip))
+    }
 }
 
 pub(crate) fn build_json_etag_response(
@@ -1952,6 +3156,21 @@ fn parse_imp_theme_cookie(
     None
 }
 
+/// Compact cache key covering the request headers read by [`resolve_server_ui_theme`] (pair with
+/// [`crate::tasks_cache::TasksConfigStamp`] so config/bundle/user theme & logo edits invalidate).
+pub(crate) fn request_theme_cache_key(headers: &HeaderMap) -> String {
+    let ck = parse_imp_theme_cookie(Some(headers));
+    let ch = headers
+        .get("sec-ch-prefers-color-scheme")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .unwrap_or_default();
+    match ck {
+        Some((t, s, c, d)) => format!("{t}.{s}.{c}.{d:?}|{ch}"),
+        None => format!("-|{ch}"),
+    }
+}
+
 /// Resolves the canonical SSR + PWA manifest theme state from (in descending priority):
 /// explicit query overrides (`?theme=&scheme=&contrast=`), sanitized `imp_theme` browser
 /// cookie (persisted across runtime switches), and `[ui]` config in `config.toml`.
@@ -2113,16 +3332,46 @@ fn render_themed_manifest(
     raw.to_vec()
 }
 
+/// Populates `Host` from the HTTP/2 `:authority` pseudo-header when a client omits an explicit
+/// `host` header field, keeping downstream CSRF, origin, and cookie-security checks identical
+/// across HTTP/1.1 and HTTP/2 (`h2c` and ALPN `h2`).
+async fn normalize_http2_authority_middleware(
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if !req.headers().contains_key(header::HOST) {
+        if let Some(authority) = req
+            .uri()
+            .authority()
+            .map(|a| a.as_str())
+            .filter(|a| !a.contains('@'))
+        {
+            if let Ok(val) = HeaderValue::from_str(authority) {
+                req.headers_mut().insert(header::HOST, val);
+            }
+        }
+    }
+    next.run(req).await
+}
+
 async fn handle_static_asset(
     State(s): State<AppState>,
     m: Method,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
 ) -> Result<Response, ApiErr> {
     let path = crate::settings::strip_base_path(uri.path(), &s.cfg.base_path)
         .ok_or_else(|| ApiErr::not_found("not found"))?;
     if matches!(path, "/" | "/index.html") {
-        return crate::asset_pack::handle_shell(State(s), m, headers).await;
+        return Box::pin(crate::asset_pack::handle_shell(
+            State(s),
+            m,
+            headers,
+            OriginalUri(uri),
+            auth,
+        ))
+        .await;
     }
     if path == "/shell.html" {
         return Box::pin(crate::asset_pack::handle_static_shell(State(s), m, headers)).await;

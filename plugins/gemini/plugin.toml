@@ -1,0 +1,126 @@
+name = "gemini"
+version = "0.1.0"
+rpc_version = 1
+default_enabled = false
+cmd = ["impromptu-gemini"]
+handshake = true
+handshake_timeout_ms = 5000
+description = "Gemini Developer API model provider (gemini/* completions, SSE streaming, thought signatures, and gemini_discover catalog/quota discovery)."
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+
+[contracts]
+model_provider = 1
+
+[setup]
+docs_url = "https://aistudio.google.com/docs/api-key"
+last_verified = "2026-12-24"
+update_instructions = "To rotate or override GEMINI_API_KEY, create a new key in Google AI Studio, save it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`) to overwrite atomically without restarting, then delete the old key in AI Studio. Disabling this plugin keeps your stored key intact."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Check for an existing Gemini API key"
+body = "No external CLI is required. Impromptu checks for GEMINI_API_KEY in your OS keychain, encrypted local vault, or environment. If found, you can skip straight to verification."
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+secret_key = "GEMINI_API_KEY"
+title = "Get and save your Gemini API key"
+body = "Open Google AI Studio, click Create API key, copy it, and paste it here (or run `imp secret set GEMINI_API_KEY --plugin gemini`). Stored keys override environment variables and are never written to config.toml."
+url = "https://aistudio.google.com/apikey"
+url_label = "Open Google AI Studio API keys"
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify and enable"
+body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup gemini`), then enable the Gemini plugin to discover and run `gemini/*` models."
+
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+label = "Gemini API Key"
+env_var = "GEMINI_API_KEY"
+optional = false
+placeholder = "AIza..."
+key_prefix = "AIza"
+format_hint = "Starts with AIza with no spaces or quotes."
+help_url = "https://aistudio.google.com/apikey"
+find_instructions = "Sign in to Google AI Studio, open API keys, click Create API key, select or create a project, and copy the generated key."
+update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --plugin gemini` (overwrites atomically with no restart; stored keys override ambient env vars), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --plugin gemini` to remove the stored key."
+validate = { kind = "http_get", url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", header = "x-goog-api-key" }
+description = "Gemini Developer API key for `gemini/*` completions and `gemini_discover` (stored in OS keychain or 0600 vault, or read from GEMINI_API_KEY env)."
+shared_with = ["acp", "models"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "gemini"
+"x-category" = "models"
+"x-title" = "Gemini"
+"x-description" = "Gemini API credentials, endpoint, and generation defaults."
+"x-order" = 45
+
+[config_schema.properties]
+default_model = { type = ["string", "null"], minLength = 1, title = "Default Gemini model", description = "Default Gemini model slug used when a bare gemini: model identifier is requested.", "x-reload" = "restart" }
+model = { type = ["string", "null"], minLength = 1, title = "Model override", description = "Optional Gemini model slug alias when default_model is unset.", "x-reload" = "restart", "x-advanced" = true }
+base_url = { type = ["string", "null"], minLength = 1, title = "Base URL", description = "Optional Gemini API base URL override (HTTPS required for non-loopback hosts).", "x-reload" = "restart" }
+api_version = { type = ["string", "null"], minLength = 1, title = "API version", description = "Optional Gemini REST API version override (for example v1beta).", "x-reload" = "restart", "x-advanced" = true }
+api_key = { type = "string", minLength = 1, title = "API key", description = "Gemini API key credential (prefer GEMINI_API_KEY in environment when possible).", "x-secret" = true, "x-reload" = "restart", "x-door" = "one-way", "x-env" = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] }
+api_key_env = { type = ["string", "null"], minLength = 1, title = "API key env var", description = "Environment variable name read for the Gemini API key (defaults to GEMINI_API_KEY).", "x-reload" = "restart" }
+allow_unauthenticated = { type = "boolean", default = false, title = "Allow unauthenticated loopback", description = "Allow unauthenticated requests to local loopback Gemini proxies.", "x-reload" = "restart", "x-door" = "one-way" }
+headers = { type = "object", additionalProperties = { type = "string", "x-secret" = true }, default = {}, title = "Extra HTTP headers", description = "Additional HTTP headers attached to outgoing Gemini API requests.", "x-reload" = "restart", "x-door" = "one-way", "x-advanced" = true }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Per-request Gemini HTTP timeout in seconds.", "x-reload" = "restart" }
+stream = { type = ["boolean", "null"], title = "Stream responses", description = "Stream Gemini responses over SSE when true.", "x-reload" = "restart" }
+max_tokens = { type = ["integer", "null"], minimum = 1, title = "Max output tokens", description = "Maximum output tokens per Gemini completion.", "x-reload" = "restart" }
+temperature = { type = ["number", "null"], minimum = 0.0, maximum = 2.0, title = "Temperature", description = "Sampling temperature override (0.0 to 2.0).", "x-reload" = "restart" }
+thinking_budget = { type = ["integer", "null"], minimum = -1, maximum = 1000000, title = "Thinking budget", description = "Optional Gemini thinking token budget (-1 for dynamic, 0 to disable).", "x-reload" = "restart" }
+thinking_level = { type = ["string", "null"], minLength = 1, title = "Thinking level", description = "Optional Gemini thinking effort level (for example minimal, low, medium, high).", "x-reload" = "restart" }
+include_thoughts = { type = ["boolean", "null"], title = "Include thoughts", description = "Return thought summaries from Gemini thinking models.", "x-reload" = "restart" }
+google_search = { type = ["boolean", "null"], title = "Google Search grounding", description = "Enable Gemini built-in Google Search grounding tool.", "x-reload" = "restart" }
+url_context = { type = ["boolean", "null"], title = "URL context tool", description = "Enable Gemini built-in URL context retrieval tool.", "x-reload" = "restart" }
+tier = { type = ["string", "null"], minLength = 1, title = "Billing tier", description = "Optional Gemini pricing/quota tier label.", "x-reload" = "restart", "x-advanced" = true }
+pricing = { type = "object", additionalProperties = { type = "object", additionalProperties = false, properties = { input_per_1m = { type = "number", minimum = 0.0 }, cached_input_per_1m = { type = ["number", "null"], minimum = 0.0 }, output_per_1m = { type = "number", minimum = 0.0 } } }, default = {}, title = "Model pricing overrides", description = "Per-model USD per 1M token pricing overrides keyed by bare model prefix.", "x-reload" = "restart", "x-advanced" = true }
+retry = { type = ["object", "null"], title = "Retry policy", description = "Optional Gemini HTTP retry and exponential backoff configuration.", "x-reload" = "restart", "x-advanced" = true }
+
+[[groups]]
+name = "gemini"
+kind = "capability"
+scope = "agent"
+default_enabled = false
+tools = ["gemini_discover"]
+on = ["models.refresh", "store.event"]
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+
+[[models]]
+name = "gemini"
+schemes = ["gemini"]
+
+[[tools]]
+name = "gemini_discover"
+description = "List generative models on the Gemini Developer API."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "GeminiDiscoverArgs"
+
+[tools.parameters.properties.write_store]
+type = ["boolean", "null"]
+description = "When true (default), persist discovered models into Store."
+
+[[callbacks]]
+pattern = "models.refresh"
+mode = "observe"
+
+[[callbacks]]
+pattern = "store.event"
+mode = "observe"
+
+[capabilities]
+allow = ["models", "tools", "events.observe", "events.emit", "tables"]
+emit_allow = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+read_tables = ["models", "quota_profiles", "quota_snapshots"]
+write_tables = ["models", "quota_profiles", "quota_snapshots"]
+allow_in_subagent = true

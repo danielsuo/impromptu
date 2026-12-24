@@ -1,4 +1,4 @@
-// Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md §§2.3, 5.2, 5.4).
+// Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
 
 import {
@@ -9,6 +9,7 @@ import {
   type KnowledgeDoc,
   type KnowledgeFormat,
   type KnowledgeKind,
+  type MessageAttachment,
   RAW_INTERNAL_ID_RE,
   extractAuxRefs,
   extractMentions,
@@ -20,6 +21,7 @@ import {
   maskCodeSpans,
   normalizePrincipal,
   normalizeUserHandle,
+  parseMessageAttachments,
   resolveViewerHandle,
   shortMessageId,
 } from './tokens.js';
@@ -58,16 +60,6 @@ const AUDIT_TAGS = new Set(['audit', 'system', 'lifecycle']);
 
 
 export type MessageDelivery = 'sending' | 'sent' | 'streaming' | 'failed' | 'edited';
-
-export interface MessageAttachment {
-  readonly blobId: string;
-  readonly name: string;
-  readonly mime: string;
-  readonly size?: number;
-  readonly width?: number;
-  readonly height?: number;
-  readonly url: string;
-}
 
 export interface GraphMessage {
   readonly id: string;
@@ -183,31 +175,6 @@ function stripHandle(h: Handle | string): { readonly prefix: string; readonly id
   return i > 0 ? { prefix: h.slice(0, i), id: h.slice(i + 1) } : { prefix: 'node', id: h };
 }
 
-
-function parseAttachments(raw: unknown): readonly MessageAttachment[] {
-  if (!Array.isArray(raw)) return [];
-  const out: MessageAttachment[] = [];
-  for (const item of raw) {
-    if (!isObj(item)) continue;
-    const blobId = asStr(item['blobId'] ?? item['blob_id'] ?? item['sha256']);
-    if (!blobId || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(blobId)) continue;
-    const name = cleanLine(asStr(item['name'] ?? item['filename'] ?? item['title']) || blobId.slice(0, 12), 120);
-    const mime = asStr(item['mime'] ?? item['mime_type'] ?? item['content_type']) || 'application/octet-stream';
-    const size = asNum(item['size'] ?? item['size_bytes'] ?? item['bytes']);
-    const width = asNum(item['width']);
-    const height = asNum(item['height']);
-    out.push({
-      blobId,
-      name,
-      mime,
-      url: `/api/blobs/${encodeURIComponent(blobId)}`,
-      ...(size !== null && size >= 0 ? { size } : {}),
-      ...(width !== null && width > 0 ? { width } : {}),
-      ...(height !== null && height > 0 ? { height } : {}),
-    });
-  }
-  return out;
-}
 
 /** Selects the most specific author principal between `body.author` and `node.owner`. */
 function pickRawAuthor(bodyAuthor: string | undefined, nodeOwner: string | undefined, fallback: string): string {
@@ -434,7 +401,7 @@ export function projectStoreGraph(
       : typeof b['body'] === 'string' && b['body'].trim()
         ? b['body']
         : typeof b['text'] === 'string' ? b['text'] : '';
-    const attachments = parseAttachments(b['attachments']);
+    const attachments = parseMessageAttachments(b['attachments']);
     if (!rawBody.trim() && attachments.length === 0) {
       if (prevDraft) drafts.delete(node.id);
       continue;
@@ -559,7 +526,7 @@ export function projectStoreGraph(
       }
       if (drafts.has(id) || deletedVersions.has(id)) continue;
       const rawBody = typeof pn.body['body'] === 'string' ? pn.body['body'] : typeof pn.body['text'] === 'string' ? pn.body['text'] : '';
-      const attachments = parseAttachments(pn.body['attachments']);
+      const attachments = parseMessageAttachments(pn.body['attachments']);
       if (!rawBody.trim() && attachments.length === 0) continue;
       const norm = normalizePrincipal(asStr(pn.body['author']) || selfId, selfId);
       const createdAt = asNum(pn.body['created_at'] ?? pn.body['createdAt']) ?? entry.createdAt;

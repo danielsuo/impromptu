@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
@@ -23,12 +23,17 @@ agent_test_common = { path = "imp/tests/common" }
 impromptu_eval = { path = "eval" }
 impromptu_ui = { path = "ui" }
 impromptu_ui_assets = { path = "ui/embedded_assets" }
+impromptu_acp = { path = "plugins/acp" }
+impromptu_agents = { path = "plugins/agents" }
+impromptu_claude = { path = "plugins/claude" }
 impromptu_codemode = { path = "plugins/codemode" }
+impromptu_codex = { path = "plugins/codex" }
 impromptu_compaction = { path = "plugins/compaction" }
 impromptu_cron = { path = "plugins/cron" }
 impromptu_feedback = { path = "plugins/feedback" }
 impromptu_flywheel = { path = "plugins/flywheel" }
 impromptu_fs = { path = "plugins/fs" }
+impromptu_gemini = { path = "plugins/gemini" }
 impromptu_github = { path = "plugins/github" }
 impromptu_knowledge = { path = "plugins/knowledge" }
 impromptu_mcp = { path = "plugins/mcp" }
@@ -45,6 +50,7 @@ impromptu_tape = { path = "plugins/tape" }
 impromptu_telemetry = { path = "plugins/telemetry" }
 impromptu_turn = { path = "plugins/turn" }
 impromptu_shell = { path = "plugins/shell" }
+impromptu_views = { path = "plugins/views" }
 impromptu_workbench = { path = "plugins/workbench" }
 impromptu_workspace = { path = "plugins/workspace" }
 
@@ -53,6 +59,7 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23"
 boa_engine = "0.21"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "7"
@@ -62,7 +69,10 @@ grep-matcher = ">=0.1.7, <0.1.10"
 grep-regex = ">=0.1.13, <0.1.15"
 grep-searcher = ">=0.1.14, <0.1.18"
 hex = { version = "0.4", features = ["serde"] }
+hkdf = "0.12"
+hmac = "0.12"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 infer = "0.19"
 json5 = "0.4"
 nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
@@ -90,3 +100,9 @@ tokio-util = { version = "0.7", features = ["rt", "io"] }
 toml = "1"
 toml_edit = "0.25"
 walkdir = "2"
+zeroize = "1"
+
+[profile.dev]
+# Keep file:line backtraces while omitting full DWARF type/variable tables,
+# which otherwise inflate debug/test binaries (and link RAM + first-exec I/O) ~2.5x.
+debug = "line-tables-only"

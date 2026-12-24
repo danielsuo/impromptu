@@ -1640,7 +1640,7 @@ const TERMINAL_TASK_STATUS_TAGS: &[&str] = &[
     "status:canceled",
 ];
 
-fn is_terminal_task(tags: &[String], body: &Value) -> bool {
+pub(crate) fn is_terminal_task(tags: &[String], body: &Value) -> bool {
     TERMINAL_TASK_STATUS_TAGS.iter().any(|t| has_tag(tags, t))
         || matches!(
             opt_trimmed_str(body.get("status").and_then(Value::as_str))
@@ -1654,7 +1654,7 @@ fn is_terminal_task(tags: &[String], body: &Value) -> bool {
 /// `plugins/tasks::extract_task_id_refs` (kept local to avoid an L2 sibling crate dependency),
 /// including immediate slash-chained continuations such as `task-95/task-112` and
 /// `task-182/183/184`.
-fn extract_task_id_refs(text: &str) -> Vec<String> {
+pub(crate) fn extract_task_id_refs(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();

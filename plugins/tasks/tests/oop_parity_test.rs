@@ -959,6 +959,7 @@ fn pulse_collect_caps_256_prioritizes_urgent_skips_container_rollup_and_rotates_
             resume_status: None,
             inbox_id: None,
             expected_version: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1032,6 +1033,7 @@ fn pulse_collect_caps_256_prioritizes_urgent_skips_container_rollup_and_rotates_
             resume_status: Some(TaskStatus::InProgress),
             inbox_id: None,
             expected_version: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1049,6 +1051,7 @@ fn pulse_collect_caps_256_prioritizes_urgent_skips_container_rollup_and_rotates_
             resume_status: None,
             inbox_id: None,
             expected_version: None,
+            ..Default::default()
         },
     )
     .unwrap();

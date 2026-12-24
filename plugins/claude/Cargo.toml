@@ -1,0 +1,32 @@
+[package]
+name = "impromptu_claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-claude"
+path = "src/bin/impromptu_claude.rs"
+
+[[test]]
+name = "claude_test"
+path = "tests/claude_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+impromptu_agents.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true

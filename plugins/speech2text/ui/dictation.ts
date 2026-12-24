@@ -1,4 +1,4 @@
-import type { ImpClient } from '@imp/core/client';
+import type { ImpClient } from '@imp/core/host/client';
 
 export type DictationProvider = 'auto' | 'web_speech' | 'gemini' | 'openai' | 'server';
 

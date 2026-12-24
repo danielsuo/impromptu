@@ -85,7 +85,7 @@ check_tmp_orphans() {
 
 FULL_UI_CDP_TESTS=(
   models_reconciliation_cdp_test
-  view_spec_and_widget_frame_test
+  view_spec_and_frame_test
   plugin_disable_modularity_test
   ui_cdp_core_test
 )
@@ -254,7 +254,7 @@ maybe_build_store_bin_for_pkgs() {
   local pkg
   for pkg in "$@"; do
     case "${pkg}" in
-      impromptu_store|impromptu_swarm|impromptu|impromptu_ui|impromptu_cron|impromptu_models|impromptu_services|impromptu_skills)
+      impromptu_store|impromptu_swarm|impromptu|impromptu_ui|impromptu_cron|impromptu_models|impromptu_services|impromptu_skills|impromptu_views)
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
         cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_services --bin impromptu-rbac
@@ -370,12 +370,12 @@ for f in ui_files:
         add("ui_cdp_core_test")
     elif f.startswith("plugins/") and "/ui/" in f:
         add("ui_cdp_core_test")
-        add("view_spec_and_widget_frame_test")
+        add("view_spec_and_frame_test")
     elif f.startswith("ui/tests/") and f.endswith("_test.rs"):
         stem = f.rsplit("/", 1)[-1][:-3]
         if stem in {
             "models_reconciliation_cdp_test",
-            "view_spec_and_widget_frame_test",
+            "view_spec_and_frame_test",
             "plugin_disable_modularity_test",
             "ui_cdp_core_test",
         }:

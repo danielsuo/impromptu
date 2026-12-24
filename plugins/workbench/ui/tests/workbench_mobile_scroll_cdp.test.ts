@@ -4,7 +4,7 @@
 //       wide `<pre>`, tall `>720px` frames, and direct `/api/frame` `srcHtml` (no swarm prelude),
 //   (b) wide rendered markdown `<table>` (`.imp-md-table-wrap`),
 //   (c) wide fenced code blocks (`.imp-cb-scroll`) & Aux dialog `<pre>` (`.swarm-aux-pre`),
-//   (d) mobile `#pane-thread` left-edge swipe-back yielding to horizontal scrollers & `<imp-frame>`,
+//   (d) mobile `#pane-chat-detail` left-edge swipe-back yielding to horizontal scrollers & `<imp-frame>`,
 //   (e) zero root horizontal overflow across Chat, Thread Detail, Agents, Quota, and Settings.
 
 import assert from 'node:assert/strict';
@@ -736,7 +736,7 @@ describe(
         {
           PutNode: {
             id: 'kn-wide',
-            tags: ['knowledge'],
+            tags: ['artifact', 'knowledge'],
             body: {
               kind: 'doc',
               title: 'Wide Report',
@@ -751,7 +751,7 @@ describe(
         {
           PutNode: {
             id: 'kn-pre',
-            tags: ['knowledge'],
+            tags: ['artifact', 'knowledge'],
             body: {
               kind: 'doc',
               title: 'Wide Raw',
@@ -935,9 +935,9 @@ describe(
           () =>
             evalBool(
               cdp!,
-              `document.querySelectorAll('#pane-feed imp-frame[data-state="ready"]').length >= 6
-              && Boolean(document.querySelector('#pane-feed .imp-md-table-wrap'))
-              && Boolean(document.querySelector('#pane-feed .imp-cb-scroll'))`,
+              `document.querySelectorAll('#pane-chat imp-frame[data-state="ready"]').length >= 6
+              && Boolean(document.querySelector('#pane-chat .imp-md-table-wrap'))
+              && Boolean(document.querySelector('#pane-chat .imp-cb-scroll'))`,
             ),
           `${vp.label} Chat feed ready`,
         );
@@ -946,7 +946,7 @@ describe(
 
         await assertZeroRootOverflow(`${vp.label} Chat`);
         await assertFrameScroller(
-          '#pane-feed',
+          '#pane-chat',
           'wrapped-9col',
           '#wrap',
           `${vp.label} Chat wrapped-9col`,
@@ -956,7 +956,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-feed',
+          '#pane-chat',
           'bare-card-9col',
           '#bare-card',
           `${vp.label} Chat bare-card-9col`,
@@ -966,7 +966,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-feed',
+          '#pane-chat',
           'bare-body-9col',
           'body',
           `${vp.label} Chat bare-body-9col`,
@@ -976,7 +976,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-feed',
+          '#pane-chat',
           'wide-div',
           '#div-wrap',
           `${vp.label} Chat wide-div`,
@@ -986,7 +986,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-feed',
+          '#pane-chat',
           'wide-pre',
           '#p',
           `${vp.label} Chat wide-pre`,
@@ -995,17 +995,17 @@ describe(
           },
         );
         await assertHostScroller(
-          '#pane-feed .imp-md-table-wrap',
+          '#pane-chat .imp-md-table-wrap',
           `${vp.label} Chat md-table`,
           true,
         );
         await assertHostScroller(
-          '#pane-feed .imp-cb-scroll',
+          '#pane-chat .imp-cb-scroll',
           `${vp.label} Chat code-block`,
         );
 
         // Tall >720px <html-inline> frame remains vertically scrollable.
-        const tallHandle = await resolveFrameHandle('#pane-feed', 'tall-card');
+        const tallHandle = await resolveFrameHandle('#pane-chat', 'tall-card');
         const tall = (await evalJs(
           cdp!,
           `(() => { const d = document.documentElement; return { sh: d.scrollHeight, ch: d.clientHeight, oy: getComputedStyle(d).overflowY }; })()`,
@@ -1027,10 +1027,10 @@ describe(
           () =>
             evalBool(
               cdp!,
-              `document.querySelector('.imp-wb-chat-split')?.getAttribute('data-mobile-thread') === 'true'
-              && document.querySelectorAll('#pane-thread imp-frame[data-state="ready"]').length >= 4
-              && Boolean(document.querySelector('#pane-thread .imp-md-table-wrap'))
-              && Boolean(document.querySelector('#pane-thread .imp-cb-scroll'))`,
+              `document.querySelector('.imp-wb-page-split')?.getAttribute('data-mobile-detail') === 'true'
+              && document.querySelectorAll('#pane-chat-detail imp-frame[data-state="ready"]').length >= 4
+              && Boolean(document.querySelector('#pane-chat-detail .imp-md-table-wrap'))
+              && Boolean(document.querySelector('#pane-chat-detail .imp-cb-scroll'))`,
             ),
           `${vp.label} Thread Detail ready`,
         );
@@ -1038,7 +1038,7 @@ describe(
 
         await assertZeroRootOverflow(`${vp.label} Thread Detail`);
         await assertFrameScroller(
-          '#pane-thread',
+          '#pane-chat-detail',
           'wrapped-9col',
           '#wrap',
           `${vp.label} Thread wrapped-9col`,
@@ -1048,7 +1048,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-thread',
+          '#pane-chat-detail',
           'bare-card-9col',
           '#bare-card',
           `${vp.label} Thread bare-card-9col`,
@@ -1058,7 +1058,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-thread',
+          '#pane-chat-detail',
           'bare-body-9col',
           'body',
           `${vp.label} Thread bare-body-9col`,
@@ -1068,7 +1068,7 @@ describe(
           },
         );
         await assertFrameScroller(
-          '#pane-thread',
+          '#pane-chat-detail',
           'wide-pre',
           '#p',
           `${vp.label} Thread wide-pre`,
@@ -1077,12 +1077,12 @@ describe(
           },
         );
         await assertHostScroller(
-          '#pane-thread .imp-md-table-wrap',
+          '#pane-chat-detail .imp-md-table-wrap',
           `${vp.label} Thread md-table`,
           true,
         );
         await assertHostScroller(
-          '#pane-thread .imp-cb-scroll',
+          '#pane-chat-detail .imp-cb-scroll',
           `${vp.label} Thread code-block`,
         );
       });
@@ -1095,7 +1095,7 @@ describe(
         () =>
           evalBool(
             cdp!,
-            `Boolean(document.querySelector('#pane-feed [data-aux-id="kn-wide"]'))`,
+            `Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'))`,
           ),
         'Aux chips rendered',
       );
@@ -1146,7 +1146,7 @@ describe(
         () =>
           evalBool(
             cdp!,
-            `Boolean(document.querySelector('#pane-feed [data-aux-id="kn-wide"]'))`,
+            `Boolean(document.querySelector('#pane-chat [data-aux-id="kn-wide"]'))`,
           ),
         'Aux chips rendered',
       );
@@ -1154,7 +1154,7 @@ describe(
       // Aux dialog wide markdown table.
       await evalJs(
         cdp!,
-        `document.querySelector('#pane-feed [data-aux-id="kn-wide"]').click();`,
+        `document.querySelector('#pane-chat [data-aux-id="kn-wide"]').click();`,
       );
       await waitFor(
         () =>
@@ -1186,7 +1186,7 @@ describe(
       // under white-space: pre-wrap; a bare white-space: pre inside the dialog scrolls horizontally.
       await evalJs(
         cdp!,
-        `document.querySelector('#pane-feed [data-aux-id="kn-pre"]').click();`,
+        `document.querySelector('#pane-chat [data-aux-id="kn-pre"]').click();`,
       );
       await waitFor(
         () =>
@@ -1220,16 +1220,16 @@ describe(
         () =>
           evalBool(
             cdp!,
-            `document.querySelectorAll('#pane-thread imp-frame[data-state="ready"]').length >= 1
-            && Boolean(document.querySelector('#pane-thread .imp-md-table-wrap'))
-            && Boolean(document.querySelector('#pane-thread .imp-cb-scroll'))`,
+            `document.querySelectorAll('#pane-chat-detail imp-frame[data-state="ready"]').length >= 1
+            && Boolean(document.querySelector('#pane-chat-detail .imp-md-table-wrap'))
+            && Boolean(document.querySelector('#pane-chat-detail .imp-cb-scroll'))`,
           ),
         'Thread ready for edge-swipe guard',
       );
       const swipeResults = (await evalJs(
         cdp!,
         `(async () => {
-        const tp = document.querySelector('#pane-thread');
+        const tp = document.querySelector('#pane-chat-detail');
         const r = tp.getBoundingClientRect();
         const wb = window.__impWorkbench;
         const swipe = async (target, id, startOffset) => {
@@ -1278,7 +1278,7 @@ describe(
       assert.equal(
         swipeResults.onPane,
         '',
-        'edge swipe on plain #pane-thread must still close thread',
+        'edge swipe on plain #pane-chat-detail must still close thread',
       );
     });
 

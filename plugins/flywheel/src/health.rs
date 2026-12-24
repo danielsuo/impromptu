@@ -1990,7 +1990,8 @@ pub(super) async fn run_health_suites_with_trigger(
                         &report.metrics,
                         ratchet_ok,
                     );
-                    let (occ, binding_id) = if v.severity == HealthSeverity::Error && !pre_capped {
+                    let is_auto_triage_error = v.severity == HealthSeverity::Error && !pre_capped;
+                    let (occ, binding_id) = if is_auto_triage_error {
                         let rid = normalized_rule_id(suite, &v.gate_id);
                         let (rule_occ, ref rule_bid) = active_rule_state[&rid];
                         let effective_bid = rule_bid.clone().or_else(|| {
@@ -2001,7 +2002,8 @@ pub(super) async fn run_health_suites_with_trigger(
                         });
                         (rule_occ, effective_bid)
                     } else {
-                        // Warning/info/baseline-capped findings stay scorecard-only (`binding_id: None`).
+                        // Warning/info/baseline-capped findings stay scorecard-only unless an
+                        // operator explicitly materialized a binding via `/api/flywheel/health/findings`.
                         let fp_occ = match prev_v.as_ref() {
                             Some(p) => p.occurrence,
                             None => prev
@@ -2010,14 +2012,15 @@ pub(super) async fn run_health_suites_with_trigger(
                                 .map(|n| n.saturating_add(1))
                                 .unwrap_or(1),
                         };
-                        (fp_occ, None)
+                        let preserved_bid = prev_v.as_ref().and_then(|p| p.binding_id.clone());
+                        (fp_occ, preserved_bid)
                     };
                     let baseline_capped = policy::infer_baseline_capped_in_suite(
                         &v.gate_id,
                         v.severity,
                         explicit_cap,
                         Some(&effective_status),
-                        binding_id.is_some(),
+                        is_auto_triage_error && binding_id.is_some(),
                         &report.metrics,
                         ratchet_ok,
                     );

@@ -2,7 +2,7 @@
 
 import type { BadgeTone, ImpBadge } from '@imp/components/badge.js';
 import type { ImpPopover } from '@imp/components/popover.js';
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
@@ -171,6 +171,7 @@ export interface ProvenanceControllerOptions {
   readonly onNavigate: (target: ProvenanceNavTarget) => void;
   readonly onOpenTask?: ((taskId: string) => void) | undefined;
   readonly canOpenTask?: (() => boolean) | undefined;
+  readonly onOpenDiff?: ((change: string, taskId: string) => void) | undefined;
   readonly onOpenProfile?: ((raw: string, kind?: 'human' | 'agent' | 'system') => void) | undefined;
   readonly onOpenAgent?: ((handle: string) => void) | undefined;
   readonly onOpenHuman?: ((handle: string) => void) | undefined;
@@ -922,6 +923,7 @@ export function createProvenanceController(opts: ProvenanceControllerOptions): P
       },
       onOpenTask: opts.onOpenTask ? (id) => { close(); opts.onOpenTask!(id); } : undefined,
       canOpenTask: opts.canOpenTask,
+      onOpenDiff: opts.onOpenDiff ? (c, id) => { close(); opts.onOpenDiff!(c, id); } : undefined,
       getWorkById: opts.getWorkById,
       getWorkNode: opts.getWorkNode,
       getWorkEdges: opts.getWorkEdges,
@@ -1280,9 +1282,13 @@ function makePaneProvenance(opts: PaneProvenanceOptions) {
       return loadWorkReadSnapshot(opts.client!, id, { storeId, signal, hasNode: (nid) => Boolean(getWorkNode(nid)) });
     } : undefined,
     canOpenTask: () => Boolean(doc.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])')),
-    onOpenTask: (taskId) => {
+    onOpenTask: (task) => {
       opts.beforeNav?.();
-      void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task: taskId })).catch(() => {});
+      void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'tasks', task })).catch(() => {});
+    },
+    onOpenDiff: (change, task) => {
+      opts.beforeNav?.();
+      void Promise.resolve(ctx.dispatch('workbench.navigate', { view: 'diff', change, task })).catch(() => {});
     },
     getOriginsForWork: (workId) => resolveThreadOrigins({
       rootId: workId,

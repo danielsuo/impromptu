@@ -1,0 +1,345 @@
+name: Mobile UI Bundle
+
+on:
+  push:
+    branches: [main]
+    tags: ['mobile-v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - 'ui/**'
+      - 'plugins/*/ui/**'
+      - 'plugins/*/assets/**'
+      - 'plugins/*/plugin.toml'
+      - 'mobile/scripts/**'
+      - 'mobile/rust/**'
+      - '.github/workflows/ui-bundle.yml'
+  workflow_dispatch:
+    inputs:
+      deploy_pages:
+        description: 'Deploy signed OTA UI bundle to GitHub Pages (requires IMP_UI_BUNDLE_ED25519_PRIVATE_KEY and IMP_UI_BUNDLE_PUBLIC_KEY_HEX)'
+        type: boolean
+        required: false
+        default: true
+      min_app_version:
+        description: 'Optional minimum compatible iOS app semver override (X.Y.Z; must be <= current app version)'
+        type: string
+        required: false
+        default: ''
+      ui_version:
+        description: 'Optional ui_version override (default: deterministic 16-hex content digest)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-bundle-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect OTA UI Bundle Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ui_bundle_touched: ${{ steps.detect.outputs.ui_bundle_touched }}
+      ios_delivery: ${{ steps.detect.outputs.ios_delivery }}
+      ota_min_app_version: ${{ steps.detect.outputs.ota_min_app_version }}
+      mode: ${{ steps.detect.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify lockstep version & classify OTA UI bundle scope
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          VERSION="$(python3 ./mobile/scripts/release_meta.py check-sync --root .)"
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RESULT="$(python3 ./mobile/scripts/release_meta.py detect-changes \
+              --root . \
+              --before "${BEFORE_SHA}" \
+              --after "${AFTER_SHA}" \
+              --forced "${FORCED:-false}" \
+              --fetch-missing-before \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RESULT}"
+            python3 - "${RESULT}" "${VERSION}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print(f"### OTA UI bundle change detection (`v{sys.argv[2]}`)")
+          print(f"- Mode: `{d['mode']}`")
+          print(f"- OTA UI bundle touched: `{str(d['ui_bundle_touched']).lower()}` ({d['matched_ui_bundle_count']} matched)")
+          print(f"- iOS delivery path: `{d['ios_delivery']}` (min app `v{d['ota_min_app_version']}`)")
+          PY
+          elif [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == refs/tags/mobile-v* ]]; then
+            TAG_RAW="${RAW_REF#refs/tags/mobile-v}"
+            TAG_MIN="${TAG_RAW%%-*}"
+            if [[ ! "${TAG_MIN}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              TAG_MIN="${VERSION}"
+            fi
+            {
+              echo "ui_bundle_touched=true"
+              echo "ios_delivery=native-ios"
+              printf 'ota_min_app_version=%s\n' "${TAG_MIN}"
+              echo "mode=tag"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            MIN_VER="$(python3 ./mobile/scripts/release_meta.py ota-min-version --root . --rev HEAD)"
+            {
+              echo "ui_bundle_touched=true"
+              printf 'ios_delivery=%s\n' "${EVENT_NAME}"
+              printf 'ota_min_app_version=%s\n' "${MIN_VER}"
+              printf 'mode=%s\n' "${EVENT_NAME}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
+  build-and-verify:
+    name: Pack, Sign & Verify OTA UI Bundle
+    needs: [changes]
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ui_bundle_touched == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: ui-bundle-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'channel' }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    outputs:
+      should_deploy: ${{ steps.publish.outputs.should_deploy }}
+      ui_version: ${{ steps.publish.outputs.ui_version }}
+      asset_manifest_hash: ${{ steps.publish.outputs.asset_manifest_hash }}
+      min_app_version: ${{ steps.publish.outputs.min_app_version }}
+      file_count: ${{ steps.publish.outputs.file_count }}
+      plugin_count: ${{ steps.publish.outputs.plugin_count }}
+      total_bytes: ${{ steps.publish.outputs.total_bytes }}
+      signed: ${{ steps.publish.outputs.signed }}
+      public_key_hex: ${{ steps.publish.outputs.public_key_hex }}
+      manifest_relpath: ${{ steps.publish.outputs.manifest_relpath }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned TypeScript compiler outside workspace
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache mobile Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/rust -> target
+          cache-on-failure: true
+
+      - name: Build imp-mobile-demo verifier & signer
+        run: |
+          set -euo pipefail
+          cargo build \
+            --manifest-path mobile/rust/Cargo.toml \
+            --bin imp-mobile-demo \
+            --target-dir mobile/rust/target
+
+      - name: Run OTA bundle publish & release classification contract tests
+        run: |
+          set -euo pipefail
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          bash -n mobile/scripts/sync_bundle.sh
+          bash -n mobile/scripts/publish_ota_bundle.sh
+          bash -n mobile/tests/mobile_release_test.sh
+          bash -n mobile/tests/ota_bundle_publish_test.sh
+          ./mobile/tests/mobile_release_test.sh
+          ./mobile/tests/ota_bundle_publish_test.sh
+
+      - name: Pack, sign & fail-closed verify OTA UI bundle
+        id: publish
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DEPLOY_INPUT: ${{ inputs.deploy_pages }}
+          INPUT_MIN_APP_VERSION: ${{ inputs.min_app_version }}
+          INPUT_UI_VERSION: ${{ inputs.ui_version }}
+          DETECTED_MIN_APP_VERSION: ${{ needs.changes.outputs.ota_min_app_version }}
+          IMP_UI_BUNDLE_ED25519_PRIVATE_KEY: ${{ secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY }}
+          IMP_UI_BUNDLE_PUBLIC_KEY_HEX: ${{ vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX }}
+          IMP_UI_BUNDLE_KEY_ID: ${{ vars.IMP_UI_BUNDLE_KEY_ID }}
+        run: |
+          set -euo pipefail
+          set +x
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          SITE_DIR="${RUNNER_TEMP}/ota-site"
+
+          MIN_VER="${INPUT_MIN_APP_VERSION:-${DETECTED_MIN_APP_VERSION}}"
+          ARGS=(
+            --root .
+            --site-dir "${SITE_DIR}"
+            --demo-tool "${DEMO_BIN}"
+            --min-app-version "${MIN_VER}"
+            --skip-zone-a
+            --github-output "${GITHUB_OUTPUT}"
+          )
+          if [[ -n "${INPUT_UI_VERSION}" ]]; then
+            ARGS+=(--ui-version "${INPUT_UI_VERSION}")
+          fi
+
+          DEPLOY_ELIGIBLE="false"
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            DEPLOY_ELIGIBLE="true"
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" && "${DEPLOY_INPUT}" == "true" ]]; then
+            DEPLOY_ELIGIBLE="true"
+          fi
+
+          SHOULD_DEPLOY="false"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            # Never touch signing secrets or deploy on pull_request; run full
+            # unsigned SHA-256 + allowlist + demo.sqlite verification only.
+            unset IMP_UI_BUNDLE_ED25519_PRIVATE_KEY IMP_UI_BUNDLE_PUBLIC_KEY_HEX
+            ARGS+=(--allow-unsigned)
+          elif [[ -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY}" ]]; then
+            if [[ -z "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+              echo "::error::IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is configured, but variable IMP_UI_BUNDLE_PUBLIC_KEY_HEX is missing; pin the matching 64-hex public key."
+              exit 1
+            fi
+            # Fail-closed Ed25519 signing + verifying-key parity against IMP_UI_BUNDLE_PUBLIC_KEY_HEX.
+            if [[ "${DEPLOY_ELIGIBLE}" == "true" ]]; then
+              SHOULD_DEPLOY="true"
+            fi
+          elif [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+            # Public key is pinned in repository variables but private key is
+            # missing: fail closed instead of publishing an unsigned bundle.
+            echo "::error::IMP_UI_BUNDLE_PUBLIC_KEY_HEX is configured, but secret IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is missing."
+            exit 1
+          else
+            ARGS+=(--allow-unsigned)
+            if [[ "${DEPLOY_ELIGIBLE}" == "true" ]]; then
+              echo "::notice::Skipping GitHub Pages OTA publish: configure secret IMP_UI_BUNDLE_ED25519_PRIVATE_KEY and matching variable IMP_UI_BUNDLE_PUBLIC_KEY_HEX to publish signed live UI bundles."
+            fi
+          fi
+
+          SUMMARY="$(./mobile/scripts/publish_ota_bundle.sh "${ARGS[@]}")"
+          printf 'should_deploy=%s\n' "${SHOULD_DEPLOY}" >> "${GITHUB_OUTPUT}"
+          python3 - "${SUMMARY}" "${SHOULD_DEPLOY}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
+          import json, sys
+          s = json.loads(sys.argv[1])
+          deploy = sys.argv[2]
+          print("### Verified OTA UI bundle")
+          print(f"- UI version: `{s['ui_version']}` (asset manifest `{s['asset_manifest_hash']}`)")
+          print(f"- Minimum iOS app version: `v{s['min_app_version']}` (repo `v{s['app_version']}`)")
+          print(f"- Payload: `{s['files']}` files across `{s['plugins']}` plugin(s) (`{s['total_bytes']}` bytes)")
+          print(f"- Ed25519 signed: `{str(s['signed']).lower()}`" + (f" (public key `{s['public_key_hex']}`)" if s.get("public_key_hex") else ""))
+          print(f"- Deploy to GitHub Pages: `{deploy}`")
+          PY
+
+      - name: Upload GitHub Pages OTA artifact
+        if: steps.publish.outputs.should_deploy == 'true'
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: ${{ runner.temp }}/ota-site
+
+  deploy-pages:
+    name: Publish Signed OTA UI Bundle to GitHub Pages
+    needs: [changes, build-and-verify]
+    if: github.event_name != 'pull_request' && needs.build-and-verify.outputs.should_deploy == 'true' && needs.build-and-verify.outputs.signed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: ui-bundle-pages-deploy
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Deploy signed OTA UI bundle
+        id: deployment
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+
+      - name: Verify zero-redirect HTTPS endpoint & record summary
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          MANIFEST_REL: ${{ needs.build-and-verify.outputs.manifest_relpath }}
+          EXPECTED_MANIFEST_URL: ${{ vars.IMP_UI_BUNDLE_MANIFEST_URL }}
+          UI_VERSION: ${{ needs.build-and-verify.outputs.ui_version }}
+          MIN_APP_VERSION: ${{ needs.build-and-verify.outputs.min_app_version }}
+          FILE_COUNT: ${{ needs.build-and-verify.outputs.file_count }}
+          PUBLIC_KEY_HEX: ${{ needs.build-and-verify.outputs.public_key_hex }}
+          IOS_DELIVERY: ${{ needs.changes.outputs.ios_delivery }}
+        run: |
+          set -euo pipefail
+          BASE="${PAGE_URL%/}"
+          # GitHub Pages reports http:// when a custom-domain user site has
+          # https_enforced=false; always verify and advertise the https:// URL.
+          if [[ "${BASE}" == http://* ]]; then
+            BASE="https://${BASE#http://}"
+          fi
+          MANIFEST_URL="${BASE}/${MANIFEST_REL}"
+          ASSET_URL="${MANIFEST_URL%/*}/ui/dist/asset_manifest.json"
+          EXPECTED="${EXPECTED_MANIFEST_URL#"${EXPECTED_MANIFEST_URL%%[![:space:]]*}"}"
+          EXPECTED="${EXPECTED%"${EXPECTED##*[![:space:]]}"}"
+          if [[ -n "${EXPECTED}" && "${EXPECTED}" != "${MANIFEST_URL}" ]]; then
+            echo "::error::vars.IMP_UI_BUNDLE_MANIFEST_URL (${EXPECTED}) does not match deployed GitHub Pages HTTPS URL (${MANIFEST_URL})."
+            exit 1
+          fi
+          # Verify direct HTTP 200 with zero redirects (matching UIBundleManager's
+          # SameOriginBundleRedirectGuard and catching CNAME 301/302 or http:// downgrades).
+          for probe_url in "${MANIFEST_URL}" "${ASSET_URL}"; do
+            code="000"
+            for attempt in $(seq 1 12); do
+              if ! code="$(curl -sS --max-time 15 --max-redirs 0 -o /dev/null -w '%{http_code}' "${probe_url}")"; then
+                code="000"
+              fi
+              if [[ "${code}" == "200" ]]; then
+                break
+              fi
+              if [[ "${code}" =~ ^3[0-9]{2}$ ]]; then
+                echo "::error::OTA endpoint ${probe_url} returned HTTP ${code} redirect (must serve direct HTTP 200 on a single HTTPS origin)."
+                exit 1
+              fi
+              if [[ "${attempt}" -lt 12 ]]; then
+                sleep 5
+              fi
+            done
+            if [[ "${code}" != "200" ]]; then
+              echo "::error::OTA endpoint ${probe_url} did not return direct HTTP 200 after 12 attempts (last HTTP ${code})."
+              exit 1
+            fi
+          done
+          {
+            echo "### Published OTA UI bundle"
+            printf -- '- Manifest URL: `%s` (verified HTTP 200, zero redirects)\n' "${MANIFEST_URL}"
+            printf -- '- UI version: `%s` (min app `v%s`, `%s` files)\n' "${UI_VERSION}" "${MIN_APP_VERSION}" "${FILE_COUNT}"
+            printf -- '- Ed25519 verifying key: `%s`\n' "${PUBLIC_KEY_HEX}"
+            printf -- '- Delivery mode: `%s`\n' "${IOS_DELIVERY}"
+          } >> "${GITHUB_STEP_SUMMARY}"

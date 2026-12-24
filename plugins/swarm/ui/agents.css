@@ -10,6 +10,7 @@
       min-block-size: 0;
       background: var(--imp-surface-2);
       overflow-x: clip;
+      contain: layout style;
       font-variant-numeric: tabular-nums lining-nums;
     }
 
@@ -26,7 +27,7 @@
     .swarm-agents-bar {
       overflow-y: hidden;
       scrollbar-gutter: stable;
-      padding-block: var(--imp-space-2);
+      padding: var(--imp-space-2) 0;
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
@@ -68,9 +69,11 @@
     }
 
     .swarm-agent-row,
-    .swarm-agent-panel imp-row {
+    .swarm-agent-panel imp-row,
+    .swarm-agent-detail section > p {
       min-block-size: var(--imp-touch-min);
       border-radius: 0;
+      contain: layout style;
     }
 
     .swarm-agent-main,
@@ -159,7 +162,7 @@
       font-weight: var(--imp-fw-regular);
     }
 
-    .swarm-agent-model .imp-select-trigger:is(:hover, [aria-expanded='true']):not(:disabled) {
+    .swarm-agent-model .imp-select-trigger:is(:hover, [aria-expanded='true']):enabled {
       border-color: var(--imp-border-subtle);
       background: var(--imp-surface-2);
       color: var(--imp-fg);
@@ -302,6 +305,10 @@
       border: var(--imp-border-width) solid var(--imp-border-subtle);
       border-radius: var(--imp-radius-md);
       background: var(--imp-surface-1);
+    }
+
+    :scope[data-side] .swarm-agent-panel {
+      background: var(--imp-surface-2);
     }
 
     .swarm-agent-panel imp-row + imp-row {

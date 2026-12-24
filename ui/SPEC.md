@@ -1,6 +1,6 @@
 # Impromptu UI Architecture & Design System Specification (v2)
 
-> **Status:** Normative (`v2`, canonical) · **Scope:** `ui/{theme, core, components}`, `ui/src/`, `plugins/<name>/ui/`, `~/.config/impromptu/ui/`, `imp ui` · **Companion checklists:** `specs/ui-roadmap.md` (engine & migration slices), `specs/workbench.md` (3-plugin MVP Workbench), `specs/visual-style.md` (visual rubric).
+> **Status:** Normative (`v2`, canonical) · **Scope:** `ui/{theme, core, components}`, `ui/src/`, `plugins/<name>/ui/`, `~/.config/impromptu/ui/`, `imp ui` · **Companion checklists:** `specs/ui-roadmap.md` (engine & migration slices), `specs/workbench.md` (3-plugin MVP Workbench), `specs/visual-style.md` (visual rubric), `specs/instant-local-ui.md` (rendering, caching, prefetching & performance ratchets).
 
 Impromptu's UI engine (`ui/`) is a **100% domain-free, zero-dependency, zero-bundler ES2022 + CSS web GUI & operational workbench substrate** shipped inside a single Rust binary, with every domain surface built identically as a plugin or userland widget (`plugins/<name>/ui/` = `~/.config/impromptu/ui/`). Ten axioms govern every contract in this document:
 
@@ -93,7 +93,7 @@ plugins/<name>/ui/                    # Layer 4a — 1P ('first-party') & 3P OOP
 | `ui/theme/*` | *(none)* | `ui/core/*`, `ui/components/*`, `ui/gallery/*`, `plugins/*`, `fetch`, `window.__IMP_*` |
 | `ui/core/*` | `@imp/theme` | `ui/components/*` (incl. `createElement('imp-...')`), `ui/gallery/*`, `plugins/*`, network I/O outside `transports/*` & `sw.ts` |
 | `ui/components/<x>.ts` | `@imp/theme`, `@imp/core`, acyclic `./<y>` | `plugins/*`, `ui/gallery/*`, `ui/core/transports/*`, `fetch`, `EventSource`, `WebSocket`, `indexedDB`, domain identifiers |
-| `ui/gallery/*` | `@imp/theme`, `@imp/core`, `@imp/components`, `@imp/core/transports/memory` | `plugins/*`, `@imp/core/transports/store`, inclusion in production `asset_manifest.json` |
+| `ui/gallery/*` | `@imp/theme`, `@imp/core`, `@imp/components`, `@imp/core/transports/memory` | `plugins/*`, `@imp/core/host/*`, inclusion in production `asset_manifest.json` |
 | `plugins/<p>/ui/*` | `@imp/theme`, `@imp/core`, `@imp/components`, `@imp/components/*`, `./*` | `plugins/<q>/ui/*` (`q != p`), relative `../../../ui/*`, raw `fetch`/`EventSource`, `window.__IMP_*` |
 | `~/.config/impromptu/ui/*` | `@imp/theme`, `@imp/core`, `@imp/components` (or pure JSON) | `plugins/*`, direct network I/O, capabilities outside `WidgetTrust` |
 
@@ -105,7 +105,7 @@ plugins/<name>/ui/                    # Layer 4a — 1P ('first-party') & 3P OOP
     "@imp/theme": "/assets/<sha16>/ui/theme/index.js",
     "@imp/core": "/assets/<sha16>/ui/core/index.js",
     "@imp/core/plot-math": "/assets/<sha16>/ui/core/plot_math.js",
-    "@imp/core/transports/store": "/assets/<sha16>/ui/core/transports/store.js",
+    "@imp/core/host/store": "/assets/<sha16>/ui/core/host/store.js",
     "@imp/core/transports/memory": "/assets/<sha16>/ui/core/transports/memory.js",
     "@imp/components": "/assets/<sha16>/ui/components/index.js",
     "@imp/components/": "/assets/<sha16>/ui/components/"
@@ -1051,7 +1051,7 @@ export interface WebMcpRegistry {
 - Isolates all W3C WebMCP draft IDL differences in one leaf file: probes `navigator.modelContext?.registerTool` (with `AbortSignal` or returned unregister handle) and split `window.toolManager?.registerTool` / `document.modelContext`, syncing tool additions/removals differentially on microtask-coalesced changes. No other file in `ui/` references `modelContext` or `toolManager`.
 - Every browser WebMCP call enters `dispatch` with `source: 'webmcp'`, `actorLabel: 'Browser Agent (WebMCP)'`, and session taint tracking: once a browser-agent session reads a surface with `surfaceTainted === true`, `browser.ts` flips the session's `CapabilityManifest.tainted = true` (filtering mutating tools and rejecting writes with `E_TAINT_BLOCKED`) until the user explicitly clears or navigates cleanly.
 
-### 5.3 Server Relay (`ui/core/webmcp/server.ts`) & `imp ui` CLI
+### 5.3 Server Relay (`ui/core/host/webmcp_server.ts`) & `imp ui` CLI
 
 ```text
 imp ui state  [--pane <id>] [--key <k>|--ref <r>] [--client <tab-id>] [--json]
@@ -1410,7 +1410,7 @@ export type FrameBridgeMsg =
 **Five non-negotiable `<imp-frame>` security & interop invariants:**
 
 1. **Opaque origin + `blob:`-free HTTP-header CSP (closes `about:blank` blob-API recovery permanently):** `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` (never `allow-same-origin`, `allow-top-navigation`, or `allow-popups-to-escape-sandbox`), always served from a dedicated `/api/frame/<capability>` document response delivering `Content-Security-Policy` as an **HTTP response header** (so `frame-ancestors <origin>` is enforced by the browser — never `<meta>`-only, and explicit `<origin>` rather than `'self'` across the sandboxed opaque `null` origin). Two strict CSP profiles (`<origin>` = exact host origin; when `srcUrl` mounts a `'sandboxed'` plugin/userland bundle, the server appends **only** that frame's exact single-use `/plugin-assets/<plugin>/<sha16>/<cap>/` or `/user-assets/<sha16>/<cap>/` prefix — with scoped `Access-Control-Allow-Origin: null` — to `script-src`, `style-src`, `img-src`, and `font-src`):
-   - `protocol: 'imp'`: `default-src 'none'; script-src 'nonce-<128b>' <origin>/assets/<sha16>/ui/ [<cap-prefix>]; style-src 'nonce-<128b>' <origin>/assets/<sha16>/ui/ [<cap-prefix>]; img-src data: <origin>/assets/<sha16>/ui/ [<cap-prefix>]; font-src data: <origin>/assets/<sha16>/ui/ [<cap-prefix>]; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors <origin>`. Zero `blob:`, zero `'unsafe-inline'`, zero `'unsafe-eval'`; guest imports `@imp/{theme,core,components}` straight from CORS immutable `/assets/<sha16>/ui/*` (sharing one browser bytecode cache across all frames; `@imp/core/transports/store` omitted, `@imp/core` wired to `transports/frame.ts`) and uses CSSOM / `adoptedStyleSheets` for dynamic styles.
+   - `protocol: 'imp'`: `default-src 'none'; script-src 'nonce-<128b>' <origin>/assets/<sha16>/ui/ [<cap-prefix>]; style-src 'nonce-<128b>' <origin>/assets/<sha16>/ui/ [<cap-prefix>]; img-src data: <origin>/assets/<sha16>/ui/ [<cap-prefix>]; font-src data: <origin>/assets/<sha16>/ui/ [<cap-prefix>]; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors <origin>`. Zero `blob:`, zero `'unsafe-inline'`, zero `'unsafe-eval'`; guest imports `@imp/{theme,core,components}` straight from CORS immutable `/assets/<sha16>/ui/*` (sharing one browser bytecode cache across all frames; `@imp/core/host/*` and worker entrypoints omitted, `@imp/core` wired to `transports/frame.ts`) and uses CSSOM / `adoptedStyleSheets` for dynamic styles.
    - `protocol: 'mcp-apps'`: Identical HTTP-header policy plus `style-src-attr 'unsafe-inline'` only (never `style-src-elem`, never `script-src` relaxation) so third-party MCP Apps (SEP-1865 `ui://` bundles, speaking JSON-RPC 2.0 `ui/initialize`, `ui/notifications/host-context-changed`, `tools/call`) emitting inline HTML `style="..."` attributes or `setAttribute('style', ...)` render without breakage while `<style>` element injection remains blocked.
 2. **Private `MessageChannel` handshake:** Host validates the single initial `frame.hello` (`ev.source === iframe.contentWindow && ev.origin === 'null' && ev.data.initNonce === expected128b`), replies once transferring `channel.port2` with `{ frameId, theme, capabilities }`, and performs all subsequent `FrameBridgeMsg` exchanges exclusively over `channel.port1` (captured by the nonced bootstrap before guest evaluation and deleted from global scope).
 3. **Host-enforced `doors`, `reads`/`writes` & WebMCP projection:** `frame.state` and `frame.dispatch` validate against `props.capabilities` (`canRead`, `canWrite`, `clampTaintedManifest`); `frame.tools` (max `16`/frame, `<= 8` direct, control/bidi/link-stripped `<= 200`-char descriptions, schema depth `<= 5`, host door floor so guest tools cannot downgrade write/external actions to `'read'`) register strictly under `pane_<frameId>_<tool>` (cannot shadow host/plugin tools); `one-way` commands display the **parent's** host-fixed `<imp-confirm-gate>` (wrapping W3C WebMCP `client.requestUserInteraction()` when present) stamped `Sandbox <frameId>`. `frame.escape_focus` allows strictly `prev | next | region` traversal — zero arbitrary synthetic key-bubble into host `key.ts`.

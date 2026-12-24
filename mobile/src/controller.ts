@@ -1,14 +1,7 @@
 // Headless Zone A companion shell controller (specs/mobile-native.md §2.4, §3.3–§3.5, §4.2).
 // Owns cold-boot routing, mandatory origin confirmation, spoofed-ID fail-closed guards,
-// single-attempt loop-free offline fallback, and ephemeral zero-storage Try Demo state.
+// single-attempt loop-free offline fallback, native Zone B Demo Mode launch, and UI bundle updates.
 
-import {
-  type DemoSnapshot,
-  type DemoTaskPriority,
-  type DemoTaskStatus,
-  type DemoWorkspace,
-  createDemoWorkspace,
-} from './demo.js';
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
   type DiscoveryHandshake,
@@ -19,8 +12,12 @@ import {
   resolveTailscaleHint,
 } from './discovery.js';
 import {
+  type DemoOpenResult,
+  type DemoStoreAction,
   type InstanceOpenResult,
   type InstanceRoute,
+  type UiBundleCheckResult,
+  type UiBundleStatus,
   type ZoneAHostBridge,
   type ZoneANativeEvent,
   ZoneABridgeError,
@@ -64,8 +61,7 @@ export type ZoneAView =
   | 'confirm_origin'
   | 'switcher'
   | 'status'
-  | 'settings'
-  | 'demo';
+  | 'settings';
 
 export type ProbeUiState =
   | { readonly kind: 'idle' }
@@ -139,13 +135,12 @@ export interface OnboardingDraft {
   readonly busy: boolean;
 }
 
-export type DemoTab = 'channels' | 'tasks' | 'agents';
-
-export interface DemoUiState {
-  readonly tab: DemoTab;
-  readonly activeChannel: string;
-  readonly activeThreadId: string | null;
-  readonly snapshot: DemoSnapshot;
+/** Live state of the native embedded Real-UI + `demo.sqlite` session. */
+export interface DemoSessionState {
+  readonly active: boolean;
+  readonly busy: boolean;
+  readonly uiVersion: string | null;
+  readonly storeAction: DemoStoreAction | null;
 }
 
 export interface ZoneAState {
@@ -161,7 +156,9 @@ export interface ZoneAState {
   readonly onboarding: OnboardingDraft;
   readonly pendingConfirmation: OriginConfirmation | null;
   readonly statusCard: StatusCardState | null;
-  readonly demo: DemoUiState | null;
+  readonly demoSession: DemoSessionState;
+  readonly uiBundle: UiBundleStatus | null;
+  readonly uiBundleBusy: boolean;
   readonly notice: ZoneANotice | null;
   readonly bridgeKind: 'webkit' | 'fallback';
 }
@@ -223,8 +220,14 @@ export class ZoneAController {
   #onboarding: OnboardingDraft = emptyOnboarding();
   #pendingConfirmation: OriginConfirmation | null = null;
   #statusCard: StatusCardState | null = null;
-  #demoWorkspace: DemoWorkspace | null = null;
-  #demoState: DemoUiState | null = null;
+  #demoSession: DemoSessionState = Object.freeze({
+    active: false,
+    busy: false,
+    uiVersion: null,
+    storeAction: null,
+  });
+  #uiBundle: UiBundleStatus | null = null;
+  #uiBundleBusy = false;
   #notice: ZoneANotice | null = null;
   #probeGen = 0;
   #openGen = 0;
@@ -263,7 +266,9 @@ export class ZoneAController {
       onboarding: this.#onboarding,
       pendingConfirmation: this.#pendingConfirmation,
       statusCard: this.#statusCard,
-      demo: this.#demoState,
+      demoSession: this.#demoSession,
+      uiBundle: this.#uiBundle,
+      uiBundleBusy: this.#uiBundleBusy,
       notice: this.#notice,
       bridgeKind: this.#bridge.kind,
     });
@@ -280,9 +285,6 @@ export class ZoneAController {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#unsubscribeBridge();
-    this.#demoWorkspace?.dispose();
-    this.#demoWorkspace = null;
-    this.#demoState = null;
     this.#listeners.clear();
   }
 
@@ -495,6 +497,7 @@ export class ZoneAController {
     this.#pendingConfirmation = null;
     this.#view = 'settings';
     this.#emit();
+    void this.refreshUiBundleStatus();
   }
 
   async unlockBiometric(reason = 'Unlock Impromptu servers'): Promise<boolean> {
@@ -1338,7 +1341,7 @@ export class ZoneAController {
         if (changed) {
           await this.#bridge.saveRegistry(this.#registry);
         }
-        if (this.#view !== 'demo' && this.#view !== 'confirm_origin') {
+        if (this.#view !== 'confirm_origin') {
           if (this.#registry.instances.length === 0) {
             this.#view = 'onboarding';
           } else if (this.#view === 'onboarding' && this.#onboarding.probe.kind === 'idle' && !this.#onboarding.urlInput) {
@@ -1381,96 +1384,238 @@ export class ZoneAController {
         }
         return;
       }
+      case 'demo_exited': {
+        this.#demoSession = Object.freeze({
+          active: false,
+          busy: false,
+          uiVersion: this.#demoSession.uiVersion,
+          storeAction: this.#demoSession.storeAction,
+        });
+        this.#emit();
+        return;
+      }
+      case 'ui_bundle_updated': {
+        this.#uiBundle = event.status;
+        this.#emit();
+        return;
+      }
     }
   }
 
-  // ── Ephemeral offline Try Demo (zero bridge calls, zero Tier 1/2/3 writes) ──
+  // ── Native Zone B Demo Mode (real Impromptu Web UI + embedded SQLite Store) ──
 
-  async enterDemo(): Promise<void> {
-    this.#demoWorkspace?.dispose();
-    this.#demoWorkspace = await createDemoWorkspace({ now: this.#now });
-    const snap = await this.#demoWorkspace.snapshot();
-    this.#demoState = Object.freeze({
-      tab: 'channels',
-      activeChannel: snap.channels[0]?.name ?? 'general',
-      activeThreadId: null,
-      snapshot: snap,
-    });
-    this.#pendingConfirmation = null;
-    this.#view = 'demo';
+  async enterDemo(): Promise<DemoOpenResult | null> {
+    if (this.#disposed || this.#demoSession.busy) return null;
+    this.#demoSession = Object.freeze({ ...this.#demoSession, busy: true });
+    this.#notice = null;
     this.#emit();
+    try {
+      const res = await this.#bridge.openDemo();
+      if (this.#disposed) return res;
+      if (res.state === 'opened') {
+        this.#pendingConfirmation = null;
+        this.#demoSession = Object.freeze({
+          active: true,
+          busy: false,
+          uiVersion: res.uiVersion ?? null,
+          storeAction: res.storeAction ?? null,
+        });
+      } else {
+        this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
+        this.#notice = {
+          tone: 'danger',
+          message: res.reason ?? 'Demo workspace could not be opened on this device.',
+        };
+      }
+      this.#emit();
+      return res;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'Unable to start the demo workspace.',
+      };
+      this.#emit();
+      return null;
+    }
   }
 
-  async resetDemo(): Promise<void> {
-    if (!this.#demoWorkspace) return;
-    const snap = await this.#demoWorkspace.reset();
-    this.#demoState = Object.freeze({
-      tab: this.#demoState?.tab ?? 'channels',
-      activeChannel: snap.channels[0]?.name ?? 'general',
-      activeThreadId: null,
-      snapshot: snap,
-    });
+  async resetDemo(): Promise<DemoOpenResult | null> {
+    if (this.#disposed || this.#demoSession.busy) return null;
+    this.#demoSession = Object.freeze({ ...this.#demoSession, busy: true });
+    this.#notice = null;
     this.#emit();
+    try {
+      const res = await this.#bridge.resetDemo();
+      if (this.#disposed) return res;
+      if (res.state === 'opened') {
+        this.#demoSession = Object.freeze({
+          active: true,
+          busy: false,
+          uiVersion: res.uiVersion ?? null,
+          storeAction: res.storeAction ?? 'reset_from_bundle',
+        });
+        this.#notice = {
+          tone: 'info',
+          message: 'Demo Store reset from the bundled sample database.',
+        };
+      } else {
+        this.#demoSession = Object.freeze({ ...this.#demoSession, active: false, busy: false });
+        this.#notice = {
+          tone: 'danger',
+          message: res.reason ?? 'Unable to reset the demo Store.',
+        };
+      }
+      this.#emit();
+      return res;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#demoSession = Object.freeze({ ...this.#demoSession, busy: false });
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'Unable to reset the demo Store.',
+      };
+      this.#emit();
+      return null;
+    }
   }
 
-  exitDemo(): void {
-    this.#demoWorkspace?.dispose();
-    this.#demoWorkspace = null;
-    this.#demoState = null;
-    this.showSwitcher();
+  async exitDemo(): Promise<void> {
+    if (this.#disposed) return;
+    try {
+      await this.#bridge.exitDemo();
+    } finally {
+      this.#demoSession = Object.freeze({
+        active: false,
+        busy: false,
+        uiVersion: this.#demoSession.uiVersion,
+        storeAction: this.#demoSession.storeAction,
+      });
+      this.showSwitcher();
+    }
   }
 
-  setDemoTab(tab: DemoTab): void {
-    if (!this.#demoState) return;
-    this.#demoState = Object.freeze({ ...this.#demoState, tab });
-    this.#emit();
+  // ── Live UI asset bundle hot-reload (versioned + SHA-256 verified) ──
+
+  async refreshUiBundleStatus(): Promise<UiBundleStatus | null> {
+    if (this.#disposed) return null;
+    try {
+      const status = await this.#bridge.getUiBundleStatus();
+      if (!this.#disposed) {
+        this.#uiBundle = status;
+        this.#emit();
+      }
+      return status;
+    } catch {
+      return null;
+    }
   }
 
-  setDemoChannel(channel: string): void {
-    if (!this.#demoState) return;
-    this.#demoState = Object.freeze({ ...this.#demoState, activeChannel: channel, activeThreadId: null });
+  async checkUiBundle(manifestUrl?: string): Promise<UiBundleCheckResult | null> {
+    if (this.#disposed || this.#uiBundleBusy) return null;
+    this.#uiBundleBusy = true;
+    this.#notice = null;
     this.#emit();
+    try {
+      const trimmed = manifestUrl?.trim();
+      const res = await this.#bridge.checkUiBundle(trimmed ? { manifestUrl: trimmed } : {});
+      if (this.#disposed) return res;
+      this.#uiBundle = res.status;
+      this.#uiBundleBusy = false;
+      if (res.outcome === 'updated') {
+        this.#notice = {
+          tone: 'info',
+          message: `Updated Impromptu UI to ${res.status.activeVersion}.`,
+        };
+      } else if (res.outcome === 'up_to_date') {
+        this.#notice = {
+          tone: 'info',
+          message: `Impromptu UI is up to date (${res.status.activeVersion}).`,
+        };
+      } else if (res.outcome === 'pinned') {
+        this.#notice = {
+          tone: 'info',
+          message: `Pinned to bundled UI (${res.status.bundledVersion}).`,
+        };
+      } else if (res.outcome === 'rolled_back') {
+        this.#notice = {
+          tone: 'warning',
+          message: `Reverted to bundled UI (${res.status.bundledVersion}).`,
+        };
+      } else {
+        this.#notice = {
+          tone: 'warning',
+          message: res.reason ?? `Kept current UI (${res.status.activeVersion}).`,
+        };
+      }
+      this.#emit();
+      return res;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'UI update check failed.',
+      };
+      this.#emit();
+      return null;
+    }
   }
 
-  setDemoThread(threadId: string | null): void {
-    if (!this.#demoState) return;
-    this.#demoState = Object.freeze({ ...this.#demoState, activeThreadId: threadId });
+  async setUiBundlePinned(pinned: boolean): Promise<UiBundleStatus | null> {
+    if (this.#disposed || this.#uiBundleBusy) return null;
+    this.#uiBundleBusy = true;
     this.#emit();
+    try {
+      const status = await this.#bridge.setUiBundlePinned(pinned);
+      if (this.#disposed) return status;
+      this.#uiBundle = status;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'info',
+        message: pinned
+          ? `Pinned to bundled UI (${status.bundledVersion}).`
+          : `Live UI updates enabled (active: ${status.activeVersion}).`,
+      };
+      this.#emit();
+      return status;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'Unable to update UI pin preference.',
+      };
+      this.#emit();
+      return null;
+    }
   }
 
-  async postDemoMessage(text: string): Promise<void> {
-    if (!this.#demoWorkspace || !this.#demoState) return;
-    await this.#demoWorkspace.postMessage(
-      this.#demoState.activeChannel,
-      text,
-      this.#demoState.activeThreadId,
-    );
-    const snap = await this.#demoWorkspace.snapshot();
-    this.#demoState = Object.freeze({ ...this.#demoState, snapshot: snap });
+  async resetUiBundle(): Promise<UiBundleStatus | null> {
+    if (this.#disposed || this.#uiBundleBusy) return null;
+    this.#uiBundleBusy = true;
     this.#emit();
-  }
-
-  async createDemoTask(title: string, priority: DemoTaskPriority = 2): Promise<void> {
-    if (!this.#demoWorkspace || !this.#demoState) return;
-    await this.#demoWorkspace.createTask(title, priority);
-    const snap = await this.#demoWorkspace.snapshot();
-    this.#demoState = Object.freeze({ ...this.#demoState, snapshot: snap });
-    this.#emit();
-  }
-
-  async setDemoTaskStatus(taskId: string, status: DemoTaskStatus): Promise<void> {
-    if (!this.#demoWorkspace || !this.#demoState) return;
-    await this.#demoWorkspace.setTaskStatus(taskId, status);
-    const snap = await this.#demoWorkspace.snapshot();
-    this.#demoState = Object.freeze({ ...this.#demoState, snapshot: snap });
-    this.#emit();
-  }
-
-  async steerDemoAgent(agentId: string, note: string): Promise<void> {
-    if (!this.#demoWorkspace || !this.#demoState) return;
-    await this.#demoWorkspace.steerAgent(agentId, note);
-    const snap = await this.#demoWorkspace.snapshot();
-    this.#demoState = Object.freeze({ ...this.#demoState, snapshot: snap });
-    this.#emit();
+    try {
+      const status = await this.#bridge.resetUiBundle();
+      if (this.#disposed) return status;
+      this.#uiBundle = status;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'info',
+        message: `Reset to bundled UI (${status.bundledVersion}).`,
+      };
+      this.#emit();
+      return status;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'Unable to reset cached UI bundle.',
+      };
+      this.#emit();
+      return null;
+    }
   }
 }

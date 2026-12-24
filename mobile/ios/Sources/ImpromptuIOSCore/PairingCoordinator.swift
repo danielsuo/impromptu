@@ -87,6 +87,62 @@ public enum InstanceOpenPlan: Equatable, Sendable {
     case fallback(reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
 }
 
+/// Zero-network initial plan returned by `PairingCoordinator.beginOpen(...)` so native iOS can
+/// mount a valid, identity-matched warmed Zone B shell immediately in parallel with
+/// `probeServer` + `ensureSession` (§3.3).
+public enum InitialOpenPlan: Equatable, Sendable {
+    /// Mount the warmed cached shell immediately (or reuse a warm in-memory slot) for `generation`,
+    /// then run `completeOptimisticOpen(...)` concurrently.
+    case openOptimistic(
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        shellURL: URL,
+        expectedUIVersion: String,
+        principalHash: String,
+        timeoutSeconds: TimeInterval,
+        generation: UInt64,
+        registry: InstanceRegistry
+    )
+    /// Offline-only cached-shell boot (no parallel network probe).
+    case openOffline(
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        shellURL: URL,
+        expectedUIVersion: String,
+        timeoutSeconds: TimeInterval,
+        generation: UInt64,
+        registry: InstanceRegistry
+    )
+    /// Cold, un-stamped, latched, or update-blocked open: run sequential `prepareOpen(...)`
+    /// before mounting Zone B.
+    case awaitOnlineProbe(generation: UInt64)
+    /// Immediate fail-closed fallback to Zone A.
+    case fallback(reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
+}
+
+/// Outcome of the parallel `probeServer` + `ensureSession` check for an optimistic Zone B boot.
+public enum OptimisticOpenOutcome: Equatable, Sendable {
+    /// Identity and session verified: inject `session` cookie (if minted) into `WKHTTPCookieStore`
+    /// before notifying Zone B to resume live sync.
+    case promoteOnline(
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        entryURL: URL,
+        session: SessionMintResult?,
+        promotion: OptimisticPromotionTransition,
+        needsRewarm: Bool,
+        registry: InstanceRegistry
+    )
+    /// Transient offline/DNS/timeout/5xx/rate-limit failure: keep the already-mounted warmed Zone B
+    /// visible with zero reload/blanking and zero cache or credential wipe.
+    case stayOffline(registry: InstanceRegistry)
+    /// Fail-closed exit to Zone A (scoped `WKWebsiteDataStore` already wiped on `deviceRevoked`
+    /// and `identityMismatch`; HTTP cache + `offlineShell` only cleared on `authRequired`).
+    case abort(reason: FallbackReason, registry: InstanceRegistry, revoked: Bool)
+    /// Superseded or cancelled (for example by a rapid instance switch or escape-hatch exit).
+    case cancelled
+}
+
 /// Outcome of re-verifying handshake + refreshing session on foreground resume or reconnect (§5.4).
 public enum ReconnectOutcome: Equatable, Sendable {
     case stayOnline(session: SessionMintResult?, registry: InstanceRegistry)
@@ -109,6 +165,7 @@ public actor PairingCoordinator {
 
     private struct ActiveSession {
         let deviceId: String
+        let principalHash: String
         let expiresAtMs: Int64
     }
 
@@ -119,6 +176,11 @@ public actor PairingCoordinator {
     private let nowMs: @Sendable () -> Int64
 
     private var generations: [String: UInt64] = [:]
+    private var nextBootGeneration: UInt64 = 0
+    private var activeOpenGenerations: [String: UInt64] = [:]
+    /// Tracks the most recent foreground open request so a self-triggered abort inside
+    /// `ensureSession` (revocation/mismatch/401) is distinguished from an external switch/cancel.
+    private var currentOpenGeneration: UInt64?
     private var inFlightRefreshes: [String: InFlightRefresh] = [:]
     private var inFlightSessions: [String: InFlightSession] = [:]
     private var activeSessions: [String: ActiveSession] = [:]
@@ -164,8 +226,27 @@ public actor PairingCoordinator {
     }
 
     public func saveRegistry(_ registry: InstanceRegistry) throws -> InstanceRegistry {
+        let existing = try? registryStore.load()
+        var merged = registry
+        for idx in merged.instances.indices {
+            guard var shell = merged.instances[idx].offlineShell else { continue }
+            // Zone A's v1 parser omits native-stamped `(instance_id, principal_hash)` tags on
+            // round-trip; preserve them only for the matching persisted warm record so JS can
+            // neither drop nor forge optimistic-boot identity bindings.
+            if let prior = existing?.instance(forPairingId: merged.instances[idx].pairingId)?.offlineShell,
+               shell.warmedUIVersion == prior.warmedUIVersion,
+               shell.assetManifestHash == prior.assetManifestHash,
+               shell.warmedAtMs == prior.warmedAtMs {
+                shell.instanceId = prior.instanceId
+                shell.principalHash = prior.principalHash
+            } else {
+                shell.instanceId = nil
+                shell.principalHash = nil
+            }
+            merged.instances[idx].offlineShell = shell
+        }
         let credIds = try credentialStore.listPairingIds()
-        let reconciled = registry.reconcilingCredentials(presentPairingIds: Set(credIds))
+        let reconciled = merged.reconcilingCredentials(presentPairingIds: Set(credIds))
         try registryStore.save(reconciled.registry)
         return reconciled.registry
     }
@@ -231,9 +312,13 @@ public actor PairingCoordinator {
             requiresRepair: false,
             proxyHeaders: proxy
         )
-        // If re-pairing an existing slot as a different principal, wipe the prior partition first (§6.3).
-        if let existing, existing.principal != pair.principal {
+        // If re-pairing an existing slot as a different instance or principal, wipe the prior
+        // partition and clear any prior warm marker first.
+        if let existing,
+           existing.instanceId != pair.instanceId
+               || PrincipalHash.compute(existing.principal) != PrincipalHash.compute(pair.principal) {
             _ = await wipePartition(pairingId: canonical, uuid: parsed.uuid)
+            clearRegistryShellAfterWipe(pairingId: canonical)
         }
         do {
             try credentialStore.save(creds)
@@ -242,6 +327,7 @@ public actor PairingCoordinator {
         }
         generations[canonical, default: 0] &+= 1
         activeSessions.removeValue(forKey: canonical)
+        activeOpenGenerations.removeValue(forKey: canonical)
         bootMachines[canonical] = OfflineBootStateMachine()
         return PairExchangeResult(
             pairingId: canonical,
@@ -264,8 +350,11 @@ public actor PairingCoordinator {
         let canonical = parsed.canonical
         let existing = try? credentialStore.load(pairingId: canonical)
         let proxy = (existing?.origin == serverURL.origin.serialized) ? (existing?.proxyHeaders ?? [:]) : [:]
-        if let existing, existing.principal != pair.principal {
+        if let existing,
+           existing.instanceId != pair.instanceId
+               || PrincipalHash.compute(existing.principal) != PrincipalHash.compute(pair.principal) {
             _ = await wipePartition(pairingId: canonical, uuid: parsed.uuid)
+            clearRegistryShellAfterWipe(pairingId: canonical)
         }
         let now = nowMs()
         let creds = PairingCredentials(
@@ -302,6 +391,7 @@ public actor PairingCoordinator {
         }
         generations[canonical, default: 0] &+= 1
         activeSessions.removeValue(forKey: canonical)
+        activeOpenGenerations.removeValue(forKey: canonical)
         bootMachines[canonical] = OfflineBootStateMachine()
     }
 
@@ -365,6 +455,10 @@ public actor PairingCoordinator {
         )
         guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
             throw AuthError.cancelled
+        }
+        guard pair.instanceId == expectedInstanceId,
+              PrincipalHash.compute(pair.principal) == PrincipalHash.compute(current.principal) else {
+            throw AuthError.identityMismatch
         }
         let now = nowMs()
         let rotated = PairingCredentials(
@@ -438,9 +532,14 @@ public actor PairingCoordinator {
             let updated = try await handleOnlineAuthExpiry(pairingId: pairingId, uuid: uuid, credentials: nil)
             return .authExpired(registry: updated)
         }
-        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId) else {
-            setBlockFlag(.identityChanged, for: pairingId)
-            return .identityMismatch(registry: registry)
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
+        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId),
+              !(instance.offlineShell?.conflictsWithIdentity(
+                  instanceId: instance.instanceId,
+                  principalHash: expectedPrincipalHash
+              ) ?? false) else {
+            let updated = try await handleIdentityMismatch(pairingId: pairingId, uuid: uuid)
+            return .identityMismatch(registry: updated)
         }
         if creds.requiresRepair {
             return .authExpired(registry: registry)
@@ -476,7 +575,14 @@ public actor PairingCoordinator {
             guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
                 throw AuthError.cancelled
             }
-            activeSessions[pairingId] = ActiveSession(deviceId: minted.deviceId, expiresAtMs: minted.expiresAtMs)
+            guard PrincipalHash.compute(minted.principal) == expectedPrincipalHash else {
+                throw AuthError.identityMismatch
+            }
+            activeSessions[pairingId] = ActiveSession(
+                deviceId: minted.deviceId,
+                principalHash: expectedPrincipalHash,
+                expiresAtMs: minted.expiresAtMs
+            )
             return .refreshed(minted)
         } catch let authErr as AuthError {
             if case .expired = authErr, !didRotate {
@@ -495,7 +601,14 @@ public actor PairingCoordinator {
                     guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
                         throw AuthError.cancelled
                     }
-                    activeSessions[pairingId] = ActiveSession(deviceId: minted.deviceId, expiresAtMs: minted.expiresAtMs)
+                    guard PrincipalHash.compute(minted.principal) == expectedPrincipalHash else {
+                        throw AuthError.identityMismatch
+                    }
+                    activeSessions[pairingId] = ActiveSession(
+                        deviceId: minted.deviceId,
+                        principalHash: expectedPrincipalHash,
+                        expiresAtMs: minted.expiresAtMs
+                    )
                     return .refreshed(minted)
                 } catch let retryErr as AuthError {
                     return try await handleAuthFailure(
@@ -539,13 +652,39 @@ public actor PairingCoordinator {
             let result = try await disconnect(pairingId: pairingId, attemptServerRevoke: false)
             return .revoked(result)
         case .identityMismatch:
-            setBlockFlag(.identityChanged, for: pairingId)
-            return .identityMismatch(registry: try registryStore.load())
+            let updated = try await handleIdentityMismatch(pairingId: pairingId, uuid: uuid)
+            return .identityMismatch(registry: updated)
         case .offlineOrTransport, .rateLimited, .serverError, .cancelled,
              .missingCredentials, .invalidResponse, .storageFailure:
             // Never wipe cached UI, HTTP cache, offline_shell, or Keychain on offline/transient errors.
             throw error
         }
+    }
+
+    /// Fail-closed identity mismatch (`instance_id` or `principalHash` changed): fences & cancels
+    /// in-flight auth and optimistic boot generations, immediately detaches Zone B and wipes the
+    /// scoped `WKWebsiteDataStore`, clears `offline_shell` + `queued_outbox_count`, and blocks the
+    /// pairing behind `Identity changed` (retaining the Tier 2 row for Zone A's interstitial).
+    public func handleIdentityMismatch(
+        pairingId: String,
+        uuid: UUID
+    ) async throws -> InstanceRegistry {
+        let canonical = pairingId.lowercased()
+        generations[canonical, default: 0] &+= 1
+        inFlightRefreshes.removeValue(forKey: canonical)?.task.cancel()
+        inFlightSessions.removeValue(forKey: canonical)?.task.cancel()
+        activeSessions.removeValue(forKey: canonical)
+        cancelBootMachine(for: canonical, blockFlag: .identityChanged)
+
+        _ = await wipePartition(pairingId: canonical, uuid: uuid)
+
+        var registry = try registryStore.load()
+        _ = registry.updateInstance(pairingId: canonical) { inst in
+            inst.offlineShell = nil
+            inst.queuedOutboxCount = 0
+        }
+        try registryStore.save(registry)
+        return registry
     }
 
     /// Confirmed online `401` refresh expiry: clears ONLY disk/memory HTTP cache + `offline_shell`,
@@ -555,8 +694,9 @@ public actor PairingCoordinator {
         uuid: UUID,
         credentials: PairingCredentials?
     ) async throws -> InstanceRegistry {
-        activeSessions.removeValue(forKey: pairingId)
-        setBlockFlag(.repairRequired, for: pairingId)
+        let canonical = pairingId.lowercased()
+        activeSessions.removeValue(forKey: canonical)
+        cancelBootMachine(for: canonical, blockFlag: .repairRequired)
         await partitionManager.clearHTTPCache(uuid: uuid)
         if var creds = credentials {
             creds.accessToken = ""
@@ -565,7 +705,7 @@ public actor PairingCoordinator {
             try credentialStore.save(creds)
         }
         var registry = try registryStore.load()
-        _ = registry.updateInstance(pairingId: pairingId) { inst in
+        _ = registry.updateInstance(pairingId: canonical) { inst in
             inst.offlineShell = nil
         }
         try registryStore.save(registry)
@@ -594,11 +734,330 @@ public actor PairingCoordinator {
 
     // MARK: - Open & Reconnect Routing
 
-    public func prepareOpen(
+    /// Evaluates a saved pairing with zero network I/O so an unblocked, identity-matched warmed
+    /// `offlineShell` mounts immediately in parallel with `completeOptimisticOpen(...)`.
+    /// Cancels any prior in-flight optimistic open generation (including rapid A -> B switches).
+    public func beginOpen(
         pairingId: String,
         mode: InstanceOpenMode,
         route: InstanceRoute?,
         environment: NetworkEnvironment
+    ) async throws -> InitialOpenPlan {
+        cancelAllOptimisticOpens()
+
+        let snapshot = try loadReconciledRegistry()
+        var registry = snapshot.registry
+        guard let parsed = Identifiers.parsePairingId(pairingId),
+              let instance = registry.instance(forPairingId: parsed.canonical),
+              let serverURL = try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true) else {
+            return .fallback(reason: .instanceNotFound, registry: registry, revoked: false)
+        }
+        let canonical = parsed.canonical
+        guard let creds = try credentialStore.load(pairingId: canonical) else {
+            return .fallback(reason: .authRequired, registry: registry, revoked: false)
+        }
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
+        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId),
+              !(instance.offlineShell?.conflictsWithIdentity(
+                  instanceId: instance.instanceId,
+                  principalHash: expectedPrincipalHash
+              ) ?? false) else {
+            let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+            return .fallback(reason: .identityMismatch, registry: updated, revoked: false)
+        }
+        if creds.requiresRepair {
+            setBlockFlag(.repairRequired, for: canonical)
+            return .fallback(reason: .authRequired, registry: registry, revoked: false)
+        }
+
+        if mode == .offline || (mode == .auto && !environment.isSatisfied) {
+            return try planOfflineBootInitial(
+                instance: instance,
+                serverURL: serverURL,
+                creds: creds,
+                principalHash: expectedPrincipalHash,
+                route: route,
+                registry: &registry
+            )
+        }
+
+        let gen = allocateBootGeneration()
+        guard environment.isSatisfied else {
+            currentOpenGeneration = gen
+            return .awaitOnlineProbe(generation: gen)
+        }
+
+        if let flag = bootMachines[canonical]?.blockFlag {
+            switch flag {
+            case .identityChanged:
+                return .fallback(reason: .identityMismatch, registry: registry, revoked: false)
+            case .repairRequired:
+                return .fallback(reason: .authRequired, registry: registry, revoked: false)
+            case .updateNeeded:
+                currentOpenGeneration = gen
+                return .awaitOnlineProbe(generation: gen)
+            }
+        }
+
+        var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
+        let decision = machine.beginOptimisticBoot(
+            serverURL: serverURL,
+            offlineShell: instance.offlineShell,
+            hasValidCredentialSlot: true,
+            credentialRequiresRepair: creds.requiresRepair,
+            expectedInstanceId: instance.instanceId,
+            expectedPrincipalHash: expectedPrincipalHash,
+            route: route,
+            generation: gen
+        )
+        switch decision {
+        case let .loadCachedShell(url, expectedUIVersion, timeoutSeconds):
+            bootMachines[canonical] = machine
+            activeOpenGenerations[canonical] = gen
+            currentOpenGeneration = gen
+            let now = nowMs()
+            registry.activePairingId = canonical
+            _ = registry.updateInstance(pairingId: canonical) { inst in
+                inst.lastActiveAtMs = now
+            }
+            try registryStore.save(registry)
+            let updated = registry.instance(forPairingId: canonical) ?? instance
+            return .openOptimistic(
+                instance: updated,
+                serverURL: serverURL,
+                shellURL: url,
+                expectedUIVersion: expectedUIVersion,
+                principalHash: expectedPrincipalHash,
+                timeoutSeconds: timeoutSeconds,
+                generation: gen,
+                registry: registry
+            )
+        case .fallback(.identityMismatch):
+            let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+            return .fallback(reason: .identityMismatch, registry: updated, revoked: false)
+        case .fallback(.authRequired):
+            return .fallback(reason: .authRequired, registry: registry, revoked: false)
+        case .fallback:
+            currentOpenGeneration = gen
+            return .awaitOnlineProbe(generation: gen)
+        }
+    }
+
+    /// Runs `probeServer` + `ensureSession` in parallel with an optimistically mounted Zone B
+    /// shell and reconciles `generation` fail-closed.
+    public func completeOptimisticOpen(
+        pairingId: String,
+        generation: UInt64,
+        route: InstanceRoute?
+    ) async throws -> OptimisticOpenOutcome {
+        guard let parsed = Identifiers.parsePairingId(pairingId) else {
+            return .cancelled
+        }
+        let canonical = parsed.canonical
+        guard isOptimisticOpenActive(canonical, generation: generation), !Task.isCancelled else {
+            return .cancelled
+        }
+        var registry = try registryStore.load()
+        guard let instance = registry.instance(forPairingId: canonical),
+              let serverURL = try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true) else {
+            cancelBootMachine(for: canonical)
+            return finishOptimisticAbort(canonical, generation: generation, reason: .instanceNotFound, registry: registry, revoked: false)
+        }
+        guard let creds = try credentialStore.load(pairingId: canonical) else {
+            cancelBootMachine(for: canonical, blockFlag: .repairRequired)
+            return finishOptimisticAbort(canonical, generation: generation, reason: .authRequired, registry: registry, revoked: false)
+        }
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
+        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId),
+              !(instance.offlineShell?.conflictsWithIdentity(
+                  instanceId: instance.instanceId,
+                  principalHash: expectedPrincipalHash
+              ) ?? false) else {
+            let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+            return finishOptimisticAbort(canonical, generation: generation, reason: .identityMismatch, registry: updated, revoked: false)
+        }
+        if creds.requiresRepair {
+            cancelBootMachine(for: canonical, blockFlag: .repairRequired)
+            return finishOptimisticAbort(canonical, generation: generation, reason: .authRequired, registry: registry, revoked: false)
+        }
+
+        let probe = await apiClient.probeServer(
+            rawBaseURL: serverURL.baseURLString,
+            timeoutMs: ImpromptuConstants.defaultProbeTimeoutMs,
+            proxyHeaders: creds.proxyHeaders
+        )
+        guard isOptimisticOpenActive(canonical, generation: generation), !Task.isCancelled else {
+            return .cancelled
+        }
+
+        switch probe {
+        case let .ok(_, handshake):
+            guard handshake.instanceId == instance.instanceId else {
+                let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+                return finishOptimisticAbort(canonical, generation: generation, reason: .identityMismatch, registry: updated, revoked: false)
+            }
+            guard handshake.compatibility.isCompatible else {
+                cancelBootMachine(for: canonical, blockFlag: .updateNeeded)
+                registry = try registryStore.load()
+                _ = registry.updateInstance(pairingId: canonical) { $0.handshake = handshake.cached }
+                try registryStore.save(registry)
+                return finishOptimisticAbort(canonical, generation: generation, reason: .protocolSkew, registry: registry, revoked: false)
+            }
+
+            let sessionOutcome: SessionRefreshOutcome
+            do {
+                sessionOutcome = try await ensureSession(pairingId: canonical, forceRefresh: false)
+            } catch let authErr as AuthError {
+                if case .cancelled = authErr {
+                    return .cancelled
+                }
+                guard isOptimisticOpenActive(canonical, generation: generation), !Task.isCancelled else {
+                    return .cancelled
+                }
+                let latest = (try? registryStore.load()) ?? registry
+                if case let .offlineOrTransport(_, tlsFailed) = authErr, tlsFailed {
+                    cancelBootMachine(for: canonical)
+                    return finishOptimisticAbort(canonical, generation: generation, reason: .tlsFailed, registry: latest, revoked: false)
+                }
+                if case .missingCredentials = authErr {
+                    cancelBootMachine(for: canonical, blockFlag: .repairRequired)
+                    return finishOptimisticAbort(canonical, generation: generation, reason: .authRequired, registry: latest, revoked: false)
+                }
+                return finishOptimisticOffline(canonical, generation: generation, registry: latest)
+            }
+
+            let minted: SessionMintResult?
+            switch sessionOutcome {
+            case let .refreshed(result):
+                minted = result
+            case .stillValid:
+                minted = nil
+            case let .authExpired(updated):
+                return finishOptimisticAbort(canonical, generation: generation, reason: .authRequired, registry: updated, revoked: false)
+            case let .revoked(disconnectResult):
+                return finishOptimisticAbort(canonical, generation: generation, reason: .deviceRevoked, registry: disconnectResult.registry, revoked: true)
+            case let .identityMismatch(updated):
+                return finishOptimisticAbort(canonical, generation: generation, reason: .identityMismatch, registry: updated, revoked: false)
+            }
+
+            guard isOptimisticOpenActive(canonical, generation: generation), !Task.isCancelled else {
+                return .cancelled
+            }
+            if let active = activeSessions[canonical], active.principalHash != expectedPrincipalHash {
+                let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+                return finishOptimisticAbort(canonical, generation: generation, reason: .identityMismatch, registry: updated, revoked: false)
+            }
+
+            let now = nowMs()
+            registry = try registryStore.load()
+            registry.activePairingId = canonical
+            var needsRewarm = false
+            _ = registry.updateInstance(pairingId: canonical) { inst in
+                inst.displayName = handshake.displayName
+                inst.handshake = handshake.cached
+                inst.lastConnectedAtMs = now
+                inst.lastActiveAtMs = now
+                inst.unreadCount = 0
+                needsRewarm = Self.syncOfflineShellAfterVerifiedHandshake(
+                    &inst,
+                    handshake: handshake,
+                    principalHash: expectedPrincipalHash
+                )
+            }
+            try registryStore.save(registry)
+            guard let updatedInstance = registry.instance(forPairingId: canonical),
+                  let entryURL = serverURL.onlineEntryURL(route: route) else {
+                cancelBootMachine(for: canonical)
+                return finishOptimisticAbort(canonical, generation: generation, reason: .instanceNotFound, registry: registry, revoked: false)
+            }
+
+            var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
+            let promotion = machine.promoteOptimisticToOnline(generation: generation)
+            bootMachines[canonical] = machine
+            if promotion == .stale {
+                return .cancelled
+            }
+            if promotion != .awaitingShellReady {
+                activeOpenGenerations.removeValue(forKey: canonical)
+                if currentOpenGeneration == generation {
+                    currentOpenGeneration = nil
+                }
+            }
+            return .promoteOnline(
+                instance: updatedInstance,
+                serverURL: serverURL,
+                entryURL: entryURL,
+                session: minted,
+                promotion: promotion,
+                needsRewarm: needsRewarm,
+                registry: registry
+            )
+
+        case .ssoRequired:
+            cancelBootMachine(for: canonical)
+            let latest = (try? registryStore.load()) ?? registry
+            return finishOptimisticAbort(canonical, generation: generation, reason: .ssoRequired, registry: latest, revoked: false)
+
+        case .legacy:
+            cancelBootMachine(for: canonical, blockFlag: .updateNeeded)
+            let latest = (try? registryStore.load()) ?? registry
+            return finishOptimisticAbort(canonical, generation: generation, reason: .legacyServer, registry: latest, revoked: false)
+
+        case let .unreachable(_, _, tlsFailed, _):
+            let latest = (try? registryStore.load()) ?? registry
+            if tlsFailed {
+                cancelBootMachine(for: canonical)
+                return finishOptimisticAbort(canonical, generation: generation, reason: .tlsFailed, registry: latest, revoked: false)
+            }
+            return finishOptimisticOffline(canonical, generation: generation, registry: latest)
+        }
+    }
+
+    /// Cancels an active optimistic (or offline) open generation for `pairingId` without wiping
+    /// caches or credentials, advancing its boot generation so late `reportShellState` events are ignored.
+    public func cancelOptimisticOpen(pairingId: String, generation: UInt64? = nil) {
+        let canonical = pairingId.lowercased()
+        if let generation {
+            let matchesOpen = activeOpenGenerations[canonical] == generation
+            let matchesBoot = bootMachines[canonical]?.bootGeneration == generation
+            if currentOpenGeneration == generation {
+                currentOpenGeneration = nil
+            }
+            guard matchesOpen || matchesBoot else { return }
+            if matchesOpen {
+                activeOpenGenerations.removeValue(forKey: canonical)
+            }
+        } else if let removed = activeOpenGenerations.removeValue(forKey: canonical),
+                  currentOpenGeneration == removed {
+            currentOpenGeneration = nil
+        }
+        if var machine = bootMachines[canonical] {
+            machine.cancelBoot(nextGeneration: allocateBootGeneration())
+            bootMachines[canonical] = machine
+        }
+    }
+
+    /// Marks an already-warm in-memory LRU slot ready for `generation` and drains buffered routes once.
+    public func markOptimisticWarmSlotReady(pairingId: String, generation: UInt64) -> [InstanceRoute]? {
+        let canonical = pairingId.lowercased()
+        guard var machine = bootMachines[canonical] else { return nil }
+        let routes = machine.markOptimisticWarmSlotReady(generation: generation)
+        bootMachines[canonical] = machine
+        if !machine.isOptimisticBoot, activeOpenGenerations[canonical] == generation {
+            activeOpenGenerations.removeValue(forKey: canonical)
+            if currentOpenGeneration == generation {
+                currentOpenGeneration = nil
+            }
+        }
+        return routes
+    }
+
+    public func prepareOpen(
+        pairingId: String,
+        mode: InstanceOpenMode,
+        route: InstanceRoute?,
+        environment: NetworkEnvironment,
+        expectedOpenGeneration: UInt64? = nil
     ) async throws -> InstanceOpenPlan {
         let snapshot = try loadReconciledRegistry()
         var registry = snapshot.registry
@@ -611,9 +1070,14 @@ public actor PairingCoordinator {
         guard let creds = try credentialStore.load(pairingId: canonical) else {
             return .fallback(reason: .authRequired, registry: registry, revoked: false)
         }
-        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId) else {
-            setBlockFlag(.identityChanged, for: canonical)
-            return .fallback(reason: .identityMismatch, registry: registry, revoked: false)
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
+        guard creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId),
+              !(instance.offlineShell?.conflictsWithIdentity(
+                  instanceId: instance.instanceId,
+                  principalHash: expectedPrincipalHash
+              ) ?? false) else {
+            let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+            return .fallback(reason: .identityMismatch, registry: updated, revoked: false)
         }
         if creds.requiresRepair {
             setBlockFlag(.repairRequired, for: canonical)
@@ -625,6 +1089,7 @@ public actor PairingCoordinator {
                 instance: instance,
                 serverURL: serverURL,
                 creds: creds,
+                principalHash: expectedPrincipalHash,
                 route: route,
                 registry: &registry
             )
@@ -635,11 +1100,14 @@ public actor PairingCoordinator {
             timeoutMs: ImpromptuConstants.defaultProbeTimeoutMs,
             proxyHeaders: creds.proxyHeaders
         )
+        if let expectedOpenGeneration, currentOpenGeneration != expectedOpenGeneration {
+            return .fallback(reason: .serverUnreachable, registry: (try? registryStore.load()) ?? registry, revoked: false)
+        }
         switch probe {
         case let .ok(_, handshake):
             guard handshake.instanceId == instance.instanceId else {
-                setBlockFlag(.identityChanged, for: canonical)
-                return .fallback(reason: .identityMismatch, registry: registry, revoked: false)
+                let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+                return .fallback(reason: .identityMismatch, registry: updated, revoked: false)
             }
             guard handshake.compatibility.isCompatible else {
                 setBlockFlag(.updateNeeded, for: canonical)
@@ -652,6 +1120,9 @@ public actor PairingCoordinator {
             do {
                 sessionOutcome = try await ensureSession(pairingId: canonical, forceRefresh: false)
             } catch let authErr as AuthError {
+                if let expectedOpenGeneration, currentOpenGeneration != expectedOpenGeneration {
+                    return .fallback(reason: .serverUnreachable, registry: (try? registryStore.load()) ?? registry, revoked: false)
+                }
                 if case let .offlineOrTransport(_, tlsFailed) = authErr {
                     if tlsFailed {
                         return .fallback(reason: .tlsFailed, registry: registry, revoked: false)
@@ -661,6 +1132,7 @@ public actor PairingCoordinator {
                             instance: instance,
                             serverURL: serverURL,
                             creds: creds,
+                            principalHash: expectedPrincipalHash,
                             route: route,
                             registry: &registry
                         )
@@ -685,13 +1157,20 @@ public actor PairingCoordinator {
 
             let now = nowMs()
             registry = try registryStore.load()
-            registry.activePairingId = canonical
+            if expectedOpenGeneration == nil || currentOpenGeneration == expectedOpenGeneration {
+                registry.activePairingId = canonical
+            }
             _ = registry.updateInstance(pairingId: canonical) { inst in
                 inst.displayName = handshake.displayName
                 inst.handshake = handshake.cached
                 inst.lastConnectedAtMs = now
                 inst.lastActiveAtMs = now
                 inst.unreadCount = 0
+                _ = Self.syncOfflineShellAfterVerifiedHandshake(
+                    &inst,
+                    handshake: handshake,
+                    principalHash: expectedPrincipalHash
+                )
             }
             try registryStore.save(registry)
             guard let updatedInstance = registry.instance(forPairingId: canonical),
@@ -722,6 +1201,7 @@ public actor PairingCoordinator {
                     instance: instance,
                     serverURL: serverURL,
                     creds: creds,
+                    principalHash: expectedPrincipalHash,
                     route: route,
                     registry: &registry
                 )
@@ -730,21 +1210,26 @@ public actor PairingCoordinator {
         }
     }
 
-    private func planOfflineBoot(
+    private func planOfflineBootInitial(
         instance: SavedInstance,
         serverURL: NormalizedServerURL,
         creds: PairingCredentials,
+        principalHash: String,
         route: InstanceRoute?,
         registry: inout InstanceRegistry
-    ) throws -> InstanceOpenPlan {
+    ) throws -> InitialOpenPlan {
         let canonical = instance.pairingId.lowercased()
+        let gen = allocateBootGeneration()
         var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
         let decision = machine.beginOfflineBoot(
             serverURL: serverURL,
             offlineShell: instance.offlineShell,
             hasValidCredentialSlot: true,
             credentialRequiresRepair: creds.requiresRepair,
-            route: route
+            route: route,
+            expectedInstanceId: instance.instanceId,
+            expectedPrincipalHash: principalHash,
+            generation: gen
         )
         bootMachines[canonical] = machine
         switch decision {
@@ -762,10 +1247,43 @@ public actor PairingCoordinator {
                 shellURL: url,
                 expectedUIVersion: expectedUIVersion,
                 timeoutSeconds: timeoutSeconds,
+                generation: gen,
                 registry: registry
             )
         case let .fallback(reason):
             return .fallback(reason: reason, registry: registry, revoked: false)
+        }
+    }
+
+    private func planOfflineBoot(
+        instance: SavedInstance,
+        serverURL: NormalizedServerURL,
+        creds: PairingCredentials,
+        principalHash: String,
+        route: InstanceRoute?,
+        registry: inout InstanceRegistry
+    ) throws -> InstanceOpenPlan {
+        switch try planOfflineBootInitial(
+            instance: instance,
+            serverURL: serverURL,
+            creds: creds,
+            principalHash: principalHash,
+            route: route,
+            registry: &registry
+        ) {
+        case let .openOffline(updated, srv, url, expectedUIVersion, timeoutSeconds, _, reg):
+            return .openOffline(
+                instance: updated,
+                serverURL: srv,
+                shellURL: url,
+                expectedUIVersion: expectedUIVersion,
+                timeoutSeconds: timeoutSeconds,
+                registry: reg
+            )
+        case let .fallback(reason, reg, revoked):
+            return .fallback(reason: reason, registry: reg, revoked: revoked)
+        case .openOptimistic, .awaitOnlineProbe:
+            return .fallback(reason: .offlineNotWarmed, registry: registry, revoked: false)
         }
     }
 
@@ -779,12 +1297,16 @@ public actor PairingCoordinator {
         guard environment.isSatisfied else {
             return .stayOffline(registry: registry)
         }
-        let canonical = pairingId.lowercased()
+        guard let parsed = Identifiers.parsePairingId(pairingId) else {
+            return .fallback(reason: .authRequired, registry: registry, revoked: false)
+        }
+        let canonical = parsed.canonical
         guard let instance = registry.instance(forPairingId: canonical),
               let serverURL = try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true),
               let creds = try credentialStore.load(pairingId: canonical) else {
             return .fallback(reason: .authRequired, registry: registry, revoked: false)
         }
+        let expectedPrincipalHash = PrincipalHash.compute(creds.principal)
         let probe = await apiClient.probeServer(
             rawBaseURL: serverURL.baseURLString,
             timeoutMs: ImpromptuConstants.defaultProbeTimeoutMs,
@@ -793,8 +1315,8 @@ public actor PairingCoordinator {
         switch probe {
         case let .ok(_, handshake):
             guard handshake.instanceId == instance.instanceId else {
-                setBlockFlag(.identityChanged, for: canonical)
-                return .fallback(reason: .identityMismatch, registry: registry, revoked: false)
+                let updated = try await handleIdentityMismatch(pairingId: canonical, uuid: parsed.uuid)
+                return .fallback(reason: .identityMismatch, registry: updated, revoked: false)
             }
             guard handshake.compatibility.isCompatible else {
                 setBlockFlag(.updateNeeded, for: canonical)
@@ -806,10 +1328,10 @@ public actor PairingCoordinator {
                 let outcome = try await ensureSession(pairingId: canonical, forceRefresh: false)
                 switch outcome {
                 case let .refreshed(minted):
-                    registry = try updateHandshakeAfterReconnect(canonical, handshake: handshake)
+                    registry = try updateHandshakeAfterReconnect(canonical, handshake: handshake, principalHash: expectedPrincipalHash)
                     return .stayOnline(session: minted, registry: registry)
                 case .stillValid:
-                    registry = try updateHandshakeAfterReconnect(canonical, handshake: handshake)
+                    registry = try updateHandshakeAfterReconnect(canonical, handshake: handshake, principalHash: expectedPrincipalHash)
                     return .stayOnline(session: nil, registry: registry)
                 case let .authExpired(updated):
                     return .fallback(reason: .authRequired, registry: updated, revoked: false)
@@ -839,7 +1361,8 @@ public actor PairingCoordinator {
 
     private func updateHandshakeAfterReconnect(
         _ pairingId: String,
-        handshake: DiscoveryHandshake
+        handshake: DiscoveryHandshake,
+        principalHash: String
     ) throws -> InstanceRegistry {
         var registry = try registryStore.load()
         let now = nowMs()
@@ -847,9 +1370,32 @@ public actor PairingCoordinator {
             inst.displayName = handshake.displayName
             inst.handshake = handshake.cached
             inst.lastConnectedAtMs = now
+            _ = Self.syncOfflineShellAfterVerifiedHandshake(
+                &inst,
+                handshake: handshake,
+                principalHash: principalHash
+            )
         }
         try registryStore.save(registry)
         return registry
+    }
+
+    private static func syncOfflineShellAfterVerifiedHandshake(
+        _ inst: inout SavedInstance,
+        handshake: DiscoveryHandshake,
+        principalHash: String
+    ) -> Bool {
+        guard var shell = inst.offlineShell else { return false }
+        if !shell.conflictsWithIdentity(instanceId: inst.instanceId, principalHash: principalHash) {
+            if shell.instanceId == nil { shell.instanceId = inst.instanceId }
+            if shell.principalHash == nil { shell.principalHash = principalHash }
+        }
+        if shell.warmedUIVersion != handshake.uiVersion
+            || shell.assetManifestHash != handshake.assetManifestHash {
+            shell.needsRewarm = true
+        }
+        inst.offlineShell = shell
+        return shell.needsRewarm
     }
 
     // MARK: - Offline Boot & Shell Warm State
@@ -862,8 +1408,20 @@ public actor PairingCoordinator {
 
     public func recordWarm(pairingId: String, report: WarmReport) throws -> InstanceRegistry {
         let canonical = pairingId.lowercased()
-        let state = try report.toOfflineShellState(warmedAtMs: nowMs())
         var registry = try registryStore.load()
+        guard bootMachines[canonical]?.blockFlag == nil,
+              let instance = registry.instance(forPairingId: canonical),
+              let serverURL = try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true),
+              let creds = try credentialStore.load(pairingId: canonical),
+              !creds.requiresRepair,
+              creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId) else {
+            return registry
+        }
+        let state = try report.toOfflineShellState(
+            warmedAtMs: nowMs(),
+            instanceId: instance.instanceId,
+            principalHash: PrincipalHash.compute(creds.principal)
+        )
         _ = registry.updateInstance(pairingId: canonical) { $0.offlineShell = state }
         try registryStore.save(registry)
         var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
@@ -895,12 +1453,24 @@ public actor PairingCoordinator {
 
     public func applyBootEvent(
         pairingId: String,
+        generation: UInt64? = nil,
         _ mutate: @Sendable (inout OfflineBootStateMachine) -> OfflineBootTransition
     ) throws -> (transition: OfflineBootTransition, registry: InstanceRegistry?) {
         let canonical = pairingId.lowercased()
+        if let generation {
+            guard let existing = bootMachines[canonical], existing.bootGeneration == generation else {
+                return (.none, nil)
+            }
+        }
         var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
         let transition = mutate(&machine)
         bootMachines[canonical] = machine
+        if !machine.isOptimisticBoot, activeOpenGenerations[canonical] == machine.bootGeneration {
+            activeOpenGenerations.removeValue(forKey: canonical)
+            if currentOpenGeneration == machine.bootGeneration {
+                currentOpenGeneration = nil
+            }
+        }
 
         switch transition {
         case .fallbackAndClearShell, .clearOfflineShellOnly:
@@ -918,10 +1488,18 @@ public actor PairingCoordinator {
         }
     }
 
+    public func currentBootGeneration(pairingId: String) -> UInt64? {
+        bootMachines[pairingId.lowercased()]?.bootGeneration
+    }
+
     public func markOnlineLoadSucceeded(pairingId: String) -> [InstanceRoute] {
         let canonical = pairingId.lowercased()
+        if let removed = activeOpenGenerations.removeValue(forKey: canonical),
+           currentOpenGeneration == removed {
+            currentOpenGeneration = nil
+        }
         var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
-        let routes = machine.markOnlineLoadSucceeded()
+        let routes = machine.markOnlineLoadSucceeded(nextGeneration: allocateBootGeneration())
         bootMachines[canonical] = machine
         return routes
     }
@@ -936,13 +1514,95 @@ public actor PairingCoordinator {
 
     public func markWebViewEvicted(pairingId: String) {
         let canonical = pairingId.lowercased()
+        if let removed = activeOpenGenerations.removeValue(forKey: canonical),
+           currentOpenGeneration == removed {
+            currentOpenGeneration = nil
+        }
         guard var machine = bootMachines[canonical] else { return }
-        machine.resetForEviction()
+        machine.resetForEviction(nextGeneration: allocateBootGeneration())
         bootMachines[canonical] = machine
     }
 
     public func isOfflineBootLatched(pairingId: String) -> Bool {
         bootMachines[pairingId.lowercased()]?.offlineBootFailed ?? false
+    }
+
+    private func allocateBootGeneration() -> UInt64 {
+        if nextBootGeneration >= UInt64(ImpromptuConstants.maxSafeJSInteger) {
+            nextBootGeneration = 0
+        }
+        nextBootGeneration += 1
+        return nextBootGeneration
+    }
+
+    private func isOptimisticOpenActive(_ canonical: String, generation: UInt64) -> Bool {
+        currentOpenGeneration == generation && activeOpenGenerations[canonical] == generation
+    }
+
+    private func cancelAllOptimisticOpens() {
+        let keys = Array(activeOpenGenerations.keys)
+        for key in keys {
+            activeOpenGenerations.removeValue(forKey: key)
+            if var machine = bootMachines[key] {
+                machine.cancelBoot(nextGeneration: allocateBootGeneration())
+                bootMachines[key] = machine
+            }
+        }
+        currentOpenGeneration = nil
+    }
+
+    private func cancelBootMachine(for canonical: String, blockFlag: PairingBlockFlag? = nil) {
+        activeOpenGenerations.removeValue(forKey: canonical)
+        var machine = bootMachines[canonical] ?? OfflineBootStateMachine()
+        machine.cancelBoot(nextGeneration: allocateBootGeneration())
+        if let blockFlag {
+            machine.setBlockFlag(blockFlag)
+        }
+        bootMachines[canonical] = machine
+    }
+
+    private func finishOptimisticAbort(
+        _ canonical: String,
+        generation: UInt64,
+        reason: FallbackReason,
+        registry: InstanceRegistry,
+        revoked: Bool
+    ) -> OptimisticOpenOutcome {
+        guard currentOpenGeneration == generation, !Task.isCancelled else {
+            return .cancelled
+        }
+        activeOpenGenerations.removeValue(forKey: canonical)
+        currentOpenGeneration = nil
+        return .abort(reason: reason, registry: registry, revoked: revoked)
+    }
+
+    private func finishOptimisticOffline(
+        _ canonical: String,
+        generation: UInt64,
+        registry: InstanceRegistry
+    ) -> OptimisticOpenOutcome {
+        guard isOptimisticOpenActive(canonical, generation: generation), !Task.isCancelled else {
+            return .cancelled
+        }
+        activeOpenGenerations.removeValue(forKey: canonical)
+        currentOpenGeneration = nil
+        if var machine = bootMachines[canonical] {
+            guard machine.settleOptimisticOffline(generation: generation) else {
+                return .cancelled
+            }
+            bootMachines[canonical] = machine
+        }
+        return .stayOffline(registry: registry)
+    }
+
+    private func clearRegistryShellAfterWipe(pairingId: String) {
+        guard var registry = try? registryStore.load() else { return }
+        if registry.updateInstance(pairingId: pairingId, { inst in
+            inst.offlineShell = nil
+            inst.queuedOutboxCount = 0
+        }) {
+            try? registryStore.save(registry)
+        }
     }
 
     private func setBlockFlag(_ flag: PairingBlockFlag?, for pairingId: String) {
@@ -967,6 +1627,7 @@ public actor PairingCoordinator {
         inFlightRefreshes.removeValue(forKey: canonical)?.task.cancel()
         inFlightSessions.removeValue(forKey: canonical)?.task.cancel()
         activeSessions.removeValue(forKey: canonical)
+        activeOpenGenerations.removeValue(forKey: canonical)
         bootMachines.removeValue(forKey: canonical)
 
         let existingCreds = try? credentialStore.load(pairingId: canonical)

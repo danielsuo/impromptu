@@ -215,7 +215,7 @@ fn row_data_to_json(row: RowData) -> Value {
     Value::Object(obj)
 }
 
-fn snapshot_store_sources(store: &Store, verified: &VerifiedViewSpec) -> BTreeMap<String, Vec<Value>> {
+pub(crate) fn snapshot_store_sources(store: &Store, verified: &VerifiedViewSpec) -> BTreeMap<String, Vec<Value>> {
     let mut out = BTreeMap::new();
     for (name, src) in &verified.spec.sources {
         let Some(ref read) = src.read else {
@@ -629,6 +629,289 @@ fn persist_live_view_spec_to_disk(
     Ok((stem, confined))
 }
 
+/// Durable `ViewClass` + `ViewRevision` + placed `ViewInstance` summary attached to a `stage = "live"`
+/// `ui_construct` session when `plugins/views` graduates the verified `ViewSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UiConstructGraduation {
+    pub class_id: String,
+    pub slug: String,
+    pub class_version: u32,
+    pub lkg_version: u32,
+    pub staged_for_approval: bool,
+    pub instance_id: String,
+    pub surface: String,
+    pub workspace_id: String,
+    pub ring: String,
+    pub tainted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mirror_path: Option<String>,
+}
+
+/// Input forwarded to an optional decoupled `plugins/views` graduator on `stage = "live"`.
+#[derive(Debug, Clone)]
+pub struct UiConstructGraduateInput {
+    pub session_id: String,
+    pub slug: String,
+    pub title: String,
+    pub status_text: String,
+    pub target: UiConstructTarget,
+    pub view_spec: Value,
+    pub tainted: bool,
+    pub previous_class_id: Option<String>,
+    pub previous_instance_id: Option<String>,
+}
+
+/// Derives a canonical `ViewClass` slug (`^[a-z][a-z0-9_-]{0,47}$`) from `view_spec.id` or `session_id`.
+pub fn derive_construct_view_slug(view_spec: &Value, session_id: &str) -> String {
+    const MAX_LEN: usize = 48;
+    fn normalize(raw: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut prev_sep = false;
+        for ch in raw.trim().chars() {
+            if ch.is_ascii_alphanumeric() {
+                out.push(ch.to_ascii_lowercase());
+                prev_sep = false;
+            } else if matches!(ch, '-' | '_') {
+                if !out.is_empty() && !prev_sep {
+                    out.push(ch);
+                    prev_sep = true;
+                }
+            } else if !out.is_empty() && !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+            if out.len() >= MAX_LEN {
+                break;
+            }
+        }
+        let trimmed = out.trim_matches(|c| c == '-' || c == '_');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let slug = if trimmed.as_bytes()[0].is_ascii_lowercase() {
+            trimmed.to_string()
+        } else {
+            let keep = MAX_LEN.saturating_sub(2);
+            format!("s-{}", &trimmed[..trimmed.len().min(keep)])
+        };
+        (!impromptu_services::blocks::is_proto_segment(&slug)).then_some(slug)
+    }
+    let raw_id = view_spec.get("id").and_then(Value::as_str).unwrap_or("");
+    normalize(raw_id)
+        .or_else(|| normalize(session_id))
+        .unwrap_or_else(|| "constructed-view".to_string())
+}
+
+/// Clamps a verified `imp.view@1` `ViewSpec` JSON object to strict read-only Ring 3b/tainted form
+/// (filtering mutating capabilities and stripping non-`read` actions and their atom references).
+pub(crate) fn clamp_view_spec_value_read_only(spec: &Value, mark_tainted: bool) -> Value {
+    let Some(obj) = spec.as_object() else {
+        return spec.clone();
+    };
+    let mut out = obj.clone();
+    if mark_tainted {
+        out.insert("tainted".into(), json!(true));
+    }
+    if let Some(caps) = out.get("capabilities").and_then(Value::as_array) {
+        let clamped: Vec<String> = crate::surface_verify::clamp_capabilities(
+            &caps
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            true,
+        )
+        .into_iter()
+        .filter(|c| !c.trim().ends_with(":*"))
+        .collect();
+        out.insert("capabilities".into(), json!(clamped));
+    }
+    let mut kept_actions = BTreeSet::new();
+    if let Some(actions) = out.get_mut("actions").and_then(Value::as_object_mut) {
+        actions.retain(|name, act| {
+            let door = act.get("door").and_then(Value::as_str).unwrap_or("");
+            let cap = act.get("capability").and_then(Value::as_str).unwrap_or("").trim();
+            let keep = door == "read"
+                && !cap.ends_with(":*")
+                && crate::surface_verify::is_read_only_capability(cap)
+                && !crate::surface_verify::is_denied_surface_capability(cap);
+            if keep {
+                kept_actions.insert(name.clone());
+            }
+            keep
+        });
+    }
+    if let Some(atoms) = out.get_mut("atoms").and_then(Value::as_array_mut) {
+        atoms.retain_mut(|atom| {
+            let Some(aobj) = atom.as_object_mut() else {
+                return true;
+            };
+            if matches!(
+                aobj.get("kind").and_then(Value::as_str),
+                Some("button" | "confirm_gate")
+            ) {
+                return aobj
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| kept_actions.contains(id));
+            }
+            if let Some(ra) = aobj.get_mut("row_actions").and_then(Value::as_array_mut) {
+                ra.retain(|v| v.as_str().is_some_and(|id| kept_actions.contains(id)));
+            }
+            if aobj
+                .get("move_action")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !kept_actions.contains(id))
+            {
+                aobj.remove("move_action");
+            }
+            true
+        });
+        if atoms.is_empty() {
+            atoms.push(json!({
+                "kind": "text",
+                "id": "read-only-notice",
+                "variant": "muted",
+                "template": "Read-only view: mutating actions were removed."
+            }));
+        }
+    }
+    Value::Object(out)
+}
+
+/// Captures the graduation input for a `stage = "live"` snapshot (if applicable) without
+/// depending on `impromptu_views`.
+pub(crate) fn extract_live_graduation_input(
+    store: &Store,
+    result: &Value,
+) -> Option<UiConstructGraduateInput> {
+    let snap = result.get("snapshot")?.as_object()?;
+    if snap.get("stage").and_then(Value::as_str) != Some("live") {
+        return None;
+    }
+    let session_id = snap.get("session_id")?.as_str()?.to_string();
+    let title = snap
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Constructing View")
+        .to_string();
+    let status_text = snap
+        .get("status_text")
+        .and_then(Value::as_str)
+        .unwrap_or("Live")
+        .to_string();
+    let target = snap
+        .get("target")
+        .and_then(|v| serde_json::from_value::<UiConstructTarget>(v.clone()).ok())
+        .unwrap_or_default();
+    let view_spec = snap.get("view_spec")?.clone();
+    let tainted = crate::surface_verify::detect_surface_tainted(&view_spec)
+        || result
+            .pointer("/snapshot/ui_document/capabilities/tainted")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let slug = derive_construct_view_slug(&view_spec, &session_id);
+    let prev = store
+        .node_get(&session_id)
+        .ok()
+        .flatten()
+        .filter(|n| n.has_tag(UI_CONSTRUCT_NODE_KIND));
+    let previous_class_id = prev
+        .as_ref()
+        .and_then(|n| n.body.pointer("/graduated_view/class_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let previous_instance_id = prev
+        .as_ref()
+        .and_then(|n| n.body.pointer("/graduated_view/instance_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(UiConstructGraduateInput {
+        session_id,
+        slug,
+        title,
+        status_text,
+        target,
+        view_spec,
+        tainted,
+        previous_class_id,
+        previous_instance_id,
+    })
+}
+
+/// Persists `graduated_view` (and synced mirror metadata) back onto the `ui_construction` node and
+/// response object without emitting an extra `ui.construct` SSE stage transition.
+pub(crate) fn attach_graduation_to_construct_result(
+    store: &Store,
+    caller: &Caller,
+    ui_dir: Option<&Path>,
+    result: &mut Value,
+    grad: &UiConstructGraduation,
+) -> Result<(), String> {
+    let grad_val = serde_json::to_value(grad)
+        .map_err(|e| format!("failed to serialize graduated_view: {e}"))?;
+    let mirror_abs = match (ui_dir, grad.disk_mirror_path.as_deref()) {
+        (Some(dir), Some(rel)) if !grad.tainted => dir.canonicalize().ok().and_then(|root| {
+            canonical_root_check(&root.join(rel), &root)
+                .ok()
+                .filter(|p| p.is_file())
+                .map(|p| p.display().to_string())
+        }),
+        _ => None,
+    };
+    let session_id = result
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing session_id in ui_construct result".to_string())?
+        .to_string();
+    if let Some(existing) = store
+        .node_get(&session_id)
+        .map_err(|e| e.to_string())?
+        .filter(|n| n.has_tag(UI_CONSTRUCT_NODE_KIND))
+    {
+        let mut body = existing.body;
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("graduated_view".into(), grad_val.clone());
+            obj.insert("view_class_id".into(), json!(grad.class_id));
+            obj.insert("view_instance_id".into(), json!(grad.instance_id));
+            if grad.tainted {
+                obj.remove("saved_path");
+                obj.remove("saved_widget_kind");
+            } else if let Some(ref abs) = mirror_abs {
+                obj.insert("saved_path".into(), json!(abs));
+                obj.insert("saved_widget_kind".into(), json!(grad.slug));
+            }
+        }
+        let updated = store.node_put(
+            caller,
+            NodePutReq {
+                id: Some(session_id),
+                tags: vec![UI_CONSTRUCT_NODE_KIND.into()],
+                body: body.clone(),
+                expected_version: Some(existing.version),
+            },
+        )?;
+        if let Some(robj) = result.as_object_mut() {
+            robj.insert("version".into(), json!(updated.version));
+            robj.insert("snapshot".into(), body);
+        }
+    }
+    if let Some(robj) = result.as_object_mut() {
+        robj.insert("graduated_view".into(), grad_val);
+        robj.insert("view_class_id".into(), json!(grad.class_id));
+        robj.insert("view_instance_id".into(), json!(grad.instance_id));
+        if grad.tainted {
+            robj.remove("saved_path");
+            robj.remove("saved_widget_kind");
+        } else if let Some(abs) = mirror_abs {
+            robj.insert("saved_path".into(), json!(abs));
+            robj.insert("saved_widget_kind".into(), json!(grad.slug));
+            robj.remove("save_error");
+        }
+    }
+    Ok(())
+}
+
 /// Applies one `ui_construct` stage transition to `store`, persisting the durable snapshot node
 /// and emitting the real-time `ui.construct` Store event pushed over `/api/events`.
 pub fn apply_ui_construct(
@@ -788,8 +1071,13 @@ pub fn apply_ui_construct_with_ui_dir(
         .map(str::to_string);
     let mut save_error: Option<String> = None;
 
+    let live_is_tainted = live_verified.as_ref().is_some_and(|v| v.tainted);
     if args.stage == UiConstructStage::Live {
-        if let (Some(dir), Some(vs)) = (ui_dir, view_spec_val.as_ref()) {
+        if live_is_tainted {
+            // Ring 3b / tainted specs stay clamped read-only and never write a Ring 3a widget mirror.
+            saved_widget_kind = None;
+            saved_path = None;
+        } else if let (Some(dir), Some(vs)) = (ui_dir, view_spec_val.as_ref()) {
             match persist_live_view_spec_to_disk(dir, &session_id, vs, now) {
                 Ok((kind, path)) => {
                     saved_widget_kind = Some(kind);
@@ -823,11 +1111,23 @@ pub fn apply_ui_construct_with_ui_dir(
     if let Some(vs) = view_spec_val {
         body.insert("view_spec".into(), vs);
     }
+    let prev_grad = prev_obj
+        .and_then(|o| o.get("graduated_view"))
+        .cloned();
     if let Some(ref sp) = saved_path {
         body.insert("saved_path".into(), json!(sp));
     }
     if let Some(ref wk) = saved_widget_kind {
         body.insert("saved_widget_kind".into(), json!(wk));
+    }
+    if let Some(gv) = prev_grad {
+        if let Some(cid) = gv.get("class_id").and_then(Value::as_str) {
+            body.insert("view_class_id".into(), json!(cid));
+        }
+        if let Some(iid) = gv.get("instance_id").and_then(Value::as_str) {
+            body.insert("view_instance_id".into(), json!(iid));
+        }
+        body.insert("graduated_view".into(), gv);
     }
     let payload = Value::Object(body);
 
@@ -942,6 +1242,72 @@ pub fn ui_construct_tool_spec() -> Value {
     })
 }
 
+/// HTTP handler for `POST /api/ui/construct` (with `DeviceScope::Owner` / `MultiUser` caller
+/// scoping and decoupled `plugins/views` auto-graduation on `stage = "live"`).
+pub(crate) async fn handle_post_ui_construct(
+    axum::extract::State(s): axum::extract::State<crate::server::AppState>,
+    headers: axum::http::HeaderMap,
+    auth: Option<axum::Extension<crate::auth::AuthContext>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    b: axum::body::Bytes,
+) -> Result<axum::response::Response, crate::server::ApiErr> {
+    use axum::http::StatusCode;
+    use crate::server::ApiErr;
+    let caller = crate::views_rpc::resolve_ui_construct_caller(
+        s.cfg.config_path.as_deref(),
+        &headers,
+        auth.as_ref().map(|e| &e.0),
+    )?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    let mut val: Value = crate::server::parse_req_json(&b, "ui_construct")?;
+    let sid = crate::multistore::extract_and_strip_store_id(&q, &mut val)?;
+    let req: UiConstructArgs = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid ui_construct JSON: {e}")))?;
+    let is_live = req.stage == UiConstructStage::Live;
+    let target = crate::multistore::resolve_target_store(&s, sid.as_deref())?;
+    let views_cfg = if is_live {
+        crate::views_rpc::load_views_config(&s, &target).await.ok().flatten()
+    } else {
+        None
+    };
+    let views_ui_dir = views_cfg.as_ref().and_then(|c| c.ui_dir.clone());
+    let cfg = s.cfg.clone();
+    let caller_for_apply = caller.clone();
+    let store_for_apply = target.store.clone();
+    let (mut out, ui_dir) = crate::server::blocking(move || {
+        if is_live || untrusted {
+            crate::api::require_ui_roster_admin(&cfg, &store_for_apply, untrusted, &caller_for_apply)?;
+        }
+        let ui_dir = views_ui_dir.or_else(|| ui_assets_dir_for_config(cfg.config_path.as_deref()));
+        let out = apply_ui_construct_with_ui_dir(
+            &store_for_apply,
+            &caller_for_apply,
+            req,
+            ui_dir.as_deref(),
+        )
+        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        Ok::<_, ApiErr>((out, ui_dir))
+    })
+    .await?;
+    if is_live {
+        if let Some(vcfg) = views_cfg {
+            crate::views_rpc::maybe_graduate_http_ui_construct(
+                &s,
+                &target,
+                &vcfg,
+                &caller,
+                ui_dir.as_deref(),
+                &mut out,
+            )
+            .await;
+        }
+        s.read_cache.invalidate_catalog();
+    } else {
+        s.read_cache.invalidate_state();
+    }
+    Ok(crate::server::json_ok(StatusCode::OK, out))
+}
+
 /// Registers the `ui_construct` tool on an agent `Context`, backed by the shared Store.
 pub fn register_ui_construct_tool(ctx: &mut Context, store: Arc<Store>) {
     register_ui_construct_tool_with_ui_dir(ctx, store, None);
@@ -963,17 +1329,43 @@ pub fn register_ui_construct_tool_with_ui_dir(
         .filter(|s| !s.is_empty())
         .unwrap_or("agent")
         .to_string();
+    let cfg_path = cur_tr
+        .get("config_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            ui_dir
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|p| p.join("config.toml"))
+                .filter(|p| p.is_file())
+        });
     ctx.tool(
         Func::tool(ui_construct_tool_spec(), move |input| {
             let store = store.clone();
             let actor = default_actor.clone();
             let ui_dir = ui_dir.clone();
+            let cfg_path = cfg_path.clone();
             async move {
                 let args: UiConstructArgs = input
                     .parse()
                     .map_err(|e| format!("Invalid arguments for '{UI_CONSTRUCT_TOOL_NAME}': {e}"))?;
+                let is_live = args.stage == UiConstructStage::Live;
                 let caller = Caller::new(actor);
-                let out = apply_ui_construct_with_ui_dir(&store, &caller, args, ui_dir.as_deref())?;
+                let mut out =
+                    apply_ui_construct_with_ui_dir(&store, &caller, args, ui_dir.as_deref())?;
+                if is_live {
+                    crate::views_rpc::maybe_graduate_tool_ui_construct(
+                        store,
+                        caller,
+                        cfg_path,
+                        ui_dir,
+                        &mut out,
+                    )
+                    .await;
+                }
                 Ok(Output::text(out.to_string()))
             }
         })

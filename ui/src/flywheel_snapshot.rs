@@ -304,9 +304,20 @@ fn infer_store_task_source(
     (ch.trim().to_ascii_lowercase(), ch.to_string())
 }
 
+const MAX_EXACT_F64_INT: f64 = (1_i64 << 53) as f64;
+
+/// Parses the first strictly positive epoch-millisecond timestamp from `keys`,
+/// accepting JSON integers and exact integral floats up to `2^53`.
 fn parse_ms_field(body: &Value, keys: &[&str]) -> Option<i64> {
-    keys.iter()
-        .find_map(|k| body.get(*k).and_then(Value::as_i64).filter(|&x| x > 0))
+    keys.iter().find_map(|k| {
+        let v = body.get(*k)?;
+        if let Some(ts) = v.as_i64() {
+            return (ts > 0).then_some(ts);
+        }
+        let f = v.as_f64()?;
+        (f.is_finite() && f > 0.0 && f <= MAX_EXACT_F64_INT && f.fract() == 0.0)
+            .then_some(f as i64)
+    })
 }
 
 fn normalize_transitions(
@@ -322,7 +333,7 @@ fn normalize_transitions(
             at_ms: created_ms.min(final_at_ms),
             stage: PipelineStage::Queued,
         });
-    } else if raw[0].at_ms > created_ms && created_ms > 0 {
+    } else if created_ms > 0 && created_ms <= final_at_ms && raw[0].at_ms > created_ms {
         deduped.push(TransitionPoint {
             at_ms: created_ms,
             stage: PipelineStage::Queued,
@@ -648,13 +659,15 @@ pub(super) fn assemble_base_snapshot(
         let has_submitted = impromptu_swarm::extract_submitted_change_id(&node.body).is_some();
         let final_stage = classify_store_stage(status_raw, has_submitted, resolution.as_deref());
 
-        let created_ms =
-            parse_ms_field(&node.body, &["created_ms", "created_at_ms"]).unwrap_or(node.updated_at);
-        let updated_at_ms = parse_ms_field(&node.body, &["updated_at_ms", "updated_ms"])
-            .unwrap_or(node.updated_at)
-            .max(node.updated_at);
-
         let ev_hist = event_index.tasks.get(&node.id);
+        let created_ms = parse_ms_field(&node.body, &["created_ms", "created_at_ms", "created_at"])
+            .or_else(|| ev_hist.and_then(|h| h.created_at_ms))
+            .unwrap_or(node.updated_at);
+        let updated_at_ms =
+            parse_ms_field(&node.body, &["updated_at_ms", "updated_ms", "updated_at"])
+                .unwrap_or(node.updated_at)
+                .max(node.updated_at);
+
         let mut raw_tp: Vec<TransitionPoint> = ev_hist
             .map(|h| {
                 h.transitions
@@ -671,12 +684,36 @@ pub(super) fn assemble_base_snapshot(
             });
         }
         let landed_ms = (final_stage == PipelineStage::Landed).then(|| {
-            parse_ms_field(&node.body, &["landed_at_ms", "promoted_at_ms"])
+            parse_ms_field(&node.body, &["landed_at_ms", "promoted_at_ms", "completed_at_ms"])
                 .or_else(|| ev_hist.and_then(|h| h.promoted_at_ms))
                 .unwrap_or(updated_at_ms)
         });
-        let transitions =
-            normalize_transitions(raw_tp, created_ms, final_stage, landed_ms.unwrap_or(updated_at_ms));
+        let is_done_status = matches!(
+            status_raw.trim().to_ascii_lowercase().as_str(),
+            "done" | "resolved"
+        );
+        let (closed_no_change_reason, closed_no_change_ms) =
+            if is_done_status && final_stage == PipelineStage::Cancelled {
+                let reason = resolution
+                    .clone()
+                    .unwrap_or_else(|| "no_code".to_string());
+                let closed_ms = parse_ms_field(
+                    &node.body,
+                    &[
+                        "closed_at_ms",
+                        "resolved_at_ms",
+                        "landed_at_ms",
+                        "completed_at_ms",
+                        "promoted_at_ms",
+                    ],
+                )
+                .unwrap_or(updated_at_ms);
+                (Some(reason), Some(closed_ms))
+            } else {
+                (None, None)
+            };
+        let final_at_ms = landed_ms.or(closed_no_change_ms).unwrap_or(updated_at_ms);
+        let transitions = normalize_transitions(raw_tp, created_ms, final_stage, final_at_ms);
         let stage_entered_ms = transitions.last().map_or(updated_at_ms, |t| t.at_ms);
         let batch_tier = event_index
             .batch_tiers_by_task
@@ -735,22 +772,6 @@ pub(super) fn assemble_base_snapshot(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let is_done_status = matches!(
-            status_raw.trim().to_ascii_lowercase().as_str(),
-            "done" | "resolved"
-        );
-        let (closed_no_change_reason, closed_no_change_ms) =
-            if is_done_status && final_stage == PipelineStage::Cancelled {
-                let reason = resolution
-                    .clone()
-                    .unwrap_or_else(|| "no_code".to_string());
-                let closed_ms =
-                    parse_ms_field(&node.body, &["closed_at_ms", "resolved_at_ms", "landed_at_ms"])
-                        .unwrap_or(updated_at_ms);
-                (Some(reason), Some(closed_ms))
-            } else {
-                (None, None)
-            };
         let has_active_typed_dep = dep_ids.iter().any(|did| {
             nodes
                 .tasks

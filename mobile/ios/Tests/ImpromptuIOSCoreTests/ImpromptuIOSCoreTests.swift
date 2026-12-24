@@ -1,6 +1,18 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import ImpromptuIOSCore
+
+private struct MockUIBundleFetcher: UIBundleFetching {
+    let files: [String: Data]
+
+    func fetchData(from url: URL) async throws -> Data {
+        guard let data = files[url.absoluteString] else {
+            throw UIBundleError.fetchFailed("404 \(url.absoluteString)")
+        }
+        return data
+    }
+}
 
 private final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
     typealias Handler = @Sendable (HTTPRequest) async throws -> HTTPResponse
@@ -154,6 +166,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
     private func makeTokenPairData(
         deviceId: String = "dev_1",
         instanceId: String? = nil,
+        principal: String = "human:owner",
         access: String = "acc_1",
         refresh: String = "ref_1"
     ) -> Data {
@@ -162,7 +175,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         {
           "device_id": "\(deviceId)",
           "instance_id": "\(iid)",
-          "principal": "human:owner",
+          "principal": "\(principal)",
           "scopes": ["owner"],
           "access_token": "\(access)",
           "access_expires_in": 900,
@@ -177,14 +190,15 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         token: String = "sess_1",
         path: String = "/",
         secure: Bool = true,
-        expiresIn: Int64 = 900
+        expiresIn: Int64 = 900,
+        principal: String = "human:owner"
     ) -> HTTPResponse {
         let sec = secure ? "; Secure" : ""
         let body = """
         {
           "ok": true,
           "device_id": "dev_1",
-          "principal": "human:owner",
+          "principal": "\(principal)",
           "scopes": ["owner"],
           "expires_in": \(expiresIn),
           "expires_at_ms": \(baseNowMs + expiresIn * 1_000)
@@ -205,7 +219,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         instanceId: String? = nil,
         baseURL: String = "https://lab.example.com",
         warmedVersion: String? = "v1_abc",
-        queued: Int = 3
+        queued: Int = 3,
+        shellInstanceId: String? = nil,
+        shellPrincipalHash: String? = nil
     ) throws -> SavedInstance {
         let shell: OfflineShellState? = try warmedVersion.map {
             try OfflineShellState(
@@ -215,7 +231,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
                 warmedAtMs: baseNowMs - 1_000,
                 assetCount: 42,
                 decodedBytes: 1_048_576,
-                needsRewarm: false
+                needsRewarm: false,
+                instanceId: shellInstanceId,
+                principalHash: shellPrincipalHash
             )
         }
         return SavedInstance(
@@ -1075,5 +1093,987 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             ZoneAAssetResolver.resolve(requestURL: try XCTUnwrap(URL(string: "https://localhost/index.html")), wwwRoot: www),
             .failure(.invalidOrigin)
         )
+    }
+
+    // MARK: - Demo Mode & Live UI Hot-Reload (§2.5–§2.6)
+
+    func testDemoAndUIBundleZoneAEnvelopes() throws {
+        let decode: (String, [String: Any]) throws -> ZoneARequest = { op, args in
+            let env = try BridgeEnvelope.parse(body: ["v": 1, "id": "1", "op": op, "args": args])
+            return try ZoneARequest.decode(env)
+        }
+        XCTAssertEqual(try decode("demo.open", [:]), .demoOpen)
+        XCTAssertEqual(try decode("demo.reset", [:]), .demoReset)
+        XCTAssertEqual(try decode("demo.exit", [:]), .demoExit)
+        XCTAssertEqual(try decode("uiBundle.status", [:]), .uiBundleStatus)
+        XCTAssertEqual(try decode("uiBundle.check", [:]), .uiBundleCheck(manifestURL: nil))
+        XCTAssertEqual(
+            try decode("uiBundle.check", ["manifestUrl": "https://imp.example.com/ui-bundle-manifest.json"]),
+            .uiBundleCheck(manifestURL: "https://imp.example.com/ui-bundle-manifest.json")
+        )
+        XCTAssertThrowsError(try decode("uiBundle.check", ["manifestUrl": "http://imp.example.com/ui-bundle-manifest.json"]))
+        XCTAssertEqual(try decode("uiBundle.setPinned", ["pinned": true]), .uiBundleSetPinned(pinned: true))
+        XCTAssertEqual(try decode("uiBundle.reset", [:]), .uiBundleReset)
+    }
+
+    func testUIBundleHotReloadAllowlistSignaturesAtomicSwapAndRollback() async throws {
+        // Apple Guideline 2.5.2 allowlist rejects native binaries, WASM, scripts, and traversal.
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("ui/dist/theme.css"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("plugins/swarm/ui/dist/feed.js"))
+        XCTAssertTrue(UIBundleManifest.isAllowedPath("plugins/swarm/plugin.toml"))
+        for bad in [
+            "../ui/dist/theme.css",
+            "ui/dist/.hidden.js",
+            "ui/dist/payload.wasm",
+            "ui/dist/libfoo.dylib",
+            "ui/dist/run.sh",
+            "plugins/swarm/bin/plugin",
+            "mobile/dist/main.js",
+        ] {
+            XCTAssertFalse(UIBundleManifest.isAllowedPath(bad), "Expected disallowed: \(bad)")
+        }
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+
+        func sha256Hex(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+
+        func makePack(version: String, css: String, minApp: String = "0.0.1", sign: Bool = true) throws -> (Data, [String: Data]) {
+            let cssData = Data(css.utf8)
+            let cssSHA = sha256Hex(cssData)
+            var h = SHA256()
+            h.update(data: Data("ui/theme.css".utf8))
+            h.update(data: Data([0]))
+            h.update(data: Data(cssSHA.utf8))
+            h.update(data: Data([0]))
+            let amHash = h.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+            let amJSON = """
+            {"schema_version":1,"asset_manifest_hash":"\(amHash)","ui_version":"\(amHash)","assets":{"ui/theme.css":{"bytes":\(cssData.count),"sha256":"\(cssSHA)"}}}
+            """
+            let amData = Data(amJSON.utf8)
+            let files: [String: UIBundleFileEntry] = [
+                "ui/dist/asset_manifest.json": UIBundleFileEntry(bytes: UInt64(amData.count), sha256: sha256Hex(amData)),
+                "ui/dist/theme.css": UIBundleFileEntry(bytes: UInt64(cssData.count), sha256: cssSHA),
+            ]
+            let unsigned = UIBundleManifest(
+                schemaVersion: 1,
+                uiVersion: version,
+                minAppVersion: minApp,
+                assetManifestHash: amHash,
+                files: files,
+                plugins: [:],
+                keyId: sign ? "test-key" : nil,
+                signature: nil
+            )
+            let sigHex: String?
+            if sign {
+                let sig = try signingKey.signature(for: unsigned.canonicalSigningPayload())
+                sigHex = sig.map { String(format: "%02x", $0) }.joined()
+            } else {
+                sigHex = nil
+            }
+            let finalManifest = UIBundleManifest(
+                schemaVersion: 1,
+                uiVersion: version,
+                minAppVersion: minApp,
+                assetManifestHash: amHash,
+                files: files,
+                plugins: [:],
+                keyId: unsigned.keyId,
+                signature: sigHex
+            )
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys]
+            let manifestBytes = try enc.encode(finalManifest)
+            return (manifestBytes, ["ui/dist/asset_manifest.json": amData, "ui/dist/theme.css": cssData])
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp-ios-uib-\(UUID().uuidString)")
+        let bundled = tmp.appendingPathComponent("bundled", isDirectory: true)
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundled.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let (bMan, bFiles) = try makePack(version: "v1-bundled", css: ":root{--demo:1;}", sign: false)
+        try bMan.write(to: bundled.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in bFiles { try data.write(to: bundled.appendingPathComponent(rel)) }
+
+        let (v2Man, v2Files) = try makePack(version: "v2-live", css: ":root{--demo:2;}")
+        let (v3Man, v3Files) = try makePack(version: "v3-badboot", css: ":root{--demo:3;}")
+        let (tamperedMan, tamperedFiles) = try makePack(version: "v4-tampered", css: ":root{--demo:4;}")
+        let (unsignedMan, unsignedFiles) = try makePack(version: "v5-unsigned", css: ":root{--demo:5;}", sign: false)
+
+        var routes: [String: Data] = [
+            "https://imp.example.com/v2/ui-bundle-manifest.json": v2Man,
+            "https://imp.example.com/v3/ui-bundle-manifest.json": v3Man,
+            "https://imp.example.com/v4/ui-bundle-manifest.json": tamperedMan,
+            "https://imp.example.com/v5/ui-bundle-manifest.json": unsignedMan,
+        ]
+        for (rel, data) in v2Files { routes["https://imp.example.com/v2/\(rel)"] = data }
+        for (rel, data) in v3Files { routes["https://imp.example.com/v3/\(rel)"] = data }
+        for (rel, data) in tamperedFiles {
+            routes["https://imp.example.com/v4/\(rel)"] = rel.hasSuffix(".css") ? Data(":root{--demo:999;}".utf8) : data
+        }
+        for (rel, data) in unsignedFiles { routes["https://imp.example.com/v5/\(rel)"] = data }
+
+        let mgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            fetcher: MockUIBundleFetcher(files: routes)
+        )
+        let initStatus = try await mgr.prepare()
+        XCTAssertEqual(initStatus.activeSource, .bundled)
+        XCTAssertEqual(initStatus.activeVersion, "v1-bundled")
+
+        // Unsigned and SHA-256-tampered bundles fail closed without touching active pointer.
+        let rUnsigned = await mgr.checkAndApply(manifestURL: "https://imp.example.com/v5/ui-bundle-manifest.json")
+        XCTAssertEqual(rUnsigned.outcome, .rejected)
+        XCTAssertEqual(rUnsigned.status.activeVersion, "v1-bundled")
+        let rTampered = await mgr.checkAndApply(manifestURL: "https://imp.example.com/v4/ui-bundle-manifest.json")
+        XCTAssertEqual(rTampered.outcome, .rejected)
+        XCTAssertEqual(rTampered.status.activeVersion, "v1-bundled")
+
+        // Signed v2 stages, verifies, activates, and commits after boot-ready handshake.
+        let rV2 = await mgr.checkAndApply(manifestURL: "https://imp.example.com/v2/ui-bundle-manifest.json")
+        XCTAssertEqual(rV2.outcome, .updated)
+        XCTAssertEqual(rV2.status.activeSource, .hotReload)
+        XCTAssertEqual(rV2.status.activeVersion, "v2-live")
+        _ = try await mgr.confirmBootReady(uiVersion: "v2-live")
+
+        // Signed v3 activates, fails 5s boot handshake -> rolls back to v2-live and quarantines v3.
+        let rV3 = await mgr.checkAndApply(manifestURL: "https://imp.example.com/v3/ui-bundle-manifest.json")
+        XCTAssertEqual(rV3.outcome, .updated)
+        let rolled = try await mgr.rollback(reason: "5s boot timeout")
+        XCTAssertEqual(rolled.activeSource, .hotReload)
+        XCTAssertEqual(rolled.activeVersion, "v2-live")
+        let rV3Retry = await mgr.checkAndApply(manifestURL: "https://imp.example.com/v3/ui-bundle-manifest.json")
+        XCTAssertEqual(rV3Retry.outcome, .rejected)
+
+        // Two consecutive unconfirmed updates while Demo is closed must NOT clobber or prune
+        // the boot-confirmed `previousVersion` ("v2-live"), and a manifest pointing back to
+        // `bundledVersion` ("v1-bundled") must NOT wipe `quarantinedVersions`.
+        let (v6Man, v6Files) = try makePack(version: "v6-unconfirmed", css: ":root{--demo:6;}")
+        let (v7Man, v7Files) = try makePack(version: "v7-unconfirmed", css: ":root{--demo:7;}")
+        let (bSignedMan, _) = try makePack(version: "v1-bundled", css: ":root{--demo:1;}")
+        var lkgRoutes = routes
+        lkgRoutes["https://imp.example.com/v6/ui-bundle-manifest.json"] = v6Man
+        lkgRoutes["https://imp.example.com/v7/ui-bundle-manifest.json"] = v7Man
+        lkgRoutes["https://imp.example.com/v1/ui-bundle-manifest.json"] = bSignedMan
+        for (rel, data) in v6Files { lkgRoutes["https://imp.example.com/v6/\(rel)"] = data }
+        for (rel, data) in v7Files { lkgRoutes["https://imp.example.com/v7/\(rel)"] = data }
+        let mgrLkg = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            fetcher: MockUIBundleFetcher(files: lkgRoutes)
+        )
+        let rV6 = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v6/ui-bundle-manifest.json")
+        XCTAssertEqual(rV6.outcome, .updated)
+        let rV7 = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v7/ui-bundle-manifest.json")
+        XCTAssertEqual(rV7.outcome, .updated)
+        let rolledToConfirmed = try await mgrLkg.rollback(reason: "v7 failed boot")
+        XCTAssertEqual(rolledToConfirmed.activeSource, .hotReload)
+        XCTAssertEqual(rolledToConfirmed.activeVersion, "v2-live")
+        let rBackToBundled = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v1/ui-bundle-manifest.json")
+        XCTAssertEqual(rBackToBundled.outcome, .updated)
+        XCTAssertEqual(rBackToBundled.status.activeSource, .bundled)
+        XCTAssertEqual(rBackToBundled.status.activeVersion, "v1-bundled")
+        // v3-badboot and v7-unconfirmed stay quarantined across remote bundled rollback.
+        let rV3StillQuarantined = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v3/ui-bundle-manifest.json")
+        XCTAssertEqual(rV3StillQuarantined.outcome, .rejected)
+        let rV7StillQuarantined = await mgrLkg.checkAndApply(manifestURL: "https://imp.example.com/v7/ui-bundle-manifest.json")
+        XCTAssertEqual(rV7StillQuarantined.outcome, .rejected)
+
+        // Pin + reset return cleanly to app-bundled UI.
+        let pinned = try await mgrLkg.setPinnedToBundled(true)
+        XCTAssertEqual(pinned.activeSource, .bundled)
+        XCTAssertEqual(pinned.activeVersion, "v1-bundled")
+        XCTAssertTrue(pinned.pinnedToBundled)
+        _ = try await mgrLkg.setPinnedToBundled(false)
+        let reset = try await mgrLkg.resetToBundled()
+        XCTAssertEqual(reset.activeSource, .bundled)
+        XCTAssertEqual(reset.activeVersion, "v1-bundled")
+
+        // Pre-staged update with `armBootWatchdog: false` (Demo closed) survives an
+        // unrelated app restart without false quarantine, then quarantines once
+        // `beginBootAttempt(uiVersion:)` arms the watchdog and a crash interrupts boot.
+        let rV2Prestaged = await mgrLkg.checkAndApply(
+            manifestURL: "https://imp.example.com/v2/ui-bundle-manifest.json",
+            armBootWatchdog: false
+        )
+        XCTAssertEqual(rV2Prestaged.outcome, .updated)
+        let restartedBeforeDemo = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            fetcher: MockUIBundleFetcher(files: routes)
+        )
+        let stillStaged = try await restartedBeforeDemo.prepare()
+        XCTAssertEqual(stillStaged.activeSource, .hotReload)
+        XCTAssertEqual(stillStaged.activeVersion, "v2-live")
+        let rV2Repeat = await restartedBeforeDemo.checkAndApply(
+            manifestURL: "https://imp.example.com/v2/ui-bundle-manifest.json",
+            armBootWatchdog: false
+        )
+        XCTAssertEqual(rV2Repeat.outcome, .upToDate)
+        try await restartedBeforeDemo.beginBootAttempt(uiVersion: "v2-live")
+        let restarted = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            fetcher: MockUIBundleFetcher(files: routes)
+        )
+        let recovered = try await restarted.prepare()
+        XCTAssertEqual(recovered.activeSource, .bundled)
+        XCTAssertEqual(recovered.activeVersion, "v1-bundled")
+        let rV2AfterCrash = await restarted.checkAndApply(manifestURL: "https://imp.example.com/v2/ui-bundle-manifest.json")
+        XCTAssertEqual(rV2AfterCrash.outcome, .rejected)
+    }
+
+    func testUIBundleFetcherRedirectGuardBlocksSchemeDowngradeAndCrossOrigin() throws {
+        let base = try XCTUnwrap(URL(string: "https://imp.example.com/ui-bundle-manifest.json"))
+        // Same-origin HTTPS redirects (including explicit :443) are permitted.
+        XCTAssertTrue(URLSessionUIBundleFetcher.isSameAllowedOrigin(
+            try XCTUnwrap(URL(string: "https://imp.example.com/releases/v2/ui-bundle-manifest.json")),
+            as: base
+        ))
+        XCTAssertTrue(URLSessionUIBundleFetcher.isSameAllowedOrigin(
+            try XCTUnwrap(URL(string: "https://IMP.EXAMPLE.COM:443/ui/dist/theme.css")),
+            as: base
+        ))
+        // Scheme downgrades (including local LAN/loopback under NSAllowsLocalNetworking),
+        // cross-host, cross-port, and credentialed redirects all fail closed.
+        for forbidden in [
+            "http://imp.example.com/ui-bundle-manifest.json",
+            "http://127.0.0.1:8765/ui-bundle-manifest.json",
+            "http://192.168.1.10/ui-bundle-manifest.json",
+            "https://evil.example.com/ui-bundle-manifest.json",
+            "https://imp.example.com:8443/ui-bundle-manifest.json",
+            "https://user@imp.example.com/ui-bundle-manifest.json",
+            "file:///etc/passwd",
+        ] {
+            let target = try XCTUnwrap(URL(string: forbidden))
+            XCTAssertFalse(
+                URLSessionUIBundleFetcher.isSameAllowedOrigin(target, as: base),
+                "Expected redirect guard to reject \(forbidden)"
+            )
+        }
+        // Loopback dev origin stays locked to its exact loopback port.
+        let loop = try XCTUnwrap(URL(string: "http://127.0.0.1:8765/ui-bundle-manifest.json"))
+        XCTAssertTrue(URLSessionUIBundleFetcher.isSameAllowedOrigin(
+            try XCTUnwrap(URL(string: "http://127.0.0.1:8765/ui/dist/theme.css")),
+            as: loop
+        ))
+        XCTAssertFalse(URLSessionUIBundleFetcher.isSameAllowedOrigin(
+            try XCTUnwrap(URL(string: "http://127.0.0.1:9999/ui/dist/theme.css")),
+            as: loop
+        ))
+    }
+
+    func testCrossLanguageRustSignedEd25519ManifestVector() throws {
+        // Fixed RFC 8032 Ed25519 vector shared verbatim with `mobile/rust/tests/mobile_demo_test.rs`
+        // and `mobile/tests/zone_a.test.ts` (guards unescaped `/` in canonicalSigningPayload()).
+        let pubHex = "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        let expectedPayload = "{\"asset_manifest_hash\":\"68583ca3ff839fd3\",\"files\":{\"plugins/chat/ui/dist/index.js\":{\"bytes\":23,\"sha256\":\"9b3573034490015288e2eb0111e7e3ff390264bf8896725c55d26c8aef6b5c3a\"},\"ui/dist/asset_manifest.json\":{\"bytes\":154,\"sha256\":\"6c6c916eaf8f2ce5db155f1c2da54aeb593e2bc285572948dac1e32038b56cca\"},\"ui/dist/theme.css\":{\"bytes\":21,\"sha256\":\"1db69af2c3c79529d40ae2d700a0fccda6e99b3900d05ed4b9c2ec902cc214e3\"}},\"key_id\":\"release-2026\",\"min_app_version\":\"0.0.1\",\"plugins\":{\"chat\":{\"files\":1,\"hash\":\"0079527c632f9dc1\"}},\"schema_version\":1,\"ui_version\":\"crosslang-v1\"}"
+        let sigHex = "c07bf7c15becd1e509381999abc0145c1de4d3e4718299cc0e85aa96484291fca83d2b1e1b734f24a7c641bfcf943ef224e95aee00257fca2c6986bd78792608"
+
+        let manifest = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: "crosslang-v1",
+            minAppVersion: "0.0.1",
+            assetManifestHash: "68583ca3ff839fd3",
+            files: [
+                "ui/dist/theme.css": UIBundleFileEntry(
+                    bytes: 21,
+                    sha256: "1db69af2c3c79529d40ae2d700a0fccda6e99b3900d05ed4b9c2ec902cc214e3"
+                ),
+                "plugins/chat/ui/dist/index.js": UIBundleFileEntry(
+                    bytes: 23,
+                    sha256: "9b3573034490015288e2eb0111e7e3ff390264bf8896725c55d26c8aef6b5c3a"
+                ),
+                "ui/dist/asset_manifest.json": UIBundleFileEntry(
+                    bytes: 154,
+                    sha256: "6c6c916eaf8f2ce5db155f1c2da54aeb593e2bc285572948dac1e32038b56cca"
+                ),
+            ],
+            plugins: ["chat": UIBundlePluginEntry(files: 1, hash: "0079527c632f9dc1")],
+            keyId: "release-2026",
+            signature: sigHex
+        )
+
+        let payload = try XCTUnwrap(String(data: manifest.canonicalSigningPayload(), encoding: .utf8))
+        XCTAssertFalse(payload.contains("\\/"), "canonicalSigningPayload must not escape '/' as '\\/'")
+        XCTAssertEqual(payload, expectedPayload)
+        XCTAssertNoThrow(try manifest.verifySignature(publicKeyHex: pubHex))
+
+        let tampered = UIBundleManifest(
+            schemaVersion: manifest.schemaVersion,
+            uiVersion: manifest.uiVersion,
+            minAppVersion: manifest.minAppVersion,
+            assetManifestHash: manifest.assetManifestHash,
+            files: manifest.files,
+            plugins: manifest.plugins,
+            keyId: manifest.keyId,
+            signature: "d" + String(sigHex.dropFirst())
+        )
+        XCTAssertThrowsError(try tampered.verifySignature(publicKeyHex: pubHex))
+    }
+    // MARK: - S8 Optimistic Parallel Warmed Zone B Boot, Identity Isolation & Bridge
+
+    func testPrincipalHashParityAndRegistryRoundTripPreservesNativeBinding() async throws {
+        XCTAssertEqual(PrincipalHash.compute("human:owner"), "3e42b57309fcaff36495f8aa68182fc5")
+        XCTAssertEqual(PrincipalHash.compute("owner"), "3e42b57309fcaff36495f8aa68182fc5")
+        XCTAssertEqual(PrincipalHash.compute("alice"), "eda95b9f20dd32b1a4734df3d71c5e0b")
+        XCTAssertEqual(PrincipalHash.compute("human:bob"), "982d33977f5f6cfdccab746598853f11")
+        XCTAssertEqual(PrincipalHash.compute("", authRequired: false), "5430eeed859cad61d925097ec4f53246")
+        XCTAssertTrue(PrincipalHash.isValid("3e42b57309fcaff36495f8aa68182fc5"))
+        XCTAssertFalse(PrincipalHash.isValid("3E42B57309FCAFF36495F8AA68182FC5"))
+        XCTAssertFalse(PrincipalHash.isValid("short"))
+
+        let cold = try makeSavedInstance(pairingId: pairingA, warmedVersion: nil)
+        let creds = InMemoryCredentialStore()
+        try creds.save(makeCredentials(pairingId: pairingA))
+        let regStore = try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [cold]))
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: MockHTTPTransport { _ in throw HTTPTransportError.offline("unused") }),
+            credentialStore: creds,
+            registryStore: regStore,
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        let warmed = try await coord.recordWarm(
+            pairingId: pairingA,
+            report: WarmReport(uiVersion: "v1_abc", assetManifestHash: "hash_1234", schemaVersion: 2, assetCount: 12, decodedBytes: 4096)
+        )
+        let shell = try XCTUnwrap(warmed.instance(forPairingId: pairingA)?.offlineShell)
+        XCTAssertEqual(shell.instanceId, instanceA)
+        XCTAssertEqual(shell.principalHash, PrincipalHash.compute("human:owner"))
+        XCTAssertEqual(try InstanceRegistry.decode(data: try warmed.encodeData()), warmed)
+
+        // Zone A v1 round-trip omits optional identity tags; saveRegistry restores them for the same warm.
+        var stripped = warmed
+        _ = stripped.updateInstance(pairingId: pairingA) {
+            $0.offlineShell?.instanceId = nil
+            $0.offlineShell?.principalHash = nil
+        }
+        let saved = try await coord.saveRegistry(stripped)
+        XCTAssertEqual(saved.instance(forPairingId: pairingA)?.offlineShell?.instanceId, instanceA)
+        XCTAssertEqual(saved.instance(forPairingId: pairingA)?.offlineShell?.principalHash, PrincipalHash.compute("human:owner"))
+
+        // Forged identity tags on a different warm record are stripped so JS cannot mint optimistic trust.
+        var forged = warmed
+        _ = forged.updateInstance(pairingId: pairingA) {
+            $0.offlineShell?.warmedUIVersion = "v9_forged"
+            $0.offlineShell?.principalHash = PrincipalHash.compute("human:bob")
+        }
+        let sanitized = try await coord.saveRegistry(forged)
+        XCTAssertNil(sanitized.instance(forPairingId: pairingA)?.offlineShell?.instanceId)
+        XCTAssertNil(sanitized.instance(forPairingId: pairingA)?.offlineShell?.principalHash)
+    }
+
+    func testOptimisticParallelBootPromotesWithSingleRouteDeliveryAndRewarm() async throws {
+        let ownerHash = PrincipalHash.compute("human:owner")
+        let inst = try makeSavedInstance(
+            pairingId: pairingA,
+            warmedVersion: "v1_abc",
+            shellInstanceId: instanceA,
+            shellPrincipalHash: ownerHash
+        )
+        let creds = InMemoryCredentialStore()
+        try creds.save(makeCredentials(pairingId: pairingA))
+        let regStore = try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [inst]))
+        let part = MockPartitionManager()
+        let helloV2 = makeHelloData(uiVersion: "v2_next")
+        let sessionOK = makeSessionResponse(token: "sess_opt_1")
+        let transport = MockHTTPTransport { req in
+            if req.url.path == "/.well-known/impromptu" {
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloV2)
+            }
+            if req.url.path == "/api/auth/session" {
+                return sessionOK
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: transport),
+            credentialStore: creds,
+            registryStore: regStore,
+            partitionManager: part,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        // 1. beginOpen returns immediately with zero network requests and mounts exact cached shell URL.
+        let route = try InstanceRoute(view: "chat", channel: "ops", thread: "t-9")
+        let initial = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: route,
+            environment: NetworkEnvironment(isSatisfied: true)
+        )
+        XCTAssertTrue(transport.requests.isEmpty)
+        guard case let .openOptimistic(_, _, shellURL, expectedVer, ph, timeout, gen1, _) = initial else {
+            return XCTFail("Expected openOptimistic, got \(initial)")
+        }
+        XCTAssertEqual(shellURL.absoluteString, "https://lab.example.com/shell.html?v=v1_abc")
+        XCTAssertEqual(expectedVer, "v1_abc")
+        XCTAssertEqual(ph, ownerHash)
+        XCTAssertEqual(timeout, 5.0)
+
+        // Shell becomes ready before probe completes: deep link is delivered once here.
+        let (readyTr, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: gen1) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: gen1)
+        }
+        XCTAssertEqual(readyTr, .revealReady(bufferedRoutes: [route]))
+
+        // Parallel probe + session succeeds with newer ui_version -> promoted in-place, no duplicate route, needsRewarm=true.
+        let outcome1 = try await coord.completeOptimisticOpen(pairingId: pairingA, generation: gen1, route: route)
+        guard case let .promoteOnline(updated, _, _, minted, promotion, needsRewarm, _) = outcome1 else {
+            return XCTFail("Expected promoteOnline, got \(outcome1)")
+        }
+        XCTAssertEqual(minted?.cookie.value, "sess_opt_1")
+        XCTAssertEqual(promotion, .promoted(bufferedRoutes: []))
+        XCTAssertTrue(needsRewarm)
+        XCTAssertEqual(updated.offlineShell?.needsRewarm, true)
+        XCTAssertEqual(updated.handshake.uiVersion, "v2_next")
+        XCTAssertTrue(part.events.isEmpty)
+
+        // 2. Probe finishes BEFORE shell reports ready -> awaitingShellReady, then ready delivers route once.
+        let route2 = try InstanceRoute(view: "tasks")
+        guard case let .openOptimistic(_, _, _, _, _, _, gen2, _) = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .online,
+            route: route2,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected second openOptimistic")
+        }
+        let outcome2 = try await coord.completeOptimisticOpen(pairingId: pairingA, generation: gen2, route: route2)
+        guard case let .promoteOnline(_, _, _, _, promo2, _, _) = outcome2 else {
+            return XCTFail("Expected promoteOnline, got \(outcome2)")
+        }
+        XCTAssertEqual(promo2, .awaitingShellReady)
+        let (staleTr, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: gen1) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: gen1)
+        }
+        XCTAssertEqual(staleTr, .none)
+        let (ready2, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: gen2) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: gen2)
+        }
+        XCTAssertEqual(ready2, .revealReady(bufferedRoutes: [route2]))
+        let isLatched = await coord.isOfflineBootLatched(pairingId: pairingA)
+        XCTAssertFalse(isLatched)
+
+        // 3. Pre-ready cache miss / version_mismatch while probe succeeds -> loadOnlineFallback.
+        guard case let .openOptimistic(_, _, _, _, _, _, gen3, _) = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected third openOptimistic")
+        }
+        let (failTr, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: gen3) {
+            $0.handleShellState(status: .failed, uiVersion: "v1_abc", reason: .versionMismatch, generation: gen3)
+        }
+        XCTAssertEqual(failTr, .fallbackAndClearShell(.offlineVersionMismatch))
+        let outcome3 = try await coord.completeOptimisticOpen(pairingId: pairingA, generation: gen3, route: nil)
+        guard case let .promoteOnline(_, _, entryURL, _, promo3, _, _) = outcome3 else {
+            return XCTFail("Expected promoteOnline fallback, got \(outcome3)")
+        }
+        XCTAssertEqual(promo3, .loadOnlineFallback)
+        XCTAssertEqual(entryURL.absoluteString, "https://lab.example.com/")
+    }
+
+    func testOptimisticBootColdUnstampedAndBlockedGating() async throws {
+        // Legacy un-stamped shell stays gated behind sequential online probe, then gets stamped on success.
+        let unstamped = try makeSavedInstance(pairingId: pairingA, warmedVersion: "v1_abc")
+        let cold = try makeSavedInstance(pairingId: pairingB, baseURL: "https://b.example.com", warmedVersion: nil)
+        let creds = InMemoryCredentialStore()
+        try creds.save(makeCredentials(pairingId: pairingA))
+        try creds.save(makeCredentials(pairingId: pairingB, origin: "https://b.example.com"))
+        let regStore = try InMemoryRegistryStore(initial: InstanceRegistry(instances: [unstamped, cold]))
+        let hello = makeHelloData(uiVersion: "v1_abc")
+        let sessionOK = makeSessionResponse()
+        let transport = MockHTTPTransport { req in
+            req.url.path == "/.well-known/impromptu"
+                ? HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: hello)
+                : sessionOK
+        }
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: transport),
+            credentialStore: creds,
+            registryStore: regStore,
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        guard case .awaitOnlineProbe = try await coord.beginOpen(
+            pairingId: pairingB,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Cold pairing must await online probe")
+        }
+        guard case let .awaitOnlineProbe(genA) = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Unstamped shell must await online probe")
+        }
+        guard case .openOnline = try await coord.prepareOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true),
+            expectedOpenGeneration: genA
+        ) else {
+            return XCTFail("Expected openOnline")
+        }
+        guard case .openOptimistic = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Verified shell should now carry (instanceId, principalHash) and boot optimistically")
+        }
+    }
+
+    func testOptimisticBootDeviceRevokedAndIdentityMismatchWipeUnder100ms() async throws {
+        let uuidA = try XCTUnwrap(UUID(uuidString: pairingA))
+        let ownerHash = PrincipalHash.compute("human:owner")
+        let bobHash = PrincipalHash.compute("human:bob")
+        let helloOK = makeHelloData()
+
+        // 1. deviceRevoked during parallel boot: full 3-tier wipe <= 100 ms, stale ready ignored.
+        let revInst = try makeSavedInstance(pairingId: pairingA, queued: 4, shellInstanceId: instanceA, shellPrincipalHash: ownerHash)
+        let revCreds = InMemoryCredentialStore()
+        try revCreds.save(makeCredentials(pairingId: pairingA, accessExpiresAtMs: baseNowMs - 1_000))
+        let revPart = MockPartitionManager()
+        let revCoord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: MockHTTPTransport { req in
+                if req.url.path == "/.well-known/impromptu" {
+                    return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloOK)
+                }
+                return HTTPResponse(
+                    statusCode: 401,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"ok\":false,\"code\":\"device_revoked\"}".utf8)
+                )
+            }),
+            credentialStore: revCreds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [revInst])),
+            partitionManager: revPart,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        guard case let .openOptimistic(_, _, _, _, _, _, revGen, _) = try await revCoord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic")
+        }
+        let revStart = ProcessInfo.processInfo.systemUptime
+        let revOutcome = try await revCoord.completeOptimisticOpen(pairingId: pairingA, generation: revGen, route: nil)
+        let revElapsedMs = (ProcessInfo.processInfo.systemUptime - revStart) * 1_000.0
+        XCTAssertLessThanOrEqual(revElapsedMs, 100.0)
+        guard case let .abort(revReason, revReg, revoked) = revOutcome else {
+            return XCTFail("Expected abort on revocation, got \(revOutcome)")
+        }
+        XCTAssertEqual(revReason, .deviceRevoked)
+        XCTAssertTrue(revoked)
+        XCTAssertEqual(revPart.events, [.detach(pairingA), .removeStore(uuidA)])
+        XCTAssertNil(try revCreds.load(pairingId: pairingA))
+        XCTAssertTrue(revReg.instances.isEmpty)
+        let (lateRevReady, _) = try await revCoord.applyBootEvent(pairingId: pairingA, generation: revGen) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: revGen)
+        }
+        XCTAssertEqual(lateRevReady, .none)
+
+        // 2. instance_id mismatch: tears down + wipes scoped store <= 100 ms, sends zero auth requests, blocks behind Identity changed.
+        let spoofedHello = makeHelloData(instanceId: "inst_server_b")
+        let idTransport = MockHTTPTransport { _ in
+            HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: spoofedHello)
+        }
+        let idCreds = InMemoryCredentialStore()
+        try idCreds.save(makeCredentials(pairingId: pairingA))
+        let idPart = MockPartitionManager()
+        let idCoord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: idTransport),
+            credentialStore: idCreds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [revInst])),
+            partitionManager: idPart,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        guard case let .openOptimistic(_, _, _, _, _, _, idGen, _) = try await idCoord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic")
+        }
+        let idStart = ProcessInfo.processInfo.systemUptime
+        let idOutcome = try await idCoord.completeOptimisticOpen(pairingId: pairingA, generation: idGen, route: nil)
+        XCTAssertLessThanOrEqual((ProcessInfo.processInfo.systemUptime - idStart) * 1_000.0, 100.0)
+        guard case let .abort(idReason, idReg, idRevoked) = idOutcome else {
+            return XCTFail("Expected abort on instance_id mismatch, got \(idOutcome)")
+        }
+        XCTAssertEqual(idReason, .identityMismatch)
+        XCTAssertFalse(idRevoked)
+        XCTAssertEqual(idTransport.requests.map(\.url.path), ["/.well-known/impromptu"])
+        XCTAssertEqual(idPart.events, [.detach(pairingA), .removeStore(uuidA)])
+        XCTAssertNil(idReg.instance(forPairingId: pairingA)?.offlineShell)
+        XCTAssertEqual(idReg.instance(forPairingId: pairingA)?.queuedOutboxCount, 0)
+        let (lateIdReady, _) = try await idCoord.applyBootEvent(pairingId: pairingA, generation: idGen) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: idGen)
+        }
+        XCTAssertEqual(lateIdReady, .none)
+        guard case let .fallback(reopenReason, _, _) = try await idCoord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Blocked pairing must stay behind Identity changed")
+        }
+        XCTAssertEqual(reopenReason, .identityMismatch)
+
+        // 3. principalHash mismatch on session mint AND on pre-stamped offlineShell wipe scoped store <= 100 ms.
+        let bobSession = makeSessionResponse(principal: "human:bob")
+        let phCreds = InMemoryCredentialStore()
+        try phCreds.save(makeCredentials(pairingId: pairingA))
+        let phPart = MockPartitionManager()
+        let phCoord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: MockHTTPTransport { req in
+                req.url.path == "/.well-known/impromptu"
+                    ? HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloOK)
+                    : bobSession
+            }),
+            credentialStore: phCreds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [revInst])),
+            partitionManager: phPart,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        guard case let .openOptimistic(_, _, _, _, _, _, phGen, _) = try await phCoord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic")
+        }
+        let phStart = ProcessInfo.processInfo.systemUptime
+        let phOutcome = try await phCoord.completeOptimisticOpen(pairingId: pairingA, generation: phGen, route: nil)
+        XCTAssertLessThanOrEqual((ProcessInfo.processInfo.systemUptime - phStart) * 1_000.0, 100.0)
+        guard case let .abort(phReason, phReg, _) = phOutcome else {
+            return XCTFail("Expected abort on principalHash mismatch, got \(phOutcome)")
+        }
+        XCTAssertEqual(phReason, .identityMismatch)
+        XCTAssertEqual(phPart.events, [.detach(pairingA), .removeStore(uuidA)])
+        XCTAssertNil(phReg.instance(forPairingId: pairingA)?.offlineShell)
+
+        let badShellInst = try makeSavedInstance(pairingId: pairingA, queued: 2, shellInstanceId: instanceA, shellPrincipalHash: bobHash)
+        let badShellPart = MockPartitionManager()
+        let badShellCreds = InMemoryCredentialStore()
+        try badShellCreds.save(makeCredentials(pairingId: pairingA))
+        let badShellCoord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: MockHTTPTransport { _ in throw HTTPTransportError.offline("unused") }),
+            credentialStore: badShellCreds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [badShellInst])),
+            partitionManager: badShellPart,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        guard case let .fallback(badReason, badReg, _) = try await badShellCoord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Mismatched shell principalHash must fail closed before mounting")
+        }
+        XCTAssertEqual(badReason, .identityMismatch)
+        XCTAssertEqual(badShellPart.events, [.detach(pairingA), .removeStore(uuidA)])
+        XCTAssertNil(badReg.instance(forPairingId: pairingA)?.offlineShell)
+    }
+
+    func testOptimisticBootOnline401PreservesOutboxAndTransient5xxStaysOffline() async throws {
+        let uuidA = try XCTUnwrap(UUID(uuidString: pairingA))
+        let ownerHash = PrincipalHash.compute("human:owner")
+        let inst = try makeSavedInstance(pairingId: pairingA, queued: 6, shellInstanceId: instanceA, shellPrincipalHash: ownerHash)
+        let helloOK = makeHelloData()
+
+        // 1. Transient HTML 502 on discovery, 503 on session, and timeout all stay offline with zero wipe.
+        let transport = MockHTTPTransport { _ in
+            HTTPResponse(statusCode: 502, headers: ["Content-Type": "text/html"], body: Data("<html>Bad Gateway</html>".utf8))
+        }
+        let creds = InMemoryCredentialStore()
+        try creds.save(makeCredentials(pairingId: pairingA))
+        let part = MockPartitionManager()
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: transport),
+            credentialStore: creds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [inst])),
+            partitionManager: part,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        for step in 0..<3 {
+            if step == 1 {
+                transport.setHandler { req in
+                    req.url.path == "/.well-known/impromptu"
+                        ? HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloOK)
+                        : HTTPResponse(statusCode: 503, headers: ["Content-Type": "text/html"], body: Data("<html>Unavailable</html>".utf8))
+                }
+            } else if step == 2 {
+                transport.setHandler { _ in throw HTTPTransportError.timeout("timed out") }
+            }
+            guard case let .openOptimistic(_, _, _, _, _, _, gen, _) = try await coord.beginOpen(
+                pairingId: pairingA,
+                mode: .auto,
+                route: nil,
+                environment: NetworkEnvironment(isSatisfied: true)
+            ) else {
+                return XCTFail("Expected openOptimistic at step \(step)")
+            }
+            let outcome = try await coord.completeOptimisticOpen(pairingId: pairingA, generation: gen, route: nil)
+            guard case let .stayOffline(reg) = outcome else {
+                return XCTFail("Expected stayOffline at step \(step), got \(outcome)")
+            }
+            XCTAssertEqual(reg.instance(forPairingId: pairingA)?.offlineShell?.warmedUIVersion, "v1_abc")
+            XCTAssertEqual(reg.instance(forPairingId: pairingA)?.queuedOutboxCount, 6)
+            XCTAssertTrue(part.events.isEmpty)
+            // Same generation's ready still reveals cleanly after settling offline.
+            let (ready, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: gen) {
+                $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: gen)
+            }
+            XCTAssertEqual(ready, .revealReady(bufferedRoutes: []))
+        }
+
+        // 2. Confirmed online 401 refresh expiry clears ONLY HTTP cache + offlineShell, keeping outbox/IDB.
+        transport.setHandler { req in
+            if req.url.path == "/.well-known/impromptu" {
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloOK)
+            }
+            if req.url.path == "/api/auth/session" {
+                return HTTPResponse(statusCode: 401)
+            }
+            return HTTPResponse(
+                statusCode: 401,
+                headers: ["Content-Type": "application/json"],
+                body: Data("{\"ok\":false,\"error\":\"refresh token expired\"}".utf8)
+            )
+        }
+        guard case let .openOptimistic(_, _, _, _, _, _, expGen, _) = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic")
+        }
+        let expOutcome = try await coord.completeOptimisticOpen(pairingId: pairingA, generation: expGen, route: nil)
+        guard case let .abort(reason, expReg, revoked) = expOutcome else {
+            return XCTFail("Expected authRequired abort, got \(expOutcome)")
+        }
+        XCTAssertEqual(reason, .authRequired)
+        XCTAssertFalse(revoked)
+        XCTAssertEqual(part.events, [.clearHTTPCache(uuidA)])
+        XCTAssertNil(expReg.instance(forPairingId: pairingA)?.offlineShell)
+        XCTAssertEqual(expReg.instance(forPairingId: pairingA)?.queuedOutboxCount, 6)
+        XCTAssertEqual(try creds.load(pairingId: pairingA)?.requiresRepair, true)
+    }
+
+    func testRapidInstanceSwitchCancelsPriorGenerationAndBootstrapScriptExposesMemoryWarning() async throws {
+        let ownerHash = PrincipalHash.compute("human:owner")
+        let instA = try makeSavedInstance(pairingId: pairingA, baseURL: "https://a.example.com", shellInstanceId: instanceA, shellPrincipalHash: ownerHash)
+        let instB = try makeSavedInstance(pairingId: pairingB, instanceId: "inst_b", baseURL: "https://b.example.com", shellInstanceId: "inst_b", shellPrincipalHash: ownerHash)
+        let creds = InMemoryCredentialStore()
+        try creds.save(makeCredentials(pairingId: pairingA, origin: "https://a.example.com"))
+        try creds.save(makeCredentials(pairingId: pairingB, origin: "https://b.example.com", instanceId: "inst_b"))
+        let helloA = makeHelloData(instanceId: instanceA)
+        let helloB = makeHelloData(instanceId: "inst_b")
+        let sessA = makeSessionResponse(token: "sess_a")
+        let sessB = makeSessionResponse(token: "sess_b")
+        let transport = MockHTTPTransport { req in
+            if req.url.host == "a.example.com" {
+                try await Task.sleep(nanoseconds: 60_000_000)
+                return req.url.path == "/.well-known/impromptu"
+                    ? HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloA)
+                    : sessA
+            }
+            return req.url.path == "/.well-known/impromptu"
+                ? HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: helloB)
+                : sessB
+        }
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: transport),
+            credentialStore: creds,
+            registryStore: try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [instA, instB])),
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        guard case let .openOptimistic(_, _, _, _, _, _, genA, _) = try await coord.beginOpen(
+            pairingId: pairingA,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic for A")
+        }
+        let taskA = Task { [pairingA] in
+            try await coord.completeOptimisticOpen(pairingId: pairingA, generation: genA, route: nil)
+        }
+        try await Task.sleep(nanoseconds: 10_000_000)
+
+        guard case let .openOptimistic(_, _, _, _, _, _, genB, _) = try await coord.beginOpen(
+            pairingId: pairingB,
+            mode: .auto,
+            route: nil,
+            environment: NetworkEnvironment(isSatisfied: true)
+        ) else {
+            return XCTFail("Expected openOptimistic for B")
+        }
+        let (lateAReady, _) = try await coord.applyBootEvent(pairingId: pairingA, generation: genA) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: genA)
+        }
+        XCTAssertEqual(lateAReady, .none)
+        _ = try await coord.applyBootEvent(pairingId: pairingB, generation: genB) {
+            $0.handleShellState(status: .ready, uiVersion: "v1_abc", reason: nil, generation: genB)
+        }
+        let outcomeB = try await coord.completeOptimisticOpen(pairingId: pairingB, generation: genB, route: nil)
+        let outcomeA = try await taskA.value
+        XCTAssertEqual(outcomeA, .cancelled)
+        guard case .promoteOnline = outcomeB else {
+            return XCTFail("Expected B to promote online, got \(outcomeB)")
+        }
+        let finalReg = try await coord.currentRegistry()
+        XCTAssertEqual(finalReg.activePairingId, pairingB)
+
+        // BridgeEnvelope bootGeneration decoding + bootstrap script memoryWarning & /widget_frame deny-list.
+        let genEnv = try BridgeEnvelope.parse(
+            data: Data("{\"v\":1,\"id\":\"9\",\"op\":\"offline.reportShellState\",\"args\":{\"status\":\"ready\",\"uiVersion\":\"v1_abc\",\"bootGeneration\":7}}".utf8)
+        )
+        XCTAssertEqual(
+            try ImpHostRequest.decode(genEnv),
+            .offlineReportShellState(status: .ready, uiVersion: "v1_abc", reason: nil, bootGeneration: 7)
+        )
+        let badGenEnv = try BridgeEnvelope.parse(
+            data: Data("{\"v\":1,\"id\":\"10\",\"op\":\"offline.reportShellState\",\"args\":{\"status\":\"ready\",\"bootGeneration\":0}}".utf8)
+        )
+        XCTAssertThrowsError(try ImpHostRequest.decode(badGenEnv))
+
+        let paired = try NormalizedServerURL.parse("https://lab.example.com/imp", requireExplicitScheme: true)
+        let script = ImpHostScripts.makeBootstrapScript(
+            pairedServer: paired,
+            eventChannel: "__ch",
+            eventToken: "tok",
+            initialInsets: .zero,
+            enableOfflineBootGuard: true,
+            bootGeneration: 7
+        )
+        XCTAssertTrue(script.contains("const BOOT_GENERATION = 7;"))
+        XCTAssertTrue(script.contains("onMemoryWarning:"))
+        XCTAssertTrue(script.contains("kind === 'memoryWarning'"))
+        XCTAssertTrue(script.contains("'/widget_frame'"))
+        XCTAssertTrue(script.contains("'/widget_frame/'"))
+    }
+    func testUIBundleChannelConfigAndSubdirectoryPagesResolution() throws {
+        let validPub = "047a07368b0740275e3c107582829c556834e44b57236b23e1988525729866be"
+        let upperPub = validPub.uppercased()
+
+        // Default unpinned Info.plist (no IMPUIBundlePublicKeyHex): never enables unsigned public release feed.
+        let unpinned = UIBundleManager.resolveChannelConfig(infoDictionary: nil)
+        XCTAssertNil(unpinned.defaultManifestURL)
+        XCTAssertNil(unpinned.requiredPublicKeyHex)
+        XCTAssertFalse(unpinned.autoCheckEnabled)
+
+        let unexpanded = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundleManifestURLInfoPlistKey: "$(IMP_UI_BUNDLE_MANIFEST_URL)",
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: "$(IMP_UI_BUNDLE_PUBLIC_KEY_HEX)",
+        ])
+        XCTAssertNil(unexpanded.defaultManifestURL)
+        XCTAssertNil(unexpanded.requiredPublicKeyHex)
+        XCTAssertFalse(unexpanded.autoCheckEnabled)
+
+        // Pinned release key + default or custom HTTPS GitHub Pages manifest enables signed auto-check.
+        let pinnedDefault = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: "  \(upperPub)  ",
+        ])
+        XCTAssertEqual(pinnedDefault.defaultManifestURL, ImpromptuConstants.defaultUIBundleManifestURL)
+        XCTAssertEqual(pinnedDefault.requiredPublicKeyHex, validPub)
+        XCTAssertTrue(pinnedDefault.autoCheckEnabled)
+
+        let customURL = "https://fork.github.io/impromptu/ui-bundle/ui-bundle-manifest.json"
+        let pinnedCustom = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundleManifestURLInfoPlistKey: customURL,
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: validPub,
+        ])
+        XCTAssertEqual(pinnedCustom.defaultManifestURL, customURL)
+        XCTAssertEqual(pinnedCustom.requiredPublicKeyHex, validPub)
+        XCTAssertTrue(pinnedCustom.autoCheckEnabled)
+
+        // Explicit empty manifest URL disables auto-check while keeping signature enforcement pinned.
+        let disabledFeed = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundleManifestURLInfoPlistKey: "",
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: validPub,
+        ])
+        XCTAssertNil(disabledFeed.defaultManifestURL)
+        XCTAssertEqual(disabledFeed.requiredPublicKeyHex, validPub)
+        XCTAssertFalse(disabledFeed.autoCheckEnabled)
+
+        // Cleartext http:// or malformed key pins fail closed.
+        let insecureFeed = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundleManifestURLInfoPlistKey: "http://fork.github.io/impromptu/ui-bundle/ui-bundle-manifest.json",
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: validPub,
+        ])
+        XCTAssertNil(insecureFeed.defaultManifestURL)
+        XCTAssertFalse(insecureFeed.autoCheckEnabled)
+
+        let badKey = UIBundleManager.resolveChannelConfig(infoDictionary: [
+            ImpromptuConstants.uiBundleManifestURLInfoPlistKey: customURL,
+            ImpromptuConstants.uiBundlePublicKeyInfoPlistKey: "not-a-valid-ed25519-key",
+        ])
+        XCTAssertNil(badKey.defaultManifestURL)
+        XCTAssertEqual(badKey.requiredPublicKeyHex, "not-a-valid-ed25519-key")
+        XCTAssertFalse(badKey.autoCheckEnabled)
+
+        // Paired-host canonical HTTPS manifest URL derivation.
+        XCTAssertEqual(
+            UIBundleManager.pairedHostManifestURL(serverBaseURL: "https://imp.example.com"),
+            "https://imp.example.com/ui-bundle/ui-bundle-manifest.json"
+        )
+        XCTAssertEqual(
+            UIBundleManager.pairedHostManifestURL(serverBaseURL: "https://imp.example.com/sub/"),
+            "https://imp.example.com/sub/ui-bundle/ui-bundle-manifest.json"
+        )
+        XCTAssertNil(UIBundleManager.pairedHostManifestURL(serverBaseURL: "http://imp.example.com"))
+
+        // Subdirectory GitHub Pages single-origin relative asset resolution & traversal rejection.
+        let pagesManifest = try XCTUnwrap(URL(string: ImpromptuConstants.defaultUIBundleManifestURL))
+        XCTAssertEqual(
+            UIBundleManager.resolveAssetURL(relativePath: "ui/dist/theme.css", manifestURL: pagesManifest)?.absoluteString,
+            "https://www.danielsuo.com/impromptu/ui-bundle/ui/dist/theme.css"
+        )
+        XCTAssertEqual(
+            UIBundleManager.resolveAssetURL(relativePath: "plugins/chat/ui/dist/index.js", manifestURL: pagesManifest)?.absoluteString,
+            "https://www.danielsuo.com/impromptu/ui-bundle/plugins/chat/ui/dist/index.js"
+        )
+        XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "../ui/dist/theme.css", manifestURL: pagesManifest))
+        XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "/ui/dist/theme.css", manifestURL: pagesManifest))
+        XCTAssertNil(UIBundleManager.resolveAssetURL(relativePath: "demo.sqlite", manifestURL: pagesManifest))
     }
 }

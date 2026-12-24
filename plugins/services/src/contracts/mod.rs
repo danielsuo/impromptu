@@ -1,6 +1,7 @@
 //! Unified static + live contract graph, check, toggle impact, and reporting across Agent & Store plugins.
 
 mod arch;
+pub mod arch_pages;
 mod check;
 mod ingest;
 mod ingest_spec;
@@ -250,6 +251,18 @@ pub fn validate_plugin_contracts_with_producers(
 /// Appends [`ContractGraph`] warnings and `plugin_contract_invalid` errors for enabled plugins onto
 /// a [`PluginDiscoveryReport`].
 pub fn append_discovery_contract_checks(report: &mut PluginDiscoveryReport) {
+    for (spec, _, _) in &report.plugins {
+        if let Some(ref setup) = spec.setup {
+            if let Err(err) = crate::plugin_setup::validate_setup_onboarding(&spec.name, setup) {
+                report.issues.push(PluginDiscoveryIssue {
+                    code: "plugin_manifest_invalid".into(),
+                    path: (!spec.root_dir.as_os_str().is_empty())
+                        .then(|| spec.root_dir.join("plugin.toml")),
+                    message: err,
+                });
+            }
+        }
+    }
     let enabled_specs: Vec<PluginSpec> =
         report.plugins.iter().filter(|(_, en, _)| *en).map(|(s, _, _)| s.clone()).collect();
     match check_plugin_contracts_with_producers(&enabled_specs, &[]) {

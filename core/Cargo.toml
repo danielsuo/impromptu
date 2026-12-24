@@ -26,6 +26,10 @@ path = "tests/stack_test.rs"
 name = "rpc_test"
 path = "tests/rpc_test.rs"
 
+[[test]]
+name = "plugin_setup_test"
+path = "tests/plugin_setup_test.rs"
+
 [dependencies]
 dirs.workspace = true
 json5.workspace = true

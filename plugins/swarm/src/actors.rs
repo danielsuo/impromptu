@@ -11,7 +11,7 @@ use impromptu_store::backend::{
     canonical_agent_principal, canonical_caller_principal, canonical_human_principal, cas_conflict,
     is_agent_principal, is_human_principal, is_store_principal, normalize_tag, normalize_tags,
     opt_trimmed, validate_id, Caller, CommitError, CommitOp, Edge, Handle, Node, NodeQuery,
-    Precondition,
+    Precondition, StoreEventKind,
 };
 use impromptu_store::{next_numbered_id, Store, StoreRecord};
 use schemars::JsonSchema;
@@ -729,7 +729,8 @@ fn has_active_human_escalation(actor: &Actor) -> bool {
 
 /// Returns `true` when `actor` is intentionally paged out / hibernated rather than retired.
 pub fn is_paged_out_actor(actor: &Actor) -> bool {
-    actor.meta.get("paged_out").and_then(Value::as_bool) == Some(true)
+    actor.meta.get(crate::actor_bridge::watchdog::META_PAGED_OUT).and_then(Value::as_bool)
+        == Some(true)
         || actor
             .meta
             .get("status")
@@ -738,6 +739,36 @@ pub fn is_paged_out_actor(actor: &Actor) -> bool {
         || collect_actor_marker_tags(actor)
             .iter()
             .any(|t| t.trim().eq_ignore_ascii_case("paged_out"))
+}
+
+fn is_manually_stopped_actor(actor: &Actor) -> bool {
+    actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true)
+}
+
+fn is_actively_paging_in_actor(actor: &Actor) -> bool {
+    !actor.offline
+        && actor.tags.iter().any(|t| t == crate::actor_bridge::TAG_STATUS_STARTING)
+        && !is_retired_actor(actor)
+        && !is_manually_stopped_actor(actor)
+}
+
+/// Returns `true` when `actor` is retired, manually stopped, or paged out (outside the active host
+/// `before_spawn` -> `after_started` page-in window where `offline` is already cleared and
+/// `status:starting` is present), fencing out late/in-flight self presence and upsert writes.
+pub(crate) fn is_fenced_inactive_actor(actor: &Actor) -> bool {
+    is_retired_actor(actor)
+        || is_manually_stopped_actor(actor)
+        || (is_paged_out_actor(actor) && !is_actively_paging_in_actor(actor))
+}
+
+pub(crate) fn fenced_inactive_actor_reason(actor: &Actor) -> &'static str {
+    if is_retired_actor(actor) {
+        "retired"
+    } else if is_manually_stopped_actor(actor) {
+        "manually stopped"
+    } else {
+        "paged out"
+    }
 }
 
 /// Classifies an actor's canonical roster lifecycle (`Standing`, `EphemeralActive`, or
@@ -1056,8 +1087,35 @@ pub fn actor_handles_for(
     out
 }
 
+#[derive(Clone, Copy)]
+struct ActorUpsertAuth {
+    host_spawn: bool,
+    require_existing: bool,
+    require_online: bool,
+}
+
 pub fn actor_upsert(store: &Store, caller: &Caller, req: ActorUpsertReq) -> Result<Actor, String> {
-    actor_upsert_inner(store, caller, req, &[])
+    actor_upsert_inner(
+        store,
+        caller,
+        req,
+        &[],
+        ActorUpsertAuth { host_spawn: false, require_existing: false, require_online: false },
+    )
+}
+
+pub(crate) fn actor_upsert_existing(
+    store: &Store,
+    caller: &Caller,
+    req: ActorUpsertReq,
+) -> Result<Actor, String> {
+    actor_upsert_inner(
+        store,
+        caller,
+        req,
+        &[],
+        ActorUpsertAuth { host_spawn: false, require_existing: true, require_online: false },
+    )
 }
 
 /// Trusted host-authorized actor registration allowing initial non-privileged `role:*` tags on
@@ -1069,7 +1127,60 @@ pub fn actor_upsert_host_spawn(
     req: ActorUpsertReq,
     delegated_tags: &[String],
 ) -> Result<Actor, String> {
-    actor_upsert_inner(store, caller, req, delegated_tags)
+    actor_upsert_inner(
+        store,
+        caller,
+        req,
+        delegated_tags,
+        ActorUpsertAuth { host_spawn: true, require_existing: false, require_online: false },
+    )
+}
+
+/// Returns `true` when `actor_id` (already observed absent from active nodes) has a `node.deleted`
+/// tombstone in the store's event log. Because a superseding host or `human:*` respawn makes the
+/// node active (`existing.is_some()`, bypassing this check) unless deleted again, ignoring
+/// `node.put` events also prevents a forged `EmitEvent("node.put")` from clearing a tombstone.
+fn has_actor_delete_tombstone(store: &Store, actor_id: &str) -> Result<bool, String> {
+    const WINDOW: u64 = 5_000;
+    let head = store.head_seq()?;
+    if head == 0 {
+        return Ok(false);
+    }
+    let Some(first) = store.events_since(0, Some(1))?.into_iter().next() else {
+        return Ok(false);
+    };
+    let min_seq = first.seq;
+    if min_seq == 0 {
+        return Ok(false);
+    }
+    let mut hi = head;
+    while hi >= min_seq {
+        let lo = hi.saturating_sub(WINDOW).max(min_seq - 1);
+        let mut cur = lo;
+        while cur < hi {
+            let step = (hi - cur).min(WINDOW) as usize;
+            let batch = store.events_since(cur, Some(step))?;
+            let Some(last) = batch.last() else { break };
+            if last.seq <= cur {
+                break;
+            }
+            let next_cur = last.seq;
+            for ev in batch {
+                if ev.seq > hi {
+                    break;
+                }
+                if ev.kind == StoreEventKind::NodeDeleted.as_str()
+                    && ev.target == actor_id
+                    && ev.payload.get("id").and_then(Value::as_str) == Some(actor_id)
+                {
+                    return Ok(true);
+                }
+            }
+            cur = next_cur;
+        }
+        hi = lo;
+    }
+    Ok(false)
 }
 
 fn actor_upsert_inner(
@@ -1077,6 +1188,7 @@ fn actor_upsert_inner(
     caller: &Caller,
     req: ActorUpsertReq,
     delegated_tags: &[String],
+    auth: ActorUpsertAuth,
 ) -> Result<Actor, String> {
     let caller_principal = canonical_caller_principal(&caller.principal)?;
     let raw_id = req.id.clone().unwrap_or_else(|| caller_principal.clone());
@@ -1084,10 +1196,41 @@ fn actor_upsert_inner(
     let is_human = is_human_principal(&actor_id);
     let privileged_caller =
         is_human_principal(&caller_principal) || is_store_principal(&caller_principal);
+    let authorized_spawn = privileged_caller || auth.host_spawn;
     let now = store.now_ms();
 
     for _ in 0..8 {
         let existing = store.node_get(&actor_id)?.filter(|n| !n.deleted);
+        if auth.require_existing && existing.is_none() {
+            return Err(format!(
+                "permission denied: actor '{actor_id}' does not exist or was deleted"
+            ));
+        }
+        if !authorized_spawn || auth.require_existing {
+            match existing.as_ref() {
+                Some(cur) => {
+                    let cur_actor = Actor::from_node(cur, None);
+                    if is_fenced_inactive_actor(&cur_actor) {
+                        return Err(format!(
+                            "permission denied: actor '{actor_id}' is {} and cannot self-reactivate",
+                            fenced_inactive_actor_reason(&cur_actor)
+                        ));
+                    }
+                    if auth.require_online && cur_actor.offline {
+                        return Err(format!(
+                            "permission denied: actor '{actor_id}' is offline and cannot set_working_on"
+                        ));
+                    }
+                }
+                None => {
+                    if has_actor_delete_tombstone(store, &actor_id)? {
+                        return Err(format!(
+                            "permission denied: actor '{actor_id}' was deleted and cannot self-recreate"
+                        ));
+                    }
+                }
+            }
+        }
         let exp_ver =
             req.expected_version.unwrap_or_else(|| existing.as_ref().map_or(0, |n| n.version));
         if let Some(exp) = req.expected_version {
@@ -1138,10 +1281,19 @@ fn actor_upsert_inner(
 
         let pre = vec![Precondition::NodeVersion { id: actor_id.clone(), expected: exp_ver }];
         let cas_caller = Caller::raw(caller_principal.clone());
-        let commit_res = if delegated_tags.is_empty() {
-            store.commit_as(&cas_caller, &pre, &ops)
-        } else {
+        let needs_host_delegation = auth.host_spawn
+            && !privileged_caller
+            && delegated_tags.is_empty()
+            && match existing.as_ref() {
+                Some(cur) => is_fenced_inactive_actor(&Actor::from_node(cur, None)),
+                None => has_actor_delete_tombstone(store, &actor_id)?,
+            };
+        let commit_res = if !delegated_tags.is_empty() {
             store.commit_with_delegated_tags(&cas_caller, &pre, &ops, delegated_tags.to_vec())
+        } else if needs_host_delegation {
+            store.commit_with_delegated_tags(&cas_caller, &pre, &ops, vec![TAG_ACTOR.to_string()])
+        } else {
+            store.commit_as(&cas_caller, &pre, &ops)
         };
         match commit_res {
             Ok(res) => {
@@ -1154,6 +1306,15 @@ fn actor_upsert_inner(
                 return Ok(Actor::from_node(&node, wo));
             }
             Err(CommitError::PreconditionFailed(_)) if req.expected_version.is_none() => continue,
+            Err(CommitError::PreconditionFailed(_)) => {
+                let cur_v = store
+                    .node_get(&actor_id)
+                    .ok()
+                    .flatten()
+                    .filter(|n| !n.deleted)
+                    .map_or(0, |n| n.version);
+                return Err(cas_conflict("actor", &actor_id, exp_ver, cur_v));
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -1360,7 +1521,7 @@ pub fn set_working_on(
     if let Some(ref target) = wo {
         validate_id("working_on node id", target)?;
     }
-    actor_upsert(
+    actor_upsert_inner(
         store,
         &Caller::raw(caller_principal),
         ActorUpsertReq {
@@ -1368,6 +1529,59 @@ pub fn set_working_on(
             working_on: Some(wo.unwrap_or_default()),
             ..Default::default()
         },
+        &[],
+        ActorUpsertAuth { host_spawn: false, require_existing: true, require_online: true },
+    )
+}
+
+/// Allows post-exit workspace-GC and stop/page-out cleanup patches on a `retired` actor without
+/// refreshing `heartbeat_ms`, removing `TAG_OFFLINE`, or clearing any retirement marker.
+fn is_retired_housekeeping_meta_patch(
+    cur_meta: &serde_json::Map<String, Value>,
+    key: &str,
+    val: &Option<Value>,
+) -> bool {
+    use crate::actor_bridge::watchdog::{
+        META_PAGED_OUT, META_PAGED_OUT_AT_MS, META_PAGED_OUT_REASON,
+    };
+    match key {
+        "workspace_id" | "workspace_uri" | "workspace_backend" | "workspace_path" => true,
+        META_MANUALLY_STOPPED => matches!(val, Some(Value::Bool(true)) | None),
+        META_PAGED_OUT | META_PAGED_OUT_AT_MS | META_PAGED_OUT_REASON => val.is_none(),
+        "last_turn_error" => val.is_none(),
+        "status" => {
+            val.is_none()
+                && cur_meta
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("paged_out"))
+        }
+        _ => false,
+    }
+}
+
+/// Rejects late/in-flight turn, checkpoint, and cursor writes on a `paged_out` or
+/// `manually_stopped` actor while still allowing removal of any lingering active-turn key.
+fn is_inactive_turn_or_checkpoint_meta_patch(
+    cur_meta: &serde_json::Map<String, Value>,
+    key: &str,
+    val: &Option<Value>,
+) -> bool {
+    if crate::activity::ACTIVE_TURN_META_KEYS.contains(&key) {
+        return val.is_some() || !cur_meta.contains_key(key);
+    }
+    matches!(
+        key,
+        crate::actor_bridge::watchdog::META_LAST_TURN_MS
+            | crate::activity::META_LAST_TURN_DONE_MS
+            | crate::activity::META_CONSUMED_WAKE_SEQ
+            | crate::role_fork::META_SESSION_ID
+            | crate::role_fork::META_LAST_TURN_STATUS
+            | crate::role_fork::META_LAST_COMMITTED_TURN_ID
+            | crate::role_fork::META_LAST_COMMITTED_SESSION_ID
+            | crate::role_fork::META_LAST_COMMITTED_TAPE_PATH
+            | crate::role_fork::META_LAST_COMMITTED_PREFIX_PATH
+            | "last_seq"
     )
 }
 
@@ -1402,6 +1616,8 @@ fn actor_patch_field(
 ) -> Result<Option<Actor>, String> {
     let caller_principal = canonical_caller_principal(&caller.principal)?;
     let aid = canonical_actor_id(actor_id)?;
+    let privileged_caller =
+        is_human_principal(&caller_principal) || is_store_principal(&caller_principal);
     let patch_vec: Vec<(String, Option<Value>)> = patches.into_iter().collect();
     for _ in 0..8 {
         let Some(cur) = store.node_get(&aid)?.filter(|n| !n.deleted && n.has_tag(TAG_ACTOR)) else {
@@ -1412,13 +1628,39 @@ fn actor_patch_field(
                 return Err(cas_conflict("actor", &aid, exp, cur.version));
             }
         }
+        let cur_actor = Actor::from_node(&cur, None);
+        let pre_retired = is_retired_actor(&cur_actor);
+        let pre_fenced = is_fenced_inactive_actor(&cur_actor);
+        if is_spec && pre_retired && !privileged_caller {
+            return Ok(None);
+        }
         let mut body: ActorBody = serde_json::from_value(cur.body.clone()).unwrap_or_default();
         let slot = if is_spec { &mut body.spec } else { &mut body.meta };
         let mut obj = match std::mem::take(slot) {
             Value::Object(m) => m,
             _ => serde_json::Map::new(),
         };
+        let mut applied_any = false;
+        let mut sets_active_turn_true = false;
         for (k, v) in &patch_vec {
+            if !is_spec && !privileged_caller {
+                if pre_retired && !is_retired_housekeeping_meta_patch(&obj, k, v) {
+                    continue;
+                }
+                if !pre_retired
+                    && pre_fenced
+                    && is_inactive_turn_or_checkpoint_meta_patch(&obj, k, v)
+                {
+                    continue;
+                }
+            }
+            if !is_spec
+                && k == crate::activity::META_ACTIVE_TURN
+                && v.as_ref().and_then(Value::as_bool) == Some(true)
+            {
+                sets_active_turn_true = true;
+            }
+            applied_any = true;
             match v {
                 Some(val) => {
                     obj.insert(k.clone(), val.clone());
@@ -1428,10 +1670,18 @@ fn actor_patch_field(
                 }
             }
         }
-        if !is_spec {
-            body.heartbeat_ms = Some(store.now_ms());
+        if !is_spec && !privileged_caller && !applied_any && (pre_fenced || !patch_vec.is_empty()) {
+            return Ok(None);
         }
         *slot = Value::Object(obj);
+        let skip_presence_refresh = !is_spec && {
+            let mut next_actor = cur_actor;
+            next_actor.meta = body.meta.clone();
+            pre_fenced || is_fenced_inactive_actor(&next_actor)
+        };
+        if !is_spec && !skip_presence_refresh {
+            body.heartbeat_ms = Some(store.now_ms());
+        }
         let pre = vec![Precondition::NodeVersion { id: aid.clone(), expected: cur.version }];
         let mut ops = vec![CommitOp::PutNode {
             id: Some(aid.clone()),
@@ -1439,19 +1689,10 @@ fn actor_patch_field(
             owner: cur.owner.clone(),
             body: serde_json::to_value(&body).map_err(|e| e.to_string())?,
         }];
-        if is_spec
-            && (is_human_principal(&caller_principal) || is_store_principal(&caller_principal))
-            && patch_vec.iter().any(|(k, _)| k == "model")
-        {
+        if is_spec && privileged_caller && patch_vec.iter().any(|(k, _)| k == "model") {
             append_model_tag_sync_ops(&cur, &body.spec, &caller_principal, &mut ops);
         }
-        if !is_spec
-            && cur.has_tag(TAG_OFFLINE)
-            && patch_vec.iter().any(|(k, v)| {
-                k == crate::activity::META_ACTIVE_TURN
-                    && v.as_ref().and_then(Value::as_bool) == Some(true)
-            })
-        {
+        if !is_spec && !skip_presence_refresh && cur.has_tag(TAG_OFFLINE) && sets_active_turn_true {
             ops.push(CommitOp::RemoveTags {
                 id: aid.clone(),
                 tags: vec![TAG_OFFLINE.into()],
@@ -1876,12 +2117,7 @@ fn touch_actor_heartbeat_inner(
         }
         let had_offline = cur.has_tag(TAG_OFFLINE);
         let cur_actor = Actor::from_node(&cur, None);
-        let manually_stopped =
-            cur_actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true);
-        if is_paged_out_actor(&cur_actor)
-            || is_retired_actor(&cur_actor)
-            || (clear_offline && manually_stopped)
-        {
+        if is_fenced_inactive_actor(&cur_actor) {
             return;
         }
         let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();

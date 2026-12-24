@@ -62,6 +62,11 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         oop_toml: "",
     },
     DefaultPluginEntry {
+        name: "gemini",
+        embedded_manifest: include_str!("../../plugins/gemini/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
         name: "github",
         embedded_manifest: include_str!("../../plugins/github/plugin.toml"),
         oop_toml: "",
@@ -119,6 +124,26 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     DefaultPluginEntry {
         name: "turn",
         embedded_manifest: include_str!("../../plugins/turn/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "agents",
+        embedded_manifest: include_str!("../../plugins/agents/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "claude",
+        embedded_manifest: include_str!("../../plugins/claude/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "codex",
+        embedded_manifest: include_str!("../../plugins/codex/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "acp",
+        embedded_manifest: include_str!("../../plugins/acp/plugin.toml"),
         oop_toml: "",
     },
 ];

@@ -21,8 +21,9 @@ use crate::api_ops::{
 };
 use crate::api_settings::{deep_merge_json_value, resolve_settings_paths};
 use crate::api_tasks_view::{
-    append_waiting_legacy_goals, apply_task_verdict, clear_viewer_waits, finalize_triage_items,
-    post_task_reply, record_future_expiry, ProjectionLoadOpts, TaskProjectionCtx, ViewerIdentity,
+    append_waiting_legacy_goals, apply_task_verdict, clear_viewer_waits, open_decision_wait,
+    parse_decision_wait_target, post_task_reply, record_future_expiry, ProjectionLoadOpts,
+    TaskProjectionCtx, ViewerIdentity,
 };
 use crate::auth::{is_http_untrusted, resolve_http_caller};
 use crate::flywheel_index::EncodedPayload;
@@ -52,14 +53,14 @@ use impromptu_store::{sha256_hex_json, Caller, CommitOp, Node, Store};
 use impromptu_swarm::{
     is_pure_goal_node, load_node_thread_json, matches_wait_filter, parse_patch_wait_req,
     patch_legacy_goal, plan_waiting_tag_ops_async, project_legacy_goal_as_task_node,
-    set_waiting_on_typed, LegacyGoalPatch, LegacyGoalStatus, WAIT_REASON_REPLIED,
+    set_waiting_on_typed, LegacyGoalPatch, LegacyGoalStatus, WAIT_REASON_DECIDED,
 };
 use impromptu_tasks::query::{
     assemble_tasks_summary, build_projected_task_get_resp, collect_detail_node_ids,
-    collect_list_node_ids, defer_proposal_in_store, disabled_tasks_summary,
-    is_active_pending_proposal, paginate_task_nodes, parse_bool_param, select_explore_workstreams,
-    split_task_query_pairs, strip_tasks_policy_and_envelope_keys, task_thread_id,
-    ExploreSelectInput, SummaryAssembleInput, TaskListQuery, TasksSummaryResponse,
+    collect_list_node_ids, defer_proposal_in_store, disabled_tasks_summary, finalize_triage_items,
+    is_active_pending_proposal, paginate_task_nodes, parse_bool_param, resolve_task_detail_threads,
+    select_explore_workstreams, split_task_query_pairs, strip_tasks_policy_and_envelope_keys,
+    task_thread_id, ExploreSelectInput, SummaryAssembleInput, TaskListQuery, TasksSummaryResponse,
     MAX_TASK_SNIPPET_CHARS,
 };
 use impromptu_tasks::{
@@ -276,6 +277,7 @@ pub(crate) async fn handle_get_tasks_summary(
     State(s): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let viewer = ViewerIdentity::from_request(&s.cfg, &headers);
@@ -328,10 +330,13 @@ pub(crate) async fn handle_get_tasks_summary(
         viewer: viewer.cache_key(),
         query: canonical_query_pairs(q.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
     };
-    let payload = s
+    let viewer_scope =
+        crate::server::compute_viewer_etag_scope(&s.cfg, &headers, auth.as_ref().map(|e| &e.0));
+    let store_id = target.store_id.clone();
+    let (payload, store_uid) = s
         .read_cache
         .tasks
-        .get_or_build(
+        .get_or_build_scoped(
             cache_key,
             || TasksValidateInput {
                 cfg: s.cfg.clone(),
@@ -388,7 +393,7 @@ pub(crate) async fn handle_get_tasks_summary(
             },
         )
         .await?;
-    Ok(tasks_etag_response(&method, &headers, payload))
+    Ok(tasks_etag_response(&method, &headers, &store_id, &store_uid, &viewer_scope, payload))
 }
 
 fn extract_store_query(q: &HashMap<String, String>) -> Result<Option<String>, ApiErr> {
@@ -885,8 +890,14 @@ async fn build_tasks_list(
             }
             let rpc_ctx = lookup.contexts;
             blocking(move || {
-                finalize_triage_items(&triage_store, &mut triage_items, &rpc_ctx, &disabled_plugins)
-                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                finalize_triage_items(
+                    &triage_store,
+                    &mut triage_items,
+                    &rpc_ctx,
+                    &disabled_plugins,
+                    crate::mvp_pages::is_valid_page_id,
+                )
+                .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("triage_items".into(), json!(triage_items));
                 }
@@ -902,6 +913,7 @@ pub(crate) async fn handle_get_tasks(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, ApiErr> {
     let (q, reason_filters) = split_task_query_pairs(pairs).map_err(ApiErr::bad)?;
@@ -926,42 +938,29 @@ pub(crate) async fn handle_get_tasks(
         viewer: viewer.cache_key(),
         query: query_key,
     };
-    let payload = state
-        .read_cache
-        .tasks
-        .get_or_build(
-            cache_key,
-            || TasksValidateInput {
-                cfg: state.cfg.clone(),
-                store: target.store.clone(),
-                store_path: target.store_path.clone(),
-                flywheel_running: is_flywheel_running(&state),
-            },
-            || build_tasks_list(state.clone(), target.clone(), viewer.clone(), query.clone()),
-        )
-        .await?;
-    Ok(tasks_etag_response(&method, &headers, payload))
+    let (viewer_scope, store_id) = (crate::server::compute_viewer_etag_scope(&state.cfg, &headers, auth.as_ref().map(|e| &e.0)), target.store_id.clone());
+    let (payload, store_uid) = state.read_cache.tasks.get_or_build_scoped(
+        cache_key,
+        || TasksValidateInput { cfg: state.cfg.clone(), store: target.store.clone(), store_path: target.store_path.clone(), flywheel_running: is_flywheel_running(&state) },
+        || build_tasks_list(state.clone(), target.clone(), viewer.clone(), query.clone()),
+    ).await?;
+    Ok(tasks_etag_response(&method, &headers, &store_id, &store_uid, &viewer_scope, payload))
 }
 
 pub(crate) async fn handle_get_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    AxumPath(raw_id): AxumPath<String>,
-    Query(q): Query<HashMap<String, String>>,
+    State(state): State<AppState>, method: Method, headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>,
+    AxumPath(raw_id): AxumPath<String>, Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
-    let task_id = validate_task_id(&raw_id).map_err(ApiErr::bad)?;
-    let sid = extract_store_query(&q)?;
-    let target = resolve_target_store(&state, sid.as_deref())?;
-    let cfg = state.cfg.clone();
+    let (task_id, sid) = (validate_task_id(&raw_id).map_err(ApiErr::bad)?, extract_store_query(&q)?);
     let viewer = ViewerIdentity::from_request(&state.cfg, &headers);
-
-    let body = blocking(move || -> Result<Value, ApiErr> {
+    crate::server::run_conditional_json_for_store(&state, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |cfg, target| {
         let cfg_path = cfg.config_path.as_deref();
         let disabled = disabled_plugin_names_or_warn(&target.store, cfg_path);
         if disabled.contains(PLUGIN_NAME) {
             return Err(ApiErr::not_found("tasks plugin is disabled"));
         }
-        let tasks_cfg = load_tasks_config_from_server(&cfg)
+        let tasks_cfg = load_tasks_config_from_server(cfg)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let (resp, root_node) = match get_live_node(&target.store, &task_id)? {
             Some(goal) if is_pure_goal_node(&goal) => {
@@ -1075,53 +1074,66 @@ pub(crate) async fn handle_get_task(
             let ub = proj.unblocks_map.get(&task_id).copied().unwrap_or(0);
             ro.insert("unblocks_count".into(), json!(ub.max(resp.readiness.unblocks_count)));
         }
-        let (thread_id, thread_messages) = load_node_thread_json(
+        let threads = resolve_task_detail_threads(
             &target.store,
             &root_node,
-            task_thread_id(&root_node),
-            MAX_THREAD_MESSAGES,
+            &edges.derived_from,
+            &active_nodes,
+            |tid| load_node_thread_json(&target.store, &root_node, tid, MAX_THREAD_MESSAGES),
         );
         let review_history = proj.reviews_by_task.get(&task_id).cloned().unwrap_or_default();
 
-        Ok(json!({
-            "ok": true,
-            "store_id": target.store_id,
-            "task": task_val,
-            "parent_id": parent_id,
-            "children_ids": edges.child_ids,
-            "children": children,
-            "ancestors": ancestors,
-            "depends_on": edges.depends_on,
-            "relates_to": edges.relates_to,
-            "related": related,
-            "unblocks": unblocks,
-            "derived_from": edges.derived_from,
-            "edges": edges,
-            "origins": origins,
-            "prerequisites": prerequisites,
-            "review_history": review_history,
-            "thread_id": thread_id,
-            "thread": thread_messages,
-            "readiness": readiness,
-            "timeline": resp.timeline,
-        }))
-    })
-    .await?;
-
-    Ok(json_ok(StatusCode::OK, body))
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "store_id": target.store_id,
+                "task": task_val,
+                "parent_id": parent_id,
+                "children_ids": edges.child_ids,
+                "children": children,
+                "ancestors": ancestors,
+                "depends_on": edges.depends_on,
+                "relates_to": edges.relates_to,
+                "related": related,
+                "unblocks": unblocks,
+                "derived_from": edges.derived_from,
+                "edges": edges,
+                "origins": origins,
+                "prerequisites": prerequisites,
+                "review_history": review_history,
+                "thread_id": threads.thread_id,
+                "discussion_thread_id": threads.thread_id,
+                "thread_channel": threads.thread_channel,
+                "shared_thread": threads.shared_thread,
+                "thread": threads.thread,
+                "activity_thread_id": threads.activity_thread_id,
+                "activity_thread": threads.activity_thread,
+                "readiness": readiness,
+                "timeline": resp.timeline,
+            }),
+        ))
+    },
+    )
+    .await
 }
 
 pub(crate) async fn handle_post_task(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
     raw_body: Bytes,
 ) -> Result<Response, ApiErr> {
     let caller = require_trusted_caller(&headers, "mutate tasks")?;
     let input = TaskMutationInput::parse(caller, &headers, "task_create", &q, &raw_body)?;
-    let req: TaskCreateReq = input.decode("task_create")?;
-    impromptu_swarm::validate_waiting_tags(&req.tags).map_err(ApiErr::bad)?;
+    let req_res = input.decode::<TaskCreateReq>("task_create");
     let m = input.resolve(&state)?;
+    crate::flywheel_rpc::enforce_task_unpark_json_guard(
+        &state.cfg, &m.target.store, &headers, auth_ctx.as_ref().map(|e| &e.0), &m.body,
+    )?;
+    let req: TaskCreateReq = req_res?;
+    impromptu_swarm::validate_waiting_tags(&req.tags).map_err(ApiErr::bad)?;
     m.ensure_enabled().await?;
     let hash_payload = json!({ "op": "task_create", "body": &m.body });
     m.run_idempotent(&hash_payload, StatusCode::CREATED, move |store, caller, store_id| {
@@ -1139,6 +1151,7 @@ pub(crate) async fn handle_post_task(
 pub(crate) async fn handle_patch_task(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     AxumPath(raw_id): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
     raw_body: Bytes,
@@ -1201,8 +1214,12 @@ pub(crate) async fn handle_patch_task(
         }
         None => (None, None, None, false, false),
     };
-    let req: TaskUpdateReq = input.decode("task_update")?;
+    let req_res = input.decode::<TaskUpdateReq>("task_update");
     let m = input.resolve(&state)?;
+    crate::flywheel_rpc::enforce_task_unpark_json_guard(
+        &state.cfg, &m.target.store, &headers, auth_ctx.as_ref().map(|e| &e.0), &hash_body,
+    )?;
+    let req: TaskUpdateReq = req_res?;
     if req.tags.is_some() || !req.add_tags.is_empty() || !req.remove_tags.is_empty() {
         let mut check_ops = Vec::new();
         if let Some(ref tags) = req.tags {
@@ -1285,6 +1302,9 @@ pub(crate) async fn handle_patch_task(
             });
             if let (Some(rid), Some(obj)) = (reply_id, out.as_object_mut()) {
                 obj.insert("reply_id".into(), json!(rid));
+                if let Some(dtid) = task_thread_id(&cur) {
+                    obj.insert("discussion_thread_id".into(), json!(dtid));
+                }
             }
             return Ok(out);
         }
@@ -1364,9 +1384,9 @@ pub(crate) async fn handle_patch_task(
                 wait_req.is_none() && swarm_active,
             )?;
         }
-        let mut reply_id = None;
+        let mut reply_meta = None;
         if let Some(ref r) = reply_text {
-            reply_id = Some(post_task_reply(
+            reply_meta = Some(post_task_reply(
                 &store,
                 &caller,
                 &cur,
@@ -1388,8 +1408,9 @@ pub(crate) async fn handle_patch_task(
             "task": with_waiting_on_json(&tv, &tv.tags)?,
             "node_version": cur.version,
         });
-        if let (Some(rid), Some(obj)) = (reply_id, out.as_object_mut()) {
+        if let (Some((rid, dtid)), Some(obj)) = (reply_meta, out.as_object_mut()) {
             obj.insert("reply_id".into(), json!(rid));
+            obj.insert("discussion_thread_id".into(), json!(dtid));
         }
         Ok(out)
     })
@@ -1436,6 +1457,9 @@ pub(crate) async fn handle_post_task_decide(
         let is_resolve = req.action == TaskDecideAction::Resolve;
         let req_inbox_id = req.inbox_id.clone();
         let answer_text = req.answer.clone().unwrap_or_default();
+        if !is_resolve {
+            parse_decision_wait_target(req.decider.as_deref())?;
+        }
 
         // Pre-flight check: if resolving a decision linked to a pending inbox item, require
         // a human caller and validate schema conformance before mutating the task so task +
@@ -1508,15 +1532,43 @@ pub(crate) async fn handle_post_task_decide(
         }
 
         let mut final_task = resp.task;
-        if is_resolve
-            && !disabled_plugin_names_or_warn(&store, cfg_path.as_deref()).contains("swarm")
-        {
-            if let Some(cur) = get_live_node(&store, &final_task.id)? {
-                let _ = clear_viewer_waits(&store, &caller, &cur, &viewer, WAIT_REASON_REPLIED);
-                if let Some(fresh) = get_live_node(&store, &final_task.id)? {
-                    if let Ok(tv) = node_to_task(&fresh) {
-                        final_task = tv;
+        if !disabled_plugin_names_or_warn(&store, cfg_path.as_deref()).contains("swarm") {
+            if is_resolve {
+                if caller.is_human() {
+                    if let Some(cur) = get_live_node(&store, &final_task.id)? {
+                        let _ = clear_viewer_waits(&store, &caller, &cur, &viewer, WAIT_REASON_DECIDED);
                     }
+                    if let Some(mid) = final_task
+                        .decision_history
+                        .last()
+                        .and_then(|r| r.message_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(mnode) = get_live_node(&store, mid)? {
+                            let _ = clear_viewer_waits(
+                                &store,
+                                &caller,
+                                &mnode,
+                                &viewer,
+                                WAIT_REASON_DECIDED,
+                            );
+                        }
+                    }
+                }
+            } else if let Some(ref dec) = final_task.decision {
+                let reason = dec.why_blocked.as_deref().or(Some(dec.question.as_str()));
+                open_decision_wait(
+                    &store,
+                    &caller,
+                    &final_task.id,
+                    dec.decider.as_deref(),
+                    reason,
+                )?;
+            }
+            if let Some(fresh) = get_live_node(&store, &final_task.id)? {
+                if let Ok(tv) = node_to_task(&fresh) {
+                    final_task = tv;
                 }
             }
         }

@@ -205,7 +205,8 @@ fi
   for a in "$@"; do
     printf 'ARG=%s\n' "$a"
   done
-}} > "$OUT"
+}} > "${{OUT}}.tmp"
+mv -f "${{OUT}}.tmp" "$OUT"
 if [ -n "${{XDG_STATE_HOME:-}}" ] && [ -n "$PRINCIPAL" ]; then
   TDIR="$XDG_STATE_HOME/impromptu/trajectories/2026-12-20"
   mkdir -p "$TDIR"
@@ -859,7 +860,8 @@ OUT="{ext_dir}/run-${{IMP_ROUND:-0}}-$$.log"
   echo "CUSTOM_KEY=${{CUSTOM_KEY:-}}"
   echo "HAS_PROMPT=$([ -n "${{IMP_PROMPT:-}}" ] && echo yes || echo no)"
   for a in "$@"; do printf 'ARG=%s\n' "$a"; done
-}} > "$OUT"
+}} > "${{OUT}}.tmp"
+mv -f "${{OUT}}.tmp" "$OUT"
 "#,
             ext_dir = ext_log_dir.display()
         ),
@@ -4000,4 +4002,440 @@ model = "p-model"
     assert!(fail_ev.payload["reason"].as_str().is_some_and(|s| s.contains("verdict")));
 
     spawn.handle().shutdown_all().await;
+}
+
+const ROLE_POOL_SCOPED_PROBE_ENV: &str = "IMP_TEST_ROLE_POOL_SCOPED_PROBE";
+
+#[test]
+fn role_pool_scoped_register_spec_probe_entry() {
+    let Ok(raw) = std::env::var(ROLE_POOL_SCOPED_PROBE_ENV) else {
+        return;
+    };
+    let cfg: Value = serde_json::from_str(&raw).unwrap();
+    let principal = cfg["principal"].as_str().unwrap();
+    let role = cfg["role"].as_str();
+    let store = in_memory_store();
+    impromptu_swarm::configure_swarm_store(&store);
+    if let Some(node) = cfg.get("node").filter(|v| !v.is_null()) {
+        let tags: Vec<String> = serde_json::from_value(node["tags"].clone()).unwrap();
+        store
+            .node_put(
+                &impromptu_store::human_caller(),
+                NodePutReq {
+                    id: Some(format!("agent:{principal}")),
+                    tags,
+                    body: node["body"].clone(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    } else if cfg["deleted"].as_bool().unwrap_or(false) {
+        actor_upsert_host_spawn(
+            &store,
+            &Caller::new(principal),
+            ActorUpsertReq { id: Some(principal.into()), ..Default::default() },
+            &[],
+        )
+        .unwrap();
+        impromptu_swarm::actor_delete(&store, &impromptu_store::human_caller(), principal).unwrap();
+    }
+    let before = store.node_get(&format!("agent:{principal}")).unwrap().map(|n| n.version);
+    let spec = impromptu_swarm::StoreAgentSpec {
+        model: Some("pool/m".into()),
+        command: Some("imp".into()),
+        args: vec!["--principal".into(), principal.into()],
+        cwd: None,
+    };
+    if let Err(err) =
+        impromptu_swarm::register_agent_spec(&store, principal, role, &spec, Some("pool/m"))
+    {
+        let after = store.node_get(&format!("agent:{principal}")).unwrap().map(|n| n.version);
+        assert_eq!(after, before, "failed scoped register_agent_spec must not mutate store");
+        eprintln!("{err}");
+        std::process::exit(42);
+    }
+}
+
+fn run_role_pool_scoped_register_spec(
+    store: &Store,
+    principal: &str,
+    role: &str,
+    deleted: bool,
+) -> Result<(), String> {
+    let node = store
+        .node_get(&format!("agent:{principal}"))
+        .unwrap()
+        .map(|n| json!({ "tags": n.tags, "body": n.body }));
+    let payload = json!({ "principal": principal, "role": role, "node": node, "deleted": deleted });
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "role_pool_scoped_register_spec_probe_entry", "--nocapture"])
+        .env(ROLE_POOL_SCOPED_PROBE_ENV, payload.to_string())
+        .env(
+            impromptu_store::STORE_AUTH_TOKEN_ENV,
+            format!("agent:{principal}.{}", "b".repeat(64)),
+        )
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        assert_eq!(out.status.code(), Some(42), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+async fn assert_pool_actor_resists_late_writes(
+    store: &Store,
+    tape: &Path,
+    id: &str,
+    role: &str,
+    task_id: &str,
+    deleted: bool,
+) {
+    use impromptu_swarm::{
+        actor_upsert, promote_turn_activity, promote_turn_thinking, record_actor_turn_checkpoint,
+        record_turn_end, record_turn_start, register_agent_tools, set_working_on,
+        touch_actor_heartbeat, touch_actor_heartbeat_online_if, TurnCheckpoint,
+    };
+    let caller = Caller::new(id);
+    touch_actor_heartbeat(store, id);
+    touch_actor_heartbeat_online_if(store, id, || true);
+    assert!(record_turn_start(store, id, &json!({ "node_id": task_id }), Some(1)).unwrap().is_none());
+    assert!(promote_turn_thinking(store, id).unwrap().is_none());
+    assert!(promote_turn_activity(store, id).unwrap().is_none());
+    assert!(record_turn_end(store, id, Some(2)).unwrap().is_none());
+    assert!(!record_actor_turn_checkpoint(
+        store,
+        id,
+        &TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-pool".into()),
+            tape_path: Some(tape.to_string_lossy().into_owned()),
+            trace_id: None,
+            prefix_path: None,
+        },
+    )
+    .unwrap());
+    assert!(set_working_on(store, &caller, Some(task_id)).is_err());
+    assert!(actor_upsert(
+        store,
+        &caller,
+        ActorUpsertReq {
+            id: Some(id.into()),
+            working_on: Some(task_id.into()),
+            meta: Some(json!({ "status": "online" })),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    let mut ctx = Context::new();
+    let router = impromptu_store::StoreRouter::new(store.clone(), caller);
+    register_agent_tools(&mut ctx, &router);
+    let upsert_fn = ctx.funcs.into_iter().find(|f| f.name == "agent_upsert").unwrap();
+    assert!(upsert_fn
+        .invoke(
+            impromptu_core::Input::new(
+                "agent_upsert",
+                Event::new("tool.call", json!({ "meta": { "status": "online" } })),
+                1,
+            ),
+            None,
+        )
+        .await
+        .is_err());
+    assert!(run_role_pool_scoped_register_spec(store, id, role, deleted).is_err());
+}
+
+#[tokio::test]
+async fn scoped_role_pool_fences_late_resurrection_and_reactivates_cleanly_on_r2() {
+    use impromptu_store::human_caller;
+    use impromptu_swarm::{
+        actor_delete, is_retired_actor, mark_actor_retired_as, roster_agent_list,
+    };
+
+    let root = TempDir::new().unwrap();
+    let late_tape = root.path().join("sess-pool.jsonl");
+    fs::write(
+        &late_tape,
+        "{\"id\":\"sess-pool:turn-1\",\"session\":\"sess-pool\",\"ts_ms\":2,\"kind\":\"turn.done\",\"input\":{\"turn\":1,\"steps\":1,\"status\":\"completed\"},\"output\":{\"reply\":\"ok\"},\"duration_ms\":0}\n",
+    )
+    .unwrap();
+    let (fake_imp, _log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    let src_dir = root.path().join("src_repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[roles.worker]
+system_prompt = "STATIC_WORKER_PROMPT"
+model = "model-worker-v1"
+
+[roles.reviewer]
+system_prompt = "STATIC_REVIEWER_PROMPT"
+model = "model-reviewer-v1"
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+require_review_approval = true
+
+[swarm.pools.lead]
+lifecycle = "standing"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_claim"
+max_concurrent = 4
+system_prompt = "STATIC_WORKER_PROMPT"
+workspace_mode = "isolated"
+
+[swarm.pools.worker.workspace]
+backend = "tempdir"
+source_cwd = "{src}"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_review"
+max_concurrent = 4
+system_prompt = "STATIC_REVIEWER_PROMPT"
+workspace_mode = "inherit"
+"#,
+            src = src_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), true);
+    let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg.auto_promote_approved = false;
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // R1 worker + R1 reviewer run and exit (and retire mid-task before R2 reopen).
+    put_task(&store, "tfence", "todo", 1, &["core"], json!({}));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.dispatched[0].worker_id, "worker-tfence");
+    wait_until_stopped(&spawn, "worker-tfence").await;
+    set_task_status(&store, "worker-tfence", "tfence", "in_review");
+    mark_actor_retired_as(&store, Some(&Caller::new("worker-tfence")), "worker-tfence", Some("r1_handoff"))
+        .unwrap();
+    let w_r1_hb = actor_get(&store, "worker-tfence").unwrap().unwrap().heartbeat_ms;
+    assert_pool_actor_resists_late_writes(
+        &store,
+        &late_tape,
+        "worker-tfence",
+        "worker",
+        "tfence",
+        false,
+    )
+    .await;
+    let w_r1_after = actor_get(&store, "worker-tfence").unwrap().unwrap();
+    assert!(w_r1_after.offline && is_retired_actor(&w_r1_after));
+    assert_eq!(w_r1_after.heartbeat_ms, w_r1_hb);
+    assert_eq!(
+        classify_actor_lifecycle(&w_r1_after, 120, store.now_ms()),
+        ActorLifecycle::EphemeralRetired
+    );
+
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s2.role_dispatched[0].principal, "reviewer-tfence");
+    wait_until_stopped(&spawn, "reviewer-tfence").await;
+    task_review(
+        &store,
+        &Caller::new("reviewer-tfence"),
+        TaskReviewReq {
+            task_id: "tfence".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("fix edge case".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    mark_actor_retired_as(&store, Some(&Caller::new("reviewer-tfence")), "reviewer-tfence", Some("r1_changes"))
+        .unwrap();
+    let r_r1_hb = actor_get(&store, "reviewer-tfence").unwrap().unwrap().heartbeat_ms;
+    assert_pool_actor_resists_late_writes(
+        &store,
+        &late_tape,
+        "reviewer-tfence",
+        "reviewer",
+        "tfence",
+        false,
+    )
+    .await;
+    let r_r1_after = actor_get(&store, "reviewer-tfence").unwrap().unwrap();
+    assert!(r_r1_after.offline && is_retired_actor(&r_r1_after));
+    assert_eq!(r_r1_after.heartbeat_ms, r_r1_hb);
+
+    // R2 reopen: hold both children briefly so we observe clean live reactivation (`!offline`,
+    // `!retired`) and successful scoped-child `register_agent_spec` before they finish.
+    let w_hold = root.path().join("invocations/hold-worker-tfence");
+    let r_hold = root.path().join("invocations/hold-reviewer-tfence");
+    fs::write(&w_hold, "1").unwrap();
+    fs::write(&r_hold, "1").unwrap();
+
+    let s3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s3.dispatched[0].worker_id, "worker-tfence");
+    let w_r2_live = actor_get(&store, "worker-tfence").unwrap().unwrap();
+    assert!(!w_r2_live.offline && !is_retired_actor(&w_r2_live));
+    assert_eq!(
+        classify_actor_lifecycle(&w_r2_live, 120, store.now_ms()),
+        ActorLifecycle::EphemeralActive
+    );
+    run_role_pool_scoped_register_spec(&store, "worker-tfence", "worker", false)
+        .expect("live host-reactivated R2 worker must pass scoped register_agent_spec");
+    fs::remove_file(&w_hold).unwrap();
+    wait_until_stopped(&spawn, "worker-tfence").await;
+
+    set_task_status(&store, "worker-tfence", "tfence", "in_review");
+    let s4 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s4.role_dispatched[0].principal, "reviewer-tfence");
+    let r_r2_live = actor_get(&store, "reviewer-tfence").unwrap().unwrap();
+    assert!(!r_r2_live.offline && !is_retired_actor(&r_r2_live));
+    assert_eq!(
+        classify_actor_lifecycle(&r_r2_live, 120, store.now_ms()),
+        ActorLifecycle::EphemeralActive
+    );
+    run_role_pool_scoped_register_spec(&store, "reviewer-tfence", "reviewer", false)
+        .expect("live host-reactivated R2 reviewer must pass scoped register_agent_spec");
+    fs::remove_file(&r_hold).unwrap();
+    wait_until_stopped(&spawn, "reviewer-tfence").await;
+
+    // R2 approve -> TaskDispatcher retires both actors; all late writes stay fenced (`0` online).
+    task_review(
+        &store,
+        &Caller::new("reviewer-tfence"),
+        TaskReviewReq {
+            task_id: "tfence".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("lgtm".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    dispatcher.run_once().await.unwrap();
+
+    for (id, role) in [("worker-tfence", "worker"), ("reviewer-tfence", "reviewer")] {
+        let snap = actor_get(&store, id).unwrap().unwrap();
+        assert_eq!(
+            classify_actor_lifecycle(&snap, 120, store.now_ms()),
+            ActorLifecycle::EphemeralRetired
+        );
+        assert_pool_actor_resists_late_writes(&store, &late_tape, id, role, "tfence", false).await;
+        let post = actor_get(&store, id).unwrap().unwrap();
+        assert!(post.offline && is_retired_actor(&post) && post.working_on.is_none());
+        assert_eq!(post.heartbeat_ms, snap.heartbeat_ms);
+    }
+    assert!(roster_agent_list(&store, 120, store.now_ms()).unwrap().is_empty());
+
+    // Delete both scoped actors -> late writes produce `0` resurrected nodes; host respawn works.
+    for (id, role) in [("worker-tfence", "worker"), ("reviewer-tfence", "reviewer")] {
+        assert!(actor_delete(&store, &human_caller(), id).unwrap());
+        assert_pool_actor_resists_late_writes(&store, &late_tape, id, role, "tfence", true).await;
+        assert!(actor_get(&store, id).unwrap().is_none());
+    }
+    let respawned = actor_upsert_host_spawn(
+        &store,
+        &Caller::new("worker-tfence"),
+        ActorUpsertReq {
+            id: Some("worker-tfence".into()),
+            tags: vec!["ephemeral".into()],
+            handles: vec!["role:worker".into()],
+            meta: Some(json!({ "ephemeral": true })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    assert!(!respawned.offline && !is_retired_actor(&respawned));
+    assert!(impromptu_swarm::record_actor_turn_checkpoint(
+        &store,
+        "worker-tfence",
+        &impromptu_swarm::TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-pool".into()),
+            tape_path: Some(late_tape.to_string_lossy().into_owned()),
+            trace_id: None,
+            prefix_path: None,
+        },
+    )
+    .unwrap());
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[test]
+fn fake_imp_stages_log_in_same_dir_tmp_and_reader_ignores_tmp() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let tape = root.path().join("prior.jsonl");
+    let state_dir = root.path().join("state");
+
+    // Simulate a SIGTERM mid-write leaving a truncated sibling `.log.tmp`.
+    let partial_tmp = log_dir.join("worker-tmp-r0-0.log.tmp");
+    fs::write(&partial_tmp, "PID=0\n").unwrap();
+    assert!(read_invocation_logs(&log_dir, "worker-tmp").is_empty());
+
+    // Simulate termination right before the atomic rename: the full payload must already
+    // live in a same-directory `.log.tmp` while `read_invocation_logs` still sees nothing.
+    let shim_dir = root.path().join("shim");
+    fs::create_dir_all(&shim_dir).unwrap();
+    write_executable(&shim_dir.join("mv"), "#!/bin/sh\nexit 1\n");
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![shim_dir];
+    paths.extend(std::env::split_paths(&base_path));
+    let shim_path = std::env::join_paths(paths).unwrap();
+
+    let aborted = std::process::Command::new(&fake_imp)
+        .args(["--principal", "worker-tmp", "--resume"])
+        .arg(&tape)
+        .env("IMP_ROUND", "1")
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("PATH", shim_path)
+        .status()
+        .unwrap();
+    assert!(!aborted.success(), "fake-imp must abort when rename fails");
+    assert!(read_invocation_logs(&log_dir, "worker-tmp").is_empty());
+
+    let list_tmps = || -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(&log_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tmp"))
+            .collect();
+        out.sort();
+        out
+    };
+    let tmps_before = list_tmps();
+    assert_eq!(tmps_before.len(), 2, "expected seeded + staged same-dir .tmp: {tmps_before:?}");
+    let staged = tmps_before.iter().find(|p| **p != partial_tmp).unwrap();
+    let staged_body = fs::read_to_string(staged).unwrap();
+    assert_eq!(log_field(&staged_body, "RESUME").as_deref(), Some(tape.to_string_lossy().as_ref()));
+
+    // Normal execution publishes the complete `.log` and leaves no new `.tmp` behind.
+    let ok = std::process::Command::new(&fake_imp)
+        .args(["--principal", "worker-tmp", "--resume"])
+        .arg(&tape)
+        .env("IMP_ROUND", "2")
+        .env("XDG_STATE_HOME", &state_dir)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let logs = read_invocation_logs(&log_dir, "worker-tmp");
+    assert_eq!(logs.len(), 1);
+    assert!(log_field(&logs[0], "PID").is_some());
+    assert!(log_field(&logs[0], "CWD").is_some());
+    assert_eq!(log_field(&logs[0], "RESUME").as_deref(), Some(tape.to_string_lossy().as_ref()));
+    assert_eq!(list_tmps(), tmps_before);
 }

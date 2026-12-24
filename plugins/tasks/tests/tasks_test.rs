@@ -535,6 +535,7 @@ async fn task_decide_open_and_resolve_and_parent_rollup() {
                 resume_status: None,
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -565,6 +566,7 @@ async fn task_decide_open_and_resolve_and_parent_rollup() {
                 resume_status: Some(TaskStatus::InProgress),
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1500,6 +1502,7 @@ async fn r1_regression_container_decide_rollup_guards_and_unparent_unblock() {
         resume_status: None,
         expected_version: None,
         inbox_id: None,
+        ..Default::default()
     }).unwrap();
     assert_eq!(open_p.task.status, TaskStatus::NeedsDecision);
     flush_hooks(&hooks, &backend).await;
@@ -1524,6 +1527,7 @@ async fn r1_regression_container_decide_rollup_guards_and_unparent_unblock() {
         resume_status: Some(TaskStatus::InProgress),
         expected_version: None,
         inbox_id: None,
+        ..Default::default()
     }).unwrap();
     assert_eq!(res_p.task.status, TaskStatus::Archived);
     flush_hooks(&hooks, &backend).await;
@@ -1545,6 +1549,7 @@ async fn r1_regression_container_decide_rollup_guards_and_unparent_unblock() {
         resume_status: Some(TaskStatus::InProgress),
         expected_version: None,
         inbox_id: None,
+        ..Default::default()
     }).unwrap();
     let res_leaf = eng.decide(&human, TaskDecideReq {
         store: None,
@@ -1558,6 +1563,7 @@ async fn r1_regression_container_decide_rollup_guards_and_unparent_unblock() {
         resume_status: None,
         expected_version: None,
         inbox_id: None,
+        ..Default::default()
     }).unwrap();
     assert_eq!(res_leaf.task.status, TaskStatus::Blocked);
     assert_eq!(res_leaf.task.blocked_kind, Some(BlockedKind::Dependency));
@@ -1594,6 +1600,7 @@ async fn r1_regression_container_decide_rollup_guards_and_unparent_unblock() {
         resume_status: None,
         expected_version: None,
         inbox_id: None,
+        ..Default::default()
     }).unwrap();
     assert!(eng.update(&human, &cfg, TaskUpdateReq {
         task_id: "dec-g".into(),
@@ -1789,6 +1796,7 @@ async fn task_pulse_collect_and_signal_cooperation_zero_pulse_dep() {
         resume_status: Some(TaskStatus::InProgress),
         inbox_id: None,
         expected_version: None,
+        ..Default::default()
     }).unwrap();
     let p0_dec_id = p0_open.task.decision.as_ref().unwrap().id.clone();
 
@@ -1811,6 +1819,7 @@ async fn task_pulse_collect_and_signal_cooperation_zero_pulse_dep() {
         resume_status: Some(TaskStatus::Todo),
         inbox_id: None,
         expected_version: None,
+        ..Default::default()
     }).unwrap();
     let p1_dec = p1_open.task.decision.as_ref().unwrap().clone();
     let stale_t = eng.create(&human, TaskCreateReq {
@@ -2355,6 +2364,7 @@ fn r1_p1_engine_dag_epoch_decide_container_and_blocked_kind_regressions() {
             resume_status: Some(TaskStatus::Done),
             inbox_id: None,
             expected_version: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2373,6 +2383,7 @@ fn r1_p1_engine_dag_epoch_decide_container_and_blocked_kind_regressions() {
                 resume_status: Some(TaskStatus::Done),
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -2438,6 +2449,7 @@ fn r1_p1_engine_dag_epoch_decide_container_and_blocked_kind_regressions() {
             resume_status: Some(TaskStatus::InProgress),
             inbox_id: None,
             expected_version: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -2456,6 +2468,7 @@ fn r1_p1_engine_dag_epoch_decide_container_and_blocked_kind_regressions() {
                 resume_status: Some(TaskStatus::InProgress),
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -5236,4 +5249,244 @@ async fn task_dependency_sequencing_parked_reason_routes_to_blocked_reason_and_a
     )
     .unwrap();
     assert_eq!(store.node_get("task-0255").unwrap().unwrap().body["status"], json!("todo"));
+}
+
+#[test]
+fn task_decide_three_part_packet_validation_event_and_history() {
+    let (eng, store, _backend, _hooks) = open_engine_with_hooks();
+    let worker = Caller::agent("worker-1").unwrap();
+    let human = Caller::human("alice").unwrap();
+
+    eng.create(
+        &worker,
+        TaskCreateReq {
+            id: Some("t-dec-3p".into()),
+            title: "Choose migration strategy".into(),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Reject when both question and why_blocked are empty.
+    let empty_err = eng
+        .decide(
+            &worker,
+            TaskDecideReq {
+                task_id: "t-dec-3p".into(),
+                action: TaskDecideAction::Open,
+                options: vec!["A".into(), "B".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(empty_err.contains("question or why_blocked"), "got: {empty_err}");
+
+    // Reject non-human or malformed decider principals.
+    for bad in ["agent:lead", "role:reviewer", "human:", "human:..bad", "human:a/b", "human:.dot"] {
+        let err = eng
+            .decide(
+                &worker,
+                TaskDecideReq {
+                    task_id: "t-dec-3p".into(),
+                    action: TaskDecideAction::Open,
+                    why_blocked: Some("Need sign-off".into()),
+                    decider: Some(bad.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("decider"), "bad={bad} got: {err}");
+    }
+
+    // Open with why_blocked only (no explicit question) + options + recommendation + decider.
+    let opened = eng
+        .decide(
+            &worker,
+            TaskDecideReq {
+                task_id: "t-dec-3p".into(),
+                action: TaskDecideAction::Open,
+                kind: Some(DecisionKind::Choice),
+                why_blocked: Some("  Dual-write adds latency until cutover.  ".into()),
+                options: vec![" Dual-write ".into(), "".into(), "Cut over directly".into()],
+                recommendation: Some("Cut over directly — zero rollback drift".into()),
+                decider: Some("Human:Alice".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.task.status, TaskStatus::NeedsDecision);
+    let dec = opened.task.decision.expect("open decision");
+    assert_eq!(dec.question, "Dual-write adds latency until cutover.");
+    assert_eq!(dec.why_blocked.as_deref(), Some("Dual-write adds latency until cutover."));
+    assert_eq!(dec.options, vec!["Dual-write", "Cut over directly"]);
+    assert_eq!(dec.recommendation.as_deref(), Some("Cut over directly — zero rollback drift"));
+    assert_eq!(dec.decider.as_deref(), Some("human:alice"));
+    assert_eq!(dec.resume_status, TaskStatus::InProgress);
+
+    let events = store.events_since(0, Some(100)).unwrap();
+    let ev = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == EVENT_TASK_NEEDS_DECISION && e.target == "t-dec-3p")
+        .expect("task.needs_decision event");
+    assert_eq!(ev.payload["why_blocked"], json!("Dual-write adds latency until cutover."));
+    assert_eq!(ev.payload["options"], json!(["Dual-write", "Cut over directly"]));
+    assert_eq!(ev.payload["recommendation"], json!("Cut over directly — zero rollback drift"));
+    assert_eq!(ev.payload["decider"], json!("human:alice"));
+
+    // Resolve preserves 3-part metadata in decision_history and resumes status.
+    let resolved = eng
+        .decide(
+            &human,
+            TaskDecideReq {
+                task_id: "t-dec-3p".into(),
+                action: TaskDecideAction::Resolve,
+                decision_id: Some(dec.id.clone()),
+                answer: Some("Cut over directly".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved.task.status, TaskStatus::InProgress);
+    assert!(resolved.task.decision.is_none());
+    let rec = resolved.task.decision_history.last().expect("history entry");
+    assert_eq!(rec.why_blocked.as_deref(), Some("Dual-write adds latency until cutover."));
+    assert_eq!(rec.recommendation.as_deref(), Some("Cut over directly — zero rollback drift"));
+    assert_eq!(rec.decider.as_deref(), Some("human:alice"));
+    assert_eq!(rec.answer, "Cut over directly");
+    assert_eq!(rec.resolved_by, "human:alice");
+}
+
+#[test]
+fn bind_discussion_thread_cas_and_shared_thread_resolution() {
+    use impromptu_tasks::bind_discussion_thread_in_store;
+    use impromptu_tasks::query::{
+        is_shared_discussion_thread, task_activity_thread_id, task_thread_id,
+    };
+
+    let (eng, store, _backend, _hooks) = open_engine_with_hooks();
+    let human = Caller::human("alice").unwrap();
+
+    for mid in ["msg-root-1", "msg-root-2", "msg-act-1", "msg-orig-1"] {
+        store
+            .node_put(
+                &human,
+                NodePutReq {
+                    id: Some(mid.into()),
+                    tags: vec!["message".into()],
+                    body: json!({ "body": format!("hello {mid}"), "author": "human:alice" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    eng.create(
+        &human,
+        TaskCreateReq {
+            id: Some("t-lazy".into()),
+            title: "Standalone 0:1 task".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.node_get("t-lazy").unwrap().unwrap();
+    assert_eq!(task_thread_id(&before), None);
+
+    // First CAS bind wins; second concurrent candidate returns the live winner.
+    assert_eq!(
+        bind_discussion_thread_in_store(&store, &human, "t-lazy", "msg-root-1").unwrap(),
+        "msg-root-1"
+    );
+    assert_eq!(
+        bind_discussion_thread_in_store(&store, &human, "t-lazy", "msg-root-2").unwrap(),
+        "msg-root-1"
+    );
+
+    // If the bound thread root is soft-deleted, rebinding moves to the new live candidate.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: "msg-root-1".into(),
+                actor: human.principal.clone(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        bind_discussion_thread_in_store(&store, &human, "t-lazy", "msg-root-2").unwrap(),
+        "msg-root-2"
+    );
+
+    // Mirrored activity_thread_id is excluded from task_thread_id, falling back to origin_thread_id.
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("t-act-only".into()),
+                tags: vec!["task".into(), "status:todo".into()],
+                body: json!({
+                    "title": "With activity thread",
+                    "status": "todo",
+                    "thread_id": "msg-act-1",
+                    "activity_thread_id": "msg-act-1",
+                    "origin_thread_id": "msg-orig-1",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let act_node = store.node_get("t-act-only").unwrap().unwrap();
+    assert_eq!(task_activity_thread_id(&act_node).as_deref(), Some("msg-act-1"));
+    assert_eq!(task_thread_id(&act_node).as_deref(), Some("msg-orig-1"));
+
+    // 1:1 vs 1:N shared discussion detection (ignoring superseded siblings).
+    put_edge(&store, &human, "t-act-only", "msg-orig-1", EDGE_KIND_DERIVED_FROM).unwrap();
+    assert!(!is_shared_discussion_thread(
+        &store,
+        "t-act-only",
+        Some("msg-orig-1"),
+        &["node:msg-orig-1".into()],
+        std::slice::from_ref(&act_node),
+    ));
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("t-sib-sup".into()),
+                tags: vec!["task".into(), "status:done".into(), TAG_SUPERSEDED.into()],
+                body: json!({ "title": "Old sibling", "status": "done", "origin_thread_id": "msg-orig-1" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_edge(&store, &human, "t-sib-sup", "msg-orig-1", EDGE_KIND_DERIVED_FROM).unwrap();
+    assert!(!is_shared_discussion_thread(
+        &store,
+        "t-act-only",
+        Some("msg-orig-1"),
+        &["node:msg-orig-1".into()],
+        std::slice::from_ref(&act_node),
+    ));
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("t-sib-live".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "Done sibling", "status": "done", "origin_thread_id": "msg-orig-1" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_edge(&store, &human, "t-sib-live", "msg-orig-1", EDGE_KIND_DERIVED_FROM).unwrap();
+    assert!(is_shared_discussion_thread(
+        &store,
+        "t-act-only",
+        Some("msg-orig-1"),
+        &["node:msg-orig-1".into()],
+        std::slice::from_ref(&act_node),
+    ));
 }

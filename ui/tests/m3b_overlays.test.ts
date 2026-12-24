@@ -328,4 +328,128 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       assert.ok(pos.y + pos.maxHeight <= anchor.top - 4 + 0.5, `${vw}x${vh} height bounded above anchor`);
     }
   });
+
+  it('task-6764: closed <imp-select> keeps 20x300 options O(controls) in pure Node with lazy popup & single-text sizer', async () => {
+    const src = readFileSync(resolve(COMP_DIR, 'select.ts'), 'utf8');
+    assert.doesNotMatch(src, /JSON\.stringify/, 'select.ts must compare options structurally without JSON.stringify');
+    const g = globalThis as Record<string, unknown>;
+    const saved = new Map<string, unknown>();
+    for (const k of ['Element', 'HTMLElement', 'CustomEvent', 'MutationObserver']) saved.set(k, g[k]);
+    let createdEls = 0;
+    let activeListeners = 0;
+    class FakeEl {
+      tagName: string; id = ''; className = ''; type = ''; name = ''; value = ''; textContent = '';
+      hidden = false; disabled = false; tabIndex = -1; isConnected = true;
+      dataset: Record<string, string> = {}; style: Record<string, string> = {};
+      attrs = new Map<string, string>(); children: FakeEl[] = []; parentElement: FakeEl | null = null;
+      ownerDocument: unknown; classList = { add: (..._c: string[]) => {}, remove: (..._c: string[]) => {} };
+      events: Array<{ type: string; detail?: unknown }> = [];
+      private readonly _ls = new Map<string, Set<() => void>>();
+      constructor(tag = 'IMP-SELECT') { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; createdEls++; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      toggleAttribute(k: string, on?: boolean): boolean { const n = on ?? !this.attrs.has(k); if (n) this.attrs.set(k, ''); else this.attrs.delete(k); return n; }
+      append(...ns: FakeEl[]): void { for (const n of ns) { n.parentElement = this; this.children.push(n); } }
+      replaceChildren(...ns: FakeEl[]): void { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...ns); }
+      closest(): null { return null; }
+      contains(n: unknown): boolean { return n === this || this.children.some((c) => c.contains(n)); }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const walk = (el: FakeEl): void => {
+          for (const c of el.children) {
+            if (sel === '[role="option"]' && c.attrs.get('role') === 'option') out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let s = this._ls.get(type); if (!s) this._ls.set(type, s = new Set());
+        if (!s.has(fn)) { s.add(fn); activeListeners++; }
+        opts?.signal?.addEventListener('abort', () => this.removeEventListener(type, fn), { once: true });
+      }
+      removeEventListener(type: string, fn: () => void): void { if (this._ls.get(type)?.delete(fn)) activeListeners--; }
+      dispatchEvent(ev: { type: string; detail?: unknown }): boolean { this.events.push(ev); return true; }
+      getAnimations(): unknown[] { return []; }
+      focus(): void {}
+    }
+    const doc = {
+      activeElement: null,
+      createElement: (t: string) => new FakeEl(t),
+      createElementNS: (_ns: string, t: string) => new FakeEl(t),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    g['Element'] = FakeEl;
+    g['HTMLElement'] = FakeEl;
+    g['CustomEvent'] = class { type: string; detail?: unknown; constructor(type: string, init?: { detail?: unknown }) { this.type = type; this.detail = init?.detail; } };
+    g['MutationObserver'] = class { observe(): void {} disconnect(): void {} takeRecords(): unknown[] { return []; } };
+    try {
+      const { ImpSelect } = (await import(`${pathToFileURL(resolve(COMP_DIST, 'select.js')).href}?t6764=1`)) as {
+        ImpSelect: new () => FakeEl & {
+          options: unknown[]; value: string; name: string; placeholder: string;
+          triggerElement: FakeEl; popupElement: FakeEl;
+          connectedCallback(): void; disconnectedCallback(): void; selectValue(v: string): boolean;
+        };
+      };
+      const mkOpts = () => [
+        { label: 'G1', options: Array.from({ length: 150 }, (_, i) => ({ value: `a-${i}`, label: i === 0 ? '  Foo   bar\u00a0 ' : `Model ${i}`, disabled: i === 1 })) },
+        { label: 'G2', options: Array.from({ length: 150 }, (_, i) => ({ value: `b-${i}`, label: i === 0 ? 'Foo bar\u00a0' : `Other ${i}` })) },
+      ];
+      const opts = mkOpts();
+      const sels: Array<InstanceType<typeof ImpSelect>> = [];
+      for (let i = 0; i < 20; i++) {
+        const s = new ImpSelect();
+        s.name = `m${i}`;
+        s.placeholder = 'Pick';
+        s.options = opts;
+        s.value = 'a-0';
+        s.connectedCallback();
+        sels.push(s);
+      }
+      assert.ok(createdEls <= 260, `expected O(controls) created elements <= 260, got ${createdEls}`);
+      assert.ok(activeListeners <= 400, `expected O(controls) active listeners <= 400, got ${activeListeners}`);
+      const s0 = sels[0]!;
+      assert.equal(s0.popupElement.children.length, 0, 'closed popup has 0 mounted option elements');
+      const stack = s0.triggerElement.children[0]!;
+      const [lbl, sizer] = [stack.children[0]!, stack.children[1]!];
+      assert.equal(lbl.textContent, '  Foo   bar\u00a0 ');
+      assert.equal(sizer.style['whiteSpace'], 'pre');
+      assert.equal(sizer.children.length, 0, 'sizer creates 0 per-option <span> elements');
+      const lines = sizer.textContent.split('\n');
+      assert.equal(lines[0], 'Pick');
+      assert.equal(lines[1], 'Foo bar\u00a0', 'collapses ASCII whitespace while preserving NBSP');
+      assert.equal(lines.length, 300, 'deduplicates identical normalized labels (Pick + 299 unique)');
+
+      // Closed selectValue & .options update preserve parity with 0 new DOM nodes and 0 JSON.stringify calls.
+      const elsBefore = createdEls;
+      assert.equal(s0.selectValue('a-1'), false, 'disabled option rejected while closed');
+      assert.equal(s0.selectValue('b-5'), true);
+      assert.equal(lbl.textContent, 'Other 5');
+      assert.equal(s0.children[1]!.value, 'b-5', 'hidden form input stays synced');
+      const origStr = JSON.stringify;
+      let strCalls = 0;
+      JSON.stringify = (...a: Parameters<typeof JSON.stringify>) => { strCalls++; return origStr(...a); };
+      try {
+        s0.options = mkOpts();
+        const next = mkOpts();
+        next[1]!.options[5] = { value: 'b-5', label: 'Other 5 v2' };
+        s0.options = next;
+      } finally {
+        JSON.stringify = origStr;
+      }
+      assert.equal(strCalls, 0);
+      assert.equal(lbl.textContent, 'Other 5 v2');
+      assert.equal(createdEls, elsBefore, 'closed value/options updates allocate 0 DOM elements');
+      for (const s of sels) s.disconnectedCallback();
+      assert.equal(activeListeners, 0, 'all listeners aborted on disconnect');
+    } finally {
+      for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
+    }
+  });
 });

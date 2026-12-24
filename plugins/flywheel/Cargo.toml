@@ -20,6 +20,10 @@ name = "ui_fast_test"
 path = "tests/ui_fast_test.rs"
 
 [[test]]
+name = "ui_lane_test"
+path = "tests/ui_lane_test.rs"
+
+[[test]]
 name = "media_test"
 path = "tests/media_test.rs"
 
@@ -34,6 +38,14 @@ path = "tests/efficiency_test.rs"
 [[test]]
 name = "shift_left_test"
 path = "tests/shift_left_test.rs"
+
+[[test]]
+name = "proof_receipt_test"
+path = "tests/proof_receipt_test.rs"
+
+[[test]]
+name = "flywheel_property_test"
+path = "tests/flywheel_property_test.rs"
 
 [dependencies]
 async-trait.workspace = true
@@ -59,3 +71,5 @@ axum.workspace = true
 impromptu_github.workspace = true
 impromptu_swarm = { workspace = true, features = ["store"] }
 impromptu_tasks.workspace = true
+proptest = "1.11"
+stateright = "0.31"

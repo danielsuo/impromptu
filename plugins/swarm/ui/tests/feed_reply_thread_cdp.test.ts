@@ -344,39 +344,95 @@ ${swCss}
     const commits = [];
     const widgetErrors = [];
     const root = document.getElementById('imp-root');
+    const commitFakeReply = async (input) => {
+      commits.push({ target: input.target, body: input.body, clientOpId: input.clientOpId });
+      seq += 1;
+      const id = 'msg-sent-' + seq;
+      const replyTo = input.target.kind === 'thread' ? input.target.threadId : null;
+      const sendOps = [{
+        PutNode: {
+          id,
+          tags: ['message'],
+          body: {
+            author: 'jdoe',
+            text: input.body,
+            seq,
+            created_at: baseTs + 40 * 60_000 + seq * 1_000,
+            ...(replyTo ? { reply_to: replyTo } : {}),
+          },
+        },
+      }];
+      if (replyTo) sendOps.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + replyTo.replace(/^node:/, '') } });
+      const r = await transport.commit({ storeId: 'default', clientOpId: input.clientOpId, preconditions: [], ops: sendOps }, pageAc.signal);
+      if (!r.ok) throw new Error('commit failed: ' + JSON.stringify(r));
+      return { ok: true, messageId: id };
+    };
     const wb = mountWorkbench(root, {
       connectEvents: false,
       loadPlugins: false,
+      initialPages: [
+        {
+          id: 'chat',
+          plugin: 'swarm',
+          title: 'Chat',
+          icon: 'message-circle',
+          nav: 'primary',
+          navOrder: 20,
+          defaultPriority: 10,
+          layout: 'split',
+          widget: 'swarm.feed',
+          detailWidget: 'swarm.thread',
+          detailTitle: 'Thread',
+          detailParam: 'thread',
+          params: ['channel', 'thread', 'focus', 'q', 'filter'],
+          scopeParam: 'channel',
+          filterParams: ['q', 'filter'],
+          unwindParams: ['thread'],
+          slash: 'chat',
+        },
+        {
+          id: 'agents',
+          plugin: 'swarm',
+          title: 'Agents',
+          icon: 'cat',
+          nav: 'primary',
+          navOrder: 40,
+          defaultPriority: 40,
+          widget: 'swarm.agents',
+          params: ['agent', 'human', 'focus', 'status', 'q'],
+          unwindParams: ['agent', 'human', 'focus'],
+          slash: 'agents',
+        },
+      ],
       ...(seedScroll72 || qp.has('thread') ? {} : { url: createMemoryUrlDriver('/') }),
       draftPersistence: { loadSync: () => ({}), save: () => {} },
       backend: {
-        async commitReply(input) {
-          commits.push({ target: input.target, body: input.body, clientOpId: input.clientOpId });
-          seq += 1;
-          const id = 'msg-sent-' + seq;
-          const replyTo = input.target.kind === 'thread' ? input.target.threadId : null;
-          const sendOps = [{
-            PutNode: {
-              id,
-              tags: ['message'],
-              body: {
-                author: 'jdoe',
-                text: input.body,
-                seq,
-                created_at: baseTs + 40 * 60_000 + seq * 1_000,
-                ...(replyTo ? { reply_to: replyTo } : {}),
-              },
-            },
-          }];
-          if (replyTo) sendOps.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + replyTo.replace(/^node:/, '') } });
-          const r = await transport.commit({ storeId: 'default', clientOpId: input.clientOpId, preconditions: [], ops: sendOps }, pageAc.signal);
-          if (!r.ok) throw new Error('commit failed: ' + JSON.stringify(r));
-          return { ok: true, messageId: id };
-        },
+        commitReply: commitFakeReply,
         async fetchBootstrap() { return { mentions: [], messages: [] }; },
         async fetchPluginManifest() { return { plugins: [] }; },
       },
     });
+    swarm.registerWorkbenchPlugin(wb);
+    if (!strictEdges) {
+      wb.dispatcher.registerCommand(null, {
+        id: 'swarm.message.send',
+        title: 'Send message',
+        description: 'Test message sender',
+        category: 'Chat',
+        door: 'two-way',
+        capabilities: [],
+        expose: { omnibox: false },
+        run: async (args, cmdCtx) => {
+          const body = typeof args['body'] === 'string' ? args['body'] : (typeof args['text'] === 'string' ? args['text'] : '');
+          const replyTo = typeof args['replyTo'] === 'string' ? args['replyTo'].trim() : '';
+          const clientOpId = typeof args['clientOpId'] === 'string' && args['clientOpId'] ? args['clientOpId'] : cmdCtx.clientOpId;
+          const target = replyTo
+            ? { kind: 'thread', threadId: replyTo, shortId: replyTo.slice(0, 8) }
+            : { kind: 'omni' };
+          return commitFakeReply({ target, body, clientOpId });
+        },
+      }, pageAc.signal);
+    }
 
     const themeSig = signal(getResolvedTheme());
     const reg = createWidgetRegistry({
@@ -607,7 +663,7 @@ interface OverlayCheck {
 async function inspectFocusAndOverlays(cdp: CdpSession): Promise<OverlayCheck> {
   return cdp.eval<OverlayCheck>(`(() => {
     const { wb } = window.__t6342;
-    const pane = document.getElementById('pane-thread');
+    const pane = document.getElementById('pane-chat-detail');
     const paneRect = pane ? pane.getBoundingClientRect() : { width: 0, height: 0 };
     const threadEl = pane?.querySelector('.swarm-thread') ?? null;
     const input = wb.omnibox.element.inputElement;
@@ -651,7 +707,7 @@ function assertThreadFocusedNoModal(
   assert.equal(
     st.paneVisible,
     true,
-    `${label}: #pane-thread must be visible (width=${st.paneWidth})`,
+    `${label}: #pane-chat-detail must be visible (width=${st.paneWidth})`,
   );
   assert.equal(st.threadOpenAttr, 'true', `${label}: swarm.thread data-open`);
   assert.equal(
@@ -920,7 +976,7 @@ describe(
         const feedEl = document.querySelector('.swarm-feed');
         const rows = {};
         for (const id of ['msg-long-zero', 'msg-zero', 'msg-one', 'msg-compact-one', 'msg-many']) {
-          const art = document.querySelector('#pane-feed [data-message-id="' + id + '"]');
+          const art = document.querySelector('#pane-chat [data-message-id="' + id + '"]');
           if (!art) throw new Error('missing row ' + id);
           const actions = art.querySelector('.swarm-entry-actions');
           const btn = actions.querySelector('.swarm-reply-action');
@@ -990,7 +1046,7 @@ describe(
           };
         }
         // Measure the exact height of the legacy stacked reply row (margin-block-start: 4px + reply bar).
-        const oneArt = document.querySelector('#pane-feed [data-message-id="msg-one"]');
+        const oneArt = document.querySelector('#pane-chat [data-message-id="msg-one"]');
         const probe = document.createElement('div');
         probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;inline-size:' + oneArt.getBoundingClientRect().width + 'px;inset-block-start:0;inset-inline-start:0;';
         const legacyRow = document.createElement('article');
@@ -1269,7 +1325,7 @@ describe(
           (s) => s.href && s.href.endsWith('/plugin-assets/swarm/reactions.css'),
         ),
         rxDisplay: getComputedStyle(
-          document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reactions[data-empty="true"]'),
+          document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reactions[data-empty="true"]'),
         ).display,
       }))()`);
       assert.equal(sheetAndTouch.hasReactionsCss, true, 'reactions.css must be loaded');
@@ -1285,7 +1341,7 @@ describe(
       // 1. At 851x785 (owner feedback viewport, coarse touch): clicking Reply on 0-reply msg opens thread without auto-focusing omnibox, 0 popup/modal.
       await setViewport(cdp!, 851, 785, true);
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').click()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-action').click()`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1312,10 +1368,10 @@ describe(
       );
 
       const scrollBefore = await cdp!.eval<number>(
-        `(document.querySelector('#pane-feed .imp-scroll-viewport') || document.querySelector('#pane-feed imp-scroll'))?.scrollTop ?? 0`,
+        `(document.querySelector('#pane-chat .imp-scroll-viewport') || document.querySelector('#pane-chat imp-scroll'))?.scrollTop ?? 0`,
       );
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').click()`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1324,7 +1380,7 @@ describe(
         '1440x900 switch thread with popup open',
       );
       const threadPaneActionCount = await cdp!.eval<number>(
-        `document.querySelectorAll('#pane-thread :is(.swarm-entry-actions, .swarm-reply-action, .swarm-reply-bar)').length`,
+        `document.querySelectorAll('#pane-chat-detail :is(.swarm-entry-actions, .swarm-reply-action, .swarm-reply-bar)').length`,
       );
       assert.equal(
         threadPaneActionCount,
@@ -1332,7 +1388,7 @@ describe(
         'thread-pane root and reply items must render zero stray reply/bubble buttons',
       );
       const scrollAfter = await cdp!.eval<number>(
-        `(document.querySelector('#pane-feed .imp-scroll-viewport') || document.querySelector('#pane-feed imp-scroll'))?.scrollTop ?? 0`,
+        `(document.querySelector('#pane-chat .imp-scroll-viewport') || document.querySelector('#pane-chat imp-scroll'))?.scrollTop ?? 0`,
       );
       assert.ok(
         Math.abs(scrollAfter - scrollBefore) <= 1,
@@ -1348,13 +1404,13 @@ describe(
       await waitFrames(cdp!, 3);
       assert.equal(
         await cdp!.eval<boolean>(
-          'document.getElementById("pane-thread").hidden',
+          'document.getElementById("pane-chat-detail").hidden',
         ),
         true,
         'thread pane collapsed',
       );
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').click()`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1365,7 +1421,7 @@ describe(
 
       // 4. Close thread via swarm.thread close button -> omnibox target resets to omni; clicking inline reply count opens + focuses omnibox.
       await cdp!.eval(
-        `document.querySelector('#pane-thread .swarm-thread-close, #pane-thread [aria-label="Close thread"]').click()`,
+        `document.querySelector('#pane-chat-detail .swarm-thread-close, #pane-chat-detail [aria-label="Close thread"]').click()`,
       );
       await waitFrames(cdp!, 5);
       const afterClose = await inspectFocusAndOverlays(cdp!);
@@ -1382,7 +1438,7 @@ describe(
       );
 
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').click()`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1410,10 +1466,10 @@ describe(
       const { wb, commits } = window.__t6342;
       return {
         commits,
-        feedCountText: document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar')?.textContent?.trim() ?? '',
-        feedHasBubble: Boolean(document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-action')),
-        threadCountText: document.querySelector('#pane-thread .swarm-thread-count')?.textContent?.trim() ?? '',
-        threadHasReplyText: (document.getElementById('pane-thread')?.textContent ?? '').includes('Reply from omnibox!'),
+        feedCountText: document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar')?.textContent?.trim() ?? '',
+        feedHasBubble: Boolean(document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-action')),
+        threadCountText: document.querySelector('#pane-chat-detail .swarm-thread-count')?.textContent?.trim() ?? '',
+        threadHasReplyText: (document.getElementById('pane-chat-detail')?.textContent ?? '').includes('Reply from omnibox!'),
         inputValue: wb.omnibox.element.value,
       };
     })()`);
@@ -1459,7 +1515,7 @@ describe(
 
       // 7. Keyboard activation: Enter on 0-reply .swarm-reply-action and Space/Enter on replied .swarm-reply-bar open thread & focus omnibox with zero modal.
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').focus()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-action').focus()`,
       );
       await waitFrames(cdp!, 2);
       await sendKey(cdp!, 'Enter', 'Enter', 13);
@@ -1473,7 +1529,7 @@ describe(
       await cdp!.eval(`window.__t6342.wb.closeThread()`);
       await waitFrames(cdp!, 4);
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-bar').focus()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-compact-one"] .swarm-reply-bar').focus()`,
       );
       await waitFrames(cdp!, 2);
       await sendKey(cdp!, ' ', 'Space', 32);
@@ -1487,7 +1543,7 @@ describe(
       await cdp!.eval(`window.__t6342.wb.closeThread()`);
       await waitFrames(cdp!, 4);
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').focus()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').focus()`,
       );
       await waitFrames(cdp!, 2);
       await sendKey(cdp!, 'Enter', 'Enter', 13);
@@ -1500,7 +1556,7 @@ describe(
 
       // 8. Opening via a child reply ID through swarm.feed's swarm.thread.open resolves strictly to root ID msg-one.
       await cdp!.eval(
-        `window.__t6342.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'reply-1-of-one', intent: 'reply' }, { target: document.querySelector('#pane-feed .swarm-feed') })`,
+        `window.__t6342.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'reply-1-of-one', intent: 'reply' }, { target: document.querySelector('#pane-chat .swarm-feed') })`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1514,7 +1570,7 @@ describe(
       await cdp!.eval(`window.__t6342.wb.closeThread()`);
       await setViewport(cdp!, 375, 812, true);
       await cdp!.eval(
-        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+        `document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar').click()`,
       );
       await waitFrames(cdp!, 6);
       assertThreadFocusedNoModal(
@@ -1710,7 +1766,7 @@ describe(
         }, pageAc.signal);
         await new Promise((r) => setTimeout(r, 40));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const art = document.querySelector('#pane-feed [data-message-id="msg-compact-one"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-compact-one"]');
         const status = art.querySelector('.swarm-entry-status');
         const bar = art.querySelector('.swarm-reply-bar');
         const bcs = getComputedStyle(bar);
@@ -1737,7 +1793,7 @@ describe(
 
       await setViewport(cdp!, 375, 812, true);
       const compactMobileOverflow = await cdp!.eval<{artOverflow: number; docOverflow: number; statusRight: number; barLeft: number}>(`(() => {
-        const art = document.querySelector('#pane-feed [data-message-id="msg-compact-one"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-compact-one"]');
         const sr = art.querySelector('.swarm-entry-status').getBoundingClientRect();
         const br = art.querySelector('.swarm-reply-bar').getBoundingClientRect();
         return {
@@ -1762,9 +1818,9 @@ describe(
         }, pageAc.signal);
         await new Promise((r) => setTimeout(r, 30));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const bcs = getComputedStyle(document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-bar'));
-        window.__manyRef = document.querySelector('#pane-feed [data-message-id="msg-many"]');
-        document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').focus();
+        const bcs = getComputedStyle(document.querySelector('#pane-chat [data-message-id="msg-compact-one"] .swarm-reply-bar'));
+        window.__manyRef = document.querySelector('#pane-chat [data-message-id="msg-many"]');
+        document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-action').focus();
         return bcs.borderInlineStartWidth === '0px' || bcs.borderInlineStartColor === 'rgba(0, 0, 0, 0)';
       })()`);
       assert.equal(clearedDivider, true, 'clearing compact status must drop the inline-start divider on .swarm-reply-bar');
@@ -1794,7 +1850,7 @@ describe(
         }, pageAc.signal);
         await new Promise((r) => setTimeout(r, 30));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-zero"]');
         const bar = art.querySelector('.swarm-reply-bar');
         return {
           hasReplies: art.getAttribute('data-has-replies'),
@@ -1805,7 +1861,7 @@ describe(
           countText: bar?.querySelector('.swarm-reply-count')?.textContent?.trim() ?? '',
           unreadText: bar?.querySelector('.swarm-reply-unread')?.textContent?.trim() ?? '',
           focusedOnBar: document.activeElement === bar,
-          sameSibling: document.querySelector('#pane-feed [data-message-id="msg-many"]') === window.__manyRef,
+          sameSibling: document.querySelector('#pane-chat [data-message-id="msg-many"]') === window.__manyRef,
         };
       })()`);
       assert.deepEqual(toOne, {
@@ -1824,11 +1880,11 @@ describe(
       await sendKey(cdp!, 'Tab', 'Tab', 9);
       await waitFrames(cdp!, 2);
       const escapedBar = await cdp!.eval<boolean>(
-        `document.activeElement !== document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar')`,
+        `document.activeElement !== document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-bar')`,
       );
       assert.equal(escapedBar, true, 'Tab must move focus off .swarm-reply-bar without trapping');
 
-      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar').focus()`);
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-bar').focus()`);
       const toZero = await cdp!.eval<{
         hasReplies: string | null;
         btnCount: number;
@@ -1848,14 +1904,14 @@ describe(
         }, pageAc.signal);
         await new Promise((r) => setTimeout(r, 30));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-zero"]');
         const btn = art.querySelector('.swarm-reply-action');
         return {
           hasReplies: art.getAttribute('data-has-replies'),
           btnCount: art.querySelectorAll('.swarm-reply-action').length,
           barCount: art.querySelectorAll('.swarm-reply-bar').length,
           focusedOnBtn: document.activeElement === btn,
-          sameSibling: document.querySelector('#pane-feed [data-message-id="msg-many"]') === window.__manyRef,
+          sameSibling: document.querySelector('#pane-chat [data-message-id="msg-many"]') === window.__manyRef,
         };
       })()`);
       assert.deepEqual(toZero, {
@@ -1886,7 +1942,7 @@ describe(
         }, pageAc.signal);
         await new Promise((r) => setTimeout(r, 30));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-zero"]');
         return {
           btnCount: art.querySelectorAll('.swarm-reply-action').length,
           barCount: art.querySelectorAll('.swarm-reply-bar').length,
@@ -1901,7 +1957,7 @@ describe(
 
       // 0 -> 1 via omnibox send on msg-long-zero replaces the bubble with '1 reply' without focusing the feed bar
       // (omnibox intentionally blurs its input on submit).
-      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-long-zero"] .swarm-reply-action').click()`);
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-long-zero"] .swarm-reply-action').click()`);
       await waitFrames(cdp!, 5);
       await cdp!.send('Input.insertText', {text: 'First reply via omnibox'});
       await sendKey(cdp!, 'Enter', 'Enter', 13);
@@ -1912,7 +1968,7 @@ describe(
         barText: string;
         focusedOnBar: boolean;
       }>(`(() => {
-        const art = document.querySelector('#pane-feed [data-message-id="msg-long-zero"]');
+        const art = document.querySelector('#pane-chat [data-message-id="msg-long-zero"]');
         const bar = art.querySelector('.swarm-reply-bar');
         return {
           btnCount: art.querySelectorAll('.swarm-reply-action').length,
@@ -1970,14 +2026,14 @@ describe(
       // 1. First load seeds baseline without flooding historical threads as unread; capture DOM refs for preserveDom.
       const initial = await cdp!.eval<{unreadBars: number; zeroBar: boolean; hasStored: boolean}>(`(() => {
         window.__refs32 = {
-          oneArt: document.querySelector('#pane-feed [data-message-id="msg-one"]'),
-          oneBar: document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar'),
-          manyArt: document.querySelector('#pane-feed [data-message-id="msg-many"]'),
-          manyBar: document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar'),
+          oneArt: document.querySelector('#pane-chat [data-message-id="msg-one"]'),
+          oneBar: document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar'),
+          manyArt: document.querySelector('#pane-chat [data-message-id="msg-many"]'),
+          manyBar: document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar'),
         };
         return {
-          unreadBars: document.querySelectorAll('#pane-feed [data-has-unread]').length,
-          zeroBar: Boolean(document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar')),
+          unreadBars: document.querySelectorAll('#pane-chat [data-has-unread]').length,
+          zeroBar: Boolean(document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-bar')),
           hasStored: Boolean(localStorage.getItem('imp.wb.local.v1')),
         };
       })()`);
@@ -2010,7 +2066,7 @@ describe(
         await new Promise((r) => setTimeout(r, 40));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const read = (id) => {
-          const art = document.querySelector('#pane-feed [data-message-id="' + id + '"]');
+          const art = document.querySelector('#pane-chat [data-message-id="' + id + '"]');
           const bar = art.querySelector('.swarm-reply-bar');
           return {
             art, bar,
@@ -2036,15 +2092,15 @@ describe(
       assert.deepEqual(afterLive.compact, {count: '2 replies', unread: '1 new'});
 
       // 3. Open short thread msg-one -> immediately clears to calm `3 replies` while showing `New` divider for this visit.
-      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-unread').click()`);
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-unread').click()`);
       await settle();
       const shortOpen = await cdp!.eval<{feedUnread: boolean; feedText: string; divider: boolean; hdrUnreadHidden: boolean}>(`(() => {
-        const bar = document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar');
+        const bar = document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar');
         return {
           feedUnread: bar.hasAttribute('data-has-unread'),
           feedText: bar.textContent.trim(),
-          divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')),
-          hdrUnreadHidden: Boolean(document.querySelector('#pane-thread .swarm-thread-unread')?.hidden),
+          divider: Boolean(document.querySelector('#pane-chat-detail .imp-feed-unread')),
+          hdrUnreadHidden: Boolean(document.querySelector('#pane-chat-detail .swarm-thread-unread')?.hidden),
         };
       })()`);
       assert.deepEqual(shortOpen, {feedUnread: false, feedText: '3 replies', divider: true, hdrUnreadHidden: true});
@@ -2063,9 +2119,9 @@ describe(
             return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
           };
           const cr = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
-          const uBar = document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
+          const uBar = document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar');
           const badge = uBar.querySelector('.swarm-reply-unread');
-          const rBar = document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar');
+          const rBar = document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar');
           const actBg = getComputedStyle(uBar.closest('.swarm-entry-actions')).backgroundColor;
           return {
             badge: cr(getComputedStyle(badge).color, getComputedStyle(badge).backgroundColor),
@@ -2080,11 +2136,11 @@ describe(
       }
 
       // 5. Open long unread thread msg-many -> lands on first unread with `New` divider & immediately clears `15 new` without scrolling (task-180).
-      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar').click()`);
       await settle();
       const checkOverflow = () => cdp!.eval<{doc: number; clipped: string[]}>(`(() => {
         const clipped = [];
-        for (const bar of document.querySelectorAll('#pane-feed .swarm-reply-bar')) {
+        for (const bar of document.querySelectorAll('#pane-chat .swarm-reply-bar')) {
           const art = bar.closest('article.swarm-entry');
           if (!art || art.getBoundingClientRect().width === 0) continue;
           const br = bar.getBoundingClientRect(), ar = art.getBoundingClientRect();
@@ -2093,13 +2149,13 @@ describe(
         return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, clipped };
       })()`);
       const longOpen = await cdp!.eval<{hdrCount: string; hdrUnread: string; feedUnread: string; afterKey: string | null; divider: boolean; pinned: boolean}>(`(() => {
-        const tf = document.querySelector('#pane-thread imp-feed');
+        const tf = document.querySelector('#pane-chat-detail imp-feed');
         return {
-          hdrCount: document.querySelector('#pane-thread .swarm-thread-count')?.textContent ?? '',
-          hdrUnread: document.querySelector('#pane-thread .swarm-thread-unread:not([hidden])')?.textContent ?? '',
-          feedUnread: document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
+          hdrCount: document.querySelector('#pane-chat-detail .swarm-thread-count')?.textContent ?? '',
+          hdrUnread: document.querySelector('#pane-chat-detail .swarm-thread-unread:not([hidden])')?.textContent ?? '',
+          feedUnread: document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
           afterKey: tf?.unreadAfterKey ?? null,
-          divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')),
+          divider: Boolean(document.querySelector('#pane-chat-detail .imp-feed-unread')),
           pinned: Boolean(tf?.pinned?.peek()),
         };
       })()`);
@@ -2115,7 +2171,7 @@ describe(
       await cdp!.eval(`window.__t6342.wb.dispatcher.dispatch('swarm.thread.close')`);
       await settle();
       const afterCloseNoScroll = await cdp!.eval<{many: string; compact: string; storedSeq: number | null}>(`(() => {
-        const u = (id) => document.querySelector('#pane-feed [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
+        const u = (id) => document.querySelector('#pane-chat [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
         const raw = JSON.parse(localStorage.getItem('imp.wb.local.v1') || '{}');
         const tr = raw['widget:swarm.feed:swarm.thread.read'];
         return { many: u('msg-many'), compact: u('msg-compact-one'), storedSeq: tr?.t?.['msg-many']?.s ?? null };
@@ -2126,7 +2182,7 @@ describe(
 
       // Back to desktop: reopen msg-many -> New divider cleared & pinned at bottom; live reply while pinned stays 0; while scrolled up -> 1 new -> clears on bottom.
       await setViewport(cdp!, 1440, 900, false);
-      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
+      await cdp!.eval(`document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar').click()`);
       await settle();
       const scrollFlow = await cdp!.eval<{
         onReopen: {hdrHidden: boolean; feedUnread: boolean; divider: boolean; afterKey: string | null; crumbMeta: string};
@@ -2139,13 +2195,13 @@ describe(
         const { transport, pageAc } = window.__t6342;
         const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
         const wait = async () => { await new Promise((r) => setTimeout(r, 40)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
-        const tf = document.querySelector('#pane-thread imp-feed');
+        const tf = document.querySelector('#pane-chat-detail imp-feed');
         const sc = tf.scrollerElement;
-        const bar = () => document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
-        const hdr = () => document.querySelector('#pane-thread .swarm-thread-unread');
+        const bar = () => document.querySelector('#pane-chat [data-message-id="msg-many"] .swarm-reply-bar');
+        const hdr = () => document.querySelector('#pane-chat-detail .swarm-thread-unread');
         const crumbMeta = () => document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]')?.textContent ?? '';
         const crumbMention = () => document.querySelector('#pane-topbar [data-part="breadcrumb-mention-badge"]:not([hidden])')?.textContent ?? '';
-        const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null, crumbMeta: crumbMeta() };
+        const onReopen = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread'), divider: Boolean(document.querySelector('#pane-chat-detail .imp-feed-unread')), afterKey: tf.unreadAfterKey ?? null, crumbMeta: crumbMeta() };
         for (let i = 0; i < 4; i++) { sc.scrollTop = sc.scrollHeight; sc.dispatchEvent(new Event('scroll')); await wait(); }
         const afterBottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
 
@@ -2186,7 +2242,7 @@ describe(
       await waitMounted();
       await settle();
       const reloaded = await cdp!.eval<{one: string; many: string; compact: string; widgetErrors: string[]}>(`(() => {
-        const u = (id) => document.querySelector('#pane-feed [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
+        const u = (id) => document.querySelector('#pane-chat [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
         return { one: u('msg-one'), many: u('msg-many'), compact: u('msg-compact-one'), widgetErrors: window.__t6342.widgetErrors };
       })()`);
       assert.deepEqual(reloaded, {one: '', many: '', compact: '1 new', widgetErrors: []});
@@ -2196,20 +2252,20 @@ describe(
       await waitMounted();
       const threadDeadline = Date.now() + 10_000;
       while (Date.now() < threadDeadline) {
-        if (await cdp!.eval<boolean>(`document.querySelector('#pane-thread .swarm-thread')?.dataset?.open === 'true'`).catch(() => false)) break;
+        if (await cdp!.eval<boolean>(`document.querySelector('#pane-chat-detail .swarm-thread')?.dataset?.open === 'true'`).catch(() => false)) break;
         await new Promise((r) => setTimeout(r, 40));
       }
       await settle();
       const directOpen = await cdp!.eval<{compact: string; open: string; hdrHidden: boolean}>(`(() => ({
-        compact: document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
-        open: document.querySelector('#pane-thread .swarm-thread')?.dataset?.open ?? '',
-        hdrHidden: Boolean(document.querySelector('#pane-thread .swarm-thread-unread')?.hidden),
+        compact: document.querySelector('#pane-chat [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
+        open: document.querySelector('#pane-chat-detail .swarm-thread')?.dataset?.open ?? '',
+        hdrHidden: Boolean(document.querySelector('#pane-chat-detail .swarm-thread-unread')?.hidden),
       }))()`);
       assert.deepEqual(directOpen, {compact: '', open: 'true', hdrHidden: true});
       await cdp!.send('Page.navigate', {url: `${origin}/?persist=1&extra=1`});
       await waitMounted();
       await settle();
-      const compactAfterReload = await cdp!.eval<string>(`document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? ''`);
+      const compactAfterReload = await cdp!.eval<string>(`document.querySelector('#pane-chat [data-message-id="msg-compact-one"] .swarm-reply-unread:not([hidden])')?.textContent ?? ''`);
       assert.equal(compactAfterReload, '');
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
     });
@@ -2228,7 +2284,7 @@ describe(
         await setViewport(cdp!, w, h, mobile);
         await cdp!.send('Page.navigate', {url: `${origin}/?scroll72=1`});
         await waitUntil(
-          `Boolean(window.__t6342 && document.querySelector('#pane-feed imp-feed')?.items?.length >= 40 && document.querySelector('#pane-feed [data-message-id="msg-s72-40"]'))`,
+          `Boolean(window.__t6342 && document.querySelector('#pane-chat imp-feed')?.items?.length >= 40 && document.querySelector('#pane-chat [data-message-id="msg-s72-40"]'))`,
           `scroll72 mount ${w}x${h}`,
         );
         const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
@@ -2237,7 +2293,7 @@ describe(
             await new Promise((r) => setTimeout(r, 30));
             for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r));
           };
-          const feed = () => document.querySelector('#pane-feed imp-feed');
+          const feed = () => document.querySelector('#pane-chat imp-feed');
           const sc = () => feed().scrollerElement;
           const dist = () => Math.max(0, sc().scrollHeight - sc().clientHeight - sc().scrollTop);
           const relOf = (id) => {
@@ -2295,7 +2351,7 @@ describe(
           // (d) Chat (mid-feed) -> Settings -> Chat tab, then -> Agents -> nav Back.
           document.getElementById('imp-wb-btn-settings').click();
           await settle(5);
-          document.getElementById('imp-wb-btn-chat').click();
+          document.getElementById('imp-wb-nav-chat').click();
           await settle(6);
           const afterSettingsTab = relOf('msg-s72-18');
 
@@ -2374,12 +2430,12 @@ describe(
         // Direct fresh URL entry to ?channel=ops opens pinned at bottom.
         await cdp!.send('Page.navigate', {url: `${origin}/?scroll72=1&channel=ops`});
         await waitUntil(
-          `Boolean(window.__t6342 && document.querySelector('#pane-feed [data-message-id="msg-ops-30"]'))`,
+          `Boolean(window.__t6342 && document.querySelector('#pane-chat [data-message-id="msg-ops-30"]'))`,
           `scroll72 direct ops ${tag}`,
         );
         const directOpsDist = await cdp!.eval<number>(`(async () => {
           for (let i = 0; i < 6; i++) await new Promise((r) => requestAnimationFrame(r));
-          const sc = document.querySelector('#pane-feed imp-feed').scrollerElement;
+          const sc = document.querySelector('#pane-chat imp-feed').scrollerElement;
           return Math.max(0, sc.scrollHeight - sc.clientHeight - sc.scrollTop);
         })()`);
         assert.ok(directOpsDist <= 2, `${tag} directOpsDist=${directOpsDist}`);
@@ -2410,7 +2466,7 @@ describe(
         url: `${origin}/?strictEdges=1&legacyIdb=${idbName}&seedLegacy=1`,
       });
       await waitUntil(
-        `Boolean(window.__t6342 && document.querySelector('#pane-feed [data-message-id="msg-one"]'))`,
+        `Boolean(window.__t6342 && document.querySelector('#pane-chat [data-message-id="msg-one"]'))`,
         'strictEdges feed booted',
       );
 
@@ -2440,9 +2496,9 @@ describe(
 
         // 2. Open msg-one thread: legacy failed reply shows a single Retry button (no duplicate footer Retry)
         //    and clicking Retry commits cleanly with canonical replies_to.
-        document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar, #pane-feed [data-message-id="msg-one"] .swarm-reply-action').click();
+        document.querySelector('#pane-chat [data-message-id="msg-one"] .swarm-reply-bar, #pane-chat [data-message-id="msg-one"] .swarm-reply-action').click();
         await settle(6);
-        const failEl = document.querySelector('#pane-thread [data-message-id="msg-legacy-fail-1"]');
+        const failEl = document.querySelector('#pane-chat-detail [data-message-id="msg-legacy-fail-1"]');
         const visibleRetryBtns = failEl
           ? [...failEl.querySelectorAll('button, imp-button')].filter((b) => {
               const txt = (b.textContent || '').trim();
@@ -2456,8 +2512,8 @@ describe(
         const failBarText = failEl?.querySelector('.swarm-fail-bar span')?.textContent?.trim() ?? '';
         visibleRetryBtns[0]?.click();
         await settle(6);
-        const stillFailedAfterRetry = Boolean(document.querySelector('#pane-thread .swarm-fail-bar'));
-        const retriedVisible = (document.querySelector('#pane-thread')?.textContent || '').includes('Well? lets get started');
+        const stillFailedAfterRetry = Boolean(document.querySelector('#pane-chat-detail .swarm-fail-bar'));
+        const retriedVisible = (document.querySelector('#pane-chat-detail')?.textContent || '').includes('Well? lets get started');
 
         // Helper: type into real omnibox and submit via Enter -> swarm.message.send.
         const sendViaOmnibox = async (text) => {
@@ -2470,10 +2526,10 @@ describe(
         };
 
         // 3. Click Reply on top-level human message (msg-zero) and send via real omnibox -> swarm.message.send.
-        document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar, #pane-feed [data-message-id="msg-zero"] .swarm-reply-action').click();
+        document.querySelector('#pane-chat [data-message-id="msg-zero"] .swarm-reply-bar, #pane-chat [data-message-id="msg-zero"] .swarm-reply-action').click();
         await settle(5);
         await sendViaOmnibox('Human root thread reply 6622');
-        const rootReplyVisible = (document.querySelector('#pane-thread')?.textContent || '').includes('Human root thread reply 6622');
+        const rootReplyVisible = (document.querySelector('#pane-chat-detail')?.textContent || '').includes('Human root thread reply 6622');
 
         // 4. Reply to agent reply (reply-1-of-one) and then to nested thread message via swarm.message.send.
         await wb.dispatcher.dispatch('swarm.message.send', {

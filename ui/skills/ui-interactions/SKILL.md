@@ -39,14 +39,13 @@ instant, predictable, and non-lossy.
         compositor rules, or `prefers-reduced-motion` -> **`ui-animations`**.
     -   Table reconciliation, multi-segment SVG charts, `<select>`/`tree` DOM,
         or split detail panes -> **`ui-widgets`**.
-    -   `.layout.json` layouts, Workbench panes, OOP `[[widgets]]`, `/widget_frame`,
-        cross-pane selection sync, or `<=768px` tab collapse -> **`create-layout`**.
+    -   `.layout.json` layouts, Workbench panes, OOP `[[ui.blocks]]` /
+        `[[widgets]]`, `<imp-frame>` (`/api/frame`), cross-pane selection sync,
+        or `<=768px` tab collapse -> **`create-layout`**.
     -   Overall aesthetic brief, UI copy, semantic HTML, ARIA/a11y floor,
         `Intl.*` -> **`web-ui-design`**.
     -   Static `4px` rhythm, typography, OKLCH palettes, radii, static icons ->
         **`ui-craft`**.
-
---------------------------------------------------------------------------------
 
 ## 1. Latched Pull-to-Refresh (PTR)
 
@@ -74,25 +73,48 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     re-renders and reserve top clearance (`padding-top: 40px` while active) so
     the PTR pill never overlaps history status chips.
 
---------------------------------------------------------------------------------
-
 ## 2. `0ms` Optimistic Actions, Dismiss & Non-Lossy Recovery
 
--   **Instant modal/action dismiss (`0ms`)**: On high-confidence user actions
-    (e.g. `Send Feedback`, post reply, quick status toggle), close the modal or
-    append an optimistic row (`is-optimistic`) synchronously at `0ms` rather
-    than blocking the UI behind a spinner.
--   **In-place toast morphing**: Show an immediate status toast
-    (`role="status"`, `aria-live="polite"`, e.g. `"Sending feedback…"`), then
-    morph the same toast in-place (`--ok` green on success, `--bad` red on
-    error) when the network request settles—never stack duplicate toasts for one
-    action.
--   **Non-lossy failure recovery**: Never discard user-entered drafts or
-    attachments on failure. Re-open or keep drafts intact with an
-    `<imp-callout>` error and an explicit fallback action (retry or download
-    bundle).
+Default: **apply predictable mutations visually on the click frame (`0ms`)**,
+even for slow RPCs; never freeze cards, rows, toggles, or modals behind an HTTP
+round-trip or follow-up `GET`.
 
---------------------------------------------------------------------------------
+-   **Instant transition (`0ms`)**: For `two-way`/reversible actions (triage
+    accept/reject/defer/dismiss, proposals, status toggles, `Send Feedback`,
+    post reply, quick edits), close modals, remove/move rows, update derived
+    counts/badges, and move keyboard focus to the adjacent row synchronously
+    before awaiting the network (keeping `preserveDom` and single-flight
+    double-tap idempotency). Gate `one-way`/irreversible or external actions
+    with `<imp-confirm-gate>` (or explicit confirmation), shift immediately on
+    confirm to an explicit in-progress/dismissed state + feedback, and fail
+    closed offline (`E_OFFLINE_ONE_WAY`). For server-computed or security-gated
+    actions, show `0ms` working feedback (inline busy state or working toast)
+    without faking completion.
+-   **Non-destructive, generation-fenced overlays**: Keep the authoritative
+    server base snapshot untouched; project pending edits via an overlay keyed
+    by item ID + per-op token (no global busy string; never bump cached
+    `version` in L1/IDB before `200`). Hide `pending` entries across concurrent
+    SSE/sibling `GET`s; on `200`, bump mutation generation and invalidate ETags
+    so pre-`200` `GET`s cannot resurrect items while the post-`200` reload
+    reconciles.
+-   **In-place `<imp-toast>` morphing (`@imp/components/toast`)**: Use
+    `createWorkingToasts` to cue a working toast immediately (`tone: 'info'`,
+    `durationMs: 0`, polite `role="status"`, e.g. `"Accepting — queuing task…"`,
+    secondary copy in `description`, never both `title` and `message`), then
+    morph that `ImpToast` in place on settle (`tone: 'ok'`/`'neutral'` + bounded
+    `duration` + `Undo` from a `two-way` receipt, `'warn'` on `409` conflict,
+    `'danger'` + `Retry` on retryable failure). Never stack duplicates per
+    action; it guards coalesced duplicates (ownership count / `repeatCount`) and
+    re-emits only `warn`/`danger` if already dismissed.
+-   **Offline, scope-switch & non-lossy recovery**: Outbox-backed actions queue
+    offline as `(queued)`; online-only actions fail fast with a `warn` toast (no
+    flash-away). On `400`/`403`/`5xx`/network error, drop the overlay to restore
+    the latest server base (keeping order, expanded state, newer SSE updates);
+    on `409`, restore/reload fresh revision; on `404`, keep hidden and reload;
+    on `401`, store/scope switch, or unmount, clear overlays, ignore stale
+    completions, and dismiss persistent (`durationMs: 0`) working toasts. Never
+    discard drafts or attachments on failure—keep/re-open with an
+    `<imp-callout>` error and explicit fallback (retry or download bundle).
 
 ## 3. Keyboard & Command Palette Ergonomics
 
@@ -111,8 +133,6 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     (`.w-shortcut-kbd`) under `@media (max-width: 768px), (pointer: coarse)` so
     touch screens stay clean.
 
---------------------------------------------------------------------------------
-
 ## 4. URL, Store & Local State Persistence
 
 -   **Shareable view state in URL params**: Sync active filters, grouping, sort
@@ -125,8 +145,6 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     re-reading `localStorage` every render.
 -   **Preserve selection across SSE ticks**: Never reset `selectedId`, open
     drawers, or active filters when background `store_changed` events arrive.
-
---------------------------------------------------------------------------------
 
 ## 5. Drag, Scroll-Anchor & Focus Retention
 
@@ -163,8 +181,6 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     tapping secondary controls never triggers row navigation. Preserve text
     selection (`window.getSelection()?.toString()`) before treating a post tap
     as thread drill-down.
-
---------------------------------------------------------------------------------
 
 ## 6. Inline Error & Untracked State Honesty
 

@@ -23,6 +23,7 @@ function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
   if (clean === '/theme/boot.css') return resolve(REPO_ROOT, 'ui/dist/boot.css');
   if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
+  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice('/core/webmcp/'.length).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);

@@ -82,12 +82,12 @@ and `eval/`):**
     `ui/layouts/*.tmux` presets and floating widgets, Store-persisted
     `TmuxState`, `SharedWorker` SSE mux, Aux Pane, unified `Inbox`, Runtime
     Inspector, Onboarding, proactive learning, `pet UI`, Command Palette with
-    LLM fallback, `[[themes]]` plugins, Selection Bus, strict-CSP
-    `/widget_frame` with capability-gated `callTool` / `emit`, remote
-    `--auth-token` gating, opt-in hot reload, 1-click `[dev]` rebuild,
-    `[upgrade]` / `UpstreamUpdateChecker`, live `TraceDb` SSE turn deltas, and
-    separated `Conversation` vs. `Tape` views) above minimal domain-free
-    `ui/tmux/` (`EventQueue`, zero `core/` coupling).
+    LLM fallback, `[[themes]]` plugins, Selection Bus, strict-CSP `<imp-frame>`
+    (`/api/frame/{cap}`) with capability-gated `window.impFrame` (`dispatch` /
+    `state`), remote `--auth-token` gating, opt-in hot reload, 1-click `[dev]`
+    rebuild, `[upgrade]` / `UpstreamUpdateChecker`, live `TraceDb` SSE turn
+    deltas, and separated `Conversation` vs. `Tape` views) above minimal
+    domain-free `ui/tmux/` (`EventQueue`, zero `core/` coupling).
 -   `eval/`: Generic isolated `tasks × candidates × trials` sparse-grid runner
     (`impromptu_eval` + `eval`). *(Downstream adapters live outside the OSS
     workspace and are tracked separately.)*

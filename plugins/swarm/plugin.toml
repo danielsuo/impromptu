@@ -31,7 +31,7 @@ lifecycle_emits = ["wait.opened", "wait.resolved"]
 requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
 isolated_edge_kinds = ["forked_from", "claims", "derived_from", "awaits"]
-reads_edges = ["depends_on", "blocks", "promoted_to", "relates_to", "replies_to", "superseded_by"]
+reads_edges = ["depends_on", "blocks", "leads", "promoted_to", "relates_to", "replies_to", "superseded_by"]
 
 [config_schema]
 type = "object"
@@ -908,6 +908,7 @@ styles = [
 ]
 assets = [
     "ui/dist/index.js",
+    "ui/dist/mention_mask.js",
     "ui/dist/tokens.js",
     "ui/dist/mood.js",
     "ui/dist/graph.js",
@@ -922,6 +923,7 @@ assets = [
     "ui/dist/reactions.js",
     "ui/dist/reactions.css",
     "ui/dist/mentions.js",
+    "ui/dist/embed_pool.js",
     "ui/dist/message_body.js",
     "ui/dist/message_status.js",
     "ui/dist/activity_preview.js",
@@ -945,6 +947,7 @@ assets = [
     "ui/dist/agent_sync.js",
     "ui/dist/agent_detail_rows.js",
     "ui/dist/agent_detail.js",
+    "ui/dist/agent_pane.js",
     "ui/dist/agents.js",
     "ui/dist/agents.css",
 ]
@@ -1055,6 +1058,26 @@ display_modes = ["pane", "drawer", "fullscreen"]
 offline = "snapshot"
 entry = "ui/dist/agents.js"
 
+[[ui.blocks]]
+kind = "swarm.agent_detail"
+title = "Agent"
+description = "Collapsible agent detail side pane docked beside the live Agents roster across desktop split, compact drawer, and mobile stack."
+icon = "bot"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "ui.navigate", "ui.select", "state.read"]
+reads = ["*"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/agent_pane.js"
+
 [[ui.pages]]
 id = "chat"
 title = "Chat"
@@ -1113,8 +1136,11 @@ nav_order = 40
 nav_widget = "swarm.agents_pet"
 default_priority = 40
 mode = "module"
-layout = "pane"
+layout = "split"
 widget = "swarm.agents"
+detail_widget = "swarm.agent_detail"
+detail_title = "Agent"
+detail_param = "agent"
 params = ["agent", "human", "focus", "status", "q"]
 param_defaults = { status = "all" }
 filter_params = ["status", "q"]
@@ -1124,6 +1150,14 @@ slash = "agents"
 slash_arg_param = "status"
 omnibox = true
 focus = true
+
+[ui.pages.split]
+ratios = [0.60, 0.40]
+min_sizes_px = [360, 320]
+persist_key = "swarm.agents.split"
+allow_swap_float = false
+drawer_below_px = 1120
+stack_below_px = 768
 
 [ui.pages.search]
 enabled = true
@@ -1136,20 +1170,6 @@ node_tag_tiers = [["actor", "agent"], ["task", "goal"], ["channel"]]
 row_table_tiers = [["models", "quota_profiles", "quota_snapshots", "usage_events"]]
 row_budget_pct = 25
 edge_budget_pct = 15
-
-[[ui.layouts]]
-id = "chat"
-title = "Chat"
-description = "Open chronological Omni-Chat stream."
-command = "workbench.view.chat"
-icon = "message-circle"
-
-[[ui.layouts]]
-id = "agents"
-title = "Agents"
-description = "Open live Agents roster & mood status."
-command = "workbench.view.agents"
-icon = "cat"
 
 [[commands]]
 id = "swarm.open_chat"

@@ -13,7 +13,6 @@ use crate::auth::resolve_http_caller;
 use crate::device_auth::percent_encode_component;
 use crate::flywheel_index::{read_merge_train_summary, BINDING_TAG, EVENT_BATCH_PEELED};
 use crate::flywheel_rpc::sanitize_triage_https_url;
-use crate::mvp_pages::is_valid_page_id;
 use crate::server::ApiErr;
 use crate::tasks_cache::record_watched_if_prefixed;
 use crate::ServerConfig;
@@ -30,24 +29,26 @@ use impromptu_swarm::{
     is_roster_visible_actor, list_active_waits, load_waiting_legacy_goals_as_tasks,
     matches_wait_filter, projected_legacy_goal_origin, reply_in_store,
     resolve_human_reply_waits_in_store, set_waiting_on_typed, ActiveWaitNodeKind,
-    ActiveWaitsSnapshot, Actor, ReplyReq, SetWaitingOnReq, WaitTargetKind, WaitTargetView,
-    WaitingMessageAsks, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_STALE_AFTER_SECS,
-    EDGE_KIND_APPROVES, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_WORKING_ON, EVENT_WAIT_OPENED,
+    ActiveWaitsSnapshot, Actor, AttentionReason as SwarmAttentionReason, ReplyReq,
+    SetWaitingOnReq, WaitTarget, WaitTargetKind, WaitTargetView, WaitingMessageAsks,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES,
+    EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_WORKING_ON, EVENT_WAIT_OPENED, MAX_WAIT_REASON_LEN,
     TAG_ACTOR, WAITING_TAG_PREFIX, WAIT_REASON_GOAL_WAITING, WAIT_REASON_REPLIED,
     WAIT_REASON_REVIEWED, WAIT_REASON_REVIEW_REQUESTED, WAIT_REASON_THREAD_ASK,
 };
 use impromptu_tasks::query::{
-    build_enriched_task_json, scan_recent_task_event_hints, RecentTaskEventHints, TaskEnrichInput,
-    TaskListQuery, TaskMatchCtx, ViewerHandles,
+    build_enriched_task_json, collect_task_refs, flatten_single_line_bytes,
+    resolve_live_discussion_target, scan_recent_task_event_hints, RecentTaskEventHints,
+    TaskEnrichInput, TaskListQuery, TaskMatchCtx, ViewerHandles,
 };
 use impromptu_tasks::{
-    check_not_self_approver, classify_task_attention, deferred_until_ms_of, extract_task_areas,
-    file_scopes_of, has_tag, is_snoozed, parse_node_handle, project_task_change,
-    project_task_review, review_task_in_store, snapshot_nodes_map, snippet_chars, status_of_node,
-    AttentionInput, AttentionReason, BlockerWaitRef, MergeTrainSummary, ReviewVerdict,
-    StallActorState, TaskAttention, TaskChangeView, TaskEdgeGraph, TaskReviewReq, TaskReviewView,
-    TaskStallInfo, TaskStatus, TaskTriageContext, TaskTriageItem, TaskTriageRelatedTask,
-    TaskWaitSignals, TasksConfig, TAG_PREFIX_CHANNEL, TAG_SUPERSEDED, TAG_TASK,
+    bind_reply_discussion_thread_in_store, check_not_self_approver, classify_task_attention,
+    deferred_until_ms_of, extract_task_areas, file_scopes_of, has_tag, is_snoozed,
+    parse_node_handle, project_task_change, project_task_review, review_task_in_store,
+    snapshot_nodes_map, snippet_chars, status_of_node, AttentionInput, AttentionReason,
+    BlockerWaitRef, MergeTrainSummary, ReviewVerdict, StallActorState, TaskAttention,
+    TaskChangeView, TaskEdgeGraph, TaskReviewReq, TaskReviewView, TaskStallInfo, TaskStatus,
+    TaskTriageContext, TaskTriageItem, TaskWaitSignals, TasksConfig, TAG_SUPERSEDED, TAG_TASK,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -154,8 +155,6 @@ fn scan_recent_event_hints(store: &Store) -> RecentTaskEventHints {
     )
 }
 
-const MAX_TRIAGE_RELATED_TASKS: usize = 16;
-const MAX_TRIAGE_TASK_LOOKUPS: usize = 64;
 const MAX_TRIAGE_DETAIL_CHARS: usize = 1_200;
 
 fn is_terminal_binding_phase(body: &Value) -> bool {
@@ -180,41 +179,6 @@ fn strip_triage_boilerplate(raw: &str) -> String {
         }
     }
     lines.join("\n")
-}
-
-fn is_task_ref_id(tok: &str) -> bool {
-    tok.strip_prefix("task-").is_some_and(|r| {
-        !r.is_empty()
-            && r.len() <= 48
-            && !r.ends_with('-')
-            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && r.bytes().any(|b| b.is_ascii_digit())
-    })
-}
-
-fn collect_task_refs(text: &str, out: &mut Vec<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 5 <= bytes.len() && out.len() < MAX_TRIAGE_RELATED_TASKS {
-        if &bytes[i..i + 5] == b"task-"
-            && (i == 0 || !matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'/'))
-        {
-            let mut end = i + 5;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
-                end += 1;
-            }
-            while end > i + 5 && bytes[end - 1] == b'-' {
-                end -= 1;
-            }
-            let cand = &text[i..end];
-            if is_task_ref_id(cand) && !out.iter().any(|x| x == cand) {
-                out.push(cand.to_string());
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
 }
 
 pub(crate) fn read_pending_triage_items(
@@ -356,105 +320,6 @@ pub(crate) fn read_pending_triage_items(
         });
     }
     Ok((out, next_expiry_ms))
-}
-
-/// Merges revision-matched `flywheel/triage` RPC contexts, filters `related_links` against valid
-/// page IDs and disabled plugins, and resolves trusted `related_task_ids` in one bounded snapshot.
-pub(crate) fn finalize_triage_items(
-    store: &Store,
-    items: &mut [TaskTriageItem],
-    rpc_contexts: &HashMap<String, (String, Value)>,
-    disabled: &BTreeSet<String>,
-) -> Result<(), String> {
-    let mut lookup_ids = BTreeSet::new();
-    for item in items.iter_mut() {
-        let prev_reason = item.context.as_ref().and_then(|c| c.re_triage_reason.clone());
-        if let (Some(want_rev), Some((got_rev, raw_ctx))) =
-            (item.expected_revision.as_deref(), rpc_contexts.get(&item.id))
-        {
-            if want_rev == got_rev {
-                if let Ok(mut parsed) = serde_json::from_value::<TaskTriageContext>(raw_ctx.clone()) {
-                    if parsed.re_triage_reason.is_none() {
-                        parsed.re_triage_reason = prev_reason;
-                    }
-                    item.context = Some(parsed);
-                }
-            }
-        }
-        let Some(ctx) = item.context.as_mut() else { continue };
-        if !item.trusted {
-            ctx.automated = false;
-            ctx.related_task_ids.clear();
-            ctx.related_tasks.clear();
-        } else {
-            ctx.related_task_ids.retain(|id| is_task_ref_id(id));
-            ctx.related_task_ids.truncate(MAX_TRIAGE_RELATED_TASKS);
-            for tid in &ctx.related_task_ids {
-                if lookup_ids.len() < MAX_TRIAGE_TASK_LOOKUPS {
-                    lookup_ids.insert(tid.clone());
-                }
-            }
-        }
-        ctx.related_links.retain_mut(|lk| {
-            if lk.label.trim().is_empty()
-                || !is_valid_page_id(&lk.view)
-                || lk.plugin.as_deref().is_some_and(|p| disabled.contains(p))
-            {
-                return false;
-            }
-            lk.params.retain(|k, v| {
-                is_valid_page_id(k)
-                    && k != "view"
-                    && k != "replace"
-                    && v.len() <= 256
-                    && !v.chars().any(char::is_control)
-            });
-            true
-        });
-        ctx.related_links.truncate(4);
-        if let Some(clean_ask) = ctx.summary.as_deref().or(ctx.headline.as_deref()) {
-            if !clean_ask.trim().is_empty() {
-                item.ask = clean_ask.to_string();
-            }
-        }
-    }
-    if lookup_ids.is_empty() {
-        return Ok(());
-    }
-    let lookup_vec: Vec<String> = lookup_ids.iter().cloned().collect();
-    let resolved = snapshot_nodes_map(store, &lookup_vec)?;
-    for item in items.iter_mut() {
-        if !item.trusted {
-            continue;
-        }
-        let Some(ctx) = item.context.as_mut() else { continue };
-        if ctx.related_task_ids.is_empty() {
-            continue;
-        }
-        let mut seen = BTreeSet::new();
-        let mut tasks_out = Vec::new();
-        for tid in std::mem::take(&mut ctx.related_task_ids) {
-            if !seen.insert(tid.clone()) || !lookup_ids.contains(&tid) {
-                continue;
-            }
-            match resolved.get(&tid).filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
-                Some(n) => tasks_out.push(TaskTriageRelatedTask {
-                    id: tid,
-                    exists: true,
-                    title: non_empty_str(&n.body, "title").map(|t| snippet_line(t, 120)),
-                    status: Some(status_of_node(n).as_str().to_string()),
-                }),
-                None => tasks_out.push(TaskTriageRelatedTask {
-                    id: tid,
-                    exists: false,
-                    title: None,
-                    status: None,
-                }),
-            }
-        }
-        ctx.related_tasks = tasks_out;
-    }
-    Ok(())
 }
 
 pub(crate) struct TaskProjectionCtx {
@@ -693,6 +558,7 @@ impl TaskProjectionCtx {
             let options: Vec<String> = node
                 .body
                 .pointer("/input_schema/enum")
+                .or_else(|| node.body.get("options"))
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
@@ -706,7 +572,9 @@ impl TaskProjectionCtx {
                 "kind": kind,
                 "title": title,
                 "ask": ask,
+                "why_blocked": non_empty_str(&node.body, "why_blocked"),
                 "options": options,
+                "recommendation": non_empty_str(&node.body, "recommendation"),
                 "requester": non_empty_str(&node.body, "agent").unwrap_or(&node.owner),
                 "since_ms": since_ms,
                 "one_way": kind.eq_ignore_ascii_case(INBOX_KIND_ELEVATION_REQUEST),
@@ -1303,6 +1171,42 @@ pub(crate) fn apply_task_verdict(
         .ok_or_else(|| ApiErr::not_found(format!("task '{}' not found", updated.id)))
 }
 
+pub(crate) fn parse_decision_wait_target(decider: Option<&str>) -> Result<WaitTarget, ApiErr> {
+    let target_raw = decider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_HUMAN_PRINCIPAL);
+    let target = WaitTarget::parse(target_raw).map_err(ApiErr::bad)?;
+    if target.kind() != WaitTargetKind::Human {
+        return Err(ApiErr::bad(format!("decider must target a human principal, got '{target_raw}'")));
+    }
+    Ok(target)
+}
+
+pub(crate) fn open_decision_wait(
+    store: &Store,
+    caller: &Caller,
+    task_id: &str,
+    decider: Option<&str>,
+    raw_reason: Option<&str>,
+) -> Result<(), ApiErr> {
+    let target = parse_decision_wait_target(decider)?;
+    let reason = raw_reason.and_then(|r| flatten_single_line_bytes(r, MAX_WAIT_REASON_LEN));
+    set_waiting_on_typed(
+        store,
+        caller,
+        SetWaitingOnReq {
+            node_id: task_id.to_string(),
+            add: vec![target.to_string()],
+            reason,
+            attention_reason: Some(SwarmAttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .map(|_| ())
+    .map_err(map_waiting_err)
+}
+
 pub(crate) fn post_task_reply(
     store: &Store,
     caller: &Caller,
@@ -1310,33 +1214,39 @@ pub(crate) fn post_task_reply(
     reply_text: &str,
     viewer: &ViewerIdentity,
     clear_wait: bool,
-) -> Result<String, ApiErr> {
-    let channel = non_empty_str(&task.body, "channel").map(str::to_string).or_else(|| {
-        task.tags.iter().find_map(|t| t.strip_prefix(TAG_PREFIX_CHANNEL)).map(str::to_string)
-    });
-    let thread_id = non_empty_str(&task.body, "discussion_thread_id")
-        .or_else(|| non_empty_str(&task.body, "thread_id"))
-        .map(str::to_string);
+) -> Result<(String, String), ApiErr> {
+    let (live_tid, channel) = resolve_live_discussion_target(store, task)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let outcome = reply_in_store(
         store,
         caller,
         ReplyReq {
             body: reply_text.to_string(),
-            thread_id,
+            thread_id: live_tid.clone(),
             node_id: Some(task.id.clone()),
             channel,
             ..Default::default()
         },
     )?;
-    if clear_wait {
-        if caller.is_human() {
-            if let Some(h) = viewer.request_human() {
-                if let Err(e) = resolve_human_reply_waits_in_store(store, caller, &outcome.message, &[h]) {
-                    eprintln!("[ui] resolve_human_reply_waits (PATCH /api/tasks): {e}");
-                }
+    let discussion_tid = bind_reply_discussion_thread_in_store(
+        store,
+        caller,
+        task,
+        live_tid.as_deref(),
+        &outcome.message,
+    )
+    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if clear_wait && caller.is_human() {
+        if let Some(h) = viewer.request_human() {
+            if let Err(e) = resolve_human_reply_waits_in_store(store, caller, &outcome.message, &[h]) {
+                eprintln!("[ui] resolve_human_reply_waits (PATCH /api/tasks): {e}");
             }
         }
-        clear_viewer_waits(store, caller, task, viewer, WAIT_REASON_REPLIED)?;
+        let fresh = store
+            .node_get(&task.id)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .unwrap_or_else(|| task.clone());
+        clear_viewer_waits(store, caller, &fresh, viewer, WAIT_REASON_REPLIED)?;
     }
-    Ok(outcome.message.id)
+    Ok((outcome.message.id, discussion_tid))
 }

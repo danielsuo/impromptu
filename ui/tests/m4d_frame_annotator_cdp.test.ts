@@ -46,12 +46,21 @@ const MANIFEST_HASH = MANIFEST.asset_manifest_hash;
 const FRAME_RS = readFileSync(join(UI_DIR, 'src', 'frame.rs'), 'utf8');
 const BOOT_MATCH = /fn render_bootstrap_js[\s\S]*?r#"([\s\S]*?)"#/.exec(FRAME_RS);
 const PP_MATCH = /const PERMISSIONS_POLICY: &str = "([^"]+)";/.exec(FRAME_RS);
-const OMIT_MATCH = /const OMITTED_CORE_IMPORTS: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
-assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && OMIT_MATCH?.[1], 'failed to extract constants from ui/src/frame.rs');
+const HOST_PFX_MATCH = /const HOST_CORE_PREFIX: &str = "([^"]+)";/.exec(FRAME_RS);
+const SW_ENTRY_MATCH = /const SW_CORE_ENTRY: &str = "([^"]+)";/.exec(FRAME_RS);
+const EXCL_SFX_MATCH = /const FRAME_EXCLUDED_CORE_SUFFIXES: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
+assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract constants from ui/src/frame.rs');
 const BOOT_TEMPLATE = BOOT_MATCH[1];
 const PERMISSIONS_POLICY = PP_MATCH[1];
-const OMITTED_CORE = new Set(Array.from(OMIT_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!));
-assert.ok(OMITTED_CORE.has('ui/core/transports/store.js') && OMITTED_CORE.has('ui/core/transports/sse_worker.js'));
+const HOST_CORE_PREFIX = HOST_PFX_MATCH[1];
+const SW_CORE_ENTRY = SW_ENTRY_MATCH[1];
+const FRAME_EXCLUDED_SUFFIXES = Array.from(EXCL_SFX_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!);
+const isFrameExcludedCore = (key: string): boolean => {
+  const stem = key.replace(/\.m?js$/, '');
+  return key.startsWith(HOST_CORE_PREFIX) || key === SW_CORE_ENTRY || FRAME_EXCLUDED_SUFFIXES.some((s) => stem.endsWith(s));
+};
+assert.ok(isFrameExcludedCore('ui/core/host/store.js') && isFrameExcludedCore('ui/core/host/sse_worker.js') && isFrameExcludedCore('ui/core/sw.js'));
+assert.ok(!isFrameExcludedCore('ui/core/transports/frame.js'));
 
 function renderBootstrapJs(origin: string, initNonce: string, proto: 'imp' | 'mcp-apps'): string {
   return BOOT_TEMPLATE.replaceAll('{{', '{').replaceAll('}}', '}')
@@ -78,7 +87,7 @@ function buildImportmap(origin: string): string {
     '@imp/core/transport': `${base}/core/transports/frame.js`,
   };
   for (const key of Object.keys(MANIFEST.assets)) {
-    if (!key.startsWith('ui/core/') || !key.endsWith('.js') || OMITTED_CORE.has(key)) continue;
+    if (!key.startsWith('ui/core/') || !key.endsWith('.js') || isFrameExcludedCore(key)) continue;
     const rel = key.slice('ui/core/'.length);
     const url = `${base}/core/${rel}`;
     imports[`@imp/core/${rel}`] = url;

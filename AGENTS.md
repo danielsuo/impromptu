@@ -36,6 +36,12 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     verified submit, stage/canary check, and atomic promote to main -> close
     `done` with verified landed revision -> automatic ephemeral worker, clean
     workspace (preserving dirty), and scratch-dir cleanup.
+-   **Instant (`0 ms`) user actions**: Apply reversible UI actions visually on
+    the click frame via non-destructive overlays (never wait on RPC/reload) and
+    cue an immediate working `<imp-toast>` or progress indicator that morphs in
+    place on settle (`Undo` where `two-way`, rollback + error/conflict toast on
+    failure); gate `one-way` actions behind `<imp-confirm-gate>` first
+    (`ui/skills/ui-interactions/SKILL.md`).
 -   Full architecture, coordination axioms, UI, and flywheel operational
     contract lives in `plugins/flywheel/skills/flywheel/SKILL.md` (with
     `plugins/flywheel/skills/flywheel/references/`).

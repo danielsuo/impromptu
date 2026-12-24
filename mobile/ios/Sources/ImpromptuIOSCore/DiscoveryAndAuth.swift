@@ -911,6 +911,14 @@ public struct ImpromptuAPIClient: Sendable {
             if response.statusCode == 404 {
                 continue
             }
+            if (500...599).contains(response.statusCode) {
+                return .unreachable(
+                    baseURL: baseURL,
+                    error: "Discovery endpoint returned HTTP \(response.statusCode).",
+                    tlsFailed: false,
+                    isTransportFailure: false
+                )
+            }
             if Self.isHTMLResponse(response) {
                 return .ssoRequired(baseURL: baseURL, httpStatus: response.statusCode, location: nil)
             }
@@ -1106,6 +1114,9 @@ public struct ImpromptuAPIClient: Sendable {
             throw AuthError.offlineOrTransport(message: classified.description, tlsFailed: classified.isTLSFailure)
         }
 
+        if response.statusCode >= 500 {
+            throw AuthError.serverError(status: response.statusCode, message: "Token refresh temporarily unavailable.")
+        }
         if Self.redirectStatuses.contains(response.statusCode) || Self.isHTMLResponse(response) {
             throw AuthError.expired(message: "Proxy SSO session expired; sign in again.")
         }
@@ -1115,9 +1126,6 @@ public struct ImpromptuAPIClient: Sendable {
         }
         if response.statusCode == 401 {
             throw Self.classifyRefreshUnauthorized(body: response.body)
-        }
-        if response.statusCode >= 500 {
-            throw AuthError.serverError(status: response.statusCode, message: "Token refresh temporarily unavailable.")
         }
         guard response.statusCode == 200 else {
             throw AuthError.expired(message: "Token refresh rejected (HTTP \(response.statusCode)).")
@@ -1160,6 +1168,9 @@ public struct ImpromptuAPIClient: Sendable {
             throw AuthError.offlineOrTransport(message: classified.description, tlsFailed: classified.isTLSFailure)
         }
 
+        if response.statusCode >= 500 {
+            throw AuthError.serverError(status: response.statusCode, message: "Session endpoint temporarily unavailable.")
+        }
         if Self.redirectStatuses.contains(response.statusCode) || Self.isHTMLResponse(response) {
             throw AuthError.expired(message: "Proxy SSO session expired; sign in again.")
         }
@@ -1168,10 +1179,10 @@ public struct ImpromptuAPIClient: Sendable {
             throw AuthError.rateLimited(retryAfterSeconds: retry)
         }
         if response.statusCode == 401 {
+            if case let .revoked(message) = Self.classifyRefreshUnauthorized(body: response.body) {
+                throw AuthError.revoked(message: message)
+            }
             throw AuthError.expired(message: "Access token rejected (HTTP 401).")
-        }
-        if response.statusCode >= 500 {
-            throw AuthError.serverError(status: response.statusCode, message: "Session endpoint temporarily unavailable.")
         }
         guard response.statusCode == 200 else {
             throw AuthError.expired(message: "Session endpoint rejected request (HTTP \(response.statusCode)).")

@@ -671,7 +671,7 @@ fn resolve_actor_target_from_refs(
             }
         }
     }
-    if let Some(raw) = actor.meta.get(crate::goal_pm::META_ORIGIN_THREAD_ID).and_then(Value::as_str)
+    if let Some(raw) = actor.meta.get(crate::task_shepherd::META_ORIGIN_THREAD_ID).and_then(Value::as_str)
     {
         if let Some(target) = resolve_message_target_cached(store, raw, cache) {
             return Some(target);

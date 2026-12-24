@@ -36,6 +36,7 @@ const MIME: Record<string, string> = {
 function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
   if (clean.startsWith('/dist/')) return resolve(REPO_ROOT, 'ui/dist', clean.slice(6));
+  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice(13).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
@@ -110,7 +111,7 @@ import * as stateMod from '/core/state.js';
 import * as swMod from '/core/sw.js';
 import * as memMod from '/core/transports/memory.js';
 import * as reactive from '/core/reactive.js';
-import * as clientMod from '/core/client.js';
+import * as clientMod from '/core/host/client.js';
 import * as dispatchMod from '/core/dispatch.js';
 import * as doorsMod from '/core/doors.js';
 import * as widgetsMod from '/core/widgets.js';
@@ -794,6 +795,40 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
       const handle = wb.mountWorkbench(wbHost, {
         connectEvents: false,
         loadPlugins: false,
+        initialPages: [
+          {
+            id: 'chat',
+            plugin: 'swarm',
+            title: 'Chat',
+            icon: 'message-circle',
+            nav: 'primary',
+            navOrder: 20,
+            defaultPriority: 10,
+            layout: 'split',
+            widget: 'swarm.feed',
+            detailWidget: 'swarm.thread',
+            detailParam: 'thread',
+            params: ['channel', 'thread', 'q', 'filter'],
+            scopeParam: 'channel',
+            filterParams: ['q', 'filter'],
+            unwindParams: ['thread'],
+          },
+          {
+            id: 'tasks',
+            plugin: 'tasks',
+            title: 'Tasks',
+            icon: 'check-square',
+            nav: 'primary',
+            navOrder: 30,
+            defaultPriority: 20,
+            layout: 'split',
+            widget: 'tasks.board',
+            detailWidget: 'tasks.detail',
+            detailParam: 'task',
+            params: ['task', 'tab', 'scope', 'focus', 'status', 'q'],
+            unwindParams: ['task', 'focus'],
+          },
+        ],
         url: wb.createMemoryUrlDriver(''),
         backend: { fetchBootstrap: async () => ({ mentions: [], messages: [] }) },
       });
@@ -1058,13 +1093,14 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
         },
       });
       const s2tHandle = s2t.mountSpeech2Text(handle);
+      const unregModels = models.registerWorkbenchPlugin(handle);
       handle.setOnline(false);
       await wait(60);
 
       // Commands reject with E_OFFLINE_ONE_WAY, zero network, zero enqueue.
       const cmdRefresh = await handle.dispatcher.dispatch('models.refresh');
       const cmdSetDef = await handle.dispatcher.dispatch('models.set_default', { model: 'm-2' });
-      const cmdWbModel = await handle.dispatcher.dispatch('workbench.model.set', { model: 'm-2' });
+      const cmdWbModel = await handle.dispatcher.dispatch('models.set_default', { model: 'm-2', notify: true });
       const cmdS2t = await handle.dispatcher.dispatch('speech2text.toggle');
       const micOff = { disabled: s2tHandle?.micButton.disabled, title: s2tHandle?.micButton.title };
 

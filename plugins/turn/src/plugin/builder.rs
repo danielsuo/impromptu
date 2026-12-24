@@ -92,6 +92,31 @@ impl PluginEmitter {
         })
         .await
     }
+
+    pub async fn call_host(&self, method: &str, params: Value) -> Result<Value, String> {
+        let peer = self
+            .0
+            .wait()
+            .await
+            .ok_or_else(|| format!("plugin RPC peer closed before calling '{method}'"))?;
+        peer.call(
+            method,
+            params,
+            Some(std::time::Duration::from_secs(30)),
+            None,
+        )
+        .await
+        .map_err(|e| e.message)
+    }
+
+    pub async fn notify_host(&self, method: &str, params: Value) -> Result<(), String> {
+        let peer = self
+            .0
+            .wait()
+            .await
+            .ok_or_else(|| format!("plugin RPC peer closed before notifying '{method}'"))?;
+        peer.notify(method, params).await.map_err(|e| e.to_string())
+    }
 }
 
 /// Extracts a [`ToolDecl`] from a [`Func`] (`name`, `description`, `parameters`, `door`).

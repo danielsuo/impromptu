@@ -25,21 +25,24 @@ use crate::sqlite_orm::{
     orm_table_query_with, sql_val_to_sv, sqlite_ensure_table_tx, sqlite_introspect_table,
 };
 use crate::sqlite_util::{
-    ensure_sqlite_parent_dir, is_sqlite_busy, retry_if, retry_sqlite_busy, sq,
-    sqlite_wal_init_sql,
+    classify_sqlite_path, ensure_sqlite_parent_dir, is_sqlite_busy, retry_if, retry_sqlite_busy,
+    sq, sqlite_read_pool_size, sqlite_reader_pragma_sql, sqlite_wal_init_sql, SqlitePathKind,
+    SQLITE_BUSY_TIMEOUT_MS,
 };
 use impromptu_core::lock_or_recover;
 use rusqlite::{
-    params, params_from_iter, types::Value as Sv, Connection, ErrorCode, OptionalExtension, Row,
-    Transaction, TransactionBehavior,
+    params, params_from_iter, types::Value as Sv, Connection, ErrorCode, OpenFlags,
+    OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex, Once, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Arc, Condvar, Mutex, Once, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
+use std::time::Duration;
 
 fn rw_read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(|e| e.into_inner())
@@ -1536,6 +1539,241 @@ fn prune_op_dedupe_before_insert_tx(
     Ok(())
 }
 
+const SQLITE_STMT_CACHE_CAPACITY: usize = 64;
+
+fn wait_or_recover<'a, T>(
+    cv: &Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+
+fn configure_reader_conn(conn: &Connection, has_file: bool) -> Result<(), String> {
+    conn.set_prepared_statement_cache_capacity(SQLITE_STMT_CACHE_CAPACITY);
+    let sql = sqlite_reader_pragma_sql(has_file);
+    retry_if(|| conn.execute_batch(&sql), is_sqlite_lock_err).map_err(sq("reader pragma init"))
+}
+
+fn is_wal_journal_mode(conn: &Connection) -> Result<bool, String> {
+    let mode: String = retry_if(
+        || conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)),
+        is_sqlite_lock_err,
+    )
+    .map_err(sq("journal_mode"))?;
+    Ok(mode.trim().eq_ignore_ascii_case("wal"))
+}
+
+fn default_read_pool_capacity() -> usize {
+    let par = std::thread::available_parallelism().map_or(0, usize::from);
+    sqlite_read_pool_size(par)
+}
+
+struct ReadPoolState {
+    idle: VecDeque<(Connection, u64)>,
+    total_open: usize,
+    in_flight: usize,
+    draining: bool,
+    generation: u64,
+}
+
+/// Bounded lazy pool of `SQLITE_OPEN_READ_ONLY` connections for WAL-mode file-backed stores.
+///
+/// Connections are checked out in LIFO order to keep page and statement caches hot under light
+/// load while scaling out to `capacity` (`4..=8`) under concurrent read bursts. Every returned
+/// connection is guaranteed to be in autocommit mode so idle readers never pin WAL read marks or
+/// block checkpoints, and [`Self::drain_for_maintenance`] temporarily closes pooled handles during
+/// `VACUUM` / `wal_checkpoint(TRUNCATE)`.
+struct SqliteReadPool {
+    target: PathBuf,
+    flags: OpenFlags,
+    capacity: usize,
+    schema_gen: AtomicU64,
+    state: Mutex<ReadPoolState>,
+    cv: Condvar,
+}
+
+impl SqliteReadPool {
+    fn new(target: PathBuf, extra_flags: OpenFlags, capacity: usize) -> Self {
+        let cap = sqlite_read_pool_size(capacity);
+        Self {
+            target,
+            flags: OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | extra_flags,
+            capacity: cap,
+            schema_gen: AtomicU64::new(0),
+            state: Mutex::new(ReadPoolState {
+                idle: VecDeque::with_capacity(cap),
+                total_open: 0,
+                in_flight: 0,
+                draining: false,
+                generation: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    fn open_count(&self) -> usize {
+        lock_or_recover(&self.state).total_open
+    }
+
+    fn bump_schema_gen(&self) {
+        self.schema_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn open_reader(&self) -> Result<Connection, String> {
+        let conn = retry_if(
+            || Connection::open_with_flags(&self.target, self.flags),
+            is_sqlite_lock_err,
+        )
+        .map_err(sq("open reader"))?;
+        configure_reader_conn(&conn, true)?;
+        Ok(conn)
+    }
+
+    fn acquire(&self) -> Result<PooledReader<'_>, String> {
+        let mut st = lock_or_recover(&self.state);
+        loop {
+            if st.draining {
+                st = wait_or_recover(&self.cv, st);
+                continue;
+            }
+            if let Some((conn, seen_schema)) = st.idle.pop_back() {
+                st.in_flight += 1;
+                let generation = st.generation;
+                drop(st);
+                let cur_schema = self.schema_gen.load(Ordering::Acquire);
+                if seen_schema != cur_schema {
+                    conn.flush_prepared_statement_cache();
+                }
+                return Ok(PooledReader {
+                    pool: self,
+                    conn: Some(conn),
+                    generation,
+                    schema_gen: cur_schema,
+                });
+            }
+            if st.total_open < self.capacity {
+                st.total_open += 1;
+                st.in_flight += 1;
+                let generation = st.generation;
+                drop(st);
+                let cur_schema = self.schema_gen.load(Ordering::Acquire);
+                return match self.open_reader() {
+                    Ok(conn) => Ok(PooledReader {
+                        pool: self,
+                        conn: Some(conn),
+                        generation,
+                        schema_gen: cur_schema,
+                    }),
+                    Err(e) => {
+                        let mut st = lock_or_recover(&self.state);
+                        st.total_open -= 1;
+                        st.in_flight -= 1;
+                        self.cv.notify_all();
+                        Err(e)
+                    }
+                };
+            }
+            st = wait_or_recover(&self.cv, st);
+        }
+    }
+
+    fn release(&self, conn: Connection, generation: u64, schema_gen: u64) {
+        let healthy = if conn.is_autocommit() {
+            true
+        } else {
+            let _ = conn.execute_batch("ROLLBACK;");
+            conn.is_autocommit()
+        };
+        let mut st = lock_or_recover(&self.state);
+        if healthy && !st.draining && st.generation == generation {
+            st.in_flight -= 1;
+            st.idle.push_back((conn, schema_gen));
+            self.cv.notify_one();
+            return;
+        }
+        drop(st);
+        // Close the underlying SQLite FD before updating counters so maintenance waiters only
+        // wake once all reader file descriptors and `-shm` mappings are fully released.
+        drop(conn);
+        let mut st = lock_or_recover(&self.state);
+        st.in_flight -= 1;
+        st.total_open -= 1;
+        self.cv.notify_all();
+    }
+
+    fn drain_for_maintenance(&self) -> ReadPoolDrainGuard<'_> {
+        let mut st = lock_or_recover(&self.state);
+        while st.draining {
+            st = wait_or_recover(&self.cv, st);
+        }
+        st.draining = true;
+        st.generation = st.generation.wrapping_add(1);
+        loop {
+            if !st.idle.is_empty() {
+                let to_close: Vec<(Connection, u64)> = st.idle.drain(..).collect();
+                let closed = to_close.len();
+                drop(st);
+                drop(to_close);
+                st = lock_or_recover(&self.state);
+                st.total_open -= closed;
+                continue;
+            }
+            if st.in_flight == 0 && st.total_open == 0 {
+                break;
+            }
+            st = wait_or_recover(&self.cv, st);
+        }
+        ReadPoolDrainGuard { pool: self }
+    }
+}
+
+struct PooledReader<'a> {
+    pool: &'a SqliteReadPool,
+    conn: Option<Connection>,
+    generation: u64,
+    schema_gen: u64,
+}
+
+impl Deref for PooledReader<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("pooled reader active")
+    }
+}
+
+impl DerefMut for PooledReader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("pooled reader active")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.release(conn, self.generation, self.schema_gen);
+        }
+    }
+}
+
+struct ReadPoolDrainGuard<'a> {
+    pool: &'a SqliteReadPool,
+}
+
+impl Drop for ReadPoolDrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = lock_or_recover(&self.pool.state);
+        st.draining = false;
+        self.pool.cv.notify_all();
+    }
+}
+
 struct WalWatcherGuard {
     shutdown: Arc<AtomicBool>,
     once: Once,
@@ -1566,11 +1804,15 @@ impl Drop for WalWatcherGuard {
 
 #[derive(Clone)]
 pub struct SqliteBackend {
-    // Declared before `conn` so the read-only WAL watcher stops and closes its connection
-    // before the primary connection is dropped (and without a `strong_count` race).
+    // Declared before `conn` so the read-only WAL watcher and pooled read-only connections close
+    // before the primary connection drops (allowing clean last-connection WAL shutdown without a
+    // `strong_count` race).
     wal_watcher: Arc<WalWatcherGuard>,
+    readers: Option<Arc<SqliteReadPool>>,
     conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
+    wal_watch_target: Option<(PathBuf, OpenFlags)>,
+    read_only: bool,
     hub: Arc<PublishHub>,
     clock: ClockFn,
     last_notified_seq: Arc<AtomicU64>,
@@ -1581,10 +1823,24 @@ pub struct SqliteBackend {
 }
 impl SqliteBackend {
     pub fn open(p: impl AsRef<Path>) -> Result<Self, String> {
-        Self::init(Some(p.as_ref()))
+        Self::init(Some(p.as_ref()), false)
+    }
+    /// Opens an existing file-backed SQLite store strictly read-only (`SQLITE_OPEN_READ_ONLY`,
+    /// `PRAGMA query_only = ON`) without creating files or running DDL/migrations. Enables the
+    /// bounded WAL reader pool automatically when the database is in WAL mode.
+    pub fn open_read_only(p: impl AsRef<Path>) -> Result<Self, String> {
+        Self::init(Some(p.as_ref()), true)
     }
     pub fn open_in_memory() -> Result<Self, String> {
-        Self::init(None)
+        Self::init(None, false)
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+    /// Returns the bounded WAL read-only pool capacity (`4..=8`) for file-backed WAL stores, or
+    /// `0` when reader pooling is disabled (`:memory:` and non-WAL stores).
+    pub fn read_pool_capacity(&self) -> usize {
+        self.readers.as_deref().map_or(0, SqliteReadPool::capacity)
     }
     pub fn with_clock(mut self, clock: ClockFn) -> Self {
         self.clock = clock;
@@ -1598,20 +1854,139 @@ impl SqliteBackend {
         *rw_write(&self.dedupe_limits) = limits;
     }
     pub fn op_dedupe_len(&self) -> Result<usize, String> {
-        self.with_conn(|c| {
+        self.with_read_conn(|c| {
             c.query_row("SELECT COUNT(*) FROM op_dedupe", [], |r| u64_col(r, 0))
                 .map(|n| n as usize)
                 .map_err(sq("op_dedupe_len"))
         })
     }
-    fn init(path: Option<&Path>) -> Result<Self, String> {
+    fn check_writable(&self, op: &'static str) -> Result<(), String> {
+        if self.read_only {
+            return Err(format!("sqlite {op}: store is read-only"));
+        }
+        Ok(())
+    }
+    fn bump_reader_schema_gen(&self) {
+        if let Some(ref pool) = self.readers {
+            pool.bump_schema_gen();
+        }
+    }
+    fn init(path: Option<&Path>, force_read_only: bool) -> Result<Self, String> {
         let clock: ClockFn = Arc::new(epoch_now_ms);
+        let kind = classify_sqlite_path(path);
+        let read_only = force_read_only || matches!(kind, SqlitePathKind::ReadOnlyUri { .. });
+        if read_only {
+            let (open_target, extra_flags, fs_path, immutable) = match kind {
+                SqlitePathKind::Memory | SqlitePathKind::MemoryUri(_) => {
+                    return Err(
+                        "sqlite open read-only: in-memory store cannot be opened read-only".into(),
+                    );
+                }
+                SqlitePathKind::File(p) => (p.clone(), OpenFlags::empty(), Some(p), false),
+                SqlitePathKind::ReadOnlyUri { uri, db_path, immutable } => {
+                    (PathBuf::from(uri), OpenFlags::SQLITE_OPEN_URI, db_path, immutable)
+                }
+                SqlitePathKind::ReadWriteUri { uri, db_path, .. } => {
+                    (PathBuf::from(uri), OpenFlags::SQLITE_OPEN_URI, db_path, false)
+                }
+            };
+            let ro_flags =
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra_flags;
+            let conn = retry_if(
+                || Connection::open_with_flags(&open_target, ro_flags),
+                is_sqlite_lock_err,
+            )
+            .map_err(sq("open read-only"))?;
+            configure_reader_conn(&conn, true)?;
+            let head = retry_if(
+                || {
+                    let has_core: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes') \
+                             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='events') \
+                             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_meta')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(sq("open read-only schema check"))?;
+                    if !has_core {
+                        return Err(
+                            "sqlite open read-only: store schema is not initialized".into(),
+                        );
+                    }
+                    query_head_seq(&conn)
+                },
+                |e| is_sqlite_busy(e),
+            )?;
+            let use_wal_pool =
+                !immutable && fs_path.is_some() && is_wal_journal_mode(&conn).unwrap_or(false);
+            let readers = use_wal_pool.then(|| {
+                Arc::new(SqliteReadPool::new(
+                    open_target.clone(),
+                    extra_flags,
+                    default_read_pool_capacity(),
+                ))
+            });
+            let wal_watch_target =
+                (!immutable && fs_path.is_some()).then_some((open_target, extra_flags));
+            return Ok(Self {
+                wal_watcher: Arc::new(WalWatcherGuard::default()),
+                readers,
+                conn: Arc::new(Mutex::new(conn)),
+                path: fs_path,
+                wal_watch_target,
+                read_only: true,
+                hub: Arc::new(PublishHub::default()),
+                clock,
+                last_notified_seq: Arc::new(AtomicU64::new(head)),
+                tables: Arc::new(RwLock::new(HashMap::new())),
+                mem_files: Arc::new(Mutex::new(HashMap::new())),
+                siblings: Arc::new(Mutex::new(HashMap::new())),
+                dedupe_limits: Arc::new(RwLock::new(OpDedupeLimits::default())),
+            });
+        }
+
         let candidate_uid = generate_store_uid()?;
         ensure_sqlite_parent_dir(path)?;
-        let mut conn =
-            path.map_or_else(Connection::open_in_memory, Connection::open).map_err(sq("open"))?;
-        conn.set_prepared_statement_cache_capacity(64);
-        let sql = sqlite_wal_init_sql(path.is_some(), SCHEMA_SQL);
+        let (mut conn, fs_path, pool_target): (
+            Connection,
+            Option<PathBuf>,
+            Option<(PathBuf, OpenFlags)>,
+        ) = match kind {
+            SqlitePathKind::Memory => {
+                (Connection::open_in_memory().map_err(sq("open"))?, None, None)
+            }
+            SqlitePathKind::MemoryUri(uri) => {
+                let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                (Connection::open_with_flags(&uri, flags).map_err(sq("open"))?, None, None)
+            }
+            SqlitePathKind::File(p) => {
+                let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                let c = Connection::open_with_flags(&p, flags).map_err(sq("open"))?;
+                (c, Some(p.clone()), Some((p, OpenFlags::empty())))
+            }
+            SqlitePathKind::ReadWriteUri { uri, db_path, create } => {
+                let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                if create {
+                    flags |= OpenFlags::SQLITE_OPEN_CREATE;
+                }
+                let c = Connection::open_with_flags(&uri, flags).map_err(sq("open"))?;
+                let target =
+                    db_path.as_ref().map(|_| (PathBuf::from(uri), OpenFlags::SQLITE_OPEN_URI));
+                (c, db_path, target)
+            }
+            SqlitePathKind::ReadOnlyUri { .. } => unreachable!("handled by read_only branch"),
+        };
+        conn.set_prepared_statement_cache_capacity(SQLITE_STMT_CACHE_CAPACITY);
+        let has_file = pool_target.is_some();
+        let sql = sqlite_wal_init_sql(has_file, SCHEMA_SQL);
         retry_if(|| conn.execute_batch(&sql), is_sqlite_lock_err).map_err(sq("schema init"))?;
         retry_if(|| migrate_edges_kind(&mut conn), is_sqlite_lock_err)
             .map_err(sq("edges.kind migration"))?;
@@ -1620,10 +1995,21 @@ impl SqliteBackend {
         retry_if(|| migrate_v4_sync_and_dedupe(&mut conn, &candidate_uid), is_sqlite_lock_err)
             .map_err(sq("v4 sync/dedupe migration"))?;
         let head = query_head_seq(&conn)?;
+        // Enable the read-only pool strictly when the file-backed database confirmed WAL mode
+        // (skipping pooling for `:memory:` and non-WAL rollback-journal stores).
+        let readers = match &pool_target {
+            Some((target, extra_flags)) if is_wal_journal_mode(&conn)? => Some(Arc::new(
+                SqliteReadPool::new(target.clone(), *extra_flags, default_read_pool_capacity()),
+            )),
+            _ => None,
+        };
         Ok(Self {
             wal_watcher: Arc::new(WalWatcherGuard::default()),
+            readers,
             conn: Arc::new(Mutex::new(conn)),
-            path: path.map(Path::to_path_buf),
+            path: fs_path,
+            wal_watch_target: pool_target,
+            read_only: false,
             hub: Arc::new(PublishHub::default()),
             clock,
             last_notified_seq: Arc::new(AtomicU64::new(head)),
@@ -1647,6 +2033,7 @@ impl SqliteBackend {
     /// Atomically deletes all `events` with `seq <= min(through_seq, head_seq)` and monotonically
     /// advances `store_meta['events_floor_seq']` in the same `BEGIN IMMEDIATE` transaction.
     pub fn prune_events_before_or_at(&self, through_seq: u64) -> Result<u64, String> {
+        self.check_writable("prune_events")?;
         retry_if(
             || {
                 let mut conn = lock_or_recover(&self.conn);
@@ -1859,26 +2246,81 @@ impl SqliteBackend {
             }
             StoreRead::TableGet { table, pk } => {
                 let spec = self.table_spec_on_conn(c, &table)?;
-                orm_table_get(c, &spec, pk).map(R::TableRow)
+                match orm_table_get(c, &spec, pk.clone()) {
+                    Err(e) if e.contains("no such column") => {
+                        match sqlite_introspect_table(c, &table)? {
+                            Some(existing) => {
+                                orm_table_get_with(c, &spec, pk, Some(&existing)).map(R::TableRow)
+                            }
+                            None => Err(e),
+                        }
+                    }
+                    other => other.map(R::TableRow),
+                }
             }
             StoreRead::TableQuery { table, query } => {
                 let spec = self.table_spec_on_conn(c, &table)?;
-                orm_table_query(c, &spec, &query).map(R::TableRows)
+                match orm_table_query(c, &spec, &query) {
+                    Err(e) if e.contains("no such column") => {
+                        match sqlite_introspect_table(c, &table)? {
+                            Some(existing) => orm_table_query_with(c, &spec, &query, Some(&existing))
+                                .map(R::TableRows),
+                            None => Err(e),
+                        }
+                    }
+                    other => other.map(R::TableRows),
+                }
             }
         }
     }
     fn tables_snapshot(&self) -> HashMap<String, TableSpec> {
         rw_read(&self.tables).clone()
     }
-    fn with_conn<T>(
+    fn with_read_conn<T>(
         &self,
         mut f: impl FnMut(&Connection) -> Result<T, String>,
     ) -> Result<T, String> {
+        retry_sqlite_busy(|| match &self.readers {
+            Some(pool) => {
+                let reader = pool.acquire()?;
+                f(&reader)
+            }
+            None => f(&lock_or_recover(&self.conn)),
+        })
+    }
+    fn with_read_tx<T>(
+        &self,
+        op: &'static str,
+        mut f: impl FnMut(&Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        retry_sqlite_busy(|| match &self.readers {
+            Some(pool) => {
+                let mut reader = pool.acquire()?;
+                let tx = reader
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(sq(op))?;
+                f(&tx)
+            }
+            None => {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(sq(op))?;
+                f(&tx)
+            }
+        })
+    }
+    fn with_write_conn<T>(
+        &self,
+        op: &'static str,
+        mut f: impl FnMut(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.check_writable(op)?;
         retry_sqlite_busy(|| f(&lock_or_recover(&self.conn)))
     }
     fn sub_inner(&self, hs: &[Handle], all: bool) -> StoreSubscription {
         let sub = self.hub.subscribe(hs, all);
-        if let Some(p) = self.path.clone() {
+        if let Some((p, extra_flags)) = self.wal_watch_target.clone() {
             let (h, s, st) = (
                 self.hub.clone(),
                 self.last_notified_seq.clone(),
@@ -1886,7 +2328,8 @@ impl SqliteBackend {
             );
             let watcher = &self.wal_watcher;
             watcher.once.call_once(|| {
-                *lock_or_recover(&watcher.join) = spawn_wal_wakeup(p, h, s, st);
+                *lock_or_recover(&watcher.join) =
+                    spawn_wal_wakeup_with_flags(p, extra_flags, h, s, st);
             });
         }
         sub
@@ -2337,6 +2780,7 @@ impl StoreBackend for SqliteBackend {
         self.ensure_table_spec(&TableSpec::from(schema))
     }
     fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.check_writable("ensure_table")?;
         spec.validate()?;
         if rw_read(&self.tables).get(&spec.name) == Some(spec) {
             return Ok(());
@@ -2346,6 +2790,7 @@ impl StoreBackend for SqliteBackend {
                 let mut conn = lock_or_recover(&self.conn);
                 sqlite_ensure_table_tx(&mut conn, spec)?;
                 rw_write(&self.tables).insert(spec.name.clone(), spec.clone());
+                self.bump_reader_schema_gen();
                 Ok::<_, String>(())
             },
             |e| is_sqlite_busy(e),
@@ -2362,6 +2807,7 @@ impl StoreBackend for SqliteBackend {
         ops: &[CommitOp],
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
+        self.check_writable("commit").map_err(CommitError::Backend)?;
         let dedupe_key = match meta.client_op_id.as_deref() {
             Some(raw_id) => {
                 let caller_clean =
@@ -2447,7 +2893,7 @@ impl StoreBackend for SqliteBackend {
         let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
         let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
         let row = self
-            .with_conn(|c| load_op_dedupe_row(c, caller, &op_id))
+            .with_read_conn(|c| load_op_dedupe_row(c, caller, &op_id))
             .map_err(CommitError::Backend)?;
         row.map(|r| eval_existing_commit_dedupe(r, &op_id, &req_hash)).transpose()
     }
@@ -2458,6 +2904,7 @@ impl StoreBackend for SqliteBackend {
         boot_id: &str,
         request_hash: &str,
     ) -> Result<OpReserveResult, CommitError> {
+        self.check_writable("reserve_op").map_err(CommitError::Backend)?;
         let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
         let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
         let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
@@ -2521,6 +2968,7 @@ impl StoreBackend for SqliteBackend {
         boot_id: &str,
         completion: OpCompletion,
     ) -> Result<OpStatusRecord, CommitError> {
+        self.check_writable("complete_op").map_err(CommitError::Backend)?;
         let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
         let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
         let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
@@ -2597,6 +3045,7 @@ impl StoreBackend for SqliteBackend {
         client_op_id: &str,
         boot_id: &str,
     ) -> Result<Option<OpStatusRecord>, CommitError> {
+        self.check_writable("fail_op_unknown").map_err(CommitError::Backend)?;
         let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
         let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
         let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
@@ -2640,7 +3089,7 @@ impl StoreBackend for SqliteBackend {
         if !current_boot_id.is_empty() {
             validate_boot_id(current_boot_id)?;
         }
-        self.with_conn(|c| {
+        self.with_read_conn(|c| {
             Ok(load_op_dedupe_row(c, caller, &op_id)?
                 .map(|row| row.into_status_record(&op_id, current_boot_id)))
         })
@@ -2652,30 +3101,23 @@ impl StoreBackend for SqliteBackend {
         match req {
             StoreRead::Snapshot { reads } => {
                 validate_snapshot_reads(&reads)?;
-                retry_if(
-                    || {
-                        let mut conn = lock_or_recover(&self.conn);
-                        let tx = conn
-                            .transaction_with_behavior(TransactionBehavior::Deferred)
-                            .map_err(sq("snapshot read tx"))?;
-                        // First SELECT pins the repeatable-read WAL snapshot for all reads below.
-                        let meta = read_sync_meta_conn(&tx)?;
-                        let mut results = Vec::with_capacity(reads.len());
-                        for sub in &reads {
-                            results.push(self.read_single_conn(&tx, sub.clone())?);
-                        }
-                        Ok::<_, String>(StoreReadResult::Snapshot(StoreSnapshot {
-                            store_uid: meta.store_uid,
-                            schema_version: meta.schema_version,
-                            seq: meta.head_seq,
-                            events_floor_seq: meta.events_floor_seq,
-                            results,
-                        }))
-                    },
-                    |e: &String| is_sqlite_busy(e),
-                )
+                self.with_read_tx("snapshot read tx", |tx| {
+                    // First SELECT pins the repeatable-read WAL snapshot for all reads below.
+                    let meta = read_sync_meta_conn(tx)?;
+                    let mut results = Vec::with_capacity(reads.len());
+                    for sub in &reads {
+                        results.push(self.read_single_conn(tx, sub.clone())?);
+                    }
+                    Ok(StoreReadResult::Snapshot(StoreSnapshot {
+                        store_uid: meta.store_uid,
+                        schema_version: meta.schema_version,
+                        seq: meta.head_seq,
+                        events_floor_seq: meta.events_floor_seq,
+                        results,
+                    }))
+                })
             }
-            single => self.with_conn(|c| self.read_single_conn(c, single.clone())),
+            single => self.with_read_conn(|c| self.read_single_conn(c, single.clone())),
         }
     }
     fn active_nodes_page(
@@ -2684,7 +3126,7 @@ impl StoreBackend for SqliteBackend {
         limit: usize,
     ) -> Result<Vec<Node>, String> {
         let cap = limit.clamp(1, 5000) as i64;
-        self.with_conn(|c| match after_id {
+        self.with_read_conn(|c| match after_id {
             Some(cursor) => query_rows(
                 c,
                 "SELECT id,tags,owner,body,version,updated_at,deleted FROM nodes WHERE deleted=0 AND id>?1 ORDER BY id ASC LIMIT ?2",
@@ -2702,28 +3144,10 @@ impl StoreBackend for SqliteBackend {
         })
     }
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
-        retry_if(
-            || {
-                let mut conn = lock_or_recover(&self.conn);
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Deferred)
-                    .map_err(sq("tagged_page tx"))?;
-                sqlite_query_tagged_page(&tx, req)
-            },
-            |e: &String| is_sqlite_busy(e),
-        )
+        self.with_read_tx("tagged_page tx", |tx| sqlite_query_tagged_page(tx, req))
     }
     fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
-        retry_if(
-            || {
-                let mut conn = lock_or_recover(&self.conn);
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Deferred)
-                    .map_err(sq("incoming_tree tx"))?;
-                sqlite_query_incoming_tree(&tx, req)
-            },
-            |e: &String| is_sqlite_busy(e),
-        )
+        self.with_read_tx("incoming_tree tx", |tx| sqlite_query_incoming_tree(tx, req))
     }
     fn try_read_table_spec(
         &self,
@@ -2738,7 +3162,7 @@ impl StoreBackend for SqliteBackend {
         if *req_table != spec.name {
             return Err(format!("table mismatch: expected '{}', got '{req_table}'", spec.name));
         }
-        self.with_conn(|c| {
+        self.with_read_conn(|c| {
             let Some(existing) = sqlite_introspect_table(c, &spec.name)? else {
                 return Ok(None);
             };
@@ -2774,21 +3198,11 @@ impl StoreBackend for SqliteBackend {
         (self.clock)()
     }
     fn after_cursor(&self) -> Result<u64, String> {
-        self.with_conn(|c| {
-            let raw: Option<String> = c
-                .query_row(
-                    "SELECT value FROM store_meta WHERE key = 'after_cursor'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sq("after_cursor"))?;
-            Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
-        })
+        self.with_read_conn(read_after_cursor_conn)
     }
     fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
         let clamped = seq.min(i64::MAX as u64) as i64;
-        self.with_conn(|c| {
+        self.with_write_conn("advance_after_cursor", |c| {
             c.execute(
                 "INSERT INTO store_meta (key, value) VALUES ('after_cursor', CAST(?1 AS TEXT)) \
                  ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(store_meta.value AS INTEGER), ?1) AS TEXT)",
@@ -2820,6 +3234,9 @@ impl StoreBackend for SqliteBackend {
         crate::scratch::simulate_scratch_on_backend(None, known_tables, req)
     }
     fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        if matches!(action, StoreFileAction::Write { .. } | StoreFileAction::Delete) {
+            self.check_writable("file_action")?;
+        }
         let rel = crate::backend::validate_store_relative_path(path)?;
         if let StoreFileAction::Write { ref data, .. } = action {
             if data.len() > crate::backend::MAX_STORE_FILE_ACTION_BYTES {
@@ -2886,24 +3303,39 @@ impl StoreBackend for SqliteBackend {
                     }
                 }
                 let existed = target.exists();
-                let mut sib = SqliteBackend::open(&target)?;
-                if base_dir.exists() {
-                    verify_parent_within_base(base_dir, base_dir)?;
-                }
-                if !existed {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &target,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
+                if self.read_only {
+                    if !existed {
+                        return Ok(None);
                     }
+                    let mut sib = SqliteBackend::open_read_only(&target)?;
+                    if base_dir.exists() {
+                        verify_parent_within_base(base_dir, base_dir)?;
+                    }
+                    sib.clock = Arc::clone(&self.clock);
+                    Arc::new(sib)
+                } else {
+                    let mut sib = SqliteBackend::open(&target)?;
+                    if base_dir.exists() {
+                        verify_parent_within_base(base_dir, base_dir)?;
+                    }
+                    if !existed {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &target,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                        }
+                    }
+                    sib.clock = Arc::clone(&self.clock);
+                    Arc::new(sib)
                 }
-                sib.clock = Arc::clone(&self.clock);
-                Arc::new(sib)
             }
             None => {
+                if self.read_only {
+                    return Ok(None);
+                }
                 let mut sib = SqliteBackend::open_in_memory()?;
                 sib.clock = Arc::clone(&self.clock);
                 Arc::new(sib)
@@ -2923,6 +3355,7 @@ impl StoreBackend for SqliteBackend {
         Ok(Some(Arc::clone(entry) as Arc<dyn StoreBackend>))
     }
     fn drop_table(&self, table: &str) -> Result<bool, String> {
+        self.check_writable("drop_table")?;
         let clean = crate::backend::validate_droppable_table(table)?;
         let existed = retry_if(
             || {
@@ -2938,6 +3371,9 @@ impl StoreBackend for SqliteBackend {
                 }
                 tx.commit().map_err(sq("drop_table commit"))?;
                 rw_write(&self.tables).remove(&clean);
+                if had {
+                    self.bump_reader_schema_gen();
+                }
                 Ok::<_, String>(had)
             },
             |e| is_sqlite_busy(e),
@@ -3571,8 +4007,9 @@ impl SqliteBackend {
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport, String> {
         let v = validate_compact_options(opts)?;
         if v.dry_run {
-            return self.with_conn(|c| compact_dry_run_conn(c, self.path.as_deref(), &v));
+            return self.with_read_conn(|c| compact_dry_run_conn(c, self.path.as_deref(), &v));
         }
+        self.check_writable("compact")?;
         let (db_bytes_before, wal_bytes_before) = file_sizes(self.path.as_deref());
         let mut report = retry_sqlite_busy(|| {
             let mut conn = lock_or_recover(&self.conn);
@@ -3583,15 +4020,17 @@ impl SqliteBackend {
             for tbl in &report.tables_dropped {
                 guard.remove(tbl);
             }
+            self.bump_reader_schema_gen();
         }
         report.db_bytes_before = db_bytes_before;
         report.wal_bytes_before = wal_bytes_before;
         if v.vacuum {
+            let _drained = self.readers.as_deref().map(SqliteReadPool::drain_for_maintenance);
             let mut wal_checkpoint_busy = false;
             retry_sqlite_busy(|| {
                 let conn = lock_or_recover(&self.conn);
                 conn.execute_batch("VACUUM;").map_err(sq("vacuum"))?;
-                if self.path.is_some() {
+                if self.readers.is_some() || self.path.is_some() {
                     let busy: i64 = conn
                         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
                         .map_err(sq("wal_checkpoint"))?;
@@ -3599,6 +4038,7 @@ impl SqliteBackend {
                 }
                 Ok(())
             })?;
+            self.bump_reader_schema_gen();
             report.vacuumed = true;
             report.wal_checkpoint_busy = wal_checkpoint_busy;
         }
@@ -3610,7 +4050,7 @@ impl SqliteBackend {
 }
 
 /// Compacts a file-backed SQLite store using [`CompactOptions`]. In `dry_run` mode, opens with
-/// `PRAGMA query_only = ON` and performs zero writes.
+/// `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and performs zero writes.
 pub fn compact_sqlite_store(
     p: impl AsRef<Path>,
     opts: &CompactOptions,
@@ -3621,10 +4061,10 @@ pub fn compact_sqlite_store(
         if !path.exists() {
             return Err(format!("sqlite compact: store '{}' does not exist", path.display()));
         }
+        let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         return retry_sqlite_busy(|| {
-            let conn = Connection::open(path).map_err(sq("open dry-run"))?;
-            conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")
-                .map_err(sq("query_only"))?;
+            let conn = Connection::open_with_flags(path, ro_flags).map_err(sq("open dry-run"))?;
+            configure_reader_conn(&conn, true)?;
             compact_dry_run_conn(&conn, Some(path), &v)
         });
     }
@@ -3656,13 +4096,13 @@ impl crate::StoreOpener for DefaultStoreOpener {
     }
 }
 
-pub(crate) fn spawn_wal_wakeup(
-    path: std::path::PathBuf,
+fn spawn_wal_wakeup_with_flags(
+    path: PathBuf,
+    extra_flags: OpenFlags,
     hub: Arc<PublishHub>,
     last_seq: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    use rusqlite::{Connection, OpenFlags};
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let dv = |c: &Connection| -> rusqlite::Result<i64> {
         c.execute_batch("BEGIN DEFERRED; SELECT 1 FROM sqlite_schema LIMIT 1;")?;
@@ -3670,7 +4110,7 @@ pub(crate) fn spawn_wal_wakeup(
         let _ = c.execute_batch("COMMIT;");
         v
     };
-    let fl = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let fl = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra_flags;
     match std::thread::Builder::new()
         .name("store-wal-wakeup".into())
         .spawn(move || {
@@ -3679,13 +4119,14 @@ pub(crate) fn spawn_wal_wakeup(
                 return;
             };
             let _ = (
-                c.busy_timeout(std::time::Duration::from_millis(5000)),
+                c.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)),
                 c.pragma_update(None, "query_only", "ON"),
+                c.pragma_update(None, "temp_store", "MEMORY"),
             );
             let mut last = dv(&c).unwrap_or(0);
             let _ = tx.send(());
             while !stop.load(Ordering::Acquire) {
-                std::thread::park_timeout(std::time::Duration::from_millis(25));
+                std::thread::park_timeout(Duration::from_millis(25));
                 if stop.load(Ordering::Acquire) || !hub.has_subscribers() {
                     continue;
                 }
@@ -3857,6 +4298,259 @@ mod tests {
                 )
                 .unwrap();
             assert!(!exists, "legacy schema object '{dropped}' must be dropped");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_fds_under(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter(|target| {
+                let s = target.to_string_lossy();
+                let clean = s.strip_suffix(" (deleted)").unwrap_or(&s);
+                Path::new(clean).starts_with(dir)
+            })
+            .collect()
+    }
+
+    #[test] // allow_core_test
+    fn wal_read_pool_pragmas_parallel_checkout_fallbacks_and_fd_cleanup() {
+        use crate::sqlite_util::{
+            SQLITE_BUSY_TIMEOUT_MS, SQLITE_CACHE_SIZE_KIB, SQLITE_MMAP_SIZE_BYTES,
+            SQLITE_READ_POOL_MAX_SIZE, SQLITE_READ_POOL_MIN_SIZE,
+        };
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pooled.db");
+        let backend = Arc::new(SqliteBackend::open(&db).unwrap());
+        let cap = backend.read_pool_capacity();
+        assert!(
+            (SQLITE_READ_POOL_MIN_SIZE..=SQLITE_READ_POOL_MAX_SIZE).contains(&cap),
+            "unexpected pool capacity {cap}"
+        );
+        // Lazy pool opens zero readers until first read.
+        assert_eq!(backend.readers.as_ref().unwrap().open_count(), 0);
+
+        // Verify tuned writer PRAGMAs.
+        {
+            let w = backend.conn.lock().unwrap();
+            let jmode: String = w.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            let sync: i64 = w.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+            let cache: i64 = w.query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let mmap: i64 = w.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
+            let temp: i64 = w.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            let busy: i64 = w.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+            assert_eq!(jmode.to_ascii_lowercase(), "wal");
+            assert_eq!(sync, 1, "writer synchronous must be NORMAL (1)");
+            assert_eq!(cache, SQLITE_CACHE_SIZE_KIB);
+            assert_eq!(mmap, SQLITE_MMAP_SIZE_BYTES as i64);
+            assert_eq!(temp, 2, "writer temp_store must be MEMORY (2)");
+            assert_eq!(busy, SQLITE_BUSY_TIMEOUT_MS as i64);
+        }
+
+        // Verify tuned read-only PRAGMAs and hard SQLITE_OPEN_READ_ONLY enforcement on reader.
+        backend
+            .with_read_conn(|r| {
+                let cache: i64 = r.query_row("PRAGMA cache_size", [], |row| row.get(0)).unwrap();
+                let mmap: i64 = r.query_row("PRAGMA mmap_size", [], |row| row.get(0)).unwrap();
+                let temp: i64 = r.query_row("PRAGMA temp_store", [], |row| row.get(0)).unwrap();
+                let busy: i64 = r.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).unwrap();
+                let qonly: i64 = r.query_row("PRAGMA query_only", [], |row| row.get(0)).unwrap();
+                assert_eq!(cache, SQLITE_CACHE_SIZE_KIB);
+                assert_eq!(mmap, SQLITE_MMAP_SIZE_BYTES as i64);
+                assert_eq!(temp, 2, "reader temp_store must be MEMORY (2)");
+                assert_eq!(busy, SQLITE_BUSY_TIMEOUT_MS as i64);
+                assert_eq!(qonly, 1, "reader query_only must be ON");
+                let err = r
+                    .execute("INSERT INTO store_meta (key, value) VALUES ('ro_probe', '1')", [])
+                    .unwrap_err();
+                assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ReadOnly));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(backend.readers.as_ref().unwrap().open_count(), 1);
+
+        // Prove `cap` readers execute simultaneously even while the writer mutex is held, and
+        // total open reader connections never exceed `cap` under `12` concurrent reader threads.
+        let barrier = Arc::new(Barrier::new(cap + 1));
+        let mut handles = Vec::new();
+        for _ in 0..cap {
+            let b = Arc::clone(&backend);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.with_read_conn(|c| {
+                    let seq = query_head_seq(c)?;
+                    bar.wait();
+                    bar.wait();
+                    Ok(seq)
+                })
+                .unwrap()
+            }));
+        }
+        {
+            let _writer_guard = backend.conn.lock().unwrap();
+            barrier.wait();
+            assert_eq!(backend.readers.as_ref().unwrap().open_count(), cap);
+            barrier.wait();
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 0);
+        }
+
+        let oversub: Vec<_> = (0..12)
+            .map(|_| {
+                let b = Arc::clone(&backend);
+                std::thread::spawn(move || {
+                    for _ in 0..16 {
+                        let _ = b.read(StoreRead::HeadSeq).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in oversub {
+            h.join().unwrap();
+        }
+        assert!(backend.readers.as_ref().unwrap().open_count() <= cap);
+
+        // Attach a sibling store + WAL subscription, run VACUUM+TRUNCATE compaction (must drain
+        // readers cleanly without checkpoint busy), then drop everything and verify 0 open FDs.
+        let sib = backend.open_sibling("aux.db").unwrap().unwrap();
+        sib.commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("aux-1".into()),
+                tags: vec!["note".into()],
+                owner: "human:owner".into(),
+                body: json!({"v": 1}),
+            }],
+        )
+        .unwrap();
+        assert!(matches!(
+            sib.read(StoreRead::Node { id: "aux-1".into() }).unwrap(),
+            StoreReadResult::Node(Some(_))
+        ));
+        assert!(matches!(
+            backend.read(StoreRead::Node { id: "aux-1".into() }).unwrap(),
+            StoreReadResult::Node(None)
+        ));
+
+        let report = backend
+            .compact(&CompactOptions { dry_run: false, vacuum: true, ..Default::default() })
+            .unwrap();
+        assert!(report.vacuumed && !report.wal_checkpoint_busy);
+        assert_eq!(backend.readers.as_ref().unwrap().open_count(), 0);
+        // Reads after maintenance lazily reopen and see consistent state.
+        assert!(matches!(backend.read(StoreRead::HeadSeq).unwrap(), StoreReadResult::HeadSeq(0)));
+        assert_eq!(backend.readers.as_ref().unwrap().open_count(), 1);
+
+        let sub = backend.subscribe_all();
+        drop(sub);
+        drop(sib);
+        drop(backend);
+        #[cfg(target_os = "linux")]
+        {
+            let leaked = open_fds_under(dir.path());
+            assert!(leaked.is_empty(), "leaked FDs after SqliteBackend drop: {leaked:?}");
+        }
+
+        // Fallback cases: `:memory:`, in-memory URIs, non-WAL DELETE journal DB, and immutable URI.
+        let mem1 = SqliteBackend::open_in_memory().unwrap();
+        assert_eq!(mem1.read_pool_capacity(), 0);
+        let mem2 = SqliteBackend::open(Path::new(":memory:")).unwrap();
+        assert_eq!(mem2.read_pool_capacity(), 0);
+        assert!(mem2.path().is_none());
+        let mem_uri = SqliteBackend::open(Path::new("file:s1a_mem?mode=memory")).unwrap();
+        assert_eq!(mem_uri.read_pool_capacity(), 0);
+        assert!(mem_uri.path().is_none());
+        for m in [&mem1, &mem2, &mem_uri] {
+            let m_cache: i64 =
+                m.conn.lock().unwrap().query_row("PRAGMA cache_size", [], |r| r.get(0)).unwrap();
+            let m_mmap: i64 = m
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+                .optional()
+                .unwrap()
+                .unwrap_or(0);
+            assert_eq!(m_cache, SQLITE_CACHE_SIZE_KIB);
+            assert_eq!(m_mmap, 0, "in-memory DB must skip mmap_size");
+            m.commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("m1".into()),
+                    tags: vec!["t".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"ok": true}),
+                }],
+            )
+            .unwrap();
+            assert!(matches!(
+                m.read(StoreRead::Node { id: "m1".into() }).unwrap(),
+                StoreReadResult::Node(Some(_))
+            ));
+        }
+
+        // Convert an initialized store to DELETE rollback journal and open read-only (`mode=ro`
+        // and `open_read_only`): pooling is skipped cleanly while reads succeed and writes fail.
+        let rollback_db = dir.path().join("rollback.db");
+        {
+            let b = SqliteBackend::open(&rollback_db).unwrap();
+            b.commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("rb-1".into()),
+                    tags: vec!["doc".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"mode": "delete"}),
+                }],
+            )
+            .unwrap();
+        }
+        {
+            let c = Connection::open(&rollback_db).unwrap();
+            let jm: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).unwrap();
+            assert_eq!(jm.to_ascii_lowercase(), "delete");
+        }
+        let ro_delete = SqliteBackend::open_read_only(&rollback_db).unwrap();
+        assert!(ro_delete.is_read_only());
+        assert_eq!(ro_delete.read_pool_capacity(), 0);
+        assert!(matches!(
+            ro_delete.read(StoreRead::Node { id: "rb-1".into() }).unwrap(),
+            StoreReadResult::Node(Some(_))
+        ));
+        assert!(ro_delete
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("rb-2".into()),
+                    tags: vec![],
+                    owner: "human:owner".into(),
+                    body: json!({}),
+                }],
+            )
+            .is_err());
+
+        let imm_uri = format!("file:{}?immutable=1", rollback_db.display());
+        let ro_imm = SqliteBackend::open(Path::new(&imm_uri)).unwrap();
+        assert!(ro_imm.is_read_only());
+        assert_eq!(ro_imm.read_pool_capacity(), 0);
+        assert!(matches!(
+            ro_imm.read(StoreRead::Node { id: "rb-1".into() }).unwrap(),
+            StoreReadResult::Node(Some(_))
+        ));
+
+        drop(ro_imm);
+        drop(ro_delete);
+        #[cfg(target_os = "linux")]
+        {
+            let leaked = open_fds_under(dir.path());
+            assert!(leaked.is_empty(), "leaked FDs after read-only drop: {leaked:?}");
         }
     }
 }

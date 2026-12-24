@@ -3612,3 +3612,701 @@ fn quorum_two() {
     assert!(!out.contains("q2-loop-ok"), "loop approval falsely flagged:\n{out}");
     assert!(!out.contains("q2-exp-ok"), "explicit required_approvals: 1 falsely flagged:\n{out}");
 }
+
+fn stage_minimal_doctor_ws(
+    tmp_root: &std::path::Path,
+    doctor_sh: &std::path::Path,
+    extra_plugins: &[&str],
+) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let src_vdir = doctor_sh.parent().unwrap();
+    let vdir = tmp_root.join("verifiers");
+    let bin = tmp_root.join("bin");
+    let ws = tmp_root.join("ws");
+    std::fs::create_dir_all(&vdir).unwrap();
+    for helper in ["doctor.sh", "_js_minify.py", "_path_guards.py"] {
+        std::fs::copy(src_vdir.join(helper), vdir.join(helper)).unwrap();
+    }
+    for stub in ["README.md", "compile.sh", "test.sh", "mutants.sh"] {
+        write_doctor_fixture_file(&vdir, stub, "# stub\n");
+    }
+    write_doctor_fixture_exec(&bin, "cargo", "#!/usr/bin/env bash\nexit 0\n");
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    write_doctor_fixture_file(
+        &ws,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"plugins/*\"]\n\n\
+         [workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\n\n\
+         [workspace.lints.clippy]\ntodo = \"deny\"\n\n\
+         [workspace.dependencies]\nimpromptu_core = { path = \"core\" }\nserde = \"1.0\"\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "core/Cargo.toml",
+        "[package]\nname = \"impromptu_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lints]\nworkspace = true\n",
+    );
+    write_doctor_fixture_file(&ws, "core/src/lib.rs", "pub fn ok() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "core/src/plugin/protocol.rs",
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "core/README.md",
+        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "imp/Cargo.toml",
+        "[package]\nname = \"impromptu\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lints]\nworkspace = true\n",
+    );
+    write_doctor_fixture_file(&ws, "imp/src/lib.rs", "pub fn run() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "imp/README.md",
+        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/store/Cargo.toml",
+        "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\ndefault = []\n\n[lints]\nworkspace = true\n\n\
+         [dependencies]\nserde = { workspace = true }\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/store/tests/smoke_test.rs",
+        "#[test]\nfn store_smoke_ok() {}\n",
+    );
+    write_doctor_fixture_file(&ws, "plugins/store/README.md", "# store\n");
+
+    let mut all_plugins = vec!["store"];
+    for &p in extra_plugins {
+        all_plugins.push(p);
+        write_doctor_fixture_file(
+            &ws,
+            &format!("plugins/{p}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"impromptu_{p}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lints]\nworkspace = true\n"
+            ),
+        );
+        write_doctor_fixture_file(
+            &ws,
+            &format!("plugins/{p}/src/lib.rs"),
+            &format!("pub fn {p}_lib() {{}}\n"),
+        );
+        write_doctor_fixture_file(
+            &ws,
+            &format!("plugins/{p}/tests/{p}_test.rs"),
+            &format!("#[test]\nfn {p}_smoke_ok() {{}}\n"),
+        );
+        write_doctor_fixture_file(&ws, &format!("plugins/{p}/README.md"), &format!("# {p}\n"));
+    }
+    all_plugins.sort_unstable();
+    let catalog: String = all_plugins
+        .iter()
+        .map(|p| format!("-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"))
+        .collect();
+    let arch_rows: String = all_plugins
+        .iter()
+        .map(|p| format!("-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"))
+        .collect();
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/README.md",
+        &format!(
+            "# plugins\n\nContext Event Func Source emit Plugin core::child\n\
+             Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker \
+             Skills Console Telemetry Tracing Tape\n\n\
+             ## 4. Current Plugin Catalog\n\n{catalog}"
+        ),
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ARCHITECTURE.md",
+        &format!(
+            "# Architecture\n\n### Crate Inventory & Direct Workspace Dependencies\n\n\
+             -   `core/` (`impromptu_core`): Kernel.\n\
+             -   `imp/` (`impromptu`): CLI.\n{arch_rows}"
+        ),
+    );
+    write_doctor_fixture_file(&ws, "README.md", "# Fixture\nSee `specs/README.md`.\n");
+    write_doctor_fixture_file(
+        &ws,
+        "AGENTS.md",
+        "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
+         `core/` `imp/` `plugins/store/` `verifiers/`\n\
+         IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
+         plugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/SKILL.md",
+        "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
+         Context Event Func Source emit Plugin Node Edge StoreEvent\n\
+         `core/` `imp/` `plugins/store/` `verifiers/`\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "# UI Architecture\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "specs/sample.md",
+        "---\ntitle: Sample\nstatus: draft\nsummary: Minimal fixture spec.\nupdated: 2026-12-24\n---\n\n# Sample\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "specs/README.md",
+        "# Specs\n\n## Index\n\n### `draft`\n\n| Spec | Summary | Updated |\n|---|---|---|\n\
+         | [`sample.md`](sample.md) | Minimal fixture spec. | 2026-12-24 |\n\n\
+         ### `review`\n\n*None.*\n\n### `active`\n\n*None.*\n\n### `landed`\n\n*None.*\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/tests/common.rs",
+        "// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n",
+    );
+    write_doctor_fixture_file(&ws, "verifiers/README.md", "# Verifiers\n");
+    (vdir.join("doctor.sh"), ws, path_env)
+}
+
+#[test]
+fn doctor_unbounded_image_decode_guard_rejects_unsafe_decoders() {
+    let Some(py_bin) = resolve_doctor_python_bin("#15a") else {
+        return;
+    };
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #15a self-test");
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged_doctor, ws, path_env) = stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo"]);
+
+    // Clean baseline: format-narrowed JPEG arm, if-guard, JpegDecoder, bounded image_webp,
+    // PngDecoder::with_limits, unrelated no_limits, comments/literals, cfg(test), tests, symlinks.
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/clean_img.rs",
+        r#"
+use image::codecs::gif::GifDecoder;
+use image::codecs::jpeg::JpegDecoder;
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::metadata::Orientation;
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+
+pub fn safe_open(format: ImageFormat, cursor: C, lim: Limits, pre: Orientation) -> Orientation {
+    let mut decoder: Box<dyn ImageDecoder> = match format {
+        ImageFormat::Png => Box::new(PngDecoder::with_limits(cursor, lim).unwrap()),
+        ImageFormat::Jpeg => Box::new(JpegDecoder::new(cursor).unwrap()),
+        ImageFormat::Gif => Box::new(GifDecoder::new(cursor).unwrap()),
+        ImageFormat::WebP => Box::new(WebPDecoder::new(cursor).unwrap()),
+        _ => return Orientation::NoTransforms,
+    };
+    let o1 = match format {
+        ImageFormat::Jpeg => decoder.orientation().unwrap_or(Orientation::NoTransforms),
+        ImageFormat::WebP => pre,
+        _ => Orientation::NoTransforms,
+    };
+    if format == ImageFormat::Jpeg {
+        let _ = decoder.exif_metadata();
+    }
+    if matches!(format, ImageFormat::Jpeg) && true {
+        let _ = decoder.icc_profile();
+    }
+    let mut jpg = JpegDecoder::new(cursor).unwrap();
+    let _ = jpg.orientation();
+    let mut r_jpg = ImageReader::with_format(cursor, ImageFormat::Jpeg).into_decoder().unwrap();
+    let _ = r_jpg.orientation();
+    // PngDecoder::new(cursor); Limits::no_limits(); WebPDecoder::new(cursor).unwrap().orientation();
+    let _lit = "WebPDecoder::new(c).unwrap().exif_metadata()";
+    o1
+}
+
+#[cfg(test)]
+mod tests {
+    fn t(c: C) {
+        let _ = PngDecoder::new(c);
+        let _ = Limits::no_limits();
+        let mut d = WebPDecoder::new(c).unwrap();
+        let _ = d.orientation();
+    }
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/clean_raw_webp.rs",
+        r#"
+use image_webp::WebPDecoder;
+pub fn bounded(c: C) {
+    let mut dec = WebPDecoder::new(c).unwrap();
+    dec.set_memory_limit(8 * 1024 * 1024);
+    let _ = dec.exif_metadata();
+    let _ = dec.icc_profile();
+    let _ = dec.xmp_metadata();
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/clean_unrelated.rs",
+        "pub fn q(b: Quota) { let _ = b.no_limits(); }\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/tests/img_test.rs",
+        "#[test]\nfn img_ok() { let _ = PngDecoder::new(c); }\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "acme/plugins/media/src/media_test.rs",
+        "fn t(c: C) { let _ = PngDecoder::new(c); }\n",
+    );
+    #[cfg(unix)]
+    {
+        let ext = tmp.path().join("ext");
+        write_doctor_fixture_file(&ext, "bad.rs", "pub fn f(c: C) { let _ = PngDecoder::new(c); }\n");
+        std::os::unix::fs::symlink(ext.join("bad.rs"), ws.join("acme/plugins/media/src/sym.rs"))
+            .unwrap();
+    }
+
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, true);
+    assert!(ok, "clean #15a full-mode baseline must pass:\n{out}");
+
+    let bad_rs: &[(&str, &str)] = &[
+        (
+            "plugins/demo/src/b_png_new.rs",
+            "use image::codecs::png::PngDecoder;\npub fn f(c: C) { let _ = PngDecoder::new(c); }\n",
+        ),
+        (
+            "plugins/demo/src/b_limits_no.rs",
+            "use image::Limits;\npub fn f() { let _ = Limits::no_limits(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_reader_no_limits.rs",
+            "use image::ImageReader;\npub fn f(c: C) { let mut r = ImageReader::new(c); r.no_limits(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_mem_max.rs",
+            "use image_webp::WebPDecoder;\npub fn f(c: C) { let mut d = WebPDecoder::new(c).unwrap(); d.set_memory_limit(usize::MAX); let _ = d.exif_metadata(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_mem_cond.rs",
+            "use image_webp::WebPDecoder;\npub fn f(c: C, flag: bool) { let mut d = WebPDecoder::new(c).unwrap(); if flag { d.set_memory_limit(1024); } let _ = d.xmp_metadata(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_direct_webp.rs",
+            "use image::codecs::webp::WebPDecoder;\npub fn f(c: C) { let mut d = WebPDecoder::new(c).unwrap(); let _ = d.icc_profile(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_chained_webp.rs",
+            "use image::codecs::webp::WebPDecoder;\npub fn f(c: C) { let _ = WebPDecoder::new(c).unwrap().orientation(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_ufcs_webp.rs",
+            "use image::codecs::webp::WebPDecoder;\npub fn f(d: &mut WebPDecoder<C>) { let _ = WebPDecoder::exif_metadata(d); }\n",
+        ),
+        (
+            "plugins/demo/src/b_param_webp.rs",
+            "use image::codecs::webp::WebPDecoder;\npub fn f(d: &mut WebPDecoder<C>) { let _ = d.orientation(); }\n",
+        ),
+        (
+            "plugins/demo/src/b_match_or_webp.rs",
+            "use image::codecs::{jpeg::JpegDecoder, webp::WebPDecoder};\nuse image::{ImageDecoder, ImageFormat};\n\
+             pub fn f(format: ImageFormat, c: C) {\n\
+                 let mut decoder: Box<dyn ImageDecoder> = match format {\n\
+                     ImageFormat::Jpeg => Box::new(JpegDecoder::new(c).unwrap()),\n\
+                     ImageFormat::WebP => Box::new(WebPDecoder::new(c).unwrap()),\n\
+                     _ => return,\n\
+                 };\n\
+                 let _ = match format {\n\
+                     ImageFormat::Jpeg | ImageFormat::WebP => decoder.orientation(),\n\
+                     _ => return,\n\
+                 };\n\
+             }\n",
+        ),
+        (
+            "plugins/demo/src/b_match_wildcard.rs",
+            "use image::codecs::{jpeg::JpegDecoder, webp::WebPDecoder};\nuse image::{ImageDecoder, ImageFormat};\n\
+             pub fn f(format: ImageFormat, c: C) {\n\
+                 let mut decoder: Box<dyn ImageDecoder> = match format {\n\
+                     ImageFormat::Jpeg => Box::new(JpegDecoder::new(c).unwrap()),\n\
+                     ImageFormat::WebP => Box::new(WebPDecoder::new(c).unwrap()),\n\
+                     _ => return,\n\
+                 };\n\
+                 let _ = match format {\n\
+                     ImageFormat::Jpeg => return,\n\
+                     _ => decoder.orientation(),\n\
+                 };\n\
+             }\n",
+        ),
+        (
+            "plugins/demo/src/b_wrong_scrut.rs",
+            "use image::codecs::{jpeg::JpegDecoder, webp::WebPDecoder};\nuse image::{ImageDecoder, ImageFormat};\n\
+             pub fn f(format: ImageFormat, other: ImageFormat, c: C) {\n\
+                 let mut decoder: Box<dyn ImageDecoder> = match format {\n\
+                     ImageFormat::Jpeg => Box::new(JpegDecoder::new(c).unwrap()),\n\
+                     ImageFormat::WebP => Box::new(WebPDecoder::new(c).unwrap()),\n\
+                     _ => return,\n\
+                 };\n\
+                 let _ = match other {\n\
+                     ImageFormat::Jpeg => decoder.orientation(),\n\
+                     _ => return,\n\
+                 };\n\
+             }\n",
+        ),
+        (
+            "plugins/demo/src/b_mutated_scrut.rs",
+            "use image::codecs::{jpeg::JpegDecoder, webp::WebPDecoder};\nuse image::{ImageDecoder, ImageFormat};\n\
+             pub fn f(mut format: ImageFormat, c: C) {\n\
+                 let mut decoder: Box<dyn ImageDecoder> = match format {\n\
+                     ImageFormat::Jpeg => Box::new(JpegDecoder::new(c).unwrap()),\n\
+                     ImageFormat::WebP => Box::new(WebPDecoder::new(c).unwrap()),\n\
+                     _ => return,\n\
+                 };\n\
+                 format = ImageFormat::Jpeg;\n\
+                 if format == ImageFormat::Jpeg { let _ = decoder.orientation(); }\n\
+             }\n",
+        ),
+        (
+            "plugins/demo/src/b_into_decoder.rs",
+            "use image::ImageReader;\npub fn f(c: C) { let mut d = ImageReader::new(c).with_guessed_format().unwrap().into_decoder().unwrap(); let _ = d.orientation(); }\n",
+        ),
+        (
+            "acme/plugins/media/src/b_stack_webp.rs",
+            "use image::codecs::webp::WebPDecoder;\npub fn f(c: C) { let mut d = WebPDecoder::new(c).unwrap(); let _ = d.xmp_metadata(); }\n",
+        ),
+    ];
+    for (rel, body) in bad_rs {
+        write_doctor_fixture_file(&ws, rel, body);
+    }
+
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, true, true);
+    assert!(ok, "--ui-only must skip Rust #15a:\n{out}");
+
+    for strict in [true, false] {
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, strict);
+        assert!(
+            !ok && out.contains("[unbounded-image-decode]"),
+            "#15a must fail (strict={strict}):\n{out}"
+        );
+        for (rel, _) in bad_rs {
+            assert!(
+                out.contains(rel),
+                "expected [unbounded-image-decode] for {rel} (strict={strict}):\n{out}"
+            );
+        }
+        for excluded in [
+            "clean_img.rs",
+            "clean_raw_webp.rs",
+            "clean_unrelated.rs",
+            "img_test.rs",
+            "media_test.rs",
+            "sym.rs",
+        ] {
+            assert!(
+                !out.contains(excluded),
+                "unexpected finding for clean/excluded {excluded} (strict={strict}):\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn doctor_view_safety_parity_guard_rejects_bypasses_and_drift() {
+    let Some(py_bin) = resolve_doctor_python_bin("#15b") else {
+        return;
+    };
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #15b self-test");
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged_doctor, ws, path_env) =
+        stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo", "views"]);
+
+    let py_validator = r#"
+PROTO_SEGMENTS = frozenset({"__proto__", "prototype", "constructor"})
+DENIED_CAP_PREFIXES = ("shell", "agent.spawn", "bash")
+UI_BARE_CAPS = frozenset({"ui.read", "state.read", "shell"})
+FORBIDDEN_SANDBOX_CAPS = frozenset({"agent.spawn", "shell", "plugin.action"})
+DISALLOWED_CMD_CAPS = frozenset({"ui.layout", "shell"})
+SHELL_RESERVED_PAGES = frozenset({"settings", "default"})
+PROTECTED_DOMAIN_KINDS = frozenset({"task", "view_class"})
+DISALLOWED_PROP_KEYS = frozenset({"innerhtml", "srcdoc"})
+"#;
+    let clean_validate_rs = r#"
+const PROTO_SEGMENTS: &[&str] = &["__proto__", "prototype", "constructor"];
+const DENIED_CAP_PREFIXES: &[&str] = &["shell", "agent.spawn", "bash"];
+const UI_BARE_CAPS: &[&str] = &["ui.read", "state.read", "shell"];
+const FORBIDDEN_SANDBOX_CAPS: &[&str] = &["agent.spawn", "shell", "plugin.action"];
+const DISALLOWED_CMD_CAPS: &[&str] = &["ui.layout", "shell"];
+const SHELL_RESERVED_PAGES: &[&str] = &["settings", "default"];
+pub(crate) const PROTECTED_DOMAIN_KINDS: &[&str] = &["task", "view_class"];
+const DISALLOWED_PROP_KEYS: &[&str] = &["innerhtml", "srcdoc"];
+
+pub fn is_proto_segment(s: &str) -> bool { PROTO_SEGMENTS.contains(&s) }
+fn is_wildcard(c: &str) -> bool { c.ends_with(":*") }
+fn matches_denied(s: &str) -> bool { DENIED_CAP_PREFIXES.contains(&s) }
+
+fn is_valid_cap_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && !scope.contains("..")
+        && !scope.split(['.', '/', ':']).any(is_proto_segment)
+        && scope.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-'))
+}
+pub fn is_valid_ui_capability(cap: &str) -> bool { is_valid_cap_scope(cap) }
+pub fn is_taint_safe_ui_capability(cap: &str) -> bool {
+    cap == "ui.read" || (cap.starts_with("state.read:") && !is_wildcard(cap) && is_valid_ui_capability(cap))
+}
+pub fn is_read_only_view_capability(cap: &str) -> bool {
+    !is_wildcard(cap) && is_taint_safe_ui_capability(cap)
+}
+fn is_denied_surface_capability(cap: &str) -> bool {
+    matches_denied(cap)
+        || cap == "plugin.action"
+        || is_wildcard(cap)
+        || cap.strip_prefix("tools.call:").is_some_and(matches_denied)
+}
+pub fn validate_capability_manifest(
+    _m: &M, _p: &str, _tainted: bool, sandboxed: bool, _c: &mut C,
+) -> bool { sandboxed }
+pub fn freeze_read_only_snapshot(obj: &mut Map) {
+    if let Some(cmds) = obj.get_mut("commands").and_then(Value::as_array_mut) {
+        cmds.retain(|v| v.get("door").and_then(Value::as_str) == Some("read"));
+    }
+    if let Some(nodes) = obj.get_mut("nodes").and_then(Value::as_array_mut) {
+        let _ = nodes.len();
+    }
+}
+#[cfg(test)]
+mod tests {
+    fn t(m: &M, c: &mut C, obj: &Value) {
+        let _ = validate_capability_manifest(m, "$", false, false, c);
+        let _ = obj.get("commands").and_then(Value::as_object);
+        let _ = obj.get("door").and_then(Value::as_str).unwrap_or("read");
+    }
+}
+"#;
+    let clean_spec_rs = r#"
+pub fn validate_ui_document(
+    doc: &Value, p: &str, _mode: Mode, tainted: bool, sandboxed: bool, col: &mut C,
+) {
+    let _ = validate_capability_manifest(doc, p, tainted, sandboxed, col);
+    if let Some(cmds_val) = doc.get("commands") {
+        let _ = cmds_val.as_array();
+    }
+    // validate_capability_manifest(doc, p, tainted, false, col);
+    let _s = "obj.get(\"commands\").and_then(Value::as_object)";
+}
+"#;
+    let clean_lifecycle_rs = r#"
+fn validate_class_payload() {}
+fn compute_widened_capabilities(prev_paradigm: Option<P>, next: P) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if next == P::Frame && prev_paradigm != Some(P::Frame) {
+        out.push("paradigm:imp.frame@1");
+    }
+    out.push("door:two_way");
+    out.push("door:one_way");
+    out
+}
+fn check_promotion(prev: Option<P>, next: P) {
+    validate_class_payload();
+    let _ = compute_widened_capabilities(prev, next);
+}
+pub fn class_save(prev: Option<P>, next: P) -> ViewClassBody {
+    check_promotion(prev, next);
+    ViewClassBody { lkg_version: 1 }
+}
+pub fn class_fork(prev: Option<P>, next: P) -> ViewClassBody {
+    class_save(prev, next)
+}
+pub fn class_revert(cls: &mut ViewClassBody, next: P) {
+    check_promotion(Some(P::View), next);
+    cls.lkg_version = 2;
+}
+pub fn class_restore(cls: &mut ViewClassBody) {
+    cls.lifecycle = Active;
+}
+"#;
+    write_doctor_fixture_file(&ws, "ui/skills/views/scripts/validate_view.py", py_validator);
+    write_doctor_fixture_file(&ws, "plugins/views/src/validate.rs", clean_validate_rs);
+    write_doctor_fixture_file(&ws, "plugins/views/src/validate/spec.rs", clean_spec_rs);
+    write_doctor_fixture_file(&ws, "plugins/views/src/lifecycle.rs", clean_lifecycle_rs);
+    write_doctor_fixture_file(
+        &ws,
+        "ui/src/surface_verify.rs",
+        "pub fn is_denied_surface_capability(c: &str) -> bool {\n\
+             const DENIED_PREFIXES: &[&str] = &[\"shell\", \"agent.spawn\", \"bash\"];\n\
+             DENIED_PREFIXES.contains(&c)\n\
+         }\n",
+    );
+    // Overloaded 4-arg validate_capability_manifest & 2-arg validate_ui_document + empty-seg scope.
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/clean_overloads.rs",
+        r#"
+fn validate_capability_manifest(_a: u8, _b: u8, _c: u8, _flag: bool) {}
+fn validate_ui_document(_d: u8, _flag: bool) {}
+pub fn is_valid_capability_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.split([':', '.']).all(|s| !s.is_empty() && !is_proto_segment(s))
+        && scope.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':'))
+}
+pub fn call_ok() {
+    validate_capability_manifest(1, 2, 3, false);
+    validate_ui_document(1, false);
+}
+"#,
+    );
+
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, true);
+    assert!(ok, "clean #15b full-mode baseline must pass:\n{out}");
+
+    // Seed all #15b defect classes simultaneously and assert each is reported.
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/views/src/validate.rs",
+        r#"
+const PROTO_SEGMENTS: &[&str] = &["__proto__", "prototype", "constructor"];
+const DENIED_CAP_PREFIXES: &[&str] = &["shell", "agent.spawn"];
+const UI_BARE_CAPS: &[&str] = &["ui.read", "state.read", "shell"];
+const FORBIDDEN_SANDBOX_CAPS: &[&str] = &["agent.spawn", "shell", "plugin.action"];
+const SHELL_RESERVED_PAGES: &[&str] = &["settings", "default"];
+pub(crate) const PROTECTED_DOMAIN_KINDS: &[&str] = &["task", "view_class"];
+const DISALLOWED_PROP_KEYS: &[&str] = &["innerhtml", "srcdoc"];
+
+pub fn is_proto_segment(s: &str) -> bool { PROTO_SEGMENTS.contains(&s) }
+fn is_valid_cap_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && !is_proto_segment(scope)
+        && scope.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'/'))
+}
+pub fn is_valid_ui_capability(cap: &str) -> bool { is_valid_cap_scope(cap) }
+pub fn is_taint_safe_ui_capability(cap: &str) -> bool {
+    cap == "ui.read" || (cap.starts_with("state.read:") && is_valid_ui_capability(cap))
+}
+pub fn is_read_only_view_capability(cap: &str) -> bool {
+    is_taint_safe_ui_capability(cap) || cap.starts_with("store.read:")
+}
+fn is_denied_surface_capability(cap: &str) -> bool {
+    DENIED_CAP_PREFIXES.contains(&cap)
+}
+pub fn validate_capability_manifest(
+    _m: &M, _p: &str, _tainted: bool, sandboxed: bool, _c: &mut C,
+) -> bool { sandboxed }
+pub fn freeze_read_only_snapshot(obj: &mut Map) {
+    if let Some(cmds) = obj.get_mut("commands").and_then(Value::as_object_mut) {
+        cmds.retain(|_, v| v.get("door").and_then(Value::as_str).unwrap_or("read") == "read");
+    }
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/views/src/validate/spec.rs",
+        r#"
+pub fn validate_ui_document(doc: &Value, p: &str, _mode: Mode, tainted: bool, col: &mut C) {
+    let _ = validate_capability_manifest(doc, p, tainted, false, col,);
+    if let Some(cmds_val) = doc.get("commands") {
+        let _ = cmds_val.as_object();
+    }
+    let _ = doc.get("nodes").and_then(Value::as_object);
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/views/src/lifecycle.rs",
+        r#"
+fn validate_class_payload() {}
+fn compute_widened_capabilities(prev_paradigm: Option<P>, next: P) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if next == P::Frame && prev_paradigm.is_some() {
+        out.push("paradigm:imp.frame@1");
+    }
+    out.push("door:one_way");
+    out
+}
+pub fn class_revert(cls: &mut ViewClassBody) {
+    cls.lkg_version = 2;
+}
+pub fn class_restore(cls: &mut ViewClassBody) {
+    cls.lifecycle = Active;
+}
+"#,
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "ui/src/surface_verify.rs",
+        "pub fn is_denied_surface_capability(c: &str) -> bool {\n\
+             const DENIED_PREFIXES: &[&str] = &[\"shell\"];\n\
+             DENIED_PREFIXES.contains(&c)\n\
+         }\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/b_partial_scope.rs",
+        "pub fn is_valid_item_scope(s: &str) -> bool {\n\
+             !s.is_empty() && !s.split('.').any(is_proto_segment)\n\
+                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/'))\n\
+         }\n",
+    );
+    write_doctor_fixture_file(
+        &ws,
+        "acme/plugins/ext/src/b_stack_sandbox.rs",
+        "fn check_ext(x: u8, sandboxed: bool) -> bool { sandboxed && x > 0 }\n\
+         pub fn run() -> bool { check_ext(1, false) }\n",
+    );
+
+    let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, true, true);
+    assert!(ok, "--ui-only must skip Rust #15b:\n{out}");
+
+    for strict in [true, false] {
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, strict);
+        assert!(
+            !ok && out.contains("[view-safety-parity]"),
+            "#15b must fail (strict={strict}):\n{out}"
+        );
+        for needle in [
+            "DENIED_CAP_PREFIXES",
+            "DISALLOWED_CMD_CAPS",
+            "ui/src/surface_verify.rs",
+            "is_valid_cap_scope",
+            "is_taint_safe_ui_capability",
+            "is_read_only_view_capability",
+            "is_denied_surface_capability",
+            "plugins/views/src/validate/spec.rs",
+            "validate_capability_manifest",
+            "commands",
+            "nodes",
+            "unwrap_or(\"read\")",
+            "door:two_way",
+            "prev_paradigm.is_some()",
+            "class_revert",
+            "b_partial_scope.rs",
+            "b_stack_sandbox.rs",
+        ] {
+            assert!(
+                out.contains(needle),
+                "expected [view-safety-parity] to report {needle:?} (strict={strict}):\n{out}"
+            );
+        }
+        assert!(!out.contains("clean_overloads.rs"), "unexpected overload hit:\n{out}");
+        assert!(!out.contains("class_restore"), "unexpected class_restore hit:\n{out}");
+    }
+}

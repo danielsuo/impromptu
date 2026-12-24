@@ -1,0 +1,40 @@
+[package]
+name = "impromptu_gemini"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-gemini"
+path = "src/bin/impromptu_gemini.rs"
+
+[[test]]
+name = "gemini_test"
+path = "tests/gemini_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+impromptu_core.workspace = true
+impromptu_models.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_telemetry.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+toml.workspace = true

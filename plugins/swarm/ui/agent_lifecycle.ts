@@ -10,7 +10,7 @@ import type { ImpDialog } from '@imp/components/dialog.js';
 import { type IconName, type ImpIcon, defineIcon } from '@imp/components/icon.js';
 import type { MenuItem } from '@imp/components/menu.js';
 import { defineStack, type ImpStack } from '@imp/components/stack.js';
-import { type ToastTone, showToast } from '@imp/components/toast.js';
+import { type ImpToast, type ToastTone, createWorkingToasts } from '@imp/components/toast.js';
 import { type Signal, signal } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 
@@ -927,9 +927,11 @@ export function createAgentLifecycleController(
   defineButton(); defineCallout(); defineIcon(); defineStack();
 
   const now = deps.now ?? (() => Date.now());
-  const notify = deps.notify ?? ((tone: ToastTone, message: string) => {
-    showToast({ document: doc, tone, message });
-  });
+  const toasts = createWorkingToasts(doc, sig);
+  const notify = (tone: ToastTone, message: string, wt: ImpToast | null = null): void => {
+    if (deps.notify) { toasts.dismiss(wt); deps.notify(tone, message); return; }
+    toasts.settle(wt, { tone, message });
+  };
   const overlay = signal<LifecycleOverlay>(new Map());
   const inflight = new Map<string, { readonly action: AgentLifecycleAction; readonly promise: Promise<LifecycleApiResult | null> }>();
 
@@ -966,13 +968,14 @@ export function createAgentLifecycleController(
       : deps.api.resumeAgent!(id, sig);
 
     const label = displayHandle(id);
+    const wt = deps.notify ? null : toasts.open(action === 'stop' ? `Stopping ${label}\u2026` : `Resuming ${label}\u2026`);
     const promise = call.then((res) => {
       inflight.delete(key);
-      if (sig.aborted) return res;
+      if (sig.aborted) { toasts.dismiss(wt); return res; }
       if (!res.ok) {
         const msg = res.error || `Failed to ${action} ${label}`;
         setEntry(key, { notice: { tone: 'danger', text: msg } });
-        notify('danger', `Could not ${action} ${label}: ${msg}`);
+        notify(res.status === 409 ? 'warn' : 'danger', `Could not ${action} ${label}: ${msg}`, wt);
         return res;
       }
       const data = res.data;
@@ -986,15 +989,15 @@ export function createAgentLifecycleController(
         ...(keepPending ? { pending: { action, phase: 'accepted', startedAtMs: now() } } : {}),
         ...(pauseText ? { notice: { tone: 'warning', text: pauseText, fromPause: true } } : {}),
       });
-      notify(toast.tone, toast.message);
+      notify(toast.tone, toast.message, wt);
       if (!data.snapshot) deps.onSettled?.(data);
       return res;
     }).catch((err: unknown) => {
       inflight.delete(key);
-      if (sig.aborted) return null;
+      if (sig.aborted) { toasts.dismiss(wt); return null; }
       const msg = err instanceof Error ? err.message : String(err);
       setEntry(key, { notice: { tone: 'danger', text: msg } });
-      notify('danger', `Could not ${action} ${label}: ${msg}`);
+      notify('danger', `Could not ${action} ${label}: ${msg}`, wt);
       return { ok: false, status: 0, error: msg } as LifecycleApiResult;
     });
     inflight.set(key, { action, promise });

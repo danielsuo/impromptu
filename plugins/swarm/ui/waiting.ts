@@ -1,11 +1,25 @@
 // Typed waiting_on store, query matcher, rollup, and preserveDom UI (zero raw tag-string parsing).
 
 import type { ImpIcon } from '@imp/components/icon.js';
-import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/client.js';
+import type { ImpToast, WorkingToastScope } from '@imp/components/toast.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import { type SwarmSharedBus, collectGraphEdges } from './bus.js';
+import {
+  type SwarmCachePartition,
+  type SwarmOfflineCacheLike,
+  type WaitingStoreDeltaEvent,
+  type WaitingSubscribeStoreDelta,
+  buildHttpWaitingApi,
+  formatSwarmPartitionKey,
+  getSharedOfflineCache,
+  isSwarmAuthBlocked,
+  isWaitingRelevantDelta,
+  registerSwarmWipeHook,
+  resolveSwarmPartition,
+} from './channel_mute.js';
 import { EDGE_DERIVED_FROM, type GraphMessage } from './graph.js';
 import {
   type AgentLinkOptions,
@@ -47,6 +61,8 @@ export interface WaitMutationResult {
 }
 
 export interface WaitingApiClient {
+  peekActive?(storeId?: string): ActiveWaitsSnapshot | null;
+  getPartition?(storeId?: string): SwarmCachePartition;
   listActive(opts: { readonly storeId?: string; readonly signal: AbortSignal }): Promise<ActiveWaitsSnapshot | null>;
   clearNode(opts: {
     readonly nodeId: string;
@@ -104,6 +120,8 @@ export interface WaitingStoreState {
   readonly pendingClears: ReadonlySet<string>;
 }
 
+export { type WaitingStoreDeltaEvent, type WaitingSubscribeStoreDelta, isWaitingRelevantDelta };
+
 export interface WaitingStoreConfig {
   readonly client?: ImpClient | undefined;
   readonly api?: WaitingApiClient | undefined;
@@ -111,11 +129,13 @@ export interface WaitingStoreConfig {
   readonly getStoreId?: (() => string) | undefined;
   readonly fastDebounceMs?: number | undefined;
   readonly seqDebounceMs?: number | undefined;
+  readonly minIntervalMs?: number | undefined;
 }
 
 export interface WaitingStore {
   readonly state: ReadonlySignal<WaitingStoreState>;
   configure(cfg: WaitingStoreConfig): void;
+  attachStoreDelta(subscribe: WaitingSubscribeStoreDelta, signal?: AbortSignal): () => void;
   reset(): void;
   applySnapshot(snap: ActiveWaitsSnapshot): boolean;
   ingestEvent(ev: WaitStoreEvent): boolean;
@@ -154,7 +174,6 @@ const EMPTY_MAP: ReadonlyMap<string, never> = new Map<string, never>();
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const Q_PFX = 'waiting:';
 const Q_RE = /(?:^|\s)waiting:\S*/i;
-const JSON_MIME = 'application/json';
 
 export const EMPTY_WAITING_PROJECTION: WaitingProjection = frz({ byMessage: EMPTY_MAP, byThread: EMPTY_MAP });
 
@@ -322,48 +341,12 @@ export function parseActiveWaitsSnapshot(raw: unknown): ActiveWaitsSnapshot | nu
   return frz({ asOfSeq: nonNeg(raw['as_of_seq']), items: frz(items) });
 }
 
-const withSid = (path: string, sid?: string): string => {
-  const s = sid?.trim();
-  return !s || s === 'default' ? path : `${path}?store_id=${encodeURIComponent(s)}`;
-};
-
-export function createHttpWaitingApi(opts: { readonly client?: ImpClient; readonly fetchFn?: typeof fetch } = {}): WaitingApiClient {
-  const fixed = opts.client ?? (opts.fetchFn ? createImpClient({ fetch: opts.fetchFn }) : null);
-  const getFn = () => {
-    const cl = fixed ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
-    if (!cl) throw new Error('fetch unavailable');
-    return cl.fetch.bind(cl);
-  };
-  return {
-    async listActive({ storeId, signal: sig }) {
-      const res = await getFn()(withSid('/api/waiting', storeId), {
-        method: 'GET', cache: 'no-store', headers: { accept: JSON_MIME }, signal: sig,
-      });
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`GET /api/waiting failed (${res.status})`);
-      const snap = parseActiveWaitsSnapshot(await res.json());
-      if (!snap) throw new Error('Invalid /api/waiting payload');
-      return snap;
-    },
-    async clearNode({ nodeId, remove, reason, storeId, signal: sig }) {
-      const fn = getFn(), url = withSid(`/api/nodes/${encodeURIComponent(nodeId)}/waiting`, storeId);
-      const body = JSON.stringify({ remove, reason: reason || 'cleared' });
-      for (let i = 0; i < 2; i++) {
-        const res = await fn(url, {
-          method: 'POST', cache: 'no-store', body,
-          headers: { accept: JSON_MIME, 'content-type': JSON_MIME },
-          ...(sig ? { signal: sig } : {}),
-        });
-        if (res.status === 404) return { nodeId, version: 0, changed: false, waitingOn: EMPTY_ARR, notFound: true };
-        if (res.status === 409 && i === 0) continue;
-        if (!res.ok) throw new Error(`POST ${url} failed (${res.status})`);
-        const d: unknown = await res.json();
-        if (!isRec(d)) throw new Error('Invalid waiting response');
-        return { nodeId, version: nonNeg(d['version']), changed: d['changed'] === true, waitingOn: parseWaitingOn(d['waiting_on']) };
-      }
-      throw new Error(`POST ${url} failed (409)`);
-    },
-  };
+export function createHttpWaitingApi(opts: {
+  readonly client?: ImpClient;
+  readonly fetchFn?: typeof fetch;
+  readonly cache?: SwarmOfflineCacheLike | null;
+} = {}): WaitingApiClient {
+  return buildHttpWaitingApi(opts, parseActiveWaitsSnapshot, parseWaitingOn, EMPTY_ARR);
 }
 
 function keepSince(next: readonly WaitTargetView[], prev?: readonly WaitTargetView[]): readonly WaitTargetView[] {
@@ -390,19 +373,33 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
   const state = signal<WaitingStoreState>(EMPTY_STATE);
   let client = init.client, api = init.api, autoSync = init.autoSync, getSid = init.getStoreId;
   let fastMs = init.fastDebounceMs ?? 50, seqMs = init.seqDebounceMs ?? 800;
-  let disabled = false, storeKey = '', epoch = 0, snapSeq = 0, gen = 0, rerun = false, due = 0, watchers = 0, dirty = false;
+  let minMs = init.minIntervalMs, lastFetchAt = 0, deltaSubs = 0;
+  const deltaVersion = signal(0);
+  let disabled = false, storeKey = '', epoch = 0, snapSeq = 0, gen = 0, rerun = false, due = 0, watchers = 0, dirty = false, seeded = false, dueRerun = false;
+  let curPart: SwarmCachePartition | null = null;
   let ac: AbortController | null = null, inflight: Promise<boolean> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const clearing = new Map<string, Promise<boolean>>();
+  const toastScopes = new Map<Document, WorkingToastScope>();
+  let mkToasts: ((d: Document) => WorkingToastScope) | null = null;
+  const loadToasts = (): Promise<((d: Document) => WorkingToastScope) | null> =>
+    mkToasts ? Promise.resolve(mkToasts) : import('@imp/components/toast.js').then((m) => (mkToasts = m.createWorkingToasts), () => null);
+  const scopeOf = (d: Document): WorkingToastScope | null => {
+    if (!mkToasts) return null;
+    let s = toastScopes.get(d);
+    if (!s) toastScopes.set(d, (s = mkToasts(d)));
+    return s;
+  };
+  const clearToasts = (): void => { for (const s of toastScopes.values()) s.clear(); toastScopes.clear(); };
 
   const apiOf = (): WaitingApiClient => api ?? createHttpWaitingApi(client ? { client } : undefined);
-  const stopTimer = (): void => { if (timer !== null) { clearTimeout(timer); timer = null; due = 0; } };
+  const stopTimer = (): void => { if (timer !== null) { clearTimeout(timer); timer = null; due = 0; dueRerun = false; } };
   const cancel = (): void => {
     gen++; rerun = false; inflight = null; stopTimer();
     if (ac) { const a = ac; ac = null; a.abort(); }
   };
   const reset = (): void => {
-    cancel(); epoch++; snapSeq = 0; dirty = false;
+    cancel(); epoch++; snapSeq = 0; dirty = false; seeded = false; clearToasts();
     if (state.peek() !== EMPTY_STATE) state.value = EMPTY_STATE;
   };
 
@@ -457,16 +454,18 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     return true;
   };
 
-  const refresh = (storeId?: string): Promise<boolean> => {
+  const runRefresh = (storeId?: string, queueAgain = false): Promise<boolean> => {
     if (disabled) return Promise.resolve(false);
-    if (inflight) { rerun = true; return inflight; }
+    if (inflight) { if (queueAgain) rerun = true; return inflight; }
     stopTimer();
+    lastFetchAt = Date.now();
     const my = ++gen, curAc = (ac = new AbortController()), sid = (storeId ?? getSid?.() ?? '').trim();
     return (inflight = (async () => {
       try {
         const snap = await apiOf().listActive({ ...(sid ? { storeId: sid } : {}), signal: curAc.signal });
         if (my !== gen || curAc.signal.aborted) return false;
         if (snap === null) { disabled = true; return false; }
+        seeded = false;
         return applySnapshot(snap);
       } catch {
         return false;
@@ -474,19 +473,55 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
         if (my === gen) {
           const again = rerun && !disabled && watchers > 0;
           ac = null; inflight = null; rerun = false;
-          if (again) schedule(fastMs, sid || undefined);
+          if (again) schedule(fastMs, sid || undefined, false);
         }
       }
     })());
   };
+  const refresh = (storeId?: string): Promise<boolean> => runRefresh(storeId, false);
 
-  const schedule = (ms: number, sid?: string): void => {
+  const schedule = (ms: number, sid?: string, respectMin = false, queueAgain = false): void => {
     if (disabled) return;
-    const d = Math.max(0, ms), at = Date.now() + d;
-    if (timer !== null && due <= at) return;
+    if (inflight) { if (queueAgain) rerun = true; return; }
+    let d = Math.max(0, ms);
+    const effMin = minMs ?? (deltaSubs > 0 ? 1_200 : 0);
+    if (respectMin && effMin > 0 && lastFetchAt > 0) d = Math.max(d, effMin - (Date.now() - lastFetchAt));
+    const at = Date.now() + d;
+    if (timer !== null && due <= at) { if (queueAgain) dueRerun = true; return; }
+    const qa = queueAgain || dueRerun;
     stopTimer();
-    due = at;
-    timer = setTimeout(() => { timer = null; due = 0; if (watchers > 0 && !disabled) void refresh(sid); }, d);
+    due = at; dueRerun = qa;
+    timer = setTimeout(() => { const q = dueRerun; timer = null; due = 0; dueRerun = false; if (watchers > 0 && !disabled) void runRefresh(sid, q); }, d);
+  };
+
+  const attachStoreDelta: WaitingStore['attachStoreDelta'] = (subscribe, sig) => {
+    if (sig?.aborted) return () => {};
+    deltaSubs++;
+    let active = true;
+    const agentWaitTags = new Map<string, string>();
+    const unsub = subscribe((ev) => {
+      if (!active || disabled) return;
+      if (ev.kind === 'delta') {
+        for (const op of ev.ops) {
+          if (op.kind === 'emit_event' && (op.eventKind === 'wait.opened' || op.eventKind === 'wait.resolved')) {
+            ingestEvent({ kind: op.eventKind, seq: ev.lastSeq, target: op.target, ...(op.payload ? { payload: op.payload } : {}) });
+          }
+        }
+      }
+      const cur = state.peek();
+      const tracked = cur.overrides.size ? new Set<string>([...cur.byNode.keys(), ...cur.overrides.keys()]) : cur.byNode;
+      if (isWaitingRelevantDelta(ev, tracked, agentWaitTags)) deltaVersion.value = deltaVersion.peek() + 1;
+    }, sig);
+    const detach = (): void => {
+      if (!active) return;
+      active = false;
+      deltaSubs = Math.max(0, deltaSubs - 1);
+      agentWaitTags.clear();
+      sig?.removeEventListener('abort', detach);
+      unsub();
+    };
+    sig?.addEventListener('abort', detach, { once: true });
+    return detach;
   };
 
   const clearOne = (nodeId: string, targets: readonly string[], reason: string | undefined, sid: string): Promise<boolean> => {
@@ -513,10 +548,11 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
         if (res.notFound && ent) { const m = new Map(byNode); m.delete(nodeId); byNode = mapOrEmpty(m); }
         state.value = frz({ ...cur, byNode, overrides: ovs, pendingClears: dropKeys(cur.pendingClears, keys) });
         return true;
-      } catch {
+      } catch (e) {
         if (epoch === ep) {
           const cur = state.peek();
           state.value = frz({ ...cur, pendingClears: dropKeys(cur.pendingClears, keys) });
+          if ((e as { status?: unknown } | null)?.status === 409) void runRefresh(sid || 'default', true);
         }
         return false;
       }
@@ -532,12 +568,25 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (nid && wt) grp.set(nid, [...(grp.get(nid) ?? []), wt]);
     }
     if (!grp.size) return true;
-    const sid = (opts?.storeId ?? getSid?.() ?? '').trim();
+    const sid = (opts?.storeId ?? getSid?.() ?? '').trim(), ep = epoch;
+    const fresh = Array.from(grp).some(([n, ts]) => !clearing.has(`${sid}\0${n}\0${uniqSort(ts).join(',')}`));
+    const d = fresh && opts?.doc?.defaultView && opts.doc.body ? opts.doc : null;
+    let done = false, wt: ImpToast | null = null;
+    if (d) {
+      const s = scopeOf(d);
+      if (s) wt = s.open('Clearing wait\u2026');
+      else void loadToasts().then(() => { if (!done && epoch === ep) wt = scopeOf(d)?.open('Clearing wait\u2026') ?? null; });
+    }
     const ok = (await Promise.all(Array.from(grp, ([n, ts]) => clearOne(n, ts, opts?.reason, sid)))).every(Boolean);
-    if (!ok && opts?.doc?.defaultView) {
-      void import('@imp/components/toast.js')
-        .then(({ showToast }) => showToast({ message: 'Could not clear wait', tone: 'warn', durationMs: 2_500, document: opts.doc! }))
-        .catch(() => undefined);
+    done = true;
+    if (d) {
+      const fin = (): void => {
+        if (epoch !== ep) { toastScopes.get(d)?.dismiss(wt); return; }
+        scopeOf(d)?.settle(wt, ok
+          ? { message: 'Wait cleared', tone: 'neutral', durationMs: 2_000 }
+          : { message: 'Could not clear wait', tone: 'warn', durationMs: 2_500 });
+      };
+      if (mkToasts) fin(); else if (epoch === ep) void loadToasts().then(fin);
     }
     return ok;
   };
@@ -545,40 +594,55 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
   const watch: WaitingStore['watch'] = ({ doc, ctx, nodeQueries, getStoreId: paneSid }) => {
     const sig = ctx.signal;
     if (sig.aborted) return;
+    if (doc.defaultView && doc.body && typeof HTMLElement !== 'undefined') void loadToasts();
     // Gate default HTTP sync on the real shell manifest so in-memory harnesses emit zero 404s.
     const canSync = (): boolean => autoSync ?? (Boolean(api)
       || (typeof globalThis.fetch === 'function' && Boolean(doc.querySelector?.('meta[name="imp-asset-manifest"]'))));
     const sidOf = (s?: string): string => paneSid?.().trim() || getSid?.().trim() || s?.trim() || 'default';
     watchers++;
-    let live = false, offline = false, lastTag: string | null = null, lastSeq = -1;
+    let live = false, offline = false, lastTag: string | null = null, lastSeq = -1, lastDelta = -1, lastCache: object | null = null;
+    const clr = (dv: number): void => { reset(); live = offline = false; lastTag = null; lastSeq = -1; lastDelta = dv; };
+    registerSwarmWipeHook(() => clr(deltaVersion.peek()), () => curPart, sig);
     doc.addEventListener?.('visibilitychange', () => {
       if (doc.visibilityState === 'hidden' || !dirty || !canSync()) return;
       dirty = false;
       const s = ctx.state.sync?.peek();
-      if ((s?.phase ?? 'live') === 'live') schedule(0, sidOf(s?.storeId));
+      if ((s?.phase ?? 'live') === 'live' && !isSwarmAuthBlocked(s)) schedule(0, sidOf(s?.storeId), false, true);
     }, { signal: sig });
-    sig.addEventListener('abort', () => { if ((watchers = Math.max(0, watchers - 1)) === 0) cancel(); }, { once: true });
+    sig.addEventListener('abort', () => { if ((watchers = Math.max(0, watchers - 1)) === 0) reset(); }, { once: true });
 
     effect(() => {
       const s = ctx.state.sync?.value, sid = sidOf(s?.storeId), seq = s?.lastSeq ?? 0, on = canSync();
-      const tag = on ? tagDigest(nodeQueries) : '';
-      if ((storeKey && storeKey !== sid) || (lastSeq > 0 && seq < lastSeq)) {
-        reset(); live = offline = false; lastTag = null; lastSeq = -1;
-      }
-      storeKey = sid;
+      const dVer = deltaVersion.value, filtered = deltaSubs > 0;
+      const tag = on && !filtered ? tagDigest(nodeQueries) : '';
+      const c = api ? null : getSharedOfflineCache();
+      const part = api?.getPartition?.(sid) ?? resolveSwarmPartition(c, sid);
+      const pkey = formatSwarmPartitionKey(part);
+      if (isSwarmAuthBlocked(s)) { curPart = part; storeKey = pkey; lastCache = c; clr(dVer); return; }
+      if ((storeKey && (storeKey !== pkey || (lastCache !== null && c !== lastCache))) || (lastSeq > 0 && seq < lastSeq)) clr(dVer);
+      curPart = part; storeKey = pkey; lastCache = c;
       if (!on || disabled) return;
+      if (!state.peek().snapshotLoaded) {
+        const warm = apiOf().peekActive?.(sid);
+        if (warm && applySnapshot(warm)) seeded = true;
+      }
       if ((s?.phase ?? 'live') !== 'live') { if (live) offline = true; live = false; return; }
-      const req = (ms: number): void => { if (doc.visibilityState === 'hidden') dirty = true; else schedule(ms, sid); };
+      const req = (ms: number, rm = false, qa = rm): void => { if (doc.visibilityState === 'hidden') dirty = true; else schedule(ms, sid, rm, qa); };
       if (!live) {
-        const need = !state.peek().snapshotLoaded || offline || seq > snapSeq;
-        live = true; offline = false; lastTag = tag; lastSeq = seq;
-        if (need) req(0);
+        const need = !state.peek().snapshotLoaded || seeded || offline || (!filtered && seq > snapSeq) || (filtered && dVer !== lastDelta && lastDelta >= 0);
+        live = true; offline = false; lastTag = tag; lastSeq = seq; lastDelta = dVer;
+        if (need) req(0, false, false);
+        return;
+      }
+      if (filtered) {
+        lastSeq = Math.max(lastSeq, seq);
+        if (dVer !== lastDelta) { lastDelta = dVer; req(fastMs, true); }
         return;
       }
       const changed = lastTag !== null && tag !== lastTag;
       lastTag = tag;
-      if (changed) { lastSeq = Math.max(lastSeq, seq); req(fastMs); }
-      else if (seq > lastSeq) { lastSeq = seq; if (seq > snapSeq) req(seqMs); }
+      if (changed) { lastSeq = Math.max(lastSeq, seq); req(fastMs, true); }
+      else if (seq > lastSeq) { lastSeq = seq; if (seq > snapSeq) req(seqMs, true); }
     }, { signal: sig, owner: ctx.owner });
   };
 
@@ -591,7 +655,9 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (c.getStoreId) getSid = c.getStoreId;
       if (c.fastDebounceMs !== undefined) fastMs = c.fastDebounceMs;
       if (c.seqDebounceMs !== undefined) seqMs = c.seqDebounceMs;
+      if (c.minIntervalMs !== undefined) minMs = c.minIntervalMs;
     },
+    attachStoreDelta,
     reset, applySnapshot, ingestEvent, refresh, clearSources, watch,
   };
 }

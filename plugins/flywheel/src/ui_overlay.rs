@@ -929,6 +929,16 @@ fn match_plugin_ui_rel<'a>(rel: &'a str, plugin_roots: &[String]) -> Option<(Str
     None
 }
 
+/// Returns `true` when `rel` is an allowlisted `.css`/`.ts` source file for an optimistic overlay.
+pub fn is_overlay_source_path(rel: &str, plugin_roots: &[String]) -> bool {
+    classify_source_file("probe", rel, plugin_roots).is_ok()
+}
+
+/// Returns `true` when `rel` is an allowlisted servable UI asset path for an optimistic overlay.
+pub fn is_overlay_asset_path(rel: &str, plugin_roots: &[String]) -> bool {
+    classify_patch_asset_path(rel, plugin_roots).is_ok()
+}
+
 fn classify_source_file(
     patch_id: &str,
     rel: &str,

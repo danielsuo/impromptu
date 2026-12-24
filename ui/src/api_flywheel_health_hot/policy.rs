@@ -57,7 +57,7 @@ fn lock_policy_cache() -> std::sync::MutexGuard<'static, HashMap<PathBuf, StoreP
         .unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn invalidate_enriched_cache(store_path: &Path) {
+pub(crate) fn invalidate_enriched_cache(store_path: &Path) {
     let mut g = lock_policy_cache();
     if let Some(entry) = g.get_mut(store_path) {
         entry.invalidated_epoch = entry.invalidated_epoch.wrapping_add(1);

@@ -54,6 +54,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     `CostSnapshot`, `UsageAccumulator`, and `telemetry.jsonl` sink.
     - `plugins/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
 -   **Layer 2 (`core` / `turn` / `+ store`)**
+    -   `plugins/acp/` (`impromptu_acp`): Universal ACP v1 peer agent runtime
+        (`impromptu-acp`, `reqwest`-free, `[contracts] agent_runtime = 1`) over
+        stdio JSON-RPC 2.0 with built-in presets (`agy`, `gemini`, `opencode`,
+        `muse`), custom profiles, permission/elicitation bridging, and usage.
     -   `plugins/codemode/` (`impromptu_codemode`): Opt-in `CodeMode` plugin
         exposing `tool_search` and bounded `boa_engine` `tool_execute`.
     - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
@@ -80,6 +84,15 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         plugin (`/`), Omnibox, sparse Settings, and embedded shell UI assets.
     -   `plugins/workspace/` (`impromptu_workspace`): Isolated workspace
         lifecycle plugin over `WorkspaceBackend` (`GitWorktree`, `TempDir`).
+    -   `plugins/agents/` (`impromptu_agents`): Thin `reqwest`-free L1 substrate
+        peer-agent coordinator and pure-data `impromptu_agents::wire` contract
+        (`[contracts] agent_runtime = 1` + JSON Schema export), Plugin-vs-Agent
+        composition, Store session/Tape/Inbox broker, and unified `UsageBridge`.
+    -   `plugins/claude/` (`impromptu_claude`): Peer Claude Code agent runtime
+        (`impromptu-claude`, `external-only`, `[contracts] agent_runtime = 1`)
+        over PGID-isolated stdio `stream-json`, ephemeral `0600` `--mcp-config`,
+        and unified `claude:sub:<account>:<window>` /
+        `anthropic:api_key:<key_fp8>:<scope>` usage and 5h/7d quota tracking.
     -   `eval/` (`impromptu_eval`): Isolated sparse-grid
         `tasks x candidates x trials` evaluation runner.
     -   `imp/tests/common/` (`agent_test_common`): Shared integration-test
@@ -90,6 +103,11 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         (`patch:`/`jj:` adapters, 100%-coverage `ChangeTour`, review/reanchor
         Store projection, `DiffGraphSchemas`, and idempotent comment-to-task
         RPCs).
+    -   `plugins/codex/` (`impromptu_codex`): Opt-in `reqwest`-free OpenAI Codex
+        peer agent runtime (`[contracts] agent_runtime = 1`, `impromptu-codex`)
+        over pooled `codex app-server` JSON-RPC 2.0 stdio (start/resume/fork,
+        rollback, mid-turn steer, interrupt, approvals, `rateLimits` quota, and
+        declarative `[setup]`).
     -   `plugins/feedback/` (`impromptu_feedback`): UI feedback persistence,
         `UiBlob` validation, and idempotent task promotion/back-sync.
     -   `plugins/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
@@ -103,11 +121,15 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         pure-Rust PostgreSQL `StoreBackend` plugin (`[contracts] store = 1`)
         with multi-tenant `scope` isolation, atomic CAS, `JSONB`+GIN graph &
         ORM storage, advisory-locked migrations, and `LISTEN`/`NOTIFY` push.
+    -   `plugins/gemini/` (`impromptu_gemini`): Peer Gemini Developer API model
+        provider plugin (`gemini/*` completions, `gemini_discover`, and typed
+        `impromptu_models::wire::CatalogDelta` emission).
     -   `plugins/knowledge/` (`impromptu_knowledge`): Store-backed versioned
         artifacts, hybrid fuzzy search, and shared-decision memory helpers.
-    -   `plugins/models/` (`impromptu_models`): Store catalog/quota tables
+    -   `plugins/models/` (`impromptu_models`): L1 substrate (`wire` quota,
+        usage, and catalog schemas, zero `reqwest`), Store catalog/quota tables
         (`models`, `quota_profiles` / `quota_snapshots`), typed `CatalogDelta`
-        applier, and `impromptu-models` OOP server.
+        applier, and provider-neutral `impromptu-models` OOP server.
     -   `plugins/services/` (`impromptu_services`): Shared headless startup
         bootstrap (`AgentServices`, `StartupDiagnostic`), `PluginHost`,
         `plugin_config`, `ToolPolicy`, `Rbac`, `settings_patch`, and
@@ -122,10 +144,15 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `plugins/tasks/` (`impromptu_tasks`): Standalone Store-backed task
         hierarchy & DAG (`TaskStatus`, `task_dag`, `task_*` tools, grouping, and
         freshness sweeps).
+    -   `plugins/views/` (`impromptu_views`): Standalone first-party Views
+        registry & lifecycle (`Views`, `ViewsSchemaProvider`, CAS-versioned
+        `view_class`/`view_revision`/`view_instance`/`view_record` CRUD,
+        `PerTierLayoutDeltas` move, atomic `.view.json` mirror sync, and 3-phase
+        crash-safe deletion with `.trash/` journal recovery).
 - **Layer 4 (Composition, UI & CLI)**
     -   `ui/` (`impromptu_ui`): Loopback-first `axum` HTTP+SSE inspector,
-        `AgentServices`, `trace_rpc` queries to `impromptu-tape`,
-        `/widget_frame`, and 3-folder `@imp/{theme,core,components}` ES2022
+        `AgentServices`, `trace_rpc` queries to `impromptu-tape`, `<imp-frame>`
+        (`/api/frame`), and 3-folder `@imp/{theme,core,components}` ES2022
         frontend.
     -   `imp/` (`impromptu` lib + thin `imp` binary): Composes `Agent` (`core` +
         `plugins/*`) with all 1P plugins in `base` (`[[stack]]` labeled

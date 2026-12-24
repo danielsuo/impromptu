@@ -810,7 +810,8 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     );
     assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
 
-    // Unclosed inline `<code>` resets at paragraph end; mixed-case `@Role:lead` matches online `role:lead`.
+    // Unclosed inline `<code>` does not swallow trailing mentions (same or next paragraph);
+    // closed `<code>` across blank lines suppresses `@triage-bot`; mixed-case `@Role:lead` wakes online `role:lead`.
     let before = st.head_seq().unwrap();
     put_node(
         &st,
@@ -818,6 +819,18 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
         "html-code-reset",
         &["message"],
         json!({"text": "prefix <code>@triage-bot\n\nnext para @Role:lead ping"}),
+    );
+    assert_eq!(
+        delivered_targets(&st.events_since(before, None).unwrap()),
+        vec!["agent:lead-other", "agent:triage-bot"]
+    );
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &agent("w1"),
+        "html-code-blank-line",
+        &["message"],
+        json!({"text": "prefix <code>line1\n\n@triage-bot</code>\n\nnext para @Role:lead ping"}),
     );
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
@@ -3054,4 +3067,247 @@ async fn r2_wake_router_routes_task_needs_decision_and_decided_signals() {
     assert_eq!(delivered_targets(&evs_dec), vec!["agent:lead", "agent:worker1"]);
     assert_no_after_errors(&st);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mention_parity_corpus_and_linear_scan_match_across_wake_router_and_reply_summary() {
+    use impromptu_store::{CommitOp, Handle, IncomingSummary, IncomingSummarySpec};
+    use impromptu_swarm::{
+        enrich_reply_summaries, extract_mentions_and_roles, ReplySummaryEnrichOpts,
+        MAX_REPLY_SUMMARY_ENTRIES, MAX_REPLY_SUMMARY_PAGE_NODES,
+    };
+
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/mention_parity_corpus.json")).unwrap();
+    assert!(!cases.is_empty());
+
+    // Collect every kept direct mention, role, and suppressed decoy across the corpus and
+    // register live wakeable actors so end-to-end WakeRouter commits verify zero phantom wakes.
+    let mut all_direct = std::collections::BTreeSet::new();
+    let mut all_roles = std::collections::BTreeSet::new();
+    for case in &cases {
+        for key in ["mentions", "suppressed"] {
+            for m in case[key].as_array().unwrap().iter().filter_map(serde_json::Value::as_str) {
+                let low = m.to_ascii_lowercase();
+                if let Some(r) = low.strip_prefix("role:") {
+                    all_roles.insert(r.to_string());
+                } else {
+                    all_direct.insert(low);
+                }
+            }
+        }
+    }
+
+    let st = immediate_store();
+    let poster = agent("parity-poster");
+    register_agent(&st, "parity-poster", &[], None);
+    for id in &all_direct {
+        register_agent(&st, id, &[], None);
+    }
+    for role in &all_roles {
+        register_agent(&st, &format!("role-holder-{role}"), &[role.as_str()], None);
+    }
+    put_node(&st, &poster, "parity-root", &["message", "channel:main"], json!({"body": "root"}));
+
+    let spec = IncomingSummarySpec {
+        edge_kinds: vec!["replies_to".into()],
+        max_owners: 8,
+        exclusion: impromptu_store::TagExclusion::default(),
+        max_descendants: None,
+    };
+
+    for (idx, case) in cases.iter().enumerate() {
+        let name = case["name"].as_str().unwrap();
+        let text = case["text"].as_str().unwrap();
+        let want_all: Vec<String> = case["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_ascii_lowercase())
+            .collect();
+        let want_direct_ordered: Vec<String> =
+            want_all.iter().filter(|m| !m.starts_with("role:")).cloned().collect();
+        let want_set: std::collections::BTreeSet<String> = want_all.iter().cloned().collect();
+
+        // 1. `wake_router::extract_mentions_and_roles` matches unified direct + `role:*` set.
+        let (got_direct, got_roles) = extract_mentions_and_roles(text, &json!({}));
+        let mut got_set: std::collections::BTreeSet<String> =
+            got_direct.into_iter().map(|d| d.to_ascii_lowercase()).collect();
+        got_set.extend(got_roles.into_iter().map(|r| format!("role:{r}")));
+        assert_eq!(got_set, want_set, "extract_mentions_and_roles mismatch on case '{name}'");
+
+        // 2. Live WakeRouter store commit delivers strictly to kept targets (0 phantom wakes).
+        let reply_id = format!("parity-reply-{idx}");
+        let before = st.head_seq().unwrap();
+        st.commit_as(
+            &poster,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(reply_id.clone()),
+                    tags: vec!["message".into(), "channel:main".into(), "priority:0".into()],
+                    owner: "agent:parity-poster".into(),
+                    body: json!({"body": text, "needs_decision": true}),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:parity-poster".into(),
+                    src: reply_id.clone(),
+                    dst: Handle::Node("parity-root".into()),
+                    kind: Some("replies_to".into()),
+                },
+            ],
+        )
+        .unwrap();
+        let mut want_wakes: Vec<String> = want_all
+            .iter()
+            .map(|m| match m.strip_prefix("role:") {
+                Some(r) => format!("agent:role-holder-{r}"),
+                None => format!("agent:{m}"),
+            })
+            .collect();
+        want_wakes.sort();
+        want_wakes.dedup();
+        assert_eq!(
+            delivered_targets(&st.events_since(before, None).unwrap()),
+            want_wakes,
+            "WakeRouter live delivery mismatch on case '{name}'"
+        );
+
+        // 3. `reply_summary::enrich_reply_summaries` matches exact ordered direct mentions.
+        let raw_summary = IncomingSummary {
+            count: idx + 1,
+            last_created_at: Some(idx as i64 + 1),
+            last_id: Some(reply_id.clone()),
+            owners: vec!["agent:parity-poster".into()],
+        };
+        let enriched = enrich_reply_summaries(
+            &st,
+            &[("parity-root", &raw_summary)],
+            &ReplySummaryEnrichOpts {
+                spec: &spec,
+                exclude_channels: &[],
+                max_entries_per_thread: MAX_REPLY_SUMMARY_ENTRIES,
+                max_page_nodes: MAX_REPLY_SUMMARY_PAGE_NODES,
+            },
+        )
+        .unwrap();
+        let entry = enriched["parity-root"]
+            .replies
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == reply_id)
+            .unwrap();
+        assert_eq!(
+            entry.mentions, want_direct_ordered,
+            "reply_summary::enrich_reply_summaries mismatch on case '{name}'"
+        );
+    }
+
+    // 3b. Non-`role:` namespaced `@ns:id` tokens stay intact in `wake_router` (for
+    // `resolve_actor_ref`) while `reply_summary` skips them instead of emitting bare `agent`/`user`.
+    let ns_text = "ping @agent:foo @human:alice @user:foo and @keep:";
+    let (ns_direct, ns_roles) = extract_mentions_and_roles(ns_text, &json!({}));
+    assert_eq!(
+        ns_direct,
+        ["agent:foo", "human:alice", "keep", "user:foo"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+    assert!(ns_roles.is_empty());
+    put_node(&st, &poster, "parity-ns-root", &["message", "channel:main"], json!({"body": "root"}));
+    st.commit_as(
+        &poster,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("parity-ns-reply".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                owner: "agent:parity-poster".into(),
+                body: json!({"body": ns_text}),
+            },
+            CommitOp::PutEdge {
+                actor: "agent:parity-poster".into(),
+                src: "parity-ns-reply".into(),
+                dst: Handle::Node("parity-ns-root".into()),
+                kind: Some("replies_to".into()),
+            },
+        ],
+    )
+    .unwrap();
+    let ns_summary = IncomingSummary {
+        count: 1,
+        last_created_at: Some(1),
+        last_id: Some("parity-ns-reply".into()),
+        owners: vec!["agent:parity-poster".into()],
+    };
+    let ns_enriched = enrich_reply_summaries(
+        &st,
+        &[("parity-ns-root", &ns_summary)],
+        &ReplySummaryEnrichOpts {
+            spec: &spec,
+            exclude_channels: &[],
+            max_entries_per_thread: MAX_REPLY_SUMMARY_ENTRIES,
+            max_page_nodes: MAX_REPLY_SUMMARY_PAGE_NODES,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ns_enriched["parity-ns-root"].replies.as_ref().unwrap()[0].mentions,
+        vec!["keep".to_string()]
+    );
+
+    // 4. Linear O(n) adversarial inputs (unclosed tags, quoted attrs, overlapping alternating-quote
+    // chains, deep nesting, varied backtick runs, multi-line tilde, dense `@` URL tokens) complete
+    // well within budget without swallowing trailing `@keep`.
+    let varied_ticks: String = (1..=220).map(|k| format!("{} ", "`".repeat(k))).collect();
+    let adversarial = [
+        ("unclosed_code_10k", format!("{} @keep", "<code>".repeat(10_000))),
+        (
+            "unclosed_widget_quoted_gt_5k",
+            format!("{} @keep", "<html-widget title=\"a>b\">".repeat(5_000)),
+        ),
+        ("unclosed_script_10k", format!("{} @keep", "<script>".repeat(10_000))),
+        (
+            "deep_nested_code_5k",
+            format!("{}@drop{} @keep", "<code>".repeat(5_000), "</code>".repeat(5_000)),
+        ),
+        ("unclosed_attr_quotes_10k", format!("{} @keep", "<code a=\"".repeat(10_000))),
+        ("unclosed_many_attrs_10k", format!("<html-widget {} @keep", "a=\">\" ".repeat(10_000))),
+        ("alt_quote_chain_code_8k", format!("{} @keep", "<code a='\"x' b=\"".repeat(8_000))),
+        (
+            "alt_quote_chain_nested_pre_8k",
+            format!("<code>{} @keep", "<pre a='\"x' b=\"".repeat(8_000)),
+        ),
+        (
+            "alt_quote_chain_closed_pre_8k",
+            format!("<code>{}\"> @keep", "<pre a='\"x' b=\"".repeat(8_000)),
+        ),
+        (
+            "alt_quote_chain_unclosed_script_8k",
+            format!("<code>{}\"> @keep", "<script a='\"x' b=\"".repeat(8_000)),
+        ),
+        ("tilde_multiline_no_tick_80k", format!("~\n{}@keep", "a\n".repeat(80_000))),
+        (
+            "tilde_multiline_utf8_trailing_tick_80k",
+            format!("~\n{}`@drop` @keep", "🎉\n".repeat(80_000)),
+        ),
+        ("varied_unclosed_backticks", format!("{varied_ticks}@keep")),
+        ("dense_url_at_tokens_10k", format!("https://ex.test/{} @keep", "(@drop)".repeat(10_000))),
+    ];
+    let want_keep: std::collections::BTreeSet<String> = ["keep".to_string()].into_iter().collect();
+    let start = std::time::Instant::now();
+    for (label, payload) in &adversarial {
+        let (direct, roles) = extract_mentions_and_roles(payload, &json!({}));
+        assert_eq!(direct, want_keep, "adversarial '{label}' direct mismatch");
+        assert!(roles.is_empty(), "adversarial '{label}' roles mismatch");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "adversarial O(n) mention scan exceeded budget: {:?}",
+        start.elapsed()
+    );
+    assert_no_after_errors(&st);
+}
+
 

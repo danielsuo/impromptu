@@ -86,6 +86,7 @@ pub const MAX_NODE_ID_BYTES: usize = 256;
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_TASK_UPDATED: &str = "task.updated";
+pub const EVENT_TASK_REVIEWED: &str = "task.reviewed";
 pub const EVENT_TASK_APPROVED: &str = "task.approved";
 pub const EVENT_TASK_UNBLOCKED: &str = "task.unblocked";
 pub const EVENT_TASK_NEEDS_DECISION: &str = "task.needs_decision";
@@ -283,9 +284,16 @@ impl TaskResolution {
 pub struct TaskDecision {
     pub id: String,
     pub kind: DecisionKind,
+    #[serde(default)]
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_blocked: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<String>,
     pub requested_by: String,
     pub requested_at_ms: i64,
     #[serde(default)]
@@ -300,7 +308,14 @@ pub struct TaskDecision {
 pub struct TaskDecisionRecord {
     pub id: String,
     pub kind: DecisionKind,
+    #[serde(default)]
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<String>,
     pub answer: String,
     pub resolved_by: String,
     pub resolved_at_ms: i64,
@@ -653,7 +668,8 @@ pub fn is_pure_dependency_sequencing_reason(reason: &str) -> bool {
     const NON_DEP_HOLD_MARKERS: &[&str] = &[
         "human:",
         "external:",
-        crate::review::TAG_PREFIX_WAITING,
+        "agent:",
+        "role:",
         "owner",
         "approval",
         "sign-off",
@@ -1043,6 +1059,10 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discussion_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<TaskResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
@@ -1370,14 +1390,15 @@ pub struct TaskLinkResp {
     pub dag_epoch: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskDecideAction {
+    #[default]
     Open,
     Resolve,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDecideReq {
     #[serde(default)]
@@ -1388,8 +1409,14 @@ pub struct TaskDecideReq {
     pub kind: Option<DecisionKind>,
     #[serde(default)]
     pub question: Option<String>,
+    #[serde(default)]
+    pub why_blocked: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub options: Vec<String>,
+    #[serde(default)]
+    pub recommendation: Option<String>,
+    #[serde(default)]
+    pub decider: Option<String>,
     #[serde(default)]
     pub decision_id: Option<String>,
     #[serde(default)]

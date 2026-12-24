@@ -12,6 +12,12 @@
       color: var(--imp-fg);
       overflow: clip;
     }
+    :scope:is([hidden], [data-pane-inactive='true'], [data-detail-hidden='true']) {
+      content-visibility: hidden;
+      contain: layout style paint;
+      visibility: hidden;
+      pointer-events: none;
+    }
     :scope[hidden] { display: none; }
 
     /* Quiet docked grab pill: zero titlebar height, reveals on hover/:focus-within/coarse. */

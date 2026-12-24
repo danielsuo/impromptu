@@ -669,6 +669,7 @@ async fn tasks_and_pulse_live_vim_style_cooperation() {
                 resume_status: Some(TaskStatus::InProgress),
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -702,6 +703,7 @@ async fn tasks_and_pulse_live_vim_style_cooperation() {
                 resume_status: Some(TaskStatus::Todo),
                 inbox_id: None,
                 expected_version: None,
+                ..Default::default()
             },
         )
         .unwrap()
@@ -2054,4 +2056,341 @@ async fn tasks_api_triage_excludes_terminal_resurfaces_expired_defer_and_filters
     assert!(exp.get("url").is_none() || exp["url"].is_null(), "unsafe URL stripped");
     assert_eq!(exp["context"]["re_triage_reason"], "defer_expired");
     assert!(exp["context"].get("related_tasks").is_none(), "untrusted prose never links tasks");
+}
+
+#[tokio::test]
+async fn tasks_m23_lazy_discussion_shared_scoping_deleted_origin_and_three_part_decide() {
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_m23_api.db",
+        |s, _| {
+            let human = Caller::human("owner").unwrap();
+            let worker = Caller::agent("worker1").unwrap();
+            s.commit_as(
+                &human,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("msg-shared".into()),
+                        tags: vec!["message".into()],
+                        owner: "human:owner".into(),
+                        body: json!({
+                            "body": "Split this request into two tasks",
+                            "author": "human:owner",
+                        }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("msg-gone".into()),
+                        tags: vec!["message".into()],
+                        owner: "human:owner".into(),
+                        body: json!({
+                            "body": "Will be deleted",
+                            "author": "human:owner",
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+            s.commit_as(
+                &worker,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("act-root".into()),
+                        tags: vec!["message".into(), "channel:ops".into()],
+                        owner: "agent:worker1".into(),
+                        body: json!({
+                            "body": "[task] internal coordination",
+                            "author": "agent:worker1",
+                            "channel": "ops",
+                            "thread_id": "act-root",
+                            "node_id": "t-sib-a",
+                        }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("msg-q-paired".into()),
+                        tags: vec!["message".into()],
+                        owner: "agent:worker1".into(),
+                        body: json!({
+                            "body": "Which rollout option?",
+                            "author": "agent:worker1",
+                            "node_id": "t-dec-m23",
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+        },
+        |c| c,
+    )
+    .await;
+
+    let count_messages = || {
+        store
+            .node_query(impromptu_store::NodeQuery {
+                tags: vec!["message".into()],
+                limit: Some(200),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|n| !n.deleted)
+            .count()
+    };
+    let initial_msgs = count_messages();
+
+    // 1. Lazy 0:1 task: POST + GET create zero empty chat threads/messages.
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks",
+        &[],
+        Some(&json!({ "id": "t-zero", "title": "Standalone task", "status": "in_progress" })),
+        201,
+    )
+    .await;
+    let d0 = http_json(u.addr, "GET", "/api/tasks/t-zero", &[], None, 200).await;
+    assert!(d0["discussion_thread_id"].is_null());
+    assert!(d0["thread_id"].is_null());
+    assert_eq!(d0["shared_thread"], false);
+    assert_eq!(d0["thread"].as_array().unwrap().len(), 0);
+    assert_eq!(count_messages(), initial_msgs, "GET must not create an empty thread");
+
+    // First PATCH reply lazily creates and CAS-binds discussion_thread_id;
+    // second PATCH reply and Chat POST /api/reply share that exact thread.
+    let r1 = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-zero",
+        &[],
+        Some(&json!({ "reply": "First steering note" })),
+        200,
+    )
+    .await;
+    let tid = r1["discussion_thread_id"].as_str().unwrap().to_string();
+    assert_eq!(r1["reply_id"].as_str(), Some(tid.as_str()));
+    assert_eq!(r1["task"]["discussion_thread_id"].as_str(), Some(tid.as_str()));
+
+    let r2 = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-zero",
+        &[],
+        Some(&json!({ "reply": "Second steering note" })),
+        200,
+    )
+    .await;
+    assert_eq!(r2["discussion_thread_id"].as_str(), Some(tid.as_str()));
+    assert_ne!(r2["reply_id"].as_str(), Some(tid.as_str()));
+
+    let chat_rep = http_json(
+        u.addr,
+        "POST",
+        "/api/reply",
+        &[],
+        Some(&json!({ "thread_id": tid, "body": "Reply from Chat" })),
+        201,
+    )
+    .await;
+    let chat_id = chat_rep["message"]["id"].as_str().unwrap().to_string();
+
+    let d1 = http_json(u.addr, "GET", "/api/tasks/t-zero", &[], None, 200).await;
+    assert_eq!(d1["discussion_thread_id"].as_str(), Some(tid.as_str()));
+    assert_eq!(d1["thread_channel"], "main");
+    let bodies: Vec<&str> = d1["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert!(bodies.contains(&"First steering note"), "bodies={bodies:?}");
+    assert!(bodies.contains(&"Second steering note"), "bodies={bodies:?}");
+    assert!(bodies.contains(&"Reply from Chat"), "bodies={bodies:?}");
+    assert!(d1["thread"].as_array().unwrap().iter().any(|m| m["id"] == chat_id));
+
+    // 2. Deleted origin renders calm stub and reply falls back to a fresh canonical thread.
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks",
+        &[],
+        Some(&json!({
+            "id": "t-del-orig",
+            "title": "Deleted origin task",
+            "origin_message_id": "msg-gone",
+        })),
+        201,
+    )
+    .await;
+    let human = Caller::human("owner").unwrap();
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: "msg-gone".into(),
+                actor: human.principal.clone(),
+            }],
+        )
+        .unwrap();
+    let d_del = http_json(u.addr, "GET", "/api/tasks/t-del-orig", &[], None, 200).await;
+    // StoreRead::Node filters out soft-deleted rows (deleted=0), so build_origin_entry emits
+    // the calm unavailable stub (and "Origin message deleted" when a deleted Node is supplied).
+    assert_eq!(d_del["origins"][0]["exists"], false);
+    assert_eq!(d_del["origins"][0]["stub"], "Origin message unavailable");
+    let r_del = http_json(
+        u.addr,
+        "PATCH",
+        "/api/tasks/t-del-orig",
+        &[],
+        Some(&json!({ "reply": "Continue after deleted origin" })),
+        200,
+    )
+    .await;
+    let new_tid = r_del["discussion_thread_id"].as_str().unwrap();
+    assert_ne!(new_tid, "msg-gone");
+    assert_eq!(r_del["reply_id"].as_str(), Some(new_tid));
+
+    // 3. 1:N shared discussion thread + activity_thread separation.
+    for sid in ["t-sib-a", "t-sib-b"] {
+        http_json(
+            u.addr,
+            "POST",
+            "/api/tasks",
+            &[],
+            Some(&json!({
+                "id": sid,
+                "title": format!("Sibling {sid}"),
+                "channel": "ops",
+                "origin_message_id": "msg-shared",
+            })),
+            201,
+        )
+        .await;
+    }
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-sib-a".into(),
+                patch: json!({
+                    "thread_id": "act-root",
+                    "activity_thread_id": "act-root",
+                }),
+                actor: human.principal.clone(),
+            }],
+        )
+        .unwrap();
+    let d_sib = http_json(u.addr, "GET", "/api/tasks/t-sib-a", &[], None, 200).await;
+    assert_eq!(d_sib["discussion_thread_id"], "msg-shared");
+    assert_eq!(d_sib["thread_channel"], "main");
+    assert_eq!(d_sib["shared_thread"], true);
+    assert_eq!(d_sib["activity_thread_id"], "act-root");
+    assert!(d_sib["thread"].as_array().unwrap().iter().all(|m| m["id"] != "act-root"));
+    assert!(d_sib["activity_thread"].as_array().unwrap().iter().any(|m| m["id"] == "act-root"));
+    assert!(d_sib["activity_thread"].as_array().unwrap().iter().all(|m| m["id"] != "msg-shared"));
+
+    // 4. 3-part decision open/resolve pairs with swarm WaitTarget & clears paired message wait.
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks",
+        &[],
+        Some(&json!({ "id": "t-dec-m23", "title": "Rollout decision", "status": "in_progress" })),
+        201,
+    )
+    .await;
+    // Non-human decider fails before mutating the task.
+    http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/t-dec-m23/decide",
+        &[],
+        Some(&json!({
+            "action": "open",
+            "why_blocked": "Need ruling",
+            "decider": "agent:worker1",
+        })),
+        400,
+    )
+    .await;
+    let unchanged = http_json(u.addr, "GET", "/api/tasks/t-dec-m23", &[], None, 200).await;
+    assert_eq!(unchanged["task"]["status"], "in_progress");
+
+    let opened = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/t-dec-m23/decide",
+        &[],
+        Some(&json!({
+            "action": "open",
+            "kind": "choice",
+            "why_blocked": "Canary needs a rollout cap.",
+            "options": ["10%", "50%"],
+            "recommendation": "10% — safest blast radius",
+            "decider": "human:owner",
+        })),
+        200,
+    )
+    .await;
+    assert_eq!(opened["task"]["status"], "needs_decision");
+    assert_eq!(opened["task"]["decision"]["why_blocked"], "Canary needs a rollout cap.");
+    assert_eq!(opened["task"]["decision"]["options"], json!(["10%", "50%"]));
+    assert_eq!(opened["task"]["decision"]["recommendation"], "10% — safest blast radius");
+    assert_eq!(opened["task"]["decision"]["decider"], "human:owner");
+    assert!(
+        opened["task"]["waiting_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["wait_target"] == "human:owner" && w["kind"] == "human" && w["id"] == "owner"),
+        "expected WaitTarget human:owner: {}",
+        opened["task"]["waiting_on"]
+    );
+    let dec_id = opened["task"]["decision"]["id"].as_str().unwrap().to_string();
+
+    // Link paired question message with the same human WaitTarget and verify resolve clears both.
+    let mut dec_val = opened["task"]["decision"].clone();
+    dec_val["message_id"] = json!("msg-q-paired");
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "t-dec-m23".into(),
+                patch: json!({ "decision": dec_val }),
+                actor: human.principal.clone(),
+            }],
+        )
+        .unwrap();
+    impromptu_swarm::set_waiting_on_typed(
+        &store,
+        &Caller::agent("worker1").unwrap(),
+        impromptu_swarm::SetWaitingOnReq {
+            node_id: "msg-q-paired".into(),
+            add: vec!["human:owner".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let resolved = http_json(
+        u.addr,
+        "POST",
+        "/api/tasks/t-dec-m23/decide",
+        &[],
+        Some(&json!({
+            "action": "resolve",
+            "decision_id": dec_id,
+            "answer": "10%",
+        })),
+        200,
+    )
+    .await;
+    assert_eq!(resolved["task"]["status"], "in_progress");
+    assert_eq!(resolved["task"]["waiting_on"], json!([]));
+    assert_eq!(resolved["task"]["decision_history"][0]["why_blocked"], "Canary needs a rollout cap.");
+    assert_eq!(resolved["task"]["decision_history"][0]["recommendation"], "10% — safest blast radius");
+    let q_node = store.node_get("msg-q-paired").unwrap().unwrap();
+    assert!(impromptu_swarm::collect_waiting_tags(&q_node.tags).is_empty());
 }

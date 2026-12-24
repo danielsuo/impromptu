@@ -1513,6 +1513,15 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     assert_eq!(swarm_p[0]["search"]["detailActionId"], "search-thread");
     assert_eq!(swarm_p[1]["id"], "agents");
     assert_eq!(swarm_p[1]["navWidget"], "swarm.agents_pet");
+    assert_eq!(swarm_p[1]["layout"], "split");
+    assert_eq!(swarm_p[1]["widget"], "swarm.agents");
+    assert_eq!(swarm_p[1]["detailWidget"], "swarm.agent_detail");
+    assert_eq!(swarm_p[1]["detailTitle"], "Agent");
+    assert_eq!(swarm_p[1]["detailParam"], "agent");
+    assert_eq!(swarm_p[1]["split"]["ratios"], json!([0.6, 0.4]));
+    assert_eq!(swarm_p[1]["split"]["minSizesPx"], json!([360, 320]));
+    assert_eq!(swarm_p[1]["split"]["persistKey"], "swarm.agents.split");
+    assert_eq!(swarm_p[1]["split"]["allowSwapFloat"], false);
 
     let tasks_p = &find_plugin(&full, "tasks")["pages"][0];
     assert_eq!(tasks_p["layout"], "split");
@@ -1529,6 +1538,15 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
 
     let quota_p = &find_plugin(&full, "models")["pages"][0];
     assert_eq!(quota_p["navWidget"], "models.quota_pill");
+    assert_eq!(quota_p["layout"], "split");
+    assert_eq!(quota_p["widget"], "models.quota");
+    assert_eq!(quota_p["detailWidget"], "models.quota_detail");
+    assert_eq!(quota_p["detailTitle"], "Quota detail");
+    assert_eq!(quota_p["detailParam"], "focus");
+    assert_eq!(quota_p["split"]["ratios"], json!([0.6, 0.4]));
+    assert_eq!(quota_p["split"]["minSizesPx"], json!([360, 320]));
+    assert_eq!(quota_p["split"]["persistKey"], "models.quota.split");
+    assert_eq!(quota_p["split"]["allowSwapFloat"], false);
     assert_eq!(quota_p["offline"]["rowBudgetPct"], 75);
     assert_eq!(quota_p["offline"]["edgeBudgetPct"], 5);
     let alias_ids: Vec<&str> = quota_p["aliases"]
@@ -1610,7 +1628,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     let only_wb_pages = collect_page_map(&only_wb);
     let remaining_pages: Vec<&str> = only_wb_pages.values().flatten().map(String::as_str).collect();
     assert_eq!(remaining_pages, vec!["settings"]);
-    assert_eq!(collect_all_layout_ids(&only_wb), vec!["default", "settings"]);
+    assert_eq!(collect_all_layout_ids(&only_wb), vec!["default"]);
     let gr = raw_http(ui.addr, "GET", "/guardrails?window=5m", &[], None).await;
     assert_eq!(gr.status, 303);
     assert!(
@@ -1754,7 +1772,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     assert_eq!(omitted_map.keys().cloned().collect::<Vec<_>>(), vec!["tasks", "workbench"]);
     assert_eq!(find_plugin(&omitted, "tasks")["pages"], find_plugin(&full, "tasks")["pages"]);
     assert_eq!(find_plugin(&omitted, "workbench")["pages"], find_plugin(&full, "workbench")["pages"]);
-    assert_eq!(collect_all_layout_ids(&omitted), vec!["tasks", "default", "settings"]);
+    assert_eq!(collect_all_layout_ids(&omitted), vec!["default"]);
     let v_before = omitted["ui_version"].as_str().expect("ui_version").to_string();
 
     let updated_tasks_toml = std::fs::read_to_string(plugins_root_dir().join("tasks/plugin.toml"))
@@ -1786,7 +1804,7 @@ async fn mvp_plugins_publishes_first_party_pages_and_omits_disabled_or_absent_pl
     let wb_only_map = collect_page_map(&wb_only);
     assert_eq!(wb_only_map.len(), 1);
     assert_eq!(wb_only_map["workbench"], vec!["settings"]);
-    assert_eq!(collect_all_layout_ids(&wb_only), vec!["default", "settings"]);
+    assert_eq!(collect_all_layout_ids(&wb_only), vec!["default"]);
     ui_wb_only.end().await;
 }
 
@@ -2183,6 +2201,600 @@ allow = ["widgets"]
     assert_eq!(raw_http(ui.addr, "GET", frame_url, &[], None).await.status, 404);
     assert_eq!(pmap_rm["workbench"], vec!["settings"]);
     assert_eq!(pmap_rm["tasks"], vec!["tasks"]);
+
+    ui.end().await;
+}
+
+fn render_scaffold_template(
+    tmpl_path: &std::path::Path,
+    vars: &[(&str, &str)],
+) -> String {
+    let mut out = std::fs::read_to_string(tmpl_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", tmpl_path.display()));
+    for &(k, v) in vars {
+        out = out.replace(&format!("{{{{{k}}}}}"), v);
+    }
+    assert!(
+        !out.contains("{{"),
+        "unreplaced placeholder in {}: {out}",
+        tmpl_path.display()
+    );
+    out
+}
+
+#[tokio::test]
+async fn scaffolded_create_plugin_pages_publish_cleanly_through_mvp_plugins() {
+    let repo_root = plugins_root_dir()
+        .parent()
+        .expect("repo root")
+        .to_path_buf();
+    let skill_dir = repo_root.join("skills/create-plugin");
+    let tmpl_dir = skill_dir.join("templates");
+    let scaffold_py = skill_dir.join("scripts/scaffold.py");
+    assert!(scaffold_py.is_file(), "missing {}", scaffold_py.display());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let user_plugins = tmp.path().join("user_plugins");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&user_plugins).expect("mkdir user_plugins");
+    let oop_dir = user_plugins.join("my-notes");
+    let asset_dir = user_plugins.join("quick-docs");
+    let inproc_dir = tmp.path().join("builtins/local-board");
+    let py_bin = ["python3", "/usr/bin/python3"].into_iter().find(|bin| {
+        std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+
+    if let Some(py) = py_bin {
+        for (name, flavor, extra, out) in [
+            ("my-notes", "oop", &["--lang", "sh"][..], &oop_dir),
+            ("quick-docs", "asset", &[][..], &asset_dir),
+            ("local-board", "inproc", &[][..], &inproc_dir),
+        ] {
+            let res = std::process::Command::new(py)
+                .arg("-B")
+                .arg(&scaffold_py)
+                .arg(name)
+                .args(["--flavor", flavor])
+                .args(extra)
+                .args(["--with-page", "--no-imp-check", "--out"])
+                .arg(out)
+                .output()
+                .expect("run scaffold.py");
+            assert!(
+                res.status.success(),
+                "scaffold.py {name} failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    } else {
+        // Hermetic fallback when python3 is absent: render the exact shipped templates.
+        for (name, snake, pascal, title, flavor, page_tmpl, caps, cmd, out) in [
+            (
+                "my-notes",
+                "my_notes",
+                "MyNotes",
+                "My Notes",
+                "oop",
+                "shared/page_frame.toml.tmpl",
+                r#"["tools", "events.observe", "widgets"]"#,
+                r#"["sh", "run.sh"]"#,
+                &oop_dir,
+            ),
+            (
+                "quick-docs",
+                "quick_docs",
+                "QuickDocs",
+                "Quick Docs",
+                "asset",
+                "shared/page_frame.toml.tmpl",
+                r#"["widgets"]"#,
+                "",
+                &asset_dir,
+            ),
+            (
+                "local-board",
+                "local_board",
+                "LocalBoard",
+                "Local Board",
+                "inproc",
+                "shared/page_module.toml.tmpl",
+                r#"["events.observe", "widgets"]"#,
+                "",
+                &inproc_dir,
+            ),
+        ] {
+            std::fs::create_dir_all(out).expect("mkdir scaffold");
+            let slash_lines = format!("slash = \"{name}\"\nslash_arg_param = \"q\"");
+            let page_block = render_scaffold_template(
+                &tmpl_dir.join(page_tmpl),
+                &[
+                    ("NAME", name),
+                    ("SNAKE", snake),
+                    ("TITLE", title),
+                    ("PAGE_ID", name),
+                    ("PAGE_SLASH_LINES", &slash_lines),
+                ],
+            )
+            .trim_end_matches('\n')
+            .to_string();
+            let desc = format!("{title} plugin for Impromptu.");
+            let tool_name = format!("{snake}_ping");
+            let tool_desc = format!("Return a greeting from the {name} plugin.");
+            let manifest = render_scaffold_template(
+                &tmpl_dir.join(format!("{flavor}/plugin.toml.tmpl")),
+                &[
+                    ("NAME", name),
+                    ("PASCAL", pascal),
+                    ("TITLE", title),
+                    ("DESCRIPTION_TOML", &desc),
+                    ("CMD_TOML", cmd),
+                    ("SKILLS_LINE", ""),
+                    ("CONTRACTS_BLOCK", ""),
+                    ("CAPABILITIES_TOML", caps),
+                    ("SETUP_BLOCK", ""),
+                    ("CONFIG_SCHEMA_BLOCK", ""),
+                    ("TOOL_NAME", &tool_name),
+                    ("TOOL_DESCRIPTION_TOML", &tool_desc),
+                    ("WIDGET_BLOCK", ""),
+                    ("PAGE_BLOCK", &page_block),
+                ],
+            );
+            std::fs::write(out.join("plugin.toml"), manifest).expect("write manifest");
+        }
+        std::fs::write(oop_dir.join("run.sh"), "#!/bin/sh\nexit 0\n").expect("write run.sh");
+        std::fs::create_dir_all(inproc_dir.join("ui")).expect("mkdir ui");
+        let css = render_scaffold_template(
+            &tmpl_dir.join("shared/page_module.css.tmpl"),
+            &[("KEBAB", "local-board")],
+        );
+        std::fs::write(inproc_dir.join("ui/local-board.css"), css).expect("write css");
+    }
+
+    // Strict manifest validation of both [[ui.pages]] and [[ui.blocks]] for each scaffolded plugin.
+    for (name, dir, ring) in [
+        ("my-notes", &oop_dir, impromptu_services::blocks::TrustRing::Ring2),
+        ("quick-docs", &asset_dir, impromptu_services::blocks::TrustRing::Ring2),
+        ("local-board", &inproc_dir, impromptu_services::blocks::TrustRing::Ring1a),
+    ] {
+        let raw = std::fs::read_to_string(dir.join("plugin.toml")).expect("read plugin.toml");
+        let doc: serde_json::Value =
+            impromptu_core::config::parse_toml_str(&raw).expect("parse toml");
+        let raw_pages = doc["ui"]["pages"].as_array().expect("ui.pages").clone();
+        let pages = impromptu_services::contracts::arch_pages::parse_plugin_pages_checked(
+            name, raw_pages,
+        )
+        .unwrap_or_else(|e| panic!("{name} failed strict [[ui.pages]]: {e}"));
+        assert_eq!(pages.len(), 1);
+        let blocks = impromptu_services::blocks::parse_ui_blocks_toml(name, &raw, ring)
+            .unwrap_or_else(|e| panic!("{name} failed strict [[ui.blocks]]: {e:?}"));
+        assert_eq!(blocks.len(), 1);
+    }
+
+    // Provide compiled ui/dist entrypoints matching the scaffolded TypeScript stubs.
+    for dir in [&oop_dir, &asset_dir] {
+        std::fs::create_dir_all(dir.join("ui/dist")).expect("mkdir dist");
+        std::fs::write(dir.join("ui/dist/page.js"), "export function mount() {}\n")
+            .expect("write page.js");
+    }
+    std::fs::create_dir_all(inproc_dir.join("ui/dist")).expect("mkdir dist");
+    std::fs::write(
+        inproc_dir.join("ui/dist/index.js"),
+        "export function registerWidgets() {}\n",
+    )
+    .expect("write index.js");
+
+    let cfg_path = cfg_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[plugins.my-notes]\nallow = [\"widgets\"]\n\n[plugins.quick-docs]\nallow = [\"widgets\"]\n",
+    )
+    .expect("write config.toml");
+
+    let (ui, _, _) = Ui::start_seeded(
+        "scaffolded_create_plugin_pages",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![oop_dir.clone(), asset_dir.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([inproc_dir.clone()])
+                .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "workbench",
+                    assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                }])
+        },
+    )
+    .await;
+
+    let snap = fetch_mvp_plugins_and_assert_inline_parity(ui.addr).await;
+    let find = |name: &str| {
+        snap["enabled"]
+            .as_array()
+            .expect("enabled array")
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in /api/mvp/plugins: {snap}"))
+    };
+
+    let origin = format!("http://{}", ui.addr);
+    for (name, block_kind, title) in [
+        ("my-notes", "my_notes.page", "My Notes"),
+        ("quick-docs", "quick_docs.page", "Quick Docs"),
+    ] {
+        let entry = find(name);
+        assert_eq!(entry["trust"], "sandboxed", "{entry}");
+        assert_eq!(entry["ring"], "ring2", "{entry}");
+        assert!(entry.get("entryUrl").is_none(), "{entry}");
+        assert_eq!(entry["omnibox"]["enabled"], true, "{entry}");
+        assert_eq!(entry["blocks"][0]["kind"], block_kind, "{entry}");
+        assert_eq!(entry["blocks"][0]["representations"][0]["paradigm"], "imp.frame@1");
+        let pg = &entry["pages"][0];
+        assert_eq!(pg["id"], name);
+        assert_eq!(pg["title"], title);
+        assert_eq!(pg["icon"], "file");
+        assert_eq!(pg["mode"], "frame");
+        assert_eq!(pg["nav"], "primary");
+        assert_eq!(pg["navOrder"], 60);
+        assert_eq!(pg["params"], json!(["q"]));
+        assert_eq!(pg["filterParams"], json!(["q"]));
+        assert_eq!(pg["slash"], name);
+        assert_eq!(pg["slashArgParam"], "q");
+        let frame_url = pg["frameUrl"].as_str().expect("frameUrl");
+        assert_eq!(raw_http(ui.addr, "GET", frame_url, &[], None).await.status, 200);
+        let mint = raw_http(
+            ui.addr,
+            "POST",
+            "/api/frame",
+            &[
+                ("content-type", "application/json"),
+                ("origin", origin.as_str()),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            Some(&format!(r#"{{"srcUrl":"{frame_url}"}}"#)),
+        )
+        .await;
+        assert_eq!(mint.status, 201, "{name} frame mint: {}", mint.body());
+    }
+
+    let inproc = find("local-board");
+    assert_eq!(inproc["trust"], "first-party", "{inproc}");
+    assert!(inproc["entryUrl"].as_str().is_some_and(|u| u.ends_with("/ui/dist/index.js")));
+    assert_eq!(inproc["blocks"][0]["kind"], "local_board.page");
+    assert_eq!(inproc["pages"][0]["id"], "local-board");
+    assert_eq!(inproc["pages"][0]["mode"], "module");
+    assert_eq!(inproc["pages"][0]["widget"], "local_board.page");
+    assert_eq!(inproc["pages"][0]["icon"], "file");
+
+    ui.end().await;
+}
+
+/// Hermetic M2b integration test (zero `impromptu_views` crate dependency): verifies dynamic
+/// `/?view=v_<slug>` projection, `MAX_PAGES_PER_PLUGIN` cap, `/api/mvp/plugins` + `/` ETag
+/// invalidation across promote/soft-close/restore/class-trash/disable, and `TenancyMode::MultiUser`
+/// + `DeviceScope::ReadOnly` paired-device isolation.
+#[tokio::test]
+async fn mvp_plugins_promoted_view_pages_etag_multi_user_and_readonly_isolation() {
+    use impromptu_store::{Caller, NodePutReq};
+    use impromptu_ui::device_auth::{
+        DeviceAuthStore, DeviceScope, PairStartInput, DEFAULT_PAIR_TTL_SECS,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let views_dir = tmp.path().join("builtins").join("views");
+    std::fs::create_dir_all(views_dir.join("ui/dist")).expect("mkdir views");
+    std::fs::write(
+        views_dir.join("plugin.toml"),
+        r#"name = "views"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/sh", "-c", "exec cat"]
+handshake = false
+[ui]
+entry = "ui/dist/index.js"
+[[ui.pages]]
+id = "views"
+title = "Views"
+description = "Browse views."
+icon = "eye"
+nav = "none"
+mode = "module"
+layout = "pane"
+widget = "views.catalog"
+slash = "views"
+"#,
+    )
+    .expect("write views manifest");
+    std::fs::write(views_dir.join("ui/dist/index.js"), "export function registerWidgets() {}\n")
+        .expect("write views entry");
+
+    let empty_user = tmp.path().join("empty_user");
+    let auth_dir = tmp.path().join("auth");
+    std::fs::create_dir_all(&empty_user).expect("mkdir user");
+    std::fs::create_dir_all(&auth_dir).expect("mkdir auth");
+    let cfg_path = tmp.path().join("config.toml");
+    let mu_toml = r#"[plugins.rbac]
+enabled = true
+[plugins.rbac.tenancy]
+mode = "multi_user"
+owners = ["human:owner"]
+[plugins.rbac.tenancy.members]
+"human:alice" = "member"
+"human:bob" = "member"
+"#;
+    std::fs::write(&cfg_path, mu_toml).expect("write cfg");
+
+    let (ui, _db, store) = Ui::start_seeded(
+        "mvp_promoted_views_m2b.db",
+        |_, _| {},
+        |mut cfg| {
+            cfg.config_path = Some(cfg_path.clone());
+            cfg.plugin_roots = vec![empty_user.clone()];
+            cfg.hot_reload = false;
+            cfg.auth_token = Some("owner-static-tok".into());
+            cfg.device_auth = true;
+            cfg.auth_dir = Some(auth_dir.clone());
+            cfg.with_builtin_plugin_roots([views_dir.clone()])
+                .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+                    plugin: "workbench",
+                    assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+                }])
+        },
+    )
+    .await;
+
+    let hello: Value =
+        serde_json::from_str(raw_http(ui.addr, "GET", "/api/hello", &[], None).await.body())
+            .expect("hello");
+    let instance_id = hello["instance_id"].as_str().unwrap().to_string();
+    let pair_store = DeviceAuthStore::open(&auth_dir).expect("auth store");
+    let mint = |principal: &str, scope: DeviceScope| {
+        pair_store
+            .start_pairing(PairStartInput {
+                principal: principal.into(),
+                scope,
+                label: Some(format!("{principal}-{scope:?}")),
+                ttl_secs: DEFAULT_PAIR_TTL_SECS,
+                base_url: None,
+                instance_id: instance_id.clone(),
+            })
+            .expect("pair")
+            .qr_code
+    };
+    let exchange = |code: String| async move {
+        let body = json!({ "code": code, "platform": "ios" }).to_string();
+        let r = raw_http(
+            ui.addr,
+            "POST",
+            "/api/auth/pair/exchange",
+            &[("Content-Type", "application/json")],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(r.status, 200, "exchange: {}", r.body());
+        let v: Value = serde_json::from_str(r.body()).unwrap();
+        format!("Bearer {}", v["access_token"].as_str().unwrap())
+    };
+    let alice_ro = exchange(mint("human:alice", DeviceScope::ReadOnly)).await;
+    let bob_own = exchange(mint("human:bob", DeviceScope::Owner)).await;
+    let static_auth = "Bearer owner-static-tok";
+
+    let etag_of = |headers: &str| -> String {
+        headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("missing etag in:\n{headers}"))
+    };
+    let put = |actor: &str, id: &str, tags: &[&str], body: Value| {
+        store
+            .node_put(
+                &Caller::new(actor),
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|s| (*s).into()).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .expect("node_put");
+    };
+
+    // Baseline 200 + 304 for alice on /api/mvp/plugins and /.
+    let r0 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro)], None).await;
+    assert_eq!(r0.status, 200, "{}", r0.body());
+    let e0 = etag_of(&r0.headers);
+    let m0: Value = serde_json::from_str(r0.body()).unwrap();
+    assert_eq!(collect_page_map(&m0)["views"], vec!["views"]);
+    assert_eq!(
+        raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e0)], None).await.status,
+        304
+    );
+    let sh0 = raw_http(ui.addr, "GET", "/", &[("Authorization", &alice_ro)], None).await;
+    assert_eq!(sh0.status, 200);
+    let se0 = etag_of(&sh0.headers);
+
+    let mk_cls = |lifecycle: &str| {
+        json!({
+            "id": "vc_ops",
+            "slug": "ops",
+            "title": "Ops",
+            "description": "Ops",
+            "icon": "eye",
+            "origin": "user",
+            "paradigm": "imp.markdown@1",
+            "class_version": 1,
+            "lkg_version": 1,
+            "spec": { "title": "Ops", "content": "ok" },
+            "spec_sha256": "a".repeat(64),
+            "params_schema": {},
+            "capabilities": { "capabilities": ["ui.read"] },
+            "granted_manifest": { "capabilities": ["ui.read"] },
+            "data_ownership": { "shared_reads": [] },
+            "supported_surfaces": ["grid", "page"],
+            "default_size_slot": "md",
+            "ring": "ring3a",
+            "trust": "sandboxed",
+            "tainted": false,
+            "lifecycle": lifecycle,
+        })
+    };
+    let mk_inst = |id: &str, lifecycle: &str, slug: &str, nav: &str, order: u32, scope: Option<&str>| {
+        let mut placement = json!({
+            "workspace_id": "default",
+            "page_slug": slug,
+            "page_nav": nav,
+            "order": order,
+            "size_slot": "md",
+            "pinned": false,
+        });
+        if let Some(sc) = scope {
+            placement["workspace_scope"] = json!(sc);
+        }
+        json!({
+            "id": id,
+            "class_id": "vc_ops",
+            "upgrade_policy": "follow_latest",
+            "surface": "page",
+            "placement": placement,
+            "param_values": {},
+            "filter_state": {},
+            "lifecycle": lifecycle,
+        })
+    };
+
+    // Seed promoted pages for alice (personal, primary), bob (personal), shared, and agent.
+    let ptags = &["view_instance", "view:surface:page", "status:active"];
+    put("human:alice", "vc_ops", &["view_class", "status:active"], mk_cls("active"));
+    put("human:alice", "vi_a", ptags, mk_inst("vi_a", "active", "v_alice", "primary", 1, None));
+    put("human:bob", "vi_b", ptags, mk_inst("vi_b", "active", "v_bob", "none", 2, None));
+    put("human:bob", "vi_sh", ptags, mk_inst("vi_sh", "active", "v_shared", "none", 3, Some("shared")));
+    put("agent:bot", "vi_ag", ptags, mk_inst("vi_ag", "active", "v_agent", "none", 4, None));
+
+    // Promote busts both /api/mvp/plugins and / ETags and matches inline #imp-mvp-plugins.
+    let r1 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e0)], None).await;
+    assert_eq!(r1.status, 200, "stale 304 after promote");
+    let e1 = etag_of(&r1.headers);
+    assert_ne!(e0, e1);
+    let m1: Value = serde_json::from_str(r1.body()).unwrap();
+    assert_eq!(collect_page_map(&m1)["views"], vec!["views", "v_alice", "v_shared"]);
+    let vp = m1["enabled"].as_array().unwrap().iter().find(|e| e["name"] == "views").unwrap();
+    let pa = vp["pages"].as_array().unwrap().iter().find(|p| p["id"] == "v_alice").unwrap();
+    assert_eq!(pa["nav"], json!("primary"));
+    assert_eq!(pa["widget"], json!("views.page"));
+    assert_eq!(pa["paramDefaults"]["view_id"], json!("vi_a"));
+    assert_eq!(pa["slash"], json!("v_alice"));
+    assert_eq!(pa["omnibox"], json!(true));
+    assert_eq!(
+        raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e1)], None).await.status,
+        304
+    );
+    let sh1 = raw_http(ui.addr, "GET", "/", &[("Authorization", &alice_ro), ("If-None-Match", &se0)], None).await;
+    assert_eq!(sh1.status, 200, "stale shell 304 after promote");
+    assert_eq!(extract_inline_mvp_plugins(sh1.body())["enabled"], m1["enabled"]);
+
+    // Bob attempting to spoof x-impromptu-principal: human:alice fails closed (403), and Bob's
+    // own request never 304s on alice's ETag or sees v_alice.
+    let rb = raw_http(
+        ui.addr,
+        "GET",
+        "/api/mvp/plugins",
+        &[("Authorization", &bob_own), ("x-impromptu-principal", "human:alice"), ("If-None-Match", &e1)],
+        None,
+    )
+    .await;
+    assert_eq!(rb.status, 403, "spoofed device principal must fail closed: {}", rb.body());
+    let rb_clean = raw_http(
+        ui.addr,
+        "GET",
+        "/api/mvp/plugins",
+        &[("Authorization", &bob_own), ("If-None-Match", &e1)],
+        None,
+    )
+    .await;
+    assert_eq!(rb_clean.status, 200, "cross-viewer ETag must not 304");
+    let mb_clean: Value = serde_json::from_str(rb_clean.body()).unwrap();
+    assert_eq!(collect_page_map(&mb_clean)["views"], vec!["views", "v_bob", "v_shared"]);
+
+    // Anonymous static bearer in multi_user leaks zero promoted pages and gets 403 on /api/views + /api/ui/construct.
+    let ra = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", static_auth)], None).await;
+    assert_eq!(ra.status, 200);
+    let ma: Value = serde_json::from_str(ra.body()).unwrap();
+    assert_eq!(collect_page_map(&ma)["views"], vec!["views"]);
+    assert_eq!(raw_http(ui.addr, "GET", "/api/views/instances", &[("Authorization", static_auth)], None).await.status, 403);
+    let construct_body = json!({ "session_id": "s-ro", "stage": "shell", "title": "No" }).to_string();
+    assert_eq!(
+        raw_http(ui.addr, "POST", "/api/ui/construct", &[("Authorization", static_auth), ("Content-Type", "application/json")], Some(&construct_body)).await.status,
+        403
+    );
+
+    // DeviceScope::ReadOnly cannot mutate views or call POST /api/ui/construct (even non-live stage).
+    let move_body = json!({ "surface": "grid" }).to_string();
+    assert_eq!(
+        raw_http(ui.addr, "POST", "/api/views/instances/vi_a/move", &[("Authorization", &alice_ro), ("Content-Type", "application/json")], Some(&move_body)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(ui.addr, "POST", "/api/views/instances/vi_a/move", &[("Authorization", &alice_ro), ("x-impromptu-principal", "human:owner"), ("Content-Type", "application/json")], Some(&move_body)).await.status,
+        403
+    );
+    assert_eq!(
+        raw_http(ui.addr, "POST", "/api/ui/construct", &[("Authorization", &alice_ro), ("Content-Type", "application/json")], Some(&construct_body)).await.status,
+        403
+    );
+    // Bob cannot render or move alice's or agent's personal instance in multi_user.
+    let bob_ren = raw_http(ui.addr, "GET", "/api/views/render?instance_id=vi_a", &[("Authorization", &bob_own)], None).await;
+    assert_eq!(bob_ren.status, 403, "bob render vi_a: {}", bob_ren.body());
+    let bob_mv_a = raw_http(ui.addr, "POST", "/api/views/instances/vi_a/move", &[("Authorization", &bob_own), ("Content-Type", "application/json")], Some(&move_body)).await;
+    assert_eq!(bob_mv_a.status, 403, "bob move vi_a: {}", bob_mv_a.body());
+    let bob_mv_ag = raw_http(ui.addr, "POST", "/api/views/instances/vi_ag/move", &[("Authorization", &bob_own), ("Content-Type", "application/json")], Some(&move_body)).await;
+    assert_eq!(bob_mv_ag.status, 403, "bob move vi_ag: {}", bob_mv_ag.body());
+
+    // Soft-close -> ETag flips & v_alice disappears; restore -> ETag flips & returns.
+    put("human:alice", "vi_a", &["view_instance", "view:surface:page", "status:soft_closed"], mk_inst("vi_a", "soft_closed", "v_alice", "primary", 1, None));
+    let r2 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e1)], None).await;
+    assert_eq!(r2.status, 200, "stale 304 after soft-close");
+    let e2 = etag_of(&r2.headers);
+    assert_eq!(collect_page_map(&serde_json::from_str(r2.body()).unwrap())["views"], vec!["views", "v_shared"]);
+
+    put("human:alice", "vi_a", ptags, mk_inst("vi_a", "active", "v_alice", "primary", 1, None));
+    let r3 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e2)], None).await;
+    assert_eq!(r3.status, 200, "stale 304 after restore");
+    let e3 = etag_of(&r3.headers);
+    assert_eq!(collect_page_map(&serde_json::from_str(r3.body()).unwrap())["views"], vec!["views", "v_alice", "v_shared"]);
+
+    // Exceeding MAX_PAGES_PER_PLUGIN (8) caps cleanly at 8 total pages (1 static + 7 promoted).
+    for i in 0..8 {
+        let id = format!("vi_x{i}");
+        let slug = format!("v_extra{i}");
+        put("human:alice", &id, ptags, mk_inst(&id, "active", &slug, "none", 10 + i, None));
+    }
+    let r4 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e3)], None).await;
+    assert_eq!(r4.status, 200);
+    let e4 = etag_of(&r4.headers);
+    assert_eq!(collect_page_map(&serde_json::from_str(r4.body()).unwrap())["views"].len(), 8);
+
+    // Trashing the backing class drops every promoted page and invalidates ETag.
+    put("human:alice", "vc_ops", &["view_class", "status:trashed"], mk_cls("trashed"));
+    let r5 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e4)], None).await;
+    assert_eq!(r5.status, 200, "stale 304 after class trash");
+    let e5 = etag_of(&r5.headers);
+    assert_eq!(collect_page_map(&serde_json::from_str(r5.body()).unwrap())["views"], vec!["views"]);
+
+    // Re-activating class then disabling plugins/views removes views and all v_<slug> routes.
+    put("human:alice", "vc_ops", &["view_class", "status:active"], mk_cls("active"));
+    std::fs::write(&cfg_path, format!("{mu_toml}\n[plugins.views]\nenabled = false\n")).expect("disable views");
+    let r6 = raw_http(ui.addr, "GET", "/api/mvp/plugins", &[("Authorization", &alice_ro), ("If-None-Match", &e5)], None).await;
+    assert_eq!(r6.status, 200, "stale 304 after disable");
+    let m6: Value = serde_json::from_str(r6.body()).unwrap();
+    assert!(!collect_page_map(&m6).contains_key("views"));
+    assert_eq!(raw_http(ui.addr, "GET", "/api/views/classes", &[("Authorization", &alice_ro)], None).await.status, 404);
 
     ui.end().await;
 }

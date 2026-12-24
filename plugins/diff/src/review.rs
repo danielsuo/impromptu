@@ -4,6 +4,95 @@
 
 use super::*;
 
+pub(super) fn snapshot_node_unchanged(
+    existing: &Node,
+    tags: &[String],
+    body_map: &serde_json::Map<String, Value>,
+) -> bool {
+    if existing.deleted {
+        return false;
+    }
+    let Some(old_obj) = existing.body.as_object() else {
+        return false;
+    };
+    let old_tags: BTreeSet<String> = existing.tags.iter().cloned().collect();
+    let new_tags: BTreeSet<String> =
+        tags.iter().map(|t| normalize_tag(t).unwrap_or_else(|_| t.clone())).collect();
+    if old_tags != new_tags {
+        return false;
+    }
+    let old_count = old_obj.keys().filter(|k| k.as_str() != "updated_at_ms").count();
+    let new_count = body_map.keys().filter(|k| k.as_str() != "updated_at_ms").count();
+    if old_count != new_count {
+        return false;
+    }
+    body_map
+        .iter()
+        .filter(|(k, _)| k.as_str() != "updated_at_ms")
+        .all(|(k, v)| old_obj.get(k) == Some(v))
+}
+
+pub(super) fn decode_det_tour(
+    node: &Node,
+    snapshot_hash: &str,
+    base_snapshot_hash: Option<&str>,
+) -> Option<ChangeTour> {
+    if node.deleted {
+        return None;
+    }
+    let t = serde_json::from_value::<ChangeTour>(node.body.get("tour")?.clone()).ok()?;
+    (t.snapshot_hash == snapshot_hash
+        && t.base_snapshot_hash.as_deref() == base_snapshot_hash
+        && t.coverage.verified)
+        .then_some(t)
+}
+
+fn read_snapshot_chunked(
+    store: &Store,
+    reads: Vec<StoreRead>,
+) -> Result<Vec<StoreReadResult>, DiffError> {
+    if reads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(reads.len());
+    for chunk in reads.chunks(MAX_SNAPSHOT_READS) {
+        let snap = store.read_snapshot(chunk.to_vec()).map_err(DiffError::Internal)?;
+        if snap.results.len() != chunk.len() {
+            return Err(DiffError::Internal(format!(
+                "store snapshot returned {} results for {} reads",
+                snap.results.len(),
+                chunk.len()
+            )));
+        }
+        out.extend(snap.results);
+    }
+    Ok(out)
+}
+
+fn nodes_by_tags_read(tags: Vec<String>) -> StoreRead {
+    StoreRead::Nodes {
+        owner: None,
+        tags,
+        any_tags: Vec::new(),
+        exclude_tags: Vec::new(),
+        limit: None,
+    }
+}
+
+fn expect_node(res: Option<StoreReadResult>, label: &str) -> Result<Option<Node>, DiffError> {
+    match res {
+        Some(StoreReadResult::Node(n)) => Ok(n.filter(|x| !x.deleted)),
+        _ => Err(DiffError::Internal(format!("unexpected snapshot result for {label}"))),
+    }
+}
+
+fn expect_nodes(res: Option<StoreReadResult>, label: &str) -> Result<Vec<Node>, DiffError> {
+    match res {
+        Some(StoreReadResult::Nodes(ns)) => Ok(ns),
+        _ => Err(DiffError::Internal(format!("unexpected snapshot result for {label}"))),
+    }
+}
+
 impl DiffEngine {
     // -----------------------------------------------------------------------
     // `diff/ingest_review`, `diff/review`, `diff/reanchor`
@@ -649,37 +738,169 @@ impl DiffEngine {
             validate_rev_spec("snapshot_hash", sh).map_err(DiffError::Invalid)?;
         }
         let change_key = self.resolve_change_key(&cref)?;
-        let rev_node = self
-            .store
-            .node_get(&review_node_id(&change_key))
-            .map_err(DiffError::Internal)?
-            .filter(|n| !n.deleted);
-        let review = rev_node.as_ref().map(node_to_review_view).transpose()?;
-
-        let target_snap =
-            self.lookup_cached_or_stored(&change_key, req.snapshot_hash.as_deref(), None)?;
-        let target_tour = match &target_snap {
+        let change_tag = format!("{TAG_PREFIX_CHANGE}{change_key}");
+        let cached_snap =
+            lock_or_recover(&self.cache).get(&change_key, req.snapshot_hash.as_deref());
+        let mut head_reads = vec![
+            StoreRead::Node { id: review_node_id(&change_key) },
+            nodes_by_tags_read(vec![TAG_DIFF_COMMENT.into(), change_tag.clone()]),
+            StoreRead::Node { id: progress_node_id(&change_key, &caller.principal) },
+            nodes_by_tags_read(vec![TAG_DIFF_TOUR.into(), change_tag]),
+        ];
+        let had_cached_snap = match &cached_snap {
             Some((snap, _)) => {
-                self.load_cached_tour(&change_key, &snap.rev.snapshot_hash, None)?
+                head_reads.push(StoreRead::Node {
+                    id: tour_node_id(
+                        &change_key,
+                        &snap.rev.snapshot_hash,
+                        None,
+                        DIFF_SCHEMA_VERSION,
+                        GENERATOR_DETERMINISTIC,
+                    ),
+                });
+                true
             }
-            None => None,
+            None => {
+                head_reads.push(StoreRead::Node { id: snapshot_node_id(&change_key) });
+                false
+            }
+        };
+        let mut head_res = read_snapshot_chunked(&self.store, head_reads)?.into_iter();
+        let rev_node = expect_node(head_res.next(), "diff_review")?;
+        let comment_nodes = expect_nodes(head_res.next(), "diff_comment")?;
+        let prog_node = expect_node(head_res.next(), "diff_progress")?;
+        let tour_nodes = expect_nodes(head_res.next(), "diff_tour")?;
+        let fifth_node = expect_node(head_res.next(), "diff_snapshot_or_tour")?;
+
+        let review = rev_node.as_ref().map(node_to_review_view).transpose()?;
+        let target_snap = if had_cached_snap {
+            cached_snap
+        } else if let Some(ref sn) = fifth_node {
+            match self.decode_stored_snapshot(sn)? {
+                Some((snap, diffs))
+                    if req.snapshot_hash.as_deref().is_none_or(|w| snap.rev.snapshot_hash == w) =>
+                {
+                    lock_or_recover(&self.cache).insert(snap.clone(), diffs.clone(), false);
+                    Some((snap, diffs))
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
 
-        let comment_nodes = self
-            .store
-            .node_query(NodeQuery {
-                tags: vec![TAG_DIFF_COMMENT.into(), format!("{TAG_PREFIX_CHANGE}{change_key}")],
-                ..Default::default()
-            })
-            .map_err(DiffError::Internal)?;
+        let mut target_tour = match &target_snap {
+            Some((snap, _)) => self
+                .select_cached_tour(&tour_nodes, &snap.rev.snapshot_hash, None)
+                .or_else(|| {
+                    had_cached_snap
+                        .then_some(fifth_node.as_ref())
+                        .flatten()
+                        .and_then(|n| decode_det_tour(n, &snap.rev.snapshot_hash, None))
+                }),
+            None => None,
+        };
+        let pending_det_tour_id = match (&target_snap, &target_tour, had_cached_snap) {
+            (Some((snap, _)), None, false) => Some(tour_node_id(
+                &change_key,
+                &snap.rev.snapshot_hash,
+                None,
+                DIFF_SCHEMA_VERSION,
+                GENERATOR_DETERMINISTIC,
+            )),
+            _ => None,
+        };
 
-        let mut all_views = Vec::with_capacity(comment_nodes.len());
-        let mut unresolved_count = 0u32;
-        for node in &comment_nodes {
-            if node.deleted {
-                continue;
+        let live_comments: Vec<&Node> = comment_nodes.iter().filter(|n| !n.deleted).collect();
+        let mut edge_reads = Vec::with_capacity(live_comments.len() + 1);
+        for node in &live_comments {
+            edge_reads.push(StoreRead::Edges {
+                src: None,
+                dst: Some(Handle::Node(node.id.clone()).as_str()),
+                kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+            });
+        }
+        let mut reply_indices = Vec::new();
+        for (idx, node) in live_comments.iter().enumerate() {
+            if has_tag(&node.tags, TAG_DIFF_REPLY)
+                && node.body.get("parent_id").and_then(Value::as_str).is_none()
+            {
+                reply_indices.push(idx);
+                edge_reads.push(StoreRead::Edges {
+                    src: Some(node.id.clone()),
+                    dst: None,
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                });
             }
-            let mut view = self.node_to_comment_view(node)?;
+        }
+        if let Some(ref det_id) = pending_det_tour_id {
+            edge_reads.push(StoreRead::Node { id: det_id.clone() });
+        }
+        let mut edge_res = read_snapshot_chunked(&self.store, edge_reads)?.into_iter();
+
+        let mut derived_srcs_by_idx: Vec<Vec<String>> = Vec::with_capacity(live_comments.len());
+        let mut unique_srcs: BTreeSet<String> = BTreeSet::new();
+        for _ in &live_comments {
+            match edge_res.next() {
+                Some(StoreReadResult::Edges(edges)) => {
+                    let srcs: Vec<String> = edges.into_iter().map(|e| e.src).collect();
+                    for s in &srcs {
+                        unique_srcs.insert(s.clone());
+                    }
+                    derived_srcs_by_idx.push(srcs);
+                }
+                _ => return Err(DiffError::Internal("unexpected snapshot result for derived_from edges".into())),
+            }
+        }
+        let mut reply_parents: BTreeMap<usize, String> = BTreeMap::new();
+        for idx in reply_indices {
+            if let Some(StoreReadResult::Edges(edges)) = edge_res.next() {
+                if let Some(pid) =
+                    edges.into_iter().find_map(|e| e.dst.strip_prefix("node:").map(str::to_string))
+                {
+                    reply_parents.insert(idx, pid);
+                }
+            }
+        }
+        if pending_det_tour_id.is_some() {
+            if let (Some((snap, _)), Some(det_node)) =
+                (&target_snap, expect_node(edge_res.next(), "det_tour")?)
+            {
+                target_tour = decode_det_tour(&det_node, &snap.rev.snapshot_hash, None);
+            }
+        }
+
+        let mut valid_tasks: BTreeSet<String> = BTreeSet::new();
+        if !unique_srcs.is_empty() {
+            let task_reads = unique_srcs.into_iter().map(|id| StoreRead::Node { id }).collect();
+            for res in read_snapshot_chunked(&self.store, task_reads)? {
+                if let Some(n) = expect_node(Some(res), "linked_task")? {
+                    if has_tag(&n.tags, TAG_TASK) {
+                        valid_tasks.insert(n.id);
+                    }
+                }
+            }
+        }
+
+        let mut all_views = Vec::with_capacity(live_comments.len());
+        let mut unresolved_count = 0u32;
+        for (idx, node) in live_comments.into_iter().enumerate() {
+            let parent_id = node
+                .body
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| reply_parents.remove(&idx));
+            let linked_task_ids: BTreeSet<String> = derived_srcs_by_idx[idx]
+                .iter()
+                .filter(|s| valid_tasks.contains(*s))
+                .cloned()
+                .collect();
+            let mut view = Self::node_to_comment_view_with(
+                node,
+                parent_id,
+                linked_task_ids.into_iter().collect(),
+            )?;
             if !view.is_reply && view.status != CommentStatus::Resolved {
                 unresolved_count = unresolved_count.saturating_add(1);
             }
@@ -714,7 +935,7 @@ impl DiffEngine {
             .filter(|c| req.author_kind.is_none_or(|ak| c.author.kind == ak))
             .collect();
 
-        let progress = self.load_progress(&change_key, &caller.principal)?;
+        let progress = prog_node.map(|n| node_to_progress_view(&n, &change_key, &caller.principal));
 
         Ok(DiffReviewResp {
             schema_version: DIFF_SCHEMA_VERSION,

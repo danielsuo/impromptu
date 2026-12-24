@@ -94,8 +94,8 @@ config file, and SQLite `Store` serve both experimentation and live daily work:
     changes additive for at least one release/LKG cycle so rolling back to
     `.lkg` or `.lkg.prev` never fails to boot.
 5.  **Clean Personal Branch Layering**: Personal extensions prefer Ring 2/3a
-    seams (`SKILL.md`, `[[tools]]`, `ViewSpec`, `/widget_frame`, OOP
-    `plugin.toml`) first and carry Rust/UI patches on personal branches atop
+    seams (`SKILL.md`, `[[tools]]`, `ViewSpec`, `<imp-frame>` / `/api/frame`,
+    OOP `plugin.toml`) first and carry Rust/UI patches on personal branches atop
     clean upstream releases rather than mutating shared `deployed` trees.
 
 --------------------------------------------------------------------------------
@@ -191,7 +191,7 @@ solves both:
 Users improve Impromptu at two distinct layers:
 
 -   **Zero-fork extensions (preferred first)**: Ring 2/3a declarative skills
-    (`SKILL.md`), `[[tools]]`, `ViewSpec` / `/widget_frame` UI panes, custom
+    (`SKILL.md`), `[[tools]]`, `ViewSpec` / `<imp-frame>` UI panes, custom
     `.tmux` windows, and external `plugin.toml` binaries under
     `$XDG_CONFIG_HOME/impromptu/` (`skills/hacking-impromptu/SKILL.md`). These
     survive upstream `deployed` upgrades automatically with zero merge

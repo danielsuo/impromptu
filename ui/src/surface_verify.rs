@@ -38,14 +38,20 @@ fn is_allowed_sdk_import(spec: &str) -> bool {
         return rest.ends_with(".js") && !rest.contains('/') && is_clean_rel_import(rest);
     }
     if let Some(rest) = spec.strip_prefix("@imp/core/") {
-        let stem = rest.strip_suffix(".js").unwrap_or(rest);
-        if matches!(
-            stem,
-            "client" | "platform" | "sw" | "transports/sse_worker" | "transports/store" | "webmcp/server"
-        ) {
+        if !is_clean_rel_import(rest) || crate::frame::is_frame_excluded_core_rel(rest) {
             return false;
         }
-        return is_clean_rel_import(rest);
+        let stem = rest
+            .strip_suffix(".js")
+            .or_else(|| rest.strip_suffix(".mjs"))
+            .unwrap_or(rest);
+        if stem == "transport" {
+            return true;
+        }
+        if let Some(manifest) = crate::asset_pack::try_embedded_asset_manifest() {
+            return manifest.assets.contains_key(&format!("ui/core/{stem}.js"));
+        }
+        return true;
     }
     false
 }

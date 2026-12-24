@@ -41,8 +41,9 @@ layers, and WebMCP drivable commands), consult `GET /llms.txt` and
         or class/instance add/move/edit/fork/delete lifecycle -> **`views`**
         (`ui/skills/views/SKILL.md`; pair with **`ui-construct`** for live SSE
         build choreography).
-    -   `.layout.json` layouts, Workbench panes, OOP `plugin.toml` `[[widgets]]`,
-        `/widget_frame`, cross-pane selection sync, or `<=768px` tab collapse ->
+    -   `.layout.json` layouts, Workbench panes, OOP `plugin.toml`
+        `[[ui.blocks]]` / `[[widgets]]`, `<imp-frame>` (`/api/frame`),
+        cross-pane selection sync, or `<=768px` tab collapse ->
         **`create-layout`**.
     -   Stateful interaction mechanics (latched pull-to-refresh, `0ms`
         optimistic dismiss, command palette, URL state, scroll-anchor/drag
@@ -76,9 +77,8 @@ Widget Archetype             | Reference Guide                                  
     persist external/connector data into `Store` first (`Nodes` or plugin
     `[[tables]]`), and drive widgets reactively from `@imp/core` Store/SSE
     subscriptions (or `ViewSpec` `sources` with `read: { Nodes: ... }`, or
-    `window.IMP_WIDGET.onUpdate` in `/widget_frame`). Never
-    build ephemeral client-side polling loops that repopulate data and wipe DOM
-    on every tick.
+    `window.impFrame.onSync` in `<imp-frame>`). Never build ephemeral
+    client-side polling loops that repopulate data and wipe DOM on every tick.
     2.  **Zero-flicker reconciliation**: Deduplicate unchanged source snapshots
     before re-rendering, and patch existing DOM nodes cleanly via `@imp/core`
     reactive signals (`ui/core/reactive.ts`, `ui/core/state.ts`) rather than

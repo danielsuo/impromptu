@@ -688,6 +688,19 @@ pub enum TriageAction {
     Accept,
     Reject,
     Defer,
+    Reopen,
+}
+
+impl TriageAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Accept => "accept",
+            Self::Reject => "reject",
+            Self::Defer => "defer",
+            Self::Reopen => "reopen",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -723,11 +736,32 @@ pub struct TriageResp {
     pub bindings: Vec<FlywheelBinding>,
 }
 
+/// Optional M2.1 mutation extensions for [`handle_triage_rpc_ext`] (`specs/flywheel.md` §§3.1–3.4).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TriageMutationOpts {
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub client_op_id: Option<String>,
+}
+
 /// Extended RPC input for `flywheel/triage` supporting UI-detailed payloads & store targeting.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TriageRpcInput {
     #[serde(flatten)]
     pub base: TriageReq,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub client_op_id: Option<String>,
     #[serde(default)]
     pub source_filter: Option<String>,
     #[serde(default)]
@@ -742,7 +776,21 @@ pub struct TriageRpcOutput {
     #[serde(flatten)]
     pub base: TriageResp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::control::ProofReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_payload: Option<Value>,
+}
+
+/// Extra details returned by [`handle_triage_rpc_ext`] to build a [`crate::control::ProofReceipt`].
+#[derive(Clone, Debug)]
+pub struct TriageExtOutcome {
+    pub resp: TriageResp,
+    pub actor: String,
+    pub store_seq: u64,
+    pub touched_ids: Vec<String>,
+    pub cancelled_execution_id: Option<String>,
+    pub reopen_external_handle: Option<crate::triage::ExecutionHandle>,
+    pub door: crate::control::DoorClass,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -841,6 +889,16 @@ pub fn commit_binding_cas(
     expected_version: Option<u64>,
     trace_event: Option<(&str, Value)>,
 ) -> Result<(), String> {
+    commit_binding_cas_seq(store, caller, binding, expected_version, trace_event).map(|_| ())
+}
+
+pub(crate) fn commit_binding_cas_seq(
+    store: &Store,
+    caller: &Caller,
+    binding: &FlywheelBinding,
+    expected_version: Option<u64>,
+    trace_event: Option<(&str, Value)>,
+) -> Result<u64, String> {
     let body = serde_json::to_value(binding)
         .map_err(|e| format!("serialize flywheel_binding '{}': {e}", binding.binding_id))?;
     let mut ops = vec![CommitOp::PutNode {
@@ -873,7 +931,7 @@ pub fn commit_binding_cas(
         .collect();
     store
         .commit_as(caller, &preconditions, &ops)
-        .map(|_| ())
+        .map(|res| res.head_seq)
         .map_err(|e| e.to_string())
 }
 
@@ -885,6 +943,85 @@ pub fn handle_triage_rpc(
     config: &FlywheelConfig,
     req: &TriageReq,
 ) -> Result<TriageResp, TriageRpcError> {
+    handle_triage_rpc_ext(
+        store,
+        caller,
+        is_store_host,
+        config,
+        req,
+        &TriageMutationOpts::default(),
+    )
+    .map(|o| o.resp)
+}
+
+fn executor_is_external(config: &FlywheelConfig, exec_id: Option<&str>) -> bool {
+    let Some(id) = exec_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    config
+        .executors
+        .iter()
+        .find(|e| e.id.trim().eq_ignore_ascii_case(id))
+        .is_some_and(|e| e.effective_kind().eq_ignore_ascii_case("external"))
+}
+
+fn validate_triage_priority(raw: Option<i64>) -> Result<Option<i64>, TriageRpcError> {
+    let Some(p) = raw else {
+        return Ok(None);
+    };
+    if !(0..=4).contains(&p) {
+        return Err(TriageRpcError::InvalidParams(format!(
+            "priority must be within 0..=4 (got {p})"
+        )));
+    }
+    Ok(Some(p))
+}
+
+fn is_store_task_unclaimed(store: &Store, task: &Node) -> bool {
+    let status = task
+        .tags
+        .iter()
+        .find_map(|t| t.strip_prefix("status:"))
+        .or_else(|| task.body.get("status").and_then(Value::as_str))
+        .unwrap_or("todo")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(status.as_str(), "todo" | "queued" | "cancelled" | "canceled") {
+        return false;
+    }
+    let has_owner = task
+        .body
+        .get("owner")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_worker = task
+        .body
+        .get("dispatched_worker")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_submitted = task
+        .body
+        .get("submitted_cl")
+        .and_then(Value::as_u64)
+        .is_some_and(|cl| cl > 0);
+    let has_lock = store
+        .node_get(&format!("lock:{}", task.id))
+        .ok()
+        .flatten()
+        .is_some_and(|l| !l.deleted);
+    !has_owner && !has_worker && !has_submitted && !has_lock
+}
+
+/// Applies a [`TriageReq`] with M2.1 options (`priority`, `expected_version`, `note`,
+/// `client_op_id`, `TriageAction::Reopen`) and returns [`TriageExtOutcome`] for receipt building.
+pub fn handle_triage_rpc_ext(
+    store: &Store,
+    caller: &Caller,
+    is_store_host: bool,
+    config: &FlywheelConfig,
+    req: &TriageReq,
+    opts: &TriageMutationOpts,
+) -> Result<TriageExtOutcome, TriageRpcError> {
     if req.action == TriageAction::List {
         let all = load_all_bindings(store).map_err(TriageRpcError::Internal)?;
         let filter = req
@@ -930,13 +1067,28 @@ pub fn handle_triage_rpc(
                 status_ok && source_ok && id_filter.is_none_or(|id| b.binding_id == id)
             })
             .collect();
-        return Ok(TriageResp {
-            ok: true,
-            changed: false,
-            binding: None,
-            bindings,
+        return Ok(TriageExtOutcome {
+            resp: TriageResp {
+                ok: true,
+                changed: false,
+                binding: None,
+                bindings,
+            },
+            actor: caller.principal.clone(),
+            store_seq: store.head_seq().unwrap_or(0),
+            touched_ids: Vec::new(),
+            cancelled_execution_id: None,
+            reopen_external_handle: None,
+            door: crate::control::DoorClass::Read,
         });
     }
+
+    if opts.priority.is_some() && req.action != TriageAction::Accept {
+        return Err(TriageRpcError::InvalidParams(
+            "priority is only valid for triage action 'accept'".to_string(),
+        ));
+    }
+    let validated_priority = validate_triage_priority(opts.priority)?;
 
     let actor = verify_human_triage_caller(caller, is_store_host, req.caller_principal.as_deref())?;
     let commit_caller = if is_store_host {
@@ -952,6 +1104,21 @@ pub fn handle_triage_rpc(
             "flywheel binding '{binding_id}' not found"
         )));
     };
+    if let Some(expected_ver) = opts.expected_version {
+        if node.version != expected_ver {
+            return Err(TriageRpcError::Conflict(format!(
+                "stale version for '{}': expected {expected_ver}, current {}",
+                binding.binding_id, node.version
+            )));
+        }
+    }
+    let audit_note = opts
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| req.reason.clone());
 
     let now_ms = epoch_now_ms();
     match req.action {
@@ -1010,24 +1177,53 @@ pub fn handle_triage_rpc(
                 None
             };
             let already_same = binding.triage_state.is_accepted_for(expected)
+                && validated_priority.is_none_or(|p| binding.priority == p)
                 && requested_exec.as_deref().is_none_or(|e| {
                     binding
                         .executor_name
                         .as_deref()
                         .is_some_and(|cur| cur.eq_ignore_ascii_case(e))
                 });
+            let eff_exec = requested_exec
+                .as_deref()
+                .or(binding.executor_name.as_deref());
+            let door = if executor_is_external(config, eff_exec) {
+                crate::control::DoorClass::OneWay
+            } else {
+                crate::control::DoorClass::TwoWay
+            };
             if already_same {
-                return Ok(TriageResp {
-                    ok: true,
-                    changed: false,
-                    binding: Some(binding),
-                    bindings: Vec::new(),
+                return Ok(TriageExtOutcome {
+                    resp: TriageResp {
+                        ok: true,
+                        changed: false,
+                        binding: Some(binding),
+                        bindings: Vec::new(),
+                    },
+                    actor,
+                    store_seq: store.head_seq().unwrap_or(0),
+                    touched_ids: Vec::new(),
+                    cancelled_execution_id: None,
+                    reopen_external_handle: None,
+                    door,
                 });
             }
             if let Some(exec_id) = requested_exec {
                 if binding.execution_id.is_none() {
                     binding.executor_name = Some(exec_id);
                 }
+            }
+            if let Some(prio) = validated_priority {
+                binding.priority = prio;
+                if let Some(meta) = binding.metadata.as_object_mut() {
+                    meta.insert("priority".into(), json!(prio));
+                }
+            }
+            let was_cancelled = binding.execution_phase == ExecutionPhase::Cancelled;
+            if was_cancelled {
+                binding.execution_phase = ExecutionPhase::AwaitingTriage;
+                binding.last_reported_phase = None;
+                binding.execution_id = None;
             }
             binding.triage_state = TriageState::Accepted {
                 accepted_by: actor.clone(),
@@ -1040,11 +1236,11 @@ pub fn handle_triage_rpc(
                 at_ms: now_ms,
                 revision: binding.revision_fingerprint.clone(),
                 executor: binding.executor_name.clone(),
-                note: req.reason.clone(),
+                note: audit_note,
                 until_ms: None,
             });
             binding.updated_at_ms = now_ms;
-            commit_binding_cas(
+            let store_seq = commit_binding_cas_seq(
                 store,
                 &commit_caller,
                 &binding,
@@ -1053,11 +1249,14 @@ pub fn handle_triage_rpc(
                     EVENT_TRACE_FLYWHEEL_TRIAGE,
                     json!({
                         "action": "accept",
+                        "door": door.as_str(),
                         "actor": actor,
                         "source_name": binding.source_name,
                         "source_item_id": binding.source_item_id,
                         "revision_fingerprint": binding.revision_fingerprint,
                         "executor": binding.executor_name,
+                        "priority": binding.priority,
+                        "op_id": opts.client_op_id,
                     }),
                 )),
             )
@@ -1068,11 +1267,20 @@ pub fn handle_triage_rpc(
                     TriageRpcError::Internal(e)
                 }
             })?;
-            Ok(TriageResp {
-                ok: true,
-                changed: true,
-                binding: Some(binding),
-                bindings: Vec::new(),
+            let bid = binding.binding_id.clone();
+            Ok(TriageExtOutcome {
+                resp: TriageResp {
+                    ok: true,
+                    changed: true,
+                    binding: Some(binding),
+                    bindings: Vec::new(),
+                },
+                actor,
+                store_seq,
+                touched_ids: vec![bid],
+                cancelled_execution_id: None,
+                reopen_external_handle: None,
+                door,
             })
         }
         TriageAction::Reject => {
@@ -1089,6 +1297,13 @@ pub fn handle_triage_rpc(
                     )));
                 }
             }
+            let door = if binding.execution_id.is_some()
+                && executor_is_external(config, binding.executor_name.as_deref())
+            {
+                crate::control::DoorClass::OneWay
+            } else {
+                crate::control::DoorClass::TwoWay
+            };
             binding.triage_state = TriageState::Rejected {
                 rejected_by: actor.clone(),
                 rejected_at: now_ms,
@@ -1101,14 +1316,14 @@ pub fn handle_triage_rpc(
                 at_ms: now_ms,
                 revision: binding.revision_fingerprint.clone(),
                 executor: binding.executor_name.clone(),
-                note: req.reason.clone(),
+                note: audit_note.clone(),
                 until_ms: None,
             });
             if !binding.execution_phase.is_terminal() {
                 binding.execution_phase = ExecutionPhase::Cancelled;
             }
             binding.updated_at_ms = now_ms;
-            commit_binding_cas(
+            let store_seq = commit_binding_cas_seq(
                 store,
                 &commit_caller,
                 &binding,
@@ -1117,11 +1332,14 @@ pub fn handle_triage_rpc(
                     EVENT_TRACE_FLYWHEEL_TRIAGE,
                     json!({
                         "action": "reject",
+                        "door": door.as_str(),
                         "actor": actor,
                         "source_name": binding.source_name,
                         "source_item_id": binding.source_item_id,
                         "revision_fingerprint": binding.revision_fingerprint,
                         "reason": req.reason,
+                        "note": opts.note,
+                        "op_id": opts.client_op_id,
                     }),
                 )),
             )
@@ -1132,11 +1350,20 @@ pub fn handle_triage_rpc(
                     TriageRpcError::Internal(e)
                 }
             })?;
-            Ok(TriageResp {
-                ok: true,
-                changed: true,
-                binding: Some(binding),
-                bindings: Vec::new(),
+            let bid = binding.binding_id.clone();
+            Ok(TriageExtOutcome {
+                resp: TriageResp {
+                    ok: true,
+                    changed: true,
+                    binding: Some(binding),
+                    bindings: Vec::new(),
+                },
+                actor,
+                store_seq,
+                touched_ids: vec![bid],
+                cancelled_execution_id: None,
+                reopen_external_handle: None,
+                door,
             })
         }
         TriageAction::Defer => {
@@ -1166,11 +1393,11 @@ pub fn handle_triage_rpc(
                 at_ms: now_ms,
                 revision: binding.revision_fingerprint.clone(),
                 executor: binding.executor_name.clone(),
-                note: req.reason.clone(),
+                note: audit_note,
                 until_ms: req.until_ms,
             });
             binding.updated_at_ms = now_ms;
-            commit_binding_cas(
+            let store_seq = commit_binding_cas_seq(
                 store,
                 &commit_caller,
                 &binding,
@@ -1179,11 +1406,13 @@ pub fn handle_triage_rpc(
                     EVENT_TRACE_FLYWHEEL_TRIAGE,
                     json!({
                         "action": "defer",
+                        "door": crate::control::DoorClass::TwoWay.as_str(),
                         "actor": actor,
                         "source_name": binding.source_name,
                         "source_item_id": binding.source_item_id,
                         "until_ms": req.until_ms,
                         "reason": req.reason,
+                        "op_id": opts.client_op_id,
                     }),
                 )),
             )
@@ -1194,11 +1423,237 @@ pub fn handle_triage_rpc(
                     TriageRpcError::Internal(e)
                 }
             })?;
-            Ok(TriageResp {
-                ok: true,
-                changed: true,
-                binding: Some(binding),
-                bindings: Vec::new(),
+            let bid = binding.binding_id.clone();
+            Ok(TriageExtOutcome {
+                resp: TriageResp {
+                    ok: true,
+                    changed: true,
+                    binding: Some(binding),
+                    bindings: Vec::new(),
+                },
+                actor,
+                store_seq,
+                touched_ids: vec![bid],
+                cancelled_execution_id: None,
+                reopen_external_handle: None,
+                door: crate::control::DoorClass::TwoWay,
+            })
+        }
+        TriageAction::Reopen => {
+            let expected = req
+                .expected_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    TriageRpcError::InvalidParams(
+                        "reopen requires 'expected_revision' matching the item's revision_fingerprint"
+                            .to_string(),
+                    )
+                })?;
+            if expected != binding.revision_fingerprint {
+                return Err(TriageRpcError::Conflict(format!(
+                    "stale revision_fingerprint for '{}': expected '{}', current '{}'",
+                    binding.binding_id, expected, binding.revision_fingerprint
+                )));
+            }
+            if matches!(binding.triage_state, TriageState::Pending { .. })
+                && !binding.execution_phase.is_terminal()
+            {
+                return Ok(TriageExtOutcome {
+                    resp: TriageResp {
+                        ok: true,
+                        changed: false,
+                        binding: Some(binding),
+                        bindings: Vec::new(),
+                    },
+                    actor,
+                    store_seq: store.head_seq().unwrap_or(0),
+                    touched_ids: Vec::new(),
+                    cancelled_execution_id: None,
+                    reopen_external_handle: None,
+                    door: crate::control::DoorClass::TwoWay,
+                });
+            }
+            let is_auto_resolved =
+                binding.metadata.get("health_resolved") == Some(&Value::Bool(true));
+            if binding.execution_phase == ExecutionPhase::Landed && !is_auto_resolved {
+                return Err(TriageRpcError::Conflict(format!(
+                    "binding '{}' has already landed and cannot be reopened",
+                    binding.binding_id
+                )));
+            }
+
+            let mut preconds = vec![Precondition::NodeVersion {
+                id: binding.binding_id.clone(),
+                expected: node.version,
+            }];
+            let mut extra_ops: Vec<CommitOp> = Vec::new();
+            let mut touched = vec![binding.binding_id.clone()];
+            let mut cancelled_execution_id: Option<String> = None;
+            let mut reopen_external_handle: Option<ExecutionHandle> = None;
+
+            if matches!(binding.triage_state, TriageState::Accepted { .. }) {
+                if let Some(exec_id) = binding.execution_id.clone() {
+                    if let Some(task_node) = store
+                        .node_get(&exec_id)
+                        .map_err(TriageRpcError::Internal)?
+                        .filter(|n| !n.deleted)
+                    {
+                        if !is_store_task_unclaimed(store, &task_node) {
+                            return Err(TriageRpcError::Conflict(format!(
+                                "cannot reopen accepted binding '{}': execution '{exec_id}' is already claimed or in progress",
+                                binding.binding_id
+                            )));
+                        }
+                        let mut task_tags: Vec<String> = task_node
+                            .tags
+                            .iter()
+                            .filter(|t| !t.starts_with("status:"))
+                            .cloned()
+                            .collect();
+                        task_tags.push("status:cancelled".to_string());
+                        let mut task_body = task_node.body.clone();
+                        if let Some(obj) = task_body.as_object_mut() {
+                            obj.insert(
+                                "status".into(),
+                                Value::String("cancelled".to_string()),
+                            );
+                            obj.insert(
+                                "resolution".into(),
+                                Value::String("cancelled".to_string()),
+                            );
+                            obj.insert(
+                                "cancel_reason".into(),
+                                Value::String(
+                                    req.reason
+                                        .as_deref()
+                                        .unwrap_or("reopened to pending triage")
+                                        .to_string(),
+                                ),
+                            );
+                            obj.insert("updated_at_ms".into(), json!(now_ms));
+                        }
+                        preconds.push(Precondition::NodeVersion {
+                            id: task_node.id.clone(),
+                            expected: task_node.version,
+                        });
+                        extra_ops.push(CommitOp::PutNode {
+                            id: Some(task_node.id.clone()),
+                            tags: task_tags,
+                            owner: task_node.owner.clone(),
+                            body: task_body,
+                        });
+                        touched.push(task_node.id.clone());
+                        cancelled_execution_id = Some(task_node.id);
+                    } else if matches!(
+                        binding.execution_phase,
+                        ExecutionPhase::AwaitingTriage
+                            | ExecutionPhase::Queued
+                            | ExecutionPhase::Cancelled
+                    ) {
+                        if executor_is_external(config, binding.executor_name.as_deref()) {
+                            return Err(TriageRpcError::Conflict(format!(
+                                "cannot reopen accepted binding '{}': external execution '{exec_id}' was already dispatched",
+                                binding.binding_id
+                            )));
+                        }
+                        reopen_external_handle = binding.execution_handle();
+                        cancelled_execution_id = Some(exec_id);
+                    } else {
+                        return Err(TriageRpcError::Conflict(format!(
+                            "cannot reopen accepted binding '{}': execution '{exec_id}' is in phase '{}'",
+                            binding.binding_id,
+                            binding.execution_phase.as_str()
+                        )));
+                    }
+                }
+            }
+
+            let prev_state = match &binding.triage_state {
+                TriageState::Pending { .. } => "pending",
+                TriageState::Accepted { .. } => "accepted",
+                TriageState::Rejected { .. } => "rejected",
+                TriageState::Deferred { .. } => "deferred",
+            };
+            binding.triage_state = TriageState::Pending {
+                re_triage_reason: req.reason.clone(),
+                prior_revision: None,
+            };
+            binding.execution_id = None;
+            binding.execution_url = None;
+            binding.execution_phase = ExecutionPhase::AwaitingTriage;
+            binding.last_reported_phase = None;
+            if let Some(meta) = binding.metadata.as_object_mut() {
+                meta.remove("health_resolved");
+                meta.remove("resolved_at_ms");
+                meta.remove("resolved_rev");
+                meta.remove("resolved_by_trigger");
+            }
+            binding.triage_audit.push(TriageAuditEntry {
+                action: "reopen".to_string(),
+                actor: actor.clone(),
+                at_ms: now_ms,
+                revision: binding.revision_fingerprint.clone(),
+                executor: None,
+                note: audit_note,
+                until_ms: None,
+            });
+            binding.updated_at_ms = now_ms;
+
+            let body = serde_json::to_value(&binding).map_err(|e| {
+                TriageRpcError::Internal(format!(
+                    "serialize flywheel_binding '{}': {e}",
+                    binding.binding_id
+                ))
+            })?;
+            let mut ops = vec![CommitOp::PutNode {
+                id: Some(binding.binding_id.clone()),
+                tags: binding.node_tags(),
+                owner: commit_caller.principal.clone(),
+                body,
+            }];
+            ops.extend(extra_ops);
+            ops.push(CommitOp::EmitEvent {
+                kind: EVENT_TRACE_FLYWHEEL_TRIAGE.to_string(),
+                actor: commit_caller.principal.clone(),
+                target: binding.binding_id.clone(),
+                payload: json!({
+                    "action": "reopen",
+                    "prev_state": prev_state,
+                    "door": crate::control::DoorClass::TwoWay.as_str(),
+                    "actor": actor,
+                    "source_name": binding.source_name,
+                    "source_item_id": binding.source_item_id,
+                    "revision_fingerprint": binding.revision_fingerprint,
+                    "cancelled_execution_id": cancelled_execution_id,
+                    "reason": req.reason,
+                    "op_id": opts.client_op_id,
+                }),
+            });
+            let committed = store
+                .commit_as(&commit_caller, &preconds, &ops)
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("precondition") || msg.contains("version") {
+                        TriageRpcError::Conflict(msg)
+                    } else {
+                        TriageRpcError::Internal(msg)
+                    }
+                })?;
+            Ok(TriageExtOutcome {
+                resp: TriageResp {
+                    ok: true,
+                    changed: true,
+                    binding: Some(binding),
+                    bindings: Vec::new(),
+                },
+                actor,
+                store_seq: committed.head_seq,
+                touched_ids: touched,
+                cancelled_execution_id,
+                reopen_external_handle,
+                door: crate::control::DoorClass::TwoWay,
             })
         }
         TriageAction::List => unreachable!(),
@@ -1509,6 +1964,42 @@ pub(crate) fn serialize_triage_binding_with_labels(
 }
 
 /// Builds a structured 409 CAS conflict JSON payload with the latest refreshed item.
+pub fn build_triage_receipt(
+    outcome: &TriageExtOutcome,
+    action: TriageAction,
+    op_id: Option<&str>,
+) -> crate::control::ProofReceipt {
+    let undo = match (outcome.door, action, outcome.resp.binding.as_ref()) {
+        (
+            crate::control::DoorClass::TwoWay,
+            TriageAction::Accept | TriageAction::Defer | TriageAction::Reject,
+            Some(binding),
+        ) if outcome.resp.changed => Some(crate::control::UndoHint {
+            action: "reopen".to_string(),
+            label: "Undo triage".to_string(),
+            endpoint: format!("/api/flywheel/triage/{}", binding.binding_id),
+            payload: json!({
+                "action": "reopen",
+                "expected_revision": binding.revision_fingerprint,
+            }),
+        }),
+        _ => None,
+    };
+    let resolved_op_id = op_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("triage-{}", outcome.store_seq));
+    crate::control::ProofReceipt {
+        op_id: resolved_op_id,
+        store_seq: outcome.store_seq,
+        door: outcome.door,
+        actor: outcome.actor.clone(),
+        touched_ids: outcome.touched_ids.clone(),
+        undo,
+    }
+}
+
 pub fn build_triage_conflict_payload(
     store: &Store,
     config: &FlywheelConfig,
@@ -1517,17 +2008,20 @@ pub fn build_triage_conflict_payload(
     message: &str,
 ) -> Value {
     let now_ms = epoch_now_ms();
-    let latest = load_binding_node(store, binding_id)
-        .ok()
-        .flatten()
-        .map(|(_, b)| b);
+    let latest_pair = load_binding_node(store, binding_id).ok().flatten();
+    let current_version = latest_pair.as_ref().map(|(n, _)| n.version);
+    let latest = latest_pair.map(|(_, b)| b);
     let current_revision = latest
         .as_ref()
         .map(|b| b.revision_fingerprint.clone())
         .unwrap_or_default();
-    let item_json = latest
+    let mut item_json = latest
         .as_ref()
         .map(|b| serialize_triage_binding(b, config, now_ms));
+    if let (Some(ver), Some(obj)) = (current_version, item_json.as_mut().and_then(Value::as_object_mut))
+    {
+        obj.insert("version".into(), json!(ver));
+    }
     json!({
         "ok": false,
         "error": format!("Item updated since you started reviewing it ({message}). Review the new revision before acting."),
@@ -1535,10 +2029,12 @@ pub fn build_triage_conflict_payload(
         "binding_id": binding_id,
         "expected_revision": expected_revision,
         "current_revision": current_revision,
+        "current_version": current_version,
         "new_revision": current_revision,
         "diff": {
             "expected_revision": expected_revision,
             "current_revision": current_revision,
+            "current_version": current_version,
             "head_sha": latest.as_ref().and_then(|b| b.head_sha.as_deref()),
             "snapshot_id": latest.as_ref().and_then(|b| b.snapshot_id.as_deref()),
             "title": latest.as_ref().map(|b| b.title.as_str()),

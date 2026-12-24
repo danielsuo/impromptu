@@ -290,9 +290,9 @@ Additional Rex server mechanisms verified from the binary and reference pages:
     four-ring placement (`Ring 0` `core/` untouched; `Ring 1` `ui/` handles
     vendor-neutral proxy/auth guards; `imp/` composition root owns thin
     `imp setup tailscale` and `imp pair` CLIs `[planned]`; `Ring 2` 3P plugins
-    stay sandboxed in `/widget_frame` with zero token or `tailscaled` access;
-    `Ring 3a` `~/.config/impromptu/config.toml` holds operator `[ui]` policy,
-    never overridable by `Ring 3b` workspace files).
+    stay sandboxed in `<imp-frame>` (`/api/frame/{cap}`) with zero token or
+    `tailscaled` access; `Ring 3a` `~/.config/impromptu/config.toml` holds
+    operator `[ui]` policy, never overridable by `Ring 3b` workspace files).
 
 ### 2.2 Verified Repository Baseline & Concrete Gaps
 

@@ -66,7 +66,8 @@ async fn run_push_pubsub_parity(b: &dyn StoreBackend) {
     }
     let cu = read_events(b, miss.head_seq, Some(50));
     assert_eq!((cu.len(), cu[0].seq, cu[2].seq), (3, seqs[0], seqs[2]));
-    assert!(cu[0].payload.get("body").is_none());
+    assert_eq!(cu[0].payload.get("body"), Some(&json!({"title": "Watched"})));
+    assert!(cu[0].payload.get("body_omitted").is_none());
     assert_eq!(cu[0].payload.get("tags"), Some(&json!([])));
     assert!(cu[0].payload.get("kind").is_none());
 }

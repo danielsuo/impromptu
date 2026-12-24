@@ -1,0 +1,152 @@
+[
+  {
+    "name": "basic_prose_dedup_punct_and_roles",
+    "text": "Hey @Alex, ping @alex! —@sam. **@pat** (@alex-2); @worker.v2_1-a3? @pm-task-42: @Role:LEAD and @role:reviewer. @trail-",
+    "mentions": ["Alex", "sam", "pat", "alex-2", "worker.v2_1-a3", "pm-task-42", "role:lead", "role:reviewer", "trail"],
+    "suppressed": ["lead", "reviewer"]
+  },
+  {
+    "name": "markdown_inline_and_fenced_code",
+    "text": "Inline `@code1` and `` `@code2` @role:reviewer `` plus\n```ts\nconst u = \"@fence1\";\n```\n   ~~~md\n   @tilde1\n   ~~~ still inside @tilde2\n   ~~~\n````\n@four1\n```\n@four2\n````\n``` `@notfence` ``` @keep and `unclosed @tail",
+    "mentions": ["keep", "tail"],
+    "suppressed": ["code1", "code2", "fence1", "tilde1", "tilde2", "four1", "four2", "notfence", "reviewer", "role:reviewer"]
+  },
+  {
+    "name": "markdown_unclosed_fence_and_paragraph_scoped_backtick",
+    "text": "Before `para1_unclosed @keep1\n\nNext para @keep2 with `@drop1`\n```html\n@drop2 @role:lead never closed",
+    "mentions": ["keep1", "keep2"],
+    "suppressed": ["drop1", "drop2", "lead", "role:lead"]
+  },
+  {
+    "name": "markdown_escaped_and_blockquoted_code",
+    "text": "Escaped \\`@keep1\\` vs \\\\`@drop1` and `@drop2\\` plus\n> ```html\n> <code>@drop3\n> ```\n@keep2\n> ```html\n> @drop4</code>\n> ```\n> `@drop5` @keep3",
+    "mentions": ["keep1", "keep2", "keep3"],
+    "suppressed": ["drop1", "drop2", "drop3", "drop4", "drop5"]
+  },
+  {
+    "name": "html_code_pre_script_inline_case_and_attrs",
+    "text": "Drop <code>@u1</code> <CODE class=\"x\" data-role='r'>@u2 @role:lead</CODE> <Pre id=\"p\">@u3</Pre> <script>const x=\"@u4\";</script> <SCRIPT type=\"module\">const y='@u5 @role:reviewer';</SCRIPT> keep @real",
+    "mentions": ["real"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5", "lead", "reviewer", "role:lead", "role:reviewer"]
+  },
+  {
+    "name": "html_code_pre_script_across_blank_lines",
+    "text": "<code>first\n\n@u1\n\nlast</code>\n<pre class=\"log\">\n\n@u2\n</pre>\n<script type=\"text/plain\">\n\nconst who = \"@u3\";\n\n</script>\nPing @after",
+    "mentions": ["after"],
+    "suppressed": ["u1", "u2", "u3"]
+  },
+  {
+    "name": "canonical_full_embed_suppression_inline_and_blank_lines",
+    "text": "<html-inline><style>@emb1{}</style><td><code>@emb2</code></td><td>@emb3</td></html-inline> and <HTML-INLINE title=\"Scoreboard\">\n\n<div>@emb4 @role:lead</div>\n\n</HTML-INLINE>\n<html-widget title=\"w\">\n\n@emb5\n\n</html-widget> inline <Html-Widget>@emb6</Html-Widget> cc @viewer",
+    "mentions": ["viewer"],
+    "suppressed": ["emb1", "emb2", "emb3", "emb4", "emb5", "emb6", "lead", "role:lead"]
+  },
+  {
+    "name": "nested_html_code_pre_and_embeds",
+    "text": "<code><code>@u1</code> @u2</code> and <code>@u3 <code class=\"in\">@u4</code> @u5</code> and <pre><pre>@u6</pre>\n\n@u7</pre> and <html-inline><html-inline>@u8</html-inline> @u9</html-inline> and <html-widget><html-widget>@u10</html-widget> @u11</html-widget> keep @ok",
+    "mentions": ["ok"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11"]
+  },
+  {
+    "name": "cross_nested_tags_and_script_raw_text",
+    "text": "<pre><code>@u1</pre> @keep1 </code> <script>const a = \"<script>\"; const b = \"<code>\"; const c = \"@u2\";</script> @keep2 </code> <html-widget>@u3<script>const w = \"<html-widget>\";</script>@u4</html-widget> @keep3",
+    "mentions": ["keep1", "keep2", "keep3"],
+    "suppressed": ["u1", "u2", "u3", "u4"]
+  },
+  {
+    "name": "tag_prefix_non_matches_inline_and_multiline",
+    "text": "<codes>@keep1</codes> <html-inline-other>@keep2</html-inline-other> <html-widget-v2>@keep3</html-widget-v2> <prefix>@keep4</prefix> <scripted>@keep5</scripted>\n<codes>\n@keep6\n</codes>\n<html-inline-other>\n`@drop` @keep7\n</html-inline-other>",
+    "mentions": ["keep1", "keep2", "keep3", "keep4", "keep5", "keep6", "keep7"],
+    "suppressed": ["drop"]
+  },
+  {
+    "name": "quoted_gt_lt_and_slash_in_open_tag_attrs",
+    "text": "<html-widget title=\"a>b\">@u1</html-widget> <html-inline data-expr='x > y' title=\"p<q\">@u2</html-inline> <code title=\"a'b>c\" data-k='d\"e>f'>@u3</code> <pre title=\"dir/\">@u4</pre> <script data-cmp = \"1 > 0\" >const s='@u5';</script> <html-widget\n  id=\"w\"\n  title=\"multi > line\"\n>@u6</html-widget> @keep",
+    "mentions": ["keep"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5", "u6"]
+  },
+  {
+    "name": "self_closing_and_whitespace_close_tags",
+    "text": "<code/>@keep1 <pre /> @keep2 <script type=\"x\"/>@keep3 <html-inline title=\"a>b\" />@keep4 <html-widget title=\"@u1\"/>@keep5 <code>@u2</ code > <html-inline>@u3</ html-inline\n> <script>@u4</script > <code>@u5</code>@keep6",
+    "mentions": ["keep1", "keep2", "keep3", "keep4", "keep5", "keep6"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5"]
+  },
+  {
+    "name": "backtick_and_fence_quoted_html_tags",
+    "text": "`<code>` @keep1 `</code>` and `<html-inline>` @keep2 `</html-inline>` and `<html-widget title=\"a>b\">` @keep3 `</html-widget>` and `<pre>` @keep4 `</pre>` and `<script>` @keep5 `</script>` and `` `<code>` `` @keep6 `` `</code>` ``\n```html\n<html-inline>\n```\n@keep7\n```html\n</html-inline>\n```",
+    "mentions": ["keep1", "keep2", "keep3", "keep4", "keep5", "keep6", "keep7"],
+    "suppressed": []
+  },
+  {
+    "name": "backtick_quoted_close_inside_closed_html_and_odd_backtick",
+    "text": "<code>@u1 `<code>` @u2 `</code>` @u3</code> and <code>odd ` tick</code> @keep1\n\n<html-widget>\n@u4\n</html-widget>\n`@u5` @keep2",
+    "mentions": ["keep1", "keep2"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5"]
+  },
+  {
+    "name": "unclosed_html_tags_inline_and_multiline",
+    "text": "Unclosed <code> @keep1 and `</code>` @keep2\n\n<html-inline> unclosed @keep3\n```html\n</html-inline>\n```\n@keep4",
+    "mentions": ["keep1", "keep2", "keep3", "keep4"],
+    "suppressed": []
+  },
+  {
+    "name": "unclosed_pre_script_widget_do_not_swallow_later_mentions",
+    "text": "<pre>\noops `@drop1` @keep1\n\n@keep2",
+    "mentions": ["keep1", "keep2"],
+    "suppressed": ["drop1"]
+  },
+  {
+    "name": "unclosed_script_and_widget_and_nested_closed_inner",
+    "text": "prefix <script>const a = 1; `@drop1` @keep1\n\n<code>@keep2 <code>@drop2</code> @keep3 and <html-widget title=\"a>b\">@keep4 <html-widget>@drop3</html-widget> @keep5",
+    "mentions": ["keep1", "keep2", "keep3", "keep4", "keep5"],
+    "suppressed": ["drop1", "drop2", "drop3"]
+  },
+  {
+    "name": "malformed_open_tags_and_unclosed_attr_quote",
+    "text": "<code/bad>@keep1</code> <code class=broken <code>@drop1</code> @keep2 <html-widget title=\"unclosed>@keep3 <code>@drop2</code> @keep4",
+    "mentions": ["keep1", "keep2", "keep3", "keep4"],
+    "suppressed": ["drop1", "drop2"]
+  },
+  {
+    "name": "urls_emails_bare_role_and_indented_close_tag",
+    "text": "a@mail user+1@example.org @bad@example.com @@dup https://ex.test/@url1 https://ex.test/(@url2) https://ex.test/?q=@url3 www.ex.test/@url4 mailto:x@url5 (@keep1),https://ex.test/(@url6) [@keep2](https://ex.test/@url7) @role: @role:--- @role:lead: @role:ops\n<html-widget>\n@drop1\n\n    </html-widget>\n🎉 <CODE title=\"héllo>🌍\">@drop2 🚀</CODE> @keep3",
+    "mentions": ["keep1", "keep2", "role:lead", "role:ops", "keep3"],
+    "suppressed": ["mail", "bad", "dup", "url1", "url2", "url3", "url4", "url5", "url6", "url7", "role", "drop1", "drop2"]
+  },
+  {
+    "name": "inline_triple_backtick_and_info_fence_interruption",
+    "text": "hi @alice and `@bob` in ```\n@carol\n```\n@dave and ``` unclosed\n@keep1\n```ts\n@fenced\n```\n@keep2",
+    "mentions": ["alice", "dave", "keep1", "keep2"],
+    "suppressed": ["bob", "carol", "fenced"]
+  },
+  {
+    "name": "role_colon_variants_and_non_scheme_colons",
+    "text": "@role: @role::bad1 @role:_bad2 @role:bad3:extra @ROLE:Reviewer. @role:ops-1:: 123://x(@keep1) foo:@bad4",
+    "mentions": ["role:reviewer", "role:ops-1", "keep1"],
+    "suppressed": ["role", "bad1", "bad2", "role:bad3", "bad4"]
+  },
+  {
+    "name": "quoted_close_tag_in_nested_suppressed_attr",
+    "text": "<code><html-widget title=\"</code>\">@u1</html-widget> @u2</code> <code class=\"x\"><pre title=\"</code>\">@u3</pre> @u4</code> <pre><code title=\"</pre>\">@u5</code> @u6</pre> <html-widget><script data-x=\"</html-widget>\">const s=\"@u7\";</script> @u8</html-widget> <code><script title=\"</code>\">@u9</code> @keep",
+    "mentions": ["keep"],
+    "suppressed": ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9"]
+  },
+  {
+    "name": "unclosed_nested_attr_quoted_close_parity",
+    "text": "<pre><code title=\"</pre> <code>@u</code>\"> @keep",
+    "mentions": ["u", "keep"],
+    "suppressed": []
+  },
+  {
+    "name": "list_marker_fenced_code_blocks",
+    "text": "- ```\n  @drop1\n\n  @drop2\n  ```\n@keep1\n- ~~~\n  @drop3\n  ~~~\n@keep2\n1. ```ts\n   @drop4\n   ```\n@keep3\n* ``` `@drop5` ``` @keep4\n- ```\n  @drop6\n@keep5",
+    "mentions": ["keep1", "keep2", "keep3", "keep4", "keep5"],
+    "suppressed": ["drop1", "drop2", "drop3", "drop4", "drop5", "drop6"]
+  },
+  {
+    "name": "blockquote_fence_boundary_vtab_and_unicode_url",
+    "text": "foo ```\n> ```\n> @drop1\n> ```\n@keep1 https://ex.test/x\u000b@keep2 İİwww.(@drop2) İİ(@keep3),https://ex.test/(@drop3)",
+    "mentions": ["keep1", "keep2", "keep3"],
+    "suppressed": ["drop1", "drop2", "drop3"]
+  }
+]

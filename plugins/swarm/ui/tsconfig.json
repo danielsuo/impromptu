@@ -12,6 +12,7 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "noImplicitOverride": true,
+    "removeComments": true,
     "noEmit": true
   },
   "include": ["./*.ts"],

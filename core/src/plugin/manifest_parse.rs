@@ -184,6 +184,9 @@ pub(super) fn plugin_spec_from_manifest_with_colocated(
     let (tables, table_access) = validate_manifest_tables(&name, manifest.tables)?;
     validate_manifest_commands(&name, &manifest.commands)?;
     validate_manifest_objects(&name, &manifest.objects)?;
+    if let Some(ref setup) = manifest.setup {
+        super::validate::validate_manifest_setup(&name, setup, &cmd, &env)?;
+    }
     let scope = parse_manifest_scope(&name, manifest.scope.as_deref())?;
 
     let groups = super::manifest::validate_manifest_groups(&name, &manifest.groups)?;
@@ -260,6 +263,8 @@ pub(super) fn plugin_spec_from_manifest_with_colocated(
         host: super::lifecycle::HostContext::default(),
         config: serde_json::Value::Null,
         has_background_source: false,
+        setup: manifest.setup,
+        scoped_secrets: Vec::new(),
         config_schema: manifest.config_schema,
     })
 }

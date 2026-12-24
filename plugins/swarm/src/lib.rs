@@ -20,6 +20,8 @@ pub mod actors;
 #[cfg(feature = "store")]
 pub mod attention_cap;
 #[cfg(feature = "store")]
+mod channel_consolidate;
+#[cfg(feature = "store")]
 pub mod channel_policy;
 #[cfg(feature = "store")]
 pub mod conversation;
@@ -30,7 +32,7 @@ pub mod edges;
 #[cfg(feature = "store")]
 pub mod fast_track;
 #[cfg(feature = "store")]
-pub mod goal_pm;
+pub mod task_shepherd;
 #[cfg(feature = "store")]
 pub mod migrate;
 #[cfg(feature = "store")]
@@ -39,6 +41,8 @@ pub mod path_locks;
 pub mod reactions;
 #[cfg(feature = "store")]
 pub mod read_markers;
+#[cfg(feature = "store")]
+mod mention_mask;
 #[cfg(feature = "store")]
 mod reply_summary;
 #[cfg(feature = "store")]
@@ -51,11 +55,6 @@ pub mod role_pool;
 pub mod schema;
 #[cfg(feature = "store")]
 pub mod spare_quota;
-/// Crate-private constant alias keeping `spare_quota.rs` untouched after `task_dag.rs` deletion.
-#[cfg(feature = "store")]
-pub(crate) mod task_dag {
-    pub(crate) use crate::edges::{STATUS_DONE, STATUS_TODO};
-}
 #[cfg(feature = "store")]
 pub mod task_dispatch;
 #[cfg(feature = "store")]
@@ -85,6 +84,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/agent_detail.js", include_bytes!("../ui/dist/agent_detail.js")),
     ("ui/dist/agent_detail_rows.js", include_bytes!("../ui/dist/agent_detail_rows.js")),
     ("ui/dist/agent_lifecycle.js", include_bytes!("../ui/dist/agent_lifecycle.js")),
+    ("ui/dist/agent_pane.js", include_bytes!("../ui/dist/agent_pane.js")),
     ("ui/dist/agent_sync.js", include_bytes!("../ui/dist/agent_sync.js")),
     ("ui/dist/agents.css", include_bytes!("../ui/dist/agents.css")),
     ("ui/dist/agents.js", include_bytes!("../ui/dist/agents.js")),
@@ -94,6 +94,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/channel_crud.js", include_bytes!("../ui/dist/channel_crud.js")),
     ("ui/dist/channel_mute.js", include_bytes!("../ui/dist/channel_mute.js")),
     ("ui/dist/channels.js", include_bytes!("../ui/dist/channels.js")),
+    ("ui/dist/embed_pool.js", include_bytes!("../ui/dist/embed_pool.js")),
     ("ui/dist/emoji_catalog.js", include_bytes!("../ui/dist/emoji_catalog.js")),
     ("ui/dist/feed.css", include_bytes!("../ui/dist/feed.css")),
     ("ui/dist/feed.js", include_bytes!("../ui/dist/feed.js")),
@@ -102,6 +103,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/history.js", include_bytes!("../ui/dist/history.js")),
     ("ui/dist/history_cache.js", include_bytes!("../ui/dist/history_cache.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/dist/mention_mask.js", include_bytes!("../ui/dist/mention_mask.js")),
     ("ui/dist/mentions.js", include_bytes!("../ui/dist/mentions.js")),
     ("ui/dist/message_body.js", include_bytes!("../ui/dist/message_body.js")),
     ("ui/dist/message_status.js", include_bytes!("../ui/dist/message_status.js")),
@@ -256,7 +258,7 @@ pub use edges::{
     blocking_deps, blocking_deps_with, canonical_channel_for_store, channel_create, channel_delete,
     channel_update, channel_usage_counts, configure_swarm_store, consolidate_main_channel,
     dependency_edges_for, dependency_pair, dependent_edges_for,
-    derived_work_for_message, derived_work_for_messages, detect_dependency_cycle,
+    derived_work_for_message, derived_work_for_messages,
     is_actor_subject_edge_kind, is_authorized_supervisor_caller, is_dependency_edge_kind,
     is_node_ready, is_node_resolved_default, is_non_post_node, is_non_post_tag,
     is_swarm_control_event, is_urgent_event, is_urgent_event_for, is_valid_channel_ident,
@@ -272,18 +274,18 @@ pub use edges::{
     ChannelUpdateReq, ChannelUsageCounts, ConsolidateMainChannelReport, DerivedWorkKind,
     DerivedWorkRef, NodeReadiness, OriginMessageRef,
     RegisteredPluginChannel, RegisteredUserChannel, SteerOutcome, SteerReq, SwarmWatcherHooks,
-    WatcherCursor, ACTOR_SUBJECT_EDGE_KINDS, DEFAULT_SHIFT_LEFT_THRESHOLD,
-    DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_AFTER_SECS, DEFECT_ROLLUP_NODE_PREFIX,
+    WatcherCursor, ACTOR_SUBJECT_EDGE_KINDS,
+    DEFAULT_STALE_AFTER_SECS,
     EDGE_KIND_ABOUT, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_BLOCKS,
     EDGE_KIND_CHILD_OF, EDGE_KIND_CITES, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON,
     EDGE_KIND_DERIVED_FROM, EDGE_KIND_DISMISSES, EDGE_KIND_LEADS, EDGE_KIND_MENTIONS,
     EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO, EDGE_KIND_REPLIES_TO, EDGE_KIND_REQUESTS_CHANGES,
     EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES, EDGE_KIND_SUPERSEDED_BY, EDGE_KIND_WORKING_ON, EVENT_CHANNEL_CREATED, EVENT_CHANNEL_DELETED,
     EVENT_CHANNEL_RENAMED, EVENT_CHANNEL_UPDATED, EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN,
-    EVENT_KIND_STEER, EVENT_REVIEW_DEFECT_RECORDED, EVENT_REVIEW_SHIFT_LEFT, EVENT_TASK_UNBLOCKED,
+    EVENT_KIND_STEER, EVENT_TASK_UNBLOCKED,
     MAIN_CHANNEL, MAIN_CHANNEL_TAG, MAX_CHANNEL_DESCRIPTION_CHARS, NON_POST_NODE_TAGS, NOTE_TAG,
     PLUGIN_CHANNEL_PREFIX, STATUS_DONE, STATUS_TODO, SWARM_CONTROL_KINDS, SWARM_URGENT_FIELDS,
-    SWARM_URGENT_KINDS, TAG_DEFECT_ROLLUP, TAG_PLUGIN_CHANNEL, TAG_PREFIX_DEFECT, TAG_TASK,
+    SWARM_URGENT_KINDS, TAG_PLUGIN_CHANNEL, TAG_TASK,
     TAG_USER_CHANNEL,
 };
 #[cfg(feature = "store")]
@@ -307,9 +309,9 @@ pub use fast_track::{
     STATE_FAST_TRACK_RECEIPT_KEY_PREFIX,
 };
 #[cfg(feature = "store")]
-pub use goal_pm::{
-    classify_pm_actor_state, format_active_pm_tasks_index, goal_declared_pm_owner,
-    goal_origin_thread_id, is_goal_terminal_node, is_goal_terminal_status, is_lead_actor_node,
+pub use task_shepherd::{
+    classify_pm_actor_state, format_active_pm_tasks_index, task_declared_pm_owner,
+    task_origin_thread_id, is_shepherd_terminal_node, is_shepherd_terminal_status, is_lead_actor_node,
     is_lead_target_state, is_lead_target_str, is_lead_target_sync, is_pm_instance_principal,
     is_pm_shepherd_actor_node, is_scoped_pm_shepherd_actor,
     is_scoped_pm_shepherd_node, is_wakeable_pm_shepherd_node, list_active_pm_tasks,
@@ -317,8 +319,8 @@ pub use goal_pm::{
     resolve_active_pm_for_node_state, resolve_active_pm_for_node_sync,
     resolve_active_pm_for_task_state, resolve_active_pm_for_task_sync,
     resolve_escalation_target_for_node, task_pm_actor_id, task_pm_principal,
-    ActivePmTaskIndexEntry, GoalShepherd, GoalShepherdState, ACTIVE_PM_TASKS_INDEX_TAG,
-    EVENT_GOAL_PM_RECEIPT, MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES, META_GOAL_ID, META_ORIGIN_THREAD_ID,
+    ActivePmTaskIndexEntry, TaskShepherd, TaskShepherdState, ACTIVE_PM_TASKS_INDEX_TAG,
+    EVENT_TASK_PM_RECEIPT, MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES, META_SHEPHERD_SCOPE_ID, META_ORIGIN_THREAD_ID,
     PM_PRINCIPAL_PREFIX, PM_TASK_PRINCIPAL_PREFIX, ROLE_PM, TAG_ROLE_PM,
 };
 #[cfg(feature = "store")]

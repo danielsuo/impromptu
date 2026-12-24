@@ -1,6 +1,7 @@
 // Canonical frozen Zone A <-> native `impZoneA` JSON bridge and web/headless fallback
 // (specs/mobile-native.md §2.3–§2.4, §3.5, §4.2). Shared 1:1 with native iOS Zone A host.
 
+import { getWebStorage } from '@imp/core/idb';
 import {
   APP_VERSION,
   type ServerProbeResult,
@@ -26,6 +27,12 @@ import {
   parseInstanceRegistry,
   removeInstance,
 } from './registry.js';
+import {
+  type UiBundleCheckResult,
+  type UiBundleStatus,
+  isAllowedUiBundleManifestUrl,
+  isValidUiVersion,
+} from './ui_bundle.js';
 
 export const ZONE_A_BRIDGE_VERSION = 1 as const;
 export const ZONE_A_HANDLER_NAME = 'impZoneA' as const;
@@ -94,6 +101,28 @@ export interface ReportIssueArgs {
   readonly summary: string;
 }
 
+/** Outcome reported by native `Application Support/demo/store.db` provisioning. */
+export type DemoStoreAction =
+  | 'copied_initial'
+  | 'copied_updated'
+  | 'reused_existing'
+  | 'reset_from_bundle';
+
+/** Result payload returned by `demo.open` and `demo.reset` on `impZoneA`. */
+export interface DemoOpenResult {
+  readonly state: 'opened' | 'unavailable';
+  readonly uiVersion?: string;
+  readonly storeAction?: DemoStoreAction;
+  readonly reason?: string;
+}
+
+/** Optional manifest endpoint override passed to `uiBundle.check`. */
+export interface UiBundleCheckArgs {
+  readonly manifestUrl?: string;
+}
+
+export type { UiBundleCheckResult, UiBundleStatus };
+
 export interface ZoneAOpMap {
   readonly 'registry.load': {
     readonly args: Record<string, never>;
@@ -139,6 +168,34 @@ export interface ZoneAOpMap {
     readonly args: { readonly reason: string };
     readonly result: { readonly unlocked: boolean };
   };
+  readonly 'demo.open': {
+    readonly args: Record<string, never>;
+    readonly result: DemoOpenResult;
+  };
+  readonly 'demo.reset': {
+    readonly args: Record<string, never>;
+    readonly result: DemoOpenResult;
+  };
+  readonly 'demo.exit': {
+    readonly args: Record<string, never>;
+    readonly result: { readonly ok: true };
+  };
+  readonly 'uiBundle.status': {
+    readonly args: Record<string, never>;
+    readonly result: UiBundleStatus;
+  };
+  readonly 'uiBundle.check': {
+    readonly args: UiBundleCheckArgs;
+    readonly result: UiBundleCheckResult;
+  };
+  readonly 'uiBundle.setPinned': {
+    readonly args: { readonly pinned: boolean };
+    readonly result: UiBundleStatus;
+  };
+  readonly 'uiBundle.reset': {
+    readonly args: Record<string, never>;
+    readonly result: UiBundleStatus;
+  };
 }
 
 export type ZoneAOp = keyof ZoneAOpMap;
@@ -163,7 +220,9 @@ export type ZoneANativeEvent =
       readonly registry: InstanceRegistry;
     }
   | { readonly type: 'pair_uri'; readonly uri: string }
-  | { readonly type: 'deep_link'; readonly instanceId: string; readonly route: InstanceRoute };
+  | { readonly type: 'deep_link'; readonly instanceId: string; readonly route: InstanceRoute }
+  | { readonly type: 'demo_exited' }
+  | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus };
 
 export type ZoneABridgeErrorCode =
   | PairErrorCode
@@ -210,6 +269,13 @@ export interface ZoneAHostBridge {
   openExternal(url: string): Promise<{ readonly opened: boolean }>;
   reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
   unlockBiometric(reason: string): Promise<{ readonly unlocked: boolean }>;
+  openDemo(): Promise<DemoOpenResult>;
+  resetDemo(): Promise<DemoOpenResult>;
+  exitDemo(): Promise<{ readonly ok: true }>;
+  getUiBundleStatus(): Promise<UiBundleStatus>;
+  checkUiBundle(args?: UiBundleCheckArgs): Promise<UiBundleCheckResult>;
+  setUiBundlePinned(pinned: boolean): Promise<UiBundleStatus>;
+  resetUiBundle(): Promise<UiBundleStatus>;
   onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void;
 }
 
@@ -239,6 +305,13 @@ export interface FallbackZoneABridgeOptions {
   readonly onOpenExternal?: (url: string) => Promise<boolean>;
   readonly onReportIssue?: (args: ReportIssueArgs) => Promise<boolean>;
   readonly onBiometricUnlock?: (reason: string) => Promise<boolean>;
+  readonly onOpenDemo?: () => Promise<DemoOpenResult>;
+  readonly onResetDemo?: () => Promise<DemoOpenResult>;
+  readonly onExitDemo?: () => Promise<void> | void;
+  readonly onUiBundleStatus?: () => Promise<UiBundleStatus>;
+  readonly onUiBundleCheck?: (args: UiBundleCheckArgs) => Promise<UiBundleCheckResult>;
+  readonly onUiBundleSetPinned?: (pinned: boolean) => Promise<UiBundleStatus>;
+  readonly onUiBundleReset?: () => Promise<UiBundleStatus>;
 }
 
 const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
@@ -253,7 +326,67 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'system.openExternal',
   'system.reportIssue',
   'biometric.unlock',
+  'demo.open',
+  'demo.reset',
+  'demo.exit',
+  'uiBundle.status',
+  'uiBundle.check',
+  'uiBundle.setPinned',
+  'uiBundle.reset',
 ]);
+
+const DEMO_STORE_ACTIONS: ReadonlySet<string> = new Set<DemoStoreAction>([
+  'copied_initial',
+  'copied_updated',
+  'reused_existing',
+  'reset_from_bundle',
+]);
+
+function parseDemoOpenResult(rec: Record<string, unknown>, label: string): DemoOpenResult {
+  const state = rec['state'];
+  if (state !== 'opened' && state !== 'unavailable') {
+    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid state.`);
+  }
+  const uiVersion = rec['uiVersion'];
+  if (uiVersion !== undefined && !isValidUiVersion(uiVersion)) {
+    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid uiVersion.`);
+  }
+  const storeAction = rec['storeAction'];
+  if (storeAction !== undefined && (typeof storeAction !== 'string' || !DEMO_STORE_ACTIONS.has(storeAction))) {
+    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid storeAction.`);
+  }
+  const reason = typeof rec['reason'] === 'string' ? rec['reason'] : undefined;
+  return Object.freeze({
+    state,
+    ...(uiVersion !== undefined ? { uiVersion } : {}),
+    ...(storeAction !== undefined ? { storeAction: storeAction as DemoStoreAction } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+  });
+}
+
+function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
+  const rec = asRecord(raw, label);
+  const activeSource = rec['activeSource'];
+  if (activeSource !== 'bundled' && activeSource !== 'hot_reload') {
+    throw new ZoneABridgeError('invalid_response', `${label} activeSource must be bundled or hot_reload.`);
+  }
+  const activeVersion = rec['activeVersion'];
+  const bundledVersion = rec['bundledVersion'];
+  const pinnedToBundled = rec['pinnedToBundled'];
+  if (!isValidUiVersion(activeVersion) || !isValidUiVersion(bundledVersion) || typeof pinnedToBundled !== 'boolean') {
+    throw new ZoneABridgeError('invalid_response', `${label} returned invalid version or pin fields.`);
+  }
+  const lastError = typeof rec['lastError'] === 'string' && rec['lastError'] ? rec['lastError'] : undefined;
+  const manifestUrl = typeof rec['manifestUrl'] === 'string' && rec['manifestUrl'] ? rec['manifestUrl'] : undefined;
+  return Object.freeze({
+    activeSource,
+    activeVersion,
+    bundledVersion,
+    pinnedToBundled,
+    ...(lastError !== undefined ? { lastError } : {}),
+    ...(manifestUrl !== undefined ? { manifestUrl } : {}),
+  });
+}
 
 const ROUTE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const TLS_ERR_RE = /(?:^|[^a-z0-9])(?:tls|ssl|cert|certificate|ats|sec_error|err_cert)(?:$|[^a-z0-9])/i;
@@ -442,6 +575,19 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
     if (typeof rec['reason'] !== 'string' || !rec['reason'].trim()) {
       throw new ZoneABridgeError('invalid_envelope', 'biometric.unlock requires a non-empty reason.');
     }
+  } else if (op === 'uiBundle.check') {
+    if (rec['manifestUrl'] !== undefined) {
+      if (typeof rec['manifestUrl'] !== 'string' || !isAllowedUiBundleManifestUrl(rec['manifestUrl'])) {
+        throw new ZoneABridgeError(
+          'invalid_url',
+          'uiBundle.check manifestUrl must use https:// (or 127.0.0.1 loopback).',
+        );
+      }
+    }
+  } else if (op === 'uiBundle.setPinned') {
+    if (typeof rec['pinned'] !== 'boolean') {
+      throw new ZoneABridgeError('invalid_envelope', 'uiBundle.setPinned requires a boolean pinned flag.');
+    }
   }
 }
 
@@ -581,6 +727,37 @@ function validateResponse<K extends ZoneAOp>(
         throw new ZoneABridgeError('invalid_response', 'biometric.unlock expected boolean unlocked.');
       }
       return { unlocked: rec['unlocked'] } as ZoneAOpMap[K]['result'];
+    case 'demo.open':
+    case 'demo.reset':
+      return parseDemoOpenResult(rec, op) as ZoneAOpMap[K]['result'];
+    case 'demo.exit':
+      if (rec['ok'] !== true) {
+        throw new ZoneABridgeError('invalid_response', 'demo.exit expected ok: true.');
+      }
+      return { ok: true } as ZoneAOpMap[K]['result'];
+    case 'uiBundle.status':
+    case 'uiBundle.setPinned':
+    case 'uiBundle.reset':
+      return parseUiBundleStatus(rec, op) as ZoneAOpMap[K]['result'];
+    case 'uiBundle.check': {
+      const outcome = rec['outcome'];
+      if (
+        outcome !== 'up_to_date' &&
+        outcome !== 'updated' &&
+        outcome !== 'pinned' &&
+        outcome !== 'rolled_back' &&
+        outcome !== 'rejected'
+      ) {
+        throw new ZoneABridgeError('invalid_response', 'uiBundle.check returned an invalid outcome.');
+      }
+      const status = parseUiBundleStatus(rec['status'], 'uiBundle.check.status');
+      const reason = typeof rec['reason'] === 'string' && rec['reason'] ? rec['reason'] : undefined;
+      return Object.freeze({
+        outcome,
+        status,
+        ...(reason !== undefined ? { reason } : {}),
+      }) as ZoneAOpMap[K]['result'];
+    }
   }
 }
 
@@ -656,6 +833,15 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       const route = parseInstanceRoute(rec['route']);
       if (typeof instanceId !== 'string' || !isValidInstanceId(instanceId) || !route) return null;
       return Object.freeze({ type: 'deep_link', instanceId, route });
+    }
+    if (type === 'demo_exited') {
+      return Object.freeze({ type: 'demo_exited' });
+    }
+    if (type === 'ui_bundle_updated') {
+      return Object.freeze({
+        type: 'ui_bundle_updated',
+        status: parseUiBundleStatus(rec['status'], 'ui_bundle_updated.status'),
+      });
     }
     return null;
   } catch {
@@ -733,6 +919,13 @@ function buildFrozenBridge(
     openExternal: (url) => call('system.openExternal', { url }),
     reportIssue: (args) => call('system.reportIssue', args),
     unlockBiometric: (reason) => call('biometric.unlock', { reason }),
+    openDemo: () => call('demo.open', {}),
+    resetDemo: () => call('demo.reset', {}),
+    exitDemo: () => call('demo.exit', {}),
+    getUiBundleStatus: () => call('uiBundle.status', {}),
+    checkUiBundle: (args = {}) => call('uiBundle.check', args),
+    setUiBundlePinned: (pinned) => call('uiBundle.setPinned', { pinned }),
+    resetUiBundle: () => call('uiBundle.reset', {}),
     onEvent,
   });
 }
@@ -747,11 +940,7 @@ export function createWebKitZoneABridge(
 }
 
 function defaultStorage(): StorageLike | null {
-  try {
-    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
-  } catch {
-    return null;
-  }
+  return getWebStorage('local');
 }
 
 function purgeScopedInstanceKeys(storage: StorageLike | null, instanceId: string): void {
@@ -814,6 +1003,8 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
       storage.setItem(ZONE_A_REGISTRY_STORAGE_KEY, JSON.stringify(validated));
     }
   }
+
+  let pinnedBundle = false;
 
   async function dispatch<K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>): Promise<unknown> {
     switch (envelope.op) {
@@ -1008,6 +1199,68 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
       case 'biometric.unlock': {
         const { reason } = envelope.args as ZoneAOpMap['biometric.unlock']['args'];
         return { unlocked: opts.onBiometricUnlock ? await opts.onBiometricUnlock(reason) : true };
+      }
+      case 'demo.open': {
+        if (opts.onOpenDemo) return opts.onOpenDemo();
+        return {
+          state: 'opened',
+          uiVersion: 'bundled',
+          storeAction: 'copied_initial',
+        } satisfies DemoOpenResult;
+      }
+      case 'demo.reset': {
+        if (opts.onResetDemo) return opts.onResetDemo();
+        return {
+          state: 'opened',
+          uiVersion: 'bundled',
+          storeAction: 'reset_from_bundle',
+        } satisfies DemoOpenResult;
+      }
+      case 'demo.exit': {
+        await opts.onExitDemo?.();
+        return { ok: true };
+      }
+      case 'uiBundle.status': {
+        if (opts.onUiBundleStatus) return opts.onUiBundleStatus();
+        return {
+          activeSource: 'bundled',
+          activeVersion: 'bundled',
+          bundledVersion: 'bundled',
+          pinnedToBundled: pinnedBundle,
+        } satisfies UiBundleStatus;
+      }
+      case 'uiBundle.check': {
+        const args = envelope.args as UiBundleCheckArgs;
+        if (opts.onUiBundleCheck) return opts.onUiBundleCheck(args);
+        return {
+          outcome: pinnedBundle ? 'pinned' : 'up_to_date',
+          status: {
+            activeSource: 'bundled',
+            activeVersion: 'bundled',
+            bundledVersion: 'bundled',
+            pinnedToBundled: pinnedBundle,
+          },
+        } satisfies UiBundleCheckResult;
+      }
+      case 'uiBundle.setPinned': {
+        const { pinned } = envelope.args as ZoneAOpMap['uiBundle.setPinned']['args'];
+        pinnedBundle = pinned;
+        if (opts.onUiBundleSetPinned) return opts.onUiBundleSetPinned(pinned);
+        return {
+          activeSource: 'bundled',
+          activeVersion: 'bundled',
+          bundledVersion: 'bundled',
+          pinnedToBundled: pinnedBundle,
+        } satisfies UiBundleStatus;
+      }
+      case 'uiBundle.reset': {
+        if (opts.onUiBundleReset) return opts.onUiBundleReset();
+        return {
+          activeSource: 'bundled',
+          activeVersion: 'bundled',
+          bundledVersion: 'bundled',
+          pinnedToBundled: pinnedBundle,
+        } satisfies UiBundleStatus;
       }
     }
   }

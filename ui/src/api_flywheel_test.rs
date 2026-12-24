@@ -2,8 +2,8 @@ use super::*;
 use crate::flywheel_index::{
     invalidate_flywheel_store, lookup_dashboard_swr, project_merge_train_metrics,
     prune_merge_train_events, refresh_flywheel_snapshot_sync, seed_dashboard_snapshot_bounded,
-    test_cache_stats, test_mark_stale, MergeTrainEvent, MergeTrainEventKind, BINDING_TAG,
-    MAX_MERGE_TRAIN_EVENTS, SNAPSHOT_TAG,
+    test_cache_stats, test_mark_stale, test_pin_store, test_remove_store, MergeTrainEvent,
+    MergeTrainEventKind, BINDING_TAG, MAX_MERGE_TRAIN_EVENTS, SNAPSHOT_TAG,
 };
 use impromptu_store::{Caller, NodePutReq, Store};
 use std::path::Path;
@@ -416,6 +416,7 @@ max_concurrent = 20
 fn flywheel_dashboard_parked_count_excludes_terminal_and_missing_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let store_path = dir.path().join("parked_count.db");
+    let _cache_guard = test_pin_store(&store_path);
     let store = impromptu_store::in_memory_store();
     let caller = Caller::agent("lead").unwrap();
     let now = 1_798_000_000_000i64;
@@ -836,6 +837,7 @@ fn large_store_cold_seed_skips_event_scan_and_swr_ignores_unrelated_events() {
     use impromptu_store::{human_caller, CommitOp};
     let dir = tempfile::tempdir().unwrap();
     let store_path = dir.path().join("large.db");
+    let _cache_guard = test_pin_store(&store_path);
     let store = impromptu_store::in_memory_store();
     let caller = human_caller();
     let now = epoch_now_ms();
@@ -2050,6 +2052,9 @@ check_cmd = ["true"]
         }
 
         let snap = refresh_flywheel_snapshot_sync(Some(&cfg_path), &store, &store_path, now).unwrap();
+        // Release the per-seed entry immediately so 32 property seeds do not churn
+        // the shared `MAX_CACHED_STORES` cache for parallel unit tests.
+        test_remove_store(&store_path);
         let health = build_health_scorecard_json(Some(&cfg_path), &store, now, false).unwrap();
 
         let mut prev_landed: Option<u64> = None;
@@ -2995,6 +3000,7 @@ fn r1_operator_stopped_unpark_read_your_writes_peel_clearing_and_health_filter()
     assert_eq!(d_health["attention_items"][0]["binding_id"], "b-meta-suite");
 
     // Once wall-clock crosses `bare_until`, health SWR cache expires synchronously without any write.
+    let _cache_guard = test_pin_store(&db);
     let _ = crate::flywheel_index::refresh_health_snapshot_bounded(None, &store, &db, live_now, false)
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(55));
@@ -3002,4 +3008,807 @@ fn r1_operator_stopped_unpark_read_your_writes_peel_clearing_and_health_filter()
         crate::flywheel_index::lookup_health_swr(&db, false).is_none(),
         "bare source_name='health' snooze expiry must invalidate health SWR cache"
     );
+}
+
+fn new_clocked_store(initial_ms: i64) -> (Store, std::sync::Arc<std::sync::atomic::AtomicI64>) {
+    use std::sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    };
+    let clock = Arc::new(AtomicI64::new(initial_ms));
+    let reader = Arc::clone(&clock);
+    let backend =
+        impromptu_store::MemoryBackend::new().with_clock(Arc::new(move || reader.load(Ordering::SeqCst)));
+    (Store::from_backend(Arc::new(backend)), clock)
+}
+
+fn put_fw_task(store: &Store, caller: &Caller, id: &str, status: &str, extra: Value) {
+    let mut body = json!({
+        "title": id,
+        "status": status,
+        "channel": "imp::flywheel",
+    });
+    let obj = body.as_object_mut().unwrap();
+    for (k, v) in extra.as_object().unwrap() {
+        obj.insert(k.clone(), v.clone());
+    }
+    store
+        .node_put(
+            caller,
+            NodePutReq {
+                id: Some(id.to_string()),
+                tags: vec![
+                    "task".to_string(),
+                    "channel:imp::flywheel".to_string(),
+                    format!("status:{status}"),
+                ],
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn flywheel_snapshot_uses_body_created_at_for_age_transitions_and_cycle_percentiles() {
+    use std::sync::atomic::Ordering;
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 60 * MIN;
+    let now = 1_798_100_000_000_i64;
+    let recovery_ms = now - 3 * HOUR;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("created_at.db");
+    let (store, clock) = new_clocked_store(now - 6 * HOUR);
+    let caller = Caller::new("agent:test");
+
+    // Advance the store clock monotonically and commit landed nodes 7ms after
+    // promoted_at_ms so falling back to node.updated_at reproduces 0ms cycle times.
+    let ca5_landed = now - 4 * HOUR + 20 * MIN;
+    clock.store(ca5_landed + 7, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-5",
+        "done",
+        json!({
+            "created_at": now - 4 * HOUR,
+            "updated_at_ms": ca5_landed - 2 * MIN,
+            "promoted_at_ms": ca5_landed,
+            "submitted_change": "rev-105",
+        }),
+    );
+
+    clock.store(recovery_ms, Ordering::SeqCst);
+    store
+        .commit(
+            &[],
+            &[impromptu_store::CommitOp::EmitEvent {
+                kind: impromptu_swarm::task_dispatch::EVENT_TASK_DISPATCH_RESUME.to_string(),
+                actor: "human:owner".to_string(),
+                target: "state:swarm.task_dispatch.state".to_string(),
+                payload: json!({}),
+            }],
+        )
+        .unwrap();
+
+    // Created before recovery, landed after recovery (must not enter post_recovery_cycle samples).
+    let ca1_landed = now - 2 * HOUR;
+    clock.store(ca1_landed + 7, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-1",
+        "done",
+        json!({
+            "created_at": now - 5 * HOUR,
+            "updated_at_ms": ca1_landed - 10 * MIN,
+            "submitted_at_ms": ca1_landed - 5 * MIN,
+            "promoted_at_ms": ca1_landed,
+            "submitted_change": "rev-101",
+        }),
+    );
+
+    let ca2_landed = now - 2 * HOUR + 10 * MIN;
+    clock.store(ca2_landed + 7, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-2",
+        "done",
+        json!({
+            "created_at": now - 2 * HOUR,
+            "updated_at_ms": ca2_landed - MIN,
+            "promoted_at_ms": ca2_landed,
+            "submitted_change": "rev-102",
+        }),
+    );
+
+    let ca3_landed = now - 60 * MIN;
+    clock.store(ca3_landed + 7, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-3",
+        "done",
+        json!({
+            "created_at": now - 90 * MIN,
+            "updated_at_ms": ca3_landed - MIN,
+            "promoted_at_ms": ca3_landed,
+            "submitted_change": "rev-103",
+        }),
+    );
+
+    // Exact integral float <= 2^53 (matches float-serialized created_at nodes in Store).
+    let ca4_landed = now - 50 * MIN;
+    clock.store(ca4_landed + 7, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-4",
+        "done",
+        json!({
+            "created_at": (now - 100 * MIN) as f64,
+            "updated_at_ms": ca4_landed - MIN,
+            "promoted_at_ms": ca4_landed,
+            "submitted_change": "rev-104",
+        }),
+    );
+
+    // Active created_at-only tasks (working with later progress edit, approved with stale
+    // body.stage_entered_ms from in_review, and queued).
+    clock.store(now - 40 * MIN, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-active",
+        "in_progress",
+        json!({
+            "created_at": now - 75 * MIN,
+            "updated_at_ms": now - 40 * MIN,
+        }),
+    );
+
+    clock.store(now - 10 * MIN, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-approved",
+        "approved",
+        json!({
+            "created_at": now - 60 * MIN,
+            "stage_entered_ms": now - 35 * MIN,
+            "updated_at_ms": now - 10 * MIN,
+        }),
+    );
+
+    clock.store(now - 5 * MIN, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-queued",
+        "todo",
+        json!({
+            "created_at": now - 25 * MIN,
+            "updated_at_ms": now - 5 * MIN,
+        }),
+    );
+
+    clock.store(now - 2 * MIN, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-ca-active",
+        "in_progress",
+        json!({
+            "created_at": now - 75 * MIN,
+            "active_form": "Running checks",
+            "updated_at_ms": now - 2 * MIN,
+        }),
+    );
+
+    let snap = refresh_flywheel_snapshot_sync(None, &store, &db, now).unwrap();
+    let dash = project_dashboard_json(&snap, FlywheelWindow::H6, None, None, now);
+    let items = dash["items"].as_array().unwrap();
+    let find_json = |id: &str| items.iter().find(|it| it["id"] == id).unwrap();
+    let find_snap = |id: &str| snap.items.iter().find(|it| it.id == id).unwrap();
+
+    // Sorted 6h cycle samples: [10, 20, 30, 50, 180] min.
+    assert_eq!(dash["summary"]["cycle_sample_count"], 5);
+    assert_eq!(dash["summary"]["median_cycle_ms"], 30 * MIN);
+    assert_eq!(dash["summary"]["p90_cycle_ms"], 180 * MIN);
+
+    for (id, expected_created, expected_age) in [
+        ("task-ca-1", now - 5 * HOUR, 180 * MIN),
+        ("task-ca-2", now - 2 * HOUR, 10 * MIN),
+        ("task-ca-3", now - 90 * MIN, 30 * MIN),
+        ("task-ca-4", now - 100 * MIN, 50 * MIN),
+        ("task-ca-5", now - 4 * HOUR, 20 * MIN),
+        ("task-ca-active", now - 75 * MIN, 75 * MIN),
+        ("task-ca-approved", now - 60 * MIN, 60 * MIN),
+        ("task-ca-queued", now - 25 * MIN, 25 * MIN),
+    ] {
+        let si = find_snap(id);
+        assert_eq!(find_json(id)["total_age_ms"], expected_age, "{id} total_age_ms");
+        assert_eq!(si.created_ms, expected_created, "{id} created_ms");
+        assert_eq!(si.transitions[0].stage, PipelineStage::Queued, "{id} first stage");
+        assert_eq!(si.transitions[0].at_ms, expected_created, "{id} transition start");
+    }
+
+    let ca1 = find_snap("task-ca-1");
+    assert_eq!(ca1.transitions[1].stage, PipelineStage::Submitted);
+    assert_eq!(ca1.transitions[1].at_ms, ca1_landed - 5 * MIN);
+    assert_eq!(find_json("task-ca-active")["stage_age_ms"], 40 * MIN);
+    assert_eq!(find_json("task-ca-approved")["stage_age_ms"], 10 * MIN);
+    assert_eq!(find_json("task-ca-queued")["stage_age_ms"], 25 * MIN);
+
+    // Post-recovery samples exclude pre-recovery task-ca-1: [10, 30, 50] min.
+    let post = &dash["summary"]["post_recovery_cycle"];
+    assert_eq!(post["recovered_at_ms"], recovery_ms);
+    assert_eq!(post["landed_since_recovery"], 4);
+    assert_eq!(post["sample_count"], 3);
+    assert_eq!(post["median_ms"], 30 * MIN);
+    assert_eq!(post["p90_ms"], 50 * MIN);
+}
+
+#[test]
+fn flywheel_snapshot_timestamp_precedence_malformed_future_and_sibling_fields() {
+    use std::sync::atomic::Ordering;
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 60 * MIN;
+    let now = 1_798_100_000_000_i64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ts_edges.db");
+    let (store, clock) = new_clocked_store(now - HOUR);
+    let caller = Caller::new("agent:test");
+
+    // updated_at_ms > updated_ms > updated_at, floored at node.updated_at.
+    clock.store(now - 30 * MIN, Ordering::SeqCst);
+    for (id, extra) in [
+        (
+            "task-upd-1",
+            json!({
+                "updated_at_ms": now - 20 * MIN,
+                "updated_ms": now - 10 * MIN,
+                "updated_at": now - 5 * MIN,
+            }),
+        ),
+        (
+            "task-upd-2",
+            json!({ "updated_ms": now - 10 * MIN, "updated_at": now - 5 * MIN }),
+        ),
+        (
+            "task-upd-3",
+            json!({ "updated_at_ms": -1, "updated_at": now - 5 * MIN }),
+        ),
+        ("task-upd-floor", json!({ "updated_at": now - 50 * MIN })),
+    ] {
+        put_fw_task(&store, &caller, id, "in_progress", extra);
+    }
+
+    // Missing, non-positive, and malformed created_at values fall back to node.updated_at.
+    let fallback_ms = now - 12 * MIN;
+    clock.store(fallback_ms, Ordering::SeqCst);
+    let malformed_cases: [(&str, Value); 15] = [
+        ("task-bad-missing", json!({})),
+        ("task-bad-zero", json!({ "created_at": 0 })),
+        ("task-bad-neg", json!({ "created_at": -1 })),
+        ("task-bad-min", json!({ "created_at": i64::MIN })),
+        ("task-bad-fzero", json!({ "created_at": 0.0_f64 })),
+        ("task-bad-fneg", json!({ "created_at": -5.0_f64 })),
+        ("task-bad-frac", json!({ "created_at": (now as f64) - 1_000.5 })),
+        ("task-bad-inexact", json!({ "created_at": ((1_i64 << 53) + 2) as f64 })),
+        ("task-bad-u64max", json!({ "created_at": u64::MAX })),
+        ("task-bad-str", json!({ "created_at": "1798099000000" })),
+        ("task-bad-empty", json!({ "created_at": "" })),
+        ("task-bad-bool", json!({ "created_at": true })),
+        ("task-bad-null", json!({ "created_at": null })),
+        ("task-bad-arr", json!({ "created_at": [] })),
+        ("task-bad-obj", json!({ "created_at": {} })),
+    ];
+    for (id, extra) in &malformed_cases {
+        put_fw_task(&store, &caller, id, "in_progress", extra.clone());
+    }
+
+    // Legacy creation precedence: created_ms > created_at_ms > created_at, skipping invalid keys.
+    clock.store(now - 10 * MIN, Ordering::SeqCst);
+    for (id, extra) in [
+        (
+            "task-prec-ms",
+            json!({
+                "created_ms": now - 90 * MIN,
+                "created_at_ms": now - 60 * MIN,
+                "created_at": now - 30 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+                "submitted_change": "rev-201",
+            }),
+        ),
+        (
+            "task-prec-at-ms",
+            json!({
+                "created_at_ms": now - 60 * MIN,
+                "created_at": now - 30 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+                "submitted_change": "rev-202",
+            }),
+        ),
+        (
+            "task-prec-skip",
+            json!({
+                "created_ms": 0,
+                "created_at_ms": "bad",
+                "created_at": now - 45 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+                "submitted_change": "rev-203",
+            }),
+        ),
+        (
+            "task-prec-float-ms",
+            json!({
+                "created_ms": (now - 70 * MIN) as f64,
+                "created_at": now - 20 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+                "submitted_change": "rev-204",
+            }),
+        ),
+        (
+            "task-future-max",
+            json!({
+                "created_at": i64::MAX,
+                "promoted_at_ms": now - 10 * MIN,
+                "submitted_change": "rev-205",
+            }),
+        ),
+    ] {
+        put_fw_task(&store, &caller, id, "done", extra);
+    }
+
+    clock.store(now - 5 * MIN, Ordering::SeqCst);
+    put_fw_task(
+        &store,
+        &caller,
+        "task-prec-max-f64",
+        "in_progress",
+        json!({ "created_at": (1_i64 << 53) as f64 }),
+    );
+    put_fw_task(
+        &store,
+        &caller,
+        "task-future-active",
+        "in_progress",
+        json!({ "created_at": i64::MAX, "updated_at": i64::MAX }),
+    );
+
+    // Post-close commit at `now`: future created_at between landed_ms and node.updated_at,
+    // landed_ms precedence, and closed_no_change_ms precedence.
+    clock.store(now, Ordering::SeqCst);
+    for (id, extra) in [
+        (
+            "task-future-mid",
+            json!({
+                "created_at": now - 10 * MIN,
+                "promoted_at_ms": now - 30 * MIN,
+                "submitted_change": "rev-206",
+            }),
+        ),
+        (
+            "task-land-1",
+            json!({
+                "created_at": now - 60 * MIN,
+                "landed_at_ms": now - 40 * MIN,
+                "promoted_at_ms": now - 30 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "submitted_change": "rev-207",
+            }),
+        ),
+        (
+            "task-land-2",
+            json!({
+                "created_at": now - 60 * MIN,
+                "promoted_at_ms": now - 30 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "submitted_change": "rev-208",
+            }),
+        ),
+        (
+            "task-land-3",
+            json!({
+                "created_at": now - 60 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "submitted_change": "rev-209",
+            }),
+        ),
+        (
+            "task-land-old",
+            json!({
+                "created_at": now - 11 * HOUR,
+                "completed_at_ms": now - 10 * HOUR,
+                "submitted_change": "rev-210",
+            }),
+        ),
+        (
+            "task-nc-closed",
+            json!({
+                "resolution": "already_shipped",
+                "closed_at_ms": now - 50 * MIN,
+                "resolved_at_ms": now - 40 * MIN,
+                "landed_at_ms": now - 30 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+            }),
+        ),
+        (
+            "task-nc-resolved",
+            json!({
+                "resolution": "already_shipped",
+                "resolved_at_ms": now - 40 * MIN,
+                "landed_at_ms": now - 30 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+            }),
+        ),
+        (
+            "task-nc-landed",
+            json!({
+                "resolution": "already_shipped",
+                "landed_at_ms": now - 30 * MIN,
+                "completed_at_ms": now - 20 * MIN,
+                "promoted_at_ms": now - 10 * MIN,
+            }),
+        ),
+        (
+            "task-nc-completed-old",
+            json!({
+                "resolution": "already_shipped",
+                "completed_at_ms": now - 10 * HOUR,
+                "promoted_at_ms": now - 10 * MIN,
+            }),
+        ),
+        (
+            "task-nc-promoted-old",
+            json!({
+                "resolution": "already_shipped",
+                "promoted_at_ms": now - 12 * HOUR,
+            }),
+        ),
+    ] {
+        put_fw_task(&store, &caller, id, "done", extra);
+    }
+
+    let snap = refresh_flywheel_snapshot_sync(None, &store, &db, now).unwrap();
+    let dash_6h = project_dashboard_json(&snap, FlywheelWindow::H6, None, None, now);
+    let dash_24h = project_dashboard_json(&snap, FlywheelWindow::H24, None, None, now);
+    let items_6h = dash_6h["items"].as_array().unwrap();
+    let find_json = |id: &str| items_6h.iter().find(|it| it["id"] == id).unwrap();
+    let find_snap = |id: &str| snap.items.iter().find(|it| it.id == id).unwrap();
+
+    assert_eq!(find_snap("task-upd-1").updated_at_ms, now - 20 * MIN);
+    assert_eq!(find_snap("task-upd-2").updated_at_ms, now - 10 * MIN);
+    assert_eq!(find_snap("task-upd-3").updated_at_ms, now - 5 * MIN);
+    assert_eq!(find_snap("task-upd-floor").updated_at_ms, now - 30 * MIN);
+
+    for (id, _) in &malformed_cases {
+        assert_eq!(find_snap(id).created_ms, fallback_ms, "{id} fallback created_ms");
+        assert_eq!(find_json(id)["total_age_ms"], 12 * MIN, "{id} fallback total_age_ms");
+    }
+
+    for (id, expected_created, expected_age) in [
+        ("task-prec-ms", now - 90 * MIN, 80 * MIN),
+        ("task-prec-at-ms", now - 60 * MIN, 50 * MIN),
+        ("task-prec-skip", now - 45 * MIN, 35 * MIN),
+        ("task-prec-float-ms", now - 70 * MIN, 60 * MIN),
+        ("task-prec-max-f64", 1_i64 << 53, 0),
+        ("task-future-active", i64::MAX, 0),
+        ("task-future-max", i64::MAX, 0),
+        ("task-future-mid", now - 10 * MIN, 0),
+    ] {
+        assert_eq!(find_snap(id).created_ms, expected_created, "{id} created_ms");
+        assert_eq!(find_json(id)["total_age_ms"], expected_age, "{id} total_age_ms");
+    }
+    assert!(
+        find_snap("task-future-max")
+            .transitions
+            .iter()
+            .all(|tp| tp.stage != PipelineStage::Queued || tp.at_ms <= now - 10 * MIN)
+    );
+    let fut_mid = find_snap("task-future-mid");
+    assert_eq!(fut_mid.transitions.len(), 1, "{:?}", fut_mid.transitions);
+    assert_eq!(fut_mid.transitions[0].stage, PipelineStage::Landed);
+    assert_eq!(fut_mid.transitions[0].at_ms, now);
+
+    // Extreme negative projection clock must saturate instead of panicking on i64::MAX.
+    let dash_neg = project_dashboard_json(&snap, FlywheelWindow::H6, None, None, -10);
+    let neg_fut = dash_neg["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["id"] == "task-future-active")
+        .unwrap();
+    assert_eq!(neg_fut["total_age_ms"], 0);
+    assert_eq!(neg_fut["stage_age_ms"], 0);
+
+    assert_eq!(find_snap("task-land-1").landed_ms, Some(now - 40 * MIN));
+    assert_eq!(find_json("task-land-1")["total_age_ms"], 20 * MIN);
+    assert_eq!(find_snap("task-land-2").landed_ms, Some(now - 30 * MIN));
+    assert_eq!(find_json("task-land-2")["total_age_ms"], 30 * MIN);
+    assert_eq!(find_snap("task-land-3").landed_ms, Some(now - 20 * MIN));
+    assert_eq!(find_json("task-land-3")["total_age_ms"], 40 * MIN);
+    assert_eq!(find_snap("task-land-old").landed_ms, Some(now - 10 * HOUR));
+    assert_eq!(dash_6h["summary"]["landed_in_window"], 9);
+    assert_eq!(dash_24h["summary"]["landed_in_window"], 10);
+    // Sorted 6h cycles: [0, 0, 20, 30, 35, 40, 50, 60, 80] min (no negative durations).
+    assert_eq!(dash_6h["summary"]["median_cycle_ms"], 35 * MIN);
+    assert_eq!(dash_6h["summary"]["p90_cycle_ms"], 60 * MIN);
+
+    assert_eq!(find_snap("task-nc-closed").closed_no_change_ms, Some(now - 50 * MIN));
+    assert_eq!(find_snap("task-nc-resolved").closed_no_change_ms, Some(now - 40 * MIN));
+    assert_eq!(find_snap("task-nc-landed").closed_no_change_ms, Some(now - 30 * MIN));
+    assert_eq!(find_snap("task-nc-completed-old").closed_no_change_ms, Some(now - 10 * HOUR));
+    assert_eq!(find_snap("task-nc-promoted-old").closed_no_change_ms, Some(now - 12 * HOUR));
+    assert_eq!(dash_6h["summary"]["closed_no_change_in_window"], 3);
+    assert_eq!(dash_24h["summary"]["closed_no_change_in_window"], 5);
+    assert_eq!(dash_6h["summary"]["closed_no_change_all_time"], 5);
+
+    // Cold-seed path (warming = true, empty event history) clamps future created_at to
+    // landed_ms and ends closed-no-change transitions at completed_at_ms.
+    let cold_db = dir.path().join("ts_cold.db");
+    let (cold_store, cold_clock) = new_clocked_store(now);
+    let noise: Vec<impromptu_store::CommitOp> = (0..300)
+        .map(|n| impromptu_store::CommitOp::EmitEvent {
+            kind: "plugin.status".to_string(),
+            actor: caller.principal.clone(),
+            target: "node:plugin_status".to_string(),
+            payload: json!({ "n": n }),
+        })
+        .collect();
+    cold_store.commit_as(&caller, &[], &noise).unwrap();
+    cold_clock.store(now, Ordering::SeqCst);
+    put_fw_task(
+        &cold_store,
+        &caller,
+        "task-cold-future",
+        "done",
+        json!({
+            "created_at": i64::MAX,
+            "promoted_at_ms": now - 20 * MIN,
+            "submitted_change": "rev-211",
+        }),
+    );
+    put_fw_task(
+        &cold_store,
+        &caller,
+        "task-cold-nc",
+        "done",
+        json!({
+            "created_at": now - 11 * HOUR,
+            "completed_at_ms": now - 10 * HOUR,
+            "resolution": "no_code",
+        }),
+    );
+    put_fw_task(
+        &cold_store,
+        &caller,
+        "task-cold-ca",
+        "done",
+        json!({
+            "created_at": now - 50 * MIN,
+            "promoted_at_ms": now - 10 * MIN,
+            "submitted_change": "rev-212",
+        }),
+    );
+
+    let cold_snap = seed_dashboard_snapshot_bounded(None, &cold_store, &cold_db, now).unwrap();
+    assert!(cold_snap.warming);
+    let cold_dash = project_dashboard_json(&cold_snap, FlywheelWindow::H6, None, None, now);
+    let find_cold = |id: &str| cold_snap.items.iter().find(|it| it.id == id).unwrap();
+    let cold_items = cold_dash["items"].as_array().unwrap();
+    let find_cold_json = |id: &str| cold_items.iter().find(|it| it["id"] == id).unwrap();
+
+    let cf = find_cold("task-cold-future");
+    assert_eq!(cf.transitions.len(), 2);
+    assert_eq!((cf.transitions[0].at_ms, cf.transitions[0].stage), (now - 20 * MIN, PipelineStage::Queued));
+    assert_eq!((cf.transitions[1].at_ms, cf.transitions[1].stage), (now - 20 * MIN, PipelineStage::Landed));
+    assert_eq!(find_cold_json("task-cold-future")["total_age_ms"], 0);
+
+    let cnc = find_cold("task-cold-nc");
+    assert_eq!(cnc.closed_no_change_ms, Some(now - 10 * HOUR));
+    assert_eq!(cnc.transitions.len(), 2);
+    assert_eq!((cnc.transitions[0].at_ms, cnc.transitions[0].stage), (now - 11 * HOUR, PipelineStage::Queued));
+    assert_eq!((cnc.transitions[1].at_ms, cnc.transitions[1].stage), (now - 10 * HOUR, PipelineStage::Cancelled));
+
+    let cca = find_cold("task-cold-ca");
+    assert_eq!(cca.transitions.len(), 2);
+    assert_eq!((cca.transitions[0].at_ms, cca.transitions[0].stage), (now - 50 * MIN, PipelineStage::Queued));
+    assert_eq!((cca.transitions[1].at_ms, cca.transitions[1].stage), (now - 10 * MIN, PipelineStage::Landed));
+    assert_eq!(find_cold_json("task-cold-ca")["total_age_ms"], 40 * MIN);
+}
+
+#[test]
+fn flywheel_snapshot_uses_task_created_event_and_completed_at_for_raw_tasks_plugin_nodes() {
+    use impromptu_tasks::{
+        create_task_in_store, update_task_in_store, TaskCreateReq, TaskResolution, TaskStatus,
+        TaskUpdateReq, TasksConfig,
+    };
+    use std::sync::atomic::Ordering;
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 60 * MIN;
+    let now = 1_798_100_000_000_i64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("raw_tasks.db");
+    let (store, clock) = new_clocked_store(now - 10 * HOUR);
+    let caller = Caller::new("human:alice");
+    let cfg = TasksConfig::default();
+
+    create_task_in_store(
+        &store,
+        &caller,
+        TaskCreateReq {
+            id: Some("task-raw-nc".to_string()),
+            title: "Already shipped".to_string(),
+            channel: Some("imp::flywheel".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    clock.store(now - 9 * HOUR, Ordering::SeqCst);
+    update_task_in_store(
+        &store,
+        &caller,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-raw-nc".to_string(),
+            status: Some(TaskStatus::Done),
+            resolution: Some(TaskResolution::AlreadyShipped),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    clock.store(now - 90 * MIN, Ordering::SeqCst);
+    create_task_in_store(
+        &store,
+        &caller,
+        TaskCreateReq {
+            id: Some("task-raw-landed".to_string()),
+            title: "Raw landed task".to_string(),
+            channel: Some("imp::flywheel".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Direct body-less node with EVENT_TASK_CREATED (pins event fallback independently of
+    // create_task_in_store, plus first-event-wins and body created_at precedence).
+    clock.store(now - 80 * MIN, Ordering::SeqCst);
+    put_fw_task(&store, &caller, "task-ev-only", "todo", json!({}));
+    store
+        .commit(
+            &[],
+            &[
+                impromptu_store::CommitOp::EmitEvent {
+                    kind: impromptu_tasks::EVENT_TASK_CREATED.to_string(),
+                    actor: caller.principal.clone(),
+                    target: "task-ev-only".to_string(),
+                    payload: json!({ "task_id": "task-ev-only", "status": "todo" }),
+                },
+                impromptu_store::CommitOp::EmitEvent {
+                    kind: impromptu_tasks::EVENT_TASK_CREATED.to_string(),
+                    actor: caller.principal.clone(),
+                    target: "task-body-beats-ev".to_string(),
+                    payload: json!({ "task_id": "task-body-beats-ev", "status": "todo" }),
+                },
+            ],
+        )
+        .unwrap();
+
+    clock.store(now - 45 * MIN, Ordering::SeqCst);
+    create_task_in_store(
+        &store,
+        &caller,
+        TaskCreateReq {
+            id: Some("task-raw-active".to_string()),
+            title: "Raw active task".to_string(),
+            channel: Some("imp::flywheel".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    clock.store(now - 30 * MIN, Ordering::SeqCst);
+    update_task_in_store(
+        &store,
+        &caller,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-raw-landed".to_string(),
+            status: Some(TaskStatus::Done),
+            submitted_change: Some(json!("rev-301")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    clock.store(now - 10 * MIN, Ordering::SeqCst);
+    put_fw_task(&store, &caller, "task-ev-only", "in_progress", json!({ "created_at": 0 }));
+    store
+        .commit(
+            &[],
+            &[impromptu_store::CommitOp::EmitEvent {
+                kind: impromptu_tasks::EVENT_TASK_CREATED.to_string(),
+                actor: caller.principal.clone(),
+                target: "task-ev-only".to_string(),
+                payload: json!({ "task_id": "task-ev-only", "status": "in_progress" }),
+            }],
+        )
+        .unwrap();
+    put_fw_task(
+        &store,
+        &caller,
+        "task-body-beats-ev",
+        "in_progress",
+        json!({ "created_at": now - 55 * MIN }),
+    );
+    update_task_in_store(
+        &store,
+        &caller,
+        &cfg,
+        TaskUpdateReq {
+            task_id: "task-raw-active".to_string(),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Post-close summary edits bump node.updated_at and updated_at_ms without moving completed_at_ms.
+    clock.store(now - 5 * MIN, Ordering::SeqCst);
+    for tid in ["task-raw-landed", "task-raw-nc"] {
+        update_task_in_store(
+            &store,
+            &caller,
+            &cfg,
+            TaskUpdateReq {
+                task_id: tid.to_string(),
+                summary: Some("Post-close note".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let snap = refresh_flywheel_snapshot_sync(None, &store, &db, now).unwrap();
+    let dash_6h = project_dashboard_json(&snap, FlywheelWindow::H6, None, None, now);
+    let dash_24h = project_dashboard_json(&snap, FlywheelWindow::H24, None, None, now);
+    let items_6h = dash_6h["items"].as_array().unwrap();
+    let find_json = |id: &str| items_6h.iter().find(|it| it["id"] == id).unwrap();
+    let find_snap = |id: &str| snap.items.iter().find(|it| it.id == id).unwrap();
+
+    let landed = find_snap("task-raw-landed");
+    assert_eq!(landed.created_ms, now - 90 * MIN);
+    assert_eq!(landed.landed_ms, Some(now - 30 * MIN));
+    assert_eq!((landed.transitions[0].at_ms, landed.transitions[0].stage), (now - 90 * MIN, PipelineStage::Queued));
+    assert_eq!(find_json("task-raw-landed")["total_age_ms"], 60 * MIN);
+
+    let active = find_snap("task-raw-active");
+    assert_eq!(active.created_ms, now - 45 * MIN);
+    assert_eq!((active.transitions[0].at_ms, active.transitions[0].stage), (now - 45 * MIN, PipelineStage::Queued));
+    assert_eq!(find_json("task-raw-active")["total_age_ms"], 45 * MIN);
+    assert_eq!(find_json("task-raw-active")["stage_age_ms"], 10 * MIN);
+
+    assert_eq!(find_snap("task-ev-only").created_ms, now - 80 * MIN);
+    assert_eq!(find_json("task-ev-only")["total_age_ms"], 80 * MIN);
+    assert_eq!(find_snap("task-body-beats-ev").created_ms, now - 55 * MIN);
+    assert_eq!(find_json("task-body-beats-ev")["total_age_ms"], 55 * MIN);
+
+    let nc = find_snap("task-raw-nc");
+    assert_eq!(nc.created_ms, now - 10 * HOUR);
+    assert_eq!(nc.closed_no_change_ms, Some(now - 9 * HOUR));
+    assert_eq!(dash_6h["summary"]["closed_no_change_in_window"], 0);
+    assert_eq!(dash_24h["summary"]["closed_no_change_in_window"], 1);
+    assert_eq!(dash_6h["summary"]["cycle_sample_count"], 1);
+    assert_eq!(dash_6h["summary"]["median_cycle_ms"], 60 * MIN);
+    assert_eq!(dash_6h["summary"]["p90_cycle_ms"], 60 * MIN);
 }

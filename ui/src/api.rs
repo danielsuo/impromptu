@@ -1,5 +1,6 @@
 //! JSON HTTP endpoint handlers over [`impromptu_store::Store`] for `store-ui`.
 
+use crate::plugin_setup_rpc as ps;
 use crate::api_agents::{
     collect_plugin_model_catalog, delete_agent_in_store, handle_delete_agent,
     handle_delete_role_pool, handle_get_agent, handle_get_agents, handle_get_models_catalog,
@@ -39,11 +40,9 @@ use crate::api_inspect::{
 };
 use crate::api_feed::{
     handle_delete_channel, handle_get_channel, handle_get_channels, handle_get_feed,
-    handle_patch_channel, handle_post_channels,
+    handle_get_node_body, handle_patch_channel, handle_post_channels,
 };
-use crate::api_flywheel_health_hot::{handle_get_flywheel_health, handle_post_flywheel_health_run};
-use crate::api_flywheel_hot::handle_get_flywheel_dashboard;
-use crate::flywheel_rpc::{handle_get_flywheel_triage, handle_post_flywheel_triage};
+use crate::flywheel_rpc::flywheel_routes;
 use crate::api_observatory::{
     collect_quota_summary_bytes_swr, collect_usage_events_json, collect_usage_query_bytes_swr,
     OwnedUsageQueryParams, QuotaSummaryParams, UsageGroupBy,
@@ -442,19 +441,62 @@ async fn handle_post_read(
     Ok(resp)
 }
 
-pub(crate) fn routes() -> Router<AppState> {
+async fn invalidate_catalog_on_write(
+    State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    let is_write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let resp = next.run(req).await;
+    if is_write && resp.status().is_success() {
+        s.read_cache.invalidate_catalog();
+    }
+    resp
+}
+
+async fn invalidate_mvp_on_write(
+    State(s): State<AppState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    let is_write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
+    let resp = next.run(req).await;
+    if is_write && resp.status().is_success() {
+        s.read_cache.invalidate_mvp_plugins();
+    }
+    resp
+}
+
+pub(crate) fn routes(state: &AppState) -> Router<AppState> {
+    let cat_mw = || axum::middleware::from_fn_with_state(state.clone(), invalidate_catalog_on_write);
+    let mvp_mw = || axum::middleware::from_fn_with_state(state.clone(), invalidate_mvp_on_write);
+    let catalog_writes = Router::new()
+        .route("/api/config", get(handle_get_config).post(handle_post_config).put(handle_post_config))
+        .route("/api/settings", get(handle_get_settings).patch(handle_patch_settings))
+        .route("/api/skills/paths", get(handle_get_skill_paths).post(handle_post_skill_paths).delete(handle_delete_skill_path))
+        .route("/api/skills/paths/toggle", post(handle_post_skill_path_toggle))
+        .route("/api/plugins", get(handle_get_plugins).post(handle_post_plugins))
+        .route("/api/plugins/{name}/setup/install", post(ps::handle_post_plugin_setup_install))
+        .route("/api/plugins/{name}/setup/uninstall", post(ps::handle_post_plugin_setup_uninstall))
+        .route("/api/plugins/{name}/setup/verify", post(ps::handle_post_plugin_setup_verify))
+        .route("/api/plugins/{name}/secrets", put(ps::handle_put_plugin_secret).delete(ps::handle_delete_plugin_secret))
+        .route("/api/plugins/groups/{group}/toggle", post(handle_post_plugin_group_toggle))
+        .route("/api/plugins/groups/{group}/config", axum::routing::patch(handle_patch_plugin_group_config))
+        .route("/api/plugins/{name}/toggle", post(handle_post_plugin_toggle))
+        .route("/api/plugins/{name}/restart", post(handle_post_plugin_restart))
+        .route("/api/plugins/{name}", delete(handle_delete_plugin))
+        .route("/api/agents/{id}/skills", post(handle_post_agent_skills).delete(handle_delete_agent_skills))
+        .route("/api/models/refresh", post(handle_post_models_refresh))
+        .route_layer(cat_mw());
+    let channel_writes = Router::new()
+        .route("/api/channels", get(handle_get_channels).post(handle_post_channels))
+        .route("/api/channels/{id}", get(handle_get_channel).patch(handle_patch_channel).delete(handle_delete_channel))
+        .route_layer(mvp_mw());
     Router::new()
+        .merge(catalog_writes)
+        .merge(channel_writes)
         .route("/api/version", get(crate::asset_pack::handle_get_version))
         .route("/api/auth/status", get(handle_get_auth_status))
         .route("/api/auth/login", post(handle_post_auth_login))
         .route("/api/auth/logout", post(handle_post_auth_logout))
         .route("/api/state", get(handle_get_state))
-        .route(
-            "/api/config",
-            get(handle_get_config).post(handle_post_config_cached).put(handle_post_config_cached),
-        )
         .route("/api/config/schema", get(handle_get_config_schema))
-        .route("/api/settings", get(handle_get_settings).patch(handle_patch_settings))
         .route("/api/settings/raw", get(handle_get_settings_raw))
         .route("/api/inspect", get(handle_get_inspect))
         .route("/api/inspect/dry-run", post(handle_post_inspect_dry_run))
@@ -479,63 +521,31 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/upgrade", post(handle_post_upgrade))
         .route("/api/restart", post(handle_post_restart))
         .route("/api/models/catalog", get(handle_get_models_catalog))
-        .route("/api/models/refresh", post(handle_post_models_refresh))
         .route("/api/transcribe/status", get(handle_get_transcribe_status))
         .route("/api/quota/summary", get(handle_get_quota_summary))
         .route("/api/usage/summary", get(handle_get_usage_summary))
         .route("/api/usage/series", get(handle_get_usage_series))
         .route("/api/usage/events", get(handle_get_usage_events))
-        .route("/api/flywheel/dashboard", get(handle_get_flywheel_dashboard))
-        .route("/api/flywheel/triage", get(handle_get_flywheel_triage))
-        .route(
-            "/api/flywheel/triage/{binding_id}",
-            post(handle_post_flywheel_triage),
-        )
-        .route("/api/flywheel/health", get(handle_get_flywheel_health))
-        .route("/api/flywheel/health/run", post(handle_post_flywheel_health_run))
+        .merge(flywheel_routes())
         .merge(crate::diff_rpc::diff_routes())
+        .merge(crate::views_rpc::views_routes())
         .route("/api/commit", post(handle_post_commit))
         .route("/api/read", post(handle_post_read))
         .route("/api/ops/{client_op_id}", get(handle_get_op_status))
-        .route("/api/channels", get(handle_get_channels).post(handle_post_channels))
-        .route(
-            "/api/channels/{id}",
-            get(handle_get_channel)
-                .patch(handle_patch_channel)
-                .delete(handle_delete_channel),
-        )
         .route("/api/feed", get(handle_get_feed))
         .route("/api/reply", post(handle_post_reply_route))
         .route("/api/steer", post(handle_post_steer_route))
         .route("/api/event", post(handle_post_event))
-        .route("/api/ui/construct", post(handle_post_ui_construct))
+        .route("/api/ui/construct", post(crate::ui_construct::handle_post_ui_construct))
         .route("/api/edge", post(handle_edge).delete(handle_edge))
         .route("/api/skill_content", get(handle_get_skill_content))
-        .route(
-            "/api/skills/paths",
-            get(handle_get_skill_paths)
-                .post(handle_post_skill_paths_cached)
-                .delete(handle_delete_skill_path_cached),
-        )
-        .route("/api/skills/paths/toggle", post(handle_post_skill_path_toggle_cached))
         .route("/api/skills/reload", post(handle_post_skills_reload))
-        .route("/api/plugins", get(handle_get_plugins).post(handle_post_plugins_cached))
+        .route("/api/plugins/setup", get(crate::plugin_setup_rpc::handle_get_plugins_setup))
         .route("/api/plugin_graph", get(handle_get_plugin_graph))
         .route(
             "/api/plugin_graph/check",
             get(handle_get_plugin_graph_check).post(handle_post_plugin_graph_check),
         )
-        .route(
-            "/api/plugins/groups/{group}/toggle",
-            post(handle_post_plugin_group_toggle_cached),
-        )
-        .route(
-            "/api/plugins/groups/{group}/config",
-            axum::routing::patch(handle_patch_plugin_group_config_cached),
-        )
-        .route("/api/plugins/{name}/toggle", post(handle_post_plugin_toggle_cached))
-        .route("/api/plugins/{name}/restart", post(handle_post_plugin_restart_cached))
-        .route("/api/plugins/{name}", delete(handle_delete_plugin_cached))
         .route("/api/tags", get(handle_get_tags).post(handle_post_tags))
         .route("/api/tags/apply", post(handle_post_tags_apply))
         .route("/api/tags/merge", post(handle_post_tags_merge))
@@ -603,6 +613,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/waiting", get(handle_get_waiting))
         .route("/api/node", post(handle_post_node_route))
         .route("/api/nodes/{id}", delete(handle_delete_node))
+        .route("/api/nodes/{id}/body", get(handle_get_node_body))
         .route("/api/nodes/{id}/reply", post(handle_post_node_reply))
         .route("/api/nodes/{id}/waiting", post(handle_post_node_waiting))
         .route(
@@ -627,15 +638,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/roles/pools/{role}/{action}", post(handle_post_role_pool_action))
         .route("/api/agents", get(handle_get_agents).post(handle_post_agents))
         .route("/api/agents/bulk", post(handle_post_agents_bulk))
-        .route(
-            "/api/agents/{id}/skills",
-            post(handle_post_agent_skills_cached).delete(handle_delete_agent_skills_cached),
-        )
         .route("/api/agents/{id}/{action}", post(|State(s): State<AppState>, headers: HeaderMap, Path((id, act)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, b: Bytes| async move { handle_agent_action(&s, &headers, id, act, &q, &b).await }))
         .route(
             "/api/agents/{id}",
             get(handle_get_agent).patch(handle_patch_agent).delete(handle_delete_agent),
         )
+        .merge(crate::agents_rpc::agents_routes())
 }
 
 fn has_agent_role(store: &Store, role: &str) -> bool {
@@ -726,6 +734,7 @@ fn default_new_node_target(store: &Store) -> Handle {
 async fn handle_post_node_route(
     State(s): State<AppState>,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
     b: Bytes,
 ) -> Result<Response, ApiErr> {
@@ -786,6 +795,10 @@ async fn handle_post_node_route(
     rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf))
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    crate::flywheel_rpc::enforce_task_unpark_commit_guard(
+        &s.cfg, store, &headers, auth_ctx.as_ref().map(|e| &e.0), &ops,
+    ).await?;
+    let touches_channels = commit_ops_shell_registry_touch(&ops) != ShellRegistryTouch::None;
     let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
         let res = m.store.commit_as(&caller, pre.as_slice(), &ops)?;
         let node =
@@ -794,6 +807,9 @@ async fn handle_post_node_route(
         Ok((st, json!({ "ok": true, "store_id": m.store_id, "node": node, "edges": res.edges })))
     })
     .await?;
+    if touches_channels && resp.status().is_success() {
+        s.read_cache.invalidate_mvp_plugins();
+    }
     if touches_obs {
         s.read_cache.invalidate_observatory(Some(&target_store_path));
     } else {
@@ -831,6 +847,56 @@ fn commit_ops_touch_observatory(ops: &[CommitOp]) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellRegistryTouch {
+    None,
+    Channels,
+    Catalog,
+}
+
+fn node_touches_channel_registry(id: &str, tags: &[String]) -> bool {
+    id.starts_with("channel:")
+        || tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                impromptu_swarm::TAG_PLUGIN_CHANNEL | impromptu_swarm::TAG_USER_CHANNEL | "channel"
+            )
+        })
+}
+
+fn commit_ops_shell_registry_touch(ops: &[CommitOp]) -> ShellRegistryTouch {
+    let mut touch = ShellRegistryTouch::None;
+    for op in ops {
+        match op {
+            CommitOp::TablePut { table, .. }
+            | CommitOp::TablePatch { table, .. }
+            | CommitOp::TableDelete { table, .. } => {
+                if matches!(table.as_str(), "plugins" | "config" | "models") {
+                    return ShellRegistryTouch::Catalog;
+                }
+            }
+            CommitOp::PutNode { id, tags, .. } => {
+                if node_touches_channel_registry(id.as_deref().unwrap_or_default(), tags) {
+                    touch = ShellRegistryTouch::Channels;
+                }
+            }
+            CommitOp::AddTags { id, tags, .. } | CommitOp::RemoveTags { id, tags, .. } => {
+                if node_touches_channel_registry(id, tags) {
+                    touch = ShellRegistryTouch::Channels;
+                }
+            }
+            CommitOp::PatchNode { id, .. } | CommitOp::DeleteNode { id, .. } => {
+                if id.starts_with("channel:") {
+                    touch = ShellRegistryTouch::Channels;
+                }
+            }
+            CommitOp::EmitEvent { .. } | CommitOp::PutEdge { .. } | CommitOp::DeleteEdge { .. } => {
+            }
+        }
+    }
+    touch
+}
+
 async fn handle_delete_node(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -856,7 +922,8 @@ async fn handle_delete_node(
     rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf))
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
-    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+    let touches_channel = id.starts_with("channel:");
+    let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
         let pre = exp.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
         let res = m.store.commit_as(
             &caller,
@@ -871,7 +938,11 @@ async fn handle_delete_node(
             json!({ "ok": true, "deleted": true, "id": id, "store_id": m.store_id }),
         ))
     })
-    .await
+    .await?;
+    if touches_channel && resp.status().is_success() {
+        s.read_cache.invalidate_mvp_plugins();
+    }
+    Ok(resp)
 }
 
 pub(crate) fn map_waiting_err(err: WaitingError) -> ApiErr {
@@ -884,11 +955,14 @@ pub(crate) fn map_waiting_err(err: WaitingError) -> ApiErr {
     }
 }
 
-async fn handle_get_waiting(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
+async fn handle_get_waiting(
+    State(s): State<AppState>, method: axum::http::Method, headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
     let sid = extract_store_id_param(&q, None)?;
-    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+    crate::server::run_conditional_json_for_store(&s, &method, &headers, auth.as_ref().map(|e| &e.0), sid.as_deref(), move |_, m| {
         let snap = list_active_waits(&m.store).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok((StatusCode::OK, json!({ "ok": true, "store_id": m.store_id, "as_of_seq": snap.as_of_seq, "items": snap.items })))
+        Ok((StatusCode::OK, json!({ "ok": true, "store_id": m.store_id, "items": snap.items })))
     }).await
 }
 
@@ -1570,70 +1644,6 @@ async fn handle_agent_action(
     Ok(resp)
 }
 
-async fn invalidate_catalog_if_ok(s: &AppState, res: Result<Response, ApiErr>) -> Result<Response, ApiErr> {
-    let r = res?;
-    if r.status().is_success() {
-        s.read_cache.invalidate_catalog();
-    }
-    Ok(r)
-}
-
-async fn handle_post_config_cached(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    b: Bytes,
-) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_config(State(s.clone()), headers, b).await).await
-}
-
-async fn handle_post_skill_paths_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_skill_paths(State(s.clone()), headers, q, b).await).await
-}
-
-async fn handle_delete_skill_path_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_delete_skill_path(State(s.clone()), headers, q, b).await).await
-}
-
-async fn handle_post_skill_path_toggle_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_skill_path_toggle(State(s.clone()), headers, q, b).await).await
-}
-
-async fn handle_post_ui_construct(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-    b: Bytes,
-) -> Result<Response, ApiErr> {
-    let caller = resolve_http_caller(&headers)?;
-    let untrusted = crate::auth::is_http_untrusted(&headers);
-    let mut val: Value = parse_req_json(&b, "ui_construct")?;
-    let sid = extract_and_strip_store_id(&q, &mut val)?;
-    let req: crate::ui_construct::UiConstructArgs = serde_json::from_value(val)
-        .map_err(|e| ApiErr::bad(format!("invalid ui_construct JSON: {e}")))?;
-    let is_live = req.stage == crate::ui_construct::UiConstructStage::Live;
-    let resp = run_json_for_store(&s, sid.as_deref(), move |cfg, m| {
-        if is_live || untrusted {
-            require_ui_roster_admin(cfg, &m.store, untrusted, &caller)?;
-        }
-        let ui_dir = crate::ui_construct::ui_assets_dir_for_config(cfg.config_path.as_deref());
-        let out = crate::ui_construct::apply_ui_construct_with_ui_dir(
-            &m.store,
-            &caller,
-            req,
-            ui_dir.as_deref(),
-        )
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
-        Ok((StatusCode::OK, out))
-    })
-    .await?;
-    if is_live {
-        s.read_cache.invalidate_catalog();
-    } else {
-        s.read_cache.invalidate_state();
-    }
-    Ok(resp)
-}
-
 async fn handle_post_skills_reload(State(s): State<AppState>, headers: HeaderMap) -> Result<Response, ApiErr> {
     let caller = resolve_http_caller(&headers)?;
     let untrusted = crate::auth::is_http_untrusted(&headers);
@@ -1662,38 +1672,6 @@ async fn handle_post_skills_reload(State(s): State<AppState>, headers: HeaderMap
     s.plugin_bridge.invalidate_schemas(None);
     s.read_cache.invalidate_catalog();
     Ok(json_ok(StatusCode::OK, json!({ "ok": true })))
-}
-
-async fn handle_post_plugins_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_plugins(State(s.clone()), headers, q, b).await).await
-}
-
-async fn handle_post_plugin_toggle_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_plugin_toggle(State(s.clone()), headers, p, q, b).await).await
-}
-
-async fn handle_post_plugin_group_toggle_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_plugin_group_toggle(State(s.clone()), headers, p, q, b).await).await
-}
-
-async fn handle_patch_plugin_group_config_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_patch_plugin_group_config(State(s.clone()), headers, p, q, b).await).await
-}
-
-async fn handle_post_plugin_restart_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_plugin_restart(State(s.clone()), headers, p, q).await).await
-}
-
-async fn handle_delete_plugin_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_delete_plugin(State(s.clone()), headers, p, q).await).await
-}
-
-async fn handle_post_agent_skills_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_post_agent_skills(State(s.clone()), headers, p, q, b).await).await
-}
-
-async fn handle_delete_agent_skills_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
-    invalidate_catalog_if_ok(&s, handle_delete_agent_skills(State(s.clone()), headers, p, q).await).await
 }
 
 async fn handle_post_models_refresh(
@@ -1845,6 +1823,7 @@ fn build_cas_conflict_body(
 async fn handle_post_commit(
     State(s): State<AppState>,
     headers: HeaderMap,
+    auth_ctx: Option<axum::Extension<crate::auth::AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
     b: Bytes,
 ) -> Result<Response, ApiErr> {
@@ -1969,7 +1948,11 @@ async fn handle_post_commit(
     rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &sf)
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    crate::flywheel_rpc::enforce_task_unpark_commit_guard(
+        &s.cfg, &target.store, &headers, auth_ctx.as_ref().map(|e| &e.0), &ops,
+    ).await?;
     let touches_obs = commit_ops_touch_observatory(&ops);
+    let registry_touch = commit_ops_shell_registry_touch(&ops);
     let target_store_path = target.store_path.clone();
     let meta = CommitMeta { client_op_id, ..Default::default() };
     let req_human = crate::auth::extract_request_human_user(&headers);
@@ -2004,9 +1987,14 @@ async fn handle_post_commit(
     })
     .await?;
     if resp.status().is_success() {
+        match registry_touch {
+            ShellRegistryTouch::Catalog => s.read_cache.invalidate_catalog(),
+            ShellRegistryTouch::Channels => s.read_cache.invalidate_mvp_plugins(),
+            ShellRegistryTouch::None => {}
+        }
         if touches_obs {
             s.read_cache.invalidate_observatory(Some(&target_store_path));
-        } else {
+        } else if registry_touch != ShellRegistryTouch::Catalog {
             s.read_cache.invalidate_state();
         }
     }

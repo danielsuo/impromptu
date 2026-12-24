@@ -1,0 +1,672 @@
+import Foundation
+import ImpromptuIOSCore
+import UIKit
+import WebKit
+
+/// Native loopback demo session returned by `imp_mobile_demo_{start,reset}` (`impromptu_mobile.h`).
+/// `authToken` stays strictly inside Swift and the isolated non-persistent `WKHTTPCookieStore`.
+struct EmbeddedDemoSession: Sendable {
+    let handleId: UInt64
+    let baseURL: URL
+    let port: Int
+    let authToken: String
+    let cookieName: String
+    let uiVersion: String
+    let storePath: String
+    let storeAction: String
+
+    /// Default landing URL opening the seeded `#sudoku` channel directly in the real Workbench UI.
+    var initialURL: URL {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL
+        }
+        if components.path.isEmpty { components.path = "/" }
+        components.queryItems = [URLQueryItem(name: "channel", value: "sudoku")]
+        return components.url ?? baseURL
+    }
+}
+
+enum EmbeddedDemoError: LocalizedError, Sendable {
+    case missingBundledStore
+    case missingApplicationSupport
+    case ffiFailure(String)
+    case invalidResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingBundledStore:
+            return "Bundled demo.sqlite is missing from this app build."
+        case .missingApplicationSupport:
+            return "Application Support directory is unavailable."
+        case let .ffiFailure(msg):
+            return msg
+        case let .invalidResponse(msg):
+            return "Invalid embedded demo server response: \(msg)"
+        }
+    }
+}
+
+/// Low-level Swift wrapper over `impromptu_mobile.h` C-FFI entrypoints.
+private enum EmbeddedDemoFFI {
+    static func start(
+        bundledDBPath: String,
+        appSupportPath: String,
+        appVersion: String,
+        uiAssetsRootPath: String?
+    ) async throws -> EmbeddedDemoSession {
+        var payload: [String: Any] = [
+            "bundled_db_path": bundledDBPath,
+            "app_support_dir": appSupportPath,
+            "app_version": appVersion,
+        ]
+        if let uiAssetsRootPath, !uiAssetsRootPath.isEmpty {
+            payload["ui_assets_root"] = uiAssetsRootPath
+        }
+        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let configJSON = String(decoding: jsonData, as: UTF8.self)
+        return try await Task.detached(priority: .userInitiated) {
+            let raw = configJSON.withCString { cStr -> String? in
+                guard let ptr = imp_mobile_demo_start(cStr) else { return nil }
+                defer { imp_mobile_string_free(ptr) }
+                return String(cString: ptr)
+            }
+            return try parseSession(raw)
+        }.value
+    }
+
+    static func reset(handleId: UInt64) async throws -> EmbeddedDemoSession {
+        try await Task.detached(priority: .userInitiated) {
+            let raw: String? = {
+                guard let ptr = imp_mobile_demo_reset(handleId) else { return nil }
+                defer { imp_mobile_string_free(ptr) }
+                return String(cString: ptr)
+            }()
+            return try parseSession(raw)
+        }.value
+    }
+
+    static func stop(handleId: UInt64) async {
+        await Task.detached(priority: .utility) {
+            if let ptr = imp_mobile_demo_stop(handleId) {
+                imp_mobile_string_free(ptr)
+            }
+        }.value
+    }
+
+    private static func parseSession(_ raw: String?) throws -> EmbeddedDemoSession {
+        guard let raw, let data = raw.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw EmbeddedDemoError.invalidResponse("malformed JSON")
+        }
+        guard (obj["ok"] as? Bool) == true else {
+            let message = (obj["error"] as? String) ?? "Failed to start embedded Impromptu demo server."
+            throw EmbeddedDemoError.ffiFailure(message)
+        }
+        guard let handleNum = obj["handle_id"] as? NSNumber,
+              let baseRaw = obj["base_url"] as? String,
+              let baseURL = URL(string: baseRaw),
+              baseURL.scheme == "http",
+              baseURL.host == "127.0.0.1",
+              let port = obj["port"] as? Int,
+              port > 0,
+              let authToken = obj["auth_token"] as? String,
+              !authToken.isEmpty,
+              let cookieName = obj["cookie_name"] as? String,
+              !cookieName.isEmpty,
+              let uiVersion = obj["ui_version"] as? String,
+              !uiVersion.isEmpty else {
+            throw EmbeddedDemoError.invalidResponse("missing required session fields")
+        }
+        let storePath = (obj["store_path"] as? String) ?? ""
+        let storeAction = (obj["store_action"] as? String) ?? "reused_existing"
+        return EmbeddedDemoSession(
+            handleId: handleNum.uint64Value,
+            baseURL: baseURL,
+            port: port,
+            authToken: authToken,
+            cookieName: cookieName,
+            uiVersion: uiVersion,
+            storePath: storePath,
+            storeAction: storeAction
+        )
+    }
+}
+
+@MainActor
+protocol EmbeddedDemoControllerDelegate: AnyObject {
+    func embeddedDemoDidRequestExternalURL(_ url: URL)
+    func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus)
+}
+
+/// Hosts the full Impromptu Web UI backed by the embedded in-process Rust
+/// `impromptu_store` + `impromptu_ui` server and writable copy of `demo.sqlite`
+/// inside an isolated non-persistent `WKWebView` (`specs/mobile-native.md` §2.5–§2.6).
+@MainActor
+final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate {
+    weak var delegate: EmbeddedDemoControllerDelegate?
+
+    private let appVersion: String
+    private let uiBundleManager: UIBundleManager
+    private weak var hostContainer: UIView?
+    private var session: EmbeddedDemoSession?
+    private var webView: WKWebView?
+    private var snapshotOverlay: UIView?
+    private var bootWatchdogTask: Task<Void, Never>?
+    private var currentNavigation: WKNavigation?
+    private var currentLoadCommitted = false
+    private var didAttemptRollbackForLoad = false
+    private var latestInsets: SafeInsets = .zero
+    private var loadGeneration: UInt64 = 0
+    private var sessionEpoch: UInt64 = 0
+    private var lifecycleBusy = false
+
+    private(set) var isActive = false
+
+    init(appVersion: String, uiBundleManager: UIBundleManager, hostContainer: UIView) {
+        self.appVersion = appVersion
+        self.uiBundleManager = uiBundleManager
+        self.hostContainer = hostContainer
+        super.init()
+    }
+
+    var activeUIVersion: String? {
+        session?.uiVersion
+    }
+
+    /// Opens Demo Mode in `hostContainer`, copying the read-only bundled `demo.sqlite`
+    /// into `<Application Support>/demo/store.db` on first launch or app version bump.
+    func open() async -> JSONValue {
+        guard !lifecycleBusy else {
+            return .object([
+                "state": .string("unavailable"),
+                "reason": .string("Demo workspace operation already in progress."),
+            ])
+        }
+        lifecycleBusy = true
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        defer { lifecycleBusy = false }
+        do {
+            let activeSession: EmbeddedDemoSession
+            if let existing = session {
+                activeSession = existing
+            } else {
+                let started = try await startNewSession()
+                guard sessionEpoch == epoch else {
+                    await EmbeddedDemoFFI.stop(handleId: started.handleId)
+                    return .object([
+                        "state": .string("unavailable"),
+                        "reason": .string("Demo launch cancelled."),
+                    ])
+                }
+                session = started
+                activeSession = started
+            }
+            let wv = ensureWebView()
+            await installAuthCookie(for: activeSession, in: wv)
+            guard sessionEpoch == epoch else {
+                return .object([
+                    "state": .string("unavailable"),
+                    "reason": .string("Demo launch cancelled."),
+                ])
+            }
+            let activeVersion = await uiBundleManager.status().activeVersion
+            try? await uiBundleManager.beginBootAttempt(uiVersion: activeVersion)
+            guard sessionEpoch == epoch else {
+                return .object([
+                    "state": .string("unavailable"),
+                    "reason": .string("Demo launch cancelled."),
+                ])
+            }
+            didAttemptRollbackForLoad = false
+            isActive = true
+            wv.isHidden = false
+            hostContainer?.bringSubviewToFront(wv)
+            loadURL(activeSession.initialURL, in: wv, expectedVersion: activeVersion)
+            return .object([
+                "state": .string("opened"),
+                "uiVersion": .string(activeSession.uiVersion),
+                "storeAction": .string(activeSession.storeAction),
+            ])
+        } catch {
+            return .object([
+                "state": .string("unavailable"),
+                "reason": .string(error.localizedDescription),
+            ])
+        }
+    }
+
+    /// Atomically replaces `<Application Support>/demo/store.db` with a fresh copy
+    /// of the immutable bundled `demo.sqlite` and reloads the real Impromptu Web UI.
+    func reset() async -> JSONValue {
+        guard !lifecycleBusy else {
+            return .object([
+                "state": .string("unavailable"),
+                "reason": .string("Demo workspace operation already in progress."),
+            ])
+        }
+        lifecycleBusy = true
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        defer { lifecycleBusy = false }
+        do {
+            let updated: EmbeddedDemoSession
+            if let existing = session {
+                // `imp_mobile_demo_reset` consumes `handleId` before re-copying the store;
+                // clear `session` first so a thrown error never leaves a stale handle.
+                session = nil
+                updated = try await EmbeddedDemoFFI.reset(handleId: existing.handleId)
+            } else {
+                let started = try await startNewSession()
+                guard sessionEpoch == epoch else {
+                    await EmbeddedDemoFFI.stop(handleId: started.handleId)
+                    return .object([
+                        "state": .string("unavailable"),
+                        "reason": .string("Demo reset cancelled."),
+                    ])
+                }
+                updated = try await EmbeddedDemoFFI.reset(handleId: started.handleId)
+            }
+            guard sessionEpoch == epoch else {
+                await EmbeddedDemoFFI.stop(handleId: updated.handleId)
+                return .object([
+                    "state": .string("unavailable"),
+                    "reason": .string("Demo reset cancelled."),
+                ])
+            }
+            session = updated
+            return await reloadAfterReset(updated, epoch: epoch)
+        } catch {
+            return .object([
+                "state": .string("unavailable"),
+                "reason": .string(error.localizedDescription),
+            ])
+        }
+    }
+
+    /// State-preserving zero-flash hot-reload after `UIBundleManager` atomically swaps `ui-bundles/current`.
+    func hotReloadActiveBundle(expectedVersion: String) async {
+        guard isActive, let activeSession = session, let wv = webView else { return }
+        let epoch = sessionEpoch
+        let preservedPath = await captureNavigationSuffix(in: wv)
+        guard sessionEpoch == epoch,
+              isActive,
+              session?.handleId == activeSession.handleId,
+              webView === wv else {
+            return
+        }
+        try? await uiBundleManager.beginBootAttempt(uiVersion: expectedVersion)
+        guard sessionEpoch == epoch,
+              isActive,
+              session?.handleId == activeSession.handleId,
+              webView === wv else {
+            return
+        }
+        installSnapshotOverlay(over: wv)
+        didAttemptRollbackForLoad = false
+        let targetURL = URL(string: preservedPath, relativeTo: activeSession.baseURL)?.absoluteURL
+            ?? activeSession.baseURL
+        loadURL(targetURL, in: wv, expectedVersion: expectedVersion)
+    }
+
+    /// Hides the demo `WKWebView` and stops the embedded loopback server cleanly.
+    func close() async {
+        sessionEpoch &+= 1
+        bootWatchdogTask?.cancel()
+        bootWatchdogTask = nil
+        currentNavigation = nil
+        currentLoadCommitted = false
+        loadGeneration &+= 1
+        isActive = false
+        clearSnapshotOverlay(animated: false)
+        if let wv = webView {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            wv.removeFromSuperview()
+            webView = nil
+        }
+        if let active = session {
+            session = nil
+            await EmbeddedDemoFFI.stop(handleId: active.handleId)
+        }
+    }
+
+    func updateInsets(_ insets: SafeInsets) {
+        latestInsets = insets
+        applyInsetsIfLoaded()
+    }
+
+    // MARK: - WKNavigationDelegate & WKUIDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if !navigationAction.targetFrame.map(\.isMainFrame).unwrap(or: true) {
+            if isSameDemoOrigin(url) || url.absoluteString == "about:blank" || url.absoluteString == "about:srcdoc" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+            return
+        }
+        if isSameDemoOrigin(url) {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        if url.scheme?.lowercased() == "https" {
+            delegate?.embeddedDemoDidRequestExternalURL(url)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let current = currentNavigation, navigation == current else { return }
+        currentLoadCommitted = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let current = currentNavigation, navigation == current else { return }
+        currentLoadCommitted = true
+        applyInsetsIfLoaded()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard shouldTreatNavigationErrorAsBootFailure(navigation: navigation, error: error) else { return }
+        handleBootFailure(reason: "provisional navigation failed: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard shouldTreatNavigationErrorAsBootFailure(navigation: navigation, error: error) else { return }
+        handleBootFailure(reason: "navigation failed: \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        currentLoadCommitted = false
+        handleBootFailure(reason: "WebContent process terminated during UI boot")
+    }
+
+    private func shouldTreatNavigationErrorAsBootFailure(navigation: WKNavigation?, error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return false
+        }
+        guard let current = currentNavigation, let navigation, navigation == current else {
+            return false
+        }
+        return true
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url, url.scheme?.lowercased() == "https" {
+            delegate?.embeddedDemoDidRequestExternalURL(url)
+        }
+        return nil
+    }
+
+    // MARK: - Private helpers
+
+    private func startNewSession() async throws -> EmbeddedDemoSession {
+        guard let bundledDB = Bundle.main.resourceURL?
+            .appendingPathComponent(ImpromptuConstants.bundledDemoStoreFile, isDirectory: false),
+              FileManager.default.fileExists(atPath: bundledDB.path) else {
+            throw EmbeddedDemoError.missingBundledStore
+        }
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw EmbeddedDemoError.missingApplicationSupport
+        }
+        try FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        _ = try? await uiBundleManager.prepare()
+        let assetsRoot = await uiBundleManager.activeAssetsRootPath()
+        return try await EmbeddedDemoFFI.start(
+            bundledDBPath: bundledDB.path,
+            appSupportPath: appSupport.path,
+            appVersion: appVersion,
+            uiAssetsRootPath: assetsRoot
+        )
+    }
+
+    private func reloadAfterReset(_ updated: EmbeddedDemoSession, epoch: UInt64) async -> JSONValue {
+        if isActive {
+            let wv = ensureWebView()
+            await installAuthCookie(for: updated, in: wv)
+            guard sessionEpoch == epoch, isActive else {
+                return .object([
+                    "state": .string("unavailable"),
+                    "reason": .string("Demo reset cancelled."),
+                ])
+            }
+            let activeVersion = await uiBundleManager.status().activeVersion
+            try? await uiBundleManager.beginBootAttempt(uiVersion: activeVersion)
+            guard sessionEpoch == epoch, isActive else {
+                return .object([
+                    "state": .string("unavailable"),
+                    "reason": .string("Demo reset cancelled."),
+                ])
+            }
+            didAttemptRollbackForLoad = false
+            wv.isHidden = false
+            hostContainer?.bringSubviewToFront(wv)
+            loadURL(updated.initialURL, in: wv, expectedVersion: activeVersion)
+        }
+        return .object([
+            "state": .string("opened"),
+            "uiVersion": .string(updated.uiVersion),
+            "storeAction": .string(updated.storeAction),
+        ])
+    }
+
+    private func ensureWebView() -> WKWebView {
+        if let existing = webView { return existing }
+        let config = WKWebViewConfiguration()
+        // Dedicated ephemeral partition: never shares cookies, IndexedDB, or cache
+        // with Zone A (`capacitor://localhost`) or any paired Zone B server.
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsBackForwardNavigationGestures = true
+        wv.isOpaque = false
+        let bg = UIColor(named: "LaunchBackground") ?? .systemBackground
+        wv.backgroundColor = bg
+        wv.scrollView.backgroundColor = bg
+        #if DEBUG
+        wv.isInspectable = true
+        #endif
+        if let container = hostContainer {
+            container.addSubview(wv)
+            NSLayoutConstraint.activate([
+                wv.topAnchor.constraint(equalTo: container.topAnchor),
+                wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                wv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+        }
+        webView = wv
+        return wv
+    }
+
+    private func installAuthCookie(for session: EmbeddedDemoSession, in webView: WKWebView) async {
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: session.cookieName,
+            .value: session.authToken,
+            .domain: "127.0.0.1",
+            .path: "/",
+            .sameSitePolicy: HTTPCookieStringPolicy.sameSiteStrict,
+        ]
+        props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+        guard let cookie = HTTPCookie(properties: props) else { return }
+        await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+    }
+
+    private func loadURL(_ url: URL, in webView: WKWebView, expectedVersion: String) {
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        bootWatchdogTask?.cancel()
+        currentLoadCommitted = false
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        currentNavigation = webView.load(request)
+
+        let timeout = ImpromptuConstants.uiBundleBootTimeoutSeconds
+        bootWatchdogTask = Task { @MainActor [weak self] in
+            let deadline = Date().addingTimeInterval(timeout)
+            while !Task.isCancelled && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard let self, self.loadGeneration == gen, let wv = self.webView else { return }
+                // Never probe the previously loaded document before the new `WKNavigation`
+                // has committed; otherwise a slow commit would confirm `expectedVersion`
+                // against the pre-reload DOM and mask a broken hot-reload bundle.
+                guard self.currentLoadCommitted else { continue }
+                let ready = await self.probeBootReady(in: wv)
+                guard !Task.isCancelled, self.loadGeneration == gen, self.currentLoadCommitted else { return }
+                if ready {
+                    self.clearSnapshotOverlay(animated: true)
+                    if let confirmed = try? await self.uiBundleManager.confirmBootReady(uiVersion: expectedVersion) {
+                        self.delegate?.embeddedDemoDidUpdateUIBundle(confirmed)
+                    }
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, self.loadGeneration == gen else { return }
+            self.handleBootFailure(reason: "UI bundle '\(expectedVersion)' exceeded \(Int(timeout))s boot handshake timeout")
+        }
+    }
+
+    private func probeBootReady(in webView: WKWebView) async -> Bool {
+        let probe = """
+        const main = document.querySelector('imp-shell[data-widget="workbench.shell"] [data-slot="main"]');
+        return Boolean(
+          document.readyState !== 'loading' &&
+          main &&
+          main.childElementCount > 0
+        );
+        """
+        do {
+            let result = try await webView.callAsyncJavaScript(probe, arguments: [:], in: nil, contentWorld: .page)
+            return (result as? Bool) == true
+        } catch {
+            return false
+        }
+    }
+
+    private func handleBootFailure(reason: String) {
+        bootWatchdogTask?.cancel()
+        bootWatchdogTask = nil
+        guard isActive, !didAttemptRollbackForLoad else {
+            clearSnapshotOverlay(animated: false)
+            return
+        }
+        didAttemptRollbackForLoad = true
+        let epoch = sessionEpoch
+        Task { @MainActor [weak self] in
+            guard let self, self.sessionEpoch == epoch, self.isActive else { return }
+            let current = await self.uiBundleManager.status()
+            guard self.sessionEpoch == epoch, self.isActive, current.activeSource == .hotReload else {
+                self.clearSnapshotOverlay(animated: false)
+                return
+            }
+            if let rolledBack = try? await self.uiBundleManager.rollback(reason: reason) {
+                self.delegate?.embeddedDemoDidUpdateUIBundle(rolledBack)
+                if self.sessionEpoch == epoch,
+                   self.isActive,
+                   let activeSession = self.session,
+                   let wv = self.webView {
+                    self.loadURL(activeSession.initialURL, in: wv, expectedVersion: rolledBack.activeVersion)
+                } else {
+                    self.clearSnapshotOverlay(animated: false)
+                }
+            } else {
+                self.clearSnapshotOverlay(animated: false)
+            }
+        }
+    }
+
+    private func captureNavigationSuffix(in webView: WKWebView) async -> String {
+        let script = "return (location.pathname || '/') + (location.search || '') + (location.hash || '');"
+        if let suffix = (try? await webView.callAsyncJavaScript(script, arguments: [:], in: nil, contentWorld: .page)) as? String,
+           suffix.hasPrefix("/"), !suffix.hasPrefix("//") {
+            return suffix
+        }
+        return "/"
+    }
+
+    private func installSnapshotOverlay(over webView: WKWebView) {
+        clearSnapshotOverlay(animated: false)
+        guard let container = hostContainer,
+              let snap = webView.snapshotView(afterScreenUpdates: false) else { return }
+        snap.frame = webView.frame
+        snap.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        snap.isUserInteractionEnabled = false
+        container.addSubview(snap)
+        snapshotOverlay = snap
+    }
+
+    private func clearSnapshotOverlay(animated: Bool) {
+        guard let overlay = snapshotOverlay else { return }
+        snapshotOverlay = nil
+        guard animated else {
+            overlay.removeFromSuperview()
+            return
+        }
+        UIView.animate(withDuration: 0.16, animations: {
+            overlay.alpha = 0
+        }, completion: { _ in
+            overlay.removeFromSuperview()
+        })
+    }
+
+    private func isSameDemoOrigin(_ url: URL) -> Bool {
+        guard let session else { return false }
+        return url.scheme?.lowercased() == "http" &&
+            url.host == "127.0.0.1" &&
+            url.port == session.port
+    }
+
+    private func applyInsetsIfLoaded() {
+        guard let wv = webView, wv.url != nil else { return }
+        let script = """
+        const root = document.documentElement;
+        if (root) {
+          root.style.setProperty('--imp-inset-top', top + 'px');
+          root.style.setProperty('--imp-inset-right', right + 'px');
+          root.style.setProperty('--imp-inset-bottom', bottom + 'px');
+          root.style.setProperty('--imp-inset-left', left + 'px');
+          root.style.setProperty('--imp-inset-kb', keyboard + 'px');
+        }
+        """
+        wv.callAsyncJavaScript(
+            script,
+            arguments: [
+                "top": latestInsets.top,
+                "right": latestInsets.right,
+                "bottom": latestInsets.bottom,
+                "left": latestInsets.left,
+                "keyboard": latestInsets.keyboard,
+            ],
+            in: nil,
+            contentWorld: .page,
+            completionHandler: nil
+        )
+    }
+}
+
+private extension Optional where Wrapped == Bool {
+    func unwrap(or fallback: Bool) -> Bool {
+        self ?? fallback
+    }
+}

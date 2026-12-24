@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -97,7 +97,16 @@ const {
 } = await import('../src/host_bridge.ts');
 
 const { ZoneAController } = await import('../src/controller.ts');
-const { createDemoWorkspace } = await import('../src/demo.ts');
+const {
+  UiBundleHotReloadController,
+  canonicalUiBundleSigningPayload,
+  isAllowedUiBundleManifestUrl,
+  isAllowedUiBundlePath,
+  sanitizePreservedNavigation,
+  sha256Hex,
+  validateUiBundleManifest,
+  verifyUiBundleSignature,
+} = await import('../src/ui_bundle.ts');
 
 import type { DiscoveryHandshake } from '../src/discovery.ts';
 import type { StorageLike, ZoneARequestEnvelope } from '../src/host_bridge.ts';
@@ -848,62 +857,244 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     ctrl.dispose();
   });
 
-  it('runs read/write Try Demo over createMemoryTransport with zero Tier 1/2/3 writes and clean reset', async () => {
+  it('hands Try Demo off to native embedded Impromptu UI + demo.sqlite with zero Tier 1/2/3 mutations and zero bespoke demo.ts', async () => {
+    assert.equal(existsSync(resolve(MOBILE_DIR, 'src/demo.ts')), false, 'legacy bespoke demo.ts must stay deleted');
     const storage = new MemoryStorage();
-    let bridgeCalls = 0;
+    const seenOps: string[] = [];
+    const target = new EventTarget();
     const bridge = createWebKitZoneABridge(
       {
         postMessage(msg) {
           const env = msg as ZoneARequestEnvelope;
-          bridgeCalls += 1;
+          seenOps.push(env.op);
           if (env.op === 'registry.load') {
             return Promise.resolve({ registry: createEmptyRegistry(), credentialPairingIds: [] });
+          }
+          if (env.op === 'demo.open') {
+            return Promise.resolve({
+              state: 'opened',
+              uiVersion: '10e7f7bc8a09d4db',
+              storeAction: 'copied_initial',
+            });
+          }
+          if (env.op === 'demo.reset') {
+            return Promise.resolve({
+              state: 'opened',
+              uiVersion: '10e7f7bc8a09d4db',
+              storeAction: 'reset_from_bundle',
+            });
+          }
+          if (env.op === 'demo.exit') {
+            return Promise.resolve({ ok: true });
           }
           throw new Error(`Unexpected bridge call during demo: ${env.op}`);
         },
       },
-      { eventTarget: new EventTarget() },
+      { eventTarget: target },
     );
     const ctrl = new ZoneAController({ bridge, now: () => NOW });
     await ctrl.boot();
-    assert.equal(bridgeCalls, 1);
 
+    const opened = await ctrl.enterDemo();
+    assert.equal(opened?.state, 'opened');
+    assert.equal(ctrl.state.demoSession.active, true);
+    assert.equal(ctrl.state.demoSession.uiVersion, '10e7f7bc8a09d4db');
+    assert.equal(ctrl.state.demoSession.storeAction, 'copied_initial');
+
+    const reset = await ctrl.resetDemo();
+    assert.equal(reset?.storeAction, 'reset_from_bundle');
+    assert.equal(ctrl.state.demoSession.storeAction, 'reset_from_bundle');
+
+    // Native left-edge swipe / escape hatch emits `demo_exited` cleanly.
+    const exitEv = parseZoneANativeEvent({ type: 'demo_exited' });
+    assert.deepEqual(exitEv, { type: 'demo_exited' });
+    await ctrl.handleNativeEvent(exitEv!);
+    assert.equal(ctrl.state.demoSession.active, false);
+
+    // Explicit exitDemo also leaves onboarding intact and writes zero Tier 1/2/3 keys.
     await ctrl.enterDemo();
-    assert.equal(ctrl.state.view, 'demo');
-    const initial = ctrl.state.demo!.snapshot;
-    assert.ok(initial.channels.length >= 3);
-    assert.ok(initial.messages.length >= 4);
-    assert.ok(initial.tasks.length >= 3);
-    assert.ok(initial.agents.length >= 3);
-
-    ctrl.setDemoThread('msg-1');
-    await ctrl.postDemoMessage('Offline reply from test');
-    await ctrl.createDemoTask('Test offline task', 1);
-    await ctrl.setDemoTaskStatus('task-demo-4', 'done');
-    await ctrl.steerDemoAgent('agent-verifier', 'Check release notes');
-
-    const mutated = ctrl.state.demo!.snapshot;
-    assert.equal(mutated.messages.length, initial.messages.length + 1);
-    assert.equal(mutated.tasks.length, initial.tasks.length + 1);
-    assert.equal(mutated.tasks.find((t) => t.id === 'task-demo-4')?.status, 'done');
-    assert.equal(mutated.agents.find((a) => a.id === 'agent-verifier')?.lastNote, 'Check release notes');
-
-    await ctrl.resetDemo();
-    assert.equal(ctrl.state.demo!.snapshot.nodeCount, initial.nodeCount);
-    assert.equal(ctrl.state.demo!.snapshot.edgeCount, initial.edgeCount);
-
-    ctrl.exitDemo();
+    await ctrl.exitDemo();
+    assert.equal(ctrl.state.demoSession.active, false);
     assert.equal(ctrl.state.view, 'onboarding');
-    assert.equal(ctrl.state.demo, null);
     assert.equal(ctrl.state.registry.instances.length, 0);
-    assert.equal(bridgeCalls, 1, 'Try Demo must make zero Tier 1/2 bridge calls');
+    assert.deepEqual(seenOps, ['registry.load', 'demo.open', 'demo.reset', 'demo.open', 'demo.exit']);
     assert.equal(storage.writes, 0);
+    ctrl.dispose();
+  });
 
-    const ws = await createDemoWorkspace({ now: () => NOW });
-    const created = await ws.createTask('Delete me', 3);
-    await ws.deleteTask(created.id);
-    assert.equal((await ws.snapshot()).tasks.some((t) => t.id === created.id), false);
-    ws.dispose();
+  it('enforces fail-closed live UI hot-reload (Guideline 2.5.2 allowlist, SHA-256, Ed25519, 5s boot watchdog, rollback, quarantine, pin/reset)', async () => {
+    // Interpreted-asset allowlist (Apple Guideline 2.5.2) + traversal guard.
+    assert.equal(isAllowedUiBundlePath('ui/dist/theme.css'), true);
+    assert.equal(isAllowedUiBundlePath('plugins/swarm/ui/dist/feed.js'), true);
+    assert.equal(isAllowedUiBundlePath('plugins/tasks/plugin.toml'), true);
+    for (const bad of [
+      '../ui/dist/theme.css',
+      'ui/dist/.env',
+      'ui/dist/module.wasm',
+      'ui/dist/libnative.dylib',
+      'ui/dist/helper.sh',
+      'ui/dist/code.js.map',
+      'plugins/swarm/bin/swarm',
+      'mobile/dist/main.js',
+    ]) {
+      assert.equal(isAllowedUiBundlePath(bad), false, `expected disallowed: ${bad}`);
+    }
+
+    // HTTPS-only manifest URLs (with explicit 127.0.0.1 loopback exception).
+    assert.equal(isAllowedUiBundleManifestUrl('https://imp.example.com/ui-bundle-manifest.json'), true);
+    assert.equal(isAllowedUiBundleManifestUrl('http://127.0.0.1:8765/ui-bundle-manifest.json'), true);
+    assert.equal(isAllowedUiBundleManifestUrl('http://imp.example.com/ui-bundle-manifest.json'), false);
+    assert.equal(isAllowedUiBundleManifestUrl('https://user:pw@imp.example.com/ui-bundle-manifest.json'), false);
+
+    // State-preserving navigation sanitizer blocks open redirects.
+    assert.deepEqual(
+      sanitizePreservedNavigation({ pathname: '/w/sudoku', search: '?tab=tasks', hash: '#task-3', scrollY: 128 }),
+      { pathname: '/w/sudoku', search: '?tab=tasks', hash: '#task-3', scrollY: 128 },
+    );
+    assert.equal(sanitizePreservedNavigation({ pathname: '//evil.example/' }).pathname, '/');
+
+    // Generate real Ed25519 keypair and build signed content-hashed bundles.
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const spki = publicKey.export({ format: 'der', type: 'spki' });
+    const pubHex = Buffer.from(spki.subarray(spki.length - 32)).toString('hex');
+    const enc = new TextEncoder();
+
+    async function buildBundle(version: string, css: string, opts?: { minApp?: string; sign?: boolean }) {
+      const cssBytes = enc.encode(css);
+      const cssSha = await sha256Hex(cssBytes);
+      const amHash = createHash('sha256')
+        .update('ui/theme.css\0')
+        .update(cssSha)
+        .update('\0')
+        .digest('hex')
+        .slice(0, 16);
+      const amBytes = enc.encode(
+        JSON.stringify({
+          schema_version: 1,
+          asset_manifest_hash: amHash,
+          ui_version: amHash,
+          assets: { 'ui/theme.css': { bytes: cssBytes.byteLength, sha256: cssSha } },
+        }),
+      );
+      const amSha = await sha256Hex(amBytes);
+      const base = {
+        schema_version: 1 as const,
+        ui_version: version,
+        min_app_version: opts?.minApp ?? '0.0.1',
+        asset_manifest_hash: amHash,
+        files: {
+          'ui/dist/asset_manifest.json': { bytes: amBytes.byteLength, sha256: amSha },
+          'ui/dist/theme.css': { bytes: cssBytes.byteLength, sha256: cssSha },
+        },
+        plugins: {},
+        ...(opts?.sign !== false ? { key_id: 'prod-2026' } : {}),
+      };
+      const payload = canonicalUiBundleSigningPayload(validateUiBundleManifest(base));
+      const signature =
+        opts?.sign === false ? undefined : cryptoSign(null, Buffer.from(payload), privateKey).toString('hex');
+      const manifest = { ...base, ...(signature ? { signature } : {}) };
+      const files = new Map<string, Uint8Array>([
+        ['ui/dist/asset_manifest.json', amBytes],
+        ['ui/dist/theme.css', cssBytes],
+      ]);
+      return { manifest, files };
+    }
+
+    const loader = new UiBundleHotReloadController({
+      appVersion: '0.0.1',
+      bundledVersion: 'v1-bundled',
+      publicKeyHex: pubHex,
+      bootTimeoutMs: 40,
+    });
+    assert.equal(loader.status().activeSource, 'bundled');
+
+    // Unsigned, min_app_version mismatch, and SHA-256 tampered bundles all reject cleanly.
+    const unsigned = await buildBundle('v2-unsigned', ':root{--x:0}', { sign: false });
+    assert.equal(
+      (
+        await loader.applyUpdate({
+          rawManifest: unsigned.manifest,
+          fetchFile: async (p) => unsigned.files.get(p)!,
+          reloadAndAwaitBoot: async () => {},
+        })
+      ).outcome,
+      'rejected',
+    );
+    const future = await buildBundle('v2-future', ':root{--x:1}', { minApp: '9.0.0' });
+    assert.equal(
+      (
+        await loader.applyUpdate({
+          rawManifest: future.manifest,
+          fetchFile: async (p) => future.files.get(p)!,
+          reloadAndAwaitBoot: async () => {},
+        })
+      ).outcome,
+      'rejected',
+    );
+    const tampered = await buildBundle('v2-tampered', ':root{--x:2}');
+    assert.equal(
+      (
+        await loader.applyUpdate({
+          rawManifest: tampered.manifest,
+          fetchFile: async (p) => (p.endsWith('.css') ? enc.encode(':root{--x:999}') : tampered.files.get(p)!),
+          reloadAndAwaitBoot: async () => {},
+        })
+      ).outcome,
+      'rejected',
+    );
+    assert.equal(loader.status().activeVersion, 'v1-bundled');
+
+    // Valid signed v2 activates and passes boot handshake.
+    const v2 = await buildBundle('v2-live', ':root{--x:22}');
+    const r2 = await loader.applyUpdate({
+      rawManifest: v2.manifest,
+      fetchFile: async (p) => v2.files.get(p)!,
+      reloadAndAwaitBoot: async () => {},
+    });
+    assert.equal(r2.outcome, 'updated');
+    assert.equal(loader.status().activeSource, 'hot_reload');
+    assert.equal(loader.status().activeVersion, 'v2-live');
+
+    // Signed v3 stalls past boot timeout -> auto-rolls back to v2-live and quarantines v3.
+    const v3 = await buildBundle('v3-hung', ':root{--x:33}');
+    const r3 = await loader.applyUpdate({
+      rawManifest: v3.manifest,
+      fetchFile: async (p) => v3.files.get(p)!,
+      reloadAndAwaitBoot: (_ver, signal) =>
+        new Promise((_res, rej) => signal.addEventListener('abort', () => rej(new Error('boot timeout')))),
+    });
+    assert.equal(r3.outcome, 'rolled_back');
+    assert.equal(loader.status().activeSource, 'hot_reload');
+    assert.equal(loader.status().activeVersion, 'v2-live');
+    assert.equal(loader.isQuarantined('v3-hung'), true);
+
+    // Pin + reset restore app-bundled UI and wire through ZoneAController + impZoneA bridge.
+    assert.equal(loader.setPinned(true).activeSource, 'bundled');
+    loader.setPinned(false);
+    assert.equal(loader.reset().activeVersion, 'v1-bundled');
+
+    const bridge = createFallbackZoneABridge({
+      onUiBundleCheck: async (args) => ({
+        outcome: 'updated',
+        status: {
+          activeSource: 'hot_reload',
+          activeVersion: 'v2-live',
+          bundledVersion: 'v1-bundled',
+          pinnedToBundled: false,
+          ...(args.manifestUrl ? { manifestUrl: args.manifestUrl } : {}),
+        },
+      }),
+    });
+    await assert.rejects(() => bridge.checkUiBundle({ manifestUrl: 'http://insecure.example/ui-bundle-manifest.json' }));
+    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    await ctrl.boot();
+    const checked = await ctrl.checkUiBundle('https://imp.example.com/ui-bundle-manifest.json');
+    assert.equal(checked?.outcome, 'updated');
+    assert.equal(ctrl.state.uiBundle?.activeVersion, 'v2-live');
+    await ctrl.setUiBundlePinned(true);
+    assert.equal(ctrl.state.uiBundle?.pinnedToBundled, true);
+    await ctrl.resetUiBundle();
+    assert.equal(ctrl.state.uiBundle?.activeSource, 'bundled');
     ctrl.dispose();
   });
 });
@@ -1016,20 +1207,140 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
 
     const appSrc = readFileSync(resolve(MOBILE_DIR, 'src/app.ts'), 'utf8');
     for (const comp of [
-      'shell', 'pane', 'feed', 'message', 'omnibox', 'list', 'row',
-      'avatar', 'badge', 'chip', 'button', 'field', 'input', 'select',
-      'dialog', 'drawer', 'menu', 'popover', 'icon', 'state_card',
+      'shell', 'pane', 'row', 'avatar', 'badge', 'button', 'field',
+      'input', 'select', 'dialog', 'menu', 'switch', 'icon', 'state_card',
     ]) {
       assert.match(appSrc, new RegExp(`@imp/components/${comp}`), `app.ts must reuse @imp/components/${comp}`);
     }
-    assert.match(appSrc, /setOmniboxPersistenceHost\(\{\s*persist:\s*false\s*\}\)/);
+    assert.equal(/renderDemo\b|demo-messages|demo-task-list|demo-agents/.test(appSrc), false, 'bespoke demo UI deleted from Zone A');
     assert.match(appSrc, /M24 24H36V52H28V30H24Z/, 'app.ts must render Concept B5 brand mark');
-    assert.equal(/\.imp-za-card\b|\.imp-za-demo-bar\b/.test(css), false, 'legacy boxed card/demo-bar CSS removed');
+    assert.equal(/\.imp-za-card\b|\.imp-za-demo-bar\b|\.imp-za-demo-trigger\b/.test(css), false, 'legacy boxed card & bespoke demo CSS removed');
 
     const rootVc = readFileSync(resolve(MOBILE_DIR, 'ios/App/RootViewController.swift'), 'utf8');
     for (const key of ['top', 'right', 'bottom', 'left', 'kb']) {
       assert.match(rootVc, new RegExp(`--imp-inset-${key}`), `RootViewController must sync --imp-inset-${key} to Zone A`);
     }
     assert.match(rootVc, /scrollView\.bounces\s*=\s*false/);
+  });
+
+  it('matches the fixed Rust/TS/Swift cross-language Ed25519 UI bundle manifest vector', async () => {
+    const pubHex = '2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12';
+    const expectedPayload =
+      '{"asset_manifest_hash":"68583ca3ff839fd3","files":{"plugins/chat/ui/dist/index.js":{"bytes":23,"sha256":"9b3573034490015288e2eb0111e7e3ff390264bf8896725c55d26c8aef6b5c3a"},"ui/dist/asset_manifest.json":{"bytes":154,"sha256":"6c6c916eaf8f2ce5db155f1c2da54aeb593e2bc285572948dac1e32038b56cca"},"ui/dist/theme.css":{"bytes":21,"sha256":"1db69af2c3c79529d40ae2d700a0fccda6e99b3900d05ed4b9c2ec902cc214e3"}},"key_id":"release-2026","min_app_version":"0.0.1","plugins":{"chat":{"files":1,"hash":"0079527c632f9dc1"}},"schema_version":1,"ui_version":"crosslang-v1"}';
+    const sigHex =
+      'c07bf7c15becd1e509381999abc0145c1de4d3e4718299cc0e85aa96484291fca83d2b1e1b734f24a7c641bfcf943ef224e95aee00257fca2c6986bd78792608';
+
+    const manifest = validateUiBundleManifest({
+      schema_version: 1,
+      ui_version: 'crosslang-v1',
+      min_app_version: '0.0.1',
+      asset_manifest_hash: '68583ca3ff839fd3',
+      // Intentionally unsorted input keys to verify canonical sorting + unescaped '/'.
+      files: {
+        'ui/dist/theme.css': {
+          bytes: 21,
+          sha256: '1db69af2c3c79529d40ae2d700a0fccda6e99b3900d05ed4b9c2ec902cc214e3',
+        },
+        'plugins/chat/ui/dist/index.js': {
+          bytes: 23,
+          sha256: '9b3573034490015288e2eb0111e7e3ff390264bf8896725c55d26c8aef6b5c3a',
+        },
+        'ui/dist/asset_manifest.json': {
+          bytes: 154,
+          sha256: '6c6c916eaf8f2ce5db155f1c2da54aeb593e2bc285572948dac1e32038b56cca',
+        },
+      },
+      plugins: { chat: { files: 1, hash: '0079527c632f9dc1' } },
+      key_id: 'release-2026',
+      signature: sigHex,
+    });
+
+    const payload = new TextDecoder().decode(canonicalUiBundleSigningPayload(manifest));
+    assert.equal(payload.includes('\\/'), false, 'slashes must stay unescaped');
+    assert.equal(payload, expectedPayload);
+    assert.equal(await verifyUiBundleSignature(manifest, pubHex), true);
+
+    const tampered = validateUiBundleManifest({ ...manifest, signature: `d${sigHex.slice(1)}` });
+    assert.equal(await verifyUiBundleSignature(tampered, pubHex), false);
+  });
+
+  it('resolves OTA release-channel Info.plist config and single-origin GitHub Pages URLs fail-closed', async () => {
+    const {
+      DEFAULT_UI_BUNDLE_MANIFEST_URL,
+      pairedHostUiBundleManifestUrl,
+      resolveUiBundleAssetUrl,
+      resolveUiBundleChannelConfig,
+    } = await import('../src/ui_bundle.ts');
+    const validPub = '047a07368b0740275e3c107582829c556834e44b57236b23e1988525729866be';
+
+    // Unpinned or unexpanded $(...) build settings never enable unsigned public release-feed fetches.
+    assert.deepEqual(resolveUiBundleChannelConfig({}), {
+      defaultManifestUrl: null,
+      requiredPublicKeyHex: null,
+      autoCheckEnabled: false,
+    });
+    assert.deepEqual(
+      resolveUiBundleChannelConfig({
+        IMPUIBundleManifestURL: '$(IMP_UI_BUNDLE_MANIFEST_URL)',
+        IMPUIBundlePublicKeyHex: '$(IMP_UI_BUNDLE_PUBLIC_KEY_HEX)',
+      }),
+      { defaultManifestUrl: null, requiredPublicKeyHex: null, autoCheckEnabled: false },
+    );
+
+    // Pinned 64-hex Ed25519 key (case-normalized) enables default and custom HTTPS GitHub Pages feeds.
+    assert.deepEqual(
+      resolveUiBundleChannelConfig({ IMPUIBundlePublicKeyHex: ` ${validPub.toUpperCase()} ` }),
+      {
+        defaultManifestUrl: DEFAULT_UI_BUNDLE_MANIFEST_URL,
+        requiredPublicKeyHex: validPub,
+        autoCheckEnabled: true,
+      },
+    );
+    const forkUrl = 'https://fork.github.io/impromptu/ui-bundle/ui-bundle-manifest.json';
+    assert.deepEqual(
+      resolveUiBundleChannelConfig({
+        IMPUIBundleManifestURL: forkUrl,
+        IMPUIBundlePublicKeyHex: validPub,
+      }),
+      { defaultManifestUrl: forkUrl, requiredPublicKeyHex: validPub, autoCheckEnabled: true },
+    );
+
+    // Empty override, cleartext http://, fragment, and malformed key pins all fail closed.
+    assert.deepEqual(
+      resolveUiBundleChannelConfig({ IMPUIBundleManifestURL: '', IMPUIBundlePublicKeyHex: validPub }),
+      { defaultManifestUrl: null, requiredPublicKeyHex: validPub, autoCheckEnabled: false },
+    );
+    assert.equal(
+      resolveUiBundleChannelConfig({
+        IMPUIBundleManifestURL: 'http://fork.github.io/impromptu/ui-bundle/ui-bundle-manifest.json',
+        IMPUIBundlePublicKeyHex: validPub,
+      }).autoCheckEnabled,
+      false,
+    );
+    assert.deepEqual(
+      resolveUiBundleChannelConfig({
+        IMPUIBundleManifestURL: forkUrl,
+        IMPUIBundlePublicKeyHex: 'bad-key',
+      }),
+      { defaultManifestUrl: null, requiredPublicKeyHex: 'bad-key', autoCheckEnabled: false },
+    );
+
+    // Paired host URL + subdirectory GitHub Pages relative asset resolution (1:1 with Swift).
+    assert.equal(
+      pairedHostUiBundleManifestUrl('https://imp.example.com/sub/'),
+      'https://imp.example.com/sub/ui-bundle/ui-bundle-manifest.json',
+    );
+    assert.equal(pairedHostUiBundleManifestUrl('http://imp.example.com'), null);
+    assert.equal(
+      resolveUiBundleAssetUrl('ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL),
+      'https://www.danielsuo.com/impromptu/ui-bundle/ui/dist/theme.css',
+    );
+    assert.equal(
+      resolveUiBundleAssetUrl('plugins/chat/ui/dist/index.js', DEFAULT_UI_BUNDLE_MANIFEST_URL),
+      'https://www.danielsuo.com/impromptu/ui-bundle/plugins/chat/ui/dist/index.js',
+    );
+    assert.equal(resolveUiBundleAssetUrl('../ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
+    assert.equal(resolveUiBundleAssetUrl('/ui/dist/theme.css', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
+    assert.equal(resolveUiBundleAssetUrl('demo.sqlite', DEFAULT_UI_BUNDLE_MANIFEST_URL), null);
   });
 });

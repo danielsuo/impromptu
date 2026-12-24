@@ -1,9 +1,148 @@
 //! Zero-dependency pure-Rust secret redaction for strings and `serde_json::Value`.
 
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 pub const REDACTED: &str = "[REDACTED]";
 pub const REDACTED_PEM: &str = "[REDACTED_PRIVATE_KEY]";
+/// Minimum byte length for runtime exact-literal secret scrubbing so short incidental strings
+/// cannot corrupt routine log/JSON output.
+pub const MIN_LITERAL_SECRET_LEN: usize = 8;
+
+/// Heap-backed UTF-8 secret buffer that overwrites its bytes on drop and never formats plaintext.
+pub struct ZeroizingSecret(Box<[u8]>);
+
+impl ZeroizingSecret {
+    pub fn new(raw: impl AsRef<str>) -> Self { Self(raw.as_ref().as_bytes().to_vec().into_boxed_slice()) }
+    pub fn as_str(&self) -> &str { std::str::from_utf8(&self.0).unwrap_or("") }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
+impl Clone for ZeroizingSecret {
+    fn clone(&self) -> Self { Self::new(self.as_str()) }
+}
+
+impl fmt::Debug for ZeroizingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(REDACTED) }
+}
+
+impl Drop for ZeroizingSecret {
+    fn drop(&mut self) {
+        zero_bytes(&mut self.0);
+    }
+}
+
+fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *std::hint::black_box(b) = std::hint::black_box(0);
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+fn literal_registry() -> &'static RwLock<BTreeMap<String, ZeroizingSecret>> {
+    static REG: OnceLock<RwLock<BTreeMap<String, ZeroizingSecret>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Registers an active secret (`len >= 8`) under `slot` for exact-literal runtime redaction.
+/// Replacing an existing `slot` drops and zeroizes its prior value.
+pub fn register_secret_literal(slot: &str, secret: &str) -> bool {
+    let key = slot.trim();
+    if key.is_empty() || secret.len() < MIN_LITERAL_SECRET_LEN {
+        return false;
+    }
+    literal_registry().write().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), ZeroizingSecret::new(secret));
+    true
+}
+
+/// Removes and zeroizes the secret literal under `slot`, returning `true` if present.
+pub fn unregister_secret_literal(slot: &str) -> bool {
+    literal_registry().write().unwrap_or_else(|e| e.into_inner()).remove(slot.trim()).is_some()
+}
+
+/// Removes and zeroizes all secret literals whose slot begins with `prefix`.
+pub fn unregister_secret_literals_with_prefix(prefix: &str) -> usize {
+    if prefix.is_empty() { return 0; }
+    let mut reg = literal_registry().write().unwrap_or_else(|e| e.into_inner());
+    let before = reg.len();
+    reg.retain(|k, _| !k.starts_with(prefix));
+    before.saturating_sub(reg.len())
+}
+
+/// Clears and zeroizes every registered runtime secret literal.
+pub fn clear_secret_literals() {
+    literal_registry().write().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+pub fn registered_secret_literal_count() -> usize {
+    literal_registry().read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn percent_encode_secret(raw: &str) -> Option<ZeroizingSecret> {
+    let unreserved = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+    if raw.bytes().all(unreserved) { return None; }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = String::with_capacity(raw.len() + 8);
+    for b in raw.bytes() {
+        if unreserved(b) {
+            buf.push(b as char);
+        } else {
+            buf.extend(['%', HEX[(b >> 4) as usize] as char, HEX[(b & 0x0f) as usize] as char]);
+        }
+    }
+    let out = ZeroizingSecret::new(&buf);
+    let mut bytes = buf.into_bytes();
+    zero_bytes(&mut bytes);
+    Some(out)
+}
+
+/// Scrubs exact occurrences (and URL percent-encoded occurrences) of `literals` (`len >= 8`),
+/// ordered longest-first so overlapping secrets never leave a trailing suffix exposed.
+pub fn redact_exact_literals(input: &str, literals: &[&str]) -> String {
+    if input.is_empty() || literals.is_empty() {
+        return input.to_string();
+    }
+    let mut order: Vec<&str> =
+        literals.iter().copied().filter(|s| s.len() >= MIN_LITERAL_SECRET_LEN).collect();
+    if order.is_empty() {
+        return input.to_string();
+    }
+    order.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    order.dedup();
+    let mut cur = input.to_string();
+    for lit in order {
+        if cur.contains(lit) {
+            cur = cur.replace(lit, REDACTED);
+        }
+        if let Some(enc) = percent_encode_secret(lit) {
+            let es = enc.as_str();
+            if cur.contains(es) {
+                cur = cur.replace(es, REDACTED);
+            }
+        }
+    }
+    cur
+}
+
+fn scrub_registered_literals(input: &str) -> Option<String> {
+    let reg = literal_registry().read().unwrap_or_else(|e| e.into_inner());
+    if reg.is_empty() {
+        return None;
+    }
+    let refs: Vec<&str> = reg.values().map(ZeroizingSecret::as_str).collect();
+    if !refs.iter().any(|lit| {
+        input.contains(lit)
+            || (input.contains('%')
+                && percent_encode_secret(lit).is_some_and(|e| input.contains(e.as_str())))
+    }) {
+        return None;
+    }
+    Some(redact_exact_literals(input, &refs))
+}
 const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_PRIV_TAIL: &str = "PRIVATE KEY-----";
@@ -70,17 +209,19 @@ pub fn redact_secrets(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let literal_scrubbed = scrub_registered_literals(input);
+    let src = literal_scrubbed.as_deref().unwrap_or(input);
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii() {
-            if let Some(next) = try_redact_at(input, bytes, i, &mut out) {
+            if let Some(next) = try_redact_at(src, bytes, i, &mut out) {
                 i = next;
                 continue;
             }
         }
-        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        let ch = src[i..].chars().next().expect("valid utf8 boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -609,47 +750,4 @@ fn try_redact_kv_field(input: &str, bytes: &[u8], i: usize, out: &mut String) ->
     out.push_str(&input[i..val_pos]);
     out.push_str(REDACTED);
     Some(k)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{redact_json_with_extra_keys, REDACTED};
-    use serde_json::json;
-
-    #[test]
-    fn redact_json_with_extra_keys_normalizes_both_sides_and_preserves_empty_and_null() {
-        let input = json!({
-            "set_cookie": "sid=abc",
-            "SETCOOKIE": 42,
-            "x-csrf-token": true,
-            "SessionId": "   ",
-            "session-id": null,
-            "empty_str": "",
-            "nested": {
-                "Set-Cookie": ["keep-plain", { "X_CSRF_TOKEN": "tok-123" }]
-            },
-            "---": "not-matched-by-empty-norm",
-            "public": "visible",
-        });
-        let out = redact_json_with_extra_keys(
-            &input,
-            &["Set-Cookie", "X-CSRF-Token", "session_id", "empty_str", "___"],
-        );
-        assert_eq!(
-            out,
-            json!({
-                "set_cookie": REDACTED,
-                "SETCOOKIE": REDACTED,
-                "x-csrf-token": REDACTED,
-                "SessionId": "   ",
-                "session-id": null,
-                "empty_str": "",
-                "nested": {
-                    "Set-Cookie": ["keep-plain", { "X_CSRF_TOKEN": REDACTED }]
-                },
-                "---": "not-matched-by-empty-norm",
-                "public": "visible",
-            })
-        );
-    }
 }

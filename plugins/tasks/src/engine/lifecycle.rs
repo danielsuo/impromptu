@@ -9,12 +9,134 @@ use crate::types::{
     read_dag_epoch_state, status_of_node, BlockedKind, DecisionKind, ParentLock, TaskDecideAction,
     TaskDecideReq, TaskDecideResp, TaskDecision, TaskDecisionRecord, TaskLinkReq, TaskLinkResp,
     TaskStatus, EDGE_KIND_DEPENDS_ON, EDGE_KIND_DERIVED_FROM, EDGE_KIND_RELATES_TO,
-    EDGE_KIND_SUBTASK_OF, EVENT_TASK_DECIDED, EVENT_TASK_NEEDS_DECISION, EVENT_TASK_UPDATED,
-    MAX_DECISION_HISTORY, MAX_TASK_SUMMARY_CHARS, TAG_MANUAL, TAG_PREFIX_STATUS, TAG_TASK,
-    TASKS_DAG_EPOCH_NODE_ID,
+    EDGE_KIND_REPLIES_TO, EDGE_KIND_SUBTASK_OF, EVENT_TASK_DECIDED, EVENT_TASK_NEEDS_DECISION,
+    EVENT_TASK_UPDATED, MAX_DECISION_HISTORY, MAX_TASK_SUMMARY_CHARS, TAG_MANUAL, TAG_PREFIX_STATUS,
+    TAG_TASK, TASKS_DAG_EPOCH_NODE_ID,
 };
-use impromptu_store::{Caller, CommitError, CommitOp, Handle, Precondition, Store, OMITTED_ACTOR};
+use impromptu_store::backend::validate_id;
+use impromptu_store::{
+    Caller, CommitError, CommitOp, Handle, Node, Precondition, Store, OMITTED_ACTOR,
+};
 use serde_json::{json, Value};
+
+fn clean_opt_multiline(label: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(s) = raw else { return Ok(None) };
+    let cleaned = clean_multiline(label, s, MAX_TASK_SUMMARY_CHARS)?;
+    Ok((!cleaned.is_empty()).then_some(cleaned))
+}
+
+fn clean_human_decider(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(id) = lower.strip_prefix("human:") else {
+        return Err(format!("decider must be a 'human:<id>' principal, got '{trimmed}'"));
+    };
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid decider human id '{trimmed}'"));
+    }
+    Ok(Some(format!("human:{id}")))
+}
+
+/// CAS-binds `body.discussion_thread_id` on a live task when unset (or pointing at a
+/// missing/deleted node), returning the canonical winning thread ID without clobbering
+/// a concurrent live binding or sibling tags/fields.
+pub fn bind_discussion_thread_in_store(
+    store: &Store,
+    caller: &Caller,
+    task_id: &str,
+    candidate_thread_id: &str,
+) -> Result<String, String> {
+    let candidate = validate_id("discussion_thread_id", candidate_thread_id)?.to_string();
+    for attempt in 0..MAX_CAS_RETRIES {
+        let cur = get_live_task_node_in_store(store, task_id)?;
+        if let Some(existing) = cur
+            .body
+            .get("discussion_thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if existing == candidate
+                || store.node_get(existing)?.is_some_and(|n| !n.deleted)
+            {
+                return Ok(existing.to_string());
+            }
+        }
+        match store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: cur.id.clone(),
+                expected: cur.version,
+            }],
+            &[CommitOp::PatchNode {
+                id: cur.id.clone(),
+                patch: json!({ "discussion_thread_id": candidate }),
+                actor: caller.principal.as_str().to_string(),
+            }],
+        ) {
+            Ok(_) => return Ok(candidate),
+            Err(CommitError::PreconditionFailed(_)) if attempt + 1 < MAX_CAS_RETRIES => continue,
+            Err(e) => return Err(format_commit_err(e)),
+        }
+    }
+    Err("bind_discussion_thread exceeded CAS retry budget".into())
+}
+
+/// Binds a task's `discussion_thread_id` after posting a reply message, skipping the
+/// write when already bound to the candidate thread and re-parenting a concurrent lazy
+/// `0:1` CAS-loser reply onto the winning thread with a typed `replies_to` edge.
+pub fn bind_reply_discussion_thread_in_store(
+    store: &Store,
+    caller: &Caller,
+    task: &Node,
+    live_thread_id: Option<&str>,
+    reply_msg: &Node,
+) -> Result<String, String> {
+    let candidate_tid = live_thread_id.unwrap_or(reply_msg.id.as_str());
+    let already_bound = task
+        .body
+        .get("discussion_thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        == Some(candidate_tid);
+    if already_bound {
+        return Ok(candidate_tid.to_string());
+    }
+    let winner = bind_discussion_thread_in_store(store, caller, &task.id, candidate_tid)?;
+    if live_thread_id.is_none() && winner != reply_msg.id {
+        let actor = caller.principal.as_str().to_string();
+        let _ = store.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: reply_msg.id.clone(),
+                expected: reply_msg.version,
+            }],
+            &[
+                CommitOp::PatchNode {
+                    id: reply_msg.id.clone(),
+                    patch: json!({ "thread_id": winner }),
+                    actor: actor.clone(),
+                },
+                CommitOp::PutEdge {
+                    actor,
+                    src: reply_msg.id.clone(),
+                    dst: Handle::Node(winner.clone()),
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                },
+            ],
+        );
+    }
+    Ok(winner)
+}
 
 pub fn link_task_in_store(
     store: &Store,
@@ -234,14 +356,24 @@ pub fn decide_task_in_store(
             if has_open_decision(&cur.body) {
                 return Err(format!("task '{}' already has an open decision", cur.id));
             }
-            let question = clean_multiline(
+            let raw_question = clean_multiline(
                 "question",
                 req.question.as_deref().unwrap_or(""),
                 MAX_TASK_SUMMARY_CHARS,
             )?;
-            if question.is_empty() {
-                return Err("question must not be empty when action='open'".into());
-            }
+            let why_blocked = clean_opt_multiline("why_blocked", req.why_blocked.as_deref())?;
+            let recommendation =
+                clean_opt_multiline("recommendation", req.recommendation.as_deref())?;
+            let decider = clean_human_decider(req.decider.as_deref())?;
+            let question = if !raw_question.is_empty() {
+                raw_question
+            } else if let Some(ref wb) = why_blocked {
+                wb.clone()
+            } else {
+                return Err(
+                    "question or why_blocked must not be empty when action='open'".into(),
+                );
+            };
             let dec_id = req
                 .decision_id
                 .as_deref()
@@ -254,16 +386,20 @@ pub fn decide_task_in_store(
             } else {
                 prev_status
             });
+            let options: Vec<String> = req
+                .options
+                .into_iter()
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty())
+                .collect();
             let dec = TaskDecision {
                 id: dec_id.clone(),
                 kind: req.kind.unwrap_or(DecisionKind::Question),
                 question: question.clone(),
-                options: req
-                    .options
-                    .into_iter()
-                    .map(|o| o.trim().to_string())
-                    .filter(|o| !o.is_empty())
-                    .collect(),
+                why_blocked: why_blocked.clone(),
+                options: options.clone(),
+                recommendation: recommendation.clone(),
+                decider: decider.clone(),
                 requested_by: caller.principal.as_str().to_string(),
                 requested_at_ms: now_ms,
                 resume_status: resume,
@@ -278,11 +414,23 @@ pub fn decide_task_in_store(
             new_tags.retain(|t| !t.to_ascii_lowercase().starts_with(TAG_PREFIX_STATUS));
             new_tags.push(TaskStatus::NeedsDecision.tag().to_string());
             ev_kind = EVENT_TASK_NEEDS_DECISION;
-            ev_payload = json!({
-                "task_id": cur.id,
-                "decision_id": dec_id,
-                "question": question,
-            });
+            let mut pl = serde_json::Map::new();
+            pl.insert("task_id".into(), json!(cur.id));
+            pl.insert("decision_id".into(), json!(dec_id));
+            pl.insert("question".into(), json!(question));
+            if let Some(wb) = why_blocked {
+                pl.insert("why_blocked".into(), json!(wb));
+            }
+            if !options.is_empty() {
+                pl.insert("options".into(), json!(options));
+            }
+            if let Some(rec) = recommendation {
+                pl.insert("recommendation".into(), json!(rec));
+            }
+            if let Some(d) = decider {
+                pl.insert("decider".into(), json!(d));
+            }
+            ev_payload = Value::Object(pl);
         }
         TaskDecideAction::Resolve => {
             let open_val = obj
@@ -318,6 +466,9 @@ pub fn decide_task_in_store(
                 id: open_dec.id.clone(),
                 kind: open_dec.kind,
                 question: open_dec.question,
+                why_blocked: open_dec.why_blocked,
+                recommendation: open_dec.recommendation,
+                decider: open_dec.decider,
                 answer: answer.clone(),
                 resolved_by: caller.principal.as_str().to_string(),
                 resolved_at_ms: now_ms,

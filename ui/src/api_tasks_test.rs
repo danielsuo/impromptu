@@ -1496,3 +1496,440 @@ async fn triage_context_lookup_covers_swr_uncovered_failure_and_stopped_flywheel
     assert_eq!(updated.contexts["b1"].0, "rev-2");
     invalidate_triage_cache(&store_path);
 }
+
+#[tokio::test]
+async fn conditional_etags_enforce_viewer_store_isolation_and_invalidate_immediately() {
+    use impromptu_services::inbox::INBOX_NODE_KIND;
+    use impromptu_store::open_store_path;
+    use impromptu_swarm::waiting::{set_waiting_on_typed, AttentionReason, SetWaitingOnReq};
+    use std::time::Instant;
+
+    fn assert_priv_etag(raw_headers: &str, ctx: &str) -> String {
+        assert_eq!(header_val(raw_headers, "cache-control"), Some("private, no-cache"), "{ctx}");
+        let vary = header_val(raw_headers, "vary").unwrap_or("");
+        for tok in ["Accept-Encoding", "Cookie", "Authorization"] {
+            assert!(
+                vary.split(',').any(|p| p.trim().eq_ignore_ascii_case(tok)),
+                "{ctx} missing {tok} in Vary: {vary}"
+            );
+        }
+        let et = header_val(raw_headers, "etag").unwrap_or_else(|| panic!("{ctx} missing etag"));
+        assert!(et.starts_with("W/\""), "{ctx} expected weak etag, got {et}");
+        et.to_string()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p_db = tmp.path().join("p/store.db");
+    let s_db = tmp.path().join("s/store.db");
+    std::fs::create_dir_all(p_db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(s_db.parent().unwrap()).unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let secret = "s5a-test-opaque-auth-token-4242";
+    std::fs::write(
+        &cfg_path,
+        format!("[ui]\ntheme = \"terminal-one-dark\"\nauth_token = \"{secret}\"\n"),
+    )
+    .unwrap();
+
+    let primary = open_store_path(&p_db).unwrap();
+    let secondary = open_store_path(&s_db).unwrap();
+    put_node(
+        &primary,
+        "msg-s5a-1",
+        &["message", "channel:main"],
+        json!({ "body": "hello", "channel": "main", "created_at": 1_000 }),
+    );
+    put_node(
+        &primary,
+        "task-s5a-1",
+        &[TAG_TASK, TaskStatus::Todo.tag()],
+        json!({ "title": "Primary task", "status": "todo" }),
+    );
+    put_node(
+        &secondary,
+        "task-s5a-1",
+        &[TAG_TASK, TaskStatus::Todo.tag()],
+        json!({ "title": "Secondary task", "status": "todo" }),
+    );
+
+    let plug_root = tmp.path().join("plugins");
+    let demo = plug_root.join("demo");
+    std::fs::create_dir_all(demo.join("ui")).unwrap();
+    std::fs::write(
+        demo.join("plugin.toml"),
+        "name = \"demo\"\nversion = \"0.1.0\"\n[config_schema]\ntype = \"object\"\n\"x-section\" = \"plugins.demo\"\n[config_schema.properties.flag]\ntype = \"boolean\"\ndefault = false\n[ui]\nentry = \"ui/index.js\"\n",
+    )
+    .unwrap();
+    std::fs::write(demo.join("ui/index.js"), "export default function(){}\n").unwrap();
+
+    let auth_dir = tmp.path().join("dev_auth");
+    let mut cfg = ServerConfig::new(&p_db).with_store("secondary", &s_db);
+    cfg.port = 0;
+    cfg.config_path = Some(cfg_path.clone());
+    cfg.auth_token = Some(secret.into());
+    cfg.device_auth = true;
+    cfg.auth_dir = Some(auth_dir.clone());
+    cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+    cfg.hot_reload = false;
+    cfg.plugin_roots = vec![plug_root.clone()];
+    cfg.builtin_plugin_roots = vec![plug_root];
+    let srv = crate::start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let bearer = format!("Bearer {secret}");
+    let static_ck = format!("imp_ui_auth={secret}");
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let ua: &[(&str, &str)] = &[("Authorization", &bearer)];
+
+    // Mint two distinct device identities (bearer + session cookie) via pairing + session bridge.
+    let hello: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/hello", &[], None).await.body()).unwrap();
+    let instance_id = hello["instance_id"].as_str().unwrap();
+    let mut dev_creds: Vec<(String, String)> = Vec::new();
+    for label in ["dev-a", "dev-b"] {
+        let br = pair_device_bearer(addr, &auth_dir, instance_id, DeviceScope::Owner, label).await;
+        let sess = raw_http(
+            addr,
+            "POST",
+            "/api/auth/session",
+            &[("Authorization", &br), ("Origin", &origin)],
+            None,
+        )
+        .await;
+        assert_eq!(sess.status, 200, "{}", sess.body());
+        let set_ck = header_val(&sess.headers, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        dev_creds.push((br, set_ck));
+    }
+    let (dev_a_br, dev_a_ck) = (&dev_creds[0].0, &dev_creds[0].1);
+    let (dev_b_br, dev_b_ck) = (&dev_creds[1].0, &dev_creds[1].1);
+
+    let endpoints = [
+        "/api/settings",
+        "/api/settings/raw",
+        "/api/mvp/plugins",
+        "/api/feed?channel=main",
+        "/api/channels",
+        "/api/waiting",
+        "/api/inbox",
+        "/api/tasks/task-s5a-1",
+        "/api/tasks?view=all",
+        "/api/tasks/summary",
+    ];
+    let mut cold_ms = std::collections::HashMap::new();
+    let mut etags = std::collections::HashMap::new();
+    for ep in endpoints {
+        assert_eq!(
+            raw_http(addr, "GET", ep, &[("If-None-Match", "*")], None).await.status,
+            401,
+            "{ep} unauth must fail 401 before ETag"
+        );
+        let tc = Instant::now();
+        let r0 = raw_http(addr, "GET", ep, ua, None).await;
+        cold_ms.insert(ep, tc.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(r0.status, 200, "{ep}: {}", r0.body());
+        let et = assert_priv_etag(&r0.headers, ep);
+
+        let m0 = primary.sync_meta().ok();
+        let r304 = raw_http(addr, "GET", ep, &[ua[0], ("If-None-Match", &et)], None).await;
+        assert_eq!(
+            r304.status,
+            304,
+            "{ep} weak 304: sent={et} got={:?} m0={m0:?} m1={:?} b0={} b1={}",
+            header_val(&r304.headers, "etag"),
+            primary.sync_meta().ok(),
+            r0.body(),
+            r304.body()
+        );
+        assert!(r304.body().is_empty());
+        assert_eq!(assert_priv_etag(&r304.headers, ep), et);
+
+        let list_inm = format!("\"stale\", {}", et.strip_prefix("W/").unwrap());
+        let rgz304 = raw_http(
+            addr,
+            "GET",
+            ep,
+            &[ua[0], ("If-None-Match", &list_inm), ("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(rgz304.status, 304, "{ep} strong/list gzip 304");
+        assert!(rgz304.body().is_empty());
+        assert_eq!(assert_priv_etag(&rgz304.headers, ep), et);
+
+        let rh304 = raw_http(addr, "HEAD", ep, &[ua[0], ("If-None-Match", &et)], None).await;
+        assert_eq!(rh304.status, 304, "{ep} HEAD 304");
+        assert!(rh304.body().is_empty());
+        assert_eq!(assert_priv_etag(&rh304.headers, ep), et);
+
+        for (label, alt, expect_raw_403) in [
+            ("static-cookie", vec![("Cookie", static_ck.as_str()), ("If-None-Match", et.as_str())], false),
+            ("dev-a-cookie", vec![("Cookie", dev_a_ck.as_str()), ("If-None-Match", et.as_str())], false),
+            ("dev-a-bearer", vec![("Authorization", dev_a_br.as_str()), ("If-None-Match", et.as_str())], false),
+            (
+                "fwd-user-bob",
+                vec![
+                    ("Authorization", bearer.as_str()),
+                    ("x-forwarded-user", "bob"),
+                    ("If-None-Match", et.as_str()),
+                ],
+                false,
+            ),
+            (
+                "principal-bob",
+                vec![
+                    ("Authorization", bearer.as_str()),
+                    ("x-impromptu-principal", "human:bob"),
+                    ("If-None-Match", et.as_str()),
+                ],
+                true,
+            ),
+        ] {
+            let ra = raw_http(addr, "GET", ep, &alt, None).await;
+            if ep == "/api/settings/raw" && expect_raw_403 {
+                assert_eq!(ra.status, 403, "{ep} ({label}) must fail 403 before ETag: {}", ra.body());
+                assert!(header_val(&ra.headers, "etag").is_none());
+            } else {
+                assert_eq!(ra.status, 200, "{ep} ({label}) leaked 304/err across auth/viewer boundary: {}", ra.body());
+                assert_ne!(assert_priv_etag(&ra.headers, ep), et);
+            }
+        }
+        let r_da = raw_http(addr, "GET", ep, &[("Cookie", dev_a_ck.as_str())], None).await;
+        let et_da = assert_priv_etag(&r_da.headers, ep);
+        assert_eq!(
+            raw_http(addr, "GET", ep, &[("Cookie", dev_b_ck.as_str()), ("If-None-Match", &et_da)], None)
+                .await
+                .status,
+            200,
+            "{ep} session A vs session B"
+        );
+        assert_eq!(
+            raw_http(addr, "GET", ep, &[("Authorization", dev_b_br.as_str()), ("If-None-Match", &et_da)], None)
+                .await
+                .status,
+            200,
+            "{ep} session A vs bearer B"
+        );
+        etags.insert(ep, et);
+    }
+
+    for ep in endpoints {
+        let et = assert_priv_etag(&raw_http(addr, "GET", ep, ua, None).await.headers, ep);
+        let (mut v200, mut v304) = (Vec::new(), Vec::new());
+        for _ in 0..11 {
+            let t0 = Instant::now();
+            assert_eq!(raw_http(addr, "GET", ep, ua, None).await.status, 200);
+            v200.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            assert_eq!(raw_http(addr, "GET", ep, &[ua[0], ("If-None-Match", &et)], None).await.status, 304, "{ep}");
+            v304.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        v200.sort_by(|a, b| a.total_cmp(b));
+        v304.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "[s5a-latency] {ep} cold_200={:.3}ms warm_200_p50={:.3}ms warm_304_p50={:.3}ms",
+            cold_ms[ep], v200[5], v304[5]
+        );
+    }
+
+    for ep in ["/api/settings", "/api/settings/raw"] {
+        assert!(!raw_http(addr, "GET", ep, ua, None).await.body().contains(secret), "{ep}");
+    }
+
+    for (ep, sep) in [
+        ("/api/feed?channel=main", "&"),
+        ("/api/channels", "?"),
+        ("/api/waiting", "?"),
+        ("/api/inbox", "?"),
+        ("/api/tasks/task-s5a-1", "?"),
+        ("/api/tasks?view=all", "&"),
+        ("/api/tasks/summary", "?"),
+    ] {
+        let rs = raw_http(
+            addr,
+            "GET",
+            &format!("{ep}{sep}store_id=secondary"),
+            &[ua[0], ("If-None-Match", &etags[ep])],
+            None,
+        )
+        .await;
+        assert_eq!(rs.status, 200, "{ep} cross-store");
+        assert_ne!(assert_priv_etag(&rs.headers, ep), etags[ep]);
+    }
+
+    let sj: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/settings", ua, None).await.body()).unwrap();
+    let bh = sj["file"]["baseHash"].as_str().unwrap();
+    let pbody = json!({
+        "baseHash": bh,
+        "clientOpId": "s5a-patch-1",
+        "ops": [{ "op": "set", "path": "ui.theme", "value": "warm-paper" }],
+    })
+    .to_string();
+    let pr = raw_http(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[ua[0], ("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(&pbody),
+    )
+    .await;
+    assert_eq!(pr.status, 200, "{}", pr.body());
+    let s1 = raw_http(addr, "GET", "/api/settings", &[ua[0], ("If-None-Match", &etags["/api/settings"])], None).await;
+    assert_eq!(s1.status, 200);
+    let s_et2 = assert_priv_etag(&s1.headers, "settings patch");
+    assert_eq!(
+        raw_http(addr, "GET", "/api/settings/raw", &[ua[0], ("If-None-Match", &etags["/api/settings/raw"])], None)
+            .await
+            .status,
+        200
+    );
+    let mp1 = raw_http(addr, "GET", "/api/mvp/plugins", &[ua[0], ("If-None-Match", &etags["/api/mvp/plugins"])], None).await;
+    assert_eq!(mp1.status, 200);
+    let mp_et2 = assert_priv_etag(&mp1.headers, "plugins theme");
+    let mp_ck = raw_http(
+        addr,
+        "GET",
+        "/api/mvp/plugins",
+        &[ua[0], ("Cookie", "imp_theme=default.light.more.l"), ("If-None-Match", &mp_et2)],
+        None,
+    )
+    .await;
+    assert_eq!(mp_ck.status, 200);
+    assert!(mp_ck.body().contains("theme=default&scheme=light&contrast=more"), "{}", mp_ck.body());
+    std::fs::write(demo.join("ui/index.js"), "export default function(){ return 2; }\n").unwrap();
+    let mp2 = raw_http(addr, "GET", "/api/mvp/plugins", &[ua[0], ("If-None-Match", &mp_et2)], None).await;
+    assert_eq!(mp2.status, 200);
+    let mp_et3 = assert_priv_etag(&mp2.headers, "plugins asset");
+    std::fs::write(
+        &cfg_path,
+        format!("[ui]\ntheme = \"warm-paper\"\nauth_token = \"{secret}\"\n[plugins.demo]\nenabled = false\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        raw_http(addr, "GET", "/api/settings", &[ua[0], ("If-None-Match", &s_et2)], None).await.status,
+        200
+    );
+    let mp3 = raw_http(addr, "GET", "/api/mvp/plugins", &[ua[0], ("If-None-Match", &mp_et3)], None).await;
+    assert_eq!(mp3.status, 200);
+    let mp3_j: Value = serde_json::from_str(mp3.body()).unwrap();
+    assert!(mp3_j["disabled"].as_array().unwrap().iter().any(|v| v == "demo"));
+
+    let ch_et = assert_priv_etag(&raw_http(addr, "GET", "/api/channels", ua, None).await.headers, "ch");
+    let ch_cr = raw_http(
+        addr,
+        "POST",
+        "/api/channels",
+        &[ua[0], ("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(r#"{"name":"ops"}"#),
+    )
+    .await;
+    assert!(matches!(ch_cr.status, 200 | 201), "{}", ch_cr.body());
+    assert_eq!(raw_http(addr, "GET", "/api/channels", &[ua[0], ("If-None-Match", &ch_et)], None).await.status, 200);
+
+    let f_et = assert_priv_etag(&raw_http(addr, "GET", "/api/feed?channel=main", ua, None).await.headers, "feed");
+    put_node(&primary, "msg-s5a-2", &["message", "channel:main"], json!({ "body": "m2", "channel": "main", "created_at": 2_000 }));
+    assert_eq!(raw_http(addr, "GET", "/api/feed?channel=main", &[ua[0], ("If-None-Match", &f_et)], None).await.status, 200);
+
+    let w_et = assert_priv_etag(&raw_http(addr, "GET", "/api/waiting", ua, None).await.headers, "waiting");
+    let td_et = assert_priv_etag(&raw_http(addr, "GET", "/api/tasks/task-s5a-1", ua, None).await.headers, "task");
+    set_waiting_on_typed(
+        &primary,
+        &human_caller(),
+        SetWaitingOnReq {
+            node_id: "task-s5a-1".into(),
+            add: vec!["human:owner".into()],
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(raw_http(addr, "GET", "/api/waiting", &[ua[0], ("If-None-Match", &w_et)], None).await.status, 200);
+    assert_eq!(raw_http(addr, "GET", "/api/tasks/task-s5a-1", &[ua[0], ("If-None-Match", &td_et)], None).await.status, 200);
+    let ib_et = assert_priv_etag(&raw_http(addr, "GET", "/api/inbox", ua, None).await.headers, "inbox");
+    put_node(
+        &primary,
+        "inbox-s5a-1",
+        &[INBOX_NODE_KIND],
+        json!({ "kind": "decision_request", "status": "pending", "title": "Proceed?" }),
+    );
+    assert_eq!(raw_http(addr, "GET", "/api/inbox", &[ua[0], ("If-None-Match", &ib_et)], None).await.status, 200);
+
+    // Replacing the backing DB (fresh store_uid, identical store_id="default" & config/body)
+    // must never return 304 for ETags captured from the prior DB.
+    let pre_replace_s = assert_priv_etag(&raw_http(addr, "GET", "/api/settings", ua, None).await.headers, "pre-s");
+    let pre_replace_mp = assert_priv_etag(&raw_http(addr, "GET", "/api/mvp/plugins", ua, None).await.headers, "pre-mp");
+    srv.shutdown().await;
+
+    let r_db = tmp.path().join("r/store.db");
+    std::fs::create_dir_all(r_db.parent().unwrap()).unwrap();
+    let replaced = open_store_path(&r_db).unwrap();
+    put_node(&replaced, "msg-s5a-1", &["message", "channel:main"], json!({ "body": "hello", "channel": "main", "created_at": 1_000 }));
+    put_node(&replaced, "task-s5a-1", &[TAG_TASK, TaskStatus::Todo.tag()], json!({ "title": "Primary task", "status": "todo" }));
+    let mut rcfg = ServerConfig::new(&r_db);
+    rcfg.port = 0;
+    rcfg.hot_reload = false;
+    rcfg.config_path = Some(cfg_path.clone());
+    rcfg.auth_token = Some(secret.into());
+    rcfg.plugin_roots = vec![tmp.path().join("plugins")];
+    rcfg.builtin_plugin_roots = vec![tmp.path().join("plugins")];
+    let rsrv = crate::start_server(rcfg).await.unwrap();
+    let raddr = rsrv.addr();
+    for (ep, old_et) in [
+        ("/api/settings", pre_replace_s.as_str()),
+        ("/api/mvp/plugins", pre_replace_mp.as_str()),
+        ("/api/waiting", etags["/api/waiting"].as_str()),
+        ("/api/inbox", etags["/api/inbox"].as_str()),
+        ("/api/tasks/summary", etags["/api/tasks/summary"].as_str()),
+        ("/api/tasks?view=all", etags["/api/tasks?view=all"].as_str()),
+        ("/api/feed?channel=main", etags["/api/feed?channel=main"].as_str()),
+    ] {
+        let rr = raw_http(raddr, "GET", ep, &[ua[0], ("If-None-Match", old_et)], None).await;
+        assert_eq!(rr.status, 200, "{ep} must not 304 across replaced store_uid");
+        assert_ne!(assert_priv_etag(&rr.headers, ep), old_et);
+    }
+    rsrv.shutdown().await;
+}
+
+#[test]
+fn post_task_reply_reparents_concurrent_lazy_thread_cas_loser() {
+    let store = in_memory_store();
+    let caller = human_caller();
+    put_node(
+        &store,
+        "t-race",
+        &["task", "status:todo"],
+        json!({ "title": "Race task", "status": "todo" }),
+    );
+    let stale_task = store.node_get("t-race").unwrap().unwrap();
+    let viewer = ViewerIdentity::default();
+
+    // First reply binds the canonical discussion_thread_id.
+    let (win_msg, win_tid) = post_task_reply(&store, &caller, &stale_task, "first", &viewer, false)
+        .map_err(|e| format!("{}: {}", e.0, e.1))
+        .unwrap();
+    assert_eq!(win_msg, win_tid);
+
+    // Concurrent second reply starting from the stale 0:1 snapshot loses the CAS bind
+    // and gets re-parented onto the winning thread with a typed replies_to edge.
+    let (lose_msg, lose_tid) =
+        post_task_reply(&store, &caller, &stale_task, "second", &viewer, false)
+            .map_err(|e| format!("{}: {}", e.0, e.1))
+            .unwrap();
+    assert_ne!(lose_msg, win_msg);
+    assert_eq!(lose_tid, win_tid);
+    let lose_node = store.node_get(&lose_msg).unwrap().unwrap();
+    assert_eq!(lose_node.body["thread_id"], json!(win_tid));
+    let edges = store
+        .edge_list_kind(
+            Some(&lose_msg),
+            Some(&Handle::Node(win_tid).as_str()),
+            Some(impromptu_swarm::EDGE_KIND_REPLIES_TO),
+        )
+        .unwrap();
+    assert_eq!(edges.len(), 1);
+}

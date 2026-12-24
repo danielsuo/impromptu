@@ -917,7 +917,13 @@ pub fn classify_task_attention(inp: AttentionInput<'_>) -> Option<TaskAttention>
             .pointer("/decision/question")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                body.pointer("/decision/why_blocked")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         let raw_ask = dec_q
             .or(signals.linked_question.as_deref())
             .or(clean_reason)

@@ -17,7 +17,7 @@ mod store_queries;
 
 use self::store_queries::{
     has_confirmed_headroom, load_models_and_headroom, load_reviews, load_task_lifecycles,
-    open_existing_telemetry_store, query_events_in_window, query_usage_rows_since,
+    open_existing_telemetry_store, query_events_with_lookback, query_usage_rows_since,
     resolve_sample_task_id, EfficiencyModelRow,
 };
 use crate::health::{
@@ -117,6 +117,18 @@ impl UsageSample {
     }
 }
 
+const RECENT_SUBWINDOW_HOURS: u64 = 4;
+const MIN_WINDOW_HOURS_FOR_RECENT: u64 = 12;
+
+#[derive(Clone, Copy, Debug)]
+struct PromoteDwell {
+    end_ms: i64,
+    total_ms: i64,
+    /// `(pre_submit_ms, post_submit_ms)` when both `submitted_at_ms` and `promoted_at_ms`
+    /// exist with `approved_at_ms <= submitted_at_ms <= promoted_at_ms`.
+    split_ms: Option<(i64, i64)>,
+}
+
 #[derive(Clone, Debug)]
 struct TaskLifecycle {
     id: String,
@@ -131,9 +143,12 @@ struct TaskLifecycle {
     dispatched_model: Option<String>,
     dispatched_workers: Vec<String>,
     dispatched_at_ms: Option<i64>,
+    queue_wait_ms: Option<i64>,
     approved_at_ms: Option<i64>,
+    has_pre_lookback_approval: bool,
     promoted_at_ms: Option<i64>,
-    first_review_at_ms: Option<i64>,
+    first_in_review_at_ms: Option<i64>,
+    promote_dwell: Option<PromoteDwell>,
 }
 
 impl TaskLifecycle {
@@ -143,6 +158,11 @@ impl TaskLifecycle {
 
     fn is_landed_code_task(&self) -> bool {
         self.submitted_cl.is_some() && !self.is_non_shipped_resolution()
+    }
+
+    fn promote_end_ms(&self) -> Option<i64> {
+        self.promoted_at_ms
+            .or_else(|| (self.status == "done").then_some(self.submitted_at_ms).flatten())
     }
 }
 
@@ -276,9 +296,10 @@ pub fn evaluate_runtime_efficiency(
 
     let (models, headroom_by_bucket) =
         load_models_and_headroom(store, tel_store.as_ref(), cur_start_ms)?;
-    let window_events = query_events_in_window(store, cur_start_ms, now_ms)?;
+    let event_scan = query_events_with_lookback(store, cur_start_ms, now_ms)?;
     let reviews = load_reviews(store)?;
-    let tasks = load_task_lifecycles(store, &window_events, &reviews)?;
+    let tasks = load_task_lifecycles(store, &event_scan, &reviews, now_ms)?;
+    let window_events = event_scan.events;
 
     let cur_agg = TokenWindowAgg::from_samples(&cur_samples);
     let prior_agg = TokenWindowAgg::from_samples(&prior_samples);
@@ -1042,6 +1063,13 @@ struct LandingMetricsOut {
     batch_coalescing_ratio: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+struct StageSample<'a> {
+    task_id: &'a str,
+    duration_ms: f64,
+    end_ms: i64,
+}
+
 fn analyze_landing_and_pipeline(
     store: &Store,
     tasks: &[TaskLifecycle],
@@ -1053,67 +1081,87 @@ fn analyze_landing_and_pipeline(
     let cur_start_ms = win.cur_start_ms;
     let now_ms = win.now_ms;
     let opts = win.opts;
-    let mut out = LandingMetricsOut::default();
-
-    let window_tasks: Vec<&TaskLifecycle> = tasks
-        .iter()
-        .filter(|t| t.updated_ms >= cur_start_ms && t.updated_ms <= now_ms)
-        .collect();
-    out.window_task_count = window_tasks.len();
+    let in_win = |ts: i64| ts >= cur_start_ms && ts <= now_ms;
+    let mut out = LandingMetricsOut {
+        window_task_count: tasks.iter().filter(|t| in_win(t.updated_ms)).count(),
+        ..Default::default()
+    };
 
     let mut total_ms_samples: Vec<f64> = Vec::new();
     let mut paired_landed_queue_ms: Vec<f64> = Vec::new();
     let mut paired_landed_total_ms: Vec<f64> = Vec::new();
-    let mut queue_ms_samples: Vec<(&str, f64)> = Vec::new();
-    let mut work_ms_samples: Vec<(&str, f64)> = Vec::new();
-    let mut review_ms_samples: Vec<(&str, f64)> = Vec::new();
-    let mut promote_ms_samples: Vec<(&str, f64)> = Vec::new();
+    let mut queue_ms_samples: Vec<StageSample<'_>> = Vec::new();
+    let mut work_ms_samples: Vec<StageSample<'_>> = Vec::new();
+    let mut review_ms_samples: Vec<StageSample<'_>> = Vec::new();
+    let mut promote_ms_samples: Vec<StageSample<'_>> = Vec::new();
+    let mut promote_pre_ms: Vec<f64> = Vec::new();
+    let mut promote_post_ms: Vec<f64> = Vec::new();
 
-    for t in &window_tasks {
+    for t in tasks {
         let non_shipped = t.is_non_shipped_resolution();
         let end_ts = if non_shipped {
             None
         } else {
-            t.submitted_at_ms
-                .or(t.promoted_at_ms)
+            t.promote_end_ms()
                 .or_else(|| (t.status == "done" && t.submitted_cl.is_some()).then_some(t.updated_ms))
         };
         if let (Some(c), Some(end)) = (t.created_ms, end_ts) {
-            if end >= c {
+            if end >= c && in_win(end) {
                 let total_ms = (end - c) as f64;
                 total_ms_samples.push(total_ms);
-                if let Some(d) = t.dispatched_at_ms {
+                if let (Some(d), Some(q_ms)) = (t.dispatched_at_ms, t.queue_wait_ms) {
                     if d >= c && d <= end {
-                        paired_landed_queue_ms.push((d - c) as f64);
+                        paired_landed_queue_ms.push(q_ms as f64);
                         paired_landed_total_ms.push(total_ms);
                     }
                 }
             }
         }
-        if let (Some(c), Some(d)) = (t.created_ms, t.dispatched_at_ms) {
-            if d >= c {
-                queue_ms_samples.push((t.id.as_str(), (d - c) as f64));
+        if let (Some(d), Some(q_ms)) = (t.dispatched_at_ms, t.queue_wait_ms) {
+            if in_win(d) {
+                queue_ms_samples.push(StageSample {
+                    task_id: t.id.as_str(),
+                    duration_ms: q_ms as f64,
+                    end_ms: d,
+                });
             }
         }
-        if let (Some(d), Some(rev_end)) = (
-            t.dispatched_at_ms,
-            t.first_review_at_ms.or(t.approved_at_ms),
-        ) {
-            if rev_end >= d {
-                work_ms_samples.push((t.id.as_str(), (rev_end - d) as f64));
+        let work_end = [t.first_in_review_at_ms, t.approved_at_ms]
+            .into_iter()
+            .flatten()
+            .min();
+        if let (Some(d), Some(rev_end)) = (t.dispatched_at_ms, work_end) {
+            if rev_end >= d && in_win(rev_end) {
+                work_ms_samples.push(StageSample {
+                    task_id: t.id.as_str(),
+                    duration_ms: (rev_end - d) as f64,
+                    end_ms: rev_end,
+                });
             }
         }
-        if let (Some(r0), Some(app)) = (t.first_review_at_ms, t.approved_at_ms) {
-            if app >= r0 {
-                review_ms_samples.push((t.id.as_str(), (app - r0) as f64));
+        if !t.has_pre_lookback_approval {
+            if let (Some(r0), Some(app)) = (t.first_in_review_at_ms, t.approved_at_ms) {
+                if app >= r0 && in_win(app) {
+                    review_ms_samples.push(StageSample {
+                        task_id: t.id.as_str(),
+                        duration_ms: (app - r0) as f64,
+                        end_ms: app,
+                    });
+                }
             }
         }
         if !non_shipped {
-            if let (Some(app), Some(sub)) =
-                (t.approved_at_ms, t.submitted_at_ms.or(t.promoted_at_ms))
-            {
-                if sub >= app {
-                    promote_ms_samples.push((t.id.as_str(), (sub - app) as f64));
+            if let Some(dwell) = t.promote_dwell {
+                if in_win(dwell.end_ms) {
+                    promote_ms_samples.push(StageSample {
+                        task_id: t.id.as_str(),
+                        duration_ms: dwell.total_ms as f64,
+                        end_ms: dwell.end_ms,
+                    });
+                    if let Some((pre, post)) = dwell.split_ms {
+                        promote_pre_ms.push(pre as f64);
+                        promote_post_ms.push(post as f64);
+                    }
                 }
             }
         }
@@ -1131,6 +1179,9 @@ fn analyze_landing_and_pipeline(
         }
     }
 
+    let window_hours = opts.window_hours.max(1);
+    let recent_start_ms = (window_hours >= MIN_WINDOW_HOURS_FOR_RECENT)
+        .then(|| now_ms.saturating_sub((RECENT_SUBWINDOW_HOURS as i64) * 3_600_000));
     for (stage, samples_ms, warn_p90_min) in [
         ("queue", &queue_ms_samples, 45.0),
         ("work", &work_ms_samples, 90.0),
@@ -1140,17 +1191,56 @@ fn analyze_landing_and_pipeline(
         if samples_ms.len() < opts.min_task_samples {
             continue;
         }
-        let vals: Vec<f64> = samples_ms.iter().map(|(_, ms)| *ms).collect();
+        let vals: Vec<f64> = samples_ms.iter().map(|s| s.duration_ms).collect();
         let p50_m = percentile(&vals, 0.50).unwrap_or(0.0) / 60_000.0;
         let p90_m = percentile(&vals, 0.90).unwrap_or(0.0) / 60_000.0;
         if p90_m > warn_p90_min {
             let mut ranked = samples_ms.clone();
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            ranked.sort_by(|a, b| {
+                b.duration_ms
+                    .total_cmp(&a.duration_ms)
+                    .then_with(|| a.task_id.cmp(b.task_id))
+            });
             let slowest: Vec<String> = ranked
                 .into_iter()
                 .take(3)
-                .map(|(id, ms)| format!("{id} ({:.1}m)", ms / 60_000.0))
+                .map(|s| format!("{} ({:.1}m)", s.task_id, s.duration_ms / 60_000.0))
                 .collect();
+            let mut detail = format!(
+                "window={window_hours}h stage={stage} N={} p50={p50_m:.1}m p90={p90_m:.1}m \
+                 threshold_p90={warn_p90_min:.0}m; est_p90_savings={:.1}m/task",
+                samples_ms.len(),
+                (p90_m - warn_p90_min).max(0.0),
+            );
+            if stage == "promote" && promote_pre_ms.len() >= opts.min_task_samples {
+                if let (Some(pre_p90), Some(post_p90)) = (
+                    percentile(&promote_pre_ms, 0.90),
+                    percentile(&promote_post_ms, 0.90),
+                ) {
+                    detail.push_str(&format!(
+                        "; pre_submit_p90={:.1}m post_submit_p90={:.1}m",
+                        pre_p90 / 60_000.0,
+                        post_p90 / 60_000.0,
+                    ));
+                }
+            }
+            if let Some(recent_start) = recent_start_ms {
+                let recent_vals: Vec<f64> = samples_ms
+                    .iter()
+                    .filter(|s| s.end_ms >= recent_start)
+                    .map(|s| s.duration_ms)
+                    .collect();
+                if recent_vals.len() >= opts.min_task_samples {
+                    if let Some(recent_p90) = percentile(&recent_vals, 0.90) {
+                        detail.push_str(&format!(
+                            "; recent_{RECENT_SUBWINDOW_HOURS}h_p90={:.1}m (N={})",
+                            recent_p90 / 60_000.0,
+                            recent_vals.len(),
+                        ));
+                    }
+                }
+            }
+            detail.push_str(&format!("; slowest=[{}].", slowest.join(", ")));
             violations.push(HealthViolation {
                 fingerprint: format!("eff:land:stage_bottleneck:{stage}"),
                 gate_id: "EFF-LAND-01".into(),
@@ -1165,14 +1255,7 @@ fn analyze_landing_and_pipeline(
                 ),
                 path: "store.db:tasks".into(),
                 line: None,
-                detail: format!(
-                    "window={}h stage={stage} N={} p50={p50_m:.1}m p90={p90_m:.1}m threshold_p90={warn_p90_min:.0}m; \
-                     est_p90_savings={:.1}m/task; slowest=[{}].",
-                    opts.window_hours,
-                    samples_ms.len(),
-                    (p90_m - warn_p90_min).max(0.0),
-                    slowest.join(", ")
-                ),
+                detail,
             });
         }
     }

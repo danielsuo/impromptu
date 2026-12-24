@@ -18,10 +18,13 @@ use crate::multistore::{
     extract_and_strip_store_id, extract_store_id_param, resolve_target_store, MountedStore,
 };
 use crate::plugins::{
-    disabled_plugin_names, disabled_plugin_names_from_records, load_spec_for_entry,
+    disabled_plugin_names_from_records, load_spec_for_entry, read_plugins_table_stamp,
     seed_and_list_plugins_with_builtins,
 };
 use crate::server::{blocking, json_ok, parse_req_json, ApiErr, AppState};
+use crate::services::{
+    config_content_stamp, db_file_stamp, hash_plugin_registry_paths, ConfigFileStamp, DbFileStamp,
+};
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -70,6 +73,7 @@ const MAX_TIMEOUT_MS: u64 = 300_000;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 const DESCRIBE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_DESCRIBE_CACHE: usize = 128;
+const MAX_CATALOG_CACHE: usize = 64;
 const MAX_DEDUPE_LOCKS: usize = 256;
 const TIMEOUT_KEYS: &[&str] = &["diff_timeout_ms", "command_timeout_ms", "timeout_ms"];
 const RESERVED_SCHEMES: &[&str] = &["git", "ws", "jj", "patch", "forge", "github", "review"];
@@ -236,7 +240,8 @@ impl<'a> ReqCtx<'a> {
         let target = resolve_diff_store(s, q, body)?;
         let Some(cat) = load_diff_catalog(s, &target).await? else { return Ok(None) };
         let same_startup = cat.diff_cfg.store_id.is_none()
-            && canonical_or_clean(&target.store_path) == canonical_or_clean(&s.cfg.store_path);
+            && (target.store_path == s.cfg.store_path
+                || canonical_or_clean(&target.store_path) == canonical_or_clean(&s.cfg.store_path));
         let store_arg = (!same_startup).then(|| target.store_path.to_string_lossy().into_owned());
         Ok(Some(Self { s, dc, target, cat, store_arg }))
     }
@@ -315,6 +320,7 @@ struct DiffCatalog {
     diff_timeout: Duration,
     workspace_timeout: Option<Duration>,
     candidates: Vec<CandidatePlugin>,
+    target_store_uid: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -424,96 +430,249 @@ fn resolve_plugin_rpc_timeout(
     Ok(Duration::from_millis(chosen.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)))
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CatalogKey {
+    boot_id: String,
+    active_path: PathBuf,
+    target_path: PathBuf,
+    cfg_path: Option<PathBuf>,
+    user_overlay: Option<PathBuf>,
+    roots: Vec<PathBuf>,
+    builtins: Vec<PathBuf>,
+}
+
+struct StorePluginsStamp {
+    db: Mutex<DbFileStamp>,
+    uid: String,
+    table: (bool, u64),
+}
+
+impl StorePluginsStamp {
+    fn capture(store: &Store, db: DbFileStamp) -> Option<Self> {
+        let uid = store.sync_meta().ok()?.store_uid;
+        let table = read_plugins_table_stamp(store).ok().filter(|(present, _)| *present)?;
+        Some(Self { db: Mutex::new(db), uid, table })
+    }
+
+    fn matches(&self, store: &Store, path: &Path) -> bool {
+        let cur_db = db_file_stamp(path);
+        let prev_db = *lock_or_recover(&self.db);
+        if cur_db.is_some() && cur_db == prev_db {
+            return true;
+        }
+        if store.sync_meta().ok().as_ref().map(|m| m.store_uid.as_str()) != Some(self.uid.as_str())
+            || read_plugins_table_stamp(store).ok() != Some(self.table)
+        {
+            return false;
+        }
+        if cur_db.is_some() {
+            let mut g = lock_or_recover(&self.db);
+            if *g == prev_db {
+                *g = cur_db;
+            }
+        }
+        true
+    }
+}
+
+struct CatalogCacheEntry {
+    cfg_stamp: ConfigFileStamp,
+    overlay_stamp: Option<ConfigFileStamp>,
+    active: StorePluginsStamp,
+    target: Option<StorePluginsStamp>,
+    watch_paths: Vec<PathBuf>,
+    watch_hash: u64,
+    active_manifests: Vec<(PathBuf, ConfigFileStamp)>,
+    missing_diff: bool,
+    catalog: Option<DiffCatalog>,
+}
+
+static CATALOG_CACHE: OnceLock<Mutex<HashMap<CatalogKey, Arc<CatalogCacheEntry>>>> = OnceLock::new();
+#[cfg(test)]
+static CATALOG_BUILDS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn plugin_manifest_path(raw: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(opt_trimmed(Some(raw))?);
+    Some(if p.file_name().and_then(|n| n.to_str()) == Some("plugin.toml") { p } else { p.join("plugin.toml") })
+}
+
+fn push_plugin_watch(paths: &mut Vec<PathBuf>, raw: &str) {
+    let Some(mp) = plugin_manifest_path(raw) else { return };
+    if let Some(parent) = mp.parent().filter(|p| !p.as_os_str().is_empty()) { paths.push(parent.to_path_buf()); }
+    paths.push(mp);
+}
+
+struct CatalogLoadInput {
+    key: CatalogKey,
+    active_store: Store,
+    target_store: Store,
+    cold: bool,
+}
+
+fn load_diff_catalog_sync(inp: CatalogLoadInput) -> Result<Option<DiffCatalog>, ApiErr> {
+    let CatalogLoadInput { key, active_store, target_store, cold } = inp;
+    let same_store = key.target_path == key.active_path;
+    let cp = key.cfg_path.as_deref();
+    let cfg_stamp = config_content_stamp(cp);
+    let overlay_stamp = key.user_overlay.as_deref().map(|p| config_content_stamp(Some(p)));
+    let cache = CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = lock_or_recover(cache).get(&key).cloned() {
+        if !(cold && entry.missing_diff)
+            && entry.cfg_stamp == cfg_stamp
+            && entry.overlay_stamp == overlay_stamp
+            && entry.active.matches(&active_store, &key.active_path)
+            && (if same_store { entry.target.is_none() } else { entry.target.as_ref().is_some_and(|t| t.matches(&target_store, &key.target_path)) })
+            && hash_plugin_registry_paths(&entry.watch_paths) == entry.watch_hash
+            && entry.active_manifests.iter().all(|(p, st)| config_content_stamp(Some(p)) == *st)
+        {
+            return Ok(entry.catalog.clone());
+        }
+    }
+
+    #[cfg(test)]
+    {
+        let builds = CATALOG_BUILDS.get_or_init(|| Mutex::new(HashMap::new()));
+        *lock_or_recover(builds).entry(key.boot_id.clone()).or_insert(0) += 1;
+    }
+
+    let host_ctx = HostContext { config_path: key.cfg_path.clone(), ..Default::default() };
+    let (empty_cfg, empty_grp) = (BTreeMap::new(), BTreeMap::new());
+    let hydrate = |spec: &mut PluginSpec| -> Result<(), ApiErr> {
+        apply_host_config_and_groups_with_overlay(
+            std::slice::from_mut(spec),
+            &host_ctx,
+            key.user_overlay.as_deref(),
+            &empty_cfg,
+            &empty_grp,
+        );
+        match spec.group_config_error.as_deref() {
+            Some(err) => Err(internal_err(format!("invalid [plugins.{}] config: {err}", spec.name))),
+            None => Ok(()),
+        }
+    };
+    let active_db = db_file_stamp(&key.active_path);
+    let mut active_stamp = StorePluginsStamp::capture(&active_store, active_db);
+    let mut records = list_plugins(&active_store).map_err(ApiErr::from)?;
+    let mut missing_diff = !records.iter().any(|r| r.name == DIFF_PLUGIN);
+    if (records.is_empty() || (cold && missing_diff))
+        && (!key.roots.is_empty() || !key.builtins.is_empty() || cp.is_some())
+    {
+        records = seed_and_list_plugins_with_builtins(&active_store, cp, &key.roots, &key.builtins)
+            .map_err(ApiErr::from)?;
+        missing_diff = !records.iter().any(|r| r.name == DIFF_PLUGIN);
+        active_stamp = None;
+    }
+    let active_stamp = active_stamp.or_else(|| StorePluginsStamp::capture(&active_store, active_db));
+    let (target_stamp, target_records) = if same_store {
+        (None, Vec::new())
+    } else {
+        let target_db = db_file_stamp(&key.target_path);
+        let pre_ts = StorePluginsStamp::capture(&target_store, target_db);
+        let trecs = list_plugins(&target_store).map_err(ApiErr::from)?;
+        (pre_ts.or_else(|| StorePluginsStamp::capture(&target_store, target_db)), trecs)
+    };
+    let mut watch_paths = Vec::new();
+    for row in records.iter().chain(target_records.iter()) {
+        if !row.removed && (row.enabled || row.name == DIFF_PLUGIN) {
+            push_plugin_watch(&mut watch_paths, &row.path);
+        }
+    }
+    watch_paths.sort();
+    watch_paths.dedup();
+    let watch_hash = hash_plugin_registry_paths(&watch_paths);
+    let mut disabled = disabled_plugin_names_from_records(&records, cp).map_err(ApiErr::from)?;
+    if !same_store {
+        disabled.extend(disabled_plugin_names_from_records(&target_records, cp).map_err(ApiErr::from)?);
+    }
+    let target_store_uid = (if same_store { &active_stamp } else { &target_stamp }).as_ref().map(|s| s.uid.clone());
+    let mut active_manifests = Vec::new();
+    let mut stamp_manifest = |raw: &str| {
+        if let Some(mp) = plugin_manifest_path(raw) {
+            let st = config_content_stamp(Some(&mp));
+            active_manifests.push((mp, st));
+        }
+    };
+    let catalog = if disabled.contains(DIFF_PLUGIN) {
+        None
+    } else if let Some(drec) = records.iter().find(|r| r.name == DIFF_PLUGIN && r.enabled && !r.removed) {
+        if drec.source == "builtin" && !is_builtin_plugin_launchable(&drec.record, cp) {
+            None
+        } else {
+            stamp_manifest(&drec.path);
+            let mut dspec = load_spec_for_entry(&drec.name, &drec.path, &drec.source, cp).map_err(ApiErr::from)?;
+            hydrate(&mut dspec)?;
+            let diff_cfg = parse_diff_relay_config(&dspec)?;
+            let diff_timeout = resolve_plugin_rpc_timeout(&dspec, diff_cfg.command_timeout_ms)?;
+            let (mut workspace_timeout, mut candidates) = (None, Vec::new());
+            for row in &records {
+                if row.name == DIFF_PLUGIN
+                    || !row.enabled
+                    || row.removed
+                    || disabled.contains(&row.name)
+                    || !is_valid_plugin_ident(&row.name)
+                    || (row.source == "builtin" && !is_builtin_plugin_launchable(&row.record, cp))
+                {
+                    continue;
+                }
+                let Ok(mut spec) = load_spec_for_entry(&row.name, &row.path, &row.source, cp) else { continue };
+                if !spec.is_agent_oop_eligible() {
+                    continue;
+                }
+                let is_ws = row.name == WORKSPACE_PLUGIN;
+                let (is_diff, is_review) =
+                    (has_contract(&spec, CONTRACT_DIFF), has_contract(&spec, CONTRACT_REVIEW));
+                if !is_ws && !is_diff && !is_review {
+                    continue;
+                }
+                stamp_manifest(&row.path);
+                hydrate(&mut spec)?;
+                let timeout = resolve_plugin_rpc_timeout(&spec, diff_cfg.command_timeout_ms)?;
+                if is_ws {
+                    workspace_timeout = Some(timeout);
+                }
+                if is_diff || is_review {
+                    candidates.push(CandidatePlugin { name: row.name.clone(), timeout, is_diff, is_review });
+                }
+            }
+            candidates.sort_by(|a, b| a.name.cmp(&b.name));
+            Some(DiffCatalog { diff_cfg, diff_timeout, workspace_timeout, candidates, target_store_uid })
+        }
+    } else {
+        None
+    };
+
+    if !records.is_empty() && (same_store || target_stamp.is_some()) {
+        if let Some(active) = active_stamp {
+            let mut g = lock_or_recover(cache);
+            if g.len() >= MAX_CATALOG_CACHE && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, Arc::new(CatalogCacheEntry {
+                cfg_stamp, overlay_stamp, active, target: target_stamp, watch_paths,
+                watch_hash, active_manifests, missing_diff, catalog: catalog.clone(),
+            }));
+        }
+    }
+    Ok(catalog)
+}
+
 async fn load_diff_catalog(s: &AppState, target: &MountedStore) -> Result<Option<DiffCatalog>, ApiErr> {
     let (active_store, active_path) = {
         let act = s.active.borrow();
         (act.store.clone(), act.store_path.clone())
     };
-    let (target_store, same_store) = (target.store.clone(), target.store_path == active_path);
-    let (cfg_path, roots, builtins) =
-        (s.cfg.config_path.clone(), s.cfg.plugin_roots.clone(), s.cfg.builtin_plugin_roots.clone());
+    let cfg_path = s.cfg.config_path.clone();
     let user_overlay = crate::api_settings::resolve_settings_paths(&s.cfg)
         .user_path
         .filter(|up| cfg_path.as_ref() != Some(up));
-    let cold = s.plugin_host.statuses().is_empty();
-    blocking(move || {
-        let cp = cfg_path.as_deref();
-        let host_ctx = HostContext { config_path: cfg_path.clone(), ..Default::default() };
-        let (empty_cfg, empty_grp) = (BTreeMap::new(), BTreeMap::new());
-        let hydrate = |spec: &mut PluginSpec| -> Result<(), ApiErr> {
-            apply_host_config_and_groups_with_overlay(
-                std::slice::from_mut(spec),
-                &host_ctx,
-                user_overlay.as_deref(),
-                &empty_cfg,
-                &empty_grp,
-            );
-            match spec.group_config_error.as_deref() {
-                Some(err) => Err(internal_err(format!("invalid [plugins.{}] config: {err}", spec.name))),
-                None => Ok(()),
-            }
-        };
-        let mut records = list_plugins(&active_store).map_err(ApiErr::from)?;
-        let missing_diff = !records.iter().any(|r| r.name == DIFF_PLUGIN);
-        if (records.is_empty() || (cold && missing_diff))
-            && (!roots.is_empty() || !builtins.is_empty() || cp.is_some())
-        {
-            records = seed_and_list_plugins_with_builtins(&active_store, cp, &roots, &builtins)
-                .map_err(ApiErr::from)?;
-        }
-        let mut disabled = disabled_plugin_names_from_records(&records, cp).map_err(ApiErr::from)?;
-        if !same_store {
-            let _ = list_plugins(&target_store).map_err(ApiErr::from)?;
-            disabled.extend(disabled_plugin_names(&target_store, cp).map_err(ApiErr::from)?);
-        }
-        if disabled.contains(DIFF_PLUGIN) {
-            return Ok(None);
-        }
-        let Some(drec) = records.iter().find(|r| r.name == DIFF_PLUGIN && r.enabled && !r.removed)
-        else {
-            return Ok(None);
-        };
-        if drec.source == "builtin" && !is_builtin_plugin_launchable(&drec.record, cp) {
-            return Ok(None);
-        }
-        let mut dspec = load_spec_for_entry(&drec.name, &drec.path, &drec.source, cp).map_err(ApiErr::from)?;
-        hydrate(&mut dspec)?;
-        let diff_cfg = parse_diff_relay_config(&dspec)?;
-        let diff_timeout = resolve_plugin_rpc_timeout(&dspec, diff_cfg.command_timeout_ms)?;
-        let (mut workspace_timeout, mut candidates) = (None, Vec::new());
-        for row in &records {
-            if row.name == DIFF_PLUGIN
-                || !row.enabled
-                || row.removed
-                || disabled.contains(&row.name)
-                || !is_valid_plugin_ident(&row.name)
-                || (row.source == "builtin" && !is_builtin_plugin_launchable(&row.record, cp))
-            {
-                continue;
-            }
-            let Ok(mut spec) = load_spec_for_entry(&row.name, &row.path, &row.source, cp) else { continue };
-            if !spec.is_agent_oop_eligible() {
-                continue;
-            }
-            let is_ws = row.name == WORKSPACE_PLUGIN;
-            let (is_diff, is_review) =
-                (has_contract(&spec, CONTRACT_DIFF), has_contract(&spec, CONTRACT_REVIEW));
-            if !is_ws && !is_diff && !is_review {
-                continue;
-            }
-            hydrate(&mut spec)?;
-            let timeout = resolve_plugin_rpc_timeout(&spec, diff_cfg.command_timeout_ms)?;
-            if is_ws {
-                workspace_timeout = Some(timeout);
-            }
-            if is_diff || is_review {
-                candidates.push(CandidatePlugin { name: row.name.clone(), timeout, is_diff, is_review });
-            }
-        }
-        candidates.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Some(DiffCatalog { diff_cfg, diff_timeout, workspace_timeout, candidates }))
-    })
-    .await
+    let inp = CatalogLoadInput {
+        key: CatalogKey {
+            boot_id: s.boot_id.clone(), active_path, target_path: target.store_path.clone(),
+            cfg_path, user_overlay, roots: s.cfg.plugin_roots.clone(), builtins: s.cfg.builtin_plugin_roots.clone(),
+        },
+        active_store, target_store: target.store.clone(), cold: s.plugin_host.statuses().is_empty(),
+    };
+    blocking(move || load_diff_catalog_sync(inp)).await
 }
 
 type DescribeKey = (String, String, &'static str, u64, Option<u32>);
@@ -640,10 +799,28 @@ async fn discover_providers(ctx: &ReqCtx<'_>, review: bool) -> Result<ProviderTa
     } else {
         (CONTRACT_DIFF, "diff_provider/describe", "DiffProvider")
     };
-    let mut external = Vec::new();
-    for c in ctx.cat.candidates.iter().filter(|c| if review { c.is_review } else { c.is_diff }) {
-        external.push(fetch_describe(ctx.s, c, contract, method).await?);
-    }
+    let matching: Vec<&CandidatePlugin> =
+        ctx.cat.candidates.iter().filter(|c| if review { c.is_review } else { c.is_diff }).collect();
+    let external = if matching.len() <= 1 {
+        let mut out = Vec::with_capacity(matching.len());
+        for c in matching {
+            out.push(fetch_describe(ctx.s, c, contract, method).await?);
+        }
+        out
+    } else {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, c) in matching.into_iter().enumerate() {
+            let (s, cand) = (ctx.s.clone(), c.clone());
+            set.spawn(async move { (idx, fetch_describe(&s, &cand, contract, method).await) });
+        }
+        let mut ordered = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.map_err(|e| internal_err(format!("describe task failed: {e}")))?;
+            ordered.push((idx, res?));
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, e)| e).collect()
+    };
     let mut all = Vec::new();
     if !review {
         for id in ["patch", "jj"] {
@@ -977,11 +1154,64 @@ fn sanitize_snapshot_media(val: &mut Value) {
     }
 }
 
-fn bounded_json(val: &Value, sandbox_csp: bool) -> Result<Response, ApiErr> {
+fn snapshot_etag_hash<'a>(val: &'a Value, ptr: &str) -> Option<&'a str> {
+    val.pointer(ptr).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+struct DiffEtagOpts<'a> {
+    snapshot_hash: Option<&'a str>,
+    extra: &'a [&'a str],
+    bounded: bool,
+    sandbox_csp: bool,
+}
+
+async fn diff_snapshot_etag_resp(
+    ctx: &ReqCtx<'_>,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    auth: Option<&Extension<AuthContext>>,
+    val: &Value,
+    opts: DiffEtagOpts<'_>,
+) -> Result<Response, ApiErr> {
     let enc = serde_json::to_vec(val).map_err(|e| internal_err(e.to_string()))?;
-    if enc.len() > MAX_INLINE_BLOB_BYTES {
+    if opts.bounded && enc.len() > MAX_INLINE_BLOB_BYTES {
         return Err(too_large("diff payload exceeds 2 MiB limit"));
     }
+    let Some(sh) = opts.snapshot_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+        return raw_json_no_store(enc, opts.sandbox_csp);
+    };
+    let store_uid = match ctx.cat.target_store_uid.as_deref() {
+        Some(uid) => uid.to_string(),
+        None => {
+            let store = ctx.target.store.clone();
+            blocking(move || Ok(store.sync_meta().ok().map(|m| m.store_uid).unwrap_or_default())).await?
+        }
+    };
+    let viewer =
+        crate::server::compute_viewer_etag_scope(&ctx.s.cfg, headers, auth.map(|e| &e.0));
+    let mut parts = Vec::with_capacity(opts.extra.len() + 3);
+    parts.push(ctx.target.store_id.as_str());
+    parts.push(store_uid.as_str());
+    parts.push(sh);
+    parts.extend_from_slice(opts.extra);
+    let etag = crate::server::weak_content_etag("diff", &viewer, &parts, &enc);
+    let mut resp = crate::server::build_private_weak_etag_response(
+        method,
+        headers,
+        etag,
+        Bytes::from(enc),
+        None,
+    );
+    resp.headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    if opts.sandbox_csp {
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static("sandbox"));
+    }
+    Ok(resp)
+}
+
+fn raw_json_no_store(enc: Vec<u8>, sandbox_csp: bool) -> Result<Response, ApiErr> {
     let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -992,6 +1222,14 @@ fn bounded_json(val: &Value, sandbox_csp: bool) -> Result<Response, ApiErr> {
         b = b.header(header::CONTENT_SECURITY_POLICY, "sandbox");
     }
     b.body(Body::from(enc)).map_err(|e| internal_err(e.to_string()))
+}
+
+fn bounded_json(val: &Value, sandbox_csp: bool) -> Result<Response, ApiErr> {
+    let enc = serde_json::to_vec(val).map_err(|e| internal_err(e.to_string()))?;
+    if enc.len() > MAX_INLINE_BLOB_BYTES {
+        return Err(too_large("diff payload exceeds 2 MiB limit"));
+    }
+    raw_json_no_store(enc, sandbox_csp)
 }
 
 fn raw_blob_resp(mime: &str, path: &str, bytes: Vec<u8>) -> Result<Response, ApiErr> {
@@ -1226,10 +1464,14 @@ async fn ensure_snapshot_hash(ctx: &ReqCtx<'_>, rt: &ResolvedTarget, explicit: O
     }
     let mut p = ctx.store_map();
     p.insert("change_ref".into(), json!(rt.change_ref));
-    if let Ok(snap) = ctx.diff("diff/snapshot", "diff_snapshot", Value::Object(p)).await {
-        if let Some(sh) = snap.pointer("/rev/snapshot_hash").and_then(Value::as_str) {
-            return Ok(sh.to_string());
-        }
+    if let Some(sh) = ctx
+        .diff("diff/snapshot", "diff_snapshot", Value::Object(p))
+        .await
+        .ok()
+        .filter(|sn| sn.get("mutable").and_then(Value::as_bool) != Some(true))
+        .and_then(|sn| sn.pointer("/rev/snapshot_hash").and_then(Value::as_str).map(str::to_string))
+    {
+        return Ok(sh);
     }
     let snap = resolve_external_snapshot(ctx, rt, None, None, !ctx.dc.read_only).await?;
     snap.pointer("/rev/snapshot_hash")
@@ -1261,13 +1503,13 @@ fn is_zero_tool_candidate(c: &Value) -> bool {
 
 async fn handle_get_changes(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
-    let diff_tbl = discover_providers(&ctx, false).await?;
-    let rev_tbl = discover_providers(&ctx, true).await?;
+    let (diff_tbl, rev_tbl) = tokio::try_join!(discover_providers(&ctx, false), discover_providers(&ctx, true))?;
     let (scope, state, cursor) = (q_str(&q, "scope"), q_str(&q, "state"), q_str(&q, "cursor"));
     let (attn, limit) = (q_bool(&q, "attention_only")?, q_usize(&q, "limit")?);
     let (prov_filter, remote) = (q_str(&q, "provider"), q_bool(&q, "remote")?.unwrap_or(false));
@@ -1335,11 +1577,21 @@ async fn handle_get_changes(
             }
         }
     }
-    Ok(json_ok(StatusCode::OK, project_changes_waits(&ctx.target.store, resp).await?))
+    let body = project_changes_waits(&ctx.target.store, resp).await?;
+    crate::server::build_store_json_etag_response(
+        &s,
+        &ctx.target,
+        &method,
+        &headers,
+        auth.as_ref().map(|e| &e.0),
+        &body,
+    )
+    .await
 }
 
 async fn handle_get_snapshot(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
@@ -1348,8 +1600,7 @@ async fn handle_get_snapshot(
     let (raw_ref, rev, base, scope) = (q_req(&q, "change_ref")?, q_str(&q, "rev"), q_str(&q, "base"), q_str(&q, "scope"));
     let tbl = discover_providers(&ctx, false).await?;
     let rt = resolve_diff_target(&ctx, &tbl, &raw_ref, q_str(&q, "repo_root")).await?;
-
-    if rt.provider.builtin_diff {
+    let snap = if rt.provider.builtin_diff {
         let mut p = ctx.store_map();
         p.insert("change_ref".into(), json!(rt.change_ref));
         put_opt(&mut p, "rev", rev);
@@ -1359,40 +1610,60 @@ async fn handle_get_snapshot(
         put_opt(&mut p, "repo_root", rt.repo_root);
         let mut snap = ctx.diff("diff/snapshot", "diff_snapshot", Value::Object(p)).await?;
         sanitize_snapshot_media(&mut snap);
-        return Ok(json_ok(StatusCode::OK, snap));
-    }
-
-    let eff_base = match base.as_deref() {
-        Some("last_seen") => ctx.read_review(&rt.change_ref).await?
-            .pointer("/progress/last_seen_rev").and_then(Value::as_str).map(str::to_string),
-        Some(b) => Some(b.to_string()),
-        None => None,
-    };
-    if let Some(from_rev) = eff_base {
-        if !rt.provider.has_cap("interdiff") {
-            return Err(ApiErr::bad(format!("diff_provider '{}' does not support interdiff", rt.provider.id)));
-        }
-        let to_rev = match rev {
-            Some(r) => r,
-            None => resolve_external_snapshot(&ctx, &rt, None, scope.as_deref(), !ctx.dc.read_only)
-                .await?
-                .pointer("/rev/rev_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| bad_gw("snapshot omitted rev.rev_id"))?,
+        snap
+    } else {
+        let eff_base = match base.as_deref() {
+            Some("last_seen") => ctx.read_review(&rt.change_ref).await?
+                .pointer("/progress/last_seen_rev").and_then(Value::as_str).map(str::to_string),
+            Some(b) => Some(b.to_string()),
+            None => None,
         };
-        let mut p = Map::from_iter([
-            ("change_ref".into(), json!(rt.change_ref)),
-            ("from_rev".into(), json!(from_rev)),
-            ("to_rev".into(), json!(to_rev)),
-        ]);
-        put_opt(&mut p, "repo_root", rt.repo_root.as_deref());
-        let mut snap = ctx.rpc(&rt.provider, "diff_provider/interdiff", Value::Object(p)).await?;
-        require_schema_v1("diff_provider/interdiff", &snap)?;
-        sanitize_snapshot_media(&mut snap);
-        return Ok(json_ok(StatusCode::OK, snap));
-    }
-    Ok(json_ok(StatusCode::OK, resolve_external_snapshot(&ctx, &rt, rev.as_deref(), scope.as_deref(), !ctx.dc.read_only).await?))
+        if let Some(from_rev) = eff_base {
+            if !rt.provider.has_cap("interdiff") {
+                return Err(ApiErr::bad(format!("diff_provider '{}' does not support interdiff", rt.provider.id)));
+            }
+            let to_rev = match rev {
+                Some(r) => r,
+                None => resolve_external_snapshot(&ctx, &rt, None, scope.as_deref(), !ctx.dc.read_only)
+                    .await?
+                    .pointer("/rev/rev_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| bad_gw("snapshot omitted rev.rev_id"))?,
+            };
+            let mut p = Map::from_iter([
+                ("change_ref".into(), json!(rt.change_ref)),
+                ("from_rev".into(), json!(from_rev)),
+                ("to_rev".into(), json!(to_rev)),
+            ]);
+            put_opt(&mut p, "repo_root", rt.repo_root.as_deref());
+            let mut snap = ctx.rpc(&rt.provider, "diff_provider/interdiff", Value::Object(p)).await?;
+            require_schema_v1("diff_provider/interdiff", &snap)?;
+            sanitize_snapshot_media(&mut snap);
+            if !ctx.dc.read_only && snap.get("interdiff").is_some_and(Value::is_object) {
+                let mut ing = ctx.store_map();
+                ing.insert("snapshot".into(), snap);
+                let resp = ctx.diff("diff/ingest_snapshot", "diff_ingest_snapshot", Value::Object(ing)).await?;
+                snap = resp.get("snapshot").cloned().ok_or_else(|| bad_gw("diff/ingest_snapshot omitted 'snapshot'"))?;
+                sanitize_snapshot_media(&mut snap);
+            }
+            snap
+        } else {
+            resolve_external_snapshot(&ctx, &rt, rev.as_deref(), scope.as_deref(), !ctx.dc.read_only).await?
+        }
+    };
+    let sh = snapshot_etag_hash(&snap, "/rev/snapshot_hash");
+    let from_sh = snapshot_etag_hash(&snap, "/interdiff/from_snapshot_hash").unwrap_or("");
+    let to_sh = snapshot_etag_hash(&snap, "/interdiff/to_snapshot_hash").unwrap_or("");
+    diff_snapshot_etag_resp(
+        &ctx,
+        &method,
+        &headers,
+        auth.as_ref(),
+        &snap,
+        DiffEtagOpts { snapshot_hash: sh, extra: &[from_sh, to_sh], bounded: false, sandbox_csp: false },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1536,6 +1807,7 @@ async fn handle_blob_payload(ctx: &ReqCtx<'_>, path: &str, want_raw: bool, mut b
 
 async fn handle_get_file(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
@@ -1553,16 +1825,16 @@ async fn handle_get_file(
             let mut p = if rt.provider.builtin_diff {
                 ensure_inline_patch(&ctx, &rt).await?;
                 let mut m = ctx.store_map();
-                put_opt(&mut m, "snapshot_hash", snap_hash);
+                put_opt(&mut m, "snapshot_hash", snap_hash.as_deref());
                 m
             } else {
-                let sh = ensure_snapshot_hash(&ctx, &rt, snap_hash).await?;
+                let sh = ensure_snapshot_hash(&ctx, &rt, snap_hash.clone()).await?;
                 Map::from_iter([("snapshot_hash".into(), json!(sh))])
             };
             p.insert("change_ref".into(), json!(rt.change_ref));
             p.insert("path".into(), json!(path));
             put_opt(&mut p, "ignore_whitespace", ig_ws);
-            put_opt(&mut p, "cursor", cursor);
+            put_opt(&mut p, "cursor", cursor.as_deref());
             put_opt(&mut p, "limit", limit);
             put_opt(&mut p, "repo_root", rt.repo_root.as_deref());
             let mut val = if rt.provider.builtin_diff {
@@ -1576,7 +1848,23 @@ async fn handle_get_file(
                 let mime = bin.get("mime_type").and_then(Value::as_str).unwrap_or("");
                 bin.insert("safe_inline_image".into(), Value::Bool(is_safe_inline_image_strict(mime, &path, None)));
             }
-            bounded_json(&val, false)
+            let sh = snapshot_etag_hash(&val, "/snapshot_hash").or(snap_hash.as_deref());
+            let ws_s = if ig_ws.unwrap_or(false) { "1" } else { "0" };
+            let lim_s = limit.map(|n| n.to_string()).unwrap_or_default();
+            diff_snapshot_etag_resp(
+                &ctx,
+                &method,
+                &headers,
+                auth.as_ref(),
+                &val,
+                DiffEtagOpts {
+                    snapshot_hash: sh,
+                    extra: &[&kind, &path, ws_s, cursor.as_deref().unwrap_or(""), &lim_s],
+                    bounded: true,
+                    sandbox_csp: false,
+                },
+            )
+            .await
         }
         "context" | "blame" => {
             let side = parse_diff_side(q.get("side").map(String::as_str))?;
@@ -1595,12 +1883,21 @@ async fn handle_get_file(
                 ("start".into(), json!(start)), ("end".into(), json!(end)),
             ]);
             put_opt(&mut p, "repo_root", rt.repo_root.as_deref());
-            let method = if kind == "context" { "diff_provider/context" } else { "diff_provider/blame" };
-            let val = ctx.rpc(&rt.provider, method, Value::Object(p)).await?;
+            let rpc_method = if kind == "context" { "diff_provider/context" } else { "diff_provider/blame" };
+            let val = ctx.rpc(&rt.provider, rpc_method, Value::Object(p)).await?;
             if kind == "context" {
-                require_schema_v1(method, &val)?;
+                require_schema_v1(rpc_method, &val)?;
             }
-            bounded_json(&val, false)
+            let range = format!("{side}:{start}:{end}");
+            diff_snapshot_etag_resp(
+                &ctx,
+                &method,
+                &headers,
+                auth.as_ref(),
+                &val,
+                DiffEtagOpts { snapshot_hash: Some(sh.as_str()), extra: &[&kind, &path, &range], bounded: true, sandbox_csp: false },
+            )
+            .await
         }
         "blob" => {
             let side = parse_diff_side(q.get("side").map(String::as_str))?;
@@ -1637,11 +1934,29 @@ struct TourBody {
     repo_root: Option<String>,
 }
 
-async fn run_tour(ctx: &ReqCtx<'_>, req: TourBody) -> Result<Response, ApiErr> {
+async fn run_tour_value(ctx: &ReqCtx<'_>, mut req: TourBody) -> Result<(Value, bool), ApiErr> {
     let tbl = discover_providers(ctx, false).await?;
     let rt = resolve_diff_target(ctx, &tbl, &req.change_ref, req.repo_root).await?;
+    let mut mutable_unpinned = false;
     if rt.provider.builtin_diff {
         ensure_inline_patch(ctx, &rt).await?;
+    } else if req.snapshot_hash.is_none() && req.candidate.is_none() {
+        let mut sp = ctx.store_map();
+        sp.insert("change_ref".into(), json!(rt.change_ref));
+        let cached_mut = ctx
+            .diff("diff/snapshot", "diff_snapshot", Value::Object(sp))
+            .await
+            .ok()
+            .is_some_and(|sn| sn.get("mutable").and_then(Value::as_bool) == Some(true));
+        if cached_mut {
+            if ctx.dc.read_only {
+                // Read-only callers cannot re-ingest a live mutable snapshot, so suppress ETags.
+                mutable_unpinned = true;
+            } else {
+                let live = resolve_external_snapshot(ctx, &rt, None, None, true).await?;
+                req.snapshot_hash = snapshot_etag_hash(&live, "/rev/snapshot_hash").map(str::to_string);
+            }
+        }
     }
     let candidate = req.candidate.as_ref().filter(|c| !c.is_null() && is_zero_tool_candidate(c));
     let (mut ingested, mut try_cand) = (false, candidate.is_some());
@@ -1654,16 +1969,16 @@ async fn run_tour(ctx: &ReqCtx<'_>, req: TourBody) -> Result<Response, ApiErr> {
         put_opt(&mut p, "repo_root", rt.repo_root.as_deref());
         put_opt(&mut p, "candidate", if try_cand { candidate } else { None });
         match ctx.diff("diff/tour", "diff_tour", Value::Object(p)).await {
-            Ok(tour) if is_tour_verified(&tour) => return Ok(json_ok(StatusCode::OK, tour)),
+            Ok(tour) if is_tour_verified(&tour) => return Ok((tour, mutable_unpinned)),
             Ok(_) if try_cand => try_cand = false,
             Ok(_) => return Err(internal_err("diff/tour returned unverified coverage receipt")),
             Err(err) if err.0 == StatusCode::NOT_FOUND && !rt.provider.builtin_diff && !ctx.dc.read_only && !ingested => {
                 ingested = true;
                 let snap = resolve_external_snapshot(ctx, &rt, None, None, true).await?;
-                if let Some(ref want) = req.snapshot_hash {
-                    if snap.pointer("/rev/snapshot_hash").and_then(Value::as_str) != Some(want) {
-                        return Err(err);
-                    }
+                if req.snapshot_hash.as_deref().is_some_and(|want| {
+                    snap.pointer("/rev/snapshot_hash").and_then(Value::as_str) != Some(want)
+                }) {
+                    return Err(err);
                 }
             }
             Err(err) if try_cand && matches!(err.0, StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR) => {
@@ -1676,19 +1991,31 @@ async fn run_tour(ctx: &ReqCtx<'_>, req: TourBody) -> Result<Response, ApiErr> {
 
 async fn handle_get_tour(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
-    run_tour(&ctx, TourBody {
+    let base_sh = q_str(&q, "base_snapshot_hash");
+    let (tour, mutable_unpinned) = run_tour_value(&ctx, TourBody {
         change_ref: q_req(&q, "change_ref")?,
         snapshot_hash: q_str(&q, "snapshot_hash"),
-        base_snapshot_hash: q_str(&q, "base_snapshot_hash"),
+        base_snapshot_hash: base_sh.clone(),
         candidate: None,
         force_rebuild: None,
         repo_root: q_str(&q, "repo_root"),
     })
+    .await?;
+    let sh = (!mutable_unpinned).then(|| snapshot_etag_hash(&tour, "/snapshot_hash")).flatten();
+    diff_snapshot_etag_resp(
+        &ctx,
+        &method,
+        &headers,
+        auth.as_ref(),
+        &tour,
+        DiffEtagOpts { snapshot_hash: sh, extra: &["tour", base_sh.as_deref().unwrap_or("")], bounded: false, sandbox_csp: false },
+    )
     .await
 }
 
@@ -1703,25 +2030,36 @@ async fn handle_post_tour(
         return Ok(disabled_resp());
     };
     let req: TourBody = serde_json::from_value(raw).map_err(|e| ApiErr::bad(format!("invalid diff tour JSON: {e}")))?;
-    run_tour(&ctx, req).await
+    let (tour, _) = run_tour_value(&ctx, req).await?;
+    Ok(json_ok(StatusCode::OK, tour))
 }
 
 async fn handle_get_review(
     State(s): State<AppState>,
+    method: axum::http::Method,
     headers: HeaderMap,
     auth: Option<Extension<AuthContext>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
     let Some(ctx) = ReqCtx::open_read(&s, &headers, auth.as_ref(), &q).await? else { return Ok(disabled_resp()) };
     let parsed = parse_change_ref(&q_req(&q, "change_ref")?)?;
+    let (snap_hash, unresolved_only) = (q_str(&q, "snapshot_hash"), q_bool(&q, "unresolved_only")?);
+    let (kind, author_kind) = (q_str(&q, "kind"), q_str(&q, "author_kind"));
     let mut p = ctx.store_map();
     p.insert("change_ref".into(), json!(parsed.canonical));
-    put_opt(&mut p, "snapshot_hash", q_str(&q, "snapshot_hash"));
-    put_opt(&mut p, "unresolved_only", q_bool(&q, "unresolved_only")?);
-    put_opt(&mut p, "kind", q_str(&q, "kind"));
-    put_opt(&mut p, "author_kind", q_str(&q, "author_kind"));
+    put_opt(&mut p, "snapshot_hash", snap_hash.as_deref());
+    put_opt(&mut p, "unresolved_only", unresolved_only);
+    put_opt(&mut p, "kind", kind.as_deref());
+    put_opt(&mut p, "author_kind", author_kind.as_deref());
     let resp = ctx.diff("diff/review", "diff_review", Value::Object(p)).await?;
-    Ok(json_ok(StatusCode::OK, project_review_waits(&ctx.target.store, resp).await?))
+    let projected = project_review_waits(&ctx.target.store, resp).await?;
+    let unres_s = match unresolved_only { Some(true) => "1", Some(false) => "0", None => "" };
+    let extra = [
+        "review", parsed.canonical.as_str(), snap_hash.as_deref().unwrap_or(""),
+        unres_s, kind.as_deref().unwrap_or(""), author_kind.as_deref().unwrap_or(""),
+    ];
+    let opts = DiffEtagOpts { snapshot_hash: Some("review"), extra: &extra, bounded: false, sandbox_csp: false };
+    diff_snapshot_etag_resp(&ctx, &method, &headers, auth.as_ref(), &projected, opts).await
 }
 
 #[derive(Deserialize)]
@@ -2045,5 +2383,96 @@ mod tests {
         assert!(!is_safe_inline_image_strict("image/png", "a.svg", None));
         assert!(!is_safe_inline_image_strict("image/png", "a.png", Some(b"<svg></svg>")));
         assert!(is_safe_inline_image_strict("image/png", "a.png", Some(b"\x89PNG\r\n\x1a\n")));
+    }
+
+    #[test]
+    fn catalog_cache_reuses_across_unrelated_writes_and_invalidates_on_config_table_and_manifest() {
+        use impromptu_services::plugin_bridge::set_plugin_enabled;
+        use impromptu_store::{in_memory_store, NodePutReq};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plugins");
+        let write_plug = |name: &str, body: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plugin.toml"), body).unwrap();
+        };
+        let mk_prov = |ms: u64| {
+            format!(
+                "name = \"prov\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+                 handshake = true\n[contracts]\ndiff_provider = 1\n[capabilities]\nallow = []\n\
+                 [[groups]]\nname = \"prov\"\nscope = \"agent\"\nkind = \"capability\"\ndefault_enabled = true\n\
+                 [groups.config_schema]\ntype = \"object\"\n\"x-section\" = \"plugins.prov\"\n\
+                 [groups.config_schema.properties]\ncommand_timeout_ms = {{ type = \"integer\", default = {ms} }}\n"
+            )
+        };
+        write_plug("diff", "name = \"diff\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\n\
+            handshake = true\n[capabilities]\nallow = []\n\
+            [[groups]]\nname = \"diff\"\nscope = \"agent\"\nkind = \"capability\"\ndefault_enabled = true\n\
+            [groups.config_schema]\ntype = \"object\"\n\"x-section\" = \"plugins.diff\"\n\
+            [groups.config_schema.properties]\nprovider_priority = { type = \"array\", items = { type = \"string\" } }\n");
+        write_plug("prov", &mk_prov(250));
+        write_plug("idle", "name = \"idle\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\nhandshake = true\n[capabilities]\nallow = []\n");
+        let roots = vec![root.join("diff"), root.join("prov"), root.join("idle")];
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(&cfg, "[plugins.diff]\nenabled = true\nprovider_priority = [\"a\", \"b\"]\n[plugins.prov]\nenabled = true\n[plugins.idle]\nenabled = true\n").unwrap();
+
+        let (active, target) = (in_memory_store(), in_memory_store());
+        let caller = Caller::new("human:owner");
+        let boot_id = format!("diff-cat-test-{}", tmp.path().display());
+        let builds = || *lock_or_recover(CATALOG_BUILDS.get().unwrap()).get(&boot_id).unwrap_or(&0);
+        let load = |ts: &Store, tp: &str, cold: bool| {
+            ok(load_diff_catalog_sync(CatalogLoadInput {
+                key: CatalogKey {
+                    boot_id: boot_id.clone(), active_path: tmp.path().join("a.db"),
+                    target_path: tmp.path().join(tp), cfg_path: Some(cfg.clone()),
+                    user_overlay: None, roots: roots.clone(), builtins: Vec::new(),
+                },
+                active_store: active.clone(), target_store: ts.clone(), cold,
+            }))
+        };
+
+        let c1 = load(&active, "a.db", true).expect("diff enabled");
+        assert_eq!(builds(), 1);
+        assert_eq!(c1.target_store_uid.as_deref(), Some(active.sync_meta().unwrap().store_uid.as_str()));
+        assert_eq!(c1.candidates.len(), 1);
+        assert_eq!(c1.candidates[0].timeout, Duration::from_millis(250));
+        assert_eq!(c1.diff_cfg.provider_priority, vec!["a", "b"]);
+
+        // Warm hit + unrelated Store write do not rebuild catalog.
+        let _ = active.node_put(&caller, NodePutReq { id: Some("n1".into()), tags: vec!["note".into()], body: json!({}), ..Default::default() }).unwrap();
+        assert_eq!(load(&active, "a.db", false).unwrap().candidates.len(), 1);
+        assert_eq!(builds(), 1);
+
+        // Same-length config.toml rewrite invalidates immediately.
+        std::fs::write(&cfg, "[plugins.diff]\nenabled = true\nprovider_priority = [\"b\", \"a\"]\n[plugins.prov]\nenabled = true\n[plugins.idle]\nenabled = true\n").unwrap();
+        assert_eq!(load(&active, "a.db", false).unwrap().diff_cfg.provider_priority, vec!["b", "a"]);
+        assert_eq!(builds(), 2);
+
+        // Same-length candidate plugin.toml edit and non-candidate contract edit invalidate.
+        write_plug("prov", &mk_prov(900));
+        assert_eq!(load(&active, "a.db", false).unwrap().candidates[0].timeout, Duration::from_millis(900));
+        assert_eq!(builds(), 3);
+        write_plug("idle", "name = \"idle\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"/bin/true\"]\nhandshake = true\n[contracts]\ndiff_provider = 1\n[capabilities]\nallow = []\n");
+        assert_eq!(load(&active, "a.db", false).unwrap().candidates.len(), 2);
+        assert_eq!(builds(), 4);
+
+        // `plugins` table toggle invalidates on active store and distinct target store.
+        set_plugin_enabled(&active, &caller, "prov", Some(false)).unwrap();
+        assert_eq!(load(&active, "a.db", false).unwrap().candidates.len(), 1);
+        assert_eq!(builds(), 5);
+        set_plugin_enabled(&active, &caller, "diff", Some(false)).unwrap();
+        assert!(load(&active, "a.db", false).is_none());
+        assert_eq!(builds(), 6);
+        set_plugin_enabled(&active, &caller, "diff", Some(true)).unwrap();
+        let _ = seed_and_list_plugins_with_builtins(&target, Some(&cfg), &roots, &[]).unwrap();
+        let ct = load(&target, "b.db", false).expect("target diff enabled");
+        assert_eq!(ct.target_store_uid.as_deref(), Some(target.sync_meta().unwrap().store_uid.as_str()));
+        let b_before = builds();
+        assert!(load(&target, "b.db", false).is_some());
+        assert_eq!(builds(), b_before);
+        set_plugin_enabled(&target, &caller, "diff", Some(false)).unwrap();
+        assert!(load(&target, "b.db", false).is_none());
+        assert_eq!(builds(), b_before + 1);
     }
 }

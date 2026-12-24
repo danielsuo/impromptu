@@ -16,6 +16,8 @@ mod tests;
 mod tty;
 mod vi;
 
+pub(crate) use tty::prompt_secret_tty;
+
 use editor::{classify_repl_line, Keymap, ReplLineAction};
 use impromptu_core::{Context, Event, EventQueue};
 use impromptu_turn::ContextTurnExt;

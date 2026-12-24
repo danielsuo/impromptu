@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import importlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -289,6 +290,153 @@ RESERVED_CORE_TABLES = frozenset({
     "skill_paths",
 })
 
+# Mirrors plugins/services/src/contracts/arch_pages.rs ([[ui.pages]] schema).
+MAX_PAGE_ID_LEN = 32
+MAX_PAGES_PER_PLUGIN = 8
+MAX_ALIASES_PER_PAGE = 8
+MAX_PARAMS_PER_PAGE = 16
+MAX_PAGE_TITLE_CHARS = 48
+MAX_PAGE_DESCRIPTION_CHARS = 160
+MAX_PAGE_ARIA_LABEL_CHARS = 64
+MAX_PAGE_PARAM_DEFAULT_CHARS = 64
+MAX_PAGE_SEARCH_PLACEHOLDER_CHARS = 160
+MAX_PAGE_NODE_TAG_TIERS = 6
+MAX_PAGE_ROW_TABLE_TIERS = 4
+MAX_PAGE_OFFLINE_TIER_ITEMS = 8
+MAX_PAGE_OFFLINE_TAG_CHARS = 64
+MAX_PAGE_NAV_ORDER = 999
+SETTINGS_FALLBACK_PRIORITY = 1000
+DEFAULT_PAGE_ICON = "file"
+
+PAGE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+PAGE_ICON_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+PAGE_PARAM_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+PAGE_PERSIST_KEY_RE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
+PAGE_TABLE_IDENT_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+PAGE_WIDGET_RE = re.compile(r"([a-z][a-z0-9_-]{0,62})\.([a-z][a-z0-9_-]{0,62})")
+BLOCK_KIND_RE = re.compile(r"([a-z][a-z0-9_-]{0,31})\.([a-z][a-z0-9_-]{0,47})")
+FRAME_PATH_SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
+CROSS_PLUGIN_IMPORT_RE = re.compile(
+    r"""(?:from|import)\s*\(?\s*['"](?:[^'"]*plugins/|\.\./\.\./)"""
+)
+
+PROTO_SEGMENTS = frozenset({
+    "__proto__",
+    "prototype",
+    "constructor",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+})
+
+SHELL_RESERVED_PAGE_IDS = frozenset({
+    "settings",
+    "default",
+    "omnibox",
+    "feedback",
+    "back",
+    "thread",
+    "empty",
+})
+
+SHELL_RESERVED_SLASH_TRIGGERS = frozenset({
+    "back",
+    "settings",
+    "feedback",
+    "theme",
+    "focus",
+    "contrast",
+    "density",
+    "motion",
+    "layout",
+    "swap",
+    "float",
+    "refresh",
+    "reload",
+})
+
+RESERVED_PAGE_PARAM_KEYS = frozenset({"view", "layout", "token"})
+LEGACY_UI_KEYS = frozenset(
+    {"widgets", "stylesheets", "omnibox_providers", "route"}
+)
+
+VALID_PAGE_KEYS = frozenset({
+    "id",
+    "title",
+    "description",
+    "icon",
+    "aria_label",
+    "nav",
+    "nav_order",
+    "nav_widget",
+    "default_priority",
+    "mode",
+    "layout",
+    "widget",
+    "detail_widget",
+    "frame_entry",
+    "detail_frame_entry",
+    "detail_title",
+    "detail_param",
+    "split",
+    "params",
+    "param_defaults",
+    "scope_param",
+    "filter_params",
+    "keep_inactive_filters",
+    "unwind_params",
+    "aliases",
+    "slash",
+    "slash_arg_param",
+    "omnibox",
+    "focus",
+    "search",
+    "offline",
+})
+VALID_PAGE_SPLIT_KEYS = frozenset({
+    "ratios",
+    "min_sizes_px",
+    "persist_key",
+    "allow_swap_float",
+    "drawer_below_px",
+    "stack_below_px",
+})
+VALID_PAGE_ALIAS_KEYS = frozenset({
+    "id",
+    "params",
+    "title",
+    "description",
+    "icon",
+    "slash",
+    "slash_arg_param",
+    "omnibox",
+})
+VALID_PAGE_SEARCH_KEYS = frozenset({
+    "enabled",
+    "label",
+    "placeholder",
+    "icon",
+    "detail_label",
+    "detail_placeholder",
+    "detail_action_id",
+})
+VALID_PAGE_OFFLINE_KEYS = frozenset({
+    "node_tag_tiers",
+    "row_table_tiers",
+    "row_budget_pct",
+    "edge_budget_pct",
+})
+VALID_PAGE_NAVS = frozenset({"primary", "actions", "none"})
+VALID_PAGE_LAYOUTS = frozenset({"pane", "split"})
+PAGE_MODES = ("module", "frame")
+
 FLAVORS = ("asset", "oop", "inproc")
 OOP_LANGS = ("sh", "rust")
 
@@ -342,6 +490,8 @@ class ScaffoldOptions:
   secrets: tuple[str, ...] = ()
   with_auth_probe: bool = False
   with_config_schema: bool = False
+  with_page: bool = False
+  page_mode: str | None = None
 
 
 def validate_name(raw: str) -> PluginNames:
@@ -693,7 +843,7 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
     caps.append("events.observe")
   if opts.with_skill:
     caps.append("skills")
-  if opts.with_ui:
+  if opts.with_ui or opts.with_page:
     caps.append("widgets")
 
   tool_desc = f"Return a greeting from the {n.name} plugin."
@@ -718,6 +868,22 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
         " widget stub styled with `--imp-*` tokens (compiles to"
         " `ui/dist/widget.js`).\n"
     )
+  if opts.with_page:
+    if opts.page_mode == "module":
+      optional_bullets.append(
+          f"-   `ui/index.ts`, `ui/{n.name}.css` & `ui/tsconfig.json` —"
+          f" declarative `[[ui.pages]]` (`mode = \"module\"`, `{n.snake}.page`)"
+          " Workbench page stub (compiles to `ui/dist/index.js`; requires"
+          " first-party Ring 1 trust).\n"
+      )
+    elif opts.page_mode == "frame":
+      optional_bullets.append(
+          "-   `ui/page.ts` & `ui/tsconfig.json` — sandboxed `[[ui.pages]]`"
+          f" (`mode = \"frame\"`, `{n.snake}.page`) `<imp-frame>` guest page"
+          " stub using `window.impFrame` (compiles to `ui/dist/page.js`).\n"
+      )
+    else:
+      raise ValidationError(f"unsupported page mode: {opts.page_mode!r}")
 
   skills_line = (
       f'skills = ["skills/{n.name}/SKILL.md"]\n' if opts.with_skill else ""
@@ -795,6 +961,13 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
       "CONFIG_SCHEMA_EXTRA_PROPS": "",
       "SETUP_SECTION": _render_setup_readme_section(opts),
       "WIDGET_BLOCK": "",
+      "PAGE_BLOCK": "",
+      "PAGE_ID": n.name,
+      "PAGE_SLASH_LINES": (
+          'slash = ""'
+          if n.name in SHELL_RESERVED_SLASH_TRIGGERS
+          else f'slash = "{n.name}"\nslash_arg_param = "q"'
+      ),
   }
   if opts.with_config_schema and opts.flavor != "inproc":
     if opts.requires_bins and not opts.require_any_binary:
@@ -818,6 +991,16 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
     base_values["WIDGET_BLOCK"] = _render_template(
         "shared/widget.toml.tmpl", base_values
     ).rstrip("\n")
+  if opts.with_page:
+    page_tmpl = (
+        "shared/page_module.toml.tmpl"
+        if opts.page_mode == "module"
+        else "shared/page_frame.toml.tmpl"
+    )
+    rendered_page = _render_template(page_tmpl, base_values).rstrip("\n")
+    if opts.with_ui:
+      rendered_page = "\n" + rendered_page
+    base_values["PAGE_BLOCK"] = rendered_page
 
   specs: list[tuple[str, str, bool]] = []
   if opts.flavor == "asset":
@@ -868,10 +1051,17 @@ def render_scaffold(opts: ScaffoldOptions) -> list[RenderedFile]:
   if opts.with_skill:
     specs.append((f"skills/{n.name}/SKILL.md", "shared/SKILL.md.tmpl", False))
   if opts.with_ui:
-    specs.extend([
-        ("ui/widget.ts", "shared/widget.ts.tmpl", False),
-        ("ui/tsconfig.json", "shared/tsconfig.json.tmpl", False),
-    ])
+    specs.append(("ui/widget.ts", "shared/widget.ts.tmpl", False))
+  if opts.with_page:
+    if opts.page_mode == "module":
+      specs.extend([
+          ("ui/index.ts", "shared/page_module.ts.tmpl", False),
+          (f"ui/{n.name}.css", "shared/page_module.css.tmpl", False),
+      ])
+    else:
+      specs.append(("ui/page.ts", "shared/page_frame.ts.tmpl", False))
+  if opts.with_ui or opts.with_page:
+    specs.append(("ui/tsconfig.json", "shared/tsconfig.json.tmpl", False))
 
   rendered: list[RenderedFile] = []
   for rel_path, tmpl, executable in sorted(specs, key=lambda item: item[0]):
@@ -1511,6 +1701,793 @@ def _validate_setup_and_schema(
           )
 
 
+def _has_control_char(value: str) -> bool:
+  return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _validate_single_line_text(raw: Any, max_chars: int, field: str) -> str:
+  if not isinstance(raw, str):
+    raise ValidationError(f"{field} must be a string")
+  if _has_control_char(raw):
+    raise ValidationError(
+        f"{field} must not contain control characters or newlines"
+    )
+  trimmed = raw.strip()
+  if not (1 <= len(trimmed) <= max_chars):
+    raise ValidationError(f"{field} must be 1..={max_chars} characters")
+  return trimmed
+
+
+def _validate_param_value(raw: Any, field: str) -> None:
+  if not isinstance(raw, str):
+    raise ValidationError(f"{field} must be a string")
+  if _has_control_char(raw):
+    raise ValidationError(f"{field} must not contain control characters")
+  if len(raw) > MAX_PAGE_PARAM_DEFAULT_CHARS:
+    raise ValidationError(
+        f"{field} exceeds maximum length of {MAX_PAGE_PARAM_DEFAULT_CHARS}"
+        " characters"
+    )
+
+
+def _validate_owned_widget_kind(plugin: str, raw: Any, field: str) -> str:
+  """Validates a `<plugin_prefix>.<kind>` widget identifier owned by plugin."""
+  if not isinstance(raw, str):
+    raise ValidationError(f"{field} must be a string")
+  match = PAGE_WIDGET_RE.fullmatch(raw)
+  if not match:
+    raise ValidationError(
+        f"{field} {raw!r} must match"
+        " ^[a-z][a-z0-9_-]{0,62}\\.[a-z][a-z0-9_-]{0,62}$"
+    )
+  normalized = plugin.replace("-", "_")
+  if match.group(1) not in (plugin, normalized):
+    raise ValidationError(
+        f"{field} {raw!r} must use owning plugin prefix '{plugin}.' or"
+        f" '{normalized}.'"
+    )
+  return raw
+
+
+def _validate_frame_entry_path(raw: Any, field: str) -> str:
+  """Validates a confined relative `ui/dist/<rel>.{js,mjs}` frame entry path."""
+  if not isinstance(raw, str) or any(c in raw for c in ("\\", ":", "?", "#")):
+    raise ValidationError(
+        f"{field} {raw!r} must be a clean relative ui/dist/<rel>.{{js,mjs}}"
+        " path"
+    )
+  if not raw.startswith("ui/dist/"):
+    raise ValidationError(f"{field} {raw!r} must reside under ui/dist/")
+  tail = raw[len("ui/dist/") :]
+  if not tail or tail.endswith("/"):
+    raise ValidationError(f"{field} {raw!r} must name a .js or .mjs module")
+  if not (tail.endswith(".js") or tail.endswith(".mjs")):
+    raise ValidationError(f"{field} {raw!r} must end with .js or .mjs")
+  for seg in tail.split("/"):
+    if not seg or seg.startswith(".") or not FRAME_PATH_SEG_RE.fullmatch(seg):
+      raise ValidationError(
+          f"{field} {raw!r} contains an invalid path segment"
+      )
+  fname = tail.rsplit("/", 1)[-1]
+  stem = fname[:-4] if fname.endswith(".mjs") else fname[:-3]
+  if not stem:
+    raise ValidationError(
+        f"{field} {raw!r} must have a non-empty module filename"
+    )
+  return raw
+
+
+def _ui_dist_ts_source(entry: str) -> str:
+  tail = PurePosixPath(entry[len("ui/dist/") :])
+  src_ext = COMPILED_WIDGET_EXT_TO_SRC[tail.suffix]
+  return (PurePosixPath("ui") / tail.with_suffix(src_ext)).as_posix()
+
+
+def _validate_page_css(rel_path: str, text: str) -> None:
+  if "@layer widgets" not in text:
+    raise ValidationError(f"{rel_path}: page CSS must declare `@layer widgets`")
+  if "--imp-" not in text:
+    raise ValidationError(
+        f"{rel_path}: page CSS must use `--imp-*` design tokens"
+    )
+  clean = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+  if "!important" in clean:
+    raise ValidationError(f"{rel_path}: forbidden `!important`")
+  if HEX_COLOR_RE.search(clean):
+    raise ValidationError(f"{rel_path}: forbidden raw `#hex` color")
+
+
+def _validate_page_slash(
+    plugin: str, subject: str, raw: Any, default_slash: str | None
+) -> str | None:
+  """Validates an optional page or alias `/<slash>` trigger against reserves."""
+  if raw is None:
+    candidate = default_slash
+    if candidate is None:
+      return None
+  elif isinstance(raw, str) and not raw:
+    return None
+  elif isinstance(raw, str) and PAGE_ID_RE.fullmatch(raw):
+    candidate = raw
+  else:
+    raise ValidationError(
+        f"{subject} slash {raw!r} must be empty or match"
+        " ^[a-z][a-z0-9_-]{0,31}$"
+    )
+  if candidate in SHELL_RESERVED_SLASH_TRIGGERS and not (
+      plugin == "workbench" and candidate == "settings"
+  ):
+    raise ValidationError(
+        f"{subject} slash {candidate!r} is reserved by the Workbench shell"
+    )
+  return candidate
+
+
+def _validate_page_split(pid: str, raw: Any) -> None:
+  """Validates a `[ui.pages.split]` sub-table for a split-layout page."""
+  if not isinstance(raw, dict):
+    raise ValidationError(f"page {pid!r} [ui.pages.split] must be a table")
+  unknown = set(raw) - VALID_PAGE_SPLIT_KEYS
+  if unknown:
+    raise ValidationError(
+        f"page {pid!r} split has unknown keys: {sorted(unknown)}"
+    )
+  ratios = raw.get("ratios", [0.60, 0.40])
+  if not isinstance(ratios, list) or len(ratios) != 2:
+    raise ValidationError(f"page {pid!r} split.ratios must have 2 numbers")
+  for idx, val in enumerate(ratios):
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(val)
+        or not (0.20 <= float(val) <= 0.80)
+    ):
+      raise ValidationError(
+          f"page {pid!r} split.ratios[{idx}] must be in 0.20..=0.80"
+      )
+  if abs((float(ratios[0]) + float(ratios[1])) - 1.0) > 0.001:
+    raise ValidationError(
+        f"page {pid!r} split.ratios must sum to 1.0 +/- 0.001"
+    )
+  mins = raw.get("min_sizes_px", [340, 300])
+  if not isinstance(mins, list) or len(mins) != 2:
+    raise ValidationError(
+        f"page {pid!r} split.min_sizes_px must have 2 integers"
+    )
+  for idx, sz in enumerate(mins):
+    if (
+        isinstance(sz, bool)
+        or not isinstance(sz, int)
+        or not (200 <= sz <= 960)
+    ):
+      raise ValidationError(
+          f"page {pid!r} split.min_sizes_px[{idx}] must be in 200..=960"
+      )
+  if "persist_key" in raw:
+    pk = raw["persist_key"]
+    if not isinstance(pk, str) or not PAGE_PERSIST_KEY_RE.fullmatch(pk):
+      raise ValidationError(
+          f"page {pid!r} split.persist_key {pk!r} is invalid"
+      )
+  if "allow_swap_float" in raw and not isinstance(
+      raw["allow_swap_float"], bool
+  ):
+    raise ValidationError(
+        f"page {pid!r} split.allow_swap_float must be a boolean"
+    )
+  drawer = raw.get("drawer_below_px", 1120)
+  stack = raw.get("stack_below_px", 768)
+  if (
+      isinstance(drawer, bool)
+      or not isinstance(drawer, int)
+      or isinstance(stack, bool)
+      or not isinstance(stack, int)
+      or stack <= 0
+      or stack >= drawer
+  ):
+    raise ValidationError(
+        f"page {pid!r} split.stack_below_px must be in 1..drawer_below_px"
+    )
+
+
+def _validate_page_search(pid: str, layout: str, raw: Any) -> None:
+  """Validates a `[ui.pages.search]` sub-table against the page layout."""
+  if not isinstance(raw, dict):
+    raise ValidationError(f"page {pid!r} [ui.pages.search] must be a table")
+  unknown = set(raw) - VALID_PAGE_SEARCH_KEYS
+  if unknown:
+    raise ValidationError(
+        f"page {pid!r} search has unknown keys: {sorted(unknown)}"
+    )
+  if "enabled" in raw and not isinstance(raw["enabled"], bool):
+    raise ValidationError(f"page {pid!r} search.enabled must be a boolean")
+  if "label" in raw:
+    _validate_single_line_text(
+        raw["label"], MAX_PAGE_TITLE_CHARS, f"page {pid!r} search.label"
+    )
+  if "placeholder" in raw:
+    _validate_single_line_text(
+        raw["placeholder"],
+        MAX_PAGE_SEARCH_PLACEHOLDER_CHARS,
+        f"page {pid!r} search.placeholder",
+    )
+  if "icon" in raw and (
+      not isinstance(raw["icon"], str)
+      or not PAGE_ICON_RE.fullmatch(raw["icon"])
+  ):
+    raise ValidationError(f"page {pid!r} search.icon {raw['icon']!r} invalid")
+  detail_keys = ("detail_label", "detail_placeholder", "detail_action_id")
+  if layout == "pane" and any(k in raw for k in detail_keys):
+    raise ValidationError(
+        f'page {pid!r} search.detail_* fields require layout = "split"'
+    )
+  if "detail_label" in raw:
+    _validate_single_line_text(
+        raw["detail_label"],
+        MAX_PAGE_TITLE_CHARS,
+        f"page {pid!r} search.detail_label",
+    )
+  if "detail_placeholder" in raw:
+    _validate_single_line_text(
+        raw["detail_placeholder"],
+        MAX_PAGE_SEARCH_PLACEHOLDER_CHARS,
+        f"page {pid!r} search.detail_placeholder",
+    )
+  if "detail_action_id" in raw and (
+      not isinstance(raw["detail_action_id"], str)
+      or not PAGE_ID_RE.fullmatch(raw["detail_action_id"])
+  ):
+    raise ValidationError(
+        f"page {pid!r} search.detail_action_id is invalid"
+    )
+
+
+def _validate_page_offline(pid: str, raw: Any) -> None:
+  """Validates a `[ui.pages.offline]` boot-snapshot ranking sub-table."""
+  if not isinstance(raw, dict):
+    raise ValidationError(f"page {pid!r} [ui.pages.offline] must be a table")
+  unknown = set(raw) - VALID_PAGE_OFFLINE_KEYS
+  if unknown:
+    raise ValidationError(
+        f"page {pid!r} offline has unknown keys: {sorted(unknown)}"
+    )
+  nt = raw.get("node_tag_tiers", [])
+  if not isinstance(nt, list) or len(nt) > MAX_PAGE_NODE_TAG_TIERS:
+    raise ValidationError(
+        f"page {pid!r} offline.node_tag_tiers must have"
+        f" <= {MAX_PAGE_NODE_TAG_TIERS} tiers"
+    )
+  for ti, tier in enumerate(nt):
+    if not isinstance(tier, list) or not (
+        1 <= len(tier) <= MAX_PAGE_OFFLINE_TIER_ITEMS
+    ):
+      raise ValidationError(
+          f"page {pid!r} offline.node_tag_tiers[{ti}] must have"
+          f" 1..={MAX_PAGE_OFFLINE_TIER_ITEMS} tags"
+      )
+    for tag in tier:
+      _validate_single_line_text(
+          tag,
+          MAX_PAGE_OFFLINE_TAG_CHARS,
+          f"page {pid!r} offline.node_tag_tiers[{ti}]",
+      )
+  rt = raw.get("row_table_tiers", [])
+  if not isinstance(rt, list) or len(rt) > MAX_PAGE_ROW_TABLE_TIERS:
+    raise ValidationError(
+        f"page {pid!r} offline.row_table_tiers must have"
+        f" <= {MAX_PAGE_ROW_TABLE_TIERS} tiers"
+    )
+  for ti, tier in enumerate(rt):
+    if not isinstance(tier, list) or not (
+        1 <= len(tier) <= MAX_PAGE_OFFLINE_TIER_ITEMS
+    ):
+      raise ValidationError(
+          f"page {pid!r} offline.row_table_tiers[{ti}] must have"
+          f" 1..={MAX_PAGE_OFFLINE_TIER_ITEMS} tables"
+      )
+    for tbl in tier:
+      if not isinstance(tbl, str) or not PAGE_TABLE_IDENT_RE.fullmatch(tbl):
+        raise ValidationError(
+            f"page {pid!r} offline.row_table_tiers[{ti}] table {tbl!r} invalid"
+        )
+  row_pct = raw.get("row_budget_pct", 25)
+  edge_pct = raw.get("edge_budget_pct", 15)
+  if (
+      isinstance(row_pct, bool)
+      or not isinstance(row_pct, int)
+      or not (0 <= row_pct <= 90)
+  ):
+    raise ValidationError(
+        f"page {pid!r} offline.row_budget_pct must be in 0..=90"
+    )
+  if (
+      isinstance(edge_pct, bool)
+      or not isinstance(edge_pct, int)
+      or not (0 <= edge_pct <= 50)
+  ):
+    raise ValidationError(
+        f"page {pid!r} offline.edge_budget_pct must be in 0..=50"
+    )
+  if row_pct + edge_pct > 95:
+    raise ValidationError(
+        f"page {pid!r} offline row_budget_pct + edge_budget_pct must be <= 95"
+    )
+
+
+def _validate_ui_section(
+    data: Mapping[str, Any],
+    plugin: str,
+    allow: Sequence[str],
+    by_path: Mapping[str, RenderedFile],
+) -> None:
+  """Validates `[ui]`, `[[ui.blocks]]`, `[[ui.layouts]]`, and `[[ui.pages]]`."""
+  if "ui" not in data:
+    return
+  ui = data["ui"]
+  if not isinstance(ui, dict):
+    raise ValidationError("[ui] must be a TOML table")
+  for legacy in sorted(LEGACY_UI_KEYS):
+    if legacy in ui:
+      raise ValidationError(
+          f"legacy [ui].{legacy} is forbidden; migrate to [ui].styles,"
+          " [[ui.blocks]], and [[ui.pages]]"
+      )
+
+  if "styles" in ui:
+    styles = ui["styles"]
+    if not isinstance(styles, list):
+      raise ValidationError("[ui].styles must be a list of relative CSS paths")
+    for srel in styles:
+      if (
+          not isinstance(srel, str)
+          or not _is_confined_rel(srel)
+          or not srel.endswith(".css")
+          or srel not in by_path
+      ):
+        raise ValidationError(
+            f"missing or unconfined [ui].styles entry: {srel!r}"
+        )
+      _validate_page_css(srel, by_path[srel].content.decode("utf-8"))
+
+  if "omnibox" in ui:
+    omni = ui["omnibox"]
+    if not isinstance(omni, dict) or (
+        "enabled" in omni and not isinstance(omni["enabled"], bool)
+    ):
+      raise ValidationError("[ui.omnibox].enabled must be a boolean")
+
+  expected_block_prefix = plugin.lower().replace("-", "_")
+  own_blocks: set[str] = set()
+  if "blocks" in ui:
+    blocks = ui["blocks"]
+    if not isinstance(blocks, list):
+      raise ValidationError("[[ui.blocks]] must be an array of tables")
+    for idx, blk in enumerate(blocks):
+      if not isinstance(blk, dict):
+        raise ValidationError(f"[[ui.blocks]][{idx}] must be a table")
+      kind = blk.get("kind")
+      match = BLOCK_KIND_RE.fullmatch(kind) if isinstance(kind, str) else None
+      if (
+          not match
+          or match.group(1) in PROTO_SEGMENTS
+          or match.group(2) in PROTO_SEGMENTS
+      ):
+        raise ValidationError(f"invalid [[ui.blocks]][{idx}].kind: {kind!r}")
+      if match.group(1) != expected_block_prefix:
+        raise ValidationError(
+            f"[[ui.blocks]][{idx}].kind {kind!r} must use owned prefix"
+            f" '{expected_block_prefix}.'"
+        )
+      if kind in own_blocks:
+        raise ValidationError(f"duplicate [[ui.blocks]] kind {kind!r}")
+      own_blocks.add(kind)
+      _validate_single_line_text(
+          blk.get("title"), 80, f"[[ui.blocks]][{idx}].title"
+      )
+      for rep in blk.get("representations", []):
+        if not isinstance(rep, dict):
+          raise ValidationError("[[ui.blocks.representations]] must be a table")
+        if rep.get("paradigm") == "imp.frame@1":
+          if rep.get("offline") != "online_only":
+            raise ValidationError(
+                'imp.frame@1 representation must set offline = "online_only"'
+            )
+          if not isinstance(rep.get("entry"), str) or not _is_confined_rel(
+              rep["entry"]
+          ):
+            raise ValidationError(
+                "imp.frame@1 representation requires a confined relative entry"
+            )
+
+  for lay in ui.get("layouts", []):
+    if not isinstance(lay, dict):
+      raise ValidationError("each [[ui.layouts]] entry must be a table")
+    if "requires_plugin" in lay and lay["requires_plugin"] != plugin:
+      raise ValidationError(
+          "[[ui.layouts]] must not declare cross-plugin requires_plugin"
+          f" {lay['requires_plugin']!r}"
+      )
+
+  if "pages" not in ui:
+    return
+  pages = ui["pages"]
+  if not isinstance(pages, list):
+    raise ValidationError("[[ui.pages]] must be an array of tables")
+  if pages and "widgets" not in allow:
+    raise ValidationError(
+        "[[ui.pages]] requires 'widgets' in [capabilities].allow"
+    )
+  if len(pages) > MAX_PAGES_PER_PLUGIN:
+    raise ValidationError(
+        f"plugin {plugin!r} declares {len(pages)} [[ui.pages]] entries"
+        f" (max {MAX_PAGES_PER_PLUGIN})"
+    )
+
+  seen_ids: set[str] = set()
+  page_slashes: list[tuple[str, str]] = []
+  alias_records: list[tuple[str, str, str | None]] = []
+  for idx, pg in enumerate(pages):
+    if not isinstance(pg, dict):
+      raise ValidationError(f"[[ui.pages]][{idx}] must be a table")
+    if "requires_plugin" in pg:
+      raise ValidationError(
+          f"[[ui.pages]][{idx}] must not declare requires_plugin"
+      )
+    unknown = set(pg) - VALID_PAGE_KEYS
+    if unknown:
+      raise ValidationError(
+          f"[[ui.pages]][{idx}] unknown keys: {sorted(unknown)}"
+      )
+    pid = pg.get("id")
+    if not isinstance(pid, str) or not PAGE_ID_RE.fullmatch(pid):
+      raise ValidationError(
+          f"[[ui.pages]][{idx}] id {pid!r} must match ^[a-z][a-z0-9_-]{{0,31}}$"
+      )
+    if pid in SHELL_RESERVED_PAGE_IDS and not (
+        plugin == "workbench" and pid == "settings"
+    ):
+      raise ValidationError(
+          f"[[ui.pages]][{idx}] id {pid!r} is reserved by the Workbench shell"
+      )
+    if plugin == "workbench" and pid != "settings":
+      raise ValidationError("workbench may only declare page id 'settings'")
+    if pid in seen_ids:
+      raise ValidationError(f"duplicate [[ui.pages]] id {pid!r}")
+    seen_ids.add(pid)
+
+    _validate_single_line_text(
+        pg.get("title"), MAX_PAGE_TITLE_CHARS, f"page {pid!r} title"
+    )
+    if "description" in pg:
+      _validate_single_line_text(
+          pg["description"],
+          MAX_PAGE_DESCRIPTION_CHARS,
+          f"page {pid!r} description",
+      )
+    icon = pg.get("icon")
+    if not isinstance(icon, str) or not PAGE_ICON_RE.fullmatch(icon):
+      raise ValidationError(
+          f"page {pid!r} icon {icon!r} must match ^[a-z][a-z0-9-]{{0,31}}$"
+      )
+    if "aria_label" in pg:
+      _validate_single_line_text(
+          pg["aria_label"],
+          MAX_PAGE_ARIA_LABEL_CHARS,
+          f"page {pid!r} aria_label",
+      )
+    nav = pg.get("nav", "primary")
+    if nav not in VALID_PAGE_NAVS:
+      raise ValidationError(f"page {pid!r} invalid nav {nav!r}")
+    nav_order = pg.get("nav_order", 50)
+    if (
+        isinstance(nav_order, bool)
+        or not isinstance(nav_order, int)
+        or not (0 <= nav_order <= MAX_PAGE_NAV_ORDER)
+    ):
+      raise ValidationError(
+          f"page {pid!r} nav_order must be in 0..={MAX_PAGE_NAV_ORDER}"
+      )
+    prio = pg.get("default_priority", 500 if nav == "primary" else 900)
+    if (
+        isinstance(prio, bool)
+        or not isinstance(prio, int)
+        or not (0 <= prio <= SETTINGS_FALLBACK_PRIORITY)
+    ):
+      raise ValidationError(
+          f"page {pid!r} default_priority must be in"
+          f" 0..={SETTINGS_FALLBACK_PRIORITY}"
+      )
+    if prio == SETTINGS_FALLBACK_PRIORITY and not (
+        plugin == "workbench" and pid == "settings"
+    ):
+      raise ValidationError(
+          f"page {pid!r} default_priority = {SETTINGS_FALLBACK_PRIORITY} is"
+          " reserved for workbench settings"
+      )
+    for bf in ("keep_inactive_filters", "omnibox", "focus"):
+      if bf in pg and not isinstance(pg[bf], bool):
+        raise ValidationError(f"page {pid!r} {bf} must be a boolean")
+
+    mode = pg.get("mode", "module")
+    layout = pg.get("layout", "pane")
+    if mode not in PAGE_MODES:
+      raise ValidationError(f"page {pid!r} invalid mode {mode!r}")
+    if layout not in VALID_PAGE_LAYOUTS:
+      raise ValidationError(f"page {pid!r} invalid layout {layout!r}")
+
+    if "nav_widget" in pg:
+      if mode != "module":
+        raise ValidationError(
+            f'page {pid!r} nav_widget requires mode = "module"'
+        )
+      nw = _validate_owned_widget_kind(
+          plugin, pg["nav_widget"], f"page {pid!r} nav_widget"
+      )
+      if nw not in own_blocks:
+        raise ValidationError(
+            f"page {pid!r} nav_widget {nw!r} must be declared in [[ui.blocks]]"
+        )
+
+    if mode == "module":
+      if "frame_entry" in pg or "detail_frame_entry" in pg:
+        raise ValidationError(
+            f"page {pid!r} frame_entry/detail_frame_entry require"
+            ' mode = "frame"'
+        )
+      if ui.get("entry") != "ui/dist/index.js":
+        raise ValidationError(
+            f'page {pid!r} mode = "module" requires'
+            ' [ui].entry = "ui/dist/index.js"'
+        )
+      if "ui/index.ts" not in by_path:
+        raise ValidationError(
+            f"page {pid!r} missing TypeScript source ui/index.ts"
+        )
+      mod_txt = by_path["ui/index.ts"].content.decode("utf-8")
+      _validate_widget_ts("ui/index.ts", mod_txt)
+      if "export function registerWidgets" not in mod_txt:
+        raise ValidationError(
+            "ui/index.ts: module page must export `registerWidgets(registry)`"
+        )
+      if CROSS_PLUGIN_IMPORT_RE.search(mod_txt):
+        raise ValidationError(
+            "ui/index.ts: cross-plugin UI imports are forbidden"
+        )
+      w = _validate_owned_widget_kind(
+          plugin, pg.get("widget"), f"page {pid!r} widget"
+      )
+      if w not in own_blocks:
+        raise ValidationError(
+            f"page {pid!r} widget {w!r} must be declared in [[ui.blocks]]"
+        )
+      if layout == "split":
+        dw = _validate_owned_widget_kind(
+            plugin, pg.get("detail_widget"), f"page {pid!r} detail_widget"
+        )
+        if dw not in own_blocks:
+          raise ValidationError(
+              f"page {pid!r} detail_widget {dw!r} must be declared in"
+              " [[ui.blocks]]"
+          )
+      elif "detail_widget" in pg:
+        raise ValidationError(
+            f'page {pid!r} detail_widget requires layout = "split"'
+        )
+    else:
+      if "widget" in pg or "detail_widget" in pg:
+        raise ValidationError(
+            f'page {pid!r} widget/detail_widget require mode = "module"'
+        )
+      frame_entries = [
+          _validate_frame_entry_path(
+              pg.get("frame_entry"), f"page {pid!r} frame_entry"
+          )
+      ]
+      if layout == "split":
+        frame_entries.append(
+            _validate_frame_entry_path(
+                pg.get("detail_frame_entry"),
+                f"page {pid!r} detail_frame_entry",
+            )
+        )
+      elif "detail_frame_entry" in pg:
+        raise ValidationError(
+            f'page {pid!r} detail_frame_entry requires layout = "split"'
+        )
+      for fe in frame_entries:
+        ts_src = _ui_dist_ts_source(fe)
+        if ts_src not in by_path:
+          raise ValidationError(
+              f"page {pid!r} missing TypeScript source {ts_src} for {fe!r}"
+          )
+        ftxt = by_path[ts_src].content.decode("utf-8")
+        _validate_widget_ts(ts_src, ftxt)
+        if "impFrame" not in ftxt:
+          raise ValidationError(
+              f"{ts_src}: frame page must integrate with `window.impFrame`"
+          )
+        if CROSS_PLUGIN_IMPORT_RE.search(ftxt):
+          raise ValidationError(
+              f"{ts_src}: cross-plugin UI imports are forbidden"
+          )
+
+    params = pg.get("params", [])
+    if not isinstance(params, list) or len(params) > MAX_PARAMS_PER_PAGE:
+      raise ValidationError(
+          f"page {pid!r} params must be a list of <= {MAX_PARAMS_PER_PAGE} keys"
+      )
+    param_set: set[str] = set()
+    for pk in params:
+      if (
+          not isinstance(pk, str)
+          or not PAGE_PARAM_RE.fullmatch(pk)
+          or pk in RESERVED_PAGE_PARAM_KEYS
+      ):
+        raise ValidationError(
+            f"page {pid!r} param {pk!r} is invalid or reserved"
+        )
+      if pk in param_set:
+        raise ValidationError(f"page {pid!r} params duplicates {pk!r}")
+      param_set.add(pk)
+
+    if layout == "pane":
+      for dk in ("detail_param", "detail_title", "split"):
+        if dk in pg:
+          raise ValidationError(
+              f'page {pid!r} {dk} is only valid when layout = "split"'
+          )
+    else:
+      dp = pg.get("detail_param")
+      if not isinstance(dp, str) or dp not in param_set:
+        raise ValidationError(
+            f'page {pid!r} layout = "split" requires detail_param in params'
+        )
+      if "detail_title" in pg:
+        _validate_single_line_text(
+            pg["detail_title"],
+            MAX_PAGE_TITLE_CHARS,
+            f"page {pid!r} detail_title",
+        )
+      if "split" in pg:
+        _validate_page_split(pid, pg["split"])
+
+    if "param_defaults" in pg:
+      pd = pg["param_defaults"]
+      if not isinstance(pd, dict):
+        raise ValidationError(f"page {pid!r} param_defaults must be a table")
+      for k, v in pd.items():
+        if k not in param_set:
+          raise ValidationError(
+              f"page {pid!r} param_defaults {k!r} must be listed in params"
+          )
+        _validate_param_value(v, f"page {pid!r} param_defaults.{k}")
+    if "scope_param" in pg and pg["scope_param"] not in param_set:
+      raise ValidationError(
+          f"page {pid!r} scope_param must be listed in params"
+      )
+    for lf in ("filter_params", "unwind_params"):
+      if lf in pg:
+        lv = pg[lf]
+        if not isinstance(lv, list):
+          raise ValidationError(f"page {pid!r} {lf} must be a list")
+        seen_sub: set[str] = set()
+        for k in lv:
+          if not isinstance(k, str) or k not in param_set:
+            raise ValidationError(
+                f"page {pid!r} {lf} {k!r} must be listed in params"
+            )
+          if k in seen_sub:
+            raise ValidationError(f"page {pid!r} {lf} duplicates {k!r}")
+          seen_sub.add(k)
+
+    slash = _validate_page_slash(
+        plugin, f"page {pid!r}", pg.get("slash"), pid
+    )
+    if "slash_arg_param" in pg:
+      sap = pg["slash_arg_param"]
+      if not isinstance(sap, str) or sap not in param_set:
+        raise ValidationError(
+            f"page {pid!r} slash_arg_param {sap!r} must be listed in params"
+        )
+      if slash is None:
+        raise ValidationError(
+            f"page {pid!r} slash_arg_param requires a non-empty slash trigger"
+        )
+    if slash is not None:
+      page_slashes.append((pid, slash))
+
+    aliases = pg.get("aliases", [])
+    if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES_PER_PAGE:
+      raise ValidationError(
+          f"page {pid!r} aliases must be a list of"
+          f" <= {MAX_ALIASES_PER_PAGE} tables"
+      )
+    for al in aliases:
+      if not isinstance(al, dict):
+        raise ValidationError(f"page {pid!r} alias must be a table")
+      aunk = set(al) - VALID_PAGE_ALIAS_KEYS
+      if aunk:
+        raise ValidationError(
+            f"page {pid!r} alias unknown keys: {sorted(aunk)}"
+        )
+      aid = al.get("id")
+      if not isinstance(aid, str) or not PAGE_ID_RE.fullmatch(aid):
+        raise ValidationError(f"page {pid!r} invalid alias id {aid!r}")
+      if aid in SHELL_RESERVED_PAGE_IDS and not (
+          plugin == "workbench" and aid == "settings"
+      ):
+        raise ValidationError(
+            f"page {pid!r} alias id {aid!r} is reserved by the Workbench shell"
+        )
+      ap = al.get("params", {})
+      if not isinstance(ap, dict):
+        raise ValidationError(
+            f"page {pid!r} alias {aid!r} params must be a table"
+        )
+      for k, v in ap.items():
+        if k not in param_set:
+          raise ValidationError(
+              f"page {pid!r} alias {aid!r} param {k!r} must be listed in params"
+          )
+        _validate_param_value(v, f"page {pid!r} alias {aid!r} params.{k}")
+      if "title" in al:
+        _validate_single_line_text(
+            al["title"],
+            MAX_PAGE_TITLE_CHARS,
+            f"page {pid!r} alias {aid!r} title",
+        )
+      if "description" in al:
+        _validate_single_line_text(
+            al["description"],
+            MAX_PAGE_DESCRIPTION_CHARS,
+            f"page {pid!r} alias {aid!r} description",
+        )
+      if "icon" in al and (
+          not isinstance(al["icon"], str)
+          or not PAGE_ICON_RE.fullmatch(al["icon"])
+      ):
+        raise ValidationError(f"page {pid!r} alias {aid!r} icon is invalid")
+      if "omnibox" in al and not isinstance(al["omnibox"], bool):
+        raise ValidationError(
+            f"page {pid!r} alias {aid!r} omnibox must be a boolean"
+        )
+      asl = _validate_page_slash(
+          plugin, f"page {pid!r} alias {aid!r}", al.get("slash"), None
+      )
+      if "slash_arg_param" in al:
+        asap = al["slash_arg_param"]
+        if not isinstance(asap, str) or asap not in param_set or asl is None:
+          raise ValidationError(
+              f"page {pid!r} alias {aid!r} slash_arg_param requires a"
+              " non-empty slash trigger and membership in params"
+          )
+      alias_records.append((pid, aid, asl))
+
+    if "search" in pg:
+      _validate_page_search(pid, layout, pg["search"])
+    if "offline" in pg:
+      _validate_page_offline(pid, pg["offline"])
+
+  for pid, aid, _ in alias_records:
+    if aid in seen_ids:
+      raise ValidationError(
+          f"page {pid!r} alias id {aid!r} collides with another page or alias"
+      )
+    seen_ids.add(aid)
+  seen_slashes: set[str] = set()
+  for pid, sl in page_slashes:
+    if sl in seen_slashes:
+      raise ValidationError(f"page {pid!r} duplicate slash {sl!r}")
+    seen_slashes.add(sl)
+  for pid, aid, asl in alias_records:
+    if asl is not None:
+      if asl in seen_slashes:
+        raise ValidationError(
+            f"page {pid!r} alias {aid!r} duplicate slash {asl!r}"
+        )
+      seen_slashes.add(asl)
+
+
 def validate_offline(
     opts: ScaffoldOptions, files: Sequence[RenderedFile]
 ) -> None:
@@ -1719,6 +2696,8 @@ def validate_offline(
           "`<dir>/dist/<name>.js` (or `.mjs`) with matching `.ts`/`.mts` source"
       )
     _validate_widget_ts(ts_src, by_path[ts_src].content.decode("utf-8"))
+
+  _validate_ui_section(data, opts.names.name, allow, by_path)
 
   if "ui/tsconfig.json" in by_path:
     try:
@@ -2063,10 +3042,13 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
       else f"./{d}/verifiers/verify.sh"
   )
   steps: list[str] = []
-  ui_build_steps = [
-      f"tsc -p {d}/ui/tsconfig.json --noEmit false --outDir {d}/ui/dist",
-      f"imp ui check {d} --strict",
-  ]
+  ui_build_steps: list[str] = []
+  if opts.with_ui or opts.with_page:
+    ui_build_steps.append(
+        f"tsc -p {d}/ui/tsconfig.json --noEmit false --outDir {d}/ui/dist"
+    )
+  if opts.with_ui:
+    ui_build_steps.append(f"imp ui check {d} --strict")
   has_setup = bool(
       opts.requires_bins or opts.secrets or opts.with_auth_probe
   )
@@ -2078,18 +3060,38 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
     ])
   if opts.flavor == "asset":
     steps.append(verify_cmd)
-    if opts.with_ui:
-      steps.extend(ui_build_steps)
+    steps.extend(ui_build_steps)
     steps.append(f"imp plugin add {d}")
+    if opts.with_page:
+      if opts.page_mode == "frame":
+        steps.append(
+            f'Grant `allow = ["widgets"]` under `[plugins.{n.name}]` in'
+            " config.toml to publish the sandboxed page."
+        )
+      else:
+        steps.append(
+            '`mode = "module"` requires first-party Ring 1 trust; external'
+            " Ring 2 plugin_roots strip it (use `--page-mode frame`)."
+        )
     steps.extend(setup_steps)
   elif opts.flavor == "oop":
     steps.extend([
         verify_cmd,
         f'imp plugin test {d} {n.tool_name} \'{{"name":"world"}}\'',
     ])
-    if opts.with_ui:
-      steps.extend(ui_build_steps)
+    steps.extend(ui_build_steps)
     steps.append(f"imp plugin add {d}")
+    if opts.with_page:
+      if opts.page_mode == "frame":
+        steps.append(
+            f'Grant `allow = ["widgets"]` under `[plugins.{n.name}]` in'
+            " config.toml to publish the sandboxed page."
+        )
+      else:
+        steps.append(
+            '`mode = "module"` requires first-party Ring 1 trust; external'
+            " Ring 2 plugin_roots strip it (use `--page-mode frame`)."
+        )
     steps.extend(setup_steps)
   else:
     steps.extend([
@@ -2100,15 +3102,14 @@ def _next_steps(opts: ScaffoldOptions) -> list[str]:
         verify_cmd,
     ])
     steps.extend(setup_steps)
+    if opts.with_ui or opts.with_page:
+      steps.append(
+          f"Register `plugins/{n.name}/ui` in"
+          " plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+          " and run ./ui/scripts/build_frontend.sh."
+      )
     if opts.with_ui:
-      steps.extend([
-          (
-              f"Register `plugins/{n.name}/ui` in"
-              " plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
-              " and run ./ui/scripts/build_frontend.sh."
-          ),
-          f"imp ui check {d} --strict",
-      ])
+      steps.append(f"imp ui check {d} --strict")
   return steps
 
 
@@ -2156,6 +3157,23 @@ def build_parser() -> argparse.ArgumentParser:
       "--with-ui",
       action="store_true",
       help="Include a strict TypeScript widget stub and manifest [[widgets]].",
+  )
+  parser.add_argument(
+      "--with-page",
+      action="store_true",
+      help=(
+          "Include a declarative [[ui.pages]] + [[ui.blocks]] Workbench page"
+          " and strict TypeScript entrypoint (zero workbench/ui edits)."
+      ),
+  )
+  parser.add_argument(
+      "--page-mode",
+      choices=PAGE_MODES,
+      default=None,
+      help=(
+          "Page mount mode for --with-page (default: frame for asset/oop Ring 2"
+          " plugins, module for inproc Ring 1 plugins)."
+      ),
   )
   parser.add_argument(
       "--with-skill",
@@ -2306,6 +3324,29 @@ def parse_options(argv: Sequence[str] | None = None) -> ScaffoldOptions:
         " (asset bundles have no RPC process for `probe_rpc`)"
     )
 
+  with_page = bool(args.with_page)
+  if with_page:
+    page_mode: str | None = args.page_mode or (
+        "module" if args.flavor == "inproc" else "frame"
+    )
+    if not PAGE_ID_RE.fullmatch(names.name):
+      raise ValidationError(
+          f"--with-page requires plugin name <= {MAX_PAGE_ID_LEN} chars"
+          f" matching ^[a-z][a-z0-9_-]{{0,31}}$ (got {names.name!r})"
+      )
+    if names.name in PROTO_SEGMENTS or names.snake in PROTO_SEGMENTS:
+      raise ValidationError(
+          f"--with-page forbids prototype-pollution identifier {names.name!r}"
+      )
+    if names.name in SHELL_RESERVED_PAGE_IDS or names.name == "workbench":
+      raise ValidationError(
+          f"--with-page forbids shell-reserved page id {names.name!r}"
+      )
+  else:
+    if args.page_mode is not None:
+      raise ValidationError("--page-mode is only valid with --with-page")
+    page_mode = None
+
   default_desc = f"{names.title} plugin for Impromptu."
   description = validate_description(
       args.description if args.description is not None else default_desc
@@ -2329,6 +3370,8 @@ def parse_options(argv: Sequence[str] | None = None) -> ScaffoldOptions:
       secrets=secrets,
       with_auth_probe=with_auth_probe,
       with_config_schema=bool(args.with_config_schema),
+      with_page=with_page,
+      page_mode=page_mode,
   )
 
 
@@ -2371,6 +3414,7 @@ def run(opts: ScaffoldOptions) -> dict[str, Any]:
       "bin_name": opts.names.bin_name,
       "flavor": opts.flavor,
       "lang": opts.lang,
+      "page_mode": opts.page_mode,
       "out_dir": str(opts.out_dir),
       "target_state": state,
       "conflicts": conflicts,

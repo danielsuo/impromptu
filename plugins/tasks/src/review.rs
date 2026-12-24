@@ -10,8 +10,8 @@ use crate::schema::{
 use crate::types::{
     clean_multiline, status_of_node, TaskStatus, TaskView, EDGE_KIND_ABOUT, EDGE_KIND_APPROVES,
     EDGE_KIND_ASSIGNED_TO, EDGE_KIND_CLAIMS, EDGE_KIND_REPLIES_TO, EDGE_KIND_REQUESTS_CHANGES,
-    EDGE_KIND_WORKING_ON, EVENT_TASK_APPROVED, EVENT_TASK_UPDATED, TAG_PREFIX_CHANNEL,
-    TAG_PREFIX_STATUS, TAG_REVIEW,
+    EDGE_KIND_WORKING_ON, EVENT_TASK_APPROVED, EVENT_TASK_REVIEWED, EVENT_TASK_UPDATED,
+    TAG_PREFIX_CHANNEL, TAG_PREFIX_STATUS, TAG_REVIEW,
 };
 use impromptu_store::backend::{next_node_id, normalize_tag};
 use impromptu_store::{
@@ -20,8 +20,8 @@ use impromptu_store::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
 
 /// Canonical single-pass review quorum default (`1/1`) when `required_approvals` is omitted.
 pub const DEFAULT_REQUIRED_APPROVALS: u32 = 1;
@@ -39,17 +39,6 @@ const DEFECT_ROLLUP_MAX_SAMPLE_IDS: usize = 32;
 const DEFECT_ROLLUP_SNAPSHOT_CHUNK: usize = 64;
 const TAG_MESSAGE: &str = "message";
 const EVENT_MESSAGE: &str = "message";
-const EDGE_KIND_AWAITS: &str = "awaits";
-pub(crate) const TAG_PREFIX_WAITING: &str = "waiting:";
-const WAITING_ROLE_REVIEWER: &str = "waiting:role:reviewer";
-const EVENT_WAIT_OPENED: &str = "wait.opened";
-const EVENT_WAIT_RESOLVED: &str = "wait.resolved";
-const WAIT_REASON_CLOSED: &str = "closed";
-const WAIT_REASON_REVIEWED: &str = "reviewed";
-const WAIT_REASON_CHANGES_REQUESTED: &str = "changes_requested";
-const ATTENTION_CLEAR_ON_NO_HUMAN: &[&str] =
-    &["attention:decision", "attention:review", "attention:triage"];
-const ATTENTION_STALLED_TAG: &str = "attention:stalled";
 const CHANNEL_POLICY_FUNC: &str = "channel_policy";
 
 /// Closed taxonomy of recurring review-rejection defect classes for shift-left automation.
@@ -338,300 +327,6 @@ fn task_channel_name(task: &Node) -> Option<String> {
     })
 }
 
-fn current_task_assignee(store: &Store, task: &Node) -> Result<Option<String>, String> {
-    if let Some(edge) = store
-        .edge_list_kind(Some(&task.id), None, Some(EDGE_KIND_ASSIGNED_TO))?
-        .into_iter()
-        .next()
-    {
-        let s = edge.dst.trim();
-        if !s.is_empty() && !is_reserved_store_principal(s) {
-            return Ok(Some(s.to_string()));
-        }
-    }
-    if let Some(raw) = task
-        .body
-        .get("owner")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_reserved_store_principal(s))
-    {
-        if let Ok(h) = resolve_task_actor_handle(store, raw) {
-            return Ok(Some(h.as_str()));
-        }
-    }
-    Ok(None)
-}
-
-fn node_fallback_requester(task: &Node) -> Option<String> {
-    for key in ["requester", "requested_by", "principal", "agent", "created_by", "author"] {
-        if let Some(raw) = task.body.get(key).and_then(Value::as_str) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !is_reserved_store_principal(trimmed) {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    let owner = task.owner.trim();
-    (!owner.is_empty() && !is_reserved_store_principal(owner)).then(|| owner.to_string())
-}
-
-fn collect_waiting_tags(tags: &[String]) -> BTreeSet<String> {
-    tags.iter()
-        .filter_map(|t| {
-            let clean = t.trim().to_ascii_lowercase();
-            (clean.starts_with(TAG_PREFIX_WAITING) && clean.len() > TAG_PREFIX_WAITING.len())
-                .then_some(clean)
-        })
-        .collect()
-}
-
-fn wait_tag_for_actor(store: &Store, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_reserved_store_principal(trimmed) {
-        return None;
-    }
-    let h = resolve_task_actor_handle(store, trimmed).ok()?;
-    match h {
-        Handle::Human(_) | Handle::Agent(_) | Handle::Role(_) => {
-            normalize_tag(&format!("{TAG_PREFIX_WAITING}{}", h.as_str())).ok()
-        }
-        Handle::Node(_) => None,
-    }
-}
-
-fn wait_tag_actor_handle(tag: &str) -> Option<Handle> {
-    let target = tag.strip_prefix(TAG_PREFIX_WAITING)?;
-    match Handle::parse(target).ok()? {
-        h @ (Handle::Human(_) | Handle::Agent(_) | Handle::Role(_)) => Some(h),
-        Handle::Node(_) => None,
-    }
-}
-
-fn is_human_wait_tag(tag: &str) -> bool {
-    tag.starts_with("waiting:human:") || tag == "waiting:role:human"
-}
-
-#[derive(Debug, Clone)]
-struct ReviewWaitDelta {
-    removed: Vec<String>,
-    added: Vec<String>,
-    remaining: Vec<String>,
-}
-
-impl ReviewWaitDelta {
-    fn compute(
-        store: &Store,
-        task: &Node,
-        prev_status: TaskStatus,
-        actor: &str,
-        verdict: ReviewVerdict,
-        clear_reviewer_role: bool,
-        cur_owner: Option<&str>,
-    ) -> Self {
-        let cur = collect_waiting_tags(&task.tags);
-        let mut desired = cur.clone();
-        if prev_status.is_terminal() {
-            desired.clear();
-        } else {
-            if let Some(rev_tag) = wait_tag_for_actor(store, actor) {
-                desired.remove(&rev_tag);
-            }
-            if clear_reviewer_role {
-                desired.remove(WAITING_ROLE_REVIEWER);
-            }
-            if verdict == ReviewVerdict::Changes {
-                let owner_raw = cur_owner.unwrap_or(task.owner.as_str());
-                if let Some(owner_tag) = wait_tag_for_actor(store, owner_raw) {
-                    let owner_target = owner_tag.strip_prefix(TAG_PREFIX_WAITING).unwrap_or("");
-                    if !owner_target.eq_ignore_ascii_case(actor) {
-                        desired.insert(owner_tag);
-                    }
-                }
-            }
-        }
-        Self {
-            removed: cur.difference(&desired).cloned().collect(),
-            added: desired.difference(&cur).cloned().collect(),
-            remaining: desired.into_iter().collect(),
-        }
-    }
-
-    fn clears_last_human_wait(&self) -> bool {
-        !self.remaining.iter().any(|t| is_human_wait_tag(t))
-            && self.removed.iter().any(|t| is_human_wait_tag(t))
-    }
-
-    fn apply_to_put_node(
-        &self,
-        tags: &mut Vec<String>,
-        node_id: &str,
-        node_owner: &str,
-        actor: &str,
-    ) -> Option<CommitOp> {
-        tags.retain(|t| !t.trim().to_ascii_lowercase().starts_with(TAG_PREFIX_WAITING));
-        if self.clears_last_human_wait() {
-            tags.retain(|t| {
-                let low = t.trim().to_ascii_lowercase();
-                if ATTENTION_CLEAR_ON_NO_HUMAN.contains(&low.as_str()) {
-                    return false;
-                }
-                if self.remaining.is_empty() && low == ATTENTION_STALLED_TAG {
-                    return false;
-                }
-                true
-            });
-        }
-        if self.added.is_empty() || node_owner == actor {
-            tags.extend(self.remaining.iter().cloned());
-            return None;
-        }
-        for t in &self.remaining {
-            if !self.added.contains(t) {
-                tags.push(t.clone());
-            }
-        }
-        Some(CommitOp::AddTags {
-            id: node_id.to_string(),
-            tags: self.added.clone(),
-            actor: actor.to_string(),
-        })
-    }
-
-    fn tag_ops(&self, task: &Node, actor: &str) -> Vec<CommitOp> {
-        let mut ops = Vec::new();
-        if !self.removed.is_empty() {
-            let mut to_remove = self.removed.clone();
-            if self.clears_last_human_wait() {
-                for tag in ATTENTION_CLEAR_ON_NO_HUMAN {
-                    if task.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                        to_remove.push((*tag).to_string());
-                    }
-                }
-                if self.remaining.is_empty()
-                    && task
-                        .tags
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(ATTENTION_STALLED_TAG))
-                {
-                    to_remove.push(ATTENTION_STALLED_TAG.to_string());
-                }
-            }
-            ops.push(CommitOp::RemoveTags {
-                id: task.id.clone(),
-                tags: to_remove,
-                actor: actor.to_string(),
-            });
-        }
-        if !self.added.is_empty() {
-            ops.push(CommitOp::AddTags {
-                id: task.id.clone(),
-                tags: self.added.clone(),
-                actor: actor.to_string(),
-            });
-        }
-        ops
-    }
-
-    fn edge_and_event_ops(
-        &self,
-        store: &Store,
-        task: &Node,
-        prev_status: TaskStatus,
-        actor: &str,
-        fallback_requester: Option<&str>,
-    ) -> Vec<CommitOp> {
-        if self.removed.is_empty() && self.added.is_empty() {
-            return Vec::new();
-        }
-        let mut tag_sources: BTreeMap<String, String> = BTreeMap::new();
-        if !self.removed.is_empty() {
-            if let Ok(entries) = impromptu_store::node_tag_entries(store, Some(&task.id), None, None)
-            {
-                for e in entries {
-                    if e.tag.starts_with(TAG_PREFIX_WAITING) && !e.source.trim().is_empty() {
-                        tag_sources.insert(e.tag, e.source);
-                    }
-                }
-            }
-        }
-        let resolve_reason = if prev_status.is_terminal() {
-            WAIT_REASON_CLOSED
-        } else {
-            WAIT_REASON_REVIEWED
-        };
-        let mut ops = Vec::new();
-        for tag in &self.removed {
-            if let Some(dst) = wait_tag_actor_handle(tag) {
-                ops.push(CommitOp::DeleteEdge {
-                    actor: actor.to_string(),
-                    src: task.id.clone(),
-                    dst,
-                    kind: Some(EDGE_KIND_AWAITS.to_string()),
-                });
-            }
-        }
-        for tag in &self.added {
-            if let Some(dst) = wait_tag_actor_handle(tag) {
-                ops.push(CommitOp::PutEdge {
-                    actor: actor.to_string(),
-                    src: task.id.clone(),
-                    dst,
-                    kind: Some(EDGE_KIND_AWAITS.to_string()),
-                });
-            }
-        }
-        for tag in &self.removed {
-            let target = tag.strip_prefix(TAG_PREFIX_WAITING).unwrap_or(tag.as_str());
-            let kind = target.split_once(':').map_or("unknown", |(k, _)| k);
-            let mut payload = Map::new();
-            payload.insert("node_id".into(), json!(task.id));
-            payload.insert("tag".into(), json!(tag));
-            payload.insert("wait_target".into(), json!(target));
-            payload.insert("target_kind".into(), json!(kind));
-            payload.insert("resolved_by".into(), json!(actor));
-            payload.insert("reason".into(), json!(resolve_reason));
-            if let Some(req) = tag_sources
-                .get(tag)
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty() && !is_reserved_store_principal(s))
-                .or_else(|| {
-                    fallback_requester
-                        .filter(|s| !s.trim().is_empty() && !is_reserved_store_principal(s))
-                })
-            {
-                payload.insert("requester".into(), json!(req));
-            }
-            payload.insert("wake_via_lifecycle".into(), json!(true));
-            ops.push(CommitOp::EmitEvent {
-                kind: EVENT_WAIT_RESOLVED.to_string(),
-                target: task.id.clone(),
-                actor: actor.to_string(),
-                payload: Value::Object(payload),
-            });
-        }
-        for tag in &self.added {
-            let target = tag.strip_prefix(TAG_PREFIX_WAITING).unwrap_or(tag.as_str());
-            let kind = target.split_once(':').map_or("unknown", |(k, _)| k);
-            let mut payload = Map::new();
-            payload.insert("node_id".into(), json!(task.id));
-            payload.insert("tag".into(), json!(tag));
-            payload.insert("wait_target".into(), json!(target));
-            payload.insert("target_kind".into(), json!(kind));
-            payload.insert("requester".into(), json!(actor));
-            payload.insert("reason".into(), json!(WAIT_REASON_CHANGES_REQUESTED));
-            payload.insert("wake_via_lifecycle".into(), json!(true));
-            ops.push(CommitOp::EmitEvent {
-                kind: EVENT_WAIT_OPENED.to_string(),
-                target: task.id.clone(),
-                actor: actor.to_string(),
-                payload: Value::Object(payload),
-            });
-        }
-        ops
-    }
-}
-
 fn append_review_audit_post_ops(
     ops: &mut Vec<CommitOp>,
     actor: &str,
@@ -719,19 +414,55 @@ fn should_defer_task_flip_to_hook(err: &CommitError, task_id: &str) -> bool {
     is_channel_policy_task_update_veto(err, task_id) || is_review_gate_quorum_veto(err, task_id)
 }
 
+struct ReviewEventSpec<'a> {
+    review_id: &'a str,
+    prev_status: TaskStatus,
+    next_status: TaskStatus,
+    actor: &'a str,
+    verdict: ReviewVerdict,
+    approvals: u32,
+    outstanding_changes: u32,
+    required_approvals: u32,
+    quorum_met: bool,
+    comment: Option<&'a str>,
+}
+
+fn build_task_reviewed_op(task: &Node, spec: &ReviewEventSpec<'_>) -> CommitOp {
+    CommitOp::EmitEvent {
+        kind: EVENT_TASK_REVIEWED.into(),
+        target: task.id.clone(),
+        actor: spec.actor.to_string(),
+        payload: json!({
+            "task_id": task.id,
+            "node_id": task.id,
+            "review_id": spec.review_id,
+            "reviewer": spec.actor,
+            "verdict": spec.verdict.as_str(),
+            "prev_status": spec.prev_status.as_str(),
+            "status": spec.next_status.as_str(),
+            "approvals": spec.approvals,
+            "outstanding_changes": spec.outstanding_changes,
+            "required_approvals": spec.required_approvals,
+            "quorum_met": spec.quorum_met,
+            "comment": spec.comment,
+        }),
+    }
+}
+
 struct StatusFlipSpec<'a> {
+    review_id: &'a str,
     prev_status: TaskStatus,
     next_status: TaskStatus,
     actor: &'a str,
     now_ms: i64,
     verdict: ReviewVerdict,
     approvals: u32,
+    outstanding_changes: u32,
     required_approvals: u32,
     needed_approvals: u32,
+    quorum_met: bool,
     approvers: &'a BTreeSet<String>,
     comment: Option<&'a str>,
-    wait_delta: &'a ReviewWaitDelta,
-    wait_edge_events: &'a [CommitOp],
 }
 
 fn build_status_flip(
@@ -747,9 +478,6 @@ fn build_status_flip(
         .cloned()
         .collect();
     next_tags.push(spec.next_status.tag().to_string());
-    let trailing_wait_add =
-        spec.wait_delta
-            .apply_to_put_node(&mut next_tags, &task.id, &task.owner, spec.actor);
     next_tags = normalize_tags(&next_tags)?;
     let mut next_body = if task.body.is_object() {
         task.body.clone()
@@ -772,12 +500,6 @@ fn build_status_flip(
         owner: task_owner,
         body: next_body,
     });
-    let mut version_delta = 1u64;
-    if let Some(add_op) = trailing_wait_add {
-        ops.push(add_op);
-        version_delta += 1;
-    }
-    ops.extend_from_slice(spec.wait_edge_events);
     ops.push(CommitOp::EmitEvent {
         kind: EVENT_TASK_UPDATED.into(),
         target: task.id.clone(),
@@ -806,15 +528,31 @@ fn build_status_flip(
             }),
         });
     }
-    Ok((ops, version_delta))
+    ops.push(build_task_reviewed_op(
+        task,
+        &ReviewEventSpec {
+            review_id: spec.review_id,
+            prev_status: spec.prev_status,
+            next_status: spec.next_status,
+            actor: spec.actor,
+            verdict: spec.verdict,
+            approvals: spec.approvals,
+            outstanding_changes: spec.outstanding_changes,
+            required_approvals: spec.required_approvals,
+            quorum_met: spec.quorum_met,
+            comment: spec.comment,
+        },
+    ));
+    Ok((ops, 1))
 }
 
 /// Records a structured review verdict on `req.task_id`, writing a typed [`ReviewGraphNode`],
 /// typed [`AboutEdge`] (`review -> node:<task>`), and exclusive [`ApprovesEdge`] /
-/// [`RequestsChangesEdge`] (`<reviewer> -> node:<task>`), reconciling `waiting:*` tags and typed
-/// `awaits` edges, appending a `[task] <id> review: ...` audit reply when `task.thread_id` is live,
-/// and advancing `in_review -> approved` (emitting `task.approved`) once quorum is reached with
-/// zero outstanding changes or bouncing `in_review`/`approved -> in_progress` on `changes`.
+/// [`RequestsChangesEdge`] (`<reviewer> -> node:<task>`), emitting [`EVENT_TASK_REVIEWED`] so peer
+/// plugins observe review completion without cross-plugin tag coupling, appending a
+/// `[task] <id> review: ...` audit reply when `task.thread_id` is live, and advancing
+/// `in_review -> approved` (emitting `task.approved`) once quorum is reached with zero outstanding
+/// changes or bouncing `in_review`/`approved -> in_progress` on `changes`.
 pub fn review_task_in_store(
     store: &Store,
     caller: &Caller,
@@ -1031,69 +769,26 @@ pub fn review_task_in_store(
         });
     }
 
-    let cur_owner = current_task_assignee(store, &task)?;
-    let fallback_requester = cur_owner
-        .clone()
-        .or_else(|| node_fallback_requester(&task));
-    let clear_role =
-        req.verdict == ReviewVerdict::Changes || predicted_approvals >= needed_approvals;
-    let wait_delta = ReviewWaitDelta::compute(
-        store,
-        &task,
-        prev_status,
-        &actor,
-        req.verdict,
-        clear_role,
-        cur_owner.as_deref(),
-    );
-    let wait_edge_events = wait_delta.edge_and_event_ops(
-        store,
-        &task,
-        prev_status,
-        &actor,
-        fallback_requester.as_deref(),
-    );
-    let wait_tag_ops = wait_delta.tag_ops(&task, &actor);
-    let mut edge_with_wait_ops = base_ops.clone();
-    let edge_wait_version_delta = wait_tag_ops.len() as u64;
-    edge_with_wait_ops.extend(wait_tag_ops);
-    edge_with_wait_ops.extend(wait_edge_events.iter().cloned());
-
-    let commit_edge_fallback = |defer_err: &CommitError| -> Result<impromptu_store::CommitResult, String> {
-        let fallback_ops = if is_review_gate_quorum_veto(defer_err, &task.id) {
-            // ReviewGate enforces a stricter quorum (e.g. default_required_approvals > 1): clear
-            // this reviewer's direct `waiting:<actor>` tag but preserve `waiting:role:reviewer`
-            // until the remaining reviewer(s) approve.
-            let partial_wait = ReviewWaitDelta::compute(
-                store,
-                &task,
+    let build_edge_ops = |quorum_met: bool| {
+        let mut ops = base_ops.clone();
+        ops.push(build_task_reviewed_op(
+            &task,
+            &ReviewEventSpec {
+                review_id: &review_id,
                 prev_status,
-                &actor,
-                req.verdict,
-                false,
-                cur_owner.as_deref(),
-            );
-            let mut ops = base_ops.clone();
-            ops.extend(partial_wait.tag_ops(&task, &actor));
-            ops.extend(partial_wait.edge_and_event_ops(
-                store,
-                &task,
-                prev_status,
-                &actor,
-                fallback_requester.as_deref(),
-            ));
-            ops
-        } else {
-            edge_with_wait_ops.clone()
-        };
-        match store.commit_as(&commit_caller, &preconditions, &fallback_ops) {
-            Ok(res) => Ok(res),
-            Err(err) if is_channel_policy_task_update_veto(&err, &task.id) => store
-                .commit_as(&commit_caller, &preconditions, &base_ops)
-                .map_err(format_commit_err),
-            Err(err) => Err(format_commit_err(err)),
-        }
+                next_status: prev_status,
+                actor: &actor,
+                verdict: req.verdict,
+                approvals: predicted_approvals,
+                outstanding_changes: predicted_changes,
+                required_approvals,
+                quorum_met,
+                comment: comment.as_deref(),
+            },
+        ));
+        ops
     };
+    let edge_reviewed_ops = build_edge_ops(predicted_quorum);
 
     let (res, shift_left) = if let Some(dc) = defect_class {
         let (primary_ops, primary_delta, fallback) = if next_status != prev_status {
@@ -1101,27 +796,24 @@ pub fn review_task_in_store(
                 &base_ops,
                 &task,
                 &StatusFlipSpec {
+                    review_id: &review_id,
                     prev_status,
                     next_status,
                     actor: &actor,
                     now_ms,
                     verdict: req.verdict,
                     approvals: predicted_approvals,
+                    outstanding_changes: predicted_changes,
                     required_approvals,
                     needed_approvals,
+                    quorum_met: predicted_quorum,
                     approvers: &approvers,
                     comment: comment.as_deref(),
-                    wait_delta: &wait_delta,
-                    wait_edge_events: &wait_edge_events,
                 },
             )?;
-            (
-                flip_ops,
-                flip_delta,
-                Some((edge_with_wait_ops.as_slice(), edge_wait_version_delta, base_ops.as_slice())),
-            )
+            (flip_ops, flip_delta, Some(edge_reviewed_ops.as_slice()))
         } else {
-            (edge_with_wait_ops.clone(), edge_wait_version_delta, Some((base_ops.as_slice(), 0, base_ops.as_slice())))
+            (edge_reviewed_ops.clone(), 0, None)
         };
         commit_review_with_defect(
             store,
@@ -1143,36 +835,42 @@ pub fn review_task_in_store(
             &base_ops,
             &task,
             &StatusFlipSpec {
+                review_id: &review_id,
                 prev_status,
                 next_status,
                 actor: &actor,
                 now_ms,
                 verdict: req.verdict,
                 approvals: predicted_approvals,
+                outstanding_changes: predicted_changes,
                 required_approvals,
                 needed_approvals,
+                quorum_met: predicted_quorum,
                 approvers: &approvers,
                 comment: comment.as_deref(),
-                wait_delta: &wait_delta,
-                wait_edge_events: &wait_edge_events,
             },
         )?;
         let committed = match store.commit_as(&commit_caller, &preconditions, &flip_ops) {
             Ok(committed) => committed,
             Err(err) if should_defer_task_flip_to_hook(&err, &task.id) => {
-                commit_edge_fallback(&err)?
+                // When an external policy enforces a stricter approval quorum, record the verdict
+                // edge with `quorum_met = false` so group reviewer state stays open until quorum.
+                let fallback_ops = if is_review_gate_quorum_veto(&err, &task.id) {
+                    build_edge_ops(false)
+                } else {
+                    edge_reviewed_ops
+                };
+                store
+                    .commit_as(&commit_caller, &preconditions, &fallback_ops)
+                    .map_err(format_commit_err)?
             }
             Err(err) => return Err(format_commit_err(err)),
         };
         (committed, None)
     } else {
-        let committed = match store.commit_as(&commit_caller, &preconditions, &edge_with_wait_ops) {
-            Ok(committed) => committed,
-            Err(err) if is_channel_policy_task_update_veto(&err, &task.id) => store
-                .commit_as(&commit_caller, &preconditions, &base_ops)
-                .map_err(format_commit_err)?,
-            Err(err) => return Err(format_commit_err(err)),
-        };
+        let committed = store
+            .commit_as(&commit_caller, &preconditions, &edge_reviewed_ops)
+            .map_err(format_commit_err)?;
         (committed, None)
     };
 
@@ -1387,9 +1085,9 @@ fn resolve_task_revision(task: &Node, prior: &[DefectRec]) -> String {
         return same_ver.task_revision.clone();
     }
     let cur_status = status_of_node(task);
+    let cur_updated_at_ms = task.body.get("updated_at_ms").and_then(Value::as_i64);
     if cur_status == TaskStatus::InProgress && task.body.get("in_progress_at_ms").is_none() {
-        let max_flip_delta = if task.body.get("status").is_some() { 1 } else { 2 };
-        let cur_updated_at_ms = task.body.get("updated_at_ms").and_then(Value::as_i64);
+        let max_flip_delta = if task.body.get("status").is_some() { 3 } else { 4 };
         let cur_pending_cl = task_pending_cl_str(task);
         if let Some(flipped) = prior.iter().rev().find(|r| {
             r.task_id == task.id
@@ -1506,8 +1204,6 @@ pub fn review_defect_rollup(
     Ok(out)
 }
 
-type DefectFallbackOps<'a> = (&'a [CommitOp], u64, &'a [CommitOp]);
-
 struct DefectCommitCtx<'a> {
     task: &'a Node,
     prev_status: TaskStatus,
@@ -1517,7 +1213,7 @@ struct DefectCommitCtx<'a> {
     task_version_delta: u64,
     base_pre: &'a [Precondition],
     base_ops: &'a [CommitOp],
-    fallback: Option<DefectFallbackOps<'a>>,
+    fallback: Option<&'a [CommitOp]>,
 }
 
 fn commit_review_with_defect(
@@ -1562,6 +1258,11 @@ fn commit_review_with_defect(
         let mut records = load_window_defect_records(store, dc, window_start, eval_now)?;
         let task_rev = resolve_task_revision(task, &records);
         let post_ver = task.version.saturating_add(task_version_delta);
+        let eff_updated_at_ms = if task_version_delta > 0 {
+            Some(now_ms)
+        } else {
+            task_updated_at_ms
+        };
         let cur_rec = DefectRec {
             review_id: review_id.to_string(),
             task_id: task.id.clone(),
@@ -1570,7 +1271,7 @@ fn commit_review_with_defect(
             task_version: Some(task.version),
             task_post_version: Some(post_ver),
             task_status: Some(prev_status.as_str().to_string()),
-            task_updated_at_ms,
+            task_updated_at_ms: eff_updated_at_ms,
             pending_cl: pending_cl.clone(),
             created_ms: eval_now,
         };
@@ -1594,6 +1295,7 @@ fn commit_review_with_defect(
             body["task_version"] = json!(task.version);
             if post_ver != task.version {
                 body["task_post_version"] = json!(post_ver);
+                body["task_updated_at_ms"] = json!(now_ms);
             }
             body["created_ms"] = json!(eval_now);
         }
@@ -1655,12 +1357,8 @@ fn commit_review_with_defect(
             Err(ref err)
                 if fallback.is_some() && is_channel_policy_task_update_veto(err, &task.id) =>
             {
-                let (next_ops, next_delta, bare_ops) = fallback.take().expect("checked Some");
-                base_ops = next_ops;
-                task_version_delta = next_delta;
-                if !std::ptr::eq(next_ops, bare_ops) {
-                    fallback = Some((bare_ops, 0, bare_ops));
-                }
+                base_ops = fallback.take().expect("checked Some");
+                task_version_delta = 0;
             }
             Err(err) => return Err(format_commit_err(err)),
         }

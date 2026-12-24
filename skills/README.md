@@ -11,7 +11,7 @@ manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
 -   `hacking-impromptu/`: Live workspace introspection (`imp inspect`), Command
     Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,
-    `/widget_frame`, and external `plugin.toml` authoring guide.
+    `<imp-frame>` (`/api/frame`), and external `plugin.toml` authoring guide.
 -   `research/`: Primary-source background research skill.
 -   `review/`: Adversarial code and architecture review skill grounded in the 24
     engineering principles (`review/references/principles.md`).

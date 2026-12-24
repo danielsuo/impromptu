@@ -856,6 +856,19 @@ fn apply_single_op(
             "Stack layer configuration is write-protected",
         ));
     }
+    if let SettingsPatchOp::Set { .. } = op {
+        if let Ok(segs) = split_setting_path(raw_path) {
+            if let Some((pid, skey)) = catalog.matching_setup_secret(&segs) {
+                return Err(SettingDiagnostic::new(
+                    raw_path,
+                    SettingsErrorCode::SettingInvalid,
+                    format!(
+                        "secret '{skey}' for plugin '{pid}' must never be written to config.toml; use `imp secret set {skey} --plugin {pid}` or PUT /api/plugins/{pid}/secrets"
+                    ),
+                ));
+            }
+        }
+    }
     // Per-section `unset` (`{ op: "unset", path: "ui" }`) resets non-pinned, non-policy-locked
     // keys in that section while preserving child sections, host policy keys, and unknown user keys.
     if let SettingsPatchOp::Unset { .. } = op {

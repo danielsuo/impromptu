@@ -5,6 +5,12 @@
 use crate::api::{project_waiting_on_with_entries, require_ui_roster_admin, run_json_for_store};
 use crate::api_ops::{extract_client_op_id, run_reserved_op_sync, OpExecOk, ReservedOpCtx};
 use crate::auth::{is_http_untrusted, resolve_http_caller};
+#[cfg(test)]
+use crate::feed_cache::{feed_head_cache_stats, MAX_INLINE_FEED_BODY_BYTES};
+pub(crate) use crate::feed_cache::handle_get_node_body;
+use crate::feed_cache::{
+    serve_cached_feed_head, take_working_on_edges, truncate_inline_body, FeedHeadWatch,
+};
 use crate::multistore::{extract_and_strip_store_id, extract_store_id_param};
 use crate::server::{parse_req_json, ApiErr, AppState};
 use axum::body::Bytes;
@@ -28,31 +34,30 @@ use impromptu_swarm::{
     ChannelCreateReq, ChannelCrudError, ChannelUpdateReq, OriginMessageRef,
     RegisteredPluginChannel, RegisteredUserChannel, ReplySummaryEnrichOpts, ThreadActivity,
     ThreadActivityOpts, BRANCH_TAG, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FORKED_FROM,
-    EXCLUDED_CHAT_POST_TAGS, MAIN_CHANNEL, MAX_REPLY_SUMMARY_ENTRIES,
+    EDGE_KIND_WORKING_ON, EXCLUDED_CHAT_POST_TAGS, MAIN_CHANNEL, MAX_REPLY_SUMMARY_ENTRIES,
     MAX_REPLY_SUMMARY_PAGE_NODES, MESSAGE_TAG, NON_POST_NODE_TAGS, TAG_GOAL, TAG_PLUGIN_CHANNEL,
     TAG_TASK, TAG_USER_CHANNEL,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
-
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const DEFAULT_CHANNEL_LIMIT: usize = 75;
 const DEFAULT_THREAD_LIMIT: usize = 75;
 const MAX_FEED_LIMIT: usize = 100;
 const MAX_THREAD_DESCENDANTS: usize = 2000;
 const MAX_REPLY_SUMMARY_AUTHORS: usize = 3;
 const TYPED_REPLY_EDGE_KINDS: &[&str] = &["reply_to", "replies_to", "parent"];
-const ALL_REPLY_EDGE_KINDS: &[&str] = &["", "parent", "replies_to", "reply_to"];
+pub(crate) const ALL_REPLY_EDGE_KINDS: &[&str] = &["", "parent", "replies_to", "reply_to"];
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct FeedQueryParams {
-    store_id: Option<String>,
-    channel: Option<String>,
-    thread_root_id: Option<String>,
-    limit: Option<usize>,
-    before_ts: Option<i64>,
-    before_id: Option<String>,
+    pub(crate) store_id: Option<String>,
+    pub(crate) channel: Option<String>,
+    pub(crate) thread_root_id: Option<String>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) before_ts: Option<i64>,
+    pub(crate) before_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +65,11 @@ pub(crate) struct FeedQueryStats {
     pub(crate) node_tag_batches: usize,
     pub(crate) node_gets: usize,
     pub(crate) edge_lists: usize,
+    pub(crate) dep_edge_batches: usize,
     pub(crate) provenance_lookups: usize,
 }
 
-fn internal_err(e: String) -> ApiErr {
+pub(crate) fn internal_err(e: String) -> ApiErr {
     ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e)
 }
 
@@ -122,11 +128,13 @@ fn parse_channel_snapshot_results(
     store: &Store,
     plugin_res: Option<StoreReadResult>,
     user_res: Option<StoreReadResult>,
+    mut watch: Option<&mut FeedHeadWatch>,
 ) -> Result<(Vec<RegisteredPluginChannel>, Vec<RegisteredUserChannel>), ApiErr> {
     let plugin_nodes = match plugin_res {
         Some(StoreReadResult::Nodes(rows)) => rows,
         other => return Err(internal_err(format!("unexpected plugin_channel result: {other:?}"))),
     };
+    if let Some(ref mut w) = watch { w.record_channel_nodes(&plugin_nodes, 64); }
     let mut registered: Vec<RegisteredPluginChannel> =
         plugin_nodes.iter().filter_map(parse_plugin_channel_node).collect();
     registered.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
@@ -135,6 +143,7 @@ fn parse_channel_snapshot_results(
         Some(StoreReadResult::Nodes(rows)) => rows,
         other => return Err(internal_err(format!("unexpected user_channel result: {other:?}"))),
     };
+    if let Some(ref mut w) = watch { w.record_channel_nodes(&user_nodes, 500); }
     let user_channels = if user_nodes.len() < 500 {
         let mut out: Vec<RegisteredUserChannel> =
             user_nodes.iter().filter_map(parse_user_channel_node).collect();
@@ -237,7 +246,7 @@ fn is_reply_edge(edge: &Edge) -> bool {
     kind.is_empty()
 }
 
-fn is_excluded_from_feed(node: &Node) -> bool {
+pub(crate) fn is_excluded_from_feed(node: &Node) -> bool {
     node.deleted
         || is_non_post_node(node)
         || (!node.has_tag(MESSAGE_TAG) && is_excluded_chat_post_node(node))
@@ -247,7 +256,7 @@ fn is_thread_parent_node(node: &Node) -> bool {
     !node.deleted && (!is_excluded_from_feed(node) || node.has_tag("branch"))
 }
 
-fn normalize_requested_channel(raw: &str) -> String {
+pub(crate) fn normalize_requested_channel(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     lower
         .strip_prefix("channel:")
@@ -473,6 +482,7 @@ fn load_page_derived_goals(
     store: &Store,
     message_ids: &[String],
     stats: &mut FeedQueryStats,
+    mut watched: Option<&mut BTreeSet<String>>,
 ) -> Result<BTreeMap<String, Vec<Value>>, ApiErr> {
     stats.provenance_lookups += message_ids.len();
     let raw = derived_work_for_messages(store, message_ids)
@@ -480,6 +490,9 @@ fn load_page_derived_goals(
     let mut blocked_ids: Vec<String> = Vec::new();
     for items in raw.values() {
         for it in items {
+            if let Some(ref mut w) = watched {
+                w.insert(it.id.clone());
+            }
             if it.status == "blocked" && !blocked_ids.contains(&it.id) {
                 blocked_ids.push(it.id.clone());
             }
@@ -491,24 +504,22 @@ fn load_page_derived_goals(
         batch_load_nodes(store, &blocked_ids, &mut cache, stats)?;
         let mut deps_by_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut dep_ids: Vec<String> = Vec::new();
-        for id in &blocked_ids {
-            stats.edge_lists += 1;
-            let edges = store
-                .edge_list_kind(Some(id), None, Some(impromptu_tasks::EDGE_KIND_DEPENDS_ON))
-                .map_err(internal_err)?;
-            let mut list = Vec::new();
-            for e in edges {
-                if let Some(did) = impromptu_tasks::parse_node_handle(&e.dst) {
-                    let s = did.to_string();
-                    dep_ids.push(s.clone());
-                    list.push(s);
-                }
-            }
-            if !list.is_empty() {
-                deps_by_id.insert(id.clone(), list);
+        for chunk in blocked_ids.chunks(MAX_SNAPSHOT_READS) {
+            stats.dep_edge_batches += 1;
+            stats.edge_lists += chunk.len();
+            let kind = Some(impromptu_tasks::EDGE_KIND_DEPENDS_ON.into());
+            let reads = chunk.iter().map(|id| StoreRead::Edges { src: Some(id.clone()), dst: None, kind: kind.clone() }).collect();
+            let snap = store.read_snapshot(reads).map_err(internal_err)?;
+            for (id, res) in chunk.iter().zip(snap.results) {
+                let StoreReadResult::Edges(edges) = res else { return Err(internal_err("unexpected Edges result".into())); };
+                let list: Vec<String> = edges.iter().filter_map(|e| impromptu_tasks::parse_node_handle(&e.dst).map(str::to_string)).collect();
+                if !list.is_empty() { dep_ids.extend(list.iter().cloned()); deps_by_id.insert(id.clone(), list); }
             }
         }
         if !dep_ids.is_empty() {
+            if let Some(ref mut w) = watched {
+                w.extend(dep_ids.iter().cloned());
+            }
             batch_load_nodes(store, &dep_ids, &mut cache, stats)?;
         }
         let mut nodes_map = BTreeMap::new();
@@ -535,8 +546,8 @@ fn load_page_derived_goals(
             let blocker = blockers.get(&it.id);
             let mut v = serde_json::to_value(it)
                 .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if let (Some(obj), Some(b)) = (v.as_object_mut(), blocker) {
-                obj.insert("blocker".into(), json!(b));
+            if let Some(obj) = v.as_object_mut() {
+                crate::services::slim_derived_goal_json(obj, blocker.map(|b| (&b.summary[..], json!(b))));
             }
             vals.push(v);
         }
@@ -577,18 +588,24 @@ fn resolve_thread_origin_messages(
 }
 
 fn node_with_activity(
-    node: Node,
+    mut node: Node,
     created_at: Option<i64>,
     activity_by_thread: &BTreeMap<String, ThreadActivity>,
     tag_entries: &[NodeTagEntry],
 ) -> Result<Value, ApiErr> {
     let activity = activity_by_thread.get(&node.id).cloned();
     let waiting_on = project_waiting_on_with_entries(&node.id, &node.tags, tag_entries);
+    let (body, truncated_bytes) = truncate_inline_body(std::mem::take(&mut node.body))?;
+    node.body = body;
     let mut val =
         serde_json::to_value(node).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
         if let Some(ts) = created_at {
             obj.entry("created_at").or_insert_with(|| json!(ts));
+        }
+        if let Some(body_bytes) = truncated_bytes {
+            obj.insert("body_truncated".into(), Value::Bool(true));
+            obj.insert("body_bytes".into(), json!(body_bytes));
         }
         obj.insert("activity".into(), match activity {
             Some(act) => json!(act),
@@ -614,46 +631,63 @@ pub(crate) fn query_channel_feed_with_opts(
     channel: &str,
     stale_after_secs: u64,
 ) -> Result<(StatusCode, Value, FeedQueryStats), ApiErr> {
+    query_channel_feed_inner(store, q, channel, stale_after_secs, None)
+}
+
+pub(crate) fn query_channel_feed_inner(
+    store: &Store,
+    q: &FeedQueryParams,
+    channel: &str,
+    stale_after_secs: u64,
+    mut watch: Option<&mut FeedHeadWatch>,
+) -> Result<(StatusCode, Value, FeedQueryStats), ApiErr> {
     let init_cursor = parse_before_cursor(q)?;
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
 
     // Load channel registries and probe whether `message` / legacy `post` streams exist in 1 RPC.
-    let init_snap = store
-        .read_snapshot(vec![
-            StoreRead::Nodes {
-                owner: None,
-                tags: vec![TAG_PLUGIN_CHANNEL.into()],
-                any_tags: Vec::new(),
-                exclude_tags: Vec::new(),
-                limit: Some(64),
-            },
-            StoreRead::Nodes {
-                owner: None,
-                tags: vec![TAG_USER_CHANNEL.into()],
-                any_tags: Vec::new(),
-                exclude_tags: Vec::new(),
-                limit: Some(500),
-            },
-            StoreRead::NodeTagEntries {
-                id: None,
-                tag: Some(MESSAGE_TAG.into()),
-                before_ts: None,
-                before_id: None,
-                limit: Some(1),
-            },
-            StoreRead::NodeTagEntries {
-                id: None,
-                tag: Some("post".into()),
-                before_ts: None,
-                before_id: None,
-                limit: Some(1),
-            },
-        ])
-        .map_err(internal_err)?;
+    let mut init_reads = vec![
+        StoreRead::Nodes {
+            owner: None,
+            tags: vec![TAG_PLUGIN_CHANNEL.into()],
+            any_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            limit: Some(64),
+        },
+        StoreRead::Nodes {
+            owner: None,
+            tags: vec![TAG_USER_CHANNEL.into()],
+            any_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            limit: Some(500),
+        },
+        StoreRead::NodeTagEntries {
+            id: None,
+            tag: Some(MESSAGE_TAG.into()),
+            before_ts: None,
+            before_id: None,
+            limit: Some(1),
+        },
+        StoreRead::NodeTagEntries {
+            id: None,
+            tag: Some("post".into()),
+            before_ts: None,
+            before_id: None,
+            limit: Some(1),
+        },
+    ];
+    if watch.is_some() {
+        // Track existing `working_on` edges so stale->fresh transitions invalidate cached posts.
+        init_reads.push(StoreRead::Edges { src: None, dst: None, kind: Some(EDGE_KIND_WORKING_ON.into()) });
+    }
+    let init_snap = store.read_snapshot(init_reads).map_err(internal_err)?;
     let mut init_iter = init_snap.results.into_iter();
-    let (registered, user_channels) =
-        parse_channel_snapshot_results(store, init_iter.next(), init_iter.next())?;
+    let (registered, user_channels) = parse_channel_snapshot_results(
+        store,
+        init_iter.next(),
+        init_iter.next(),
+        watch.as_deref_mut(),
+    )?;
     let tag_head = |res: Option<StoreReadResult>| -> (bool, Option<i64>) {
         match res {
             Some(StoreReadResult::NodeTagEntries(r)) => {
@@ -664,6 +698,7 @@ pub(crate) fn query_channel_feed_with_opts(
     };
     let (has_msg, msg_head_ts) = tag_head(init_iter.next());
     let (has_post, post_head_ts) = tag_head(init_iter.next());
+    let working_on_edges = take_working_on_edges(watch.is_some(), &mut init_iter)?;
     let now_ms = store.now_ms();
     let mut head_ts = now_ms;
     for ts in [msg_head_ts, post_head_ts].into_iter().flatten() {
@@ -882,6 +917,10 @@ pub(crate) fn query_channel_feed_with_opts(
 
     let has_more = picked_desc.len() > limit;
     if has_more {
+        if let (Some(ref mut w), Some(sentinel)) = (watch.as_deref_mut(), picked_desc.get(limit)) {
+            // Watch the (limit + 1)-th root so deleting/moving it invalidates `has_more`.
+            w.watched_node_ids.insert(sentinel.node.id.clone());
+        }
         picked_desc.truncate(limit);
     }
     picked_desc.reverse();
@@ -927,6 +966,10 @@ pub(crate) fn query_channel_feed_with_opts(
             if let Some(last_ts) = sum.last_reply_at {
                 head_ts = head_ts.max(last_ts);
             }
+            if let Some(ref mut w) = watch {
+                let ids = sum.replies.as_deref().map(|r| r.iter().map(|e| e.id.as_str()));
+                w.record_reply_summary(sum.last_reply_id.as_deref(), ids, sum.replies_truncated, sum.count);
+            }
             let val = serde_json::to_value(sum).map_err(|e| internal_err(e.to_string()))?;
             reply_summaries.insert(id, val);
         }
@@ -943,9 +986,17 @@ pub(crate) fn query_channel_feed_with_opts(
             ThreadActivityOpts { stale_after_secs, ..Default::default() },
         )
         .map_err(internal_err)?;
-        let dg = load_page_derived_goals(store, &post_ids, &mut stats)?;
+        let dg = load_page_derived_goals(
+            store,
+            &post_ids,
+            &mut stats,
+            watch.as_deref_mut().map(|w| &mut w.watched_node_ids),
+        )?;
         (rx, act, dg)
     };
+    if let Some(w) = watch {
+        w.record_page(&effective_channel, &registered, &user_channels, &post_ids, ref_cache.keys(), (&activity_by_thread, &working_on_edges));
+    }
     let posts: Vec<Value> = picked_desc
         .into_iter()
         .map(|it| node_with_activity(it.node, Some(it.created_at), &activity_by_thread, &node_tags))
@@ -1026,7 +1077,7 @@ fn query_thread_feed(
         other => return Err(internal_err(format!("unexpected root Edges result: {other:?}"))),
     };
     let (registered, user_channels) =
-        parse_channel_snapshot_results(store, init_iter.next(), init_iter.next())?;
+        parse_channel_snapshot_results(store, init_iter.next(), init_iter.next(), None)?;
 
     let mut ref_cache: HashMap<String, Option<Node>> = HashMap::new();
     let root = resolve_thread_root_from(store, start, start_edges, &mut ref_cache, &mut stats)?;
@@ -1110,7 +1161,7 @@ fn query_thread_feed(
     id_vec.extend(page_items.iter().map(|(_, n)| n.id.clone()));
     let reactions = impromptu_swarm::reactions_for_messages(store, &id_vec, None)
         .map_err(internal_err)?;
-    let derived_goals = load_page_derived_goals(store, &id_vec, &mut stats)?;
+    let derived_goals = load_page_derived_goals(store, &id_vec, &mut stats, None)?;
     let thread_origins = resolve_thread_origin_messages(store, &root, &mut stats)?;
     let snapshot = collect_activity_snapshot(
         store,
@@ -1162,7 +1213,7 @@ fn query_thread_feed(
     ))
 }
 
-fn mark_feed_viewer_reactions(payload: &mut Value, viewer: &str) {
+pub(crate) fn mark_feed_viewer_reactions(payload: &mut Value, viewer: &str) {
     let Some(map) = payload.get_mut("reactions").and_then(Value::as_object_mut) else {
         return;
     };
@@ -1498,57 +1549,43 @@ pub(crate) async fn handle_delete_channel(
 }
 
 pub(crate) async fn handle_get_channels(
-    State(st): State<AppState>,
-    Query(q): Query<ChannelsQueryParams>,
+    State(st): State<AppState>, method: axum::http::Method, headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<ChannelsQueryParams>,
 ) -> impl IntoResponse {
-    let store_id = q.store_id.clone();
-    run_json_for_store(&st, store_id.as_deref(), move |cfg, target| {
-        if let Err(err) = crate::plugins::sync_plugin_channels_to_store(
-            &target.store,
-            cfg.config_path.as_deref(),
-            &cfg.plugin_roots,
-            &cfg.builtin_plugin_roots,
-        ) {
+    let (store_id, cache) = (q.store_id.clone(), std::sync::Arc::clone(&st.read_cache));
+    crate::server::run_conditional_json_for_store(&st, &method, &headers, auth.as_ref().map(|e| &e.0), store_id.as_deref(), move |cfg, target| {
+        if let Err(err) = cache.get_or_seed_plugin_registry(&target.store, &target.store_path, cfg.config_path.as_deref(), &cfg.plugin_roots, &cfg.builtin_plugin_roots, &cfg.embedded_plugin_assets) {
             eprintln!("[ui] sync_plugin_channels_to_store (/api/channels): {err}");
         }
         query_channels(&target.store)
-    })
-    .await
-    .into_response()
+    }).await.into_response()
 }
 
 pub(crate) async fn handle_get_feed(
-    State(st): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Query(q): Query<FeedQueryParams>,
+    State(st): State<AppState>, method: axum::http::Method, headers: axum::http::HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<FeedQueryParams>,
 ) -> impl IntoResponse {
     let store_id = q.store_id.clone();
-    let viewer = crate::auth::resolve_http_caller(&headers).ok().map(|c| {
-        crate::api_reactions::primary_reaction_actor(&st.cfg, &headers, &c, &c.principal)
-    });
-    let thread_root =
-        q.thread_root_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let channel = q
-        .channel
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| MAIN_CHANNEL.to_string());
-
-    run_json_for_store(&st, store_id.as_deref(), move |cfg, target| {
-        let (status, mut val) = if let Some(root_id) = thread_root.as_deref() {
-            query_thread_feed(&target.store, &q, root_id, cfg.stale_after_secs)?
-        } else {
-            query_channel_feed(&target.store, &q, &channel, cfg.stale_after_secs)?
+    let auth_ref = auth.as_ref().map(|e| &e.0);
+    let viewer = crate::auth::resolve_http_caller(&headers).ok().map(|c| crate::api_reactions::primary_reaction_actor(&st.cfg, &headers, &c, &c.principal));
+    let thread_root = q.thread_root_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let channel = q.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(MAIN_CHANNEL).to_string();
+    let cursor = match parse_before_cursor(&q) {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    if thread_root.is_none() && cursor.is_none() {
+        let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
+        return serve_cached_feed_head(&st, &method, &headers, auth_ref, store_id.as_deref(), &channel, (limit, viewer)).await;
+    }
+    crate::server::run_conditional_json_for_store_ignoring(&st, &method, &headers, auth_ref, store_id.as_deref(), &["head_ts"], move |cfg, target| {
+        let (status, mut val) = match thread_root.as_deref() {
+            Some(root_id) => query_thread_feed(&target.store, &q, root_id, cfg.stale_after_secs)?,
+            None => query_channel_feed(&target.store, &q, &channel, cfg.stale_after_secs)?,
         };
-        if let Some(ref v) = viewer {
-            mark_feed_viewer_reactions(&mut val, v);
-        }
+        if let Some(ref v) = viewer { mark_feed_viewer_reactions(&mut val, v); }
         Ok((status, val))
-    })
-    .await
-    .into_response()
+    }).await.into_response()
 }
 
 #[cfg(test)]

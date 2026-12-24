@@ -5,15 +5,17 @@ Build Impromptu UI surfaces by composing the **3-folder
 (`plugins/<name>/ui/`) or userland `~/.config/impromptu/ui/` without creating
 cross-plugin dependencies.
 
-> **1P `plugins/*/ui/` vs. 3P `/widget_frame` Embeds:** - **1P plugin UIs
+> **1P `plugins/*/ui/` vs. 3P `<imp-frame>` Embeds:** - **1P plugin UIs
 > (`plugins/<name>/ui/`)** are ES2022 modules served via
 > `/plugin-assets/<plugin>/<sha16>/ui/*` and composed onto
 > `plugins/workbench/ui/` (`registerWorkbenchPlugin`) using `@imp/theme`,
 > `@imp/core`, and `@imp/components`. - **3P / user sandboxed widgets
-> (`<imp-frame>`, `ui/src/frame.rs`)** are untrusted or agent-generated embeds
-> isolated inside `<iframe sandbox="allow-scripts">` with per-request CSP nonces
-> (`WIDGET_FRAME_CSP`), communicating strictly over a dedicated `MessageChannel`
-> transport (`ui/core/transports/frame.ts`, `ui/skills/ui-widgets/`).
+> (`<imp-frame>`, `POST /api/frame` -> single-use `GET /api/frame/{cap}`,
+> `ui/src/frame.rs`)** are untrusted or agent-generated embeds isolated inside
+> `<iframe sandbox="allow-scripts">` with `blob:`-free per-request CSP nonces
+> (`build_frame_csp`), cap-scoped CORS assets, and frozen `window.impFrame`,
+> communicating strictly over a dedicated `MessageChannel` transport
+> (`ui/core/transports/frame.ts`, `ui/skills/ui-widgets/`).
 
 > **Reuse Library Components & Primitives First:** Before writing custom markup
 > or plugin-local CSS, check `ui/components/README.md` and `ui/SPEC.md` and
@@ -28,12 +30,12 @@ cross-plugin dependencies.
 See [`ui-feature-map.md`](ui-feature-map.md) for the complete module-by-module
 inventory, [`../../../../../ui/SPEC.md`](../../../../../ui/SPEC.md) for the
 normative v2 architecture specification, and
-[`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md) for
-the canonical **Visual Style, Component Reference & Evaluation Rubric** ("Calm
-Operational Workbench" philosophy, 5-tier OKLCH surfaces, 3-role interactive
-grammar, typography/4px spacing/concentric radii, motion restraint, responsive
-breakpoints, and fixed-point UI audit contract). For harness crates (`core/`,
-`plugins/*`, `imp/`) and Rust/TS code standards, see
+[`../../../../../specs/visual-style.md`](../../../../../specs/visual-style.md)
+for the canonical **Visual Style, Component Reference & Evaluation Rubric**
+("Calm Operational Workbench" philosophy, 5-tier OKLCH surfaces, 3-role
+interactive grammar, typography/4px spacing/concentric radii, motion restraint,
+responsive breakpoints, and fixed-point UI audit contract). For harness crates
+(`core/`, `plugins/*`, `imp/`) and Rust/TS code standards, see
 [`../SKILL.md`](../SKILL.md) and
 [`../../../../../specs/code-style.md`](../../../../../specs/code-style.md).
 
@@ -41,16 +43,16 @@ breakpoints, and fixed-point UI audit contract). For harness crates (`core/`,
 
 ## 1. The 1-Screen UI Decision Tree ("I Want to Add/Change X -> Put It in Y")
 
-If you want to add or change...                                                                         | Canonical Home                                                                                                                               | Compose From                                                                   | NEVER Do This (Blocked / Anti-Pattern)
-------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------
-**Theme, color, spacing, radius, type, density, or motion tokens**                                      | `ui/theme/` (`tokens.css`, `scales.css`, `themes/*.css`, `theme.ts`)                                                                         | `--imp-*` tokens + `light`/`dark` themes                                       | Hardcode raw `#hex` outside token defs, add `!important`, or duplicate token namespaces
-**Reusable leaf control** (button, icon, tabs, list, table, board, filter bar, sparkline, confirm gate) | `ui/components/<name>.ts` + `<name>.css`                                                                                                     | `@imp/theme`, `@imp/core`                                                      | Read `window.__IMP_*` globals, call `fetch('/api/...')` directly from leaf components, or import `plugins/*`
-**Motion, springs, gestures, focus, keybindings, or Store sync**                                        | `ui/core/` (`motion.ts`, `gesture.ts`, `focus.ts`, `key.ts`, `state.ts`, `doors.ts`, `dispatch.ts`, `transports/`)                           | `@imp/theme`                                                                   | Hand-roll bespoke `touchstart` swipe physics, duplicate `@keyframes`, or ignore `prefers-reduced-motion`
-**Workbench shell, layouts, or chrome slots**                                                           | `plugins/workbench/ui/` (`shell.ts`, `topbar.ts`, `bottombar.ts`, `omnibox.ts`, `feedback.ts`, `settings.ts`, `layouts/default.layout.json`) | `@imp/theme`, `@imp/core`, `@imp/components`                                   | Import sibling `plugins/*/ui/` directly or hardcode domain views into `ui/`
-**1P Plugin UI surface** (isolated plugin UI slice)                                                     | `plugins/<plugin>/ui/` (`plugins/models/ui/`, `plugins/swarm/ui/`)                                                                           | `@imp/theme`, `@imp/core`, `@imp/components`                                   | Import another `plugins/<other>/ui/`, write `window.__IMP_*` globals, or use `: any`
-**Two-Way undoable vs One-Way gated action**                                                            | `ui/core/doors.ts` + `ui/components/confirm_gate.ts`                                                                                         | `DoorClass`, `sealConfirmHandler`, `clampTaintedManifest`                      | Execute destructive/One-Way actions without `<imp-confirm-gate>`
-**Runtime agent UI skill**                                                                              | `ui/skills/<name>/SKILL.md` (registered in `ui/src/api_skills.rs`)                                                                           | Composable `@imp/*` & layout rules                                             | Hardcode internal paths/providers or contradict `@imp/*` contracts
-**UI Rust HTTP route / SSE / asset host**                                                               | `ui/src/` (`api*.rs`, `sse.rs`, `server.rs`, `asset_pack.rs`, `frame.rs`, `standalone_assets.rs`, `hot_reload.rs`)                           | `impromptu_core` + `impromptu_store` + `impromptu_services` + `impromptu_turn` | Put plugin policy into `ui/src/` or hardcode downstream provider names
+If you want to add or change...                                                                         | Canonical Home                                                                                                                                                                              | Compose From                                                                                                         | NEVER Do This (Blocked / Anti-Pattern)
+------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------
+**Theme, color, spacing, radius, type, density, or motion tokens**                                      | `ui/theme/` (`tokens.css`, `scales.css`, `themes/*.css`, `theme.ts`)                                                                                                                        | `--imp-*` tokens + `light`/`dark` themes                                                                             | Hardcode raw `#hex` outside token defs, add `!important`, or duplicate token namespaces
+**Reusable leaf control** (button, icon, tabs, list, table, board, filter bar, sparkline, confirm gate) | `ui/components/<name>.ts` + `<name>.css`                                                                                                                                                    | `@imp/theme`, `@imp/core`                                                                                            | Read `window.__IMP_*` globals, call `fetch('/api/...')` directly from leaf components, or import `plugins/*`
+**Motion, springs, gestures, focus, keybindings, or Store sync**                                        | `ui/core/` (`motion.ts`, `gesture.ts`, `focus.ts`, `key.ts`, `state.ts`, `doors.ts`, `dispatch.ts`, `transports/`)                                                                          | `@imp/theme`                                                                                                         | Hand-roll bespoke `touchstart` swipe physics, duplicate `@keyframes`, or ignore `prefers-reduced-motion`
+**Workbench shell, layouts, or chrome slots**                                                           | `plugins/workbench/ui/` (`shell.ts`, `pages.ts`, `frame_host.ts`, `topbar.ts`, `bottombar.ts`, `omnibox.ts`, `feedback.ts`, `settings.ts`, `layouts/default.layout.json` — `settings` only) | `@imp/theme`, `@imp/core`, `@imp/components`                                                                         | Import sibling `plugins/*/ui/`, hardcode sibling views/widgets or `requires_plugin` (blocked by G8 & `workbench-page-isolation`), or put domain views in `ui/`
+**Plugin-owned UI page / surface** (1P or OOP/asset)                                                    | `plugins/<plugin>/plugin.toml` (`[[ui.pages]]` + `[[ui.blocks]]`) & `plugins/<plugin>/ui/` (scaffold via `skills/create-plugin/scripts/scaffold.py --with-page`)                            | `@imp/theme`, `@imp/core`, `@imp/components` (Ring 1 `mode = "module"`); `window.impFrame` (Ring 2 `mode = "frame"`) | Import another `plugins/<other>/ui/`, edit `plugins/workbench/` to register a page, write `window.__IMP_*` globals, or use `: any`
+**Two-Way undoable vs One-Way gated action**                                                            | `ui/core/doors.ts` + `ui/components/confirm_gate.ts`                                                                                                                                        | `DoorClass`, `sealConfirmHandler`, `clampTaintedManifest`                                                            | Execute destructive/One-Way actions without `<imp-confirm-gate>`
+**Runtime agent UI skill**                                                                              | `ui/skills/<name>/SKILL.md` (registered in `ui/src/api_skills.rs`)                                                                                                                          | Composable `@imp/*` & layout rules                                                                                   | Hardcode internal paths/providers or contradict `@imp/*` contracts
+**UI Rust HTTP route / SSE / asset host**                                                               | `ui/src/` (`api*.rs`, `sse.rs`, `server.rs`, `asset_pack.rs`, `frame.rs`, `standalone_assets.rs`, `hot_reload.rs`)                                                                          | `impromptu_core` + `impromptu_store` + `impromptu_services` + `impromptu_turn`                                       | Put plugin policy into `ui/src/` or hardcode downstream provider names
 
 --------------------------------------------------------------------------------
 
@@ -83,7 +85,7 @@ in `ui/src/asset_pack.rs`:
 Layer 1: ui/theme/                 44 --imp-* CSS tokens, OKLCH scales, base styles & @imp/theme
 Layer 2: ui/core/                  Headless TS runtime, transports/, webmcp/ (@imp/core; 0 CSS, 0 <imp-*>)
 Layer 3: ui/components/            Pure Light-DOM <imp-*> components (@imp/components; 0 plugin imports, 0 fetch)
-Layer 4: plugins/*/ui/             Disjoint 1P plugin UIs (workbench, models, swarm; 0 cross-plugin imports)
+Layer 4: plugins/*/ui/             Disjoint plugin UIs ([[ui.pages]] + [[ui.blocks]]; 0 cross-plugin imports)
 Layer 5: ui/static/, ui/skills/, ui/src/   PWA icons/manifest, runtime UI skills, Rust HTTP/SSE/CSP server
 ```
 
@@ -91,12 +93,25 @@ Layer 5: ui/static/, ui/skills/, ui/src/   PWA icons/manifest, runtime UI skills
 
 -   **URL / route**: Shareable view (`?view=...`), active filters, selected
     thread/agent/model ID.
--   **`Store` (`@imp/core/transports/store`)**: Durable shared nodes, edges,
+-   **`Store` (`@imp/core/host/store`)**: Durable shared nodes, edges,
     tasks, messages, and plugin tables.
 -   **`config.toml`**: Runtime/plugin/model infrastructure configuration
     (`GET/PATCH /api/settings`).
 -   **Closure / local component state**: Ephemeral pointer/drag/focus/draft
     state only.
+
+### Canonical List-Detail Side-Pane Pattern
+
+On larger screens, collection views with deep-linkable item detail (Chat
+`thread`, Tasks `task`, Agents `agent`) declare `[[ui.pages]]`
+`layout = "split"` and reuse Workbench's shell-owned `<imp-split>`
+(`.imp-wb-page-split`, `data-page-role="primary" | "detail"`) instead of
+replacing the list full-page or embedding a bespoke nested split: `0 px` when
+closed, docked resizable split at `>= 1120 px` (`--imp-surface-2` list /
+`--imp-surface-1` detail, persisted `persist_key` ratio, single `1 px` divider),
+trailing overlay drawer (`min(380px, 85%)`) at `768..1119 px`, and full-width
+stacked detail at `< 768 px` (see `specs/visual-style.md` §6 and
+`specs/workbench.md` §1.4).
 
 ### Path-Encoded Execution Zones (`*_hot.rs` & `*_render.ts`)
 
@@ -116,11 +131,11 @@ items; downstream verifiers reuse the same helper):
     blocking `std::net` (except pure IP/socket address types) /
     `std::os::unix::net` / `reqwest::blocking`, `thread::sleep`/`park*`,
     `block_in_place`/`block_on`, unbounded `NodeQuery`/`StoreRead::Nodes`/
-    `NodeTagEntries`/`TableQuery`/`Edges { src: None, dst: None }`,
-    from-seq-0 `events_since(0, ...)` / `EventsSince { since_seq: 0, .. }`,
-    event-paging loops, and full-tag scan helpers. Put config reads,
-    pagination, and incremental `EventsSince` backfills in a sibling background
-    indexer (e.g. `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs`).
+    `NodeTagEntries`/`TableQuery`/`Edges { src: None, dst: None }`, from-seq-0
+    `events_since(0, ...)` / `EventsSince { since_seq: 0, .. }`, event-paging
+    loops, and full-tag scan helpers. Put config reads, pagination, and
+    incremental `EventsSince` backfills in a sibling background indexer (e.g.
+    `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs`).
 -   **`*_render.ts` (pure synchronous TS DOM render modules)** — e.g.
     `plugins/flywheel/ui/flywheel_render.ts`. Accept state and perform
     dirty-gated, bounded, incrementally keyed DOM patches (`preserveDom`).

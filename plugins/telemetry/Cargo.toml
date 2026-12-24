@@ -40,6 +40,7 @@ impromptu_turn.workspace = true
 chrono.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
+impromptu_models.workspace = true
 impromptu_store.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -7,7 +7,7 @@ import CoreFoundation
 /// iOS companion app (`specs/mobile-native.md` and `specs/offline.md`).
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2"
+    public static let defaultAppVersion = "0.0.3"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -85,6 +85,28 @@ public enum ImpromptuConstants {
     /// Bounded warm Zone B `InstanceView` LRU capacity (§2.4: 1–2 instances).
     public static let minInstanceViewLRUCapacity = 1
     public static let maxInstanceViewLRUCapacity = 2
+
+    /// Embedded Demo Mode & content-hashed live UI hot-reload constants (§2.5–§2.6).
+    public static let bundledDemoStoreFile = "demo.sqlite"
+    public static let bundledUIBundleDirectory = "ui-bundle"
+    public static let uiBundleManifestFile = "ui-bundle-manifest.json"
+    public static let uiBundleSchemaVersion = 1
+    public static let uiBundleBootTimeoutSeconds: TimeInterval = 5.0
+    public static let uiBundleFetchTimeoutSeconds: TimeInterval = 15.0
+    public static let maxUIBundleFiles = 2_048
+    public static let maxUIBundleFileBytes: UInt64 = 4 * 1024 * 1024
+    public static let maxUIBundleTotalBytes: UInt64 = 64 * 1024 * 1024
+    public static let maxUIVersionLength = 64
+    /// Optional hex-encoded 32-byte Ed25519 verifying key in `Info.plist` for signed OTA UI bundles.
+    public static let uiBundlePublicKeyInfoPlistKey = "IMPUIBundlePublicKeyHex"
+    /// Optional default HTTPS `ui-bundle-manifest.json` URL in `Info.plist`.
+    public static let uiBundleManifestURLInfoPlistKey = "IMPUIBundleManifestURL"
+    /// Default single-origin HTTPS OTA `ui-bundle-manifest.json` endpoint published via GitHub Pages
+    /// (custom domain directly, avoiding `danielsuo.github.io`'s cross-origin 301 redirect).
+    public static let defaultUIBundleManifestURL =
+        "https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json"
+    /// Minimum cooldown between unattended launch/foreground OTA UI bundle checks.
+    public static let uiBundleAutoCheckMinIntervalSeconds: TimeInterval = 300.0
 
     /// Maximum JavaScript safe integer (`2^53 - 1`).
     public static let maxSafeJSInteger: Int64 = 9_007_199_254_740_991

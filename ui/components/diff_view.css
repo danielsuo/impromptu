@@ -251,6 +251,15 @@
       color: var(--imp-fg);
     }
 
+    :scope:not([data-virtualized]) :is(.imp-dv-line, .imp-dv-split) {
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto var(--imp-lh-row);
+    }
+
+    :scope:not([data-virtualized]) :is(.imp-dv-line[data-selected], .imp-dv-line:focus-within, .imp-dv-split:focus-within) {
+      content-visibility: visible;
+    }
+
     .imp-dv-cell[data-kind='empty'] {
       background-color: var(--imp-surface-1);
     }
@@ -307,6 +316,8 @@
       justify-content: flex-end;
       box-sizing: content-box;
       inline-size: var(--_ln-ch);
+      min-inline-size: 0;
+      min-block-size: 0;
       padding-block: 0;
       padding-inline: var(--imp-space-1);
       border: 0;
@@ -352,12 +363,18 @@
       justify-content: center;
       inline-size: var(--imp-lh-row);
       block-size: var(--imp-lh-row);
+      min-inline-size: 0;
+      min-block-size: 0;
       padding: 0;
       border: 0;
       border-radius: var(--imp-radius-xs);
       background-color: var(--imp-accent);
       color: var(--imp-accent-fg);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
       opacity: 0;
+      pointer-events: none;
       cursor: pointer;
       touch-action: manipulation;
       transition-property: opacity;
@@ -365,9 +382,14 @@
       transition-timing-function: var(--imp-ease-standard);
     }
 
+    .imp-dv-add-btn::before {
+      content: '+';
+    }
+
     .imp-dv-add-btn:focus-visible,
     :is(.imp-dv-line, .imp-dv-cell):is([data-selected], :focus-within) .imp-dv-add-btn {
       opacity: 1;
+      pointer-events: auto;
     }
 
     .imp-dv-mark {
@@ -545,6 +567,7 @@
     @media (hover: hover) and (pointer: fine) {
       :is(.imp-dv-line, .imp-dv-cell):hover .imp-dv-add-btn {
         opacity: 1;
+        pointer-events: auto;
       }
 
       :is(.imp-dv-gap-btn, .imp-dv-hunk-comment, .imp-dv-trunc-btn):hover:not(:disabled) {

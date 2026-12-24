@@ -161,6 +161,62 @@ pub(crate) fn apply_per_plugin_env(
     }
 }
 
+fn spec_needs_scoped_secrets(spec: &PluginSpec, is_subagent: bool) -> bool {
+    spec.scoped_secrets.is_empty()
+        && !spec.cmd.is_empty()
+        && spec.has_any_enabled_group()
+        && (!is_subagent || spec.allow_in_subagent)
+        && spec.setup.as_ref().is_some_and(|setup| !setup.secrets.is_empty())
+}
+
+/// Resolves declared & granted `[setup.secrets]` from `secret_store` into each spawnable plugin's
+/// zeroizing [`PluginSpec::scoped_secrets`] (matching `PluginHost` precedence: plugin secret >
+/// granted global secret > process env fallback; zero `std::env::set_var`, zero cross-plugin
+/// leakage, fail-closed with redacted error on corrupt vault/metadata).
+fn apply_scoped_secrets_from_store(
+    specs: &mut [PluginSpec],
+    secret_store: &impromptu_services::secrets::SecretStore,
+    is_subagent: bool,
+) -> Result<(), String> {
+    for spec in specs {
+        if !spec_needs_scoped_secrets(spec, is_subagent) {
+            continue;
+        }
+        let Some(ref setup) = spec.setup else {
+            continue;
+        };
+        spec.scoped_secrets = secret_store
+            .resolve_scoped_env_for_plugin(&spec.name, setup)
+            .map_err(|err| {
+                format!(
+                    "plugin '{}' secret resolution failed: {}",
+                    spec.name,
+                    impromptu_core::redact::redact_secrets(&err)
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn apply_default_host_scoped_secrets(
+    specs: &mut [PluginSpec],
+    bootstrap_env: &BTreeMap<String, String>,
+    is_subagent: bool,
+) -> Result<(), String> {
+    if !specs.iter().any(|s| spec_needs_scoped_secrets(s, is_subagent)) {
+        return Ok(());
+    }
+    let state_dir = bootstrap_env
+        .get("IMP_STATE_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(impromptu_core::config::state_dir);
+    let secret_store = impromptu_services::secrets::SecretStore::default_host_in(state_dir);
+    apply_scoped_secrets_from_store(specs, &secret_store, is_subagent)
+}
+
 pub(crate) struct OopPluginWireOpts<'a> {
     pub(crate) bin: &'a str,
     pub(crate) plugin_env: &'a BTreeMap<String, BTreeMap<String, String>>,
@@ -205,6 +261,11 @@ fn is_effective_spec_disabled(
     disabled_names.contains(&spec.name)
 }
 
+fn is_gemini_model_selector(m: &str) -> bool {
+    let low = m.trim().to_ascii_lowercase();
+    low == "gemini" || low.starts_with("gemini/") || low.starts_with("gemini:")
+}
+
 /// Resolves the final active OOP [`PluginSpec`] list for a runtime turn, honoring operator
 /// plugin/group enable rules across `active_specs`, the `models` fallback, and `extra_plugins`.
 pub fn resolve_effective_oop_specs(
@@ -231,6 +292,44 @@ pub fn resolve_effective_oop_specs(
         .get("models")
         .and_then(Value::as_object)
         .is_some_and(|t| !t.is_empty());
+    let has_gemini_cfg = services
+        .config
+        .root
+        .get("gemini")
+        .and_then(Value::as_object)
+        .is_some_and(|t| !t.is_empty())
+        || services
+            .config
+            .root
+            .pointer("/plugins/gemini")
+            .and_then(Value::as_object)
+            .is_some_and(|t| !t.is_empty())
+        || services
+            .config
+            .root
+            .pointer("/models/gemini")
+            .and_then(Value::as_object)
+            .is_some_and(|t| !t.is_empty());
+    let cfg_model_is_gemini = services
+        .config
+        .root
+        .get("model")
+        .or_else(|| services.config.root.pointer("/agent/model"))
+        .and_then(Value::as_str)
+        .is_some_and(is_gemini_model_selector);
+    if !has_custom_model_wiring
+        && !specs.iter().any(|s| s.name == "gemini")
+        && !extra_plugins.iter().any(|s| s.name == "gemini")
+        && (has_gemini_cfg || cfg_model_is_gemini)
+    {
+        if let Some(gspec) = resolve_gemini_plugin_spec() {
+            if !is_effective_spec_disabled(&gspec, services, &disabled_names)
+                && !disabled_names.contains(&gspec.name)
+            {
+                specs.push(gspec);
+            }
+        }
+    }
     let has_model_plugins = specs.iter().any(|s| s.allowed.0.contains(&Capability::Models))
         || extra_plugins.iter().any(|s| s.allowed.0.contains(&Capability::Models));
     if !has_custom_model_wiring
@@ -286,17 +385,31 @@ pub(crate) async fn prepare_oop_plugins(
     if crate::cli::is_remote_only_emit(cmd) {
         return Ok(OopWireState::default());
     }
-    let has_resolved_model = ctx
-        .trusted()
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
+    let (has_resolved_model, resolved_is_gemini) = {
+        let trusted = ctx.trusted();
+        let m = trusted.get("model").and_then(Value::as_str);
+        (m.is_some_and(|s| !s.trim().is_empty()), m.is_some_and(is_gemini_model_selector))
+    };
     let mut specs = resolve_effective_oop_specs(
         services,
-        extra_plugins,
+        extra_plugins.clone(),
         has_custom_model_wiring,
         has_resolved_model,
     );
+    if !has_custom_model_wiring
+        && resolved_is_gemini
+        && !specs.iter().any(|s| s.name == "gemini")
+        && !extra_plugins.iter().any(|s| s.name == "gemini")
+    {
+        let disabled_names = disabled_oop_plugin_names(services);
+        if let Some(gspec) = resolve_gemini_plugin_spec() {
+            if !is_effective_spec_disabled(&gspec, services, &disabled_names)
+                && !disabled_names.contains(&gspec.name)
+            {
+                specs.push(gspec);
+            }
+        }
+    }
     if matches!(cmd, EngineCommand::Serve { .. }) {
         specs.retain(|s| s.name != "net");
     }
@@ -337,6 +450,8 @@ pub(crate) async fn prepare_oop_plugins(
     }
     apply_host_and_config(&mut specs, &bootstrap.host, &bootstrap.plugin_configs);
     apply_per_plugin_env(&mut specs, plugin_env);
+    let is_subagent = impromptu_core::config::is_child_agent_process(&ctx.trusted());
+    apply_default_host_scoped_secrets(&mut specs, &bootstrap.env, is_subagent)?;
     let shared_reload = ctx
         .extensions
         .get::<impromptu_core::plugin::PluginReloadHandle>()
@@ -348,7 +463,7 @@ pub(crate) async fn prepare_oop_plugins(
         .with_ambient_specs(ambient_specs)
         .with_agent_id(bin)
         .with_extra_env(bootstrap.env)
-        .with_subagent(impromptu_core::config::is_child_agent_process(&ctx.trusted()))
+        .with_subagent(is_subagent)
         .with_store_bridge(slot.clone())
         .with_reload_handle(shared_reload);
     oop.prepare().await?;
@@ -367,28 +482,37 @@ pub(crate) async fn prepare_oop_plugins(
     Ok(OopWireState { has_bg, slot, tables, widgets, layouts, models })
 }
 
-fn resolve_models_plugin_spec() -> Option<PluginSpec> {
+fn resolve_bundled_plugin_spec(
+    name: &str,
+    exe_name: &str,
+    manifest_toml: &str,
+) -> Option<PluginSpec> {
     let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
-    if impromptu_core::plugin::has_builtin_plugin("models") {
-        return plugin_spec_from_manifest_toml(
-            "models",
-            include_str!("../../../plugins/models/plugin.toml"),
-            std::path::PathBuf::new(),
-            &policy,
-        )
-        .ok();
+    if impromptu_core::plugin::has_builtin_plugin(name) {
+        return plugin_spec_from_manifest_toml(name, manifest_toml, std::path::PathBuf::new(), &policy)
+            .ok();
     }
-    let exe = resolve_bare_plugin_exe("impromptu-models")?;
+    let exe = resolve_bare_plugin_exe(exe_name)?;
     let parent = exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let mut spec = plugin_spec_from_manifest_toml(
-        "models",
-        include_str!("../../../plugins/models/plugin.toml"),
-        parent,
-        &policy,
-    )
-    .ok()?;
+    let mut spec = plugin_spec_from_manifest_toml(name, manifest_toml, parent, &policy).ok()?;
     spec.cmd = vec![exe.display().to_string()];
     Some(spec)
+}
+
+fn resolve_models_plugin_spec() -> Option<PluginSpec> {
+    resolve_bundled_plugin_spec(
+        "models",
+        "impromptu-models",
+        include_str!("../../../plugins/models/plugin.toml"),
+    )
+}
+
+fn resolve_gemini_plugin_spec() -> Option<PluginSpec> {
+    resolve_bundled_plugin_spec(
+        "gemini",
+        "impromptu-gemini",
+        include_str!("../../../plugins/gemini/plugin.toml"),
+    )
 }
 
 fn spawn_model_catalog_discovery(

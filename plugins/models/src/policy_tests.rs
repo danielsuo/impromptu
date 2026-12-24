@@ -209,7 +209,7 @@ async fn quota_guard_inproc_and_oop_multi_group_matrix() {
     )
     .unwrap();
     assert!(reloaded.ok);
-    assert_eq!(reloaded.active_groups, vec!["models".to_string(), "gemini".to_string()]);
+    assert_eq!(reloaded.active_groups, vec!["models".to_string()]);
 
     let oop_off: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
         peer.call(

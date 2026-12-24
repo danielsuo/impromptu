@@ -40,6 +40,9 @@ const CHROME = findChromeBin();
 function resolveAssetPath(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
   if (clean === '/theme/theme.css') return resolve(REPO_ROOT, 'ui/dist/theme.css');
+  if (clean.startsWith('/core/host/')) {
+    return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice('/core/host/'.length).replace(/\.js$/, '')}.js`);
+  }
   if (clean.startsWith('/core/transports/')) {
     return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice('/core/transports/'.length).replace(/\.js$/, '')}.js`);
   }
@@ -103,6 +106,7 @@ const HARNESS_HTML = `<!doctype html>
   <link rel="stylesheet" href="/components/badge.css" />
   <link rel="stylesheet" href="/components/icon.css" />
   <link rel="stylesheet" href="/components/select.css" />
+  <link rel="stylesheet" href="/components/skeleton.css" />
   <link rel="stylesheet" href="/components/tooltip.css" />
   <link rel="stylesheet" href="/components/nav_stack.css" />
   <link rel="stylesheet" href="/components/stack.css" />
@@ -122,7 +126,7 @@ const HARNESS_HTML = `<!doctype html>
 <body>
   <div id="app"></div>
   <script type="module">
-    import * as clientMod from '/core/client.js';
+    import * as clientMod from '/core/host/client.js';
     import * as reactiveMod from '/core/reactive.js';
     import * as themeMod from '/theme/theme.js';
     import * as wb from '/workbench/shell.js';
@@ -143,16 +147,13 @@ const HARNESS_HTML = `<!doctype html>
     }));
     const agentsContrib = {
       plugin: 'swarm',
-      chrome: [{
-        id: 'swarm.agents_pet',
-        plugin: 'swarm',
-        region: 'bottom-nav',
-        order: 40,
-        icon: 'bot',
-        ariaLabel: 'Agents',
-        action: { kind: 'view', viewId: 'agents' },
-        indicator: agentsIndicator,
-      }],
+      pageHooks: [{ id: 'agents', indicator: agentsIndicator }],
+      composer: {
+        commandId: 'swarm.message.send',
+        targetPageId: 'chat',
+        detailParam: 'thread',
+        supportsAttachments: true,
+      },
     };
 
     const quotaIndicator = reactiveMod.signal({
@@ -162,16 +163,7 @@ const HARNESS_HTML = `<!doctype html>
     });
     const quotaContrib = {
       plugin: 'models',
-      chrome: [{
-        id: 'models.quota_pill',
-        plugin: 'models',
-        region: 'bottom-nav',
-        order: 50,
-        icon: 'gauge',
-        ariaLabel: 'Quota',
-        action: { kind: 'view', viewId: 'quota' },
-        indicator: quotaIndicator,
-      }],
+      pageHooks: [{ id: 'quota', indicator: quotaIndicator }],
     };
 
     const flywheelCount = reactiveMod.signal(110);
@@ -182,11 +174,76 @@ const HARNESS_HTML = `<!doctype html>
       ariaLabel: 'Flywheel',
     }));
     let removeFlywheel = null;
+    let removeViews = null;
 
     const mounted = wb.mountWorkbench(root, {
       client,
       connectEvents: false,
       loadPlugins: false,
+      initialPages: [
+        {
+          id: 'chat',
+          plugin: 'swarm',
+          title: 'Chat',
+          icon: 'message-circle',
+          nav: 'primary',
+          navOrder: 20,
+          defaultPriority: 10,
+          layout: 'split',
+          widget: 'swarm.feed',
+          detailWidget: 'swarm.thread',
+          detailTitle: 'Thread',
+          detailParam: 'thread',
+          params: ['channel', 'thread', 'q', 'filter'],
+          scopeParam: 'channel',
+          filterParams: ['q', 'filter'],
+          unwindParams: ['thread'],
+        },
+        {
+          id: 'tasks',
+          plugin: 'tasks',
+          title: 'Tasks',
+          icon: 'check-square',
+          nav: 'primary',
+          navOrder: 30,
+          defaultPriority: 20,
+          layout: 'split',
+          widget: 'tasks.board',
+          detailWidget: 'tasks.detail',
+          detailTitle: 'Task',
+          detailParam: 'task',
+          params: ['task', 'tab', 'scope', 'focus', 'status', 'filter', 'q'],
+          paramDefaults: { status: 'all' },
+          filterParams: ['tab', 'scope', 'status', 'filter', 'q'],
+          keepInactiveFilters: true,
+          unwindParams: ['task', 'focus'],
+          split: { ratios: [0.58, 0.42], minSizesPx: [340, 320], persistKey: 'tasks.split' },
+        },
+        {
+          id: 'agents',
+          plugin: 'swarm',
+          title: 'Agents',
+          icon: 'cat',
+          nav: 'primary',
+          navOrder: 40,
+          defaultPriority: 40,
+          widget: 'swarm.agents',
+          params: ['agent', 'human', 'focus', 'status', 'q'],
+          unwindParams: ['agent', 'human', 'focus'],
+        },
+        {
+          id: 'quota',
+          plugin: 'models',
+          title: 'Quota',
+          icon: 'gauge',
+          nav: 'primary',
+          navOrder: 50,
+          defaultPriority: 50,
+          widget: 'models.quota',
+          params: ['tab', 'window', 'scope', 'focus', 'pool', 'model', 'q'],
+          unwindParams: ['focus', 'pool', 'model'],
+        },
+      ],
       initialPlugins: [agentsContrib, quotaContrib],
     });
 
@@ -210,22 +267,45 @@ const HARNESS_HTML = `<!doctype html>
       themeMod,
       setSevenSlots: async (enable) => {
         if (enable && !removeFlywheel) {
-          removeFlywheel = mounted.registerPlugin({
+          const unregPage = mounted.registerPage({
+            id: 'flywheel',
             plugin: 'flywheel',
-            chrome: [{
-              id: 'flywheel',
-              plugin: 'flywheel',
-              region: 'bottom-nav',
-              order: 45,
-              icon: 'sparkles',
-              ariaLabel: 'Flywheel',
-              action: { kind: 'view', viewId: 'chat' },
-              indicator: flywheelIndicator,
-            }],
+            title: 'Flywheel',
+            icon: 'pinwheel',
+            nav: 'primary',
+            navOrder: 35,
+            defaultPriority: 30,
+            widget: 'flywheel.dashboard',
+            params: ['tab', 'window', 'scope', 'focus'],
           });
+          const unregHook = mounted.registerPlugin({
+            plugin: 'flywheel',
+            pageHooks: [{ id: 'flywheel', indicator: flywheelIndicator }],
+          });
+          removeFlywheel = () => { unregHook(); unregPage(); };
         } else if (!enable && removeFlywheel) {
           removeFlywheel();
           removeFlywheel = null;
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      },
+      setViewsSlot: async (enable) => {
+        if (enable && !removeViews) {
+          removeViews = mounted.registerPage({
+            id: 'views',
+            plugin: 'views',
+            title: 'Views',
+            icon: 'eye',
+            ariaLabel: 'Views',
+            nav: 'primary',
+            navOrder: 45,
+            defaultPriority: 910,
+            widget: 'views.catalog',
+            params: ['view_id', 'tab', 'section', 'origin', 'status', 'workspace', 'q'],
+          });
+        } else if (!enable && removeViews) {
+          removeViews();
+          removeViews = null;
         }
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       },
@@ -290,6 +370,224 @@ const HARNESS_HTML = `<!doctype html>
       },
     };
     window.__tasksM21Ready = true;
+  </script>
+</body>
+</html>`;
+
+const S4B_HARNESS_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Tasks S4b CDP</title>
+  <script type="importmap">{"imports":{"@imp/core/":"/core/","@imp/components/":"/components/","@imp/theme":"/theme/index.js","@imp/theme/":"/theme/"}}</script>
+  ${['/theme/theme', '/theme/themes/default', '/theme/themes/terminal-one-dark',
+    ...['button', 'badge', 'chip', 'confirm_gate', 'dialog', 'drawer', 'filter_box', 'icon', 'input', 'markdown', 'select', 'skeleton', 'state_card', 'toast'].map((c) => `/components/${c}`),
+    '/tasks/tasks'].map((h) => `<link rel="stylesheet" href="${h}.css" />`).join('')}
+  <style>
+    html, body, #shell { block-size: 100%; inline-size: 100%; margin: 0; overflow: hidden; background: var(--imp-surface-2); }
+    #shell { display: flex; flex-direction: column; }
+    #split { flex: 1 1 auto; min-block-size: 0; min-inline-size: 0; display: flex; }
+    #pane-tasks { flex: 1 1 58%; min-inline-size: 0; min-block-size: 0; display: flex; }
+    #pane-task-detail { flex: 0 0 42%; min-inline-size: 0; min-block-size: 0; display: flex; background: var(--imp-surface-1); border-inline-start: 1px solid var(--imp-border-subtle); box-sizing: border-box; }
+    #pane-task-detail[hidden] { display: none; }
+    #pane-tasks > *, #pane-task-detail > * { flex: 1 1 auto; min-inline-size: 0; min-block-size: 0; }
+    @media (max-width: 767px) {
+      #split[data-has-task='true'] > #pane-tasks { display: none; }
+      #split[data-has-task='true'] > #pane-task-detail { flex: 1 1 100%; border-inline-start: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div id="shell" data-widget="workbench.shell">
+    <div id="split">
+      <div id="pane-tasks" data-widget-slot="tasks.board"></div>
+      <div id="pane-task-detail" data-widget-slot="tasks.detail" hidden></div>
+    </div>
+  </div>
+  <script type="module">
+    import * as clientMod from '/core/host/client.js';
+    import * as idbMod from '/core/idb.js';
+    import * as reactive from '/core/reactive.js';
+    import * as theme from '/theme/theme.js';
+    import { createOfflineCache, OFFLINE_CACHE_SYMBOL } from '/workbench/offline_cache.js';
+    import * as tasksPlugin from '/tasks/index.js';
+
+    theme.bootstrapTheme();
+    theme.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', contrast: 'normal' }, { persist: false });
+
+    const shifts = [];
+    const po = new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) {
+        if (e.hadRecentInput) continue;
+        const srcs = (e.sources || []).map((s) => {
+          const n = s.node;
+          if (!n || !n.tagName) return 'unknown';
+          return n.tagName.toLowerCase() + (n.className ? '.' + String(n.className).trim().split(/\\s+/)[0] : '');
+        });
+        shifts.push({ value: e.value, srcs, t: performance.now() });
+      }
+    });
+    po.observe({ type: 'layout-shift', buffered: false });
+
+    const flashes = [];
+    let watchFlashes = true;
+    const mo = new MutationObserver((records) => {
+      if (!watchFlashes) return;
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (!(node instanceof HTMLElement)) continue;
+          const txt = node.textContent || '';
+          if (txt.includes('Loading tasks') || txt.includes('Fetching task details')) {
+            flashes.push('text:' + txt.slice(0, 40));
+          }
+          if (node.tagName === 'IMP-STATE-CARD' || node.querySelector('imp-state-card')) {
+            flashes.push('state-card');
+          }
+          if (node.tagName === 'IMP-SKELETON' || node.querySelector('imp-skeleton')) {
+            flashes.push('skeleton');
+          }
+        }
+      }
+    });
+    mo.observe(document.getElementById('split'), { childList: true, subtree: true });
+
+    const lifeAc = new AbortController();
+    const client = clientMod.createImpClient({ baseUrl: location.origin, instanceId: 'inst-s4b', mode: 'cookie' });
+    const part = { instanceId: 'inst-s4b', principalHash: 'ph-alice', storeId: 'default', signal: lifeAc.signal };
+    const offlineCache = createOfflineCache({ idb: idbMod.createIdbStorage(part), client, ...part });
+    globalThis[OFFLINE_CACHE_SYMBOL] = offlineCache;
+
+    const qs = new URLSearchParams(location.search);
+    let params = { view: 'tasks', selfId: 'alice', ...Object.fromEntries(qs.entries()) };
+    const subs = new Set();
+    const viewSig = reactive.signal(params.view || 'tasks');
+    const settingsSig = reactive.signal(null);
+    const syncSig = reactive.signal({ storeId: 'default', phase: 'hydrating', lastSeq: 0, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null, lastSyncedAt: null, authRequired: false });
+    const localMap = new Map();
+    const makeCtx = (paneId, sig) => ({
+      paneId,
+      params: {
+        get value() { return params; },
+        peek: () => params,
+        subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+      },
+      state: {
+        sync: syncSig,
+        local: (_scope, key, init) => {
+          if (!localMap.has(key)) localMap.set(key, reactive.signal(init));
+          return localMap.get(key);
+        },
+      },
+      theme: reactive.signal({ id: 'terminal-one-dark', scheme: 'dark', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false }),
+      owner: { id: paneId, onError: () => {} },
+      signal: sig,
+      registerCommand: () => {},
+      dispatch: async (cmd, args) => {
+        if (cmd === 'workbench.navigate' && args) navigate(args);
+        return { ok: true, value: undefined };
+      },
+    });
+
+    const splitEl = document.getElementById('split');
+    const boardSlot = document.getElementById('pane-tasks');
+    const detailSlot = document.getElementById('pane-task-detail');
+    const factories = new Map();
+    let boardAc = null;
+    let detailAc = null;
+
+    function syncDetailSlot() {
+      const hasTask = Boolean(params.task && String(params.task).trim());
+      splitEl.dataset.hasTask = hasTask ? 'true' : 'false';
+      detailSlot.hidden = !hasTask;
+      if (hasTask && !detailAc) {
+        detailAc = new AbortController();
+        factories.get('tasks.detail')(detailSlot, makeCtx('slot:tasks.detail', detailAc.signal));
+      } else if (!hasTask && detailAc) {
+        detailAc.abort();
+        detailAc = null;
+        detailSlot.replaceChildren();
+      }
+    }
+
+    function navigate(next) {
+      params = { ...params, ...next };
+      for (const [k, v] of Object.entries(params)) {
+        if (v === '' || v === undefined || v === null) delete params[k];
+      }
+      const u = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (k !== 'selfId') u.set(k, String(v));
+      }
+      history.replaceState(null, '', '/?' + u.toString());
+      viewSig.value = params.view || 'tasks';
+      for (const fn of [...subs]) fn(params);
+      syncDetailSlot();
+    }
+
+    const host = { signal: lifeAc.signal, document, view: viewSig, client, state: { sync: syncSig }, offlineCache, getViewerUserName: () => 'alice', navigate };
+    let navHandle = null;
+    reactive.batch(() => {
+      tasksPlugin.registerWidgets({ register(mf, o) { factories.set(mf.kind, o.factory); return () => {}; } }, host);
+      navHandle = tasksPlugin.createTasksNavPlugin({ client, state: { sync: syncSig }, offlineCache, settingsSnapshot: settingsSig, view: viewSig, registerPlugin: () => () => {} });
+    });
+
+    boardAc = new AbortController();
+    factories.get('tasks.board')(boardSlot, makeCtx('slot:tasks.board', boardAc.signal));
+    syncDetailSlot();
+
+    // Simulate realistic boot SSE hydration + initial settings arrival.
+    setTimeout(() => {
+      syncSig.value = { ...syncSig.peek(), phase: 'live', lastSeq: 0, lastSyncedAt: null };
+      syncSig.value = { ...syncSig.peek(), phase: 'live', lastSeq: 12, lastSyncedAt: Date.now() };
+      settingsSig.value = {
+        sections: [{ id: 'tasks', fields: [{ path: 'plugins.tasks.badge.preset', effectiveValue: 'in_progress' }] }],
+      };
+    }, 30);
+
+    window.__s4b = {
+      navigate,
+      offlineCache,
+      tasksPlugin,
+      client,
+      syncSig,
+      getParams: () => ({ ...params }),
+      resetShifts: () => { po.takeRecords(); shifts.length = 0; },
+      readShifts: () => {
+        for (const e of po.takeRecords()) {
+          if (!e.hadRecentInput) shifts.push({ value: e.value, srcs: [], t: performance.now() });
+        }
+        return {
+          total: Number(shifts.reduce((a, s) => a + s.value, 0).toFixed(5)),
+          entries: shifts.slice(),
+        };
+      },
+      resetFlashes: (on = true) => { mo.takeRecords(); flashes.length = 0; watchFlashes = on; },
+      readFlashes: () => flashes.slice(),
+      remountBoard: () => {
+        boardAc?.abort();
+        boardSlot.replaceChildren();
+        boardAc = new AbortController();
+        factories.get('tasks.board')(boardSlot, makeCtx('slot:tasks.board', boardAc.signal));
+      },
+      overflow: () => {
+        const docOv = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const sc = document.querySelector('.imp-tasks-scroll');
+        const det = document.querySelector('.imp-tasks-detail');
+        return {
+          doc: Math.max(0, docOv),
+          board: sc ? Math.max(0, sc.scrollWidth - sc.clientWidth) : 0,
+          detail: det ? Math.max(0, det.scrollWidth - det.clientWidth) : 0,
+        };
+      },
+      dispose: () => {
+        detailAc?.abort();
+        boardAc?.abort();
+        navHandle?.dispose();
+        lifeAc.abort();
+      },
+    };
+    window.__s4bReady = true;
   </script>
 </body>
 </html>`;
@@ -372,8 +670,52 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
   let summaryBody: Record<string, unknown> = {};
   let detailVersion = 1;
   const detailTs = Date.now() - 120_000;
+  let s4bMode = false;
+  let s4bDelayMs = 0;
+  let s4bReqs: Array<{ url: string; inm: string | null; status: number }> = [];
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
+
+  const s4bRow = (id: string, title: string, extra: Record<string, unknown> = {}) => ({
+    id, title, summary: `Concise summary for ${id}.`, status: 'in_progress', priority: 1,
+    owner: 'agent:worker-1', channel: 'main', tags: ['tasks', 'ui'], version: 2, updated_at: detailTs, ...extra,
+  });
+  const s4bTasks = [
+    s4bRow('t-s4b-root', 'Instant loads roadmap', { is_container: true, children_ids: ['t-s4b-1', 't-s4b-2'] }),
+    s4bRow('t-s4b-1', 'Wire frame-0 Tasks SWR', {
+      parent_id: 't-s4b-root', parent_title: 'Instant loads roadmap', status: 'needs_decision', attention_reason: 'decision',
+      attention: { reason: 'decision', ask: 'Choose LRU size', unblocks_count: 1, since_ms: detailTs, inline_actions: ['decide'] },
+      decision: {
+        id: 'dec-s4b-1', kind: 'choice', question: 'Choose LRU size', why_blocked: 'Bounds warm detail memory on mobile.',
+        options: ['4 items', '8 items'], recommendation: '8 items', requested_by: 'agent:worker-1', requested_at_ms: detailTs,
+      },
+      description: 'Full description for t-s4b-1 covering synchronous peekPage SWR and ETag revalidation.',
+    }),
+    s4bRow('t-s4b-2', 'Seed detail from board row', {
+      parent_id: 't-s4b-root', parent_title: 'Instant loads roadmap', owner: 'agent:worker-2',
+      description: 'Full description for t-s4b-2 covering zero-flash board-row seeding and scoped wipes.',
+    }),
+    s4bRow('t-s4b-3', 'Cold unseeded body task', { owner: 'agent:worker-3' }),
+  ];
+  const sendS4bJson = (req: IncomingMessage, res: ServerResponse, etag: string, body: unknown, delayMs = s4bDelayMs): void => {
+    const url = req.url ?? '/';
+    const rawInm = req.headers['if-none-match'];
+    const inm = typeof rawInm === 'string' ? rawInm : null;
+    const status = inm === etag ? 304 : 200;
+    s4bReqs.push({ url, inm, status });
+    const finish = (): void => {
+      if (res.destroyed) return;
+      if (status === 304) {
+        res.writeHead(304, { etag, 'cache-control': 'private, no-cache', vary: 'Cookie' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': MIME['.json'], etag, 'cache-control': 'private, no-cache', vary: 'Cookie' });
+      res.end(JSON.stringify(body));
+    };
+    if (delayMs > 0) setTimeout(finish, delayMs);
+    else finish();
+  };
 
   before(async () => {
     assert.ok(CHROME, 'Chrome binary required for IMP_REQUIRE_CDP=1');
@@ -381,7 +723,36 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       const path = (req.url ?? '/').split('?')[0] ?? '/';
       if (path === '/') {
         res.writeHead(200, { 'content-type': MIME['.html'] });
-        res.end(HARNESS_HTML);
+        res.end(s4bMode ? S4B_HARNESS_HTML : HARNESS_HTML);
+        return;
+      }
+      if (s4bMode && path === '/api/tasks/summary') {
+        sendS4bJson(req, res, 'W/"tasks:alice:sum12"', {
+          ok: true, count: 2, hidden: false, preset: 'in_progress', tone: 'accent', cap: 99,
+          default_tab: 'global', in_progress_count: 2, total: s4bTasks.length,
+        });
+        return;
+      }
+      if (s4bMode && path === '/api/tasks') {
+        const isExp = (req.url ?? '').includes('view=explore');
+        sendS4bJson(req, res, isExp ? 'W/"tasks:alice:exp12"' : 'W/"tasks:alice:all12"', {
+          ok: true, store_id: 'default', tasks: s4bTasks, total: s4bTasks.length,
+          next_cursor_ts: null, next_cursor_id: null, proposals: [], triage_items: [], inbox_items: [],
+        });
+        return;
+      }
+      if (s4bMode && path.startsWith('/api/tasks/t-s4b-')) {
+        const id = path.slice('/api/tasks/'.length);
+        const base = s4bTasks.find((t) => t.id === id) ?? s4bRow(id, `Task ${id}`);
+        const hasParent = id === 't-s4b-1' || id === 't-s4b-2';
+        sendS4bJson(req, res, `W/"uid1:12:alice:000000${id.slice(-1)}a"`, {
+          ok: true, store_id: 'default', children: [], origins: [], prerequisites: [],
+          task: { ...base, description: (base as { description?: string }).description ?? `Hydrated detail body for ${id}.` },
+          ancestors: hasParent ? [s4bTasks[0]] : [], discussion_thread_id: `th-${id}`, thread_id: `th-${id}`,
+          thread: [{ id: `m-${id}`, author: 'agent:lead', body: `Discussion note on ${id}`, thread_id: `th-${id}`, node_id: null, waiting_on: [], created_at: detailTs }],
+          readiness: { ready: true, unblocks_count: id === 't-s4b-1' ? 1 : 0 },
+          timeline: [{ id: `ev-${id}`, kind: 'task.created', actor: 'agent:lead', ts: detailTs }],
+        });
         return;
       }
       if (path === '/api/tasks/summary') {
@@ -468,6 +839,8 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
+      '--disable-extensions',
+      '--disable-background-networking',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
       'about:blank',
@@ -516,7 +889,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     if (userDataDir) rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  it('1. verifies 6-slot & 7-slot nav geometry across 4 viewports at 99+ and 0', async () => {
+  it('1. verifies 6-slot, 7-slot & 8-slot nav geometry across 4 viewports at 99+ and 0', async () => {
     assert.ok(cdp);
     const viewports = [
       { w: 375, h: 812, mobile: true, expectMode: 'bottom' },
@@ -525,14 +898,25 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       { w: 1440, h: 900, mobile: false, expectMode: 'rail' },
     ] as const;
 
-    for (const sevenSlots of [false, true] as const) {
-      await evalJs(cdp, `window.__tasksM21.setSevenSlots(${JSON.stringify(sevenSlots)})`);
-      const expectedSlots = sevenSlots
-        ? ['back', 'chat', 'tasks', 'swarm.agents_pet', 'flywheel', 'models.quota_pill', 'settings']
-        : ['back', 'chat', 'tasks', 'swarm.agents_pet', 'models.quota_pill', 'settings'];
-      const badgeCheckIds = sevenSlots
-        ? ['chat', 'tasks', 'swarm.agents_pet', 'flywheel']
-        : ['chat', 'tasks', 'swarm.agents_pet'];
+    for (const slotCount of [6, 7, 8] as const) {
+      const sevenSlots = slotCount === 7;
+      const hasFlywheel = slotCount >= 7;
+      const hasViews = slotCount === 8;
+      await evalJs(cdp, `window.__tasksM21.setSevenSlots(${JSON.stringify(hasFlywheel)})`);
+      await evalJs(cdp, `window.__tasksM21.setViewsSlot(${JSON.stringify(hasViews)})`);
+      const expectedSlots = [
+        'back',
+        'chat',
+        'tasks',
+        ...(hasFlywheel ? ['flywheel'] : []),
+        'agents',
+        ...(hasViews ? ['views'] : []),
+        'quota',
+        'settings',
+      ];
+      const badgeCheckIds = hasFlywheel
+        ? ['chat', 'tasks', 'flywheel', 'agents']
+        : ['chat', 'tasks', 'agents'];
 
       for (const vp of viewports) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -624,7 +1008,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
             };
           })()`);
 
-          const tag = `${sevenSlots ? '7-slot' : '6-slot'} ${vp.w}x${vp.h} (${counts.label})`;
+          const tag = `${slotCount}-slot ${vp.w}x${vp.h} (${counts.label})`;
           assert.equal(audit.mode, vp.expectMode, `${tag} mode`);
           assert.deepEqual(audit.slotIds, expectedSlots, `${tag} nav slot order`);
           assert.ok(audit.overflowX <= 0, `${tag} overflowX=${audit.overflowX}`);
@@ -677,6 +1061,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
         }
       }
     }
+    await evalJs(cdp, `window.__tasksM21.setViewsSlot(false)`);
     await evalJs(cdp, `window.__tasksM21.setSevenSlots(false)`);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
@@ -821,13 +1206,29 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks');
 
     // Cold deep-link ?view=tasks&focus=inbox&task=t-1 (empty navStack) also unwinds task -> focus -> root.
+    await evalJs(cdp, 'delete window.__tasksM21Ready');
     await cdp.send('Page.navigate', { url: `${origin}/?view=tasks&focus=inbox&task=t-1` });
     for (let i = 0; i < 60; i += 1) {
-      if (await evalJs<boolean>(cdp, 'Boolean(window.__tasksM21Ready)')) break;
+      if (await evalJs<boolean>(cdp, 'Boolean(window.__tasksM21Ready && document.querySelector("button[data-slot-id=\\"back\\"]"))').catch(() => false)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
+    assert.equal(
+      await evalJs<string>(cdp, `document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.targetKind ?? ''`),
+      'task',
+      'cold deep-link ?view=tasks&task=t-1 targets omnibox at task',
+    );
+    assert.equal(
+      await evalJs<boolean>(cdp, `(() => { const a = document.activeElement; return Boolean(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)); })()`),
+      false,
+      'cold deep-link ?view=tasks&task=t-1 does not autofocus an editable input',
+    );
     await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks&focus=inbox');
+    assert.equal(
+      await evalJs<string>(cdp, `document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.targetKind ?? ''`),
+      'omni',
+      'closing task drawer via Back restores omni target',
+    );
     await evalJs(cdp, `document.querySelector('button[data-slot-id="back"]').click()`);
     assert.equal(await evalJs<string>(cdp, `location.search`), '?view=tasks');
     assert.equal(
@@ -846,13 +1247,14 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     await evalJs(cdp, `window.__tasksM21.registerDetailForScrollTest()`);
     await evalJs(cdp, `window.__tasksM21.mounted.setParams({ view: 'tasks', task: 't-tall-1' })`);
     for (let i = 0; i < 60; i += 1) {
-      if (await evalJs<boolean>(cdp, `Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-footer'))`)) break;
+      if (await evalJs<boolean>(cdp, `Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-footer'))`)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
 
     const vps = [
       { width: 443, height: 862, dpr: 2.44, mobile: true },
       { width: 375, height: 812, dpr: 2, mobile: true },
+      { width: 900, height: 862, dpr: 1, mobile: false },
       { width: 1440, height: 900, dpr: 1, mobile: false },
     ] as const;
 
@@ -865,26 +1267,38 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
         mobile: vp.mobile,
       });
       await cdp.send('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
-      await evalJs(cdp, `(() => { const d = document.querySelector('#pane-task-detail .imp-tasks-detail'); d.scrollTop = 0; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
+      await evalJs(cdp, `(() => { const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail'); d.scrollTop = 0; return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); })()`);
 
       const geom = await evalJs<{
-        ovY: string; obY: string; ta: string; tabIndex: string | null; part: string | null;
+        ovX: string; ovY: string; obY: string; ta: string; tabIndex: string | null; part: string | null;
+        drContain: string; drObY: string; drTa: string; closeDisp: string | null;
         ch: number; sh: number; cw: number; sw: number; cx: number; cy: number; docOvX: number;
       }>(cdp, `(() => {
-        const d = document.querySelector('#pane-task-detail .imp-tasks-detail');
+        const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail');
+        const dr = document.querySelector('#pane-tasks-detail .imp-tasks-detail-drawer');
+        const cb = d.querySelector('[data-action="close-detail"]');
         const cs = getComputedStyle(d);
+        const drcs = getComputedStyle(dr);
         const r = d.getBoundingClientRect();
         return {
-          ovY: cs.overflowY, obY: cs.overscrollBehaviorY, ta: cs.touchAction,
+          ovX: cs.overflowX, ovY: cs.overflowY, obY: cs.overscrollBehaviorY, ta: cs.touchAction,
+          drContain: drcs.contain, drObY: drcs.overscrollBehaviorY, drTa: drcs.touchAction,
+          closeDisp: cb ? getComputedStyle(cb).display : null,
           tabIndex: d.getAttribute('tabindex'), part: d.getAttribute('data-part'),
           ch: d.clientHeight, sh: d.scrollHeight, cw: d.clientWidth, sw: d.scrollWidth,
           cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2),
           docOvX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         };
       })()`);
+      assert.equal(geom.ovX, 'hidden', `${tag} overflow-x`);
       assert.equal(geom.ovY, 'auto', `${tag} overflow-y`);
       assert.equal(geom.obY, 'contain', `${tag} overscroll-behavior-y`);
       assert.equal(geom.ta, 'pan-y', `${tag} touch-action`);
+      assert.equal(geom.drContain, 'none', `${tag} drawer contain`);
+      assert.equal(geom.drObY, 'auto', `${tag} drawer overscroll-behavior-y`);
+      assert.equal(geom.drTa, 'auto', `${tag} drawer touch-action`);
+      if (vp.mobile) assert.equal(geom.closeDisp, 'none', `${tag} mobile stack hides Close button`);
+      else assert.ok(geom.closeDisp && geom.closeDisp !== 'none', `${tag} drawer/split keeps Close button`);
       assert.equal(geom.tabIndex, '0', `${tag} tabindex`);
       assert.equal(geom.part, 'scroll', `${tag} data-part`);
       assert.ok(geom.sh > geom.ch + 200, `${tag} expected tall overflow (sh=${geom.sh}, ch=${geom.ch})`);
@@ -899,26 +1313,26 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
         }
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
         await new Promise((r) => setTimeout(r, 120));
-        const afterTouch = await evalJs<number>(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail').scrollTop`);
+        const afterTouch = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
         assert.ok(afterTouch > 50, `${tag} touch drag did not scroll (scrollTop=${afterTouch})`);
       }
 
-      await evalJs(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail').scrollTop = 0`);
+      await evalJs(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop = 0`);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: geom.cx, y: geom.cy, deltaX: 0, deltaY: 220 });
       await new Promise((r) => setTimeout(r, 120));
-      const afterWheel = await evalJs<number>(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail').scrollTop`);
+      const afterWheel = await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`);
       assert.ok(afterWheel > 50, `${tag} wheel did not scroll (scrollTop=${afterWheel})`);
 
-      await evalJs(cdp, `(() => { const d = document.querySelector('#pane-task-detail .imp-tasks-detail'); d.scrollTop = 0; d.focus({ preventScroll: true }); })()`);
+      await evalJs(cdp, `(() => { const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail'); d.scrollTop = 0; d.focus({ preventScroll: true }); })()`);
       await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'End', code: 'End', windowsVirtualKeyCode: 35 });
       for (let i = 0; i < 20; i += 1) {
-        const atEnd = await evalJs<boolean>(cdp, `(() => { const d = document.querySelector('#pane-task-detail .imp-tasks-detail'); return d.scrollTop >= d.scrollHeight - d.clientHeight - 2; })()`);
+        const atEnd = await evalJs<boolean>(cdp, `(() => { const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail'); return d.scrollTop >= d.scrollHeight - d.clientHeight - 2; })()`);
         if (atEnd) break;
         await new Promise((r) => setTimeout(r, 40));
       }
       const bottom = await evalJs<{ st: number; maxSt: number; gap: number }>(cdp, `(() => {
-        const d = document.querySelector('#pane-task-detail .imp-tasks-detail');
+        const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail');
         const f = d.querySelector('.imp-tasks-detail-footer').getBoundingClientRect();
         const bot = document.querySelector('[data-slot="bottombar"]')?.getBoundingClientRect();
         const limit = bot ? bot.top : d.getBoundingClientRect().bottom;
@@ -932,14 +1346,14 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     // bottombar + visualViewport resize produces 0 ResizeObserver loop errors.
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2.44, mobile: true });
     await evalJs(cdp, `(() => {
-      const d = document.querySelector('#pane-task-detail .imp-tasks-detail');
+      const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail');
       d.scrollTop = 300;
       window.__savedBody = d.querySelector('.imp-tasks-detail-body');
       window.__tasksScrollTest.bumpSeq(2);
     })()`);
     await new Promise((r) => setTimeout(r, 300));
     const sameSse = await evalJs<{ st: number; sameNode: boolean }>(cdp, `(() => {
-      const d = document.querySelector('#pane-task-detail .imp-tasks-detail');
+      const d = document.querySelector('#pane-tasks-detail .imp-tasks-detail');
       return { st: Math.round(d.scrollTop), sameNode: d.querySelector('.imp-tasks-detail-body') === window.__savedBody };
     })()`);
     assert.equal(sameSse.sameNode, true, 'unchanged SSE keeps body DOM node');
@@ -948,17 +1362,37 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     detailVersion = 2;
     await evalJs(cdp, `window.__tasksScrollTest.bumpSeq(3)`);
     for (let i = 0; i < 40; i += 1) {
-      if (await evalJs<boolean>(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail')?.textContent.includes('Active v2')`)) break;
+      if (await evalJs<boolean>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail')?.textContent.includes('Active v2')`)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.equal(await evalJs<number>(cdp, `Math.round(document.querySelector('#pane-task-detail .imp-tasks-detail').scrollTop)`), 300);
+    assert.equal(await evalJs<number>(cdp, `Math.round(document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop)`), 300);
 
+    // Programmatic split collapse must reflect `collapsed` so navigating to another task clears `inert` and scrolls.
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    const colAttr = await evalJs<string | null>(cdp, `(() => {
+      const s = document.querySelector('#tasks');
+      s.setCollapsed(1, true);
+      return s.getAttribute('collapsed');
+    })()`);
+    assert.equal(colAttr, '1', 'split.setCollapsed reflects collapsed attribute');
     await evalJs(cdp, `window.__tasksM21.mounted.setParams({ view: 'tasks', task: 't-tall-2' })`);
     for (let i = 0; i < 40; i += 1) {
-      if (await evalJs<boolean>(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail')?.textContent.includes('Tall task t-tall-2')`)) break;
+      if (await evalJs<boolean>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail')?.textContent.includes('Tall task t-tall-2')`)) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.equal(await evalJs<number>(cdp, `document.querySelector('#pane-task-detail .imp-tasks-detail').scrollTop`), 0);
+    assert.equal(await evalJs<boolean>(cdp, `document.querySelector('#pane-tasks-detail').inert`), false, 'detail pane not stuck inert after navigation');
+    assert.equal(await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`), 0);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 220, y: 500, id: 1 }] });
+    for (let y = 460; y >= 260; y -= 40) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 220, y, id: 1 }] });
+      await new Promise((r) => setTimeout(r, 16));
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(
+      (await evalJs<number>(cdp, `document.querySelector('#pane-tasks-detail .imp-tasks-detail').scrollTop`)) > 50,
+      'mobile detail scrolls via touch after clearing collapsed state',
+    );
 
     await evalJs(cdp, `(async () => {
       const bb = document.querySelector('#pane-bottombar');
@@ -975,5 +1409,225 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
     assert.deepEqual(await evalJs<string[]>(cdp, `window.__tasksScrollTest.roErrs`), [], '0 ResizeObserver loop errors');
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(consoleErrors, []);
+  });
+
+  it('4. S4b: zero-flash frame-0 peekPage SWR, board-row seed, 0 dup deep-link GETs, warm reopen, Escape & CLS <= 0.01 across 3 viewports', async () => {
+    assert.ok(cdp);
+    s4bMode = true;
+    const waitReady = async (expr: string, label: string): Promise<void> => {
+      for (let i = 0; i < 120; i += 1) {
+        if (await evalJs<boolean>(cdp!, expr).catch(() => false)) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+    const tally = () => ({
+      summary: s4bReqs.filter((r) => r.url === '/api/tasks/summary').length,
+      list: s4bReqs.filter((r) => r.url.startsWith('/api/tasks?')).length,
+      detail: s4bReqs.filter((r) => r.url === '/api/tasks/t-s4b-1').length,
+    });
+    const hydratedExpr = `Boolean(window.__s4bReady && document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-1"]') && document.querySelector('.imp-tasks-shell [data-task-id="t-s4b-2"]'))`;
+
+    try {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+
+      // Cold deep-link /?view=tasks&task=t-s4b-1: <= 1 GET each for summary, list, detail.
+      s4bDelayMs = 40;
+      s4bReqs = [];
+      await evalJs(cdp, 'delete window.__s4bReady');
+      await cdp.send('Page.navigate', { url: `${origin}/?view=tasks&task=t-s4b-1` });
+      await waitReady(hydratedExpr, 'cold deep-link hydration');
+      await new Promise((r) => setTimeout(r, 300));
+      const coldCounts = tally();
+      assert.deepEqual(coldCounts, { summary: 1, list: 1, detail: 1 }, `cold deep-link GETs: ${JSON.stringify(s4bReqs)}`);
+      assert.equal(await evalJs<number>(cdp, `document.querySelectorAll('[data-part="decision-packet"]').length`), 2);
+
+      // Warm F5 deep-link reload: <= 1 GET each, all 304 via persisted ETag, 0 loading/empty flashes.
+      s4bReqs = [];
+      await evalJs(cdp, 'delete window.__s4bReady');
+      await cdp.send('Page.reload', { ignoreCache: false });
+      await waitReady(hydratedExpr, 'warm F5 deep-link hydration');
+      await new Promise((r) => setTimeout(r, 300));
+      const warmF5Counts = { ...tally(), notModified: s4bReqs.filter((r) => r.status === 304).length };
+      assert.deepEqual(warmF5Counts, { summary: 1, list: 1, detail: 1, notModified: 3 }, `warm F5 GETs: ${JSON.stringify(s4bReqs)}`);
+      assert.deepEqual(await evalJs<string[]>(cdp, 'window.__s4b.readFlashes()'), [], '0 flashes on warm F5');
+
+      // Seeded cold switch to t-s4b-3 with 220ms delay: frame-0 header/summary/owner, quiet 0-120ms, skeleton after 120ms, CLS <= 0.01.
+      s4bDelayMs = 220;
+      const seedRes = await evalJs<{
+        frame0State: string; seeded: string; hasTitle: boolean; hasSummary: boolean; hasSkel0: boolean;
+        hasSkel150: boolean; cls: { total: number; entries: unknown[] };
+      }>(cdp, `(async () => {
+        window.__s4b.resetShifts();
+        window.__s4b.navigate({ task: 't-s4b-3' });
+        const d = document.querySelector('.imp-tasks-detail');
+        const frame0State = d?.dataset.loadState || '';
+        const seeded = d?.dataset.seeded || '';
+        const hasTitle = (d?.textContent || '').includes('Cold unseeded body task');
+        const hasSummary = (d?.textContent || '').includes('Concise summary for t-s4b-3.');
+        const hasSkel0 = Boolean(d?.querySelector('imp-skeleton'));
+        await new Promise((r) => setTimeout(r, 150));
+        const hasSkel150 = Boolean(d?.querySelector('.imp-tasks-detail-seed-slot imp-skeleton'));
+        for (let i = 0; i < 40; i += 1) {
+          if (d?.querySelector('[data-msg-id="m-t-s4b-3"]')) break;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return { frame0State, seeded, hasTitle, hasSummary, hasSkel0, hasSkel150, cls: window.__s4b.readShifts() };
+      })()`);
+      assert.equal(seedRes.frame0State, 'content');
+      assert.equal(seedRes.seeded, 'true');
+      assert.equal(seedRes.hasTitle, true);
+      assert.equal(seedRes.hasSummary, true);
+      assert.equal(seedRes.hasSkel0, false, 'seed skeleton quiet at frame 0');
+      assert.equal(seedRes.hasSkel150, true, 'seed skeleton appears after >=120ms');
+      assert.ok(seedRes.cls.total <= 0.01, `seeded detail CLS ${seedRes.cls.total} > 0.01: ${JSON.stringify(seedRes.cls.entries)}`);
+
+      // Populate t-s4b-2 and Explore in L1, then verify warm needs_you -> explore & board remount with 0 flashes.
+      s4bDelayMs = 80;
+      await evalJs(cdp, `window.__s4b.navigate({ task: 't-s4b-2' })`);
+      await waitReady(`Boolean(document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-2"]'))`, 't-s4b-2');
+      await evalJs(cdp, `window.__s4b.navigate({ tab: 'explore' })`);
+      await waitReady(`Boolean(document.querySelector('.imp-tasks-workstream'))`, 'explore');
+      await new Promise((r) => setTimeout(r, 140));
+      await evalJs(cdp, `window.__s4b.navigate({ tab: 'global', filter: 'needs_you' })`);
+      await new Promise((r) => setTimeout(r, 120));
+
+      const tabSwap = await evalJs<{ state: string; hasWs: boolean; flashes: string[] }>(cdp, `(async () => {
+        window.__s4b.resetFlashes(true);
+        window.__s4b.navigate({ tab: 'explore', filter: '' });
+        const sh = document.querySelector('.imp-tasks-shell');
+        const state = sh?.dataset.loadState || '';
+        const hasWs = Boolean(sh?.querySelector('.imp-tasks-workstream'));
+        await new Promise((r) => setTimeout(r, 120));
+        return { state, hasWs, flashes: window.__s4b.readFlashes() };
+      })()`);
+      assert.equal(tabSwap.state, 'content');
+      assert.equal(tabSwap.hasWs, true);
+      assert.deepEqual(tabSwap.flashes, [], '0 flashes on warm needs_you -> explore');
+      await evalJs(cdp, `window.__s4b.navigate({ tab: 'global', filter: '', task: 't-s4b-1' })`);
+      await new Promise((r) => setTimeout(r, 120));
+
+      // Measure CLS, warm revisit latency, close->reopen, 0 flashes, Escape unwind & 0px overflow across 3 viewports.
+      const receipts: Record<string, unknown> = { coldCounts, warmF5Counts, seedCls: seedRes.cls.total };
+      const vps = [
+        { width: 1440, height: 900, dpr: 1, mobile: false, cpuRate: 1 },
+        { width: 443, height: 862, dpr: 2.44, mobile: true, cpuRate: 4 },
+        { width: 375, height: 812, dpr: 2, mobile: true, cpuRate: 1 },
+      ] as const;
+      for (const vp of vps) {
+        const tag = `${vp.width}x${vp.height}`;
+        await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width,
+          height: vp.height,
+          deviceScaleFactor: vp.dpr,
+          mobile: vp.mobile,
+        });
+        await cdp.send('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        await evalJs(cdp, `window.__s4b.navigate({ task: 't-s4b-1' }); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        await new Promise((r) => setTimeout(r, 120));
+        await cdp.send('Emulation.setCPUThrottlingRate', { rate: vp.cpuRate });
+
+        s4bReqs = [];
+        const m = await evalJs<{
+          swapMs: number; sameShell: boolean; hasFullA: boolean; hasFullB: boolean;
+          draftKept: boolean; flashes: string[]; switchCls: { total: number; entries: unknown[] };
+          ov: { doc: number; board: number; detail: number }; remountState: string;
+        }>(cdp, `(async () => {
+          const inp = document.querySelector('[data-part="thread-reply"]');
+          inp.value = 'keep-draft-a';
+          const shellBefore = document.querySelector('.imp-tasks-detail');
+          window.__s4b.resetFlashes(true);
+          window.__s4b.resetShifts();
+
+          window.__s4b.navigate({ task: 't-s4b-2' });
+          const hasFullB = Boolean(document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-2"]'));
+          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          const t0 = performance.now();
+          window.__s4b.navigate({ task: 't-s4b-1' });
+          const swapMs = Number((performance.now() - t0).toFixed(2));
+          const sameShell = document.querySelector('.imp-tasks-detail') === shellBefore;
+          const hasFullA = Boolean(document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-1"]'));
+          const draftKept = document.querySelector('[data-part="thread-reply"]')?.value === 'keep-draft-a';
+          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const switchCls = window.__s4b.readShifts();
+
+          // Warm board remount from peekPage (0 flashes).
+          window.__s4b.remountBoard();
+          const remountState = document.querySelector('.imp-tasks-shell')?.dataset.loadState || '';
+          await new Promise((r) => setTimeout(r, 120));
+          const flashes = window.__s4b.readFlashes();
+          const ov = window.__s4b.overflow();
+          return { swapMs, sameShell, hasFullA, hasFullB, draftKept, flashes, switchCls, ov, remountState };
+        })()`);
+
+        // Close via real Escape key (task-334), then reopen via real click and measure CLS + frame-0 reopen.
+        await evalJs(cdp, `document.querySelector('.imp-tasks-detail').focus({ preventScroll: true })`);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await waitReady(`!window.__s4b.getParams().task && document.getElementById('pane-task-detail').hidden`, `${tag} Escape close`);
+
+        const pt = await evalJs<{ x: number; y: number }>(cdp, `(() => {
+          const btn = document.querySelector('[data-task-id="t-s4b-1"] .imp-tasks-card-title-btn');
+          btn.scrollIntoView({ block: 'center' });
+          const r = btn.getBoundingClientRect();
+          window.__s4b.resetFlashes(true);
+          window.__s4b.resetShifts();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        })()`);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        await waitReady(`Boolean(document.querySelector('.imp-tasks-detail [data-msg-id="m-t-s4b-1"]'))`, `${tag} click reopen`);
+        await new Promise((r) => setTimeout(r, 150));
+        const reopen = await evalJs<{ flashes: string[]; cls: { total: number; entries: unknown[] }; ov: { doc: number; board: number; detail: number } }>(
+          cdp,
+          `({ flashes: window.__s4b.readFlashes(), cls: window.__s4b.readShifts(), ov: window.__s4b.overflow() })`,
+        );
+
+        await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+        if (SHOTS_DIR) {
+          mkdirSync(SHOTS_DIR, { recursive: true });
+          const { data } = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(resolve(SHOTS_DIR, `tasks_s4b_${tag}.png`), Buffer.from(data, 'base64'));
+        }
+
+        assert.equal(m.sameShell, true, `${tag} in-place detail swap`);
+        assert.equal(m.hasFullB, true, `${tag} frame-0 full t-s4b-2`);
+        assert.equal(m.hasFullA, true, `${tag} frame-0 full t-s4b-1`);
+        assert.equal(m.draftKept, true, `${tag} discussion draft preserved`);
+        assert.equal(m.remountState, 'content', `${tag} frame-0 board remount`);
+        assert.deepEqual(m.flashes, [], `${tag} 0 warm switch/remount flashes`);
+        assert.deepEqual(reopen.flashes, [], `${tag} 0 warm click-reopen flashes`);
+        assert.ok(m.switchCls.total <= 0.01, `${tag} switch CLS ${m.switchCls.total}: ${JSON.stringify(m.switchCls.entries)}`);
+        assert.ok(reopen.cls.total <= 0.01, `${tag} reopen CLS ${reopen.cls.total}: ${JSON.stringify(reopen.cls.entries)}`);
+        assert.deepEqual(m.ov, { doc: 0, board: 0, detail: 0 }, `${tag} 0px overflow`);
+        assert.deepEqual(reopen.ov, { doc: 0, board: 0, detail: 0 }, `${tag} reopen 0px overflow`);
+
+        const budgetMs = vp.mobile ? 40 : 16;
+        receipts[tag] = {
+          cpuRate: vp.cpuRate,
+          swapMs: m.swapMs,
+          switchCls: m.switchCls.total,
+          reopenCls: reopen.cls.total,
+          flashes: m.flashes.length + reopen.flashes.length,
+          overflow: Math.max(m.ov.doc, m.ov.board, m.ov.detail, reopen.ov.doc, reopen.ov.board, reopen.ov.detail),
+          reqs304: s4bReqs.filter((r) => r.status === 304).length,
+          reqsTotal: s4bReqs.length,
+          withinBudget: m.swapMs <= budgetMs,
+        };
+      }
+      console.log(`S4B_CDP_RECEIPTS ${JSON.stringify(receipts)}`);
+      assert.deepEqual(pageErrors, []);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 }).catch(() => undefined);
+      s4bMode = false;
+      s4bDelayMs = 0;
+    }
   });
 });

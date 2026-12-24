@@ -1,4 +1,18 @@
 // Code-fence-safe message token parsing, aux/artifact resolution & strict-CSP frame payloads.
+import {isInsideUrl, maskCodeAndEmbeds, maskCodeSpans} from './mention_mask.js';
+
+export {maskCodeSpans};
+export {
+  type AttachmentThumbWidth,
+  type MessageAttachment,
+  type ResolvedAttachmentThumb,
+  SWARM_THUMB_MOBILE_BREAKPOINT_PX,
+  isRasterThumbMime,
+  parseBlobThumbWidth,
+  parseMessageAttachments,
+  resolveAttachmentThumb,
+  resolveThumbTier,
+} from './mention_mask.js';
 const GENERIC_HUMAN_HANDLES = new Set(['', 'human', 'owner', 'local', 'user', 'you']);
 const NON_HUMAN_PREFIX_RE = /^(?:agent|role|system|store|node):/i;
 
@@ -38,12 +52,12 @@ export const MAX_INLINE_FRAME_PX = 720;
 export const MAX_INLINE_HTML_BYTES = 196_608;
 export const SWARM_MENTIONS_PROVIDER_ID = 'swarm.omnibox.mentions' as const;
 export const MENTION_TRIGGER_RE = /(?:^|[\s(])@([a-z0-9._:-]*)$/i;
+const MAX_MENTION_LEN = 96;
 const MENTION_LEAD_SRC = '(^|[^a-zA-Z0-9._%+/=:&?#@\\\\-])';
-const MENTION_BODY_SRC = '(role:[a-z0-9][a-z0-9._-]{0,90}|[a-z0-9][a-z0-9._-]{0,95})';
+const MENTION_BODY_SRC = '(role:[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)';
 const MENTION_TAIL_SRC = '(?![a-zA-Z0-9._@-])';
 const MENTION_RE_SRC = `${MENTION_LEAD_SRC}@${MENTION_BODY_SRC}${MENTION_TAIL_SRC}`;
-const URL_PREFIX_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|www\.)/i;
-const TRAILING_MENTION_PUNCT_RE = /[.,;:!?)]+$/;
+const TRAILING_MENTION_PUNCT_RE = /[.,;:!?)-]+$/;
 
 export type KnowledgeKind =
   | 'doc' | 'report' | 'plot' | 'dataset' | 'snapshot' | 'decision' | 'runbook' | 'note' | 'artifact';
@@ -297,112 +311,32 @@ export function isSelfMentionTarget(raw: string, selfId?: string): boolean {
   return !/[@:]/.test(s) && s.toLowerCase() === self;
 }
 
-/** Masks fenced (``` / ~~~) and inline backtick code spans with spaces, preserving `\n` and offsets. */
-export function maskCodeSpans(src: string): string {
-  const n = src.length;
-  const out: string[] = [];
-  let i = 0;
-  let bol = true;
-
-  while (i < n) {
-    if (bol) {
-      let sp = i;
-      while (sp < n && sp - i < 3 && src[sp] === ' ') sp++;
-      const ch = src[sp];
-      if (ch === '`' || ch === '~') {
-        let fe = sp;
-        while (fe < n && src[fe] === ch) fe++;
-        const flen = fe - sp;
-        if (flen >= 3) {
-          let le = src.indexOf('\n', fe);
-          if (le < 0) le = n;
-          if (ch !== '`' || !src.slice(fe, le).includes('`')) {
-            let cur = le < n ? le + 1 : n;
-            let end = n;
-            while (cur < n) {
-              let nl = src.indexOf('\n', cur);
-              if (nl < 0) nl = n;
-              let cs = cur;
-              while (cs < nl && cs - cur < 3 && src[cs] === ' ') cs++;
-              let ce = cs;
-              while (ce < nl && src[ce] === ch) ce++;
-              if (ce - cs >= flen && src.slice(ce, nl).trim() === '') {
-                end = nl < n ? nl + 1 : n;
-                break;
-              }
-              cur = nl < n ? nl + 1 : n;
-            }
-            for (let k = i; k < end; k++) out.push(src[k] === '\n' ? '\n' : ' ');
-            i = end;
-            bol = true;
-            continue;
-          }
-        }
-      }
-    }
-
-    const c = src[i]!;
-    if (c === '`') {
-      let te = i;
-      while (te < n && src[te] === '`') te++;
-      const tlen = te - i;
-      let s = te;
-      let closeEnd = -1;
-      while (s < n) {
-        const idx = src.indexOf('`', s);
-        if (idx < 0) break;
-        let runEnd = idx;
-        while (runEnd < n && src[runEnd] === '`') runEnd++;
-        if (runEnd - idx === tlen) { closeEnd = runEnd; break; }
-        s = runEnd;
-      }
-      if (closeEnd > 0) {
-        for (let k = i; k < closeEnd; k++) out.push(src[k] === '\n' ? '\n' : ' ');
-        i = closeEnd;
-        bol = src[closeEnd - 1] === '\n';
-        continue;
-      }
-      for (let k = i; k < te; k++) out.push(src[k]!);
-      i = te;
-      bol = false;
-      continue;
-    }
-
-    out.push(c);
-    bol = c === '\n';
-    i++;
-  }
-  return out.join('');
-}
-
-/** Masks both code spans/fences AND `<html-inline>`/`<html-widget>` blocks so CSS `@import`/`@media` never emit mentions. */
-function maskCodeAndEmbeds(src: string): string {
-  const masked = maskCodeSpans(src);
-  const lower = masked.toLowerCase();
-  if (!lower.includes('<html-inline') && !lower.includes('<html-widget')) return masked;
-  return masked.replace(/<(html-inline|html-widget)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi, (m) => m.replace(/[^\n]/g, ' '));
-}
-
-function isInsideUrl(text: string, atStart: number): boolean {
-  let i = atStart - 1;
-  while (i >= 0 && !/[\s<>"'`]/.test(text[i]!)) i--;
-  if (i + 1 >= atStart) return false;
-  return URL_PREFIX_RE.test(text.slice(i + 1, atStart));
-}
-
-function normalizeMentionMatch(raw: string): { readonly target: string; readonly isRole: boolean; readonly trail: string } | null {
+function normalizeMentionMatch(
+  raw: string,
+  text: string,
+  endIdx: number,
+): { readonly target: string; readonly isRole: boolean; readonly trail: string } | null {
+  if (raw.length === 4 && raw.toLowerCase() === 'role' && text[endIdx] === ':') return null;
   const clean = raw.replace(TRAILING_MENTION_PUNCT_RE, '');
-  if (!clean || clean.toLowerCase() === 'role:') return null;
+  if (!clean || clean.length > MAX_MENTION_LEN) return null;
   const isRole = clean.toLowerCase().startsWith('role:');
+  if (isRole && (clean.length <= 5 || !/[a-z0-9]/i.test(clean[5]!))) return null;
+  if (text[endIdx] === ':') {
+    let k = endIdx + 1;
+    while (k < text.length && (text[k] === '.' || text[k] === ':' || text[k] === '-')) k++;
+    if (k < text.length && /[a-z0-9_]/i.test(text[k]!)) return null;
+  }
   return { target: isRole ? clean.toLowerCase() : clean, isRole, trail: raw.slice(clean.length) };
 }
 
-/** Extracts unique `@agent` and `@role:<name>` targets outside code spans/fences, URLs, and `<html-*>` blocks. */
+/** Extracts unique `@agent` and `@role:<name>` targets outside code spans/fences, URLs, HTML `<code>`/`<pre>`/`<script>`, and `<html-inline>`/`<html-widget>`. */
 export function extractMentions(text: string): readonly string[] {
   if (!text.includes('@')) return [];
+  const masked = maskCodeAndEmbeds(text);
+  if (!masked.includes('@')) return [];
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const sp of splitMentionSpans(maskCodeAndEmbeds(text))) {
+  for (const sp of splitMentionSpans(masked, true)) {
     if (sp.kind !== 'mention') continue;
     const key = sp.target.toLowerCase();
     if (!seen.has(key)) { seen.add(key); out.push(sp.target); }
@@ -546,7 +480,8 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
   if (!text.includes('@') && !text.includes('aux://') && !text.includes('artifact://') && !text.includes('node:')) {
     return [{ kind: 'text', text }];
   }
-  const scan = text.includes('`') || text.includes('~~~') ? maskCodeSpans(text) : text;
+  const scan = text.includes('`') || text.includes('~') || text.includes('<') ? maskCodeAndEmbeds(text) : text;
+  const urlCache = [0, 0, -1];
   const re = new RegExp(
     `\\[([^\\]\\n]{1,160})\\]\\((aux|artifact):\\/\\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})\\)|\\b(aux|artifact):\\/\\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,79})|${MENTION_RE_SRC}|\\bnode:([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})`,
     'gi',
@@ -584,7 +519,9 @@ export function tokenizeSwarmInline(text: string): readonly InlineToken[] {
     } else if (m[7]) {
       const lead = m[6] ?? '';
       const atStart = m.index + lead.length;
-      const norm = isInsideUrl(scan, atStart) ? null : normalizeMentionMatch(m[7]);
+      const norm = isInsideUrl(scan, atStart, urlCache)
+        ? null
+        : normalizeMentionMatch(m[7], scan, m.index + m[0].length);
       if (!norm) continue;
       if (atStart > cursor) pushText(text.slice(cursor, atStart));
       out.push({ kind: 'mention', handle: `@${norm.target}`, target: norm.target, isRole: norm.isRole });
@@ -737,16 +674,21 @@ type MentionSpan =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'mention'; readonly handle: string; readonly target: string; readonly isRole: boolean };
 
-function splitMentionSpans(text: string): readonly MentionSpan[] {
+function splitMentionSpans(text: string, preMasked = false): readonly MentionSpan[] {
   if (!text.includes('@')) return [{ kind: 'text', text }];
-  const scan = text.includes('`') || text.includes('~~~') ? maskCodeSpans(text) : text;
+  const scan = preMasked
+    ? text
+    : (text.includes('`') || text.includes('~') || text.includes('<') ? maskCodeAndEmbeds(text) : text);
+  const urlCache = [0, 0, -1];
   const re = new RegExp(MENTION_RE_SRC, 'gi');
   const out: MentionSpan[] = [];
   let cursor = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(scan)) !== null) {
     const atStart = m.index + (m[1]?.length ?? 0);
-    const norm = isInsideUrl(scan, atStart) ? null : normalizeMentionMatch(m[2]!);
+    const norm = isInsideUrl(scan, atStart, urlCache)
+      ? null
+      : normalizeMentionMatch(m[2]!, scan, m.index + m[0].length);
     if (!norm) continue;
     if (atStart > cursor) out.push({ kind: 'text', text: text.slice(cursor, atStart) });
     out.push({ kind: 'mention', handle: `@${norm.target}`, target: norm.target, isRole: norm.isRole });

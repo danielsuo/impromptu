@@ -1,0 +1,274 @@
+name = "acp"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+default_enabled = false
+description = "Universal Agent Client Protocol (ACP v1) JSON-RPC 2.0 stdio peer agent runtime with built-in agy (agy ACP CLI), gemini (Gemini CLI), opencode (OpenCode CLI), and muse (Meta Muse Code CLI) presets plus custom ACP profiles."
+cmd = ["impromptu-acp"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[contracts]
+agent_runtime = 1
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[setup]
+require_any_binary = true
+docs_url = "https://agentclientprotocol.com/"
+last_verified = "2026-12-24"
+update_instructions = "Re-run your chosen ACP CLI's login command to switch accounts, or rotate any preset API key by creating a replacement in its provider console, saving it here (or running `imp secret set <KEY> --plugin acp`) to overwrite atomically without restarting, and revoking the old key. Disabling this plugin keeps stored keys intact."
+
+[[setup.steps]]
+id = "detect"
+kind = "detect"
+title = "Check installed ACP CLIs and credentials"
+body = "Impromptu checks for any supported ACP CLI (`agy`, `gemini`, `opencode`, or `muse`), active preset sign-in, and any configured provider API key in your keychain, vault, or environment."
+
+[[setup.steps]]
+id = "install"
+kind = "install"
+title = "Install one ACP-compatible CLI"
+body = "You only need one CLI for the preset you plan to use (Gemini CLI, OpenCode, Meta Muse Code, or AGY). Pick its install recipe below; Impromptu asks for confirmation before running it."
+url = "https://agentclientprotocol.com/"
+url_label = "ACP documentation"
+
+[[setup.steps]]
+id = "auth"
+kind = "auth"
+title = "Sign in with your chosen ACP CLI (simplest)"
+body = "Sign in once using your preset's CLI (`gemini`, `opencode auth login`, `muse login`, or `agy acp --login`). For headless or API-metered runs, skip to the API key step below."
+url = "https://agentclientprotocol.com/"
+url_label = "ACP documentation"
+
+[[setup.steps]]
+id = "secret"
+kind = "secret"
+optional = true
+title = "Or add a provider API key for your preset"
+body = "Add only the key your selected preset needs (GEMINI_API_KEY, META_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY), or grant access to an existing global key. Stored keys override environment variables and are never written to config.toml."
+
+[[setup.steps]]
+id = "verify"
+kind = "verify"
+title = "Verify and enable"
+body = "Confirm the readiness check shows Ready (or re-run `imp plugin setup acp`), then enable the ACP plugin and choose your preset."
+
+[[setup.requires_binaries]]
+name = "AGY ACP CLI (agy preset)"
+binary = "agy"
+config_key = "agy_binary_path"
+optional = true
+any_of = "acp_cli"
+version_args = ["--version"]
+version_regex = '(\d+\.\d+\.\d+)'
+docs_url = "https://agentclientprotocol.com/"
+manual_uninstall_instructions = "Remove the installed agy binary (default ~/.local/bin/agy) and any associated CLI config directory."
+
+[[setup.requires_binaries]]
+name = "Gemini CLI (gemini preset)"
+binary = "gemini"
+config_key = "gemini_binary_path"
+optional = true
+any_of = "acp_cli"
+version_args = ["--version"]
+version_regex = '(\d+\.\d+\.\d+)'
+docs_url = "https://github.com/google-gemini/gemini-cli"
+install.macos = [
+  { id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "gemini-cli"] },
+]
+uninstall.macos = [
+  { id = "brew", manager = "brew", cmd = ["brew", "uninstall", "gemini-cli"] },
+]
+install.linux = [
+  { id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "gemini-cli"] },
+]
+uninstall.linux = [
+  { id = "brew", manager = "brew", cmd = ["brew", "uninstall", "gemini-cli"] },
+]
+
+[[setup.requires_binaries]]
+name = "OpenCode CLI (opencode preset)"
+binary = "opencode"
+config_key = "opencode_binary_path"
+optional = true
+any_of = "acp_cli"
+version_args = ["--version"]
+version_regex = '(\d+\.\d+\.\d+)'
+docs_url = "https://opencode.ai/docs/cli/acp/"
+install.macos = [
+  { id = "brew", label = "Homebrew", manager = "brew", requires_bin = "brew", cmd = ["brew", "install", "anomalyco/tap/opencode-v2"] },
+  { id = "npm", label = "npm global", manager = "npm", requires_bin = "npm", cmd = ["npm", "install", "-g", "@opencode/cli"] },
+]
+uninstall.macos = [
+  { id = "brew", manager = "brew", cmd = ["brew", "uninstall", "anomalyco/tap/opencode-v2"] },
+  { id = "npm", manager = "npm", cmd = ["npm", "uninstall", "-g", "@opencode/cli"] },
+]
+install.linux = [
+  { id = "npm", label = "npm global", manager = "npm", requires_bin = "npm", cmd = ["npm", "install", "-g", "@opencode/cli"] },
+]
+uninstall.linux = [
+  { id = "npm", manager = "npm", cmd = ["npm", "uninstall", "-g", "@opencode/cli"] },
+]
+
+[[setup.requires_binaries]]
+name = "Meta Muse Code CLI (muse preset)"
+binary = "muse"
+config_key = "muse_binary_path"
+optional = true
+any_of = "acp_cli"
+version_args = ["--version"]
+version_regex = '(\d+\.\d+\.\d+)'
+docs_url = "https://dev.meta.ai/docs/muse-code"
+manual_uninstall_instructions = "Remove the installed muse binary from PATH per https://dev.meta.ai/docs/muse-code."
+install.macos = [
+  { id = "script", label = "Official Muse Code installer", manager = "script", requires_bin = "curl", shell = "curl -fsSL https://dev.meta.ai/install.sh | bash", docs_url = "https://dev.meta.ai/docs/muse-code" },
+]
+install.linux = [
+  { id = "script", label = "Official Muse Code installer", manager = "script", requires_bin = "curl", shell = "curl -fsSL https://dev.meta.ai/install.sh | bash", docs_url = "https://dev.meta.ai/docs/muse-code" },
+]
+
+[setup.auth]
+label = "ACP preset authentication (AGY / Gemini / OpenCode / Muse Code)"
+probe_rpc = "agent_runtime/auth_status"
+probe_format = "json"
+ok_json_path = "authenticated"
+satisfies_secrets = ["GEMINI_API_KEY", "META_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+docs_url = "https://agentclientprotocol.com/"
+help = "Sign in with your selected ACP CLI (`agy acp --login`, `gemini`, `opencode auth login`, or `muse login`), or store a provider API key."
+
+[[setup.secrets]]
+key = "GEMINI_API_KEY"
+label = "Gemini API Key"
+optional = true
+placeholder = "AIza..."
+key_prefix = "AIza"
+format_hint = "Starts with AIza with no spaces or quotes."
+help_url = "https://aistudio.google.com/apikey"
+find_instructions = "Sign in to Google AI Studio, open API keys, click Create API key, select or create a project, and copy the generated key."
+update_instructions = "Create a new key in Google AI Studio, save it via the Update key action or `imp secret set GEMINI_API_KEY --plugin acp` (overwrites atomically with no restart), then delete the old key in AI Studio. Run `imp secret delete GEMINI_API_KEY --plugin acp` to remove the stored key."
+validate = { kind = "http_get", url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", header = "x-goog-api-key" }
+shared_with = ["gemini", "models"]
+description = "Optional when signed in with OAuth; used by the `gemini`, `agy`, and `opencode` ACP presets (shared key_fp8 bucket)."
+
+[[setup.secrets]]
+key = "META_API_KEY"
+label = "Meta Model API Key"
+optional = true
+placeholder = "LLM_..."
+key_prefix = "LLM_"
+format_hint = "Starts with LLM_ with no spaces or quotes."
+help_url = "https://dev.meta.ai/api-keys"
+find_instructions = "Sign in to the Meta AI developer portal, open API Keys, create a new key, and copy it immediately."
+update_instructions = "Create a replacement key at the Meta AI developer portal, save it via the Update key action or `imp secret set META_API_KEY --plugin acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete META_API_KEY --plugin acp` to remove the stored key."
+validate = { kind = "auth_probe" }
+description = "Optional when signed in with `muse login`; required for non-interactive or pay-as-you-go `muse` ACP preset billing."
+
+[[setup.secrets]]
+key = "ANTHROPIC_API_KEY"
+label = "Anthropic API Key"
+optional = true
+placeholder = "sk-ant-..."
+key_prefix = "sk-ant-"
+format_hint = "Starts with sk-ant- with no spaces or quotes."
+help_url = "https://platform.claude.com/keys/api-keys"
+find_instructions = "Sign in to the Claude Console, open API Keys, choose a workspace, click Create Key, give it a name, and copy the key immediately (it is shown once)."
+update_instructions = "Create a replacement key in the Claude Console, save it via the Update key action or `imp secret set ANTHROPIC_API_KEY --plugin acp` (overwrites atomically with no restart), then disable or delete the old key. Run `imp secret delete ANTHROPIC_API_KEY --plugin acp` to remove the stored key."
+validate = { kind = "http_get", url = "https://api.anthropic.com/v1/models?limit=1", header = "x-api-key", extra_headers = { anthropic-version = "2023-06-01" } }
+shared_with = ["claude"]
+description = "Optional Anthropic API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `claude`)."
+
+[[setup.secrets]]
+key = "OPENAI_API_KEY"
+label = "OpenAI API Key"
+optional = true
+placeholder = "sk-..."
+key_prefix = "sk-"
+format_hint = "Starts with sk- (typically sk-proj- for project keys) with no spaces or quotes."
+help_url = "https://platform.openai.com/api-keys"
+find_instructions = "Sign in to OpenAI Platform, open API keys, click Create new secret key, pick a project and name, and copy the key immediately (it cannot be viewed again)."
+update_instructions = "Create a new secret key in OpenAI Platform, save it via the Update key action or `imp secret set OPENAI_API_KEY --plugin acp` (overwrites atomically with no restart), then revoke the old key. Run `imp secret delete OPENAI_API_KEY --plugin acp` to remove the stored key."
+validate = { kind = "http_get", url = "https://api.openai.com/v1/models", header = "Authorization: Bearer" }
+shared_with = ["codex"]
+description = "Optional OpenAI API key for `opencode` or custom ACP agents (shares key_fp8 quota bucket with `codex`)."
+
+[[groups]]
+name = "acp"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Universal Agent Client Protocol (ACP v1) JSON-RPC 2.0 stdio peer agent runtime (agy, gemini, opencode, muse, and custom ACP profiles)."
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.acp"
+"x-category" = "plugins"
+"x-title" = "ACP Agent Runtime"
+"x-description" = "Universal Agent Client Protocol (ACP v1) stdio runtime presets (agy, gemini, opencode, muse), custom ACP profiles, timeouts, client capabilities, and usage/quota credential binding."
+"x-order" = 45
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+preset = { type = ["string", "null"], minLength = 1, maxLength = 64, default = "gemini", title = "Default ACP preset or profile", description = "Built-in preset (`agy`, `gemini`, `opencode`, `muse`) or custom key in `[plugins.acp.profiles.<name>]`; pass null when supplying an inline `command`.", "x-reload" = "hot" }
+agy_binary_path = { type = ["string", "null"], minLength = 1, title = "AGY ACP CLI (`agy`) path override", description = "Optional executable path override for the `agy` preset (defaults to `agy` on PATH).", "x-reload" = "hot", "x-advanced" = true }
+gemini_binary_path = { type = ["string", "null"], minLength = 1, title = "Gemini CLI (`gemini`) path override", description = "Optional executable path override for the `gemini` preset (defaults to `gemini` on PATH).", "x-reload" = "hot", "x-advanced" = true }
+opencode_binary_path = { type = ["string", "null"], minLength = 1, title = "OpenCode CLI (`opencode`) path override", description = "Optional executable path override for the `opencode` preset (defaults to `opencode` on PATH).", "x-reload" = "hot", "x-advanced" = true }
+muse_binary_path = { type = ["string", "null"], minLength = 1, title = "Muse Code CLI (`muse`) path override", description = "Optional executable path override for the `muse` preset (defaults to `muse` on PATH).", "x-reload" = "hot", "x-advanced" = true }
+command = { type = ["string", "null"], minLength = 1, title = "Custom ACP command override", description = "Optional direct executable overriding the selected preset binary for custom ACP agents.", "x-reload" = "hot", "x-advanced" = true }
+args = { type = ["array", "null"], items = { type = "string" }, title = "Custom ACP argv override", description = "Optional full argument list replacing the preset default arguments.", "x-reload" = "hot", "x-advanced" = true }
+extra_args = { type = "array", items = { type = "string" }, default = [], title = "Extra ACP CLI arguments", description = "Additional arguments appended after the preset or profile arguments (e.g. `[\"--process-per-session\"]` for `agy`).", "x-reload" = "hot", "x-advanced" = true }
+env = { type = "object", additionalProperties = { type = "string" }, default = {}, title = "Non-secret environment overrides", description = "Non-secret environment variables merged after child environment scrubbing (secret and loader-injection keys are rejected).", "x-reload" = "hot", "x-advanced" = true }
+env_passthrough = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowlisted environment passthrough", description = "Exact environment variable names preserved across child environment scrubbing (loader-injection names are rejected).", "x-reload" = "hot", "x-advanced" = true }
+default_mode = { type = ["string", "null"], minLength = 1, title = "Initial ACP session mode", description = "Optional ACP `session/set_mode` identifier applied after opening a session.", "x-reload" = "hot" }
+config_options = { type = "object", additionalProperties = { type = ["string", "boolean", "integer", "number"] }, default = {}, title = "Initial ACP session config options", description = "Optional ACP `session/set_config_option` map applied after opening a session.", "x-reload" = "hot", "x-advanced" = true }
+provider_family = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Provider family override", description = "Optional provider family slug used for unified `effective_bucket_key` accounting on multi-provider or custom ACP profiles.", "x-reload" = "hot", "x-advanced" = true }
+credential_mode = { type = "string", enum = ["auto", "api_key", "subscription", "enterprise"], default = "auto", title = "Usage credential binding mode", description = "Selects shared API-key `key_fp8` merging, isolated per-preset subscription windows, or shared enterprise pool accounting.", "x-reload" = "hot" }
+api_key_fp8 = { type = ["string", "null"], minLength = 8, maxLength = 8, title = "API key HMAC fingerprint (key_fp8)", description = "Optional 8-char lowercase hex HMAC fingerprint for shared API-key bucket correlation (never store raw API keys).", "x-reload" = "hot", "x-advanced" = true }
+api_key_scope = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "API key bucket scope", description = "Optional scope suffix on `<provider>:api_key:<key_fp8>:<scope>` (defaults to `default`).", "x-reload" = "hot", "x-advanced" = true }
+subscription_plan = { type = ["string", "null"], minLength = 1, maxLength = 64, title = "Subscription plan tier", description = "Optional subscription tier label (e.g. `pro`, `power`) recorded on isolated subscription usage events.", "x-reload" = "hot", "x-advanced" = true }
+subscription_windows = { type = "array", items = { type = "string", minLength = 1, maxLength = 64 }, default = [], title = "Subscription quota windows", description = "Optional rolling window slugs (e.g. `[\"window_5h\", \"window_7d\"]`) overriding preset defaults.", "x-reload" = "hot", "x-advanced" = true }
+enterprise_pool_key = { type = ["string", "null"], minLength = 1, maxLength = 128, title = "Enterprise quota pool key", description = "Shared enterprise or cloud capacity pool key (required when `credential_mode = \"enterprise\"`).", "x-reload" = "hot", "x-advanced" = true }
+handshake_timeout_ms = { type = "integer", minimum = 100, maximum = 300000, default = 15000, title = "Handshake timeout (ms)", description = "Timeout in milliseconds for ACP `initialize` and session open RPCs.", "x-reload" = "hot" }
+turn_timeout_ms = { type = "integer", minimum = 100, maximum = 86400000, default = 1800000, title = "Turn timeout (ms)", description = "Maximum duration in milliseconds for a single ACP `session/prompt` turn.", "x-reload" = "hot" }
+shutdown_grace_ms = { type = "integer", minimum = 50, maximum = 60000, default = 3000, title = "Shutdown grace period (ms)", description = "Grace window in milliseconds before escalating PGID SIGTERM to SIGKILL on close or timeout.", "x-reload" = "hot", "x-advanced" = true }
+interaction_timeout_ms = { type = "integer", minimum = 100, maximum = 3600000, default = 300000, title = "Permission timeout (ms)", description = "Fail-closed timeout hint in milliseconds attached to `session/request_permission` prompts.", "x-reload" = "hot" }
+
+[groups.config_schema.properties.client_capabilities]
+type = "object"
+additionalProperties = false
+default = { elicitation = false }
+title = "Advertised ACP clientCapabilities"
+description = "Capabilities advertised by `impromptu-acp` during the ACP `initialize` handshake (only implemented callbacks may be advertised)."
+"x-reload" = "hot"
+"x-advanced" = true
+
+[groups.config_schema.properties.client_capabilities.properties]
+elicitation = { type = "boolean", default = false }
+
+[groups.config_schema.properties.profiles]
+type = "object"
+default = {}
+title = "Custom ACP agent profiles"
+description = "User-defined ACP v1 agent profiles (`[plugins.acp.profiles.<name>]`) selectable via `preset = \"<name>\"` with zero code changes."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.profiles.additionalProperties]
+type = "object"
+additionalProperties = false
+required = ["command"]
+
+[groups.config_schema.properties.profiles.additionalProperties.properties]
+command = { type = "string", minLength = 1 }
+args = { type = "array", items = { type = "string" }, default = [] }
+env = { type = "object", additionalProperties = { type = "string" }, default = {} }
+env_passthrough = { type = "array", items = { type = "string", minLength = 1 }, default = [] }
+display_name = { type = ["string", "null"], minLength = 1 }
+provider_family = { type = "string", minLength = 1, maxLength = 64, default = "custom" }
+default_model = { type = ["string", "null"], minLength = 1 }
+default_mode = { type = ["string", "null"], minLength = 1 }
+api_key_env = { type = ["string", "null"], minLength = 1, maxLength = 64 }
+subscription_windows = { type = "array", items = { type = "string", minLength = 1, maxLength = 64 }, default = [] }
+client_capabilities = { type = ["object", "null"], additionalProperties = false, properties = { elicitation = { type = "boolean" } } }

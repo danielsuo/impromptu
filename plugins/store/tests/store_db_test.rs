@@ -254,23 +254,30 @@ fn events_drop_legacy_secondary_indexes_and_strip_node_put_body() {
     let ev_idxs: BTreeSet<_> = query_strings(&conn, ev_idx_sql, vec![], 0).into_iter().collect();
     assert!(!ev_idxs.contains("idx_events_target_seq") && !ev_idxs.contains("idx_events_kind_seq"));
 
-    let big = "x".repeat(2048);
+    let inline_body = json!({"kind": "task", "title": "Prune", "tags": ["rust"], "prompt": "x".repeat(2048)});
+    s.node_put(&cal("lead"), node_req(Some("task-inline"), inline_body.clone(), Some(0))).unwrap();
+    let huge = "x".repeat(impromptu_store::MAX_NODE_PUT_INLINE_BODY_BYTES + 1);
     s.node_put(
         &cal("lead"),
         node_req(
             Some("task-big"),
-            json!({"kind": "task", "title": "Prune", "tags": ["rust"], "prompt": big}),
+            json!({"kind": "task", "title": "Prune", "tags": ["rust"], "prompt": huge}),
             Some(0),
         ),
     )
     .unwrap();
     let evs = s.events_since(0, None).unwrap();
-    assert_eq!(evs.len(), 1);
+    assert_eq!(evs.len(), 2);
     assert_eq!(evs[0].kind, "node.put");
-    assert!(evs[0].payload.get("body").is_none());
     assert_eq!(
         evs[0].payload,
-        json!({"id": "task-big", "tags": [], "owner": "agent:lead", "version": 1, "title": "Prune"})
+        json!({"id": "task-inline", "tags": [], "owner": "agent:lead", "version": 1, "title": "Prune", "body": inline_body})
+    );
+    assert_eq!(evs[1].kind, "node.put");
+    assert!(evs[1].payload.get("body").is_none());
+    assert_eq!(
+        evs[1].payload,
+        json!({"id": "task-big", "tags": [], "owner": "agent:lead", "version": 1, "title": "Prune", "body_omitted": true})
     );
 }
 
@@ -1297,4 +1304,825 @@ fn delete_legacy_nodes_preserves_bare_topic_tagged_and_multi_tagged_nodes() {
     st.delete_legacy_nodes("MODEL", "model:").unwrap();
     assert!(st.events_since(seq, Some(100)).unwrap().is_empty());
     assert!(st.node_get("note-model").unwrap().is_some());
+}
+
+#[test]
+fn wal_reader_pool_empty_db_read_your_writes_schema_ddl_and_mode_ro() {
+    use impromptu_store::{
+        apply_tags, list_tag_summaries, node_tag_entries, open_sqlite_store, query_tags,
+        ApplyTagsReq, ColDef, ColType, Filter, IncomingTreeQuery, QueryTagsReq, SqliteBackend,
+        SqlVal, StoreBackend, StoreRead, StoreReadResult, TableQuery, TableSchema, TableSpec,
+        TaggedPageQuery,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("fresh_wal.db");
+    let backend = Arc::new(SqliteBackend::open(&db).unwrap());
+    assert!((4..=8).contains(&backend.read_pool_capacity()));
+    let st = Store::from_backend(Arc::clone(&backend) as Arc<dyn StoreBackend>);
+    let owner = Caller::new("human:owner");
+
+    let spec_v1 = TableSpec::from(&TableSchema {
+        name: "widgets",
+        columns: &[
+            ColDef { name: "id", ty: ColType::Text, nullable: false },
+            ColDef { name: "label", ty: ColType::Text, nullable: false },
+        ],
+        primary_key: "id",
+        indexes: &[],
+        versioned: true,
+    });
+    let spec_v2 = TableSpec::from(&TableSchema {
+        name: "widgets",
+        columns: &[
+            ColDef { name: "id", ty: ColType::Text, nullable: false },
+            ColDef { name: "label", ty: ColType::Text, nullable: false },
+            ColDef { name: "weight", ty: ColType::Int, nullable: false },
+        ],
+        primary_key: "id",
+        indexes: &[],
+        versioned: true,
+    });
+
+    // 1. Freshly created/empty DB before first write across all read surfaces.
+    assert!(st.node_get("missing").unwrap().is_none());
+    assert!(st.node_query(NodeQuery::default()).unwrap().is_empty());
+    assert!(st.edge_list(None, None).unwrap().is_empty());
+    assert!(st.events_since(0, None).unwrap().is_empty());
+    assert_eq!(st.head_seq().unwrap(), 0);
+    assert_eq!(st.sync_meta().unwrap().head_seq, 0);
+    assert_eq!(st.after_cursor().unwrap(), 0);
+    assert!(backend.active_nodes_page(None, 50).unwrap().is_empty());
+    assert!(list_tag_summaries(&st, None).unwrap().is_empty());
+    assert!(node_tag_entries(&st, None, Some("task"), Some(10)).unwrap().is_empty());
+    assert!(backend
+        .query_tagged_page(&TaggedPageQuery { tag: "task".into(), ..Default::default() })
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(backend
+        .query_incoming_tree(&IncomingTreeQuery {
+            root_id: "missing".into(),
+            edge_kinds: vec!["reply_to".into()],
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(backend
+        .try_read_table_spec(
+            &spec_v1,
+            StoreRead::TableQuery { table: "widgets".into(), query: TableQuery::default() },
+        )
+        .unwrap()
+        .is_none());
+    match st
+        .read(StoreRead::Snapshot {
+            reads: vec![
+                StoreRead::HeadSeq,
+                StoreRead::Nodes {
+                    owner: None,
+                    tags: vec!["task".into()],
+                    any_tags: vec![],
+                    exclude_tags: vec![],
+                    limit: Some(10),
+                },
+                StoreRead::Edges { src: None, dst: None, kind: None },
+            ],
+        })
+        .unwrap()
+    {
+        StoreReadResult::Snapshot(snap) => {
+            assert_eq!(snap.seq, 0);
+            assert_eq!(snap.results.len(), 3);
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    // 2. Strict immediate read-your-own-writes across node_put, edge_put, event_emit, tags,
+    //    table_* (including additive migration + drop_table), and Snapshot.
+    for i in 1..=24u64 {
+        let id = format!("n-{i}");
+        st.node_put(
+            &owner,
+            NodePutReq {
+                id: Some(id.clone()),
+                tags: vec!["item".into(), format!("batch:{}", i % 3)],
+                body: json!({ "i": i }),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+        let got = st.node_get(&id).unwrap().expect("immediate read-after-node_put");
+        assert_eq!(got.body["i"], json!(i));
+        let edge =
+            st.edge_put_kind(&owner, &id, &Handle::Node("root".into()), "child_of").unwrap();
+        assert_eq!(edge.kind, "child_of");
+        assert_eq!(st.edge_list(Some(&id), Some("node:root")).unwrap().len(), 1);
+        let ev = st.emit_event(&owner, "custom.ping", &id, Some(json!({ "i": i }))).unwrap();
+        let tail = st.events_since(ev.seq - 1, Some(10)).unwrap();
+        assert_eq!(tail.last().map(|e| e.seq), Some(ev.seq));
+        assert_eq!(st.head_seq().unwrap(), ev.seq);
+    }
+
+    apply_tags(
+        &st,
+        &owner,
+        ApplyTagsReq {
+            node_id: "n-1".into(),
+            add: vec!["pinned".into()],
+            remove: vec![],
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let pinned = query_tags(
+        &st,
+        QueryTagsReq {
+            tags: vec!["pinned".into()],
+            match_all: true,
+            exclude_tags: vec![],
+            node_id: None,
+            prefix: None,
+            limit: Some(10),
+        },
+    )
+    .unwrap();
+    assert_eq!(pinned.node_ids, vec!["n-1".to_string()]);
+
+    // Table create -> write -> pooled read -> additive ALTER TABLE -> pooled read -> drop_table.
+    backend.ensure_table_spec(&spec_v1).unwrap();
+    backend
+        .commit(
+            &[],
+            &[CommitOp::TablePut {
+                actor: "human:owner".into(),
+                table: "widgets".into(),
+                pk: SqlVal::Text("w1".into()),
+                values: BTreeMap::from([
+                    ("id".into(), SqlVal::Text("w1".into())),
+                    ("label".into(), SqlVal::Text("alpha".into())),
+                ]),
+                silent: false,
+            }],
+        )
+        .unwrap();
+    match st
+        .read(StoreRead::TableGet { table: "widgets".into(), pk: SqlVal::Text("w1".into()) })
+        .unwrap()
+    {
+        StoreReadResult::TableRow(Some(r)) => {
+            assert_eq!(r.columns.get("label"), Some(&SqlVal::Text("alpha".into())));
+        }
+        other => panic!("expected w1 row, got {other:?}"),
+    }
+    backend.ensure_table_spec(&spec_v2).unwrap();
+    match st
+        .read(StoreRead::TableQuery {
+            table: "widgets".into(),
+            query: TableQuery {
+                filters: vec![Filter::eq("id", SqlVal::Text("w1".into()))],
+                ..Default::default()
+            },
+        })
+        .unwrap()
+    {
+        StoreReadResult::TableRows(rows) => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].columns.get("weight"), Some(&SqlVal::Int(0)));
+        }
+        other => panic!("expected migrated w1 row, got {other:?}"),
+    }
+    assert!(backend.drop_table("widgets").unwrap());
+    assert!(backend
+        .try_read_table_spec(
+            &spec_v2,
+            StoreRead::TableGet { table: "widgets".into(), pk: SqlVal::Text("w1".into()) },
+        )
+        .unwrap()
+        .is_none());
+
+    // 3. `mode=ro` URI and `open_read_only`: reads live WAL commits via its own reader pool,
+    //    rejects all writes, and never creates missing database or sibling files.
+    let missing_ro = dir.path().join("does_not_exist.db");
+    let missing_uri = format!("file:{}?mode=ro", missing_ro.display());
+    assert!(open_sqlite_store(&missing_uri).is_err());
+    assert!(!missing_ro.exists());
+
+    let ro_uri = format!("file:{}?mode=ro", db.display());
+    let ro_backend = Arc::new(SqliteBackend::open(&ro_uri).unwrap());
+    assert!(ro_backend.is_read_only());
+    assert!((4..=8).contains(&ro_backend.read_pool_capacity()));
+    let ro_store = Store::from_backend(Arc::clone(&ro_backend) as Arc<dyn StoreBackend>);
+    assert_eq!(ro_store.node_get("n-24").unwrap().unwrap().body["i"], json!(24));
+    assert!(ro_store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("ro-denied".into()),
+                tags: vec!["item".into()],
+                body: json!({}),
+                expected_version: Some(0),
+            },
+        )
+        .is_err());
+    assert!(ro_backend.open_sibling("missing_sib.db").unwrap().is_none());
+    assert!(!dir.path().join("missing_sib.db").exists());
+
+    // Live commit on writer is immediately visible to `mode=ro` store.
+    st.node_put(
+        &owner,
+        NodePutReq {
+            id: Some("n-live".into()),
+            tags: vec!["item".into()],
+            body: json!({ "live": true }),
+            expected_version: Some(0),
+        },
+    )
+    .unwrap();
+    assert_eq!(ro_store.node_get("n-live").unwrap().unwrap().body["live"], json!(true));
+}
+
+#[test]
+fn wal_reader_pool_concurrent_readers_writer_checkpoints_and_multistore_isolation() {
+    use impromptu_store::{
+        ColDef, ColType, IncomingTreeQuery, SqliteBackend, SqlVal, StoreBackend, StoreRead,
+        StoreReadResult, StoreRouter, StoreSlot, TableQuery, TableSchema, TableSpec,
+        TaggedPageQuery,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_a = dir.path().join("primary.db");
+    let db_b = dir.path().join("attached.db");
+    let back_a = Arc::new(SqliteBackend::open(&db_a).unwrap());
+    let back_b = Arc::new(SqliteBackend::open(&db_b).unwrap());
+    let store_a = Store::from_backend(Arc::clone(&back_a) as Arc<dyn StoreBackend>);
+    let store_b = Store::from_backend(Arc::clone(&back_b) as Arc<dyn StoreBackend>);
+    let owner = Caller::new("human:owner");
+
+    let tbl = TableSpec::from(&TableSchema {
+        name: "kv_bench",
+        columns: &[
+            ColDef { name: "k", ty: ColType::Text, nullable: false },
+            ColDef { name: "v", ty: ColType::Int, nullable: false },
+        ],
+        primary_key: "k",
+        indexes: &[],
+        versioned: true,
+    });
+    back_a.ensure_table_spec(&tbl).unwrap();
+
+    // Seed primary and attached stores with disjoint markers and graph rows.
+    store_a
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("root".into()),
+                tags: vec!["feed".into(), "scope:primary".into()],
+                body: json!({ "store": "primary", "step": 0 }),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+    store_b
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("root".into()),
+                tags: vec!["feed".into(), "scope:attached".into()],
+                body: json!({ "store": "attached" }),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+
+    let router = StoreRouter::from_stores(vec![
+        StoreSlot {
+            alias: "default".into(),
+            store: store_a.clone(),
+            default_caller: owner.clone(),
+            primary: true,
+        },
+        StoreSlot {
+            alias: "aux".into(),
+            store: store_b.clone(),
+            default_caller: owner.clone(),
+            primary: false,
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        router.resolve(None).unwrap().store.node_get("root").unwrap().unwrap().body["store"],
+        json!("primary")
+    );
+    assert_eq!(
+        router
+            .resolve(Some("aux"))
+            .unwrap()
+            .store
+            .node_get("root")
+            .unwrap()
+            .unwrap()
+            .body["store"],
+        json!("attached")
+    );
+    drop(router);
+
+    // Hammer primary with 10 concurrent reader threads alongside continuous commits, immediate
+    // cross-connection read-your-writes assertions, and passive WAL checkpoints.
+    let published_step = Arc::new(AtomicU64::new(0));
+    let published_seq = Arc::new(AtomicU64::new(store_a.head_seq().unwrap()));
+    let done = Arc::new(AtomicBool::new(false));
+    let total_reads = Arc::new(AtomicU64::new(0));
+
+    let readers: Vec<_> = (0..10usize)
+        .map(|tid| {
+            let st = store_a.clone();
+            let b = Arc::clone(&back_a);
+            let st_aux = store_b.clone();
+            let pub_step = Arc::clone(&published_step);
+            let pub_seq = Arc::clone(&published_seq);
+            let done_flag = Arc::clone(&done);
+            let reads_cnt = Arc::clone(&total_reads);
+            std::thread::spawn(move || {
+                let mut local = 0u64;
+                while !done_flag.load(Ordering::Acquire) || local < 20 {
+                    // Snapshot committed milestone BEFORE acquiring pooled reader: reader MUST see
+                    // at least `min_seq` and `item-{min_step}` (zero stale-snapshot lag).
+                    let min_step = pub_step.load(Ordering::Acquire);
+                    let min_seq = pub_seq.load(Ordering::Acquire);
+                    match st
+                        .read(StoreRead::Snapshot {
+                            reads: vec![
+                                StoreRead::HeadSeq,
+                                StoreRead::Nodes {
+                                    owner: None,
+                                    tags: vec!["feed".into()],
+                                    any_tags: vec![],
+                                    exclude_tags: vec![],
+                                    limit: Some(25),
+                                },
+                                StoreRead::Edges {
+                                    src: None,
+                                    dst: Some("node:root".into()),
+                                    kind: Some("reply_to".into()),
+                                },
+                                StoreRead::EventsSince {
+                                    since_seq: min_seq.saturating_sub(5),
+                                    limit: Some(16),
+                                },
+                                StoreRead::TagCounts { prefix: Some("feed".into()) },
+                                StoreRead::TableQuery {
+                                    table: "kv_bench".into(),
+                                    query: TableQuery { limit: Some(10), ..Default::default() },
+                                },
+                            ],
+                        })
+                        .unwrap()
+                    {
+                        StoreReadResult::Snapshot(snap) => {
+                            assert!(
+                                snap.seq >= min_seq,
+                                "reader {tid} saw stale snapshot seq {} < committed {min_seq}",
+                                snap.seq
+                            );
+                            assert_eq!(
+                                snap.results[0],
+                                StoreReadResult::HeadSeq(snap.seq),
+                                "Snapshot must be repeatable-read within transaction"
+                            );
+                        }
+                        other => panic!("expected Snapshot, got {other:?}"),
+                    }
+                    if min_step > 0 {
+                        let must_exist = format!("item-{min_step}");
+                        let node = st.node_get(&must_exist).unwrap().unwrap_or_else(|| {
+                            panic!("reader {tid} missed committed node {must_exist}")
+                        });
+                        assert_eq!(node.body["step"], json!(min_step));
+                    }
+                    if local.is_multiple_of(4) {
+                        let page = b
+                            .query_tagged_page(&TaggedPageQuery {
+                                tag: "feed".into(),
+                                limit: Some(15),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert!(!page.items.is_empty());
+                        let _ = b
+                            .query_incoming_tree(&IncomingTreeQuery {
+                                root_id: "root".into(),
+                                edge_kinds: vec!["reply_to".into()],
+                                limit: Some(20),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        // Verify attached store stays strictly isolated under concurrent load.
+                        assert_eq!(
+                            st_aux.node_get("root").unwrap().unwrap().body["store"],
+                            json!("attached")
+                        );
+                        assert!(st_aux.node_get("item-1").unwrap().is_none());
+                    }
+                    local += 1;
+                }
+                reads_cnt.fetch_add(local, Ordering::Relaxed);
+            })
+        })
+        .collect();
+
+    // Separate checkpointer connection running concurrent PASSIVE/RESTART checkpoints.
+    let ckpt_db = db_a.clone();
+    let ckpt_done = Arc::clone(&done);
+    let checkpointer = std::thread::spawn(move || {
+        let c = Connection::open(&ckpt_db).unwrap();
+        c.busy_timeout(Duration::from_millis(5_000)).unwrap();
+        while !ckpt_done.load(Ordering::Acquire) {
+            let _: (i64, i64, i64) = c
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    for step in 1..=80u64 {
+        let id = format!("item-{step}");
+        let res = back_a
+            .commit(
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(id.clone()),
+                        tags: vec!["feed".into(), format!("mod:{}", step % 4)],
+                        owner: "human:owner".into(),
+                        body: json!({ "step": step, "payload": "x".repeat(256) }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:owner".into(),
+                        src: id.clone(),
+                        dst: Handle::Node("root".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                    CommitOp::TablePut {
+                        actor: "human:owner".into(),
+                        table: "kv_bench".into(),
+                        pk: SqlVal::Text(format!("k-{}", step % 8)),
+                        values: BTreeMap::from([
+                            ("k".into(), SqlVal::Text(format!("k-{}", step % 8))),
+                            ("v".into(), SqlVal::Int(step as i64)),
+                        ]),
+                        silent: false,
+                    },
+                ],
+            )
+            .unwrap();
+        // Immediate same-thread read-your-own-writes through the pooled reader.
+        let got = store_a.node_get(&id).unwrap().expect("writer thread RYW");
+        assert_eq!(got.body["step"], json!(step));
+        // Publish seq first, then step (or seq alongside step): readers that load step first then
+        // check `item-{step}` always see the already-committed WAL frame.
+        published_seq.store(res.head_seq, Ordering::Release);
+        published_step.store(step, Ordering::Release);
+    }
+
+    done.store(true, Ordering::Release);
+    checkpointer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert!(total_reads.load(Ordering::Relaxed) >= 200);
+    assert_eq!(store_a.node_get("item-80").unwrap().unwrap().body["step"], json!(80));
+
+    // Cleanly drop all handles and confirm zero lingering FDs in tempdir.
+    drop(store_a);
+    drop(store_b);
+    drop(back_a);
+    drop(back_b);
+    #[cfg(target_os = "linux")]
+    {
+        let leaked: Vec<_> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter(|p| {
+                let s = p.to_string_lossy();
+                Path::new(s.strip_suffix(" (deleted)").unwrap_or(&s)).starts_with(dir.path())
+            })
+            .collect();
+        assert!(leaked.is_empty(), "leaked FDs after concurrent WAL stress: {leaked:?}");
+    }
+}
+
+#[test]
+fn wal_reader_pool_concurrent_throughput_and_latency_vs_single_mutex_baseline() {
+    use impromptu_store::{
+        SqliteBackend, StoreBackend, StoreRead, StoreReadResult, TaggedPageQuery,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Barrier, Mutex,
+    };
+    use std::time::Instant;
+
+    const THREADS: usize = 8;
+    const ITERS_PER_THREAD: usize = 40;
+    const SEED_NODES: usize = 1_500;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("bench.db");
+    let backend = Arc::new(SqliteBackend::open(&db).unwrap());
+    let payload = "p".repeat(512);
+    for chunk in 0..(SEED_NODES / 50) {
+        let mut ops = Vec::with_capacity(100);
+        for off in 0..50 {
+            let idx = chunk * 50 + off;
+            let id = format!("node-{idx:05}");
+            ops.push(CommitOp::PutNode {
+                id: Some(id.clone()),
+                tags: vec![
+                    "message".into(),
+                    format!("chan:{}", idx % 5),
+                    format!("topic:{}", idx % 17),
+                ],
+                owner: if idx.is_multiple_of(2) {
+                    "human:owner".into()
+                } else {
+                    "agent:worker".into()
+                },
+                body: json!({ "idx": idx, "text": payload }),
+            });
+            ops.push(CommitOp::PutEdge {
+                actor: "human:owner".into(),
+                src: id,
+                dst: Handle::Node(format!("node-{:05}", idx / 10)),
+                kind: Some("reply_to".into()),
+            });
+        }
+        backend.commit(&[], &ops).unwrap();
+    }
+
+    let percentile_us = |samples: &mut [u64], pct: usize| -> u64 {
+        samples.sort_unstable();
+        let idx = ((samples.len() - 1) * pct) / 100;
+        samples[idx]
+    };
+
+    // Warm pooled readers and checkpoint initial seed WAL into main DB so both baseline and pool
+    // run against identical steady-state WAL geometry.
+    {
+        let ck = Connection::open(&db).unwrap();
+        let _: (i64, i64, i64) = ck
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+    }
+
+    // Baseline: single `Arc<Mutex<Connection>>` with pre-S1a default PRAGMAs
+    // (`synchronous=FULL`, `cache_size=-2000`, `mmap_size=0`) over the same populated WAL DB.
+    let (base_wall, base_samples, base_writes) = {
+        let base_conn = Connection::open(&db).unwrap();
+        base_conn
+            .execute_batch(
+                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; \
+                 PRAGMA cache_size=-2000; PRAGMA mmap_size=0;",
+            )
+            .unwrap();
+        base_conn.set_prepared_statement_cache_capacity(64);
+        let shared = Arc::new(Mutex::new(base_conn));
+        let start_bar = Arc::new(Barrier::new(THREADS + 2));
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicU64::new(0));
+        let w_conn = Arc::clone(&shared);
+        let w_bar = Arc::clone(&start_bar);
+        let w_stop = Arc::clone(&stop_writer);
+        let w_cnt = Arc::clone(&writes);
+        let writer = std::thread::spawn(move || {
+            w_bar.wait();
+            let mut n = 0u64;
+            while !w_stop.load(Ordering::Acquire) {
+                let c = w_conn.lock().unwrap();
+                c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                c.execute(
+                    "UPDATE nodes SET version = version + 1, updated_at = updated_at + 1 WHERE id = 'node-00000'",
+                    [],
+                )
+                .unwrap();
+                c.execute_batch("COMMIT;").unwrap();
+                drop(c);
+                n += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w_cnt.store(n, Ordering::Release);
+        });
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let c = Arc::clone(&shared);
+                let bar = Arc::clone(&start_bar);
+                std::thread::spawn(move || {
+                    let mut lats = Vec::with_capacity(ITERS_PER_THREAD);
+                    let chan = format!("chan:{}", tid % 5);
+                    bar.wait();
+                    for it in 0..ITERS_PER_THREAD {
+                        let t0 = Instant::now();
+                        let g = c.lock().unwrap();
+                        let mut cstmt = g
+                            .prepare_cached(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM node_tag_index WHERE tag = ?1 LIMIT 513)",
+                            )
+                            .unwrap();
+                        let _: i64 = cstmt.query_row(["message"], |r| r.get(0)).unwrap();
+                        let _: i64 = cstmt.query_row([&chan], |r| r.get(0)).unwrap();
+                        let mut stmt = g
+                            .prepare_cached(
+                                "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted \
+                                 FROM node_tag_index d CROSS JOIN nodes n ON n.id = d.node_id AND n.deleted=0 \
+                                 WHERE d.tag = ?1 AND EXISTS (SELECT 1 FROM node_tag_index t WHERE t.tag = 'message' AND t.node_id = n.id) \
+                                 ORDER BY n.updated_at DESC, n.id ASC LIMIT 100",
+                            )
+                            .unwrap();
+                        let ns: Vec<_> = stmt
+                            .query_map([&chan], |r| {
+                                Ok(impromptu_store::build_node((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                    r.get::<_, i64>(6)? != 0,
+                                ))
+                                .unwrap())
+                            })
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(ns.len(), 100);
+                        let mut estmt = g
+                            .prepare_cached(
+                                "SELECT seq,kind,actor,target,payload,created_at,client_op_id \
+                                 FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT 100",
+                            )
+                            .unwrap();
+                        let es: Vec<_> = estmt
+                            .query_map([(it * 10) as i64], |r| {
+                                Ok(impromptu_store::build_event_with_op_id((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                    r.get(6)?,
+                                ))
+                                .unwrap())
+                            })
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(es.len(), 100);
+                        drop(estmt);
+                        drop(stmt);
+                        drop(cstmt);
+                        drop(g);
+                        lats.push(t0.elapsed().as_micros() as u64);
+                    }
+                    lats
+                })
+            })
+            .collect();
+        start_bar.wait();
+        let t0 = Instant::now();
+        let mut all = Vec::with_capacity(THREADS * ITERS_PER_THREAD);
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        let wall = t0.elapsed();
+        stop_writer.store(true, Ordering::Release);
+        writer.join().unwrap();
+        (wall, all, writes.load(Ordering::Acquire))
+    };
+
+    // Warm pooled readers once, then run identical 8-thread workload + concurrent writer on
+    // `SqliteBackend` (WAL read-only pool + tuned PRAGMAs).
+    let _ = backend
+        .query_tagged_page(&TaggedPageQuery {
+            tag: "message".into(),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    let (pool_wall, pool_samples, pool_writes) = {
+        let start_bar = Arc::new(Barrier::new(THREADS + 2));
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicU64::new(0));
+        let wb = Arc::clone(&backend);
+        let w_bar = Arc::clone(&start_bar);
+        let w_stop = Arc::clone(&stop_writer);
+        let w_cnt = Arc::clone(&writes);
+        let writer = std::thread::spawn(move || {
+            w_bar.wait();
+            let mut n = 0u64;
+            while !w_stop.load(Ordering::Acquire) {
+                wb.commit(
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some("node-00000".into()),
+                        tags: vec!["message".into(), "chan:0".into(), "topic:0".into()],
+                        owner: "human:owner".into(),
+                        body: json!({ "idx": 0, "rev": n }),
+                    }],
+                )
+                .unwrap();
+                n += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            w_cnt.store(n, Ordering::Release);
+        });
+        let hs: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let b = Arc::clone(&backend);
+                let bar = Arc::clone(&start_bar);
+                std::thread::spawn(move || {
+                    let mut lats = Vec::with_capacity(ITERS_PER_THREAD);
+                    let chan = format!("chan:{}", tid % 5);
+                    bar.wait();
+                    for it in 0..ITERS_PER_THREAD {
+                        let t0 = Instant::now();
+                        match b
+                            .read(StoreRead::Nodes {
+                                owner: None,
+                                tags: vec!["message".into(), chan.clone()],
+                                any_tags: vec![],
+                                exclude_tags: vec![],
+                                limit: Some(100),
+                            })
+                            .unwrap()
+                        {
+                            StoreReadResult::Nodes(ns) => assert_eq!(ns.len(), 100),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                        match b
+                            .read(StoreRead::EventsSince {
+                                since_seq: (it * 10) as u64,
+                                limit: Some(100),
+                            })
+                            .unwrap()
+                        {
+                            StoreReadResult::Events(es) => assert_eq!(es.len(), 100),
+                            other => panic!("unexpected {other:?}"),
+                        }
+                        lats.push(t0.elapsed().as_micros() as u64);
+                    }
+                    lats
+                })
+            })
+            .collect();
+        start_bar.wait();
+        let t0 = Instant::now();
+        let mut all = Vec::with_capacity(THREADS * ITERS_PER_THREAD);
+        for h in hs {
+            all.extend(h.join().unwrap());
+        }
+        let wall = t0.elapsed();
+        stop_writer.store(true, Ordering::Release);
+        writer.join().unwrap();
+        (wall, all, writes.load(Ordering::Acquire))
+    };
+
+    let total_batches = (THREADS * ITERS_PER_THREAD) as f64;
+    let mut bs = base_samples;
+    let mut ps = pool_samples;
+    let (b_p50, b_p95) = (percentile_us(&mut bs, 50), percentile_us(&mut bs, 95));
+    let (p_p50, p_p95) = (percentile_us(&mut ps, 50), percentile_us(&mut ps, 95));
+    let b_qps = total_batches / base_wall.as_secs_f64();
+    let p_qps = total_batches / pool_wall.as_secs_f64();
+    let speedup = p_qps / b_qps;
+    eprintln!(
+        "[wal_read_pool_bench] pool_cap={} threads={THREADS} batches={} | \
+         baseline(1-mutex): wall={:.2}ms qps={:.0}/s p50={}us p95={}us writes={base_writes} | \
+         pooled(WAL-ro): wall={:.2}ms qps={:.0}/s p50={}us p95={}us writes={pool_writes} | \
+         speedup={speedup:.2}x",
+        backend.read_pool_capacity(),
+        THREADS * ITERS_PER_THREAD,
+        base_wall.as_secs_f64() * 1e3,
+        b_qps,
+        b_p50,
+        b_p95,
+        pool_wall.as_secs_f64() * 1e3,
+        p_qps,
+        p_p50,
+        p_p95,
+    );
+    assert_eq!(ps.len(), THREADS * ITERS_PER_THREAD);
 }

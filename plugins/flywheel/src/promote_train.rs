@@ -15,16 +15,24 @@
 //!
 //! All rules stay strictly scoped to tasks matching [`FlywheelConfig::is_task_in_scope`].
 
-use crate::channel::{EDGE_ABOUT, EDGE_REPLIES_TO, FLYWHEEL_CHANNEL_TAG, collect_all_nodes_by_tag};
+use crate::channel::{
+    collect_nodes_by_tag_with_exclusion, EDGE_ABOUT, EDGE_REPLIES_TO, FLYWHEEL_CHANNEL_TAG,
+};
 use crate::config::FlywheelConfig;
 use crate::landing_gate::{
     extract_change_value_token, extract_exempt_resolution, extract_pending_token,
-    extract_submitted_token, has_exempt_resolution, has_tag, is_done_status,
-    is_exempt_from_landing_gate, parse_cl_number, select_change_field, task_touches_repo_code,
+    extract_submitted_token, extract_task_created_ms, has_exempt_resolution, has_tag,
+    is_done_status, is_exempt_from_landing_gate, parse_cl_number, select_change_field,
+    task_touches_repo_code,
 };
 use crate::merge_train::{
     ActivePrepState, ActivePromoteBatch, ActivePromoteGuard, EVENT_BATCH_PROMOTED,
     IntegrationWorkspaceOps, MergeTrainCoordinator, ShellIntegrationWorkspaceOps,
+};
+use crate::proof_receipt::{
+    policy_from_config, proof_cache_env_from_config, tasks_in_proof_scope, CheckSpec,
+    CheckSuiteSpec, ProofBeginOutcome, ProofRunOutcome, ENV_PROOF_CACHE_DIR,
+    ENV_PROOF_MAX_AGE_SECS,
 };
 use crate::shift_left::classify_promote_failure;
 use crate::ui_assets::{
@@ -40,11 +48,11 @@ use impromptu_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, Semaphore};
@@ -337,11 +345,68 @@ pub struct PromoteTrainState {
     pub last_batch_tier: Option<BatchTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kick_requested_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overridden_culprit_rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub override_culprit_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub control_seq: u64,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
 
+impl PromoteTrainState {
+    /// Preserves newer operator pause/resume/kick/culprit-override mutations committed concurrently
+    /// via `flywheel/control` while an in-flight promotion batch was finishing its checkpoint.
+    pub fn merge_control_from(&mut self, latest: &Self) {
+        let newer = latest.control_seq > self.control_seq
+            || (latest.control_seq == self.control_seq
+                && (latest.paused != self.paused
+                    || latest.kick_requested_at_ms != self.kick_requested_at_ms)
+                && latest.updated_at_ms > self.updated_at_ms);
+        if !newer {
+            return;
+        }
+        self.control_seq = latest.control_seq;
+        self.paused = latest.paused;
+        self.pause_reason = latest.pause_reason.clone();
+        self.paused_by = latest.paused_by.clone();
+        self.paused_at_ms = latest.paused_at_ms;
+        self.kick_requested_at_ms = latest.kick_requested_at_ms;
+        if latest.override_culprit_seq > self.override_culprit_seq {
+            self.override_culprit_seq = latest.override_culprit_seq;
+            if let Some(ov) = latest.overridden_culprit_rev {
+                self.overridden_culprit_rev = Some(ov);
+                if self.blocked_culprit_cl == Some(ov) && latest.blocked_culprit_cl.is_none() {
+                    self.blocked_culprit_cl = None;
+                    self.blocked_batch_tip = None;
+                    self.blocked_culprit_tier = None;
+                    self.failed_revs.remove(&ov);
+                }
+            }
+        }
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -367,6 +432,18 @@ pub struct MergeTrainState {
     pub backoff_until_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_red: Option<crate::merge_train::BaselineRedDiagnostic>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kick_requested_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub control_seq: u64,
 }
 
 impl MergeTrainState {
@@ -377,6 +454,35 @@ impl MergeTrainState {
         self.consecutive_errors = 0;
         self.backoff_until_ms = None;
         self.baseline_red = None;
+    }
+
+    /// Preserves newer operator pause/resume/kick mutations committed concurrently via
+    /// `flywheel/control` while an in-flight submit batch was completing its safe checkpoint.
+    pub fn merge_control_from(&mut self, latest: &Self) {
+        let newer = latest.control_seq > self.control_seq
+            || (latest.control_seq == self.control_seq
+                && (latest.paused != self.paused
+                    || latest.kick_requested_at_ms != self.kick_requested_at_ms)
+                && latest.updated_at_ms > self.updated_at_ms);
+        if !newer {
+            return;
+        }
+        let prev_kick = self.kick_requested_at_ms;
+        self.control_seq = latest.control_seq;
+        self.paused = latest.paused;
+        self.pause_reason = latest.pause_reason.clone();
+        self.paused_by = latest.paused_by.clone();
+        self.paused_at_ms = latest.paused_at_ms;
+        self.kick_requested_at_ms = latest.kick_requested_at_ms;
+        let fresh_kick = latest.kick_requested_at_ms.is_some_and(|kick_ms| {
+            prev_kick.is_none_or(|prev_ms| kick_ms > prev_ms)
+                && self
+                    .last_error_at_ms
+                    .is_none_or(|err_ms| kick_ms > err_ms)
+        });
+        if fresh_kick && latest.backoff_until_ms.is_none() {
+            self.backoff_until_ms = None;
+        }
     }
 }
 
@@ -829,21 +935,11 @@ pub(crate) fn task_status(task: &Node) -> Option<String> {
     })
 }
 
-/// Returns a task's canonical creation timestamp (`created_ms`), falling back to legacy
-/// `created_at` and then `node.updated_at` when absent or non-positive so peeled/re-approved tasks
-/// retain FIFO order across `updated_at` bumps and `0`/negative values cannot jump the queue.
+/// Returns a task's canonical creation timestamp (`created_ms`), falling back to `created_at`,
+/// `created_at_ms`, and then `node.updated_at` when absent or non-positive so peeled/re-approved
+/// tasks retain FIFO order across `updated_at` bumps and `0`/negative values cannot jump the queue.
 fn task_created_timestamp_ms(task: &Node) -> i64 {
-    task.body
-        .get("created_ms")
-        .and_then(Value::as_i64)
-        .filter(|&ts| ts > 0)
-        .or_else(|| {
-            task.body
-                .get("created_at")
-                .and_then(Value::as_i64)
-                .filter(|&ts| ts > 0)
-        })
-        .unwrap_or(task.updated_at)
+    extract_task_created_ms(&task.body).unwrap_or(task.updated_at)
 }
 
 pub(crate) fn task_submitted_cl_num(task: &Node) -> Option<u64> {
@@ -971,8 +1067,19 @@ impl SubmitRunner for CmdSubmitRunner {
 
             let timeout = Duration::from_secs(cfg.landing.submit_timeout_secs.max(1));
             if let Some(guard_argv) = cfg.landing.pre_submit_guard_cmd.as_ref() {
-                if let Err(err) =
-                    run_task_subcmd(guard_argv, task, "pre_submit_guard", timeout).await
+                let guard_env = if tasks_in_proof_scope(cfg, &[task]) {
+                    proof_cache_env_from_config(cfg)
+                } else {
+                    Vec::new()
+                };
+                if let Err(err) = run_task_subcmd_with_extra(
+                    guard_argv,
+                    task,
+                    &guard_env,
+                    "pre_submit_guard",
+                    timeout,
+                )
+                .await
                 {
                     return match err {
                         PromoteCmdError::TempFail(msg) => SubmitOutcome::TempFail { error: msg },
@@ -1074,8 +1181,67 @@ impl PromoteRunner for CmdPromoteRunner {
                     "fast_path": true,
                 }));
             };
-            let extra = build_batch_env(from_rev, to_rev, 0, batch_cls, Some(BatchTier::DocsOnly));
+            let mut extra =
+                build_batch_env(from_rev, to_rev, 0, batch_cls, Some(BatchTier::DocsOnly));
+            let policy = policy_from_config(cfg);
+            if policy.is_some() {
+                extra.extend(proof_cache_env_from_config(cfg));
+            }
+            let ws_root = cfg
+                .promotion
+                .workspace_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let mut pending_proof = None;
+            let mut proof_suite = None;
+            if let (Some(ref pol), Some(ws)) = (&policy, ws_root) {
+                let cls_csv = batch_cls
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let suite = CheckSuiteSpec::new(
+                    "flywheel.docs_verify",
+                    vec![CheckSpec::new("docs_verify", argv.clone())
+                        .with_context("from_rev", from_rev.to_string())
+                        .with_context("to_rev", to_rev.to_string())
+                        .with_context("batch_cls", cls_csv)],
+                );
+                let overrides = pol.select_env_overrides(&extra);
+                match pol
+                    .begin_async(ws, suite.clone(), (to_rev > 0).then_some(to_rev), false, overrides)
+                    .await
+                {
+                    ProofBeginOutcome::Hit(receipt) => {
+                        return Ok(json!({
+                            "tier": "docs_only",
+                            "from_rev": from_rev,
+                            "to_rev": to_rev,
+                            "verified": true,
+                            "cached": true,
+                            "tree_sha256": receipt.tree_sha256,
+                            "suite_sha256": receipt.suite_sha256,
+                            "tool_env_sha256": receipt.tool_env_sha256,
+                            "receipt_sha256": receipt.receipt_sha256,
+                        }));
+                    }
+                    ProofBeginOutcome::Miss { pending, .. } => {
+                        pending_proof = pending;
+                        proof_suite = Some(suite);
+                    }
+                }
+            }
+            let started = std::time::Instant::now();
             let out = run_batch_subcmd(argv, &extra, "docs_verify", timeout).await?;
+            if let (Some(pol), Some(pending), Some(suite)) = (policy, pending_proof, proof_suite) {
+                let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let outcome = ProofRunOutcome::passed_suite(&suite, elapsed, Vec::new());
+                if let Err(reason) = pol.commit_async(*pending, outcome).await {
+                    eprintln!("[flywheel] skipping docs_verify proof receipt write: {reason}");
+                }
+            }
             Ok(parse_json_or_summary(&out))
         })
     }
@@ -1121,7 +1287,10 @@ impl PromoteRunner for CmdPromoteRunner {
                 return Ok(json!({ "skipped": true, "reason": "stage_dev_cmd unset", "rev": rev }));
             };
             let timeout = Duration::from_secs(cfg.promotion.canary_timeout_secs.max(1));
-            let extra = build_batch_env(0, rev, min_binary_cl, batch_cls, Some(tier));
+            let mut extra = build_batch_env(0, rev, min_binary_cl, batch_cls, Some(tier));
+            if tasks_in_proof_scope(cfg, &[tip_task]) {
+                extra.extend(proof_cache_env_from_config(cfg));
+            }
             let out =
                 run_task_subcmd_with_extra(argv, tip_task, &extra, "stage_dev", timeout).await?;
             Ok(parse_json_or_summary(&out))
@@ -1278,6 +1447,8 @@ pub(crate) async fn run_task_subcmd_with_extra(
     let mut cmd = Command::new(prog);
     cmd.args(args);
     scrub_std_child_env(&mut cmd, &[]);
+    cmd.env_remove(ENV_PROOF_CACHE_DIR)
+        .env_remove(ENV_PROOF_MAX_AGE_SECS);
     cmd.env("FLYWHEEL_TASK_ID", &task.id);
     if let Some(title) = task.body.get("title").and_then(Value::as_str) {
         cmd.env("FLYWHEEL_TASK_TITLE", title);
@@ -1330,6 +1501,8 @@ pub(crate) async fn run_batch_subcmd_cancellable(
     let mut cmd = Command::new(prog);
     cmd.args(args);
     scrub_std_child_env(&mut cmd, &[]);
+    cmd.env_remove(ENV_PROOF_CACHE_DIR)
+        .env_remove(ENV_PROOF_MAX_AGE_SECS);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1369,13 +1542,17 @@ async fn exec_pgid_outcome(
                 )))
             }
         }
-        CommandRunOutcome::TimedOut => Err(SubcmdError::TimedOut(format!(
-            "{stage} timed out after {}s",
-            timeout.as_secs()
-        ))),
-        CommandRunOutcome::Cancelled => {
-            Err(SubcmdError::TempFail(format!("{stage} cancelled")))
+        CommandRunOutcome::TimedOut => {
+            let secs = if timeout.subsec_nanos() >= 500_000_000 {
+                timeout.as_secs().saturating_add(1)
+            } else {
+                timeout.as_secs().max(u64::from(!timeout.is_zero()))
+            };
+            Err(SubcmdError::TimedOut(format!(
+                "{stage} timed out after {secs}s"
+            )))
         }
+        CommandRunOutcome::Cancelled => Err(SubcmdError::TempFail(format!("{stage} cancelled"))),
     }
 }
 
@@ -1388,10 +1565,13 @@ pub struct PromoteTrain {
     submit_runner: Arc<dyn SubmitRunner>,
     promote_runner: Arc<dyn PromoteRunner>,
     integration_ops: Option<Arc<dyn IntegrationWorkspaceOps>>,
+    ui_lane_ops: Arc<dyn crate::ui_lane::UiLaneOps>,
     submit_wake: Arc<Notify>,
     promote_wake: Arc<Notify>,
+    ui_wake: Arc<Notify>,
     submit_lock: Arc<Mutex<()>>,
     promote_lock: Arc<Mutex<()>>,
+    ui_lane_lock: Arc<Mutex<()>>,
     active_promote: Arc<std::sync::Mutex<Option<ActivePromoteBatch>>>,
     last_promote_ended_at_ms: Arc<AtomicI64>,
     boot_recovered: Arc<AtomicBool>,
@@ -1431,10 +1611,13 @@ impl PromoteTrain {
             submit_runner,
             promote_runner,
             integration_ops: None,
+            ui_lane_ops: Arc::new(crate::ui_lane::DefaultUiLaneOps),
             submit_wake: Arc::new(Notify::new()),
             promote_wake: Arc::new(Notify::new()),
+            ui_wake: Arc::new(Notify::new()),
             submit_lock: Arc::new(Mutex::new(())),
             promote_lock: Arc::new(Mutex::new(())),
+            ui_lane_lock: Arc::new(Mutex::new(())),
             active_promote: Arc::new(std::sync::Mutex::new(None)),
             last_promote_ended_at_ms: Arc::new(AtomicI64::new(0)),
             boot_recovered: Arc::new(AtomicBool::new(false)),
@@ -1465,6 +1648,13 @@ impl PromoteTrain {
         self
     }
 
+    /// Attaches custom [`crate::ui_lane::UiLaneOps`] for the isolated Lane 3 UI fast-deploy and
+    /// pre-warmed workspace loop (`ui_lane_lock`).
+    pub fn with_ui_lane_ops(mut self, ops: Arc<dyn crate::ui_lane::UiLaneOps>) -> Self {
+        self.ui_lane_ops = ops;
+        self
+    }
+
     pub(crate) fn store_ref(&self) -> &Store {
         &self.store
     }
@@ -1486,10 +1676,12 @@ impl PromoteTrain {
     }
 
     pub(crate) fn mark_boot_recovered(&self, persisted_seq: u64) {
-        let _ = self
-            .batch_seq
-            .fetch_max(persisted_seq, Ordering::AcqRel);
+        self.sync_batch_seq_floor(persisted_seq);
         self.boot_recovered.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn sync_batch_seq_floor(&self, persisted_seq: u64) {
+        let _ = self.batch_seq.fetch_max(persisted_seq, Ordering::AcqRel);
     }
 
     pub(crate) fn next_batch_seq(&self) -> u64 {
@@ -1518,8 +1710,7 @@ impl PromoteTrain {
                     serde_json::from_value(node.body).unwrap_or_default();
                 Ok((parsed, node.version))
             }
-            Some(node) => Ok((MergeTrainState::default(), node.version)),
-            None => Ok((MergeTrainState::default(), 0)),
+            Some(_) | None => Ok((MergeTrainState::default(), 0)),
         }
     }
 
@@ -1529,55 +1720,123 @@ impl PromoteTrain {
         expected_version: u64,
     ) -> Result<u64, String> {
         let id = self.merge_train_state_node_id();
-        let tags = normalize_tags(["state", "flywheel"])?;
-        let body =
-            serde_json::to_value(state).map_err(|e| format!("encode merge_train state: {e}"))?;
-        let res = self.store.commit_as(
-            &self.caller,
-            &[Precondition::NodeVersion {
-                id: id.clone(),
-                expected: expected_version,
-            }],
-            &[CommitOp::PutNode {
-                id: Some(id.clone()),
-                tags,
-                owner: self.caller.principal.clone(),
-                body,
-            }],
-        );
-        match res {
-            Ok(_) => Ok(self
-                .store
-                .node_get(&id)?
-                .map_or(expected_version + 1, |n| n.version)),
-            Err(CommitError::PreconditionFailed(_)) => {
-                let (_, v) = self.load_merge_train_state()?;
-                let tags = normalize_tags(["state", "flywheel"])?;
-                let body = serde_json::to_value(state)
-                    .map_err(|e| format!("encode merge_train state: {e}"))?;
-                self.store
-                    .commit_as(
-                        &self.caller,
-                        &[Precondition::NodeVersion {
-                            id: id.clone(),
-                            expected: v,
-                        }],
-                        &[CommitOp::PutNode {
-                            id: Some(id.clone()),
-                            tags,
-                            owner: self.caller.principal.clone(),
-                            body,
-                        }],
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(self.store.node_get(&id)?.map_or(v + 1, |n| n.version))
-            }
-            Err(e) => Err(e.to_string()),
+        let mut merged = state.clone();
+        if let Some(owner_st) = self.load_owner_merge_train_state()? {
+            merged.merge_control_from(&owner_st);
         }
+        let mut expected = expected_version;
+        for attempt in 0..4 {
+            let tags = normalize_tags(["state", "flywheel"])?;
+            let body = serde_json::to_value(&merged)
+                .map_err(|e| format!("encode merge_train state: {e}"))?;
+            match self.store.commit_as(
+                &self.caller,
+                &[Precondition::NodeVersion {
+                    id: id.clone(),
+                    expected,
+                }],
+                &[CommitOp::PutNode {
+                    id: Some(id.clone()),
+                    tags,
+                    owner: self.caller.principal.clone(),
+                    body,
+                }],
+            ) {
+                Ok(_) => {
+                    return Ok(self
+                        .store
+                        .node_get(&id)?
+                        .map_or(expected + 1, |n| n.version));
+                }
+                Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
+                    if let Some(owner_st) = self.load_owner_merge_train_state()? {
+                        merged.merge_control_from(&owner_st);
+                    }
+                    let (latest, v) = self.load_merge_train_state()?;
+                    merged.merge_control_from(&latest);
+                    expected = v;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(format!("CAS contention saving merge_train state '{id}'"))
     }
 
-    pub(crate) fn wake_promote_lane(&self) {
+    fn load_owner_merge_train_state(&self) -> Result<Option<MergeTrainState>, String> {
+        if self.caller.principal == "human:owner" {
+            return Ok(None);
+        }
+        let Ok(owner_id) = format_state_node_id("human:owner", STATE_MERGE_TRAIN_KEY) else {
+            return Ok(None);
+        };
+        let Some(node) = self.store.node_get(&owner_id)? else {
+            return Ok(None);
+        };
+        if node.deleted {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value::<MergeTrainState>(node.body).ok())
+    }
+
+    fn load_owner_promote_train_state(&self) -> Result<Option<PromoteTrainState>, String> {
+        if self.caller.principal == "human:owner" {
+            return Ok(None);
+        }
+        let Ok(owner_id) = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY) else {
+            return Ok(None);
+        };
+        let Some(node) = self.store.node_get(&owner_id)? else {
+            return Ok(None);
+        };
+        if node.deleted {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value::<PromoteTrainState>(node.body).ok())
+    }
+
+    /// Loads this `PromoteTrain`'s [`MergeTrainState`] merged with any newer operator control
+    /// checkpoint on canonical `state:human:owner:flywheel.merge_train.state`.
+    pub fn effective_merge_train_state(&self) -> Result<MergeTrainState, String> {
+        let (mut eff, _) = self.load_merge_train_state()?;
+        if let Some(owner_st) = self.load_owner_merge_train_state()? {
+            eff.merge_control_from(&owner_st);
+        }
+        Ok(eff)
+    }
+
+    /// Returns `true` when the submit lane has an active operator `pause_train` hold.
+    pub fn is_submit_paused(&self) -> Result<bool, String> {
+        Ok(self.effective_merge_train_state()?.paused)
+    }
+
+    /// Returns `true` when the promote lane has an active operator `pause_train` hold.
+    pub fn is_promote_paused(&self) -> Result<bool, String> {
+        let (mut eff, _) = self.load_state()?;
+        if let Some(owner_st) = self.load_owner_promote_train_state()? {
+            eff.merge_control_from(&owner_st);
+        }
+        Ok(eff.paused)
+    }
+
+    pub fn wake_submit_lane(&self) {
+        self.submit_wake.notify_one();
+    }
+
+    pub fn wake_promote_lane(&self) {
         self.promote_wake.notify_one();
+    }
+
+    pub(crate) fn wake_ui_lane(&self) {
+        self.ui_wake.notify_one();
+    }
+
+    pub fn clear_all_candidate_cooldowns(&self) {
+        if let Ok(mut m) = self.candidate_cooldowns.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.tempfail_streaks.lock() {
+            m.clear();
+        }
     }
 
     pub(crate) fn load_approved_flywheel_tasks_pub(
@@ -1686,9 +1945,10 @@ impl PromoteTrain {
     pub fn notify_wake(&self) {
         self.submit_wake.notify_one();
         self.promote_wake.notify_one();
+        self.ui_wake.notify_one();
     }
 
-    fn current_config(&self) -> FlywheelConfig {
+    pub(crate) fn current_config(&self) -> FlywheelConfig {
         self.config
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1709,47 +1969,26 @@ impl PromoteTrain {
                     serde_json::from_value(node.body).unwrap_or_default();
                 Ok((parsed, node.version))
             }
-            Some(node) => Ok((PromoteTrainState::default(), node.version)),
-            None => Ok((PromoteTrainState::default(), 0)),
+            Some(_) | None => Ok((PromoteTrainState::default(), 0)),
         }
     }
 
-    fn save_state(&self, state: &PromoteTrainState, expected_version: u64) -> Result<u64, String> {
+    pub fn save_state(
+        &self,
+        state: &PromoteTrainState,
+        expected_version: u64,
+    ) -> Result<u64, String> {
         let id = self.state_node_id();
-        let tags = normalize_tags(["state", "flywheel"])?;
-        let body = serde_json::to_value(state).map_err(|e| format!("encode train state: {e}"))?;
-        let res = self.store.commit_as(
-            &self.caller,
-            &[Precondition::NodeVersion {
-                id: id.clone(),
-                expected: expected_version,
-            }],
-            &[CommitOp::PutNode {
-                id: Some(id.clone()),
-                tags,
-                owner: self.caller.principal.clone(),
-                body,
-            }],
-        );
-        match res {
-            Ok(_) => Ok(self
-                .store
-                .node_get(&id)?
-                .map_or(expected_version + 1, |n| n.version)),
-            Err(CommitError::PreconditionFailed(_)) => {
-                let (_, v) = self.load_state()?;
-                self.save_state_retry(state, v)
-            }
-            Err(e) => Err(e.to_string()),
+        let mut merged = state.clone();
+        if let Some(owner_st) = self.load_owner_promote_train_state()? {
+            merged.merge_control_from(&owner_st);
         }
-    }
-
-    fn save_state_retry(&self, state: &PromoteTrainState, expected: u64) -> Result<u64, String> {
-        let id = self.state_node_id();
-        let tags = normalize_tags(["state", "flywheel"])?;
-        let body = serde_json::to_value(state).map_err(|e| format!("encode train state: {e}"))?;
-        self.store
-            .commit_as(
+        let mut expected = expected_version;
+        for attempt in 0..4 {
+            let tags = normalize_tags(["state", "flywheel"])?;
+            let body =
+                serde_json::to_value(&merged).map_err(|e| format!("encode train state: {e}"))?;
+            match self.store.commit_as(
                 &self.caller,
                 &[Precondition::NodeVersion {
                     id: id.clone(),
@@ -1761,17 +2000,38 @@ impl PromoteTrain {
                     owner: self.caller.principal.clone(),
                     body,
                 }],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(self
-            .store
-            .node_get(&id)?
-            .map_or(expected + 1, |n| n.version))
+            ) {
+                Ok(_) => {
+                    return Ok(self
+                        .store
+                        .node_get(&id)?
+                        .map_or(expected + 1, |n| n.version));
+                }
+                Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
+                    if let Some(owner_st) = self.load_owner_promote_train_state()? {
+                        merged.merge_control_from(&owner_st);
+                    }
+                    let (latest, v) = self.load_state()?;
+                    merged.merge_control_from(&latest);
+                    expected = v;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(format!("CAS contention saving promote_train state '{id}'"))
     }
 
     fn load_approved_flywheel_tasks(&self, cfg: &FlywheelConfig) -> Result<Vec<Node>, String> {
         let mut all = BTreeMap::new();
-        collect_all_nodes_by_tag(&self.store, "task", &mut all)?;
+        collect_nodes_by_tag_with_exclusion(
+            &self.store,
+            "task",
+            impromptu_store::backend::TagExclusion {
+                exclude_tags: vec!["status:done".to_string(), "status:resolved".to_string()],
+                ..Default::default()
+            },
+            &mut all,
+        )?;
         let mut approved: Vec<Node> = all
             .into_values()
             .filter(|n| {
@@ -1801,7 +2061,7 @@ impl PromoteTrain {
     pub async fn run_submit_once(&self) -> Result<SubmitRunReport, String> {
         let _guard = self.submit_lock.lock().await;
         let cfg = self.current_config();
-        if !cfg.enabled || cfg.landing.submit_cmd.is_none() {
+        if !cfg.enabled || cfg.landing.submit_cmd.is_none() || self.is_submit_paused()? {
             return Ok(SubmitRunReport::default());
         }
 
@@ -1826,6 +2086,7 @@ impl PromoteTrain {
                     || is_exempt_from_landing_gate(&t.tags, &t.body)
                     || task_pending_cl_str(t).is_none()
                     || self.is_candidate_cooled_down(&t.id, now_ms)
+                    || crate::ui_lane::is_ui_express_submit_candidate(&cfg, t)
                 {
                     return false;
                 }
@@ -1851,6 +2112,11 @@ impl PromoteTrain {
 
         let mut first_err: Option<String> = None;
         loop {
+            // Safe mid-batch pause checkpoint: stop launching unstarted submits while letting every
+            // already-in-flight submit finish cleanly and persist its `submitted_cl` receipt.
+            if !remaining.is_empty() && self.is_submit_paused().unwrap_or(false) {
+                remaining.clear();
+            }
             // Schedule as many non-overlapping tasks as semaphore permits allow.
             let mut idx = 0;
             while idx < remaining.len() && active_scopes.len() < max_conc {
@@ -2134,11 +2400,28 @@ impl PromoteTrain {
     pub async fn run_promote_once(&self) -> Result<PromoteStepOutcome, String> {
         let _guard = self.promote_lock.lock().await;
         let cfg = self.current_config();
-        if !cfg.enabled {
+        if !cfg.enabled || self.is_promote_paused()? {
             return Ok(PromoteStepOutcome::Idle);
         }
 
         let (mut state, mut state_ver) = self.load_state()?;
+        if self.caller.principal != "human:owner" {
+            if let Ok(owner_id) = format_state_node_id("human:owner", STATE_PROMOTE_TRAIN_KEY) {
+                if let Some(node) = self.store.node_get(&owner_id)? {
+                    if !node.deleted {
+                        if let Ok(owner_st) =
+                            serde_json::from_value::<PromoteTrainState>(node.body)
+                        {
+                            let before = state.clone();
+                            state.merge_control_from(&owner_st);
+                            if state != before {
+                                state_ver = self.save_state(&state, state_ver)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if state.last_promoted_rev > 0 {
             state
                 .failed_revs
@@ -2406,11 +2689,12 @@ impl PromoteTrain {
                     state.last_error = Some(error.clone());
                     state.updated_at_ms = self.store.now_ms();
                     state_ver = self.save_state(&state, state_ver)?;
+                    let paused_mid_step = self.is_promote_paused().unwrap_or(false);
 
                     // HEAD-first fast-forward: if a newer revision landed while `target_rev` was
                     // staging/verifying, probe `latest_rev` (`HEAD`) before spending builds
-                    // bisecting superseded older revisions.
-                    if head_probes_remaining > 0 {
+                    // bisecting superseded older revisions (skipped if paused mid-batch).
+                    if !paused_mid_step && head_probes_remaining > 0 {
                         if let Some((new_head, refreshed_tasks, is_ext)) = self
                             .discover_newer_head_rev(&state, target_rev, &cfg)
                             .await?
@@ -2453,7 +2737,10 @@ impl PromoteTrain {
 
                     let bisect_lo = prior_blocked
                         .map_or(0, |p| batch_cls.partition_point(|&rev| rev <= p.wait_tip));
-                    if cfg.promotion.auto_bisect && bisect_lo + 1 < batch_cls.len() {
+                    if !paused_mid_step
+                        && cfg.promotion.auto_bisect
+                        && bisect_lo + 1 < batch_cls.len()
+                    {
                         let bisect_ctx = BisectBatch {
                             batch_id: promote_batch_id,
                             started_ms: promote_started_ms,
@@ -2834,7 +3121,24 @@ impl PromoteTrain {
                     floor_tier
                 };
                 if upgraded == BatchTier::Binary && tier != BatchTier::Binary {
-                    forced_binary_floor = Some(culprit_cl);
+                    // Keep the Binary canary floor whenever a culprit failed a Binary probe,
+                    // but do not advance `min_binary_cl` / `last_promoted_binary_rev` onto a
+                    // culprit that `per_rev` explicitly proves is non-binary (along with every
+                    // in-range batch revision), e.g. a docs-only culprit probed inside a mixed
+                    // batch whose binary prefix already promoted.
+                    let all_known_non_binary = std::iter::once(&culprit_cl)
+                        .chain(batch_cls.iter())
+                        .filter(|&&rev| rev > from_rev && rev <= to_rev)
+                        .all(|rev| {
+                            diff.per_rev.get(rev).is_some_and(|files| {
+                                !files.is_empty()
+                                    && classify_batch_tier(None, files, &plugin_roots)
+                                        != BatchTier::Binary
+                            })
+                        });
+                    if !all_known_non_binary {
+                        forced_binary_floor = Some(culprit_cl);
+                    }
                 }
                 tier = upgraded;
             }
@@ -3595,26 +3899,28 @@ impl PromoteTrain {
         let now_ms = self.store.now_ms();
         let has_parked = has_tag(&latest.tags, "parked");
         let has_circuit = has_tag(&latest.tags, "circuit-open");
-        let (parked_pinned, circuit_pinned) = if (has_parked || has_circuit)
-            && !is_human_principal(&self.caller.principal)
-        {
-            let is_store = is_store_principal(&self.caller.principal);
-            match node_tag_entries(&self.store, Some(&latest.id), None, None) {
-                Ok(entries) => {
-                    let pinned = |tag: &str| {
-                        entries.iter().any(|e| {
-                            e.tag.eq_ignore_ascii_case(tag)
-                                && (is_human_principal(&e.source)
-                                    || (!is_store && is_store_principal(&e.source)))
-                        })
-                    };
-                    (has_parked && pinned("parked"), has_circuit && pinned("circuit-open"))
+        let (parked_pinned, circuit_pinned) =
+            if (has_parked || has_circuit) && !is_human_principal(&self.caller.principal) {
+                let is_store = is_store_principal(&self.caller.principal);
+                match node_tag_entries(&self.store, Some(&latest.id), None, None) {
+                    Ok(entries) => {
+                        let pinned = |tag: &str| {
+                            entries.iter().any(|e| {
+                                e.tag.eq_ignore_ascii_case(tag)
+                                    && (is_human_principal(&e.source)
+                                        || (!is_store && is_store_principal(&e.source)))
+                            })
+                        };
+                        (
+                            has_parked && pinned("parked"),
+                            has_circuit && pinned("circuit-open"),
+                        )
+                    }
+                    Err(_) => (has_parked, has_circuit),
                 }
-                Err(_) => (has_parked, has_circuit),
-            }
-        } else {
-            (false, false)
-        };
+            } else {
+                (false, false)
+            };
         let mut remove_tags: Vec<String> = [
             "status:approved",
             "status:in_progress",
@@ -3886,16 +4192,34 @@ impl PromoteTrain {
         Ok(())
     }
 
-    /// Spawns the double-buffered background loop running `SubmitLane` and `PromoteLane` on
-    /// dedicated isolated Tokio runtime threads so synchronous `Store` RPCs never block the host
-    /// Store daemon's Tokio workers (or trap `RpcPeer` tasks in a worker's non-stealable
-    /// `lifo_slot`), while draining remaining batches without poll lag.
+    /// Loads the durable Lane 3 UI fast-deploy state node.
+    pub fn load_ui_lane_state(&self) -> Result<(crate::ui_lane::UiLaneState, u64), String> {
+        crate::ui_lane::load_ui_lane_state(self)
+    }
+
+    /// Runs one isolated Lane 3 UI fast-deploy / pre-warmed workspace iteration.
+    ///
+    /// Never acquires [`Self::submit_lock`] or [`Self::promote_lock`], so Option A/B UI landing
+    /// runs concurrently with both Lane 1 (`Batch K+1`) and Lane 2 (`Batch K`).
+    pub async fn run_ui_lane_once(&self) -> Result<crate::ui_lane::UiLaneStepReport, String> {
+        let _guard = self.ui_lane_lock.lock().await;
+        let cfg = self.current_config();
+        crate::ui_lane::run_ui_lane_step(self, &cfg, &self.ui_lane_ops).await
+    }
+
+    /// Spawns the background loop running `SubmitLane`, `PromoteLane`, and the isolated Lane 3
+    /// UI fast-deploy loop on dedicated Tokio runtime threads so synchronous `Store` RPCs never
+    /// block the host Store daemon's Tokio workers (or trap `RpcPeer` tasks in a worker's
+    /// non-stealable `lifo_slot`), while draining remaining batches without poll lag.
     pub fn spawn_loop(self, stop: CancellationToken) -> tokio::task::JoinHandle<()> {
         let submit_train = self.clone();
         let promote_train = self.clone();
+        let ui_train = self.clone();
         let submit_wake = Arc::clone(&self.submit_wake);
         let promote_wake = Arc::clone(&self.promote_wake);
+        let ui_wake = Arc::clone(&self.ui_wake);
         let stop_sub = stop.clone();
+        let stop_ui = stop.clone();
         let stop_prom = stop;
 
         let sub_done = crate::run_on_isolated_runtime("imp-fw-submit", async move {
@@ -3904,8 +4228,10 @@ impl PromoteTrain {
                     break;
                 }
                 let mut had_err = false;
-                match submit_train.run_submit_once().await {
-                    Ok(rep) => {
+                let step_budget =
+                    crate::merge_train::submit_step_watchdog_budget(&submit_train.current_config());
+                match tokio::time::timeout(step_budget, submit_train.run_submit_once()).await {
+                    Ok(Ok(rep)) => {
                         if let Some(diag) = rep.baseline_red {
                             eprintln!(
                                 "[flywheel.submit_lane] {}",
@@ -3913,8 +4239,15 @@ impl PromoteTrain {
                             );
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         eprintln!("[flywheel.submit_lane] error: {e}");
+                        had_err = true;
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[flywheel.submit_lane] run_submit_once exceeded {}s watchdog budget; aborted and queued stale_prep recovery",
+                            step_budget.as_secs().max(1)
+                        );
                         had_err = true;
                     }
                 }
@@ -3940,7 +4273,10 @@ impl PromoteTrain {
                             PromoteStepOutcome::Promoted { .. }
                             | PromoteStepOutcome::AlreadyPromotedClosed { .. }
                             | PromoteStepOutcome::Bisected { .. },
-                        ) => continue,
+                        ) => {
+                            promote_train.wake_ui_lane();
+                            continue;
+                        }
                         Ok(_) => break,
                         Err(e) => {
                             eprintln!("[flywheel.promote_lane] error: {e}");
@@ -3957,8 +4293,25 @@ impl PromoteTrain {
             promote_train.health_recheck.cancel();
         });
 
+        let ui_done = crate::run_on_isolated_runtime("imp-fw-ui-fast", async move {
+            loop {
+                if stop_ui.is_cancelled() {
+                    break;
+                }
+                let mut had_err = false;
+                if let Err(e) = ui_train.run_ui_lane_once().await {
+                    eprintln!("[flywheel.ui_lane] error: {e}");
+                    had_err = true;
+                }
+                let poll_ms = ui_train.current_config().promotion.poll_interval_ms;
+                if !wait_lane_tick(&stop_ui, &ui_wake, poll_ms, had_err).await {
+                    break;
+                }
+            }
+        });
+
         tokio::spawn(async move {
-            tokio::join!(sub_done, prom_done);
+            tokio::join!(sub_done, prom_done, ui_done);
         })
     }
 }

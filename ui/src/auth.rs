@@ -1342,7 +1342,6 @@ fn is_public_auth_exempt_path(path: &str) -> bool {
             | "/api/auth/status"
             | "/api/auth/pair/exchange"
             | "/api/auth/token"
-            | "/widget_frame"
             | "/shell.html"
             | "/manifest.webmanifest"
             | "/favicon.svg"

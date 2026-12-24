@@ -1,0 +1,754 @@
+//! Checkpoint/revert, durable `cron_trigger` & `quota_reset` auto-resume execution, and
+//! dynamic `[contracts] agent_runtime = 1` RPC runtime sync on [`AgentCoordinator`].
+
+use super::*;
+
+impl AgentCoordinator {
+    pub(super) async fn capture_baseline_checkpoint(
+        &self,
+        sid: &str,
+        ready: &AgentSessionRecord,
+        ck: Option<&SessionCheckpoint>,
+    ) {
+        let ws = PathBuf::from(&ready.cwd);
+        let mgr = self.inner.checkpoints.clone();
+        let store = Arc::clone(&self.inner.store);
+        let caller = self.inner.caller.clone();
+        let session_id = sid.to_string();
+        let checkpoint_id = ck
+            .map_or(BASELINE_CHECKPOINT_ID, |c| c.checkpoint_id.as_str())
+            .to_string();
+        let runtime_ref = ck.and_then(|c| c.runtime_ref.clone());
+        let created_at_ms = ready.updated_at_ms;
+        let _ = tokio::task::spawn_blocking(move || {
+            if !ws.is_dir() {
+                return;
+            }
+            let _ = mgr.capture(
+                &store,
+                &caller,
+                CaptureCheckpointParams {
+                    session_id: &session_id,
+                    checkpoint_id: &checkpoint_id,
+                    turn_seq: 0,
+                    turn_id: "init",
+                    runtime_ref: runtime_ref.as_deref(),
+                    label: Some("Initial workspace baseline"),
+                    workspace_root: &ws,
+                    tracked_paths: &[],
+                    created_at_ms,
+                },
+            );
+        })
+        .await;
+    }
+
+    pub(super) async fn capture_turn_checkpoint(
+        &self,
+        sid: &str,
+        cwd: &str,
+        turn_id: &str,
+        c: &mut SessionCheckpoint,
+    ) {
+        let ws = PathBuf::from(cwd);
+        let mgr = self.inner.checkpoints.clone();
+        let store = Arc::clone(&self.inner.store);
+        let caller = self.inner.caller.clone();
+        let session_id = sid.to_string();
+        let checkpoint_id = c.checkpoint_id.clone();
+        let turn_seq = c.turn_seq;
+        let tid = turn_id.to_string();
+        let runtime_ref = c.runtime_ref.clone();
+        let label = c.label.clone();
+        let created_at_ms = c.created_at_ms;
+        let captured = tokio::task::spawn_blocking(move || {
+            if !ws.is_dir() {
+                return None;
+            }
+            mgr.capture(
+                &store,
+                &caller,
+                CaptureCheckpointParams {
+                    session_id: &session_id,
+                    checkpoint_id: &checkpoint_id,
+                    turn_seq,
+                    turn_id: &tid,
+                    runtime_ref: runtime_ref.as_deref(),
+                    label: label.as_deref(),
+                    workspace_root: &ws,
+                    tracked_paths: &[],
+                    created_at_ms,
+                },
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(manifest) = captured {
+            if c.workspace_ref.is_none() {
+                c.workspace_ref = Some(manifest.workspace_ref.clone());
+                let cid = c.checkpoint_id.clone();
+                let wref = manifest.workspace_ref;
+                let _ = self.update_session(sid, |r| {
+                    if let Some(slot) = r.checkpoints.iter_mut().find(|x| x.checkpoint_id == cid) {
+                        slot.workspace_ref = Some(wref.clone());
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn list_file_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<FileCheckpointManifest>, CheckpointError> {
+        let sid = req_str("session_id", session_id)
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::NotFound, m))?;
+        self.require_session(&sid)
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::NotFound, m))?;
+        self.inner
+            .checkpoints
+            .list_for_session(&self.inner.store, &sid)
+    }
+    pub fn list_quota_auto_resumes(
+        &self,
+        session_id: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<QuotaAutoResumeRecord>, String> {
+        list_quota_auto_resumes(&self.inner.store, session_id, active_only)
+    }
+    pub fn cancel_quota_auto_resume(&self, session_id: &str) -> Result<usize, String> {
+        let sid = req_str("session_id", session_id)?;
+        cancel_session_quota_wakes(
+            &self.inner.store,
+            &self.inner.caller,
+            &sid,
+            "user_cancelled",
+            true,
+            epoch_now_ms(),
+        )
+    }
+    pub fn schedule_quota_auto_resume(
+        &self,
+        session_id: &str,
+        effective_bucket_key: &str,
+        constraint_id: Option<&str>,
+        reset_at_ms: i64,
+        prompt_override: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<QuotaAutoResumeRecord>, String> {
+        let sid = req_str("session_id", session_id)?;
+        let cur = self.require_session(&sid)?;
+        if cur.status == SessionStatus::Closed {
+            return Ok(None);
+        }
+        if cur
+            .last_error
+            .as_ref()
+            .is_some_and(|e| !can_wake_failure_for_quota_reset(e.code))
+        {
+            return Ok(None);
+        }
+        let policy = self.quota_auto_resume_policy();
+        schedule_quota_reset_wake(
+            &self.inner.store,
+            &self.inner.caller,
+            &policy,
+            ScheduleQuotaWakeInput {
+                session_id: &sid,
+                agent_id: &cur.agent_id,
+                runtime_id: &cur.runtime_id,
+                signal: QuotaResetSignal {
+                    effective_bucket_key: effective_bucket_key.to_string(),
+                    constraint_id: constraint_id.map(ToString::to_string),
+                    reset_at_ms,
+                },
+                prompt_override,
+                now_ms,
+            },
+        )
+    }
+    /// Synchronizes all enabled `[contracts] agent_runtime = 1` plugins over `core::rpc` v1 with
+    /// zero vendor coupling, returning any per-plugin discovery warnings while keeping every
+    /// healthy runtime registered and pruning disabled/removed plugins.
+    pub async fn sync_rpc_runtimes(
+        &self,
+        plugin_ids: &[String],
+        caller: Arc<dyn RpcAgentRuntimeCaller>,
+    ) -> Vec<String> {
+        let desired: BTreeSet<String> = plugin_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let stale: Vec<(String, String)> = {
+            let mut g = lock_or_recover(&self.inner.rpc_runtimes);
+            let removed: Vec<(String, String)> = g
+                .iter()
+                .filter(|(pid, _)| !desired.contains(pid.as_str()))
+                .map(|(pid, rid)| (pid.clone(), rid.clone()))
+                .collect();
+            for (pid, _) in &removed {
+                g.remove(pid);
+            }
+            removed
+        };
+        for (_, rid) in stale {
+            let _ = self.inner.registry.unregister_runtime(&rid);
+        }
+        let mut warnings = Vec::new();
+        for pid in desired {
+            match RpcAgentRuntime::connect(
+                pid.clone(),
+                Arc::clone(&caller),
+                self.inner.event_router.clone(),
+            )
+            .await
+            {
+                Ok(rt) => {
+                    let rid = rt.descriptor().runtime_id.clone();
+                    if rid != pid {
+                        warnings.push(format!(
+                            "register '{pid}': runtime_id '{rid}' must match plugin id '{pid}'"
+                        ));
+                        continue;
+                    }
+                    match self.register_runtime(Arc::new(rt)) {
+                        Ok(()) => {
+                            lock_or_recover(&self.inner.rpc_runtimes).insert(pid, rid);
+                        }
+                        Err(e) => warnings.push(format!("register '{pid}': {e}")),
+                    }
+                }
+                Err(e) => warnings.push(format!("describe '{pid}': {e}")),
+            }
+        }
+        self.inner
+            .rpc_runtimes_synced
+            .store(true, Ordering::Release);
+        warnings
+    }
+
+    pub async fn revert_session(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<AgentSessionRecord, String> {
+        self.revert_session_detailed(session_id, checkpoint_id)
+            .await
+            .map(|r| r.session)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reverts `session_id` to `checkpoint_id`, validating session ownership, non-superseded
+    /// status, workspace path confinement, and blob integrity before rewinding runtime history and
+    /// atomically restoring workspace files (removing files added after `checkpoint_id`).
+    pub async fn revert_session_detailed(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<RevertSessionResult, CheckpointError> {
+        let sid = req_str("session_id", session_id)
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::NotFound, m))?;
+        let cid = req_str("checkpoint_id", checkpoint_id)
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::NotFound, m))?;
+        let cur = self
+            .require_session(&sid)
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::NotFound, m))?;
+        if cur.status == SessionStatus::Closed || cur.status.is_turn_active() {
+            return Err(CheckpointError::new(
+                CheckpointErrorCode::InvalidSessionState,
+                format!("cannot revert '{sid}' in status '{}'", cur.status.as_str()),
+            ));
+        }
+
+        let in_session_checkpoints = cur.checkpoints.iter().any(|c| c.checkpoint_id == cid);
+        let manifest = self.inner.checkpoints.find_for_session_scoped(
+            &self.inner.store,
+            &sid,
+            &cid,
+            !in_session_checkpoints,
+        )?;
+        if let Some(ref m) = manifest {
+            if let Some(ref by) = m.superseded_by {
+                return Err(CheckpointError::new(
+                    CheckpointErrorCode::Superseded,
+                    format!("checkpoint '{cid}' on '{sid}' was superseded by '{by}'"),
+                ));
+            }
+        }
+
+        let target = match cur.checkpoints.iter().find(|c| c.checkpoint_id == cid) {
+            Some(c) => c.clone(),
+            None => match &manifest {
+                Some(m) => SessionCheckpoint {
+                    checkpoint_id: m.checkpoint_id.clone(),
+                    session_id: sid.clone(),
+                    turn_seq: m.turn_seq,
+                    turn_id: m.turn_id.clone(),
+                    runtime_ref: m.runtime_ref.clone(),
+                    workspace_ref: Some(m.workspace_ref.clone()),
+                    tape_seq: 0,
+                    created_at_ms: m.created_at_ms,
+                    label: m.label.clone(),
+                },
+                None => {
+                    if let Ok(all) = self.list_sessions() {
+                        if all.iter().any(|other| {
+                            other.session_id != sid
+                                && other.checkpoints.iter().any(|c| c.checkpoint_id == cid)
+                        }) {
+                            return Err(CheckpointError::new(
+                                CheckpointErrorCode::OwnershipMismatch,
+                                format!(
+                                    "checkpoint '{cid}' belongs to another session, not '{sid}'"
+                                ),
+                            ));
+                        }
+                    }
+                    return Err(CheckpointError::new(
+                        CheckpointErrorCode::NotFound,
+                        format!("unknown checkpoint '{cid}' on '{sid}'"),
+                    ));
+                }
+            },
+        };
+
+        let (rt, rsid) = {
+            let g = lock_or_recover(&self.inner.live);
+            let l = g.get(&sid).ok_or_else(|| {
+                CheckpointError::new(
+                    CheckpointErrorCode::InvalidSessionState,
+                    format!("agent_session '{sid}' is not open"),
+                )
+            })?;
+            require_cap(&l.runtime, "revert", |c| c.revert)
+                .map_err(|m| CheckpointError::new(CheckpointErrorCode::CapabilityUnsupported, m))?;
+            (l.runtime.clone(), l.runtime_session_id.clone())
+        };
+
+        // Preflight path confinement + blob SHA-256 verification before mutating runtime or disk.
+        let prepared = match manifest {
+            Some(m) => {
+                let mgr = self.inner.checkpoints.clone();
+                let store = Arc::clone(&self.inner.store);
+                let sid_c = sid.clone();
+                let cwd = PathBuf::from(&cur.cwd);
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        mgr.prepare_revert(&store, &sid_c, &cwd, m)
+                    })
+                    .await
+                    .map_err(|e| {
+                        CheckpointError::new(
+                            CheckpointErrorCode::IoError,
+                            format!("prepare revert task failed: {e}"),
+                        )
+                    })??,
+                )
+            }
+            None => None,
+        };
+
+        let mut ok = rt
+            .revert_session(&rsid, &target)
+            .await
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::RuntimeFailed, m))?;
+        ok.session_id = sid.clone();
+        if ok.workspace_ref.is_none() {
+            ok.workspace_ref.clone_from(&target.workspace_ref);
+        }
+
+        let file_revert = match prepared {
+            Some(p) => {
+                let alias_manifest = (ok.checkpoint_id != p.manifest.checkpoint_id).then(|| {
+                    let mut copy = p.manifest.clone();
+                    copy.checkpoint_id.clone_from(&ok.checkpoint_id);
+                    copy.turn_seq = ok.turn_seq;
+                    copy.superseded_by = None;
+                    copy
+                });
+                let outcome = tokio::task::spawn_blocking(move || p.apply())
+                    .await
+                    .map_err(|e| {
+                        CheckpointError::new(
+                            CheckpointErrorCode::IoError,
+                            format!("apply revert task failed: {e}"),
+                        )
+                    })??;
+                if let Some(ref alias) = alias_manifest {
+                    let _ = self.inner.checkpoints.persist_manifest(
+                        &self.inner.store,
+                        &self.inner.caller,
+                        alias,
+                    );
+                }
+                self.inner.checkpoints.mark_superseded_after(
+                    &self.inner.store,
+                    &self.inner.caller,
+                    &sid,
+                    ok.turn_seq,
+                    &ok.checkpoint_id,
+                    &ok.checkpoint_id,
+                )?;
+                Some(outcome)
+            }
+            None => None,
+        };
+
+        let now = epoch_now_ms();
+        let _ = cancel_session_quota_wakes(
+            &self.inner.store,
+            &self.inner.caller,
+            &sid,
+            "session_reverted",
+            true,
+            now,
+        );
+        let is_baseline = ok.checkpoint_id == BASELINE_CHECKPOINT_ID && ok.turn_seq == 0;
+        let session = self
+            .update_session(&sid, |r| {
+                r.checkpoints
+                    .retain(|c| c.turn_seq <= ok.turn_seq && c.checkpoint_id != ok.checkpoint_id);
+                if !is_baseline {
+                    r.checkpoints.push(ok.clone());
+                }
+                r.turn_count = ok.turn_seq;
+                r.reverted_to_checkpoint = Some(ok.checkpoint_id.clone());
+                r.status = SessionStatus::Ready;
+                r.active_turn_id = None;
+                r.last_error = None;
+                r.updated_at_ms = now;
+            })
+            .map_err(|m| CheckpointError::new(CheckpointErrorCode::IoError, m))?;
+        Ok(RevertSessionResult {
+            session,
+            checkpoint: ok,
+            file_revert,
+        })
+    }
+
+    pub fn list_cron_triggers(
+        &self,
+        tenant_id: Option<&str>,
+        status: Option<CronTriggerStatus>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<CronTriggerRecord>, String> {
+        list_cron_triggers(&self.inner.store, tenant_id, status, session_id)
+    }
+
+    /// Fires a single durable `cron_trigger` node by ID (at `now_ms`), cleanly resuming its closed
+    /// or disconnected target `agent_session` via `Resume` before dispatching `start_turn` and
+    /// advancing the trigger's durable `fire_count`, `last_fired_at_ms`, `next_fire_at_ms`, and
+    /// auto-pause (`max_ticks`) state in Store.
+    pub async fn fire_cron_trigger(
+        &self,
+        trigger_id: &str,
+        now_ms: i64,
+    ) -> Result<CronWakeOutcome, String> {
+        let id = req_str("trigger_id", trigger_id)?;
+        let node = self
+            .inner
+            .store
+            .node_get(&id)?
+            .filter(|n| n.tags.iter().any(|t| t == NODE_KIND_CRON_TRIGGER))
+            .ok_or_else(|| format!("unknown cron_trigger '{id}'"))?;
+        let mut trig = CronTriggerRecord::from_node(&node)?;
+        if trig.status != CronTriggerStatus::Active {
+            return Err(format!(
+                "cron_trigger '{id}' is '{}' (must be active)",
+                trig.status.as_str()
+            ));
+        }
+        if let Some(max) = trig.max_ticks {
+            if trig.fire_count >= max {
+                trig.status = CronTriggerStatus::Paused;
+                trig.next_fire_at_ms = None;
+                let _ = persist_cron_trigger(
+                    &self.inner.store,
+                    &self.inner.caller,
+                    &trig,
+                    &node.owner,
+                    node.version,
+                    false,
+                );
+                return Err(format!(
+                    "cron_trigger '{id}' already exhausted max_ticks ({max})"
+                ));
+            }
+        }
+        let sid = trig
+            .target_session_id
+            .clone()
+            .ok_or_else(|| format!("cron_trigger '{id}' has no target_session_id"))?;
+        let quota_wake = is_quota_reset_trigger(&trig);
+        let cur = self.require_session(&sid)?;
+        if cur.status.is_turn_active() {
+            return Err(format!(
+                "target agent_session '{sid}' is busy ({}) for cron_trigger '{id}'",
+                cur.status.as_str()
+            ));
+        }
+        if quota_wake && cur.status == SessionStatus::Closed {
+            trig.status = CronTriggerStatus::Paused;
+            trig.next_fire_at_ms = None;
+            let _ = persist_cron_trigger(
+                &self.inner.store,
+                &self.inner.caller,
+                &trig,
+                &node.owner,
+                node.version,
+                false,
+            );
+            return Err(format!(
+                "target agent_session '{sid}' is closed; quota_reset wake cancelled"
+            ));
+        }
+        let non_retryable = cur.last_error.as_ref().is_some_and(|e| {
+            if quota_wake {
+                !can_wake_failure_for_quota_reset(e.code)
+            } else {
+                e.code.never_auto_retry()
+            }
+        });
+        if non_retryable {
+            return Err(format!(
+                "target agent_session '{sid}' is in non-retryable failure state"
+            ));
+        }
+
+        // Optimistically claim this tick in Store before waking the session so concurrent tick
+        // loops never double-fire the same trigger generation.
+        let prev_snapshot = trig.clone();
+        let next_count = trig.fire_count.saturating_add(1);
+        let reached_cap = trig.max_ticks.is_some_and(|max| next_count >= max);
+        trig.fire_count = next_count;
+        trig.last_fired_at_ms = Some(now_ms);
+        trig.last_wake_error = None;
+        if quota_wake {
+            advance_quota_reset_claim(&mut trig);
+        } else if reached_cap {
+            trig.status = CronTriggerStatus::Paused;
+            trig.next_fire_at_ms = None;
+        } else {
+            trig.next_fire_at_ms = compute_next_fire_ms(
+                trig.status,
+                trig.every_secs,
+                trig.cron.as_deref(),
+                trig.signal_only,
+                now_ms,
+            );
+        }
+        let mut claimed = persist_cron_trigger(
+            &self.inner.store,
+            &self.inner.caller,
+            &trig,
+            &node.owner,
+            node.version,
+            false,
+        )
+        .map_err(|e| format!("claim cron_trigger '{id}': {e}"))?;
+
+        let is_live = lock_or_recover(&self.inner.live).contains_key(&sid);
+        let needs_resume = if quota_wake {
+            !is_live || matches!(cur.status, SessionStatus::Disconnected)
+        } else {
+            !is_live
+                || matches!(
+                    cur.status,
+                    SessionStatus::Closed | SessionStatus::Disconnected | SessionStatus::Failed
+                )
+        };
+        let resumed = if needs_resume {
+            if let Err(err) = self
+                .resume_session_inner(ResumeSessionRequest::new(&sid), quota_wake)
+                .await
+            {
+                self.record_cron_wake_error(
+                    if quota_wake { &claimed } else { &prev_snapshot },
+                    &node.owner,
+                    claimed.version,
+                    &err,
+                );
+                return Err(format!(
+                    "cron_trigger '{id}' failed to resume '{sid}': {err}"
+                ));
+            }
+            true
+        } else {
+            false
+        };
+
+        let wake_uid = generate_store_uid()?;
+        let turn_id = if quota_wake {
+            format!("qresume-{}-{next_count}", &wake_uid[..12])
+        } else {
+            format!("cron-{}-{next_count}", &wake_uid[..12])
+        };
+        let prompt = trig
+            .prompt
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "[cron_trigger {}:{}] scheduled wake #{next_count}",
+                    trig.tenant_id, trig.name
+                )
+            });
+        let input = TurnInput::new(turn_id.clone(), prompt);
+        let handle = match self.start_turn_inner(&sid, input, quota_wake).await {
+            Ok(h) => h,
+            Err(err) => {
+                self.record_cron_wake_error(
+                    if quota_wake { &claimed } else { &prev_snapshot },
+                    &node.owner,
+                    claimed.version,
+                    &err,
+                );
+                return Err(format!(
+                    "cron_trigger '{id}' failed to start turn on '{sid}': {err}"
+                ));
+            }
+        };
+        let turn_outcome = handle.wait().await?;
+        if quota_wake {
+            if let Ok(Some(fresh_node)) = self.inner.store.node_get(&claimed.id) {
+                if let Ok(mut fresh) = CronTriggerRecord::from_node(&fresh_node) {
+                    if let Some(ref fail) = turn_outcome.error {
+                        fresh.last_wake_error = Some(redact_secrets(&fail.message));
+                        if let Ok(saved) = persist_cron_trigger(
+                            &self.inner.store,
+                            &self.inner.caller,
+                            &fresh,
+                            &fresh_node.owner,
+                            fresh_node.version,
+                            false,
+                        ) {
+                            fresh = saved;
+                        }
+                    }
+                    claimed = fresh;
+                }
+            }
+        } else if let Some(ref fail) = turn_outcome.error {
+            claimed.last_wake_error = Some(redact_secrets(&fail.message));
+            if let Ok(updated) = persist_cron_trigger(
+                &self.inner.store,
+                &self.inner.caller,
+                &claimed,
+                &node.owner,
+                claimed.version,
+                false,
+            ) {
+                claimed = updated;
+            }
+        }
+        Ok(CronWakeOutcome {
+            trigger_id: claimed.id,
+            session_id: sid,
+            resumed,
+            turn_id,
+            fire_count: claimed.fire_count,
+            next_fire_at_ms: claimed.next_fire_at_ms,
+            status: claimed.status,
+            turn_outcome,
+        })
+    }
+
+    fn record_cron_wake_error(
+        &self,
+        base: &CronTriggerRecord,
+        owner: &str,
+        claimed_version: u64,
+        err: &str,
+    ) {
+        let mut updated = base.clone();
+        if is_quota_reset_trigger(&updated) {
+            mark_quota_reset_wake_failed(&mut updated);
+        }
+        updated.last_wake_error = Some(redact_secrets(err));
+        let _ = persist_cron_trigger(
+            &self.inner.store,
+            &self.inner.caller,
+            &updated,
+            owner,
+            claimed_version,
+            false,
+        );
+    }
+
+    /// Evaluates all enabled, due durable `cron_trigger` nodes (`next_fire_at_ms <= now_ms`) that
+    /// target an `agent_session` and wakes/resumes each due session.
+    pub async fn tick_due_cron_triggers(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<Result<CronWakeOutcome, String>>, String> {
+        let store = Arc::clone(&self.inner.store);
+        let due: Vec<CronTriggerRecord> = tokio::task::spawn_blocking(move || {
+            list_cron_triggers(&store, None, Some(CronTriggerStatus::Active), None)
+        })
+        .await
+        .map_err(|e| format!("list_cron_triggers task failed: {e}"))??
+        .into_iter()
+        .filter(|t| {
+            !t.signal_only
+                && t.target_session_id.is_some()
+                && t.next_fire_at_ms.is_some_and(|nf| nf <= now_ms)
+        })
+        .collect();
+        let synced = self.inner.rpc_runtimes_synced.load(Ordering::Acquire);
+        let mut out = Vec::with_capacity(due.len());
+        for trig in due {
+            // Defer quota_reset wakes quietly until the target runtime is registered or the first
+            // `sync_rpc_runtimes` pass completes, avoiding startup spin or premature attempt burn.
+            if !synced && is_quota_reset_trigger(&trig) {
+                if let Some(ref sid) = trig.target_session_id {
+                    let is_live = lock_or_recover(&self.inner.live).contains_key(sid);
+                    if !is_live {
+                        if let Ok(rec) = self.require_session(sid) {
+                            if self.inner.registry.runtime(&rec.runtime_id).is_none() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(self.fire_cron_trigger(&trig.id, now_ms).await);
+        }
+        Ok(out)
+    }
+
+    /// Spawns a cancellable background loop ticking due durable `cron_trigger` nodes every
+    /// `poll_interval` (uses a `Weak` reference so dropping [`AgentCoordinator`] stops it cleanly).
+    pub fn spawn_cron_wake_loop(&self, poll_interval: Duration) -> CronWakeLoopHandle {
+        let cancel = CancellationToken::new();
+        let loop_cancel = cancel.clone();
+        let weak = Arc::downgrade(&self.inner);
+        let period = poll_interval.max(Duration::from_millis(10));
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = loop_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let Some(coord) = AgentCoordinator::from_weak(&weak) else {
+                            break;
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = loop_cancel.cancelled() => break,
+                            _ = coord.tick_due_cron_triggers(epoch_now_ms()) => {}
+                        }
+                    }
+                }
+            }
+        });
+        CronWakeLoopHandle {
+            cancel,
+            task: Some(task),
+        }
+    }
+}

@@ -45,23 +45,17 @@ export function isValidPluginIdent(v) {
 export function pluginBlockPrefix(pluginName) {
     return pluginName.trim().toLowerCase().replace(/-/g, '_');
 }
-/**
- * Strict G1 main-frame boundary predicate (`specs/blocks.md` §6.1, `OD-5(A)`):
- * returns `true` iff server-stamped provenance is compiled-in Ring 1 (`first-party` + `ring1a|ring1b`, untainted).
- */
 export function isFirstPartyPluginEntry(entry) {
     return Boolean(entry
         && entry.trust === 'first-party'
         && (entry.ring === 'ring1a' || entry.ring === 'ring1b')
         && entry.tainted !== true);
 }
-/** Returns `true` iff server-stamped provenance is a valid non-1P sandboxed ring (`ring2|ring3a|ring3b`). */
 export function isSandboxedPluginEntry(entry) {
     return Boolean(entry
         && entry.trust === 'sandboxed'
         && (entry.ring === 'ring2' || entry.ring === 'ring3a' || entry.ring === 'ring3b'));
 }
-/** Returns `true` when an entry is Ring 3b or carries server-stamped `tainted: true`. */
 export function isTaintedPluginEntry(entry) {
     return Boolean(entry && (entry.ring === 'ring3b' || entry.tainted === true));
 }
@@ -153,7 +147,7 @@ function isValidScopeToken(scope) {
         && body.length <= 96
         && body.split(/[:.]/).every((seg) => seg.length > 0 && !isProtoKey(seg) && !CTRL_RE.test(seg)));
 }
-function parseBlockCapabilityManifest(raw, opts) {
+export function parseBlockCapabilityManifest(raw, opts) {
     if (raw === undefined) {
         return freezeManifest({
             capabilities: [],
@@ -286,11 +280,6 @@ function parseRepresentationOffer(raw, opts) {
         ...(sizeSlots ? { sizeSlots } : {}),
     });
 }
-/**
- * Parses and Stage-A-verifies wire `blocks[]` on a `/api/mvp/plugins` entry fail-closed:
- * rejects non-1P namespace spoofing, strips `imp.module@*` outside Ring 1, and clamps
- * Ring 3b / `tainted` entries to strictly declarative representations + `tainted: true` read-only capabilities.
- */
 export function parsePluginBlocks(raw, pluginName, opts) {
     if (!Array.isArray(raw) || !isValidPluginIdent(pluginName))
         return Object.freeze([]);
@@ -374,7 +363,6 @@ export function parsePluginBlocks(raw, pluginName, opts) {
     }
     return Object.freeze(out);
 }
-/** Serializes parsed `BlockKindDescriptor[]` back into canonical `/api/mvp/plugins` wire JSON for offline cache parity. */
 export function serializePluginBlocksForCache(blocks) {
     return blocks.map((b) => ({
         kind: b.kind,
@@ -404,10 +392,6 @@ export function serializePluginBlocksForCache(blocks) {
         })),
     }));
 }
-/**
- * Filters a non-1P plugin's `assetUrls` so only confined, non-executable declarative `spec_ref`
- * assets owned by `<basePath>/plugin-assets/<name>/<sha16>/` may enter SW / native precache (`G1`).
- */
 export function filterSandboxedPrecacheUrls(entry, urls, basePath = '') {
     if (!urls?.length || !isValidPluginIdent(entry.name) || !isPluginSha16(entry.sha16) || !entry.blocks?.length) {
         return Object.freeze([]);
@@ -430,11 +414,6 @@ export function filterSandboxedPrecacheUrls(entry, urls, basePath = '') {
     }
     return Object.freeze(out);
 }
-/**
- * Resolves a sandboxed frame widget's `entry` into an uncapped immutable
- * `<basePath>/plugin-assets/<plugin>/<sha16>/<rel>` or `<basePath>/user-assets/<sha16>/<rel>` URL
- * so `POST /api/frame` (`ui/src/frame.rs`) validates provenance and mints the per-frame `<cap>` prefix.
- */
 export function resolveSandboxFrameSrcUrl(opts) {
     const { kind, entry } = opts;
     if (!isValidBlockKind(kind)) {
@@ -480,11 +459,6 @@ export function resolveSandboxFrameSrcUrl(opts) {
     }
     throw new WidgetError('E_INVALID_MANIFEST', `${kind}: unknown frame asset scope`);
 }
-/**
- * Registers a widget on `registry` under the non-1P G1 ceiling (`allowFirstParty: false`):
- * any attempt to self-assert `trust: 'first-party'` fails closed with `E_CAPABILITY_DENIED`,
- * and any `mode: 'module'` manifest fails closed with `E_TRUST_DENIED`.
- */
 export function registerNonFirstPartyWidget(registry, manifest, opts) {
     const trust = opts?.trust ?? 'sandboxed';
     registry.register(manifest, {
@@ -565,7 +539,14 @@ function normalizeUiDocumentJson(raw, block, tainted) {
     }
     let commands = clean['commands'];
     if (tainted && Array.isArray(commands)) {
-        commands = commands.filter((c) => isPlainObject(c) && c['door'] === 'read');
+        commands = commands.filter((c) => {
+            if (!isPlainObject(c) || c['door'] !== 'read')
+                return false;
+            if (isPlainObject(c['op']) && Object.hasOwn(c['op'], 'call'))
+                return false;
+            const caps = c['capabilities'];
+            return Array.isArray(caps) && caps.every((k) => isValidCapability(k) && isReadOnlyCapability(k));
+        });
     }
     const normalized = {
         ...clean,
@@ -642,7 +623,6 @@ function blockSignature(plugin, block, selected, tainted) {
         selected.mode === 'frame' ? selected.entry : (selected.specRef ?? ''),
     ]);
 }
-/** Creates Workbench's fail-closed `<imp-frame>` factory and non-1P Stage-A block reconciler. */
 export function createWorkbenchFrameHost(opts) {
     const pluginsByName = new Map();
     const pluginsByPrefix = new Map();
@@ -664,7 +644,6 @@ export function createWorkbenchFrameHost(opts) {
             cleanup?.();
         }
         catch {
-            /* isolate host cleanup */
         }
         rec.ac.abort();
         if (rec.registered) {
@@ -673,7 +652,6 @@ export function createWorkbenchFrameHost(opts) {
                 opts.getRegistry().unregister(kind);
             }
             catch {
-                /* ignore post-dispose unregister */
             }
         }
     };
@@ -705,9 +683,6 @@ export function createWorkbenchFrameHost(opts) {
             return;
         const doc = root.ownerDocument ?? opts.document;
         const title = resolveTitle(req.kind);
-        // Cold offline mount (`specs/blocks.md` §8 #2): render `<imp-state-card kind="offline">`
-        // with 0 `POST /api/frame` requests. Already-mounted `<imp-frame>` elements stay mounted
-        // across transient `live -> offline` transitions.
         if (isMountOffline(req)) {
             defineStateCard();
             const card = doc.createElement('imp-state-card');
@@ -889,8 +864,6 @@ export function createWorkbenchFrameHost(opts) {
                     pluginsByPrefix.set(pfx, record);
                 }
             }
-            // First-party Ring 1a/1b plugins register through their compiled ES modules; non-1P plugins
-            // never execute main-frame JS and reconcile exclusively from server-stamped Stage-A `blocks[]`.
             if (!sandboxed || !entry.blocks?.length)
                 continue;
             const ownedPrefix = `${pluginBlockPrefix(entry.name)}.`;

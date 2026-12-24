@@ -113,6 +113,17 @@ fn diff_plugin_toml_matches_builder_tools_callbacks_and_rpc_schemas() {
     assert!(DIFF_PLUGIN_TOML.contains("owns_tags = [\"diff:\", \"change:\"]"));
     assert!(DIFF_PLUGIN_TOML.contains("\"x-section\" = \"plugins.diff\""));
 
+    let asset_keys: Vec<&str> = impromptu_diff::EMBEDDED_UI_ASSETS.iter().map(|(k, _)| *k).collect();
+    let mut sorted_keys = asset_keys.clone();
+    sorted_keys.sort_unstable();
+    assert_eq!(asset_keys, sorted_keys, "EMBEDDED_UI_ASSETS must remain sorted");
+    assert!(asset_keys.contains(&"plugin.toml"));
+    assert!(asset_keys.contains(&"ui/diff.css"));
+    assert!(asset_keys.contains(&"ui/dist/index.js"));
+    for (k, bytes) in impromptu_diff::EMBEDDED_UI_ASSETS {
+        assert!(!bytes.is_empty(), "EMBEDDED_UI_ASSETS entry {k} must be non-empty");
+    }
+
     let manifest_tools: Vec<String> = spec.tools.iter().map(|t| t.name.clone()).collect();
     let builder_decls = builder.tool_decls();
     let builder_tools: Vec<String> = builder_decls.iter().map(|t| t.name.clone()).collect();

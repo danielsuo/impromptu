@@ -1,0 +1,32 @@
+[package]
+name = "impromptu_acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-acp"
+path = "src/bin/impromptu_acp.rs"
+
+[[test]]
+name = "acp_test"
+path = "tests/acp_test.rs"
+harness = false
+
+[dependencies]
+async-trait.workspace = true
+impromptu_agents.workspace = true
+impromptu_core.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+impromptu_store.workspace = true
+tempfile.workspace = true

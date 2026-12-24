@@ -59,3 +59,19 @@ pub use tour::{
     TITLE_REMAINING,
 };
 pub use types::*;
+
+/// Embedded Diff Mode manifest and compiled UI bundle (sorted by relative path).
+pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
+    ("plugin.toml", include_bytes!("../plugin.toml")),
+    ("ui/diff.css", include_bytes!("../ui/diff.css")),
+    ("ui/dist/diff_api.js", include_bytes!("../ui/dist/diff_api.js")),
+    ("ui/dist/diff_app.js", include_bytes!("../ui/dist/diff_app.js")),
+    ("ui/dist/diff_dom.js", include_bytes!("../ui/dist/diff_dom.js")),
+    ("ui/dist/diff_media_render.js", include_bytes!("../ui/dist/diff_media_render.js")),
+    ("ui/dist/diff_model.js", include_bytes!("../ui/dist/diff_model.js")),
+    ("ui/dist/diff_panes_render.js", include_bytes!("../ui/dist/diff_panes_render.js")),
+    ("ui/dist/diff_render.js", include_bytes!("../ui/dist/diff_render.js")),
+    ("ui/dist/diff_review_render.js", include_bytes!("../ui/dist/diff_review_render.js")),
+    ("ui/dist/diff_types.js", include_bytes!("../ui/dist/diff_types.js")),
+    ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+];

@@ -4,6 +4,7 @@ import { isElementInert } from '../core/focus';
 import { attachDrag } from '../core/gesture';
 import type { SplitBreakpoint, SplitMode, SplitOrientation, TrackSize } from '../core/layout';
 import { attachPress } from '../core/press';
+import { type VisibleResizeObserver, createVisibleResizeObserver, isInInactivePane, isSelfInactivePane } from './scroll_helpers';
 
 export const [KEY_STEP_PX, KEY_FAST_STEP_PX, COLLAPSE_DRAG_PX] = [24, 96, 48];
 const [PEEK_DWELL_MS, SEP_PX] = [140, 1];
@@ -53,7 +54,7 @@ export class ImpSplit extends HTMLElement {
   private _peekTimer: ReturnType<typeof setTimeout> | null = null; private _peekAc: AbortController | null = null;
   private _seps: HTMLDivElement[] = []; private _sepAxis: SplitOrientation = 'horizontal'; private _sepAc: AbortController | null = null;
   private _peekLead: HTMLButtonElement | null = null; private _peekTrail: HTMLButtonElement | null = null; private _zoomChip: HTMLButtonElement | null = null;
-  private _ac: AbortController | null = null; private _ro: ResizeObserver | null = null; private _mo: MutationObserver | null = null;
+  private _ac: AbortController | null = null; private _ro: VisibleResizeObserver | null = null; private _mo: MutationObserver | null = null;
   private _drivable: DrivableHandle | null = null;
 
   get orientation(): SplitOrientation { return this.getAttribute('orientation') === 'vertical' ? 'vertical' : 'horizontal'; }
@@ -69,7 +70,7 @@ export class ImpSplit extends HTMLElement {
   get collapsible(): readonly boolean[] { return this._panes().map((_, i) => this._collapsible.has(i)); }
   set collapsible(v: readonly (boolean | number)[]) { this._collapsible = toIdxSet(v); this._layout(); }
   get collapsed(): readonly boolean[] { return this._panes().map((_, i) => this._collapsed.has(i)); }
-  set collapsed(v: readonly (boolean | number)[]) { this._collapsed = toIdxSet(v); this._layout(); }
+  set collapsed(v: readonly (boolean | number)[]) { this._collapsed = toIdxSet(v); this._reflectCollapsed(); this._layout(); }
   get breakpoints(): readonly SplitBreakpoint[] { return [...this._bps]; }
   set breakpoints(v: readonly SplitBreakpoint[]) { this._bps = v.filter((b) => Number.isFinite(b.belowPx) && b.belowPx > 0 && CMODES.has(b.mode)); this._layout(); }
   get collapseBelow(): readonly SplitBreakpoint[] { return this.breakpoints; }
@@ -92,14 +93,14 @@ export class ImpSplit extends HTMLElement {
       if (this._peek === idx) { this._peekAc?.abort(); this._peekAc = null; this._peek = null; }
       if (this._saved[idx] !== undefined) this._sizes[idx] = this._saved[idx]!;
     }
-    this._layout(); if (emit) this._emitChange(); return true;
+    this._reflectCollapsed(); this._layout(); if (emit) this._emitChange(); return true;
   }
   toggleCollapse(idx: number): boolean { return this.setCollapsed(idx, !this._collapsed.has(idx)); }
   resetSizes(emit = true): void {
     const n = this._panes().length;
     this._collapsed.clear(); this.closePeek();
     this._sizes = this._defaults.length === n ? [...this._defaults] : Array.from({ length: n }, () => 1);
-    this._reflectSizes(); this._layout(); if (emit) this._emitChange();
+    this._reflectSizes(); this._reflectCollapsed(); this._layout(); if (emit) this._emitChange();
   }
   zoomPane(target: number | HTMLElement | null): number | null {
     const panes = this._panes(), raw = target === null ? null : typeof target === 'number' ? target : panes.indexOf(target);
@@ -155,9 +156,9 @@ export class ImpSplit extends HTMLElement {
     this._wirePeek(this._peekLead!, () => 0, ac.signal);
     this._wirePeek(this._peekTrail!, () => this._panes().length - 1, ac.signal);
     this.addEventListener('keydown', (ev: KeyboardEvent) => { if (ev.key === 'Escape' && this._peek !== null && !ev.defaultPrevented) { ev.preventDefault(); this.closePeek(); } }, { signal: ac.signal });
-    if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(() => this._layout()); this._ro.observe(this); }
+    this._ro = createVisibleResizeObserver(this, () => this._layout(), { probe: this, onResume: () => this._layout(), signal: ac.signal }); this._ro.observe(this);
     if (typeof MutationObserver === 'function') {
-      this._mo = new MutationObserver((rs) => { if (rs.some((r) => [...r.addedNodes, ...r.removedNodes].some((nd) => nd instanceof HTMLElement && !nd.dataset['part']))) this._layout(); });
+      this._mo = new MutationObserver((rs) => { if (!isInInactivePane(this) && rs.some((r) => [...r.addedNodes, ...r.removedNodes].some((nd) => nd instanceof HTMLElement && !nd.dataset['part']))) this._layout(); });
       this._mo.observe(this, { childList: true });
     }
     this._drivable = attachDrivable(this, {
@@ -202,6 +203,7 @@ export class ImpSplit extends HTMLElement {
   private _minAt(i: number): number { const v = this._minPx[i] ?? 0; return Number.isFinite(v) && v >= 0 ? v : 0; }
   private _clearPeekTimer(): void { if (this._peekTimer !== null) { clearTimeout(this._peekTimer); this._peekTimer = null; } }
   private _reflectSizes(): void { this._syncing = true; this.setAttribute('sizes', this._sizes.map(String).join(' ')); this._syncing = false; }
+  private _reflectCollapsed(): void { if (!this._collapsed.size && !this.hasAttribute('collapsed')) return; this._syncing = true; this.setAttribute('collapsed', [...this._collapsed].sort((a, b) => a - b).join(' ')); this._syncing = false; }
   private _emitChange(): void {
     this._drivable?.bumpEpoch();
     this.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, composed: true, detail: { sizes: [...this._sizes], collapsed: this.collapsed, mode: this._mode } }));
@@ -294,7 +296,7 @@ export class ImpSplit extends HTMLElement {
       onFrame: (f) => {
         const n = this._panes().length;
         if (f.phase === 'start') { setDrag(true); this.closePeek(); baseS = [...this._sizes]; baseC = [...this._collapsed]; basePx = this._solvePx(n, this._axisPx()); pair = this._adjOpen(idx, n); }
-        else if (f.phase === 'cancel') { setDrag(false); this._sizes = [...baseS]; this._collapsed = new Set(baseC); this._reflectSizes(); this._layout(); }
+        else if (f.phase === 'cancel') { setDrag(false); this._sizes = [...baseS]; this._collapsed = new Set(baseC); this._reflectSizes(); this._reflectCollapsed(); this._layout(); }
         else {
           const d = vert ? f.dy : f.inlineDx;
           if (pair && Number.isFinite(d)) {
@@ -303,7 +305,7 @@ export class ImpSplit extends HTMLElement {
             if (this._collapsible.has(a) && des < this._minAt(a) - COLLAPSE_DRAG_PX && n - this._collapsed.size > 1) { this._saved[a] = baseS[a]; this._collapsed.add(a); }
             else if (this._collapsible.has(b) && tot - des < this._minAt(b) - COLLAPSE_DRAG_PX && n - this._collapsed.size > 1) { this._saved[b] = baseS[b]; this._collapsed.add(b); }
             else this._resizePair(a, b, des, basePx);
-            this._reflectSizes(); this._layout();
+            this._reflectSizes(); this._reflectCollapsed(); this._layout();
           }
           if (f.phase === 'end') { setDrag(false); this._emitChange(); }
         }
@@ -339,7 +341,7 @@ export class ImpSplit extends HTMLElement {
   }
 
   private _layout(): void {
-    const panes = this._panes(), n = panes.length, vert = this.orientation === 'vertical';
+    if (this.isConnected && isInInactivePane(this)) return; const panes = this._panes(), n = panes.length, vert = this.orientation === 'vertical';
     this._ensureTracks(n);
     const w = this.getBoundingClientRect().width;
     let bp: SplitBreakpoint | null = null;
@@ -357,7 +359,7 @@ export class ImpSplit extends HTMLElement {
       panes.forEach((p, i) => {
         const vis = i === (single ?? 0);
         p.style.gridColumn = p.style.gridRow = '1'; p.toggleAttribute('data-offscreen', !vis); p.toggleAttribute('data-collapsed', false);
-        this._syncPeek(p, false, false); p.inert = !vis;
+        this._syncPeek(p, false, false); if (!vis || !isSelfInactivePane(p)) p.inert = !vis;
       });
       for (const s of this._seps) s.hidden = true;
     } else {
@@ -373,7 +375,7 @@ export class ImpSplit extends HTMLElement {
         const ln = String(i * 2 + 1), col = this._collapsed.has(i), peek = col && this._peek === i;
         p.style.gridColumn = peek ? '' : vert ? '1' : ln; p.style.gridRow = peek ? '' : vert ? ln : '1';
         p.toggleAttribute('data-offscreen', false); p.toggleAttribute('data-collapsed', col && !peek);
-        this._syncPeek(p, peek, i === n - 1); p.inert = col && !peek; if (!p.id) p.id = `${this._uid}-p${i}`;
+        this._syncPeek(p, peek, i === n - 1); if ((col && !peek) || !isSelfInactivePane(p)) p.inert = col && !peek; if (!p.id) p.id = `${this._uid}-p${i}`;
       });
       this._seps.forEach((sep, i) => {
         const ln = String(i * 2 + 2), p = this._adjOpen(i, n), a = p ? p[0] : i, b = p ? p[1] : i + 1;

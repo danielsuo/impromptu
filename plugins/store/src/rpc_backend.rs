@@ -73,7 +73,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::BufReader;
@@ -231,6 +231,7 @@ struct DriverHandle {
     tx: mpsc::UnboundedSender<DriverCmd>,
     stop: CancellationToken,
     reconnect_stop: CancellationToken,
+    reconnecting: Arc<AtomicUsize>,
     shutting_down: AtomicBool,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -238,6 +239,19 @@ struct DriverHandle {
 impl DriverHandle {
     fn cancel_reconnect(&self) {
         self.reconnect_stop.cancel();
+    }
+
+    fn is_reconnecting(&self) -> bool {
+        self.reconnecting.load(Ordering::Acquire) > 0
+            || self.reconnect_stop.is_cancelled()
+            || self.stop.is_cancelled()
+            || self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn is_reusable(&self) -> bool {
+        !self.shutting_down.load(Ordering::Acquire)
+            && !self.stop.is_cancelled()
+            && !self.reconnect_stop.is_cancelled()
     }
 
     fn shutdown(&self) {
@@ -260,16 +274,291 @@ impl Drop for DriverHandle {
     }
 }
 
-/// [`StoreBackend`] client talking to an out-of-process `store` `plugin.toml` server over
-/// `core::rpc`.
-pub struct RpcStoreBackend {
+struct ReconnectActiveGuard(Arc<AtomicUsize>);
+
+impl ReconnectActiveGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ReconnectActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Counts live un-cancelled [`UnixDriverLease`] handles sharing one pooled Unix [`DriverHandle`].
+/// Cancelling a single lease stops reconnect waits for that lease immediately while keeping the
+/// underlying driver reconnectable for sibling leases until the last active lease cancels or drops.
+struct SharedDriverLeases {
+    driver: Weak<DriverHandle>,
+    active: AtomicUsize,
+}
+
+impl SharedDriverLeases {
+    fn new_with_lease(driver: &Arc<DriverHandle>) -> (Arc<Self>, UnixDriverLease) {
+        let shared = Arc::new(Self {
+            driver: Arc::downgrade(driver),
+            active: AtomicUsize::new(1),
+        });
+        let lease = UnixDriverLease {
+            shared: Arc::clone(&shared),
+            stopped: AtomicBool::new(false),
+        };
+        (shared, lease)
+    }
+
+    fn release_one(&self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(driver) = self.driver.upgrade() {
+                driver.cancel_reconnect();
+            }
+        }
+    }
+}
+
+struct UnixDriverLease {
+    shared: Arc<SharedDriverLeases>,
+    stopped: AtomicBool,
+}
+
+impl UnixDriverLease {
+    /// Atomically increments `active` only while at least one live lease remains, preventing a
+    /// concurrent last-lease `Drop` (`1 -> 0` -> `driver.cancel_reconnect()`) from handing out a
+    /// `reconnect_stop`-cancelled driver.
+    fn try_acquire(shared: &Arc<SharedDriverLeases>) -> Option<Self> {
+        shared
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 0).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self {
+            shared: Arc::clone(shared),
+            stopped: AtomicBool::new(false),
+        })
+    }
+
+    fn try_fork(&self) -> Option<Self> {
+        if self.is_stopped() {
+            return None;
+        }
+        Self::try_acquire(&self.shared)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn cancel_reconnect(&self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.shared.release_one();
+        }
+    }
+}
+
+impl Drop for UnixDriverLease {
+    fn drop(&mut self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.shared.release_one();
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedUnixDriverKey {
+    socket: PathBuf,
+    auth_token: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedUnixSessionKey {
+    driver: SharedUnixDriverKey,
+    target: String,
+    scope: Option<String>,
+    read_only: bool,
+    poll_ms: Option<u64>,
+    config_path: Option<String>,
+}
+
+#[derive(Default)]
+struct SharedUnixPool {
+    drivers: BTreeMap<SharedUnixDriverKey, (Weak<DriverHandle>, Weak<SharedDriverLeases>)>,
+    sessions: BTreeMap<SharedUnixSessionKey, (Weak<RpcStoreSession>, Weak<SharedDriverLeases>)>,
+}
+
+impl SharedUnixPool {
+    fn gc(&mut self) {
+        self.sessions.retain(|_, (sess, leases)| {
+            sess.upgrade().is_some_and(|s| s.is_reusable()) && leases.strong_count() > 0
+        });
+        self.drivers.retain(|_, (drv, leases)| {
+            drv.upgrade().is_some_and(|d| d.is_reusable()) && leases.strong_count() > 0
+        });
+    }
+}
+
+fn shared_unix_pool() -> &'static Mutex<SharedUnixPool> {
+    static POOL: std::sync::OnceLock<Mutex<SharedUnixPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(SharedUnixPool::default()))
+}
+
+#[cfg(unix)]
+fn normalize_unix_pool_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn normalize_unix_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.contains("://") && !trimmed.starts_with("sqlite://")) {
+        return trimmed.to_string();
+    }
+    let path_str = trimmed.strip_prefix("sqlite://").unwrap_or(trimmed);
+    let p = Path::new(path_str);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon.to_string_lossy().into_owned();
+    }
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name).to_string_lossy().into_owned();
+        }
+    }
+    path_str.to_string()
+}
+
+#[cfg(unix)]
+fn open_pooled_unix_checked(
+    socket_path: &Path,
+    open: StoreOpenParams,
+) -> Result<RpcStoreBackend, ConnectError> {
+    let driver_key = SharedUnixDriverKey {
+        socket: normalize_unix_pool_path(socket_path),
+        auth_token: resolve_unix_client_auth_token(socket_path),
+    };
+    let session_key = SharedUnixSessionKey {
+        driver: driver_key.clone(),
+        target: normalize_unix_target_key(&open.target),
+        scope: open.scope.clone(),
+        read_only: open.read_only,
+        poll_ms: open.poll_ms,
+        config_path: open.config_path.as_deref().map(normalize_unix_target_key),
+    };
+    let existing_driver = {
+        let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.gc();
+        if let Some((sess_w, leases_w)) = pool.sessions.get(&session_key) {
+            if let (Some(session), Some(leases)) = (sess_w.upgrade(), leases_w.upgrade()) {
+                if let Some(out) = RpcStoreBackend::try_from_pooled(session, &leases) {
+                    return Ok(out);
+                }
+            }
+        }
+        pool.drivers.get(&driver_key).and_then(|(drv_w, leases_w)| {
+            let drv = drv_w.upgrade()?;
+            let leases = leases_w.upgrade()?;
+            let lease = UnixDriverLease::try_acquire(&leases)?;
+            drv.is_reusable().then_some((drv, leases, lease))
+        })
+    };
+
+    if let Some((driver, leases, lease)) = existing_driver {
+        let session = RpcStoreBackend::open_session_on_driver(driver, open)?;
+        let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
+        pool.gc();
+        if let Some((sess_w, leases_w)) = pool.sessions.get(&session_key) {
+            if let (Some(winner), Some(winner_leases)) = (sess_w.upgrade(), leases_w.upgrade()) {
+                if let Some(out) = RpcStoreBackend::try_from_pooled(winner, &winner_leases) {
+                    drop(pool);
+                    drop(session);
+                    drop(lease);
+                    return Ok(out);
+                }
+            }
+        }
+        pool.sessions.insert(
+            session_key,
+            (Arc::downgrade(&session), Arc::downgrade(&leases)),
+        );
+        return Ok(RpcStoreBackend {
+            session,
+            lease: Some(lease),
+        });
+    }
+
+    let fresh = RpcStoreBackend::connect_unix_checked(socket_path, open)?;
+    let session = fresh.session;
+    let (leases, lease) = SharedDriverLeases::new_with_lease(&session.driver);
+    let mut pool = shared_unix_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.gc();
+    if let Some((sess_w, leases_w)) = pool.sessions.get(&session_key) {
+        if let (Some(winner), Some(winner_leases)) = (sess_w.upgrade(), leases_w.upgrade()) {
+            if let Some(out) = RpcStoreBackend::try_from_pooled(winner, &winner_leases) {
+                drop(pool);
+                drop(session);
+                drop(lease);
+                return Ok(out);
+            }
+        }
+    }
+    pool.drivers.insert(
+        driver_key,
+        (Arc::downgrade(&session.driver), Arc::downgrade(&leases)),
+    );
+    pool.sessions.insert(
+        session_key,
+        (Arc::downgrade(&session), Arc::downgrade(&leases)),
+    );
+    Ok(RpcStoreBackend {
+        session,
+        lease: Some(lease),
+    })
+}
+
+struct RpcStoreSession {
     driver: Arc<DriverHandle>,
     store_id: String,
     backend_name: String,
     path: Option<PathBuf>,
     hub: Arc<PublishHub>,
     watch_cancel: CancellationToken,
-    siblings: Mutex<HashMap<String, Arc<RpcStoreBackend>>>,
+    siblings: Mutex<HashMap<String, Arc<RpcStoreSession>>>,
+}
+
+impl RpcStoreSession {
+    fn is_reusable(&self) -> bool {
+        self.driver.is_reusable() && !self.watch_cancel.is_cancelled()
+    }
+}
+
+impl Drop for RpcStoreSession {
+    fn drop(&mut self) {
+        self.watch_cancel.cancel();
+        if Arc::strong_count(&self.driver) > 1 && !self.driver.shutting_down.load(Ordering::Acquire)
+        {
+            let (reply, rx) = std_mpsc::sync_channel(1);
+            if self
+                .driver
+                .tx
+                .send(DriverCmd::Close {
+                    store_id: self.store_id.clone(),
+                    reply,
+                })
+                .is_ok()
+            {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// [`StoreBackend`] client talking to an out-of-process `store` `plugin.toml` server over
+/// `core::rpc`.
+pub struct RpcStoreBackend {
+    session: Arc<RpcStoreSession>,
+    lease: Option<UnixDriverLease>,
 }
 
 type PeerAuthEnv = (Vec<(String, String)>, Option<String>);
@@ -563,21 +852,45 @@ impl RpcStoreBackend {
     /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
     /// multi-store UI mounts).
     pub fn open_another(&self, open: StoreOpenParams) -> Result<Self, String> {
-        Self::open_on_driver(self.driver.clone(), open).map_err(String::from)
+        let lease = self.fork_lease()?;
+        let session =
+            Self::open_session_on_driver(self.session.driver.clone(), open).map_err(String::from)?;
+        Ok(Self { session, lease })
+    }
+
+    fn fork_lease(&self) -> Result<Option<UnixDriverLease>, String> {
+        match &self.lease {
+            None => Ok(None),
+            Some(l) => l
+                .try_fork()
+                .map(Some)
+                .ok_or_else(|| "store rpc driver closed".to_string()),
+        }
     }
 
     pub fn store_id(&self) -> &str {
-        &self.store_id
+        &self.session.store_id
     }
 
     pub fn backend_name(&self) -> &str {
-        &self.backend_name
+        &self.session.backend_name
     }
 
-    fn open_on_driver(
+    fn try_from_pooled(
+        session: Arc<RpcStoreSession>,
+        leases: &Arc<SharedDriverLeases>,
+    ) -> Option<Self> {
+        let lease = UnixDriverLease::try_acquire(leases)?;
+        session.is_reusable().then_some(Self {
+            session,
+            lease: Some(lease),
+        })
+    }
+
+    fn open_session_on_driver(
         driver: Arc<DriverHandle>,
         params: StoreOpenParams,
-    ) -> Result<Self, ConnectError> {
+    ) -> Result<Arc<RpcStoreSession>, ConnectError> {
         let hub = Arc::new(PublishHub::default());
         let (reply, rx) = std_mpsc::sync_channel(1);
         driver
@@ -591,7 +904,7 @@ impl RpcStoreBackend {
         let (opened, watch_cancel) = rx
             .recv()
             .map_err(|_| ConnectError::disconnected("store rpc driver dropped open reply"))??;
-        Ok(Self {
+        Ok(Arc::new(RpcStoreSession {
             driver,
             store_id: opened.store_id,
             backend_name: opened.backend,
@@ -599,7 +912,38 @@ impl RpcStoreBackend {
             hub,
             watch_cancel,
             siblings: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    fn open_on_driver(
+        driver: Arc<DriverHandle>,
+        params: StoreOpenParams,
+    ) -> Result<Self, ConnectError> {
+        Ok(Self {
+            session: Self::open_session_on_driver(driver, params)?,
+            lease: None,
         })
+    }
+
+    fn recv_reply<T>(&self, rx: std_mpsc::Receiver<T>) -> Result<T, String> {
+        let Some(ref lease) = self.lease else {
+            return rx
+                .recv()
+                .map_err(|_| "store rpc driver dropped reply".to_string());
+        };
+        loop {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(v) => return Ok(v),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    if lease.is_stopped() && self.session.driver.is_reconnecting() {
+                        return Err("store driver shutting down".into());
+                    }
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("store rpc driver dropped reply".into());
+                }
+            }
+        }
     }
 
     fn roundtrip<T>(
@@ -607,17 +951,22 @@ impl RpcStoreBackend {
         build: impl FnOnce(std_mpsc::SyncSender<Result<T, String>>) -> DriverCmd,
     ) -> Result<T, String> {
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(build(tx))
             .map_err(|_| "store rpc driver closed".to_string())?;
-        rx.recv()
-            .map_err(|_| "store rpc driver dropped reply".to_string())?
+        self.recv_reply(rx)?
     }
 }
 
 /// [`StoreOpener`] that spawns and multiplexes out-of-process `store` (`impromptu-store`) and
 /// external store plugins (`[store].backend`) via `core::rpc` (`open_another`).
+///
+/// By default, default-auth Unix-socket opens in the same process also share one underlying
+/// UDS connection and watch stream per `(socket_path, auth_token, open_params)` so multi-plugin
+/// hosts don't open `N` redundant sockets to `impromptu-store --listen`. Callers that need a
+/// dedicated socket to avoid head-of-line blocking (e.g. heavy background telemetry scans) opt
+/// out via [`Self::with_isolated_driver`].
 #[derive(Debug, Default)]
 pub struct RpcStoreOpener {
     cfg: CoreStoreSection,
@@ -627,6 +976,7 @@ pub struct RpcStoreOpener {
     store_plugin_roots: Vec<PathBuf>,
     plugin_bins: BTreeMap<String, PathBuf>,
     drivers: Mutex<BTreeMap<String, Weak<DriverHandle>>>,
+    isolated_driver: bool,
 }
 
 impl RpcStoreOpener {
@@ -668,6 +1018,13 @@ impl RpcStoreOpener {
 
     pub fn with_optional_store_socket(mut self, socket_path: Option<&Path>) -> Self {
         self.store_socket = socket_path.map(Path::to_path_buf);
+        self
+    }
+
+    /// Forces this opener to establish a dedicated UDS driver connection instead of joining the
+    /// process-wide shared Unix-socket pool (e.g. to isolate heavy background reads).
+    pub fn with_isolated_driver(mut self) -> Self {
+        self.isolated_driver = true;
         self
     }
 
@@ -979,6 +1336,42 @@ impl RpcStoreOpener {
         } else {
             None
         };
+        #[cfg(unix)]
+        if !self.isolated_driver {
+            if let Some(sock) = explicit_sock {
+                // Explicitly configured `IMP_STORE_SOCKET` / `with_store_socket` is always strict.
+                let be = open_pooled_unix_checked(&sock, open_params).map_err(String::from)?;
+                return Ok(Store::from_backend(Arc::new(be)));
+            }
+            if let Some(sock) = discovered_sock {
+                // Retry once if a replacement listener is accepting; fall back to local only on
+                // transport disconnect so auth/protocol errors remain fail-closed.
+                match open_pooled_unix_checked(&sock, open_params.clone()) {
+                    Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
+                    Err(e) if !e.disconnected => return Err(e.message),
+                    Err(_) if is_socket_connectable(&sock) => {
+                        match open_pooled_unix_checked(&sock, open_params.clone()) {
+                            Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
+                            Err(e2) if !e2.disconnected => return Err(e2.message),
+                            Err(_) => {}
+                        }
+                    }
+                    Err(_) => {}
+                }
+                let mut guard = self
+                    .drivers
+                    .lock()
+                    .map_err(|_| "store opener mutex poisoned".to_string())?;
+                let local_key = kind.plugin_name().unwrap_or("store").to_string();
+                if let Some(driver) = guard.get(&local_key).and_then(Weak::upgrade) {
+                    let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+                    return Ok(Store::from_backend(Arc::new(be)));
+                }
+                let be = self.open_local_backend(&kind, open_params)?;
+                guard.insert(local_key, Arc::downgrade(&be.session.driver));
+                return Ok(Store::from_backend(Arc::new(be)));
+            }
+        }
         let mut guard = self
             .drivers
             .lock()
@@ -991,7 +1384,7 @@ impl RpcStoreOpener {
                 return Ok(Store::from_backend(Arc::new(be)));
             }
             let be = RpcStoreBackend::connect_unix(&sock, open_params)?;
-            guard.insert(unix_key, Arc::downgrade(&be.driver));
+            guard.insert(unix_key, Arc::downgrade(&be.session.driver));
             return Ok(Store::from_backend(Arc::new(be)));
         }
         if let Some(sock) = discovered_sock {
@@ -1011,14 +1404,14 @@ impl RpcStoreOpener {
             }
             match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
                 Ok(be) => {
-                    guard.insert(unix_key, Arc::downgrade(&be.driver));
+                    guard.insert(unix_key, Arc::downgrade(&be.session.driver));
                     return Ok(Store::from_backend(Arc::new(be)));
                 }
                 Err(e) if !e.disconnected => return Err(e.message),
                 Err(_) if is_socket_connectable(&sock) => {
                     match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
                         Ok(be) => {
-                            guard.insert(unix_key, Arc::downgrade(&be.driver));
+                            guard.insert(unix_key, Arc::downgrade(&be.session.driver));
                             return Ok(Store::from_backend(Arc::new(be)));
                         }
                         Err(e2) if !e2.disconnected => return Err(e2.message),
@@ -1034,7 +1427,7 @@ impl RpcStoreOpener {
             return Ok(Store::from_backend(Arc::new(be)));
         }
         let be = self.open_local_backend(&kind, open_params)?;
-        guard.insert(local_key, Arc::downgrade(&be.driver));
+        guard.insert(local_key, Arc::downgrade(&be.session.driver));
         Ok(Store::from_backend(Arc::new(be)))
     }
 
@@ -1085,30 +1478,13 @@ impl StoreOpener for RpcStoreOpener {
     }
 }
 
-impl Drop for RpcStoreBackend {
-    fn drop(&mut self) {
-        self.watch_cancel.cancel();
-        if Arc::strong_count(&self.driver) > 1 && !self.driver.shutting_down.load(Ordering::Acquire)
-        {
-            let (reply, rx) = std_mpsc::sync_channel(1);
-            if self
-                .driver
-                .tx
-                .send(DriverCmd::Close {
-                    store_id: self.store_id.clone(),
-                    reply,
-                })
-                .is_ok()
-            {
-                let _ = rx.recv_timeout(Duration::from_secs(2));
-            }
-        }
-    }
-}
-
 impl StoreBackend for RpcStoreBackend {
     fn cancel_reconnect(&self) {
-        self.driver.cancel_reconnect();
+        if let Some(ref lease) = self.lease {
+            lease.cancel_reconnect();
+        } else {
+            self.session.driver.cancel_reconnect();
+        }
     }
 
     fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
@@ -1118,18 +1494,18 @@ impl StoreBackend for RpcStoreBackend {
     fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
         spec.validate()?;
         let params = StoreEnsureTableParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             spec: spec.clone(),
         };
         self.roundtrip(|reply| DriverCmd::EnsureTable { params, reply })
     }
 
     fn isolate_edge_kind(&self, kind: &str) {
-        self.hub.isolate_edge_kind(kind);
+        self.session.hub.isolate_edge_kind(kind);
     }
 
     fn isolated_edge_kinds(&self) -> Vec<String> {
-        self.hub.isolated_edge_kinds()
+        self.session.hub.isolated_edge_kinds()
     }
 
     fn commit(
@@ -1138,22 +1514,21 @@ impl StoreBackend for RpcStoreBackend {
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
         let params = StoreCommitParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             preconditions: preconditions.to_vec(),
             ops: ops.to_vec(),
             caller: None,
             delegated_tags: Vec::new(),
-            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+            isolated_edge_kinds: self.session.hub.isolated_edge_kinds(),
             client_op_id: None,
             request_hash: None,
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::Commit { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
     }
 
     fn commit_with_meta(
@@ -1164,22 +1539,21 @@ impl StoreBackend for RpcStoreBackend {
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         let params = StoreCommitParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             preconditions: preconditions.to_vec(),
             ops: ops.to_vec(),
             caller: Some(caller.to_string()),
             delegated_tags: meta.delegated_tags.clone(),
-            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+            isolated_edge_kinds: self.session.hub.isolated_edge_kinds(),
             client_op_id: meta.client_op_id.clone(),
             request_hash: meta.request_hash.clone(),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::Commit { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
     }
 
     fn commit_as_caller(
@@ -1208,19 +1582,18 @@ impl StoreBackend for RpcStoreBackend {
         request_hash: &str,
     ) -> Result<OpReserveResult, CommitError> {
         let params = StoreReserveOpParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             caller: caller.to_string(),
             client_op_id: client_op_id.to_string(),
             boot_id: boot_id.to_string(),
             request_hash: request_hash.to_string(),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::ReserveOp { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
     }
 
     fn complete_op(
@@ -1231,19 +1604,18 @@ impl StoreBackend for RpcStoreBackend {
         completion: OpCompletion,
     ) -> Result<OpStatusRecord, CommitError> {
         let params = StoreCompleteOpParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             caller: caller.to_string(),
             client_op_id: client_op_id.to_string(),
             boot_id: boot_id.to_string(),
             completion,
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::CompleteOp { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
     }
 
     fn fail_op_unknown(
@@ -1253,18 +1625,17 @@ impl StoreBackend for RpcStoreBackend {
         boot_id: &str,
     ) -> Result<Option<OpStatusRecord>, CommitError> {
         let params = StoreFailOpUnknownParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             caller: caller.to_string(),
             client_op_id: client_op_id.to_string(),
             boot_id: boot_id.to_string(),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::FailOpUnknown { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
     }
 
     fn lookup_commit_dedupe(
@@ -1274,19 +1645,18 @@ impl StoreBackend for RpcStoreBackend {
         request_hash: &str,
     ) -> Result<Option<CommitResult>, CommitError> {
         let params = StoreOpStatusParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             caller: caller.to_string(),
             client_op_id: client_op_id.to_string(),
             current_boot_id: String::new(),
             expected_request_hash: Some(request_hash.to_string()),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::OpStatus { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
-        rx.recv()
-            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+        self.recv_reply(rx).map_err(CommitError::Backend)?
             .map(|r| r.commit)
     }
 
@@ -1297,25 +1667,24 @@ impl StoreBackend for RpcStoreBackend {
         current_boot_id: &str,
     ) -> Result<Option<OpStatusRecord>, String> {
         let params = StoreOpStatusParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             caller: caller.to_string(),
             client_op_id: client_op_id.to_string(),
             current_boot_id: current_boot_id.to_string(),
             expected_request_hash: None,
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
-        self.driver
+        self.session.driver
             .tx
             .send(DriverCmd::OpStatus { params, reply: tx })
             .map_err(|_| "store rpc driver closed".to_string())?;
-        rx.recv()
-            .map_err(|_| "store rpc driver dropped reply".to_string())?
+        self.recv_reply(rx)?
             .map(|r| r.record)
             .map_err(|e| e.to_string())
     }
 
     fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
-        let params = StorePruneEventsParams { store_id: self.store_id.clone(), through_seq };
+        let params = StorePruneEventsParams { store_id: self.session.store_id.clone(), through_seq };
         self.roundtrip(|reply| DriverCmd::PruneEvents { params, reply })
     }
 
@@ -1325,7 +1694,7 @@ impl StoreBackend for RpcStoreBackend {
 
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
         let params = StoreReadParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             req,
         };
         self.roundtrip(|reply| DriverCmd::Read { params, reply })
@@ -1337,7 +1706,7 @@ impl StoreBackend for RpcStoreBackend {
         limit: usize,
     ) -> Result<Vec<Node>, String> {
         let params = StoreActiveNodesPageParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             after_id: after_id.map(str::to_string),
             limit,
         };
@@ -1349,7 +1718,7 @@ impl StoreBackend for RpcStoreBackend {
 
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
         let params = StoreTaggedPageParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             req: req.clone(),
         };
         match self.roundtrip(|reply| DriverCmd::TaggedPage { params, reply })? {
@@ -1360,7 +1729,7 @@ impl StoreBackend for RpcStoreBackend {
 
     fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
         let params = StoreIncomingTreeParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             req: req.clone(),
         };
         match self.roundtrip(|reply| DriverCmd::IncomingTree { params, reply })? {
@@ -1376,7 +1745,7 @@ impl StoreBackend for RpcStoreBackend {
     ) -> Result<Option<StoreReadResult>, String> {
         spec.validate()?;
         let params = StoreTryReadTableParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             spec: spec.clone(),
             req,
         };
@@ -1384,15 +1753,15 @@ impl StoreBackend for RpcStoreBackend {
     }
 
     fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
-        self.hub.subscribe(handles, false)
+        self.session.hub.subscribe(handles, false)
     }
 
     fn subscribe_all(&self) -> StoreSubscription {
-        self.hub.subscribe(&[], true)
+        self.session.hub.subscribe(&[], true)
     }
 
     fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.session.path.as_deref()
     }
 
     fn simulate_scratch(
@@ -1400,7 +1769,7 @@ impl StoreBackend for RpcStoreBackend {
         known_tables: &[TableSpec],
         req: &ScratchCommitRequest,
     ) -> Result<ScratchCommitResponse, String> {
-        let store_id = Some(self.store_id.clone());
+        let store_id = Some(self.session.store_id.clone());
         let known_tables = known_tables.to_vec();
         let req = req.clone();
         self.roundtrip(|reply| DriverCmd::SimulateScratch {
@@ -1429,7 +1798,7 @@ impl StoreBackend for RpcStoreBackend {
     fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
         let rel = crate::backend::validate_store_relative_path(path)?;
         let params = StoreFileActionParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             path: rel,
             action,
         };
@@ -1437,16 +1806,21 @@ impl StoreBackend for RpcStoreBackend {
     }
 
     fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+        let lease = self.fork_lease()?;
         let primary_base =
-            self.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str());
+            self.session.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str());
         let clean = validate_sibling_filename(filename, primary_base)?;
+        let wrap_sibling = move |session: Arc<RpcStoreSession>| -> Arc<dyn StoreBackend> {
+            Arc::new(Self { session, lease })
+        };
         {
             let guard = self
+                .session
                 .siblings
                 .lock()
                 .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
             if let Some(cached) = guard.get(&clean) {
-                return Ok(Some(Arc::clone(cached) as Arc<dyn StoreBackend>));
+                return Ok(Some(wrap_sibling(Arc::clone(cached))));
             }
             if guard.len() >= crate::backend::MAX_SIBLING_STORES {
                 return Err(format!(
@@ -1459,7 +1833,7 @@ impl StoreBackend for RpcStoreBackend {
         let fname = clean.clone();
         let hub_w = Arc::clone(&hub);
         let opened = self.roundtrip(|reply| DriverCmd::OpenSibling {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             filename: fname,
             hub: hub_w,
             reply,
@@ -1467,8 +1841,8 @@ impl StoreBackend for RpcStoreBackend {
         let Some((res, watch_cancel)) = opened else {
             return Ok(None);
         };
-        let sib = Arc::new(Self {
-            driver: Arc::clone(&self.driver),
+        let sib = Arc::new(RpcStoreSession {
+            driver: Arc::clone(&self.session.driver),
             store_id: res.store_id,
             backend_name: res.backend,
             path: res.path.map(PathBuf::from),
@@ -1477,11 +1851,12 @@ impl StoreBackend for RpcStoreBackend {
             siblings: Mutex::new(HashMap::new()),
         });
         let mut guard = self
+            .session
             .siblings
             .lock()
             .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
         if let Some(existing) = guard.get(&clean) {
-            return Ok(Some(Arc::clone(existing) as Arc<dyn StoreBackend>));
+            return Ok(Some(wrap_sibling(Arc::clone(existing))));
         }
         if guard.len() >= crate::backend::MAX_SIBLING_STORES {
             return Err(format!(
@@ -1490,13 +1865,13 @@ impl StoreBackend for RpcStoreBackend {
             ));
         }
         let entry = guard.entry(clean).or_insert(sib);
-        Ok(Some(Arc::clone(entry) as Arc<dyn StoreBackend>))
+        Ok(Some(wrap_sibling(Arc::clone(entry))))
     }
 
     fn drop_table(&self, table: &str) -> Result<bool, String> {
         let clean = crate::backend::validate_droppable_table(table)?;
         let params = StoreDropTableParams {
-            store_id: self.store_id.clone(),
+            store_id: self.session.store_id.clone(),
             table: clean,
         };
         self.roundtrip(|reply| DriverCmd::DropTable { params, reply })
@@ -1574,7 +1949,12 @@ where
     let (tx, rx) = mpsc::unbounded_channel();
     let stop = CancellationToken::new();
     let reconnect_stop = CancellationToken::new();
-    let (driver_stop, driver_reconnect_stop) = (stop.clone(), reconnect_stop.clone());
+    let reconnecting = Arc::new(AtomicUsize::new(0));
+    let (driver_stop, driver_reconnect_stop, driver_reconnecting) = (
+        stop.clone(),
+        reconnect_stop.clone(),
+        Arc::clone(&reconnecting),
+    );
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ConnectError>>(1);
     let join = std::thread::Builder::new()
         .name("store-rpc-driver".into())
@@ -1611,8 +1991,11 @@ where
                     reconnect,
                     auth_fn,
                     rx,
-                    driver_stop,
-                    driver_reconnect_stop,
+                    DriverLifecycle {
+                        stop: driver_stop,
+                        reconnect_stop: driver_reconnect_stop,
+                        reconnecting: driver_reconnecting,
+                    },
                 )
                 .await;
             });
@@ -1624,6 +2007,7 @@ where
             tx,
             stop,
             reconnect_stop,
+            reconnecting,
             shutting_down: AtomicBool::new(false),
             join: Mutex::new(Some(join)),
         })),
@@ -1708,6 +2092,7 @@ struct DriverConn {
     auth_fn: AuthTokenFn,
     stop: CancellationToken,
     reconnect_stop: CancellationToken,
+    reconnecting: Arc<AtomicUsize>,
 }
 
 struct WatchTaskArgs {
@@ -1826,6 +2211,7 @@ impl DriverConn {
         if self.stop.is_cancelled() || self.reconnect_stop.is_cancelled() {
             return Err("store driver shutting down".into());
         }
+        let _active = ReconnectActiveGuard::enter(&self.reconnecting);
         let _guard = tokio::select! {
             _ = self.stop.cancelled() => return Err("store driver shutting down".into()),
             _ = self.reconnect_stop.cancelled() => return Err("store driver shutting down".into()),
@@ -2016,15 +2402,25 @@ where
     }
 }
 
+struct DriverLifecycle {
+    stop: CancellationToken,
+    reconnect_stop: CancellationToken,
+    reconnecting: Arc<AtomicUsize>,
+}
+
 async fn driver_loop(
     peer: RpcPeer,
     mut group: Option<ChildProcessGroup>,
     reconnect: Option<ReconnectFn>,
     auth_fn: AuthTokenFn,
     mut rx: mpsc::UnboundedReceiver<DriverCmd>,
-    stop: CancellationToken,
-    reconnect_stop: CancellationToken,
+    lifecycle: DriverLifecycle,
 ) {
+    let DriverLifecycle {
+        stop,
+        reconnect_stop,
+        reconnecting,
+    } = lifecycle;
     let reconnectable = reconnect.is_some();
     let conn = Arc::new(DriverConn {
         peer: RwLock::new((0, peer)),
@@ -2034,6 +2430,7 @@ async fn driver_loop(
         auth_fn,
         stop: stop.clone(),
         reconnect_stop,
+        reconnecting,
     });
     loop {
         let (cur_epoch, cur_peer) = conn.snapshot_peer().await;

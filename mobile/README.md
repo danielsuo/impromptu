@@ -20,31 +20,57 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 - `mobile/src/host_bridge.ts` — frozen `impZoneA` JSON bridge (`<= 64 KiB`,
   depth `<= 16`, rejecting `__proto__`/`constructor`/`prototype` and Tier 1
   token keys) plus the web/headless fallback adapter.
-- `mobile/src/demo.ts` — ephemeral offline `Try Demo` workspace backed by
-  `createMemoryTransport` with zero Tier 1/2/3 writes.
+- `mobile/src/ui_bundle.ts` — fail-closed `ui-bundle-manifest.json` contract,
+  Apple Guideline 2.5.2 interpreted-asset allowlist, per-file SHA-256 + optional
+  Ed25519 signature verifier, and state-preserving hot-reload helper.
 - `mobile/src/controller.ts` — headless Zone A state machine (cold-boot routing,
-  fail-closed identity guard, single-attempt loop-free offline fallback, and
-  offline-safe Disconnect & Revoke).
+  fail-closed identity guard, single-attempt loop-free offline fallback,
+  offline-safe Disconnect & Revoke, native Demo Mode handoff, and live UI bundle
+  controls).
 - `mobile/src/app.ts`, `mobile/src/main.ts`, `mobile/src/zone_a.css` — Light-DOM
-  shell UI using `@imp/components`, semantic `--imp-*` tokens,
-  `env(safe-area-inset-*)`, and `>= 44px` touch targets.
+  companion shell UI using `@imp/components`, semantic `--imp-*` tokens,
+  `env(safe-area-inset-*)`, and `>= 44px` touch targets (zero bespoke demo UI).
+- `mobile/rust/` — standalone Cargo crate (`impromptu_mobile`, staticlib + CLI
+  `imp-mobile-demo`) embedding canonical `impromptu_store` + `impromptu_ui` with
+  in-process plugins, the compact Sudoku `demo.sqlite` seeder, writable
+  `Application Support/demo/store.db` lifecycle + one-tap reset, C-FFI bridge
+  (`include/impromptu_mobile.h`), and fail-closed `ui-bundle-manifest.json`
+  verifier/signer.
 - `mobile/scripts/build.sh` — compiles `mobile/src/` into gitignored
   `mobile/dist/`.
 - `mobile/scripts/sync_web.sh` — deterministically stages gitignored
   `mobile/www/` for `capacitor://localhost` (`index.html`, `zone-a/*`,
   SHA-256-verified `assets/<sha16>/ui/*`, built-in plugin `dist/` bundles,
-  `sync_manifest.json`, and `ui/dist/shell.html` when present [planned: M1.6]).
+  `sync_manifest.json`, and `ui/dist/shell.html`).
+- `mobile/scripts/sync_bundle.sh` — single deterministic sync command packing
+  the full Impromptu Web UI (`ui/` + `plugins/*/ui/{*.css,layouts/*.json,dist/*}`)
+  with `ui-bundle-manifest.json`, syncing `mobile/www/`, and generating +
+  verifying the canonical Sudoku `demo.sqlite` into gitignored `bundle/` under
+  `mobile/` (optional in-place Ed25519 signing using
+  `IMP_UI_BUNDLE_ED25519_PRIVATE_KEY` and fail-closed verifying-key parity via
+  `--expected-public-key-hex`).
+- `mobile/scripts/publish_ota_bundle.sh` — builds, optionally Ed25519-signs,
+  and fail-closed verifies (`imp-mobile-demo verify-bundle` + Guideline 2.5.2
+  allowlist + zero symlinks + `demo.sqlite` parity) a single-origin GitHub Pages
+  OTA tree at `<site>/ui-bundle/{ui-bundle-manifest.json,ui/**,plugins/**}`
+  (keeping `demo.sqlite` out of the public OTA payload).
 - `mobile/scripts/release_meta.py` — stdlib helper for lockstep `X.Y.Z` version
-  checks/stamping (`Cargo.toml`, `mobile/ios/Config/Signing.xcconfig`, and
-  `mobile/android/gradle.properties` [planned]) and substantive iOS/Android git
-  diff classification (ignoring lockstep version-only edits).
+  checks/stamping (`Cargo.toml`, `mobile/rust/Cargo.toml`,
+  `mobile/ios/Config/Signing.xcconfig`, `mobile/src/discovery.ts`,
+  `mobile/ios/Sources/ImpromptuIOSCore/Constants.swift`, and
+  `mobile/android/gradle.properties` [planned]), dual-track iOS change
+  classification (`ui-only` live OTA publish vs `native-ios` TestFlight archive
+  + OTA publish), and compatible `ota_min_app_version` derivation.
 - `mobile/scripts/build_android.sh` — validates Zone A web sync and runs
   Android Gradle `test assembleRelease bundleRelease` (skipping Gradle cleanly
   until `mobile/android/gradlew` lands [planned]).
 - `mobile/tests/` — deterministic unit tests, toolchain/release checks, and
   headless mobile viewport checks.
-- Native iOS host (`mobile/ios/`) consumes `mobile/www/` and `impZoneA`
-  (requires Xcode 27+ / iOS 27+ SDK for builds and TestFlight archives; minimum
+- Native iOS host (`mobile/ios/`) consumes `mobile/www/`, `impZoneA`,
+  `UIBundleManager` (atomic `Application Support/ui-bundles/` hot-reload with 5s
+  boot handshake + instant rollback), and `EmbeddedDemoServer` (serving the full
+  Impromptu Web UI against the seeded `demo.sqlite` over isolated loopback;
+  requires Xcode 27+ / iOS 27+ SDK for builds and TestFlight archives; minimum
   deployment target iOS 17.5).
 
 ## Build, Stage & Test
@@ -54,10 +80,49 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 ./mobile/scripts/build.sh --check
 ./mobile/scripts/sync_web.sh
 ./mobile/scripts/sync_web.sh --check
+./mobile/scripts/sync_bundle.sh
+./mobile/scripts/sync_bundle.sh --check
+cargo test --manifest-path mobile/rust/Cargo.toml
 node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
 ./mobile/tests/ios_toolchain_test.sh
 ./mobile/tests/mobile_release_test.sh
+./mobile/tests/ota_bundle_publish_test.sh
 ```
 
-Both `mobile/dist/` and `mobile/www/` are generated outputs listed in
-`.gitignore` and should not be committed.
+## iOS TestFlight & Live UI Hot-Reload CI
+
+- **UI-only pushes (`ui/**`, `plugins/*/{ui,assets,plugin.toml}`):**
+  `.github/workflows/ui-bundle.yml` builds the exact Impromptu Web UI,
+  Ed25519-signs `ui-bundle-manifest.json` with `min_app_version` pinned to the
+  latest native iOS release, verifies the pack fail-closed with
+  `imp-mobile-demo`, and deploys it to single-origin HTTPS GitHub Pages
+  (`https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json`,
+  using the GitHub Pages custom domain directly to avoid `danielsuo.github.io`'s
+  cross-origin `301` redirect to `http://www.danielsuo.com` and GitHub Releases'
+  cross-origin `302` redirects, both blocked by
+  `SameOriginBundleRedirectGuard`). Installed TestFlight apps automatically
+  verify and hot-reload on launch / foreground (5-minute cooldown) with instant
+  rollback to the app-bundled UI and one-tap **Pin / Reset to Bundled UI**—no
+  TestFlight rebuild required.
+- **Native / Store / server pushes (`mobile/ios/**`, `mobile/rust/**`,
+  `mobile/src/**`, `store/**`, `plugins/store/src/**`, `ui/src/**`):**
+  `.github/workflows/ios.yml` cross-compiles `libimpromptu_mobile.a`, embeds the
+  fresh `ui-bundle/` + Sudoku `demo.sqlite`, archives, and uploads to
+  TestFlight, while `.github/workflows/ui-bundle.yml` advances `min_app_version`
+  and publishes the matching signed OTA bundle.
+- **One-time GitHub repository setup for signed OTA publishing:**
+  1. Settings -> Pages -> Build and deployment -> Source: **GitHub Actions**.
+  2. Generate a 32-byte Ed25519 seed (`openssl rand -hex 32`), save the 64-hex
+     seed as Actions secret `IMP_UI_BUNDLE_ED25519_PRIVATE_KEY`, and derive the
+     64-hex verifying key via
+     `IMP_UI_BUNDLE_ED25519_PRIVATE_KEY=<seed> imp-mobile-demo public-key`.
+  3. Save the 64-hex verifying key as Actions variable
+     `IMP_UI_BUNDLE_PUBLIC_KEY_HEX` (optional variables:
+     `IMP_UI_BUNDLE_KEY_ID`, plus `IMP_UI_BUNDLE_MANIFEST_URL` for forks).
+     Without the signing key pair, `ui-bundle.yml` still verifies every bundle
+     but skips GitHub Pages publish, and iOS builds keep unattended public
+     release-feed checks disabled fail-closed; configuring only one of the pair
+     fails closed in both workflows.
+
+`mobile/dist/`, `mobile/www/`, plus `bundle/` and `rust/target/` under `mobile/`
+are generated outputs listed in `.gitignore` and should not be committed.

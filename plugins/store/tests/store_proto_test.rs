@@ -1111,3 +1111,122 @@ fn protected_writes_mutable_tag_prefixes_allows_configured_prefix_while_locking_
         "unprivileged caller must not assign status:suspended: {self_grant_err}"
     );
 }
+
+#[test]
+fn sqlite_util_tuned_pragmas_and_pool_sizing_work_without_sqlite_feature() {
+    use impromptu_store::sqlite_util::{
+        ensure_sqlite_parent_dir, sqlite_read_pool_size, sqlite_reader_pragma_sql,
+        sqlite_wal_init_sql, SQLITE_BUSY_TIMEOUT_MS, SQLITE_CACHE_SIZE_KIB,
+        SQLITE_MMAP_SIZE_BYTES, SQLITE_READ_POOL_MAX_SIZE, SQLITE_READ_POOL_MIN_SIZE,
+    };
+
+    assert_eq!(SQLITE_BUSY_TIMEOUT_MS, 5_000);
+    assert_eq!(SQLITE_CACHE_SIZE_KIB, -64_000);
+    assert_eq!(SQLITE_MMAP_SIZE_BYTES, 268_435_456);
+    assert_eq!((SQLITE_READ_POOL_MIN_SIZE, SQLITE_READ_POOL_MAX_SIZE), (4, 8));
+    assert_eq!(sqlite_read_pool_size(0), 4);
+    assert_eq!(sqlite_read_pool_size(2), 4);
+    assert_eq!(sqlite_read_pool_size(6), 6);
+    assert_eq!(sqlite_read_pool_size(64), 8);
+
+    let file_sql = sqlite_wal_init_sql(true, "SELECT 1;");
+    for needle in [
+        "PRAGMA busy_timeout=5000;",
+        "PRAGMA journal_mode=WAL;",
+        "PRAGMA synchronous=NORMAL;",
+        "PRAGMA cache_size=-64000;",
+        "PRAGMA mmap_size=268435456;",
+        "PRAGMA temp_store=MEMORY;",
+        "SELECT 1;",
+    ] {
+        assert!(file_sql.contains(needle), "missing '{needle}' in '{file_sql}'");
+    }
+    let mem_sql = sqlite_wal_init_sql(false, "SELECT 1;");
+    assert!(!mem_sql.contains("journal_mode=WAL"));
+    assert!(!mem_sql.contains("mmap_size="));
+    assert!(mem_sql.contains("PRAGMA cache_size=-64000;"));
+    assert!(mem_sql.contains("PRAGMA temp_store=MEMORY;"));
+
+    let reader_sql = sqlite_reader_pragma_sql(true);
+    for needle in [
+        "PRAGMA busy_timeout=5000;",
+        "PRAGMA query_only=ON;",
+        "PRAGMA cache_size=-64000;",
+        "PRAGMA mmap_size=268435456;",
+        "PRAGMA temp_store=MEMORY;",
+    ] {
+        assert!(reader_sql.contains(needle), "missing '{needle}' in '{reader_sql}'");
+    }
+
+    // Read-only and in-memory URIs must never create parent directories on disk.
+    let dir = tempfile::tempdir().unwrap();
+    let ro_nested = dir.path().join("should_not_exist").join("store.db");
+    let ro_uri = format!("file:{}?mode=ro", ro_nested.display());
+    ensure_sqlite_parent_dir(Some(Path::new(&ro_uri))).unwrap();
+    ensure_sqlite_parent_dir(Some(Path::new(":memory:"))).unwrap();
+    assert!(!dir.path().join("should_not_exist").exists());
+}
+
+#[test]
+fn shared_store_opener_shares_colon_memory_and_isolates_ephemeral_memory_targets() {
+    use impromptu_store::{
+        MemoryStoreServerOpener, OpenedStore, SharedStoreOpener, StoreOpenParams,
+        StoreServerOpener,
+    };
+    use std::sync::Arc;
+
+    // Concurrent `:memory:` opens on one `SharedStoreOpener` share one backend + `StoreHooks`
+    // (even when a read-only open precedes a writable open) and report `path: None`.
+    let opener = SharedStoreOpener::new(MemoryStoreServerOpener);
+    let ro = opener
+        .open(&StoreOpenParams { target: ":memory:".into(), read_only: true, ..Default::default() })
+        .unwrap();
+    let rw = opener
+        .open(&StoreOpenParams { target: ":memory:".into(), ..Default::default() })
+        .unwrap();
+    assert!(ro.path.is_none() && rw.path.is_none());
+    assert!(Arc::ptr_eq(&ro.backend, &rw.backend));
+    assert!(Arc::ptr_eq(ro.shared_hooks.as_ref().unwrap(), rw.shared_hooks.as_ref().unwrap()));
+
+    let weak = Arc::downgrade(&rw.backend);
+    drop((ro, rw));
+    assert!(weak.upgrade().is_none(), "dropping all `:memory:` handles must release the backend");
+
+    // `"memory"` and `"memory://"` stay isolated per `store/open`.
+    for target in ["memory", "memory://"] {
+        let a = opener.open(&StoreOpenParams { target: target.into(), ..Default::default() }).unwrap();
+        let b = opener.open(&StoreOpenParams { target: target.into(), ..Default::default() }).unwrap();
+        assert!(a.path.is_none() && b.path.is_none());
+        assert!(!Arc::ptr_eq(&a.backend, &b.backend), "target '{target}' must stay isolated");
+    }
+
+    // A `default_store()` reporting `":memory:"` shares the same entry as `open(":memory:")`.
+    struct ColonMemoryDefaultOpener;
+    impl StoreServerOpener for ColonMemoryDefaultOpener {
+        fn open(
+            &self,
+            params: &StoreOpenParams,
+        ) -> Result<OpenedStore, impromptu_core::rpc::RpcError> {
+            MemoryStoreServerOpener.open(params)
+        }
+        fn default_store(
+            &self,
+        ) -> Result<Option<(String, OpenedStore)>, impromptu_core::rpc::RpcError> {
+            let mut opened =
+                self.open(&StoreOpenParams { target: ":memory:".into(), ..Default::default() })?;
+            opened.path = Some(":memory:".into());
+            Ok(Some(("default".into(), opened)))
+        }
+    }
+    let def_opener = SharedStoreOpener::new(ColonMemoryDefaultOpener);
+    let (_, def_opened) = def_opener.default_store().unwrap().unwrap();
+    let via_open = def_opener
+        .open(&StoreOpenParams { target: ":memory:".into(), ..Default::default() })
+        .unwrap();
+    assert!(via_open.path.is_none());
+    assert!(Arc::ptr_eq(&def_opened.backend, &via_open.backend));
+    assert!(Arc::ptr_eq(
+        def_opened.shared_hooks.as_ref().unwrap(),
+        via_open.shared_hooks.as_ref().unwrap()
+    ));
+}

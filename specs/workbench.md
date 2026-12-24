@@ -408,15 +408,36 @@ visible window-control buttons at rest):
 
 | Viewport Band | Passive Topbar (`quota` + `agents` pet) | `Chat` View (Single Omni-Chat) | `Quota` / `Agents` / `Settings` | Active Bottom Bar (`←` · `Chat` \| `Omnibox` \| `Feedback !` · `Settings`) |
 |---|---|---|---|---|
-| **Desktop** (`>= 1120 px`) | `36 px`; calm leading context title + trailing icon-only Quota danger indicator & animated cat pet glyph (`aria-label` + tooltip; click opens `Quota` / `Agents`) | Full-focus 1-pane Omni-Chat (`feed` `1fr`); 2-pane (`feed` `64%` + `thread` `36%`) when `param.thread` set | Full-width reading plane (`max-width: 1440 px` centered); detail `<imp-drawer placement="end">` (`420 px`); Settings has `200 px` sticky category rail | Single `48 px` row: icon-only `←` Back (disabled/muted at root, `0 px` shift) · Chat (`message-circle`) \| expanding Omnibox \| Feedback (`message-square-warning` `!`) · Settings (`settings` gear); completion popover opens upward |
-| **Compact / Tablet** (`768..1119 px`) | `36 px` (`44 px` coarse targets); icon-only Quota & cat pet glyphs + tooltip | Full-focus Omni-Chat (`feed` `1fr`); optional `thread` opens as `<imp-drawer placement="end">` (`min(420 px, 52vw)`) over feed | Settings category rail collapses to sticky horizontal filter chips; tables pin leading name column and scroll horizontally inside `<imp-table>` | Single row with `>= 44×44 px` coarse-pointer icon targets |
-| **Mobile** (`< 768 px`, down to `320 px`) | `40 px` + `env(safe-area-inset-top)`; leading context title + trailing icon-only Quota & cat pet (`>= 44×44 px` targets, `aria-label`, `0` overflow) | `<imp-nav-stack>`: starts directly on single Omni-Chat `feed` (zero channel drawer); opening a reply pushes `thread` (`16..32 px` guarded edge swipe-back, bottom-left `←` Back, and `popstate`) | Single-column stack; KPI strip 1–2 col wrap; row detail opens `<imp-drawer placement="bottom">`; `<imp-plot>` touch-scrub crosshair | Full-width Omnibox row stacked above `display: grid; grid-template-columns: repeat(4, 1fr)` icon row (`←` Back [disabled/muted at root, `0 px` shift] · Chat · Feedback `!` · Settings), every slot `>= 44×44 px` + `padding-bottom: env(safe-area-inset-bottom)` |
+| **Desktop** (`>= 1120 px`) | `36 px`; calm leading context title + trailing icon-only Quota danger indicator & animated cat pet glyph (`aria-label` + tooltip; click opens `Quota` / `Agents`) | Full-focus 1-pane Omni-Chat (`feed` `1fr`); 2-pane (`feed` `64%` + `thread` `36%`) when `param.thread` set | List-detail pages dock a resizable trailing `<imp-split>` side pane (`Tasks` `58%`/`42%` on `param.task`, `Agents` `60%`/`40%` on `param.agent`/`param.human`, `Quota` `60%`/`40%` on `param.focus`/`param.pool` via `models.quota_detail`, `0 px` when closed); Settings has `200 px` sticky category rail | Single `48 px` row: icon-only `←` Back (disabled/muted at root, `0 px` shift) · Chat (`message-circle`) \| expanding Omnibox \| Feedback (`message-square-warning` `!`) · Settings (`settings` gear); completion popover opens upward |
+| **Compact / Tablet** (`768..1119 px`) | `36 px` (`44 px` coarse targets); icon-only Quota & cat pet glyphs + tooltip | Full-focus Omni-Chat (`feed` `1fr`); optional `thread` opens as `<imp-drawer placement="end">` (`min(420 px, 52vw)`) over feed | List-detail split panes (`Tasks`, `Agents`, `Quota`) open as a non-modal trailing overlay drawer (`min(380px, 85%)`) over the live list; Settings category rail collapses to sticky horizontal filter chips; tables pin leading name column and scroll horizontally inside `<imp-table>` | Single row with `>= 44×44 px` coarse-pointer icon targets |
+| **Mobile** (`< 768 px`, down to `320 px`) | `40 px` + `env(safe-area-inset-top)`; leading context title + trailing icon-only Quota & cat pet (`>= 44×44 px` targets, `aria-label`, `0` overflow) | `<imp-nav-stack>`: starts directly on single Omni-Chat `feed` (zero channel drawer); opening a reply pushes `thread` (`16..32 px` guarded edge swipe-back, bottom-left `←` Back, and `popstate`) | Single-column stack; list-detail split panes (`Tasks`, `Agents`, `Quota`) push full-width stacked detail (`--imp-surface-2`, pane header hidden, guarded left-edge swipe-back); KPI strip 1–2 col wrap; `<imp-plot>` touch-scrub crosshair | Full-width Omnibox row stacked above `display: grid; grid-template-columns: repeat(4, 1fr)` icon row (`←` Back [disabled/muted at root, `0 px` shift] · Chat · Feedback `!` · Settings), every slot `>= 44×44 px` + `padding-bottom: env(safe-area-inset-bottom)` |
 | **Mobile + Virtual Keyboard** (`--imp-inset-kb > 0`) | Remains pinned; `Feedback` dialog sizes to `visualViewport.height` | Active `<imp-scroll pin="bottom">` keeps latest message visible above keyboard | Active Settings `<imp-field>` scrolls into view above keyboard (`scroll-margin-bottom: 16 px`) | `repeat(4, 1fr)` icon row hides (`inert`) while keyboard is open; Omnibox sits flush above `--imp-inset-kb` and completion popover clamps to visible height |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
+-   **Canonical list-detail side pane:** New and updated collection views with
+    deep-linkable item detail MUST declare `layout = "split"` (`[[ui.pages]]`)
+    and share Workbench's `.imp-wb-page-split` contract (`0 px` closed, docked
+    resizable split at `>= 1120 px` with persisted ratio, trailing overlay
+    drawer at `768..1119 px`, full-width stack at `< 768 px`) rather than
+    replacing the list full-page on desktop or nesting a bespoke split manager
+    inside a plugin widget (see `specs/visual-style.md` §6).
+-   **Unified layered `Escape` unwind:** Plain `Escape` (unmodified, outside IME
+    composition, including forwarded `imp-frame-key` and `onFrameChord`) runs
+    through one Workbench handler across both `'base'` and `'pane'` focus
+    layers: topmost overlay/dialog/confirm-gate/popover/menu/select/drawer or
+    feedback annotator → open omnibox trigger popup / page search → focused or
+    `tab`-mode `ui_construct` → active-view transient sub-form cancel
+    (cancelable `imp-workbench-escape` event, e.g. Diff
+    composer/reply/selection, Tasks inline decide panel or title edit) and
+    non-empty editable blur →
+    one-step filter-preserving detail unwind (Chat `thread`, Tasks `task` →
+    `focus`, Agents `agent`/`human`/`focus`, Quota `focus`/`pool`/`model`, Diff,
+    Flywheel `focus`/`section`/`scope`, Settings `section`, and manifest
+    `[[ui.pages]]` non-filter `detailParam`/`unwindParams`) → unfocused
+    `ui_construct` split, restoring focus to the originating row or trigger.
 -   **Zero-loss transitions:** Crossing `1120 px` or `768 px` reparents live
     `<imp-pane>` nodes via `Element.prototype.moveBefore` (falling back to
     `element.ts`'s `withReparentGuard`, with CSS-grid parking for active
@@ -526,7 +547,8 @@ export interface ChromeSlotContribution {
   readonly plugin: string;
   readonly region: ChromeRegion;
   readonly order: number;                       // top-status: quota=10, agents=20 | bottom-nav: back=10, chat=20 | bottom-actions: feedback=90, settings=100
-  readonly icon: string;                        // 1.5px stroke <imp-icon> registry name (icon-only chrome; zero visible text labels)
+  readonly icon: string;                        // 1.5px stroke <imp-icon> registry name
+  readonly label?: string;                      // optional concise single-line label in expanded vertical rail (defaults to ariaLabel)
   readonly ariaLabel: string;                   // default accessible name + <imp-tooltip> label
   readonly disabled?: ReadonlySignal<boolean>;  // e.g. `back` stays mounted disabled/muted at root -> 0px shift
   readonly action:
@@ -557,6 +579,33 @@ bottom = `6` total, `0` visible text labels):**
 
 <!-- enableFinding(LINE_OVER_80) -->
 
+**Responsive vertical navigation rail (`#pane-rail`):** At
+`>= 600 px` (`RAIL_BREAKPOINT_PX`), the unified primary navigation cluster
+(`workbench.nav`: `back`, primary plugin slots, trailing `settings`) mounts in
+the vertical inline-start `#pane-rail` bounded by
+`var(--imp-border-width) solid var(--imp-border-subtle)`. On desktop viewports
+(`>= 1024 px`, `RAIL_EXPAND_BREAKPOINT_PX`), `#pane-rail` defaults to expanded
+(`12rem` / `192 px` plus inline-start safe-area inset) with each item's icon
+and corner badges anchored in a fixed collapsed-width start column beside a
+single-line ellipsized `[data-part="nav-label"]` (`label ?? ariaLabel`,
+`aria-hidden="true"`), suppressing duplicate `<imp-tooltip>` hints while labels
+are visible (keeping hover `<imp-popover>` summaries and popover-internal
+tooltips active). On tablet/narrow rail viewports (`600..1023 px`), `#pane-rail`
+defaults to the compact icon-only strip with `placement="end"` tooltips; on
+phone viewports (`< 600 px`), navigation stays in the unchanged icon-only bottom
+grid with `placement="top"` tooltips and `#pane-rail` hidden. A footer toggle
+button (`#imp-wb-rail-toggle`, `data-part="rail-toggle"`, no `data-slot-id`,
+`aria-expanded`, `aria-controls="imp-wb-nav"`, `>= 32 px` desktop / `>= 44 px`
+coarse) sits outside the `<nav>` roving ring (preserving `[data-slot-id]` order
+and `End -> settings`) and dispatches `workbench.nav.toggle_rail` (also exposed
+in `?`/`/` omnibox and `/layout rail`, with zero new default keyboard chords).
+Desktop collapse state persists across reloads via
+`state.local('persisted', 'workbench.nav.rail_collapsed.v1')` paired with an
+instance-scoped `wbStorageKey(instanceId, 'rail')` first-frame boot hint (both
+wiped on `purgeInstance`, `CLS <= 0.01`); tablet expansion stays session-local
+so crossing or toggling at `600..1023 px` or `< 600 px` never overwrites the
+desktop preference.
+
 **Hard invariants:**
 
 1.  **Zero coupling & graceful disable:** Disabling
@@ -581,6 +630,25 @@ bottom = `6` total, `0` visible text labels):**
     Omnibox with centered `>= 44×44 px` touch hit targets and
     `padding-bottom: env(safe-area-inset-bottom)`, hiding (`inert`) whenever
     `--imp-inset-kb > 0` so the Omnibox rests flush on the virtual keyboard.
+3.  **Desktop floating omnibox (`> 768 px`):** When `#pane-rail` is visible at
+    `@media (width > 768px)`, `#pane-bottombar` overlays the bottom of
+    `<imp-shell>`'s `grid-row: 2` (`align-self: end`,
+    `z-index: var(--imp-z-float)`, transparent background, no top border or
+    `::after` bleed skirt, `pointer-events: none`, and `var(--imp-space-3)`
+    bottom inset) so full-width views, split panes, and split dividers extend to
+    the bottom viewport edge and flanking regions receive click, hover, and
+    wheel events directly. Only the centered `<= var(--imp-measure)` omnibox
+    capsule (`--imp-surface-overlay`, `--imp-shadow-2`), `fit-content`
+    `[data-part="active-filters"]` strip, opaque elevated
+    `.imp-wb-omnibox-meta` strip (attachments, hints, pending send, dictation
+    status), and open `[popover]` surfaces restore `pointer-events: auto`.
+    `ImpShell.measure()` detects `[data-slot="main"]` extending behind
+    `[data-slot="bottombar"]` and publishes the live unabsorbed overlap into
+    `--imp-reserve-bottom` inside `main` (excluding `--imp-inset-kb`, keeping
+    `[data-slot="drawer"]` and docked `<= 768 px` viewports at `0 px` overlap)
+    so every view scroller, split detail pane, thread activity bar, jump pill,
+    approval card, and pinned `<imp-feed>`/`<imp-scroll>` tail clears the
+    floating capsule as it grows.
 
 ### 2.3 `workbench.omnibox` — Deterministic Omni/Thread Targeting, Drafts, `@`/`/` & Optimistic Send
 
@@ -1732,11 +1800,24 @@ bucket.)*
         to send) and `Inspect` button (opens `<imp-drawer placement="end">` with
         full profile, specialty tags, recent activity, `two-way` model override
         selector, and `one-way` `Stop agent` gated by `<imp-confirm-gate>`).
--   **Click-to-jump (graph projection → Omni-Chat):** Clicking an agent row
-    linked to a message or reply thread via Store graph edges navigates directly
-    to `?view=chat&thread=<tid>` (or `?view=chat&focus=<msgId>`, updating
-    omnibox target and enabling bottom-left `←` Back automatically); clicking an
-    idle/offline agent without a linked message opens its detail `<imp-drawer>`.
+-   **Responsive detail side pane (`swarm.agent_detail`):** Selecting an agent
+    or role-pool row sets `param.agent` (preserving active roster filters and
+    any open Chat `param.thread`) and docks `swarm.agents`'s live detail view
+    into the trailing `swarm.agent_detail` pane (`#pane-agents-detail`,
+    `ratios = [0.60, 0.40]`, `min_sizes_px = [360, 320]`,
+    `persist_key = "swarm.agents.split"`): side-by-side resizable split at
+    `>= 1120 px` (`--imp-surface-1` pane, `@<id>` + `×` header, live
+    scroll-preserved roster with `[data-selected]` row highlight), trailing
+    overlay drawer (`min(380px, 85%)`) at `768..1119 px`, and full-width stack
+    at `< 768 px` (`--imp-surface-2`, pane header hidden, left-edge swipe-back,
+    CRUD/lifecycle dialogs docked inside the visible pane). `×`, `Escape`, or
+    drag-collapsing the detail pane closes it in one step and restores row
+    focus. Human profiles (`/?view=agents&human=<id>`, `Profile › @<id>`) also
+    dock into `swarm.agent_detail` inside Workbench (with zero roster row
+    selected and `goBack()` unwinding to the prior view or `chat`), while
+    standalone `swarm.agents` mounts stay inline. Clicking a row's linked
+    work/thread item
+    jumps directly to `?view=chat&thread=<tid>` (or `?view=chat&focus=<msgId>`).
     When zero agents exist in the Store, renders
     `<imp-state-card state="empty">` explaining how agents appear when spawned
     or connected.
@@ -1956,13 +2037,13 @@ and `frame_entry = "ui/dist/page.js"` (and optional `detail_frame_entry` when
 | `title` | `string` *(required)* | Trimmed single-line label (`1..=48` chars, zero control chars) for root breadcrumb, pane title, default `aria_label`, command title, and omnibox/focus items. |
 | `description` | `string` (`"Open <title>."`) | Trimmed single-line summary (`1..=160` chars) for `workbench.view.<id>`, `/<slash>`, and `?` omnibox entries. |
 | `icon` | `string` *(required)* | Registered `<imp-icon>` slug (`^[a-z][a-z0-9-]{0,31}$`) used in rail/bottombar nav, omnibox items, and default page search. |
-| `aria_label` | `string` (`title`) | Accessible name and `<imp-tooltip>` text (`1..=64` chars) on the generated icon-only nav control. |
-| `nav` | `"primary" \| "actions" \| "none"` (`"primary"`) | `"primary"` mounts in the primary nav cluster (vertical `#pane-rail` at `>= 600 px` `RAIL_BREAKPOINT_PX`, phone bottom thumb grid at `< 600 px`) after `back`; `"actions"` mounts in the pinned trailing cluster (e.g. `settings`); `"none"` emits zero nav button while keeping `/?view=<id>`, commands, and omnibox routing active. |
+| `aria_label` | `string` (`title`) | Accessible name, collapsed `<imp-tooltip>` text, and default expanded-rail label (`1..=64` chars) on the generated nav control. |
+| `nav` | `"primary" \| "actions" \| "none"` (`"primary"`) | `"primary"` mounts in the primary nav cluster (vertical `#pane-rail` at `>= 600 px` `RAIL_BREAKPOINT_PX`, expanded by default at `>= 1024 px` `RAIL_EXPAND_BREAKPOINT_PX` and collapsible via `workbench.nav.toggle_rail`; phone bottom thumb grid at `< 600 px`) after `back`; `"actions"` mounts in the pinned trailing cluster (e.g. `settings`); `"none"` emits zero nav button while keeping `/?view=<id>`, commands, and omnibox routing active. |
 | `nav_order` | `i32` (`50`, `0..=999`) | Ascending sort key within its `nav` cluster; ties break by ascending lexical `id`. Ignored when `nav = "none"`. |
 | `nav_widget` | `string?` (`none`) | Optional icon-only chrome widget kind (`<plugin_prefix>.<kind>`, requires `mode = "module"`) mounted inside the page's nav slot (e.g. `swarm.agents_pet`, `models.quota_pill`). Renders the declarative `icon` button with zero shift until the plugin module registers the widget, and routes activation to `navigateView(id)`. |
-| `default_priority` | `i32` (`500` if `nav = "primary"`, `900` otherwise; `0..=1000`) | Ascending landing rank used when no explicit `?view=` is in the URL and `[plugins.workbench].default_view` is `""` or unavailable. Ties break by `(default_priority, nav_order, id)`. `1000` is reserved for `workbench`'s `settings` fallback so any enabled non-`settings` page wins by default. |
+| `default_priority` | `i32` (`500` if `nav = "primary"`, `900` otherwise; `0..=1000`) | Ascending landing rank used when no explicit `?view=` is in the URL and `[plugins.workbench].default_view` is `""` or unavailable. Ties break by `(default_priority, nav_order, id, plugin)`. `1000` is reserved for `workbench`'s `settings` fallback so any enabled non-`settings` page wins by default. |
 | `mode` | `"module" \| "frame"` (`"module"`) | `"module"` mounts `widget` (and `detail_widget`) from the plugin's confined ESM `[ui].entry` (`ui/dist/index.js`); `"frame"` mounts `frame_entry` (and `detail_frame_entry`) inside an opaque-origin capability-scoped `<imp-frame>` (`ui/src/frame.rs`) with zero host-realm script execution. |
-| `layout` | `"pane" \| "split"` (`"pane"`) | `"pane"` mounts one quiet `<imp-pane>` (`surface = 2`); `"split"` mounts a responsive horizontal master-detail `<imp-split>` whose detail `<imp-pane>` (`surface = 1`, `edgePeek = true`) opens iff `params[detail_param] !== ""` (`0 px`, `hidden`, and `inert` when empty). |
+| `layout` | `"pane" \| "split"` (`"pane"`) | `"pane"` mounts one quiet `<imp-pane>` (`surface = 2`); `"split"` mounts a responsive horizontal master-detail `<imp-split>` whose detail `<imp-pane>` (`surface = 1`, `edgePeek = true`) opens iff `params[detail_param] !== ""` (`0 px`, `hidden`, `inert`, `data-detail-hidden="true"`, and `data-pane-inactive="true"` with `content-visibility: hidden` when closed; `mode = "module"` `detail_widget` instances stay mounted warm across close/reopen and view switches and unmount on plugin disable/reload, page/widget unregister, store/principal reset, 401/sign-out, and `destroy()`, while `mode = "frame"` details unmount on close). |
 | `widget` / `detail_widget` | `string?` | Required for `mode = "module"` (`detail_widget` required iff `layout = "split"`). Must match `^[a-z][a-z0-9_-]{0,62}\.[a-z][a-z0-9_-]{0,62}$` with `<plugin_prefix>` equal to owning `name` or `name` with `-` normalized to `_`. |
 | `frame_entry` / `detail_frame_entry` | `string?` | Required for `mode = "frame"` (`detail_frame_entry` required iff `layout = "split"`). Confined relative path `ui/dist/<rel>.js` (or `.mjs`) present in the plugin's verified asset tree; serialized by the server as `<base_path>/plugin-assets/<plugin>/<sha16>/ui/dist/<rel>.js`. |
 | `detail_title` | `string` (`title`) | Trimmed single-line title (`1..=48` chars) for the detail pane and default detail breadcrumb/search scope when `layout = "split"`. |
@@ -2043,10 +2124,10 @@ union on `ChromeSlotContribution.id` with validated lowercase slugs.
 | Plugin | Owned `[[ui.pages]]` | Nav & Order | Default Priority | Layout & Widgets / Frame | Owned Params, Aliases & Runtime Hooks |
 |---|---|---|---|---|---|
 | `plugins/swarm` | `chat` | `primary` · `20` (`message-circle`) | `10` | `split` (`[0.64, 0.36]`, `[360, 300]`, `persist_key = "swarm.chat.split"`, `allow_swap_float = true`): `swarm.feed` + `swarm.thread` on `detail_param = "thread"` | `params = ["channel", "thread", "focus", "q", "filter"]`, `scope_param = "channel"`, `filter_params = ["q", "filter"]`, `keep_inactive_filters = false`, `unwind_params = ["thread"]`, `slash = "chat"`, `search.detail_action_id = "search-thread"`, `offline` message/channel/actor/reaction tiers; runtime `unread` badge hook, `composer` (`swarm.message.send`, `targetPageId = "chat"`, `detailParam = "thread"`), `swarm.thread.{open,close}`, `swarm.chat.{find,mark_read}` (`/find`), `@` mentions & `?` store provider |
-| `plugins/swarm` | `agents` | `primary` · `40` (`cat`, `nav_widget = "swarm.agents_pet"`) | `40` | `pane`: `swarm.agents` | `params = ["agent", "human", "focus", "status", "q"]`, `param_defaults = { status = "all" }`, `filter_params = ["status", "q"]`, `keep_inactive_filters = false`, `unwind_params = ["human", "agent", "focus"]`, `slash = "agents"`, `slash_arg_param = "status"`, `offline` actor/task/channel tiers; runtime `onUnwindDetail` jumping to `chat` when unwinding `human` |
+| `plugins/swarm` | `agents` | `primary` · `40` (`cat`, `nav_widget = "swarm.agents_pet"`) | `40` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "swarm.agents.split"`): `swarm.agents` + `swarm.agent_detail` on `detail_param = "agent"` (also docks `human` and `focus` in Workbench) | `params = ["agent", "human", "focus", "status", "q"]`, `param_defaults = { status = "all" }`, `filter_params = ["status", "q"]`, `keep_inactive_filters = false`, `unwind_params = ["human", "agent", "focus"]`, `slash = "agents"`, `slash_arg_param = "status"`, `offline` actor/task/channel tiers; runtime `onUnwindDetail` jumping to `chat` when unwinding `human` |
 | `plugins/tasks` | `tasks` | `primary` · `30` (`check-square`) | `20` | `split` (`[0.58, 0.42]`, `[340, 320]`, `persist_key = "tasks.split"`): `tasks.board` + `tasks.detail` on `detail_param = "task"` | `params = ["task", "tab", "scope", "focus", "status", "q"]`, `param_defaults = { status = "all" }`, `filter_params = ["tab", "scope", "status", "q"]`, `unwind_params = ["task", "focus"]`, `slash = "tasks"`, `slash_arg_param = "focus"`, `offline` task/goal/actor tiers; runtime `indicator` (`watcher.indicator` preset + secondary blocked badge) & parent `subtask_of` `onUnwindDetail` |
 | `plugins/flywheel` | `flywheel` | `primary` · `35` (`pinwheel`) | `30` | `pane`: `flywheel.dashboard` | `params = ["tab", "window", "scope", "executor", "source", "focus"]`, `filter_params = ["window", "executor", "source"]`, `unwind_params = ["focus", "scope", "executor", "source"]`, `slash = "flywheel"`, `slash_arg_param = "scope"`; runtime `indicator` (`sharedBadgeIndicator` health/bottleneck badge) & `parseSlashArgs` (`6h\|24h\|4d\|7d` -> `window`, else `scope`). Retained as `plugins/flywheel`'s first-class page for repo-generic Project Health suites, monotonic ratchets, triage, and merge/promote-train telemetry |
-| `plugins/models` | `quota` | `primary` · `50` (`gauge`, `nav_widget = "models.quota_pill"`) | `50` | `pane`: `models.quota` | `params = ["tab", "window", "scope", "focus", "pool", "model", "q"]`, `filter_params = ["window"]`, `unwind_params = ["focus", "pool", "model"]`, `slash = "quota"`, `slash_arg_param = "tab"`, `offline` (`row_budget_pct = 75`, `edge_budget_pct = 5`, `models`/`quota_buckets`/`quota_samples`/`usage` tier 0); `aliases`: `guardrails` (`{ tab = "guardrails" }`, `slash = "guardrails"`, `slash_arg_param = "focus"`, `icon = "shield-alert"`), `slots` (`{ tab = "slots" }`, `slash = "slots"`, `slash_arg_param = "focus"`), `models` (`{ tab = "models" }`, `slash = "models"`); owns `models.set_default` (`/model`) & `models.refresh` |
+| `plugins/models` | `quota` | `primary` · `50` (`gauge`, `nav_widget = "models.quota_pill"`) | `50` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "models.quota.split"`): `models.quota` + `models.quota_detail` on `detail_param = "focus"` (also docks `pool` via `isDetailOpen`) | `params = ["tab", "window", "scope", "focus", "pool", "model", "q"]`, `filter_params = ["window"]`, `unwind_params = ["focus", "pool", "model"]`, `slash = "quota"`, `slash_arg_param = "tab"`, `offline` (`row_budget_pct = 75`, `edge_budget_pct = 5`, `models`/`quota_buckets`/`quota_samples`/`usage` tier 0); `aliases`: `guardrails` (`{ tab = "guardrails" }`, `slash = "guardrails"`, `slash_arg_param = "focus"`, `icon = "shield-alert"`), `slots` (`{ tab = "slots" }`, `slash = "slots"`, `slash_arg_param = "focus"`), `models` (`{ tab = "models" }`, `slash = "models"`); owns `models.set_default` (`/model`) & `models.refresh` |
 | `plugins/workbench` | `settings` | `actions` · `100` (`settings`) | `1000` | `pane`: `workbench.settings` | `params = ["section", "q", "modified"]`, `filter_params = ["q", "modified"]`, `keep_inactive_filters = false`, `unwind_params = ["section"]`, `slash = "settings"`, `slash_arg_param = "section"`, `search.placeholder = "Search settings, keys, values…"`; shell also owns non-page `back` (`order = 10`), `feedback` (`order = 90`, gated on `plugins/feedback`), topbar, rail/bottombar, omnibox, and calm empty-state fallback |
 | `plugins/speech2text` *(and other non-page plugins)* | *(none)* | — | — | `speech2text.mic` omnibox control only | Zero `[[ui.pages]]`, zero panes, zero nav slots, zero `workbench.view.*` routes |
 | OOP / 3P plugin in `plugin_roots` | `<slug>` (`1..=8` pages) | `primary` \| `actions` \| `none` at declared `nav_order` | Declared `default_priority` (default `500` / `900`) | `mode = "module"` (`<prefix>.<kind>`) or `mode = "frame"` (`ui/dist/<page>.js`), `pane` or `split` | Full page container, rail/bottombar icon, `/?view=<id>` + aliases, breadcrumb & `←` Back/`Escape` unwind, `workbench.view.<id>`, `/<slash>`, `?` layout & `/focus`, page search, and optional `offline` ranking — zero `workbench`/`ui` edits |
@@ -2092,8 +2173,9 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
         `id` or alias `id`, return that resolved page `id` (merging alias
         `params`);
     -   else return the enabled page with minimum
-        `(default_priority, nav_order, id)` — landing on `chat` (`10`) in the
-        full default stack, `tasks` (`20`) when `swarm` is absent, `flywheel`
+        `(default_priority, nav_order, id, plugin)` — landing on `chat` (`10`)
+        in the full default stack, `tasks` (`20`) when `swarm` is absent,
+        `flywheel`
         (`30`) when `swarm` and `tasks` are absent, `quota` (`50`) when only
         `models` + `workbench` are active, an OOP page (`500`) when only an OOP
         plugin + `workbench` are active, and `settings` (`1000`) when zero

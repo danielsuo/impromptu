@@ -44,7 +44,10 @@ pub use create::{
     plan_create_in_store, upsert_task_seq_if_higher_op_in_store, TaskCreatePlan,
 };
 pub use freshness::TaskFreshness;
-pub use lifecycle::{decide_task_in_store, link_task_in_store};
+pub use lifecycle::{
+    bind_discussion_thread_in_store, bind_reply_discussion_thread_in_store, decide_task_in_store,
+    link_task_in_store,
+};
 
 const MAX_CAS_RETRIES: usize = 8;
 
@@ -300,6 +303,8 @@ pub fn node_to_task(node: &Node) -> Result<TaskView, String> {
     let last_dispatch_error = opt_str("last_dispatch_error");
     let origin_message_id = opt_str("origin_message_id");
     let origin_thread_id = opt_str("origin_thread_id");
+    let discussion_thread_id = opt_str("discussion_thread_id");
+    let activity_thread_id = opt_str("activity_thread_id");
     let resolution = body
         .get("resolution")
         .and_then(Value::as_str)
@@ -386,6 +391,8 @@ pub fn node_to_task(node: &Node) -> Result<TaskView, String> {
         last_dispatch_error,
         origin_message_id,
         origin_thread_id,
+        discussion_thread_id,
+        activity_thread_id,
         resolution,
         superseded_by,
         acceptance,

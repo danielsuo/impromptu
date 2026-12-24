@@ -118,7 +118,7 @@ class FakeDoc {
 
 describe('plugins/workbench/ui/frame_host — provenance/block gate & frame host (task-309)', () => {
   it('1. enforces fail-closed G1 provenance on isFirstPartyPluginEntry, parseWorkbenchPluginManifest, and cache round-trip', async () => {
-    const { createImpClient } = await import('@imp/core/client');
+    const { createImpClient } = await import('@imp/core/host/client');
     const wb = await import('../index');
 
     // Only untainted `trust: 'first-party'` + `ring: 'ring1a' | 'ring1b'` qualifies for main frame.
@@ -326,7 +326,7 @@ describe('plugins/workbench/ui/frame_host — provenance/block gate & frame host
   });
 
   it('2. enforces allowFirstParty: false, reconciles imp.frame@1 / imp.doc@1 / imp.view@1 (+ ring3b/tainted clamp), and cleans up on disable/remove', async () => {
-    const { createImpClient } = await import('@imp/core/client');
+    const { createImpClient } = await import('@imp/core/host/client');
     const { createDispatcher } = await import('@imp/core/dispatch');
     const { signal } = await import('@imp/core/reactive');
     const { createWebMcpRegistry } = await import('@imp/core/webmcp/registry');

@@ -388,7 +388,7 @@ async function waitForWorkbench(cdp: CdpSession, timeoutMs = 15_000): Promise<vo
       cdp,
       `Boolean(
         window.__impWorkbench &&
-        document.querySelector('[data-widget="workbench.shell"]') &&
+        document.querySelector('[data-widget="workbench.shell"]:not([data-plugins-pending="true"])') &&
         document.querySelector('[data-widget="workbench.bottombar"]') &&
         document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox')
       )`,
@@ -578,8 +578,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       ['chat', 'message-circle'],
       ['settings', 'settings'],
     ]);
+    const expectedBuiltinLabels: Record<string, string> = { back: 'Back', chat: 'Chat', settings: 'Settings' };
     for (const b of desktopAudit.bottomIcons) {
-      assert.equal(b.text, '', `nav button ${b.id} must be strictly icon-only`);
+      if (b.id in expectedBuiltinLabels) {
+        assert.equal(b.text, expectedBuiltinLabels[b.id], `expanded desktop rail button ${b.id} must show its label`);
+      } else {
+        assert.ok(b.text.length > 0, `expanded desktop rail button ${b.id} must show a visible label`);
+      }
       assert.ok(b.aria.length > 0, `nav button ${b.id} must have non-empty aria-label`);
     }
     assert.equal(desktopAudit.bottomIcons[0]!.disabled, true, 'Back button must be disabled at root');
@@ -1156,10 +1161,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     }>(
       cdp,
       `(async () => {
-        // Navigate to settings via bottombar click
+        // Navigate to settings via bottombar click and scroll the lazy ui.shortcuts section into view.
         document.querySelector('button[data-slot-id="settings"]').click();
         for (let i = 0; i < 60; i++) {
           if (document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) break;
+          document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
         // Pressing Mod+P while unified omnibox '?' page search is open closes it and focuses dock omnibox.
@@ -1382,12 +1388,17 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(afterReload.threadDraft, 'B', 'F5 reload must restore thread draft "B"');
     assert.equal(afterReload.omniDraft, 'A+', 'F5 reload must also preserve Omni draft "A+"');
 
-    // 7. Submit `"hi @alice and \`@bob\` in \`\`\`\n@carol\n\`\`\`"` against standalone W2 workbench
-    //    (`[plugins.swarm] enabled = false`, so W2's built-in `outbox` -> `/api/reply` handles `swarm.message.send`
-    //    even with instant preloaded peer-plugin hydration; integrated W4 `swarm.message.send` -> `/api/commit` is
-    //    covered by `workbench_integrated_cdp.test.ts` Oracle #3) and verify mentions === ['alice'] + offline FIFO!
+    // 7. With `[plugins.swarm] enabled = false`, verify command-only omnibox degradation (bare prose Enter does not
+    //    send or queue) and composer-ownership gating, then register a peer composer backed by Workbench's `reply.send`
+    //    outbox executor -> `/api/reply` and verify mentions === ['alice'] + offline FIFO (integrated W4
+    //    `swarm.message.send` -> `/api/commit` is covered by `workbench_integrated_cdp.test.ts` Oracle #3).
     const fallbackSrv = await startImpUiServer('[plugins.swarm]\nenabled = false\n');
     let submitAndOffline: {
+      initialComposerMode: string;
+      commandsModeSuppressed: boolean;
+      spoofedComposerMode: string;
+      activeComposerMode: string;
+      restoredComposerMode: string;
       mentionPayload: { text: string; mentions: string[] } | null;
       queuedCountWhileOffline: number;
       replayedPayloads: Array<{ text: string; clientOpId: string }>;
@@ -1396,23 +1407,19 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     };
     try {
       await navigateMvp(cdp, `${fallbackSrv.baseUrl}/`);
-      submitAndOffline = await evalJs<{
-        mentionPayload: { text: string; mentions: string[] } | null;
-        queuedCountWhileOffline: number;
-        replayedPayloads: Array<{ text: string; clientOpId: string }>;
-        remainingAfterOnline: number;
-        storeCommittedTexts: string[];
-      }>(
+      submitAndOffline = await evalJs<typeof submitAndOffline>(
       cdp,
       `(async () => {
+        const getWrap = () => document.querySelector('[data-widget="workbench.omnibox"]');
         const getOmni = () => document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const pendingCount = () => window.__impWorkbench.state.outbox.value.filter((e) => e.status !== 'acked').length;
         const sendFromOmni = async (text) => {
           const om = getOmni();
           const input = om.querySelector('[data-part="input"], textarea, input');
           input.focus();
           input.value = text;
           input.dispatchEvent(new Event('input', { bubbles: true }));
-          // Dismiss any open @mention completion popup before pressing Enter to submit message verbatim.
+          // Dismiss any open @mention or bare-query completion popup before pressing Enter to submit message verbatim.
           if (om.popupOpen) {
             input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
           }
@@ -1423,6 +1430,53 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const tap = window.__impFetchTap;
         tap.replies.length = 0;
         tap.offlineReply = false;
+        const initialComposerMode = getWrap()?.dataset.composerMode || '';
+        await sendFromOmni('bare prose without composer');
+        const commandsModeSuppressed = tap.replies.length === 0 && pendingCount() === 0;
+        const disposeSpoof = window.__impWorkbench.registerPlugin({
+          plugin: 'peer_spoof',
+          composer: { commandId: 'peer_spoof.send', targetPageId: 'settings' },
+        });
+        const spoofedComposerMode = getWrap()?.dataset.composerMode || '';
+        disposeSpoof();
+
+        let opSeq = 0;
+        const disposePeerPage = window.__impWorkbench.registerPage({
+          id: 'peerchat', plugin: 'peer_chat', title: 'Peer Chat', icon: 'message-circle', nav: 'none',
+          mode: 'module', layout: 'pane', widget: 'peer_chat.feed', params: ['thread'],
+        });
+        const disposePeerPlugin = window.__impWorkbench.registerPlugin({
+          plugin: 'peer_chat',
+          composer: { commandId: 'peer_chat.send', targetPageId: 'peerchat', detailParam: 'thread' },
+          commands: [{
+            id: 'peer_chat.send',
+            title: 'Send peer message',
+            description: 'Enqueue message through reply.send outbox executor.',
+            category: 'Chat',
+            door: 'two-way',
+            capabilities: [],
+            expose: { omnibox: false },
+            run: (args) => {
+              const body = typeof args.body === 'string' ? args.body : '';
+              const mentions = Array.isArray(args.mentions) ? args.mentions : [];
+              const clientOpId = ('peerop' + String(++opSeq).padStart(4, '0') + crypto.randomUUID().replace(/-/g, '')).slice(0, 22);
+              return window.__impWorkbench.state.enqueue({
+                clientOpId,
+                door: 'two-way',
+                ops: [],
+                mergePolicy: 'additive',
+                action: {
+                  kind: 'reply.send',
+                  payload: { target: { kind: 'omni' }, body, mentions, attachments: [] },
+                },
+                label: body.trim().slice(0, 60) || 'Message',
+              });
+            },
+          }],
+        });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const activeComposerMode = getWrap()?.dataset.composerMode || '';
+        let restoredComposerMode = '';
         try {
           const mentionMsg = 'hi @alice and \`@bob\` in \`\`\`\\n@carol\\n\`\`\`';
           await sendFromOmni(mentionMsg);
@@ -1438,14 +1492,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           window.__impWorkbench.setOnline(false);
           await sendFromOmni('offline-msg-1');
           await sendFromOmni('offline-msg-2');
-          const pendingCount = () => window.__impWorkbench.state.outbox.value.filter((e) => e.status !== 'acked').length;
           const queuedCountWhileOffline = pendingCount();
 
           // Come back online -> FIFO flush commits exact 2 in order with 0 duplicates!
+          tap.replies.length = 0;
           tap.offlineReply = false;
           window.__impWorkbench.setOnline(true);
           window.__impWorkbench.state.retryNow();
-          for (let i = 0; i < 60 && pendingCount() > 0; i++) {
+          for (let i = 0; i < 200 && pendingCount() > 0; i++) {
             await new Promise((r) => setTimeout(r, 40));
           }
           const remainingAfterOnline = pendingCount();
@@ -1468,7 +1522,15 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             })
             .filter((t) => t.startsWith('offline-msg-'));
 
+          disposePeerPlugin();
+          disposePeerPage();
+          restoredComposerMode = getWrap()?.dataset.composerMode || '';
           return {
+            initialComposerMode,
+            commandsModeSuppressed,
+            spoofedComposerMode,
+            activeComposerMode,
+            restoredComposerMode,
             mentionPayload,
             queuedCountWhileOffline,
             replayedPayloads,
@@ -1476,15 +1538,29 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             storeCommittedTexts,
           };
         } finally {
+          disposePeerPlugin();
+          disposePeerPage();
           tap.offlineReply = false;
         }
       })()`,
       );
     } finally {
+      // Offline replay probes uncommitted clientOpIds via GET /api/ops/<id> (expected 404 before resend).
+      for (let i = chrome.badHttp.length - 1; i >= 0; i--) {
+        const h = chrome.badHttp[i]!;
+        if (h.status === 404 && h.url.startsWith(`${fallbackSrv.baseUrl}/api/ops/`)) {
+          chrome.badHttp.splice(i, 1);
+        }
+      }
       await fallbackSrv.stop();
       await navigateMvp(cdp, `${srv.baseUrl}/`);
     }
 
+    assert.equal(submitAndOffline.initialComposerMode, 'commands', 'omnibox enters commands mode when swarm is disabled');
+    assert.equal(submitAndOffline.commandsModeSuppressed, true, 'bare prose Enter must not send or queue without a composer');
+    assert.equal(submitAndOffline.spoofedComposerMode, 'commands', 'composer targeting an unowned page must be ignored');
+    assert.equal(submitAndOffline.activeComposerMode, 'compose', 'registering an owned peer composer switches to compose mode');
+    assert.equal(submitAndOffline.restoredComposerMode, 'commands', 'disposing peer composer restores commands mode');
     assert.ok(submitAndOffline.mentionPayload, 'expected /api/send payload for mention message');
     assert.deepEqual(
       submitAndOffline.mentionPayload.mentions,
@@ -1635,7 +1711,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       hotReloadText: string;
     }>(
       cdp,
-      `(() => {
+      `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.port"]') && document.querySelector('[data-setting-path="ui.hot_reload"]')) break;
+          document.querySelector('[data-section-id="ui"] .imp-wb-settings-chunk')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          await new Promise((r) => setTimeout(r, 40));
+        }
         const pr = document.querySelector('[data-setting-path="ui.port"]');
         const pi = pr?.querySelector('[data-setting-input="ui.port"]');
         const pNative = pi?.querySelector('input') || pi;
@@ -1787,6 +1868,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     }>(
       cdp,
       `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="gemini.api_key"]')) break;
+          const gemSec = document.querySelector('[data-section-id="gemini"]');
+          (gemSec?.querySelector('.imp-wb-settings-chunk') || gemSec)?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          await new Promise((r) => setTimeout(r, 40));
+        }
         const gemRow = document.querySelector('[data-setting-path="gemini.api_key"]');
         const badge = gemRow?.querySelector('[data-secret-configured]');
         const tomlBtn = document.querySelector('[data-action="view-toml"]');
@@ -3338,21 +3425,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       slotMount = await evalJs<typeof slotMount>(
       cdp,
       `(async () => {
+        const disposeQuotaPage = window.__impWorkbench.registerPage({
+          id: 'quota', plugin: 'peer_models', title: 'Quota', ariaLabel: 'Quota: 82% remaining', icon: 'gauge', nav: 'primary', navOrder: 50, defaultPriority: 50, mode: 'module', layout: 'pane', widget: 'peer_models.quota', params: ['tab', 'model', 'bucket', 'window'], unwindParams: ['model'],
+        });
         const disposeModels = window.__impWorkbench.registerPlugin({
-          plugin: 'models',
-          chrome: [
-            {
-              id: 'quota',
-              plugin: 'models',
-              region: 'bottom-nav',
-              order: 10,
-              icon: 'gauge',
-              ariaLabel: 'Quota: 82% remaining',
-              action: { kind: 'view', viewId: 'quota' },
-            },
-          ],
+          plugin: 'peer_models',
           widgets: {
-            'models.quota'(el) {
+            'peer_models.quota'(el) {
               const card = document.createElement('div');
               card.dataset.testPeer = 'quota-view';
               card.textContent = 'Model quota overview';
@@ -3362,11 +3441,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           },
         });
         const disposeSwarm = window.__impWorkbench.registerPlugin({
-          plugin: 'swarm',
+          plugin: 'peer_swarm',
           chrome: [
             {
               id: 'agents',
-              plugin: 'swarm',
+              plugin: 'peer_swarm',
               region: 'bottom-nav',
               order: 20,
               icon: 'bot',
@@ -3378,24 +3457,65 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const quotaBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]');
         const agentsBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]');
-        const quotaTopMounted = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === '' && quotaBtn.getAttribute('aria-label'));
-        const agentsTopMounted = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '' && agentsBtn.getAttribute('aria-label'));
+        const quotaExpandedOk = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === 'Quota' && quotaBtn.getAttribute('aria-label') === 'Quota: 82% remaining');
+        const agentsExpandedOk = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '2 active agents' && agentsBtn.getAttribute('aria-label'));
+        await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: false });
+        const quotaCollapsedOk = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === '');
+        const agentsCollapsedOk = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '');
+        await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });
+        const quotaTopMounted = quotaExpandedOk && quotaCollapsedOk;
+        const agentsTopMounted = agentsExpandedOk && agentsCollapsedOk;
         const topbarNavCount = document.querySelectorAll('[data-widget="workbench.topbar"] button[data-slot-id="quota"], [data-widget="workbench.topbar"] button[data-slot-id="agents"]').length;
         // Click unified nav quota slot -> opens view=quota & renders peer view!
         if (quotaBtn) quotaBtn.click();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const quotaTopNavigatedToQuota = document.querySelector('[data-widget="workbench.shell"]').dataset.view === 'quota';
-        const quotaViewRendered = Boolean(document.querySelector('[data-widget-slot="models.quota"] [data-test-peer="quota-view"]'));
+        const quotaViewRendered = Boolean(document.querySelector('[data-widget-slot="peer_models.quota"] [data-test-peer="quota-view"]'));
         const quotaNoLeftoverStateCard = !document.querySelector('[data-wb-view="quota"] imp-state-card');
+        // Generic Escape unwinds peer page's declared unwindParams without hardcoded view IDs.
+        window.__impWorkbench.setParams({ model: 'm-1' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const escapeUnwound = window.__impWorkbench.params.peek().view === 'quota' && !window.__impWorkbench.params.peek().model;
+        // pluginOmniboxEnabled: false suppresses ?, >, and / omnibox exposure.
+        const disposeQuiet = window.__impWorkbench.registerPage({
+          id: 'quiet', plugin: 'peer_quiet', title: 'Quiet', icon: 'code', nav: 'none', mode: 'module', layout: 'pane', widget: 'peer_quiet.main', omnibox: true, pluginOmniboxEnabled: false, slash: 'quiet',
+          aliases: [{ id: 'quiet-sub', title: 'Quiet Sub', params: {}, omnibox: true, slash: 'quietsub' }],
+        });
+        const providers = window.__impWorkbench.omnibox.element.providers;
+        const layoutProv = providers.find((p) => p.id === 'workbench.omnibox.layouts');
+        const goProv = providers.find((p) => p.id === 'workbench.omnibox.go');
+        const layoutItems = layoutProv ? await layoutProv.query({ query: 'quiet', trigger: '?' }) : [];
+        const goItems = goProv ? await goProv.query({ query: 'quiet', trigger: '>' }) : [];
+        const quietCmd = window.__impWorkbench.dispatcher.listCommands?.().find((c) => c.id === 'workbench.view.quiet');
+        await window.__impWorkbench.dispatcher.dispatch('workbench.focus.set', { target: 'quiet-sub' });
+        const quietFocusBlocked = window.__impWorkbench.params.peek().view === 'quota';
+        const quietHidden =
+          quietFocusBlocked &&
+          !layoutItems.some((i) => i.commandId === 'workbench.view.quiet') &&
+          !goItems.some((i) => i.commandId === 'workbench.view.quiet') &&
+          (!quietCmd || quietCmd.expose?.omnibox === false);
+        // Also verify removing a page prunes its entries from navStack.
+        window.__impWorkbench.navigateView('quiet');
+        window.__impWorkbench.navigateView('settings');
+        disposeQuiet();
+        window.__impWorkbench.goBack();
+        const prunedBackToQuota = window.__impWorkbench.params.peek().view === 'quota';
         const mvpResp = await fetch('/api/mvp/plugins', { headers: { Accept: 'application/json' } });
         const mvpJson = await mvpResp.json();
         const mvpEntries = Array.isArray(mvpJson?.enabled)
           ? mvpJson.enabled.map((p) => String(p.entryUrl || ''))
           : [];
+        disposeQuotaPage();
         disposeModels();
         disposeSwarm();
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         const cleanedAfterAbort =
+          escapeUnwound &&
+          quietHidden &&
+          prunedBackToQuota &&
+          !window.__impWorkbench.canGoBack.peek() &&
           !document.querySelector('[data-test-peer]') &&
           !document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]') &&
           !document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]');
@@ -3459,8 +3579,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
 
       await navigateMvp(cdp, `${srv2.baseUrl}/`);
       const disabledAudit = await evalJs<{
-        quotaHasStateCard: boolean;
-        agentsHasStateCard: boolean;
+        defaultView: string;
+        quotaOmitted: boolean;
+        agentsOmitted: boolean;
+        chatOmitted: boolean;
+        commandsOnly: boolean;
         feedbackBtnOmitted: boolean;
         topbarRightVisible: boolean;
         refreshBtnVisible: boolean;
@@ -3502,43 +3625,48 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const relBtn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
           const topbarRightVisible = Boolean(rightEl && !rightEl.hidden && getComputedStyle(rightEl).display !== 'none');
           const refreshBtnVisible = Boolean(relBtn && !relBtn.hidden && getComputedStyle(relBtn).display !== 'none' && relBtn.getBoundingClientRect().width > 0 && relBtn.getAttribute('aria-label') === 'Refresh');
+          const defaultView = window.__impWorkbench.params.peek().view;
+          const chatOmitted = !document.querySelector('#chat, #pane-chat, [data-wb-view="chat"], [data-slot-id="chat"]');
+          const commandsOnly = document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.composerMode === 'commands';
           window.__impWorkbench.navigateView('quota');
           await raf2();
-          const quotaCard = document.querySelector('[data-wb-view="quota"] imp-state-card');
-          const quotaHasStateCard = Boolean(quotaCard && /models disabled/i.test(quotaCard.textContent || ''));
+          const quotaOmitted =
+            !document.querySelector('#quota, [data-wb-view="quota"], [data-slot-id="quota"], [data-widget="models.quota_pill"]') &&
+            window.__impWorkbench.params.peek().view === defaultView;
           window.__impWorkbench.navigateView('agents');
           await raf2();
-          const agentsCard = document.querySelector('[data-wb-view="agents"] imp-state-card');
-          const agentsHasStateCard = Boolean(agentsCard && /swarm disabled/i.test(agentsCard.textContent || ''));
+          const agentsOmitted =
+            !document.querySelector('#agents, [data-wb-view="agents"], [data-slot-id="agents"], [data-widget="swarm.agents_pet"]') &&
+            window.__impWorkbench.params.peek().view === defaultView;
           window.__impWorkbench.navigateView('settings');
           for (let i = 0; i < 60; i++) {
             if (document.querySelector('[data-setting-path="ui.theme"]')) break;
             await new Promise((r) => setTimeout(r, 40));
           }
           const settingsLoaded = Boolean(document.querySelector('[data-setting-path="ui.theme"]'));
-          return { quotaHasStateCard, agentsHasStateCard, feedbackBtnOmitted, topbarRightVisible, refreshBtnVisible, settingsLoaded, visibleTopSlots, omniboxExcludesDisabledPlugins };
+          return { defaultView, quotaOmitted, agentsOmitted, chatOmitted, commandsOnly, feedbackBtnOmitted, topbarRightVisible, refreshBtnVisible, settingsLoaded, visibleTopSlots, omniboxExcludesDisabledPlugins };
         })()`,
       );
-      // Direct cold deep-links into disabled peer views must update from initial placeholder to "<Plugin> disabled"!
+      // Direct cold deep-links into disabled peer views must omit panes and redirect cleanly to the default enabled page.
       await navigateMvp(cdp, `${srv2.baseUrl}/?view=quota`);
-      const deepQuotaCard = await evalJs<boolean>(
+      const deepQuotaRedirected = await evalJs<boolean>(
         cdp,
         `(async () => {
+          const want = ${JSON.stringify(disabledAudit.defaultView)};
           for (let i = 0; i < 60; i++) {
-            const c = document.querySelector('[data-wb-view="quota"] imp-state-card');
-            if (c && /models disabled/i.test(c.textContent || '')) return true;
+            if (!document.querySelector('#quota, [data-wb-view="quota"], [data-slot-id="quota"]') && window.__impWorkbench.params.peek().view === want && location.search === '') return true;
             await new Promise((r) => setTimeout(r, 30));
           }
           return false;
         })()`,
       );
       await navigateMvp(cdp, `${srv2.baseUrl}/?view=agents`);
-      const deepAgentsCard = await evalJs<boolean>(
+      const deepAgentsRedirected = await evalJs<boolean>(
         cdp,
         `(async () => {
+          const want = ${JSON.stringify(disabledAudit.defaultView)};
           for (let i = 0; i < 60; i++) {
-            const c = document.querySelector('[data-wb-view="agents"] imp-state-card');
-            if (c && /swarm disabled/i.test(c.textContent || '')) return true;
+            if (!document.querySelector('#agents, [data-wb-view="agents"], [data-slot-id="agents"]') && window.__impWorkbench.params.peek().view === want && location.search === '') return true;
             await new Promise((r) => setTimeout(r, 30));
           }
           return false;
@@ -3549,10 +3677,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       assert.equal(disabledAudit.feedbackBtnOmitted, true, 'disabled feedback plugin must cleanly omit the top-right feedback button');
       assert.equal(disabledAudit.topbarRightVisible, true, 'topbar-right stays visible for the always-visible refresh button when feedback is disabled');
       assert.equal(disabledAudit.refreshBtnVisible, true, 'always-visible refresh button renders cleanly when feedback and peer plugins are disabled');
-      assert.equal(disabledAudit.quotaHasStateCard, true, 'disabled models view must render "Models disabled" <imp-state-card>');
-      assert.equal(disabledAudit.agentsHasStateCard, true, 'disabled swarm view must render "Swarm disabled" <imp-state-card>');
-      assert.equal(deepQuotaCard, true, 'cold deep-link /?view=quota must transition to "Models disabled" <imp-state-card>');
-      assert.equal(deepAgentsCard, true, 'cold deep-link /?view=agents must transition to "Swarm disabled" <imp-state-card>');
+      assert.ok(!['chat', 'agents', 'quota'].includes(disabledAudit.defaultView), `default view must fall back to an enabled page (got ${disabledAudit.defaultView})`);
+      assert.equal(disabledAudit.chatOmitted, true, 'disabled swarm must omit chat page and nav slot');
+      assert.equal(disabledAudit.commandsOnly, true, 'disabled swarm must switch omnibox to commands mode');
+      assert.equal(disabledAudit.quotaOmitted, true, 'disabled models must omit quota page/nav and stay on default page');
+      assert.equal(disabledAudit.agentsOmitted, true, 'disabled swarm must omit agents page/nav and stay on default page');
+      assert.equal(deepQuotaRedirected, true, 'cold deep-link /?view=quota must omit quota and redirect cleanly to default page');
+      assert.equal(deepAgentsRedirected, true, 'cold deep-link /?view=agents must omit agents and redirect cleanly to default page');
       assert.equal(disabledAudit.settingsLoaded, true, 'Settings must remain fully functional when models/swarm/feedback are disabled');
       assert.deepEqual(chrome.pageErrors, [], `disabled-plugin pageErrors: ${chrome.pageErrors.join(' | ')}`);
       assert.deepEqual(chrome.consoleErrors, [], `disabled-plugin consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
@@ -3695,6 +3826,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         for (let i = 0; i < 60; i++) {
           row = document.querySelector('[data-setting-path="gemini.headers"]');
           if (row && row.querySelector('[aria-label="Remove Authorization"]')) break;
+          const gemSec = document.querySelector('[data-section-id="gemini"]');
+          (gemSec?.querySelector('.imp-wb-settings-chunk') || gemSec)?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
         if (!row) return null;
@@ -3761,7 +3894,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       cdp,
       `(async () => {
         for (let i = 0; i < 60; i++) {
-          if (document.querySelector('[data-setting-input="ui.shortcuts.preset"]')) break;
+          const snap = window.__impWorkbench?.settingsSnapshot.peek();
+          const hdrs = snap?.sections.find((s) => s.id === 'gemini')?.fields.find((f) => f.path === 'gemini.headers')?.effectiveValue;
+          const liveRestored = Boolean(snap) && !(hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length > 0);
+          if (liveRestored && document.querySelector('[data-setting-input="ui.shortcuts.preset"]')) break;
+          document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
           await new Promise((r) => setTimeout(r, 40));
         }
         const sel = document.querySelector('[data-setting-input="ui.shortcuts.preset"]');
@@ -4096,7 +4233,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       );
       assert.equal(Math.round(land.railPane.bottom), 390, `landscape ${dir} rail bleeds to y=390`);
       assert.equal(Math.round(land.botPane.bottom), 390, `landscape ${dir} bottombar bleeds to y=390`);
-      assert.equal(land.railPane.bg, land.botPane.bg, `landscape ${dir} rail and bottombar share surface-1`);
+      assert.equal(land.railPane.bg, land.topPane.bg, `landscape ${dir} rail and topbar share surface-1`);
+      assert.equal(land.botPane.bg, 'rgba(0, 0, 0, 0)', `landscape ${dir} >768px floating bottombar strip stays transparent`);
+      assert.ok(land.omniBarBottom <= 390 - 21 + 0.5, `landscape ${dir} floating omnibox clears 21px home bar (${land.omniBarBottom})`);
       if (dir === 'ltr') {
         assert.equal(land.railPane.padLeft, 47, 'landscape ltr rail absorbs 47px physical left notch');
         assert.equal(land.botPane.padRight, 16, 'landscape ltr bottombar absorbs 16px physical right inset');
@@ -4123,7 +4262,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       );
       assert.deepEqual([desk.topPane.padTop, desk.topPane.padLeft, desk.topPane.padRight], [0, 0, 0]);
       assert.deepEqual([desk.botPane.padBottom, desk.botPane.padLeft, desk.botPane.padRight], [0, 0, 0]);
-      assert.equal(desk.innerBotPadBottom, 4, `desktop ${w}x${h} bottombar keeps exact 4px base pad`);
+      assert.equal(desk.botPane.bg, 'rgba(0, 0, 0, 0)', `desktop ${w}x${h} floating bottombar strip is transparent`);
+      assert.equal(desk.innerBotPadBottom, 12, `desktop ${w}x${h} floating bottombar keeps exact 12px (--imp-space-3) bottom inset`);
     }
 
     // 7. Android/iOS bottom-edge theme background continuity across ALL theme presets x light/dark/HC,
@@ -5008,7 +5148,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         })()`,
       );
 
-      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 ? > # / @' : 'Message \u00b7 ? > # / @';
+      const expectedPh = (vp.path.startsWith('/?') && !vp.path.includes('view=')) && vp.path.includes('thread=') ? 'Reply \u00b7 ? > # / @' : 'Message \u00b7 ? > # / @';
       assert.equal(m.placeholder, expectedPh, `${vp.width}x${vp.height} ${vp.path}: placeholder mismatch`);
       assert.ok(m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder clipped (${m.textW} > ${m.inpW})`);
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
@@ -5138,7 +5278,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
               topbar: rOf(bar),
               breadcrumb: rOf(bar.querySelector('[data-part="context-title"]')),
               views: rOf(document.querySelector('.imp-wb-views')),
-              threadPane: rOf(document.getElementById('pane-thread')),
+              threadPane: rOf(document.getElementById('pane-chat-detail')),
             };
           })()`,
         );
@@ -5468,7 +5608,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     );
     const expectedHref = initialState.href;
     assert.ok(
-      expectedHref.includes('channel=main') && expectedHref.includes('thread=msg-refresh-42') && expectedHref.includes('q=alpha') && expectedHref.endsWith('#note-1'),
+      !expectedHref.includes('view=chat') && !expectedHref.includes('channel=main') && expectedHref.includes('thread=msg-refresh-42') && expectedHref.includes('q=alpha') && expectedHref.endsWith('#note-1'),
       `unexpected initial href: ${expectedHref}`,
     );
 

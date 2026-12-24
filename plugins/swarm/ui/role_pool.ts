@@ -611,7 +611,7 @@ export function createAgentRow(
   doc: Document,
   signal: AbortSignal,
   menuBtn: ImpButton,
-  onJumpChat: () => void,
+  onJumpChat?: () => void,
 ): AgentRowHandle {
   const el = doc.createElement('imp-row') as ImpRow;
   el.className = 'swarm-agent-row';
@@ -649,8 +649,13 @@ export function createAgentRow(
   const workLinkEl = doc.createElement('span');
   workLinkEl.className = 'swarm-agent-link swarm-agent-activity-link';
   workLinkEl.dataset['action'] = 'jump-agent-chat';
-  bindButtonRole(workLinkEl, onJumpChat, true, signal);
-  workLinkEl.addEventListener('dblclick', (ev) => { ev.stopPropagation(); }, { signal });
+  if (onJumpChat) {
+    bindButtonRole(workLinkEl, onJumpChat, true, signal);
+    workLinkEl.addEventListener('dblclick', (ev) => { ev.stopPropagation(); }, { signal });
+  } else {
+    workLinkEl.setAttribute('role', 'button');
+    workLinkEl.tabIndex = 0;
+  }
   workEl.appendChild(workTextEl);
 
   main.append(attrs, workEl);
@@ -758,9 +763,11 @@ export function patchAgentRow(
       handle.modelSig = modelSig;
       if (opts.interactive) {
         const controls = opts.buildModelControls(row);
-        modelEl.replaceChildren(...controls);
+        const same = modelEl.childElementCount === controls.length
+          && controls.every((c, i) => modelEl.children[i] === c);
+        if (!same) modelEl.replaceChildren(...controls);
         modelEl.hidden = controls.length === 0;
-        if (hadModelFocus) {
+        if (!same && hadModelFocus) {
           const nextFocus = (hadQuotaFocus ? modelEl.querySelector<HTMLElement>('[data-action="open-model-quota"]') : null)
             ?? modelEl.querySelector<HTMLElement>('.imp-select-trigger:not(:disabled)');
           nextFocus?.focus({ preventScroll: true });

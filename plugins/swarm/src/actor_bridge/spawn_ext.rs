@@ -618,8 +618,8 @@ impl SpawnExtension for ActorBridge {
                 && existing_actor
                     .as_ref()
                     .is_some_and(|a| a.meta.get("pool_role").and_then(Value::as_str).is_some())
-                && crate::goal_pm::is_lead_target_sync(&this.cfg.store, &parent_owned)
-                && crate::goal_pm::resolve_active_pm_for_actor_sync(
+                && crate::task_shepherd::is_lead_target_sync(&this.cfg.store, &parent_owned)
+                && crate::task_shepherd::resolve_active_pm_for_actor_sync(
                     &this.cfg.store,
                     bare,
                     existing_actor.as_ref(),

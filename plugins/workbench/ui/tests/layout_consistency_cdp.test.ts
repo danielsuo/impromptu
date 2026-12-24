@@ -69,6 +69,7 @@ async function openCdp(url: string): Promise<Cdp> {
 
 interface ViewProbe {
   readonly vw: number;
+  readonly vh: number;
   readonly docOv: number;
   readonly scOv: number;
   readonly railDisplay: string;
@@ -76,6 +77,7 @@ interface ViewProbe {
   readonly viewsR: number;
   readonly tbB: number;
   readonly bbT: number;
+  readonly bbB: number;
   readonly pane: { l: number; r: number; t: number; b: number; bg: string };
   readonly sc: { l: number; r: number; t: number; b: number; borders: number[]; gutter: string };
   readonly slotChildBorderStart: number;
@@ -199,14 +201,14 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
     });
 
     const views = [
-      { name: 'chat', path: '/', pane: '#pane-feed', sc: '#pane-feed imp-feed imp-scroll', content: '#pane-feed .imp-feed-log', maxW: 760, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-feed article[data-message-id]'))` },
-      { name: 'thread', path: `/?view=chat&thread=${encodeURIComponent(msgId)}`, pane: '#pane-thread', sc: '#pane-thread imp-feed imp-scroll', content: null, maxW: 0, split: true, flushTop: false, ready: `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"] article[data-message-id]'))` },
-      { name: 'agents', path: '/?view=agents', pane: '#agents', sc: '#agents imp-list.swarm-agents-list', content: '#agents .swarm-agent-row', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#agents .swarm-agent-row'))` },
-      { name: 'agent-detail', path: '/?view=agents&agent=alpha', pane: '#agents', sc: '#agents imp-scroll.swarm-agent-detail', content: '#agents .swarm-agent-detail > imp-stack', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#agents .swarm-agent-detail:not([hidden]) header:not([hidden])'))` },
+      { name: 'chat', path: '/', pane: '#pane-chat', sc: '#pane-chat imp-feed imp-scroll', content: '#pane-chat .imp-feed-log', maxW: 760, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-chat article[data-message-id]'))` },
+      { name: 'thread', path: `/?view=chat&thread=${encodeURIComponent(msgId)}`, pane: '#pane-chat-detail', sc: '#pane-chat-detail imp-feed imp-scroll', content: null, maxW: 0, split: true, flushTop: false, ready: `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] article[data-message-id]'))` },
+      { name: 'agents', path: '/?view=agents', pane: '#pane-agents', sc: '#pane-agents imp-list.swarm-agents-list', content: '#pane-agents .swarm-agent-row', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-agents .swarm-agent-row'))` },
+      { name: 'agent-detail', path: '/?view=agents&agent=alpha', pane: '#pane-agents-detail', sc: '#pane-agents-detail imp-scroll.swarm-agent-detail', content: '#pane-agents-detail .swarm-agent-detail > imp-stack', maxW: 832, split: true, flushTop: false, ready: `Boolean(document.querySelector('#pane-agents-detail .swarm-agent-detail:not([hidden]) header:not([hidden])'))` },
       { name: 'tasks', path: '/?view=tasks&tab=global', pane: '#pane-tasks', sc: '#pane-tasks .imp-tasks-scroll', content: '#pane-tasks .imp-tasks-content', maxW: 800, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-tasks article[data-task-id]'))` },
-      { name: 'task-detail', path: `/?view=tasks&tab=global&task=${encodeURIComponent(taskId)}`, pane: '#pane-task-detail', sc: '#pane-task-detail .imp-tasks-detail', content: '#pane-task-detail .imp-tasks-detail-head', maxW: 800, split: true, flushTop: true, ready: `Boolean(document.querySelector('#pane-task-detail .imp-tasks-detail-title'))` },
+      { name: 'task-detail', path: `/?view=tasks&tab=global&task=${encodeURIComponent(taskId)}`, pane: '#pane-tasks-detail', sc: '#pane-tasks-detail .imp-tasks-detail', content: '#pane-tasks-detail .imp-tasks-detail-head', maxW: 800, split: true, flushTop: true, ready: `Boolean(document.querySelector('#pane-tasks-detail .imp-tasks-detail-title'))` },
       { name: 'flywheel', path: '/?view=flywheel', pane: '#flywheel', sc: '#flywheel .fw-scroll', content: '#flywheel .fw-wrap', maxW: 1200, split: false, flushTop: true, ready: `Boolean(document.querySelector('#flywheel .fw-wrap'))` },
-      { name: 'quota', path: '/?view=quota', pane: '#quota', sc: '#quota imp-models-quota-view', content: '#quota [data-part="content"]', maxW: 1168, split: false, flushTop: true, ready: `Boolean(document.querySelector('#quota imp-models-quota-view'))` },
+      { name: 'quota', path: '/?view=quota', pane: '#pane-quota', sc: '#pane-quota imp-models-quota-view', content: '#pane-quota [data-part="content"]', maxW: 1168, split: false, flushTop: true, ready: `Boolean(document.querySelector('#pane-quota imp-models-quota-view'))` },
       { name: 'settings', path: '/?view=settings', pane: '#settings', sc: '#settings .imp-wb-settings', content: '#settings .imp-wb-settings-body', maxW: 832, split: false, flushTop: true, ready: `Boolean(document.querySelector('#settings [data-setting-path="ui.theme"]'))` },
     ] as const;
 
@@ -229,14 +231,17 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
             const vr = document.querySelector('#views').getBoundingClientRect();
             const scs = getComputedStyle(sc), ccs = getComputedStyle(child);
             const ce = ${v.content ? `document.querySelector(${JSON.stringify(v.content)})` : 'null'};
+            const bbr = document.querySelector('#pane-bottombar').getBoundingClientRect();
             return {
               vw: window.innerWidth,
+              vh: window.innerHeight,
               docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
               scOv: sc.scrollWidth - sc.clientWidth,
               railDisplay: getComputedStyle(document.querySelector('#pane-rail')).display,
               viewsL: vr.left, viewsR: vr.right,
               tbB: document.querySelector('#pane-topbar').getBoundingClientRect().bottom,
-              bbT: document.querySelector('#pane-bottombar').getBoundingClientRect().top,
+              bbT: bbr.top,
+              bbB: bbr.bottom,
               pane: { l: pr.left, r: pr.right, t: pr.top, b: pr.bottom, bg: getComputedStyle(pane).backgroundColor },
               sc: {
                 l: sr.left, r: sr.right, t: sr.top, b: sr.bottom,
@@ -257,7 +262,9 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
             assert.ok(Math.abs(p.viewsL) <= 0.5 && Math.abs(p.viewsR - p.vw) <= 0.5, `${tag}: #views edge-to-edge (${p.viewsL}..${p.viewsR}/${p.vw})`);
           }
           assert.ok(Math.abs(p.sc.l - p.pane.l) <= 0.5 && Math.abs(p.sc.r - p.pane.r) <= 0.5, `${tag}: scroller X ${JSON.stringify(p.sc)} vs pane ${JSON.stringify(p.pane)}`);
-          assert.ok(Math.abs(p.sc.b - p.pane.b) <= 0.5 && Math.abs(p.pane.b - p.bbT) <= 1, `${tag}: scroller bottom ${p.sc.b} pane=${p.pane.b} bb=${p.bbT}`);
+          const wantPaneB = w > 768 ? p.vh : p.bbT;
+          assert.ok(Math.abs(p.sc.b - p.pane.b) <= 0.5 && Math.abs(p.pane.b - wantPaneB) <= 1, `${tag}: scroller bottom ${p.sc.b} pane=${p.pane.b} want=${wantPaneB} bb=${p.bbT}..${p.bbB}`);
+          if (w > 768) assert.ok(p.pane.b > p.bbT + 20 && Math.abs(p.bbB - p.vh) <= 1, `${tag}: desktop pane must extend behind floating bottombar`);
           assert.ok(Math.abs(p.pane.t - p.tbB) <= 1, `${tag}: pane top ${p.pane.t} vs topbar ${p.tbB}`);
           if (v.flushTop) assert.ok(Math.abs(p.sc.t - p.pane.t) <= 0.5, `${tag}: scroller top ${p.sc.t} vs pane ${p.pane.t}`);
           assert.deepEqual(p.sc.borders, [0, 0, 0, 0], `${tag}: scroller must be unboxed`);
@@ -283,28 +290,18 @@ describe('cross-view layout consistency CDP (task-218)', { skip: SKIP }, () => {
     assert.ok(settingsAlign[0] <= 0.5 && settingsAlign[1] <= 0.5, `settings head/body mismatch: ${settingsAlign}`);
 
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=agents&q=alpha` });
-    await waitFor(`Boolean(document.querySelector('#agents .swarm-agents-bar:not([hidden])') && document.querySelector('#agents .swarm-agent-row'))`, 'filtered agents');
-    const agentsAlign = await ev<[number, number]>(`
-      const t = document.querySelector('.swarm-agents-tools').getBoundingClientRect();
-      const r = document.querySelector('.swarm-agent-row').getBoundingClientRect();
-      return [Math.abs(t.left - r.left), Math.abs(t.right - r.right)];
-    `);
-    assert.ok(agentsAlign[0] <= 0.5 && agentsAlign[1] <= 0.5, `agents bar/row mismatch: ${agentsAlign}`);
+    await waitFor(`Boolean(document.querySelector('#agents .swarm-agent-row') && document.querySelector('[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="agents"]'))`, 'filtered agents');
+    assert.equal(await ev<boolean>(`const b = document.querySelector('#agents imp-filter-box'); return !b || b.hidden || !b.open || b.getBoundingClientRect().height === 0;`), true, 'agents inline filter bar stays hidden in shell');
 
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=tasks&tab=global&q=Layout` });
-    await waitFor(`Boolean(document.querySelector('#pane-tasks .imp-tasks-filter-bar:not([hidden])') && document.querySelector('#pane-tasks article[data-task-id]'))`, 'filtered tasks');
-    const tasksAlign = await ev<[number, number]>(`
-      const f = document.querySelector('.imp-tasks-filter').getBoundingClientRect();
-      const c = document.querySelector('.imp-tasks-content').getBoundingClientRect();
-      return [Math.abs(f.left - c.left), Math.abs(f.right - c.right)];
-    `);
-    assert.ok(tasksAlign[0] <= 0.5 && tasksAlign[1] <= 0.5, `tasks bar/content mismatch: ${tasksAlign}`);
+    await waitFor(`Boolean(document.querySelector('#pane-tasks article[data-task-id]') && document.querySelector('[data-part="active-filters"]:not([hidden]) [data-part="active-filter"][data-scope-id="tasks"]'))`, 'filtered tasks');
+    assert.equal(await ev<boolean>(`const b = document.querySelector('#pane-tasks imp-filter-box'); return !b || b.hidden || !b.open || b.getBoundingClientRect().height === 0;`), true, 'tasks inline filter bar stays hidden in shell');
 
     // Narrow 375x812 empty-state inline margin >= 16px on Agents, Chat, and Tasks.
     await setVp(375, 812, true);
     for (const [path, sel] of [
       ['/?view=agents&q=zzz-none', '#agents .swarm-agents-state:not([hidden])'],
-      ['/?q=zzz-none', '#pane-feed .swarm-feed-state:not([hidden])'],
+      ['/?q=zzz-none', '#pane-chat .swarm-feed-state:not([hidden])'],
       ['/?view=tasks&tab=global&q=zzz-none', '#pane-tasks .imp-tasks-empty-state'],
     ] as const) {
       await cdp.send('Page.navigate', { url: `${baseUrl}${path}` });

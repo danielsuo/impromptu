@@ -13,9 +13,16 @@ use impromptu_store::{
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
 use serde::Deserialize;
 use std::fs::TryLockError;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+const UI_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const EXISTING_UI_PEER_PROBE_BUDGET: Duration = Duration::from_secs(6);
+const EXISTING_UI_PEER_RETRY_DELAY: Duration = Duration::from_millis(100);
+// Unoptimized debug `imp ui` takes ~4.8s to initialize built-in plugins before binding.
+const UI_PEER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
 pub struct UiCliArgs {
@@ -173,22 +180,94 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
-async fn ui_peer_matches_and_healthy(
+#[derive(Clone, Copy, Debug)]
+struct PeerProbePolicy {
+    budget: Duration,
+    probe_timeout: Duration,
+    retry_delay: Duration,
+}
+
+fn ui_peer_descriptor_matches(
     desc: &UiPeerDescriptor,
     canonical_store: &str,
     requested_port: Option<u16>,
 ) -> bool {
     let desc_canonical = canonical_store_path_str(Path::new(&desc.store_path));
-    if !pid_is_alive(desc.pid) || desc_canonical != canonical_store {
+    if desc_canonical != canonical_store {
         return false;
     }
-    if let Some(p) = requested_port.filter(|&p| p != 0) {
-        if desc.port != p {
-            return false;
-        }
+    requested_port.filter(|&p| p != 0).is_none_or(|p| desc.port == p)
+}
+
+async fn ui_peer_matches_and_healthy(
+    desc: &UiPeerDescriptor,
+    canonical_store: &str,
+    requested_port: Option<u16>,
+) -> bool {
+    if !pid_is_alive(desc.pid) || !ui_peer_descriptor_matches(desc, canonical_store, requested_port)
+    {
+        return false;
     }
     let health_url = format!("{}/healthz", normalize_probe_url(&desc.url));
-    crate::event_router::probe_http_ok(&health_url, Duration::from_millis(500)).await
+    crate::event_router::probe_http_ok(&health_url, UI_PEER_PROBE_TIMEOUT).await
+}
+
+/// Retries `/healthz` within `policy.budget` while a matching peer PID stays alive so a
+/// transient stall under load does not unlink a live `.ui.json` and spawn a duplicate `imp ui`.
+async fn wait_existing_ui_peer_healthy_with<A, P, Fut>(
+    desc: &UiPeerDescriptor,
+    canonical_store: &str,
+    requested_port: Option<u16>,
+    policy: PeerProbePolicy,
+    mut is_alive: A,
+    mut probe: P,
+) -> bool
+where
+    A: FnMut(u32) -> bool,
+    P: FnMut(String, Duration) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    if !ui_peer_descriptor_matches(desc, canonical_store, requested_port) {
+        return false;
+    }
+    let health_url = format!("{}/healthz", normalize_probe_url(&desc.url));
+    let deadline = tokio::time::Instant::now() + policy.budget;
+    while is_alive(desc.pid) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if probe(health_url.clone(), remaining.min(policy.probe_timeout)).await {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || !is_alive(desc.pid) {
+            break;
+        }
+        tokio::time::sleep(remaining.min(policy.retry_delay)).await;
+    }
+    false
+}
+
+async fn wait_existing_ui_peer_healthy(
+    desc: &UiPeerDescriptor,
+    canonical_store: &str,
+    requested_port: Option<u16>,
+) -> bool {
+    let policy = PeerProbePolicy {
+        budget: EXISTING_UI_PEER_PROBE_BUDGET,
+        probe_timeout: UI_PEER_PROBE_TIMEOUT,
+        retry_delay: EXISTING_UI_PEER_RETRY_DELAY,
+    };
+    wait_existing_ui_peer_healthy_with(
+        desc,
+        canonical_store,
+        requested_port,
+        policy,
+        pid_is_alive,
+        |url, timeout| async move { crate::event_router::probe_http_ok(&url, timeout).await },
+    )
+    .await
 }
 
 /// Read only `[ui].enabled` dynamically without pulling UI configuration structs into `core`.
@@ -296,7 +375,7 @@ async fn acquire_ui_discovery_lock(disc_path: &Path) -> Result<std::fs::File, St
         }
     }
     .map_err(|e| format!("open UI lock {}: {e}", lock_path.display()))?;
-    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    let lock_deadline = Instant::now() + UI_PEER_READY_TIMEOUT + EXISTING_UI_PEER_PROBE_BUDGET;
     loop {
         match lock_file.try_lock() {
             Ok(()) => return Ok(lock_file),
@@ -337,8 +416,7 @@ async fn spawn_and_wait_ui_peer(
         .map_err(|e| format!("failed to spawn shared {}: {e}", bin.display()))?;
     let spawned_pid = group.id();
 
-    // Unoptimized debug `imp ui` takes ~4.8s to initialize built-in plugins before binding.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + UI_PEER_READY_TIMEOUT;
     while Instant::now() < deadline {
         if let Some(desc) = std::fs::read_to_string(disc_path)
             .ok()
@@ -360,9 +438,9 @@ async fn spawn_and_wait_ui_peer(
                 return Ok(());
             }
         }
-        if matches!(group.try_wait(), Ok(Some(_))) {
+        if let Ok(Some(status)) = group.try_wait() {
             group.disarm();
-            return Err(format!("shared {} exited before becoming ready", bin.display()));
+            return Err(format!("shared {} exited before becoming ready ({status})", bin.display()));
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -422,7 +500,7 @@ pub(crate) async fn wire_ui(
         .ok()
         .and_then(|s| serde_json::from_str::<UiPeerDescriptor>(&s).ok())
     {
-        if ui_peer_matches_and_healthy(&desc, &canonical_store, opts.ui_port).await {
+        if wait_existing_ui_peer_healthy(&desc, &canonical_store, opts.ui_port).await {
             return Ok((false, None));
         }
     }
@@ -438,4 +516,196 @@ pub(crate) async fn wire_ui(
     )
     .await?;
     Ok((false, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn sample_desc(store_path: &Path, port: u16, url: &str) -> UiPeerDescriptor {
+        UiPeerDescriptor {
+            pid: 4242,
+            url: url.to_string(),
+            port,
+            store_path: store_path.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_ui_peer_skips_probe_when_dead_or_mismatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let other = dir.path().join("other.db");
+        let canonical = canonical_store_path_str(&store);
+        let desc = sample_desc(&store, 7700, "http://127.0.0.1:7700");
+        let policy = PeerProbePolicy {
+            budget: Duration::from_secs(1),
+            probe_timeout: Duration::from_millis(200),
+            retry_delay: Duration::from_millis(10),
+        };
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count_probe = |ok: bool| {
+            let probes = Arc::clone(&probes);
+            move |_url: String, _to: Duration| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                async move { ok }
+            }
+        };
+
+        assert!(
+            !wait_existing_ui_peer_healthy_with(
+                &desc,
+                &canonical,
+                Some(7700),
+                policy,
+                |_| false,
+                count_probe(true),
+            )
+            .await
+        );
+        assert!(
+            !wait_existing_ui_peer_healthy_with(
+                &desc,
+                &canonical_store_path_str(&other),
+                Some(7700),
+                policy,
+                |_| true,
+                count_probe(true),
+            )
+            .await
+        );
+        assert!(
+            !wait_existing_ui_peer_healthy_with(
+                &desc,
+                &canonical,
+                Some(7701),
+                policy,
+                |_| true,
+                count_probe(true),
+            )
+            .await
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+        for req_port in [None, Some(0), Some(7700)] {
+            assert!(
+                wait_existing_ui_peer_healthy_with(
+                    &desc,
+                    &canonical,
+                    req_port,
+                    policy,
+                    |_| true,
+                    count_probe(true),
+                )
+                .await
+            );
+        }
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn existing_ui_peer_retries_transient_probe_failure_while_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let canonical = canonical_store_path_str(&store);
+        let desc = sample_desc(&store, 35551, "http://0.0.0.0:35551/");
+        let policy = PeerProbePolicy {
+            budget: Duration::from_secs(2),
+            probe_timeout: Duration::from_millis(500),
+            retry_delay: Duration::from_millis(5),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_p = Arc::clone(&seen);
+        let ok = wait_existing_ui_peer_healthy_with(
+            &desc,
+            &canonical,
+            Some(35551),
+            policy,
+            |_| true,
+            move |url, to| {
+                let mut g = seen_p.lock().unwrap();
+                g.push((url, to));
+                let attempt = g.len();
+                async move { attempt >= 3 }
+            },
+        )
+        .await;
+        assert!(ok);
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (url, to) in calls.iter() {
+            assert_eq!(url, "http://127.0.0.1:35551/healthz");
+            assert!(*to <= policy.probe_timeout && !to.is_zero());
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_ui_peer_stops_immediately_when_pid_dies_mid_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let canonical = canonical_store_path_str(&store);
+        let desc = sample_desc(&store, 7700, "http://127.0.0.1:7700");
+        let policy = PeerProbePolicy {
+            budget: Duration::from_secs(5),
+            probe_timeout: Duration::from_secs(1),
+            retry_delay: Duration::from_secs(2),
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_p = Arc::clone(&alive);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_p = Arc::clone(&probes);
+        let started = Instant::now();
+        let ok = wait_existing_ui_peer_healthy_with(
+            &desc,
+            &canonical,
+            Some(7700),
+            policy,
+            |_| alive.load(Ordering::SeqCst),
+            move |_url, _to| {
+                probes_p.fetch_add(1, Ordering::SeqCst);
+                alive_p.store(false, Ordering::SeqCst);
+                async { false }
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn existing_ui_peer_returns_false_after_budget_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store.db");
+        let canonical = canonical_store_path_str(&store);
+        let desc = sample_desc(&store, 7700, "http://127.0.0.1:7700");
+        let policy = PeerProbePolicy {
+            budget: Duration::from_millis(120),
+            probe_timeout: Duration::from_millis(50),
+            retry_delay: Duration::from_millis(10),
+        };
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        let timeouts_p = Arc::clone(&timeouts);
+        let ok = wait_existing_ui_peer_healthy_with(
+            &desc,
+            &canonical,
+            Some(7700),
+            policy,
+            |_| true,
+            move |_url, to| {
+                timeouts_p.lock().unwrap().push(to);
+                async move {
+                    tokio::time::sleep(to).await;
+                    false
+                }
+            },
+        )
+        .await;
+        assert!(!ok);
+        let recorded = timeouts.lock().unwrap();
+        assert!(!recorded.is_empty() && recorded.len() <= 3, "unexpected attempts: {recorded:?}");
+        assert!(recorded.iter().all(|to| *to <= policy.probe_timeout && !to.is_zero()));
+    }
 }

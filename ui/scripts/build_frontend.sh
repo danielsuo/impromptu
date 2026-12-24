@@ -305,7 +305,17 @@ launch_tsc "main" -p "${ROOT}/tsconfig.json" --noEmit false --outDir "${TMP_OUT}
 if [[ -f "${ROOT}/ui/theme/tsconfig.json" ]]; then
   launch_tsc "theme" -p "${ROOT}/ui/theme/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/theme" --rootDir "${ROOT}/ui/theme"
 fi
-if [[ -f "${ROOT}/ui/core/tsconfig.sw.json" && -f "${ROOT}/ui/core/sw.ts" ]]; then
+HAS_CORE_SW=0
+if [[ -d "${ROOT}/ui/core" ]]; then
+  if [[ -f "${ROOT}/ui/core/sw.ts" ]] || [[ -n "$(find "${ROOT}/ui/core" \( -name dist -o -name tests \) -prune -o -type f \( -name '*.sw.ts' -o -name '*.worker.ts' \) ! -name '*.d.ts' -print -quit 2>/dev/null || true)" ]]; then
+    HAS_CORE_SW=1
+  fi
+fi
+if [[ "${HAS_CORE_SW}" == "1" ]]; then
+  if [[ ! -f "${ROOT}/ui/core/tsconfig.sw.json" ]]; then
+    echo "  ✗ Missing ui/core/tsconfig.sw.json required to typecheck Service Worker/worker sources without DOM lib" >&2
+    exit 1
+  fi
   launch_tsc "core_sw" -p "${ROOT}/ui/core/tsconfig.sw.json" --noEmit false --outDir "${TMP_OUT}/core_sw" --rootDir "${ROOT}/ui/core"
 fi
 if [[ -f "${ROOT}/ui/gallery/tsconfig.json" ]]; then
@@ -376,8 +386,12 @@ for src_rel in "${TS_SOURCES[@]}"; do
   dir_rel="$(dirname "${src_rel}")"
   stem="$(basename "${src_rel}" .ts)"
   dst_rel="${dir_rel}/dist/${stem}.js"
-  if [[ "${src_rel}" == "ui/core/sw.ts" && -f "${TMP_OUT}/core_sw/sw.js" ]]; then
-    compiled="${TMP_OUT}/core_sw/sw.js"
+  if [[ "${src_rel}" == "ui/core/sw.ts" || "${src_rel}" == ui/core/*.sw.ts || "${src_rel}" == ui/core/*.worker.ts || "${src_rel}" == "ui/core/host/sse_worker.ts" ]]; then
+    sw_rel="${src_rel#ui/core/}"
+    compiled="${TMP_OUT}/core_sw/${sw_rel%.ts}.js"
+    if [[ "${src_rel}" == "ui/core/host/sse_worker.ts" && "${HAS_CORE_SW}" == "0" ]]; then
+      compiled="${TMP_OUT}/main/${dir_rel}/${stem}.js"
+    fi
   elif [[ "${src_rel}" == ui/theme/* && -f "${TMP_OUT}/theme/${stem}.js" ]]; then
     compiled="${TMP_OUT}/theme/${stem}.js"
   elif [[ "${src_rel}" == plugins/*/ui/* ]]; then

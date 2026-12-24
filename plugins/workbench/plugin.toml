@@ -56,7 +56,7 @@ description = "Maximum number of non-empty per-target Omnibox drafts persisted l
 name = "default"
 path = "ui/layouts/default.layout.json"
 title = "Default layout"
-description = "Reset Chat split ratio, dock order, and floating state."
+description = "Reset workspace split ratio, dock order, and floating state."
 
 [ui]
 entry = "ui/dist/index.js"
@@ -214,13 +214,6 @@ focus = true
 enabled = true
 label = "Settings"
 placeholder = "Search settings, keys, values…"
-icon = "settings"
-
-[[ui.layouts]]
-id = "settings"
-title = "Settings"
-description = "Open rolled-up core & plugin Settings."
-command = "workbench.view.settings"
 icon = "settings"
 
 [[ui.chrome]]

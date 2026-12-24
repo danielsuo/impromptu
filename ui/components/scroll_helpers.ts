@@ -1,5 +1,6 @@
-// Shared mobile virtual-keyboard scroll-anchoring & visual-viewport inset helper for <imp-scroll> and scroll surfaces.
+// Shared mobile virtual-keyboard scroll-anchoring, inactive-pane containment & pauseable ResizeObserver helpers.
 import { isEditableElement } from '../core/focus';
+import type { VirtualRange, Virtualizer } from '../core/virtual';
 
 export const KB_INSET_THRESHOLD_PX = 80;
 export const LAYOUT_KB_THRESHOLD_PX = 120;
@@ -229,6 +230,12 @@ export class KeyboardScrollAnchor {
     this._lastTarget = null;
   }
 
+  /** Marks the scroller hidden without reading layout so the next visible sample re-baselines cleanly. */
+  markHidden(): void {
+    this._hidden = true;
+    this._lastTarget = null;
+  }
+
   noteScroll(top: number, resetDeficit = false): void {
     this._lastTop = top;
     this._pendingTop = null;
@@ -445,10 +452,10 @@ export function attachKeyboardScrollAnchor(
   const doc = el.ownerDocument;
   const win = doc?.defaultView ?? null;
   let touch: ReturnType<typeof acquireTouchTracker> = null;
-  let ro: ResizeObserver | null = null;
+  let ro: VisibleResizeObserver | null = null;
   let vvAc: AbortController | null = null;
   let vvRef: VisualViewport | null = null;
-  let lastSeenCh = el.clientHeight;
+  let lastSeenCh = isInInactivePane(el) ? 0 : (el.clientHeight || 0);
 
   const bindVv = (): void => {
     if (!win || ac.signal.aborted) return;
@@ -485,10 +492,20 @@ export function attachKeyboardScrollAnchor(
 
   const sync = (): boolean => {
     if (ac.signal.aborted) return false;
+    if (isInInactivePane(el)) {
+      lastSeenCh = 0;
+      anchor.markHidden();
+      return false;
+    }
     bindVv();
     if (opts.enabled && !opts.enabled()) {
       lastSeenCh = el.clientHeight;
       anchor.reset();
+      return false;
+    }
+    if ((el.clientHeight || 0) <= 0) {
+      lastSeenCh = 0;
+      anchor.markHidden();
       return false;
     }
     const prevCh = lastSeenCh;
@@ -508,7 +525,7 @@ export function attachKeyboardScrollAnchor(
   };
 
   const consumeScroll = (): boolean => {
-    if (ac.signal.aborted) return false;
+    if (ac.signal.aborted || isInInactivePane(el)) return false;
     if (el.clientHeight !== lastSeenCh) {
       const wrote = sync();
       if (wrote) return true;
@@ -540,10 +557,12 @@ export function attachKeyboardScrollAnchor(
     bindVv();
     if (!opts.manual) {
       el.addEventListener('scroll', () => { consumeScroll(); }, lopt);
-      if (typeof ResizeObserver === 'function') {
-        ro = new ResizeObserver(() => { sync(); });
-        ro.observe(el);
-      }
+      ro = createVisibleResizeObserver(el, () => { sync(); }, {
+        probe: el,
+        onHide: () => { lastSeenCh = 0; anchor.markHidden(); },
+        onResume: () => { sync(); },
+      });
+      ro.observe(el);
     }
     ac.signal.addEventListener('abort', cleanup, { once: true });
     sync();
@@ -556,9 +575,467 @@ export function attachKeyboardScrollAnchor(
       anchor.noteScroll(top, resetDeficit);
     },
     reset: () => {
-      lastSeenCh = el.clientHeight;
+      lastSeenCh = isInInactivePane(el) ? 0 : (el.clientHeight || 0);
       anchor.reset();
     },
     dispose,
+  };
+}
+
+const INACTIVE_ATTRS = ['hidden', 'data-pane-inactive', 'data-detail-hidden'];
+
+interface VisSub {
+  readonly host: Element;
+  readonly sync: () => void;
+}
+interface DocVisTracker {
+  readonly subs: Set<VisSub>;
+  readonly mo: MutationObserver | null;
+}
+const visTrackers = new WeakMap<Document, DocVisTracker>();
+const paneA11y = new WeakMap<HTMLElement, { readonly ownedInert: boolean; readonly prevAria: string | null }>();
+
+/**
+ * Returns true when `el` itself carries an inactive-pane attribute (zero layout reads).
+ * `<imp-split data-detail-hidden="true">` is excluded because its primary pane remains visible.
+ */
+export function isSelfInactivePane(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if ((el as HTMLElement).hidden || el.hasAttribute?.('hidden')) return true;
+  if (el.getAttribute?.('data-pane-inactive') === 'true') return true;
+  return el.tagName !== 'IMP-SPLIT' && el.getAttribute?.('data-detail-hidden') === 'true';
+}
+
+/** Returns true when `el` or any ancestor is marked hidden/inactive (zero layout reads). */
+export function isInInactivePane(el: Element | null | undefined): boolean {
+  for (let cur: Element | null | undefined = el; cur; cur = cur.parentElement) {
+    if (isSelfInactivePane(cur)) return true;
+  }
+  return false;
+}
+
+function dispatchVis(tr: DocVisTracker, roots: Iterable<Node>): void {
+  const hits: VisSub[] = [];
+  const seen = new Set<VisSub>();
+  for (const root of roots) {
+    const el = root as Element;
+    const hasKids = Boolean(el.firstChild) && typeof el.contains === 'function';
+    for (const sub of tr.subs) {
+      if (seen.has(sub)) continue;
+      if (root === sub.host || (hasKids && el.contains(sub.host))) {
+        seen.add(sub);
+        hits.push(sub);
+      }
+    }
+  }
+  if (hits.length > 1) {
+    hits.sort((a, b) => {
+      if (a.host === b.host || typeof a.host.compareDocumentPosition !== 'function') return 0;
+      const pos = a.host.compareDocumentPosition(b.host);
+      return pos & 2 ? 1 : pos & 4 ? -1 : 0;
+    });
+  }
+  for (const sub of hits) {
+    if (tr.subs.has(sub)) sub.sync();
+  }
+}
+
+function subscribeVis(host: Element, sync: () => void): () => void {
+  const doc = host.ownerDocument;
+  if (!doc) return () => {};
+  let tr = visTrackers.get(doc);
+  if (!tr) {
+    const subs = new Set<VisSub>();
+    let mo: MutationObserver | null = null;
+    if (doc.documentElement && typeof MutationObserver === 'function') {
+      mo = new MutationObserver((recs) => {
+        const roots = new Set<Node>();
+        for (const r of recs) {
+          const t = r.target;
+          if (r.attributeName === 'data-detail-hidden' && (t as Element).tagName === 'IMP-SPLIT') continue;
+          roots.add(t);
+        }
+        if (roots.size && tr) dispatchVis(tr, roots);
+      });
+      mo.observe(doc.documentElement, { attributes: true, subtree: true, attributeFilter: INACTIVE_ATTRS });
+    }
+    tr = { subs, mo };
+    visTrackers.set(doc, tr);
+  }
+  const active = tr;
+  const sub: VisSub = { host, sync };
+  active.subs.add(sub);
+  return () => {
+    if (!active.subs.delete(sub) || active.subs.size > 0) return;
+    if (visTrackers.get(doc) === active) visTrackers.delete(doc);
+    active.mo?.disconnect();
+  };
+}
+
+/**
+ * Synchronously toggles `inert` and `aria-hidden="true"` on an inactive `<imp-pane>` (blurring any
+ * focused descendant first and preserving caller-owned attributes), then flushes visibility
+ * subscribers inside `el` in ancestor-before-descendant order.
+ */
+export function syncPaneContainment(el: HTMLElement): boolean {
+  const inactive = isSelfInactivePane(el);
+  if (inactive) {
+    if (!paneA11y.has(el)) {
+      paneA11y.set(el, {
+        ownedInert: !(el.inert || el.hasAttribute?.('inert')),
+        prevAria: el.getAttribute?.('aria-hidden') ?? null,
+      });
+    }
+    const ae = el.ownerDocument?.activeElement as (Element & { blur?: () => void }) | null | undefined;
+    if (ae && (ae === el || el.contains?.(ae))) ae.blur?.();
+    if (!el.inert) el.inert = true;
+    if (el.getAttribute?.('aria-hidden') !== 'true') el.setAttribute('aria-hidden', 'true');
+  } else {
+    const saved = paneA11y.get(el);
+    if (saved) {
+      paneA11y.delete(el);
+      if (saved.ownedInert && !el.hasAttribute?.('data-offscreen') && !el.hasAttribute?.('data-collapsed')) {
+        el.inert = false;
+        el.removeAttribute?.('inert');
+      }
+      if (saved.prevAria === null) el.removeAttribute?.('aria-hidden');
+      else el.setAttribute('aria-hidden', saved.prevAria);
+    }
+  }
+  const doc = el.ownerDocument;
+  const tr = doc ? visTrackers.get(doc) : undefined;
+  if (tr) dispatchVis(tr, [el]);
+  return inactive;
+}
+
+export interface VisibleResizeObserverOptions {
+  readonly signal?: AbortSignal;
+  /** Primary container target kept observed while 0-sized (without inactive attrs) to detect CSS reveal. */
+  readonly probe?: Element;
+  readonly onHide?: () => void;
+  readonly onResume?: () => void;
+}
+
+export interface VisibleResizeObserver {
+  readonly paused: boolean;
+  observe(target: Element, options?: ResizeObserverOptions): void;
+  unobserve(target: Element): void;
+  sync(): void;
+  disconnect(): void;
+}
+
+function isZeroEntry(e: ResizeObserverEntry, contentOnly = false): boolean {
+  const primary = contentOnly ? e.contentBoxSize?.[0] : e.borderBoxSize?.[0];
+  if (primary) return primary.inlineSize <= 0 || primary.blockSize <= 0;
+  const cr = e.contentRect;
+  if (cr) return cr.width <= 0 || cr.height <= 0;
+  const bb = e.borderBoxSize?.[0];
+  return Boolean(bb && (bb.inlineSize <= 0 || bb.blockSize <= 0));
+}
+
+/**
+ * Wraps `ResizeObserver` so targets disconnect while `host` sits inside an inactive pane and
+ * short-circuit (keeping only `probe` observed) while `probe` is 0-sized, re-observing cleanly on
+ * reveal via one shared ref-counted document `MutationObserver`.
+ */
+export function createVisibleResizeObserver(
+  host: Element,
+  onResize: (entries: readonly ResizeObserverEntry[]) => void,
+  opts: VisibleResizeObserverOptions = {},
+): VisibleResizeObserver {
+  const probe = opts.probe;
+  const targets = new Map<Element, ResizeObserverOptions | undefined>();
+  const attached = new Set<Element>();
+  let paused = isInInactivePane(host);
+  let zeroPaused = false;
+  let resuming = false;
+  let disposed = false;
+
+  const attachOne = (t: Element, o: ResizeObserverOptions | undefined): void => {
+    if (!ro || attached.has(t)) return;
+    attached.add(t);
+    if (o) ro.observe(t, o);
+    else ro.observe(t);
+  };
+  const detachOne = (t: Element): void => {
+    if (!attached.delete(t)) return;
+    if (ro && typeof ro.unobserve === 'function') ro.unobserve(t);
+  };
+  const attachAll = (): void => {
+    if (!ro || disposed || paused) return;
+    if (zeroPaused) {
+      if (probe && targets.has(probe)) attachOne(probe, targets.get(probe));
+      return;
+    }
+    for (const [t, o] of targets) attachOne(t, o);
+  };
+  const detachAll = (): void => {
+    if (!ro) return;
+    attached.clear();
+    ro.disconnect();
+  };
+
+  const sync = (): void => {
+    if (disposed) return;
+    const next = isInInactivePane(host);
+    if (next === paused) return;
+    paused = next;
+    zeroPaused = false;
+    if (next) {
+      detachAll();
+      opts.onHide?.();
+    } else {
+      resuming = true;
+      try { opts.onResume?.(); } finally { resuming = false; }
+      attachAll();
+    }
+  };
+
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver((raw) => {
+    if (disposed) return;
+    if (paused || isInInactivePane(host)) { sync(); return; }
+    const entries = Array.isArray(raw) ? raw : [];
+    let woke = false;
+    if (entries.length > 0) {
+      const pe = probe ? entries.find((e) => e.target === probe) : undefined;
+      if (pe) {
+        if (isZeroEntry(pe, true)) {
+          if (!zeroPaused) {
+            zeroPaused = true;
+            for (const t of [...attached]) if (t !== probe) detachOne(t);
+            opts.onHide?.();
+          }
+          return;
+        }
+        if (zeroPaused) {
+          zeroPaused = false;
+          woke = true;
+        }
+      } else if (zeroPaused || entries.every((e) => isZeroEntry(e))) {
+        return;
+      }
+    }
+    onResize(entries);
+    if (woke) attachAll();
+  }) : null;
+
+  const unsub = subscribeVis(host, sync);
+  const disconnect = (): void => {
+    if (disposed) return;
+    disposed = true;
+    opts.signal?.removeEventListener('abort', disconnect);
+    targets.clear();
+    detachAll();
+    unsub();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) disconnect();
+    else opts.signal.addEventListener('abort', disconnect, { once: true });
+  }
+
+  return {
+    get paused() { return paused; },
+    observe(target, options) {
+      if (disposed) return;
+      targets.set(target, options);
+      if (!paused && !resuming && (!zeroPaused || target === probe)) attachOne(target, options);
+    },
+    unobserve(target) {
+      targets.delete(target);
+      detachOne(target);
+    },
+    sync,
+    disconnect,
+  };
+}
+
+export interface VisibleListVirtualizerOptions {
+  readonly keyOf: (target: Element) => string | undefined;
+  readonly isRendering: () => boolean;
+  readonly paint: (range: VirtualRange) => void;
+  readonly syncSpacers: (before: number, after: number) => void;
+  readonly signal: AbortSignal;
+}
+
+export interface VisibleListVirtualizerHandle {
+  observe(el: Element): void;
+  unobserve(el: Element): void;
+  jump(top: number): void;
+  rebuild(): void;
+  disconnect(): void;
+}
+
+/**
+ * Pauseable vertical virtualizer binding for `<imp-list>` replacing `Virtualizer.attach()`'s
+ * always-on `ResizeObserver` while preserving mounted rows, item measurements, and scroll offset
+ * across inactive/hidden/0-sized transitions.
+ */
+export function attachVisibleListVirtualizer(
+  el: HTMLElement,
+  virt: Virtualizer,
+  opts: VisibleListVirtualizerOptions,
+): VisibleListVirtualizerHandle {
+  const sig = opts.signal;
+  let hidden = isInInactivePane(el) || el.clientHeight <= 0;
+  let lastTop = hidden ? 0 : el.scrollTop;
+  let lastStart = -1;
+  let lastEnd = -1;
+  let expTop: number | null = null;
+  let paintRaf: number | null = null;
+  let disposed = false;
+
+  const cancelRaf = (): void => {
+    if (paintRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(paintRaf);
+    paintRaf = null;
+  };
+  const doPaint = (r: VirtualRange): void => {
+    cancelRaf();
+    lastStart = r.startIndex;
+    lastEnd = r.endIndex;
+    opts.paint(r);
+  };
+  const syncMountedSpacers = (): void => {
+    const n = virt.count;
+    const s = Math.max(0, Math.min(lastStart, n));
+    const e = Math.max(s, Math.min(lastEnd, n));
+    opts.syncSpacers(s > 0 ? virt.offsetOf(s) : 0, Math.max(0, virt.totalSize - (e < n ? virt.offsetOf(e) : virt.totalSize)));
+  };
+  const syncView = (force: boolean): void => {
+    if (disposed || sig.aborted) return;
+    if (isInInactivePane(el)) { hidden = true; return; }
+    const ch = el.clientHeight;
+    if (ch <= 0) { hidden = true; return; }
+    const wh = hidden;
+    hidden = false;
+    const cur = el.scrollTop;
+    if (wh && lastTop > 0 && cur === 0) {
+      virt.setViewport(Math.min(lastTop, Math.max(0, virt.totalSize - ch)), ch);
+      doPaint(virt.range());
+      expTop = lastTop;
+      el.scrollTop = lastTop;
+      lastTop = el.scrollTop;
+      return;
+    }
+    lastTop = cur;
+    virt.setViewport(cur, ch);
+    const r = virt.range();
+    if (force || wh || r.startIndex !== lastStart || r.endIndex !== lastEnd) doPaint(r);
+    else opts.syncSpacers(r.offsetBefore, r.offsetAfter);
+  };
+  const schedPaint = (): void => {
+    if (typeof requestAnimationFrame !== 'function') { syncView(false); return; }
+    if (paintRaf === null) paintRaf = requestAnimationFrame(() => { paintRaf = null; syncView(false); });
+  };
+
+  const ro = createVisibleResizeObserver(el, (entries) => {
+    if (disposed || sig.aborted || opts.isRendering()) return;
+    if (isInInactivePane(el) || el.clientHeight <= 0) { hidden = true; return; }
+    const hasRowEntry = entries.some((e) => e.target !== el);
+    if (hidden) {
+      if (hasRowEntry) { schedPaint(); return; }
+      syncView(false);
+    }
+    let dirty = false;
+    let selfCh = false;
+    let adj = 0;
+    for (const e of entries) {
+      if (e.target === el) { selfCh = true; continue; }
+      const k = opts.keyOf(e.target);
+      if (k === undefined) continue;
+      const h = e.borderBoxSize?.[0]?.blockSize ?? (e.target as HTMLElement).offsetHeight;
+      if (!Number.isFinite(h) || h <= 0) continue;
+      const idx = virt.indexOfKey(k);
+      if (idx >= 0 && Math.abs(h - virt.sizeOf(idx)) > 0.5) {
+        adj += virt.measureIndex(idx, h);
+        dirty = true;
+      }
+    }
+    if (!dirty && !selfCh) return;
+    if (dirty) {
+      if (adj > 0) {
+        syncMountedSpacers();
+        expTop = virt.scrollOffset;
+        el.scrollTop = expTop;
+      } else if (adj < 0) {
+        expTop = virt.scrollOffset;
+        el.scrollTop = expTop;
+        syncMountedSpacers();
+      } else {
+        syncMountedSpacers();
+      }
+    }
+    const ch = el.clientHeight;
+    lastTop = el.scrollTop;
+    virt.setViewport(lastTop, ch);
+    const r = virt.range();
+    if (r.startIndex !== lastStart || r.endIndex !== lastEnd) {
+      if (hasRowEntry) schedPaint();
+      else doPaint(r);
+    }
+  }, {
+    probe: el,
+    onHide: () => { cancelRaf(); hidden = true; },
+    onResume: () => { syncView(false); },
+  });
+  ro.observe(el);
+
+  el.addEventListener('scroll', () => {
+    if (disposed || sig.aborted) return;
+    if (isInInactivePane(el) || el.clientHeight <= 0) { hidden = true; return; }
+    const cur = el.scrollTop;
+    if (hidden) {
+      if (cur === 0 && lastTop > 0) return;
+      hidden = false;
+    }
+    if (expTop !== null) {
+      const t = expTop;
+      expTop = null;
+      if (Math.abs(cur - t) < 1) { lastTop = cur; return; }
+    }
+    syncView(false);
+  }, { passive: true, signal: sig });
+
+  const disconnect = (): void => {
+    if (disposed) return;
+    disposed = true;
+    sig.removeEventListener('abort', disconnect);
+    cancelRaf();
+    ro.disconnect();
+  };
+  if (sig.aborted) disconnect();
+  else sig.addEventListener('abort', disconnect, { once: true });
+
+  return {
+    observe: (row) => ro.observe(row, { box: 'border-box' }),
+    unobserve: (row) => ro.unobserve(row),
+    jump(top) {
+      lastTop = Math.max(0, top);
+      const ch = isInInactivePane(el) ? 0 : el.clientHeight;
+      if (ch <= 0) {
+        hidden = true;
+        virt.setViewport(lastTop, virt.viewportSize);
+        doPaint(virt.range());
+        return;
+      }
+      hidden = false;
+      virt.setViewport(lastTop, ch);
+      doPaint(virt.range());
+      expTop = lastTop;
+      el.scrollTop = lastTop;
+      lastTop = el.scrollTop;
+    },
+    rebuild() {
+      const ch = isInInactivePane(el) ? 0 : el.clientHeight;
+      if (ch <= 0) {
+        hidden = true;
+        const vp = virt.viewportSize;
+        lastTop = Math.min(lastTop, Math.max(0, virt.totalSize - vp));
+        virt.setViewport(lastTop, vp);
+        doPaint(virt.range());
+        return;
+      }
+      syncView(true);
+    },
+    disconnect,
   };
 }

@@ -1,4 +1,4 @@
-// Shared Store queries, edge/outbox bindings, URL navigation & offline-safe message send (WORKBENCH.md §§5.1-5.4).
+// Shared Store queries, edge/outbox bindings, URL navigation & offline-safe message send (WORKBENCH.md).
 
 import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
@@ -858,7 +858,8 @@ function sameAttachments(a: readonly MessageAttachment[], b: readonly MessageAtt
     const x = a[i]!;
     const y = b[i]!;
     if (x.blobId !== y.blobId || x.name !== y.name || x.mime !== y.mime
-        || x.size !== y.size || x.width !== y.width || x.height !== y.height || x.url !== y.url) {
+        || x.size !== y.size || x.width !== y.width || x.height !== y.height || x.url !== y.url
+        || x.thumbUrl !== y.thumbUrl || x.thumbWidth !== y.thumbWidth) {
       return false;
     }
   }

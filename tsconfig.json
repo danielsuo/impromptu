@@ -17,6 +17,9 @@
   ],
   "exclude": [
     "**/dist/**",
-    "**/tests/**"
+    "**/tests/**",
+    "ui/core/sw.ts",
+    "ui/core/**/*.sw.ts",
+    "ui/core/**/*.worker.ts"
   ]
 }

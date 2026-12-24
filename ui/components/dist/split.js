@@ -5,6 +5,7 @@ import { attachDrivable } from '../core/drivable.js';
 import { isElementInert } from '../core/focus.js';
 import { attachDrag } from '../core/gesture.js';
 import { attachPress } from '../core/press.js';
+import { createVisibleResizeObserver, isInInactivePane, isSelfInactivePane } from './scroll_helpers.js';
 export const [KEY_STEP_PX, KEY_FAST_STEP_PX, COLLAPSE_DRAG_PX] = [24, 96, 48];
 const [PEEK_DWELL_MS, SEP_PX] = [140, 1];
 const CMODES = new Set(['drawer-trail', 'drawer-lead', 'tabs', 'nav-stack']);
@@ -88,7 +89,7 @@ export class ImpSplit extends HTMLElement {
     get collapsible() { return this._panes().map((_, i) => this._collapsible.has(i)); }
     set collapsible(v) { this._collapsible = toIdxSet(v); this._layout(); }
     get collapsed() { return this._panes().map((_, i) => this._collapsed.has(i)); }
-    set collapsed(v) { this._collapsed = toIdxSet(v); this._layout(); }
+    set collapsed(v) { this._collapsed = toIdxSet(v); this._reflectCollapsed(); this._layout(); }
     get breakpoints() { return [...this._bps]; }
     set breakpoints(v) { this._bps = v.filter((b) => Number.isFinite(b.belowPx) && b.belowPx > 0 && CMODES.has(b.mode)); this._layout(); }
     get collapseBelow() { return this.breakpoints; }
@@ -122,6 +123,7 @@ export class ImpSplit extends HTMLElement {
             if (this._saved[idx] !== undefined)
                 this._sizes[idx] = this._saved[idx];
         }
+        this._reflectCollapsed();
         this._layout();
         if (emit)
             this._emitChange();
@@ -134,6 +136,7 @@ export class ImpSplit extends HTMLElement {
         this.closePeek();
         this._sizes = this._defaults.length === n ? [...this._defaults] : Array.from({ length: n }, () => 1);
         this._reflectSizes();
+        this._reflectCollapsed();
         this._layout();
         if (emit)
             this._emitChange();
@@ -231,12 +234,10 @@ export class ImpSplit extends HTMLElement {
             ev.preventDefault();
             this.closePeek();
         } }, { signal: ac.signal });
-        if (typeof ResizeObserver === 'function') {
-            this._ro = new ResizeObserver(() => this._layout());
-            this._ro.observe(this);
-        }
+        this._ro = createVisibleResizeObserver(this, () => this._layout(), { probe: this, onResume: () => this._layout(), signal: ac.signal });
+        this._ro.observe(this);
         if (typeof MutationObserver === 'function') {
-            this._mo = new MutationObserver((rs) => { if (rs.some((r) => [...r.addedNodes, ...r.removedNodes].some((nd) => nd instanceof HTMLElement && !nd.dataset['part'])))
+            this._mo = new MutationObserver((rs) => { if (!isInInactivePane(this) && rs.some((r) => [...r.addedNodes, ...r.removedNodes].some((nd) => nd instanceof HTMLElement && !nd.dataset['part'])))
                 this._layout(); });
             this._mo.observe(this, { childList: true });
         }
@@ -306,6 +307,8 @@ export class ImpSplit extends HTMLElement {
         this._peekTimer = null;
     } }
     _reflectSizes() { this._syncing = true; this.setAttribute('sizes', this._sizes.map(String).join(' ')); this._syncing = false; }
+    _reflectCollapsed() { if (!this._collapsed.size && !this.hasAttribute('collapsed'))
+        return; this._syncing = true; this.setAttribute('collapsed', [...this._collapsed].sort((a, b) => a - b).join(' ')); this._syncing = false; }
     _emitChange() {
         this._drivable?.bumpEpoch();
         this.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, composed: true, detail: { sizes: [...this._sizes], collapsed: this.collapsed, mode: this._mode } }));
@@ -459,6 +462,7 @@ export class ImpSplit extends HTMLElement {
                     this._sizes = [...baseS];
                     this._collapsed = new Set(baseC);
                     this._reflectSizes();
+                    this._reflectCollapsed();
                     this._layout();
                 }
                 else {
@@ -478,6 +482,7 @@ export class ImpSplit extends HTMLElement {
                         else
                             this._resizePair(a, b, des, basePx);
                         this._reflectSizes();
+                        this._reflectCollapsed();
                         this._layout();
                     }
                     if (f.phase === 'end') {
@@ -531,6 +536,8 @@ export class ImpSplit extends HTMLElement {
         }, { signal });
     }
     _layout() {
+        if (this.isConnected && isInInactivePane(this))
+            return;
         const panes = this._panes(), n = panes.length, vert = this.orientation === 'vertical';
         this._ensureTracks(n);
         const w = this.getBoundingClientRect().width;
@@ -555,7 +562,8 @@ export class ImpSplit extends HTMLElement {
                 p.toggleAttribute('data-offscreen', !vis);
                 p.toggleAttribute('data-collapsed', false);
                 this._syncPeek(p, false, false);
-                p.inert = !vis;
+                if (!vis || !isSelfInactivePane(p))
+                    p.inert = !vis;
             });
             for (const s of this._seps)
                 s.hidden = true;
@@ -577,7 +585,8 @@ export class ImpSplit extends HTMLElement {
                 p.toggleAttribute('data-offscreen', false);
                 p.toggleAttribute('data-collapsed', col && !peek);
                 this._syncPeek(p, peek, i === n - 1);
-                p.inert = col && !peek;
+                if ((col && !peek) || !isSelfInactivePane(p))
+                    p.inert = col && !peek;
                 if (!p.id)
                     p.id = `${this._uid}-p${i}`;
             });

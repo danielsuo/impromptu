@@ -1,4 +1,136 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
+
+/// Canonical 32-hex `principalHash` matching `computePrincipalHash` in
+/// `plugins/workbench/ui/offline_cache.ts` and `specs/offline.md` §3.
+public enum PrincipalHash {
+    public static let hexLength = 32
+
+    /// Validates `/^[0-9a-f]{32}$/`.
+    public static func isValid(_ value: String) -> Bool {
+        let bytes = value.utf8
+        guard bytes.count == hexLength else { return false }
+        for byte in bytes {
+            let isDigit = (0x30...0x39).contains(byte)
+            let isLowerHex = (0x61...0x66).contains(byte)
+            if !isDigit && !isLowerHex { return false }
+        }
+        return true
+    }
+
+    /// Computes the first 32 lowercase hex chars of SHA-256 over the canonical caller string
+    /// (`human:<user>`, falling back to `human:owner` when `authRequired` or `anon` otherwise).
+    public static func compute(_ principal: String?, authRequired: Bool = true) -> String {
+        let trimmed = (principal ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = trimmed.hasPrefix("human:") ? String(trimmed.dropFirst(6)) : trimmed
+        let canonical: String
+        if !clean.isEmpty {
+            canonical = "human:\(clean)"
+        } else {
+            canonical = authRequired ? "human:owner" : "anon"
+        }
+        let prefixBytes = sha256Prefix16(Array(canonical.utf8))
+        return encodeLowerHex(prefixBytes)
+    }
+
+    private static func encodeLowerHex(_ bytes: [UInt8]) -> String {
+        let alphabet: [UInt8] = Array("0123456789abcdef".utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count * 2)
+        for byte in bytes {
+            out.append(alphabet[Int(byte >> 4)])
+            out.append(alphabet[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func sha256Prefix16(_ data: [UInt8]) -> [UInt8] {
+        #if canImport(CryptoKit)
+        let digest = SHA256.hash(data: Data(data))
+        return Array(digest.prefix(16))
+        #else
+        return sha256Prefix16Portable(data)
+        #endif
+    }
+
+    #if !canImport(CryptoKit)
+    private static let shaK: [UInt32] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]
+
+    private static func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 {
+        (x >> n) | (x << (32 - n))
+    }
+
+    // Pure-Swift FIPS 180-4 SHA-256 fallback for non-Darwin SwiftPM/Linux builds without CryptoKit.
+    private static func sha256Prefix16Portable(_ data: [UInt8]) -> [UInt8] {
+        let bitLen = UInt64(data.count) &* 8
+        let padLen = ((data.count + 9 + 63) >> 6) << 6
+        var buf = [UInt8](repeating: 0, count: padLen)
+        buf.replaceSubrange(0..<data.count, with: data)
+        buf[data.count] = 0x80
+        for i in 0..<8 {
+            buf[padLen - 1 - i] = UInt8(truncatingIfNeeded: bitLen >> (UInt64(i) * 8))
+        }
+        var h: [UInt32] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ]
+        var w = [UInt32](repeating: 0, count: 64)
+        var off = 0
+        while off < padLen {
+            for i in 0..<16 {
+                let base = off + i * 4
+                w[i] = (UInt32(buf[base]) << 24)
+                    | (UInt32(buf[base + 1]) << 16)
+                    | (UInt32(buf[base + 2]) << 8)
+                    | UInt32(buf[base + 3])
+            }
+            for i in 16..<64 {
+                let w15 = w[i - 15]
+                let w2 = w[i - 2]
+                let s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3)
+                let s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10)
+                w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+            }
+            var a = h[0], b = h[1], c = h[2], d = h[3]
+            var e = h[4], f = h[5], g = h[6], hh = h[7]
+            for i in 0..<64 {
+                let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+                let ch = (e & f) ^ (~e & g)
+                let t1 = hh &+ s1 &+ ch &+ shaK[i] &+ w[i]
+                let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+                let maj = (a & b) ^ (a & c) ^ (b & c)
+                let t2 = s0 &+ maj
+                hh = g; g = f; f = e; e = d &+ t1
+                d = c; c = b; b = a; a = t1 &+ t2
+            }
+            h[0] &+= a; h[1] &+= b; h[2] &+= c; h[3] &+= d
+            h[4] &+= e; h[5] &+= f; h[6] &+= g; h[7] &+= hh
+            off += 64
+        }
+        var out: [UInt8] = []
+        out.reserveCapacity(16)
+        for i in 0..<4 {
+            let word = h[i]
+            out.append(UInt8(truncatingIfNeeded: word >> 24))
+            out.append(UInt8(truncatingIfNeeded: word >> 16))
+            out.append(UInt8(truncatingIfNeeded: word >> 8))
+            out.append(UInt8(truncatingIfNeeded: word))
+        }
+        return out
+    }
+    #endif
+}
 
 /// Errors produced when decoding or validating Tier 2 `InstanceRegistry` v1.
 public enum RegistryError: Error, Equatable, Sendable, CustomStringConvertible {
@@ -39,6 +171,10 @@ public struct OfflineShellState: Equatable, Sendable {
     public var assetCount: Int
     public var decodedBytes: Int64
     public var needsRewarm: Bool
+    /// Native-stamped `instance_id` bound when this shell was warmed or verified online.
+    public var instanceId: String?
+    /// Native-stamped 32-hex `principalHash` bound when this shell was warmed or verified online.
+    public var principalHash: String?
 
     public init(
         warmedUIVersion: String,
@@ -47,7 +183,9 @@ public struct OfflineShellState: Equatable, Sendable {
         warmedAtMs: Int64,
         assetCount: Int,
         decodedBytes: Int64,
-        needsRewarm: Bool = false
+        needsRewarm: Bool = false,
+        instanceId: String? = nil,
+        principalHash: String? = nil
     ) throws {
         guard Identifiers.isValidVersionToken(warmedUIVersion) else {
             throw RegistryError.invalidField(path: "offline_shell.warmed_ui_version", reason: "must match [A-Za-z0-9._-]{1,64}")
@@ -67,6 +205,12 @@ public struct OfflineShellState: Equatable, Sendable {
         guard decodedBytes >= 0, decodedBytes <= ImpromptuConstants.maxOfflineShellDecodedBytes else {
             throw RegistryError.invalidField(path: "offline_shell.decoded_bytes", reason: "must be in 0...\(ImpromptuConstants.maxOfflineShellDecodedBytes)")
         }
+        if let instanceId, !Identifiers.isValidInstanceId(instanceId) {
+            throw RegistryError.invalidField(path: "offline_shell.instance_id", reason: "must match [A-Za-z0-9._:-]{1,128}")
+        }
+        if let principalHash, !PrincipalHash.isValid(principalHash) {
+            throw RegistryError.invalidField(path: "offline_shell.principal_hash", reason: "must match [0-9a-f]{32}")
+        }
         self.warmedUIVersion = warmedUIVersion
         self.assetManifestHash = assetManifestHash
         self.schemaVersion = schemaVersion
@@ -74,10 +218,24 @@ public struct OfflineShellState: Equatable, Sendable {
         self.assetCount = assetCount
         self.decodedBytes = decodedBytes
         self.needsRewarm = needsRewarm
+        self.instanceId = instanceId
+        self.principalHash = principalHash
+    }
+
+    /// True only when both native-stamped `instanceId` and `principalHash` are present and match.
+    public func matchesIdentity(instanceId expectedInstanceId: String, principalHash expectedPrincipalHash: String) -> Bool {
+        instanceId == expectedInstanceId && principalHash == expectedPrincipalHash
+    }
+
+    /// True when either stamped identity field is present and disagrees with the expected tuple.
+    public func conflictsWithIdentity(instanceId expectedInstanceId: String, principalHash expectedPrincipalHash: String) -> Bool {
+        if let instanceId, instanceId != expectedInstanceId { return true }
+        if let principalHash, principalHash != expectedPrincipalHash { return true }
+        return false
     }
 
     public func toJSONValue() -> JSONValue {
-        .object([
+        var dict: [String: JSONValue] = [
             "warmed_ui_version": .string(warmedUIVersion),
             "asset_manifest_hash": .string(assetManifestHash),
             "schema_version": .int(schemaVersion),
@@ -85,7 +243,14 @@ public struct OfflineShellState: Equatable, Sendable {
             "asset_count": .int(Int64(assetCount)),
             "decoded_bytes": .int(decodedBytes),
             "needs_rewarm": .bool(needsRewarm),
-        ])
+        ]
+        if let instanceId {
+            dict["instance_id"] = .string(instanceId)
+        }
+        if let principalHash {
+            dict["principal_hash"] = .string(principalHash)
+        }
+        return .object(dict)
     }
 
     public static func fromJSONValue(_ value: JSONValue, path: String) throws -> OfflineShellState {
@@ -115,6 +280,20 @@ public struct OfflineShellState: Equatable, Sendable {
         guard let needsRewarm = obj["needs_rewarm"]?.boolValue else {
             throw RegistryError.invalidField(path: "\(path).needs_rewarm", reason: "must be a boolean")
         }
+        var instanceId: String?
+        if let rawInstanceId = obj["instance_id"], !rawInstanceId.isNull {
+            guard let str = rawInstanceId.stringValue else {
+                throw RegistryError.invalidField(path: "\(path).instance_id", reason: "must be a string or null")
+            }
+            instanceId = str
+        }
+        var principalHash: String?
+        if let rawPrincipalHash = obj["principal_hash"], !rawPrincipalHash.isNull {
+            guard let str = rawPrincipalHash.stringValue else {
+                throw RegistryError.invalidField(path: "\(path).principal_hash", reason: "must be a string or null")
+            }
+            principalHash = str
+        }
         return try OfflineShellState(
             warmedUIVersion: uiVersion,
             assetManifestHash: manifestHash,
@@ -122,7 +301,9 @@ public struct OfflineShellState: Equatable, Sendable {
             warmedAtMs: warmedAt,
             assetCount: Int(assetCountRaw),
             decodedBytes: decodedBytes,
-            needsRewarm: needsRewarm
+            needsRewarm: needsRewarm,
+            instanceId: instanceId,
+            principalHash: principalHash
         )
     }
 }

@@ -1,0 +1,134 @@
+[package]
+name = "impromptu_mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded Impromptu SQLite demo store seeder, in-process UI runtime, C-FFI bridge for mobile shells, and content-hashed UI bundle verifier."
+autobins = false
+autotests = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
+
+# Intentionally a standalone Cargo workspace outside root Cargo.toml so
+# core/, imp/, plugins/, and ui/ never depend on mobile/ (mobile-boundary).
+[workspace]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/danielsuo/impromptu"
+
+[workspace.dependencies]
+impromptu_core = { path = "../../core" }
+impromptu_diff = { path = "../../plugins/diff" }
+impromptu_feedback = { path = "../../plugins/feedback" }
+impromptu_flywheel = { path = "../../plugins/flywheel" }
+impromptu_knowledge = { path = "../../plugins/knowledge" }
+impromptu_models = { path = "../../plugins/models" }
+impromptu_services = { path = "../../plugins/services" }
+impromptu_skills = { path = "../../plugins/skills" }
+impromptu_speech2text = { path = "../../plugins/speech2text" }
+impromptu_store = { path = "../../plugins/store" }
+impromptu_swarm = { path = "../../plugins/swarm" }
+impromptu_tape = { path = "../../plugins/tape" }
+impromptu_tasks = { path = "../../plugins/tasks" }
+impromptu_telemetry = { path = "../../plugins/telemetry" }
+impromptu_turn = { path = "../../plugins/turn" }
+impromptu_ui = { path = "../../ui" }
+impromptu_ui_assets = { path = "../../ui/embedded_assets" }
+impromptu_workbench = { path = "../../plugins/workbench" }
+agent_test_common = { path = "../../imp/tests/common" }
+impromptu_cron = { path = "../../plugins/cron" }
+impromptu_fs = { path = "../../plugins/fs" }
+
+arc-swap = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "7"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = "1"
+globset = "0.4"
+grep-matcher = ">=0.1.7, <0.1.10"
+grep-regex = ">=0.1.13, <0.1.15"
+grep-searcher = ">=0.1.14, <0.1.18"
+hex = { version = "0.4", features = ["serde"] }
+hkdf = "0.12"
+hmac = "0.12"
+ignore = "0.4"
+infer = "0.19"
+json5 = "0.4"
+nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
+notify = "8"
+process-wrap = { version = "9.1.1", features = ["std", "process-group", "kill-on-drop"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", features = ["json"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+shellexpand = "3"
+shlex = "2"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+toml = "1"
+toml_edit = "0.25"
+walkdir = "2"
+zeroize = "1"
+
+[lib]
+name = "impromptu_mobile"
+crate-type = ["lib", "staticlib"]
+
+[[bin]]
+name = "imp-mobile-demo"
+path = "src/bin/imp_mobile_demo.rs"
+
+[[test]]
+name = "mobile_demo_test"
+path = "tests/mobile_demo_test.rs"
+
+[dependencies]
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_diff.workspace = true
+impromptu_feedback.workspace = true
+impromptu_flywheel.workspace = true
+impromptu_knowledge.workspace = true
+impromptu_models.workspace = true
+impromptu_services.workspace = true
+impromptu_skills.workspace = true
+impromptu_speech2text.workspace = true
+impromptu_store = { workspace = true, features = ["sqlite"] }
+impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_tape.workspace = true
+impromptu_tasks.workspace = true
+impromptu_telemetry.workspace = true
+impromptu_ui.workspace = true
+impromptu_ui_assets.workspace = true
+impromptu_workbench.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

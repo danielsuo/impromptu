@@ -1,0 +1,649 @@
+name = "views"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+description = "First-party Views plugin: ViewsSchemaProvider graph schemas, CAS-versioned ViewClass/ViewRevision/ViewInstance/ViewRecord registry, PerTierLayoutDeltas move/promote, atomic widgets/<slug>.view.json mirror, Ring 3b/tainted read-only clamping, and 3-phase crash-safe deletion with .trash/ journal recovery."
+cmd = ["impromptu-views"]
+handshake = true
+handshake_timeout_ms = 5000
+owns_tags = ["view:", "view_data_orphaned:"]
+owns_edges = [
+    "instance_of",
+    "revision_of",
+    "owned_by_class",
+    "placed_in",
+    "follows_selection",
+    "owns_trigger",
+    "annotates",
+]
+reads_edges = ["derived_from"]
+isolated_edge_kinds = ["derived_from"]
+lifecycle_emits = [
+    "view.class.saved",
+    "view.class.forked",
+    "view.class.reverted",
+    "view.class.deleted",
+    "view.class.restored",
+    "view.instance.created",
+    "view.instance.updated",
+    "view.instance.moved",
+    "view.instance.deleted",
+    "view.instance.restored",
+    "view.record.saved",
+    "view.record.deleted",
+    "view.journal.recovered",
+    "block_catalog.updated",
+]
+
+[capabilities]
+allow = ["tools", "events.emit"]
+emit_allow = [
+    "view.class.saved",
+    "view.class.forked",
+    "view.class.reverted",
+    "view.class.deleted",
+    "view.class.restored",
+    "view.instance.created",
+    "view.instance.updated",
+    "view.instance.moved",
+    "view.instance.deleted",
+    "view.instance.restored",
+    "view.record.saved",
+    "view.record.deleted",
+    "view.journal.recovered",
+    "block_catalog.updated",
+]
+allow_in_subagent = true
+
+[[groups]]
+name = "views"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "View Class, View Instance, and View Record registry tools, PerTierLayoutDeltas placement, .view.json disk mirror sync, and 3-phase crash-safe deletion."
+tools = [
+    "view_class_list",
+    "view_class_get",
+    "view_class_save",
+    "view_class_fork",
+    "view_class_revert",
+    "view_class_delete_plan",
+    "view_class_delete",
+    "view_class_restore",
+    "view_instance_list",
+    "view_instance_create",
+    "view_instance_update",
+    "view_instance_move",
+    "view_instance_delete",
+    "view_record_list",
+    "view_record_save",
+    "view_record_delete",
+    "view_recover",
+]
+lifecycle_emits = [
+    "view.class.saved",
+    "view.class.forked",
+    "view.class.reverted",
+    "view.class.deleted",
+    "view.class.restored",
+    "view.instance.created",
+    "view.instance.updated",
+    "view.instance.moved",
+    "view.instance.deleted",
+    "view.instance.restored",
+    "view.record.saved",
+    "view.record.deleted",
+    "view.journal.recovered",
+    "block_catalog.updated",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.views"
+"x-category" = "plugins"
+"x-title" = "Views"
+"x-description" = "View Class & View Instance registry, local widgets/<slug>.view.json mirror sync, soft-close undo window, and .trash/ retention TTL."
+"x-order" = 47
+"x-reload" = "hot"
+
+[groups.config_schema.properties]
+store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to view_* tools and views/* RPCs.", "x-reload" = "hot" }
+ui_dir = { type = ["string", "null"], minLength = 1, title = "UI assets directory", description = "Optional UI directory for confined widgets/<slug>.view.json mirrors, exports/, and .trash/ recovery.", "x-reload" = "hot" }
+trash_ttl_ms = { type = "integer", minimum = 1000, maximum = 7776000000, default = 604800000, title = "Trash retention TTL (ms)", description = "Retention window in milliseconds before trashed View Classes and view-owned data are purged (default 7 days).", "x-reload" = "hot" }
+soft_close_ttl_ms = { type = "integer", minimum = 1000, maximum = 300000, default = 30000, title = "Instance soft-close undo TTL (ms)", description = "Undo window in milliseconds for soft-closed View Instances before final cleanup (default 30 seconds).", "x-reload" = "hot" }
+mirror_user_specs = { type = "boolean", default = true, title = "Mirror user ViewSpecs to disk", description = "Atomically mirror untainted Ring 3a user imp.view@1 specs to <ui_dir>/widgets/<slug>.view.json by spec_sha256.", "x-reload" = "hot" }
+
+[[groups]]
+name = "views_lifecycle"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Registers ViewsSchemaProvider on GraphSchemaRegistry (zero commit-before hooks), replays incomplete view_deletion_journal entries on startup, and reaps expired soft-closed instances and trashed View Class artifacts."
+lifecycle_emits = ["view.journal.recovered"]
+
+[[tools]]
+name = "view_class_list"
+description = "List registered View Classes filtered by lifecycle or origin (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+lifecycle = { anyOf = [{ type = "string", enum = ["active", "deprecated", "trashed", "deleted"] }, { type = "null" }] }
+origin = { anyOf = [{ type = "string", enum = ["builtin", "plugin", "user", "workspace_repo"] }, { type = "null" }] }
+include_trashed = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_class_get"
+description = "Fetch a View Class, its verified spec (or specific revision), LKG history, and .view.json mirror sync status."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+version = { type = ["integer", "null"], minimum = 1 }
+include_revisions = { type = ["boolean", "null"] }
+
+[[tools]]
+name = "view_class_save"
+description = "Create or CAS-update a verified View Class + immutable ViewRevision, staging capability widening, LKG-pinning incompatible instances, and syncing widgets/<slug>.view.json."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["slug", "title", "spec"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+slug = { type = "string", minLength = 1, maxLength = 48 }
+title = { type = "string", minLength = 1 }
+description = { type = ["string", "null"] }
+icon = { type = ["string", "null"] }
+origin = { anyOf = [{ type = "string", enum = ["builtin", "plugin", "user", "workspace_repo"] }, { type = "null" }] }
+plugin = { type = ["string", "null"] }
+paradigm = { anyOf = [{ type = "string", enum = ["imp.view@1", "imp.doc@1", "imp.frame@1", "imp.markdown@1"] }, { type = "null" }] }
+spec = { type = "object" }
+params_schema = { type = ["object", "null"] }
+param_migrations = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
+capabilities = { type = ["object", "null"] }
+data_ownership = { type = ["object", "null"] }
+federated_store_badge = { type = ["boolean", "null"] }
+supported_surfaces = { anyOf = [{ type = "array", items = { type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] } }, { type = "null" }] }
+default_size_slot = { anyOf = [{ type = "string", enum = ["sm", "md", "lg"] }, { type = "null" }] }
+tainted = { type = ["boolean", "null"] }
+deprecated = { type = ["boolean", "null"] }
+approve_widening = { type = ["boolean", "null"] }
+summary = { type = ["string", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_class_fork"
+description = "Fork an existing View Class into a new slug with derived_from provenance and optional atomic instance rebind."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["source_class_id", "new_slug"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+source_class_id = { type = "string", minLength = 1 }
+source_version = { type = ["integer", "null"], minimum = 1 }
+new_slug = { type = "string", minLength = 1, maxLength = 48 }
+title = { type = ["string", "null"] }
+description = { type = ["string", "null"] }
+rebind_instance_id = { type = ["string", "null"] }
+rebind_expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_class_revert"
+description = "CAS-revert a View Class to its prior LKG (or specified verified) revision and re-sync its .view.json mirror."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+target_version = { type = ["integer", "null"], minimum = 1 }
+summary = { type = ["string", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_class_delete_plan"
+description = "Compute a read-only Phase-1 ClassDeletionPlan impact preview (live instances, owned artifacts, untouched shared_reads, ConfirmSpec, and CAS plan_hash)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+instance_policy = { anyOf = [{ type = "string", enum = ["block_if_active", "detach_snapshot", "cascade_remove"] }, { type = "null" }] }
+data_policy = { anyOf = [{ type = "string", enum = ["retain", "export_then_purge", "trash_then_purge", "purge_now"] }, { type = "null" }] }
+trash_ttl_ms = { type = ["integer", "null"], minimum = 1000, maximum = 7776000000 }
+
+[[tools]]
+name = "view_class_delete"
+description = "Execute 3-phase crash-safe View Class deletion (one_way, human-gated; defaults block_if_active + retain; never touches shared_reads)."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "plan_hash"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+plan_hash = { type = "string", minLength = 1 }
+instance_policy = { anyOf = [{ type = "string", enum = ["block_if_active", "detach_snapshot", "cascade_remove"] }, { type = "null" }] }
+data_policy = { anyOf = [{ type = "string", enum = ["retain", "export_then_purge", "trash_then_purge", "purge_now"] }, { type = "null" }] }
+confirm_slug = { type = ["string", "null"] }
+trash_ttl_ms = { type = ["integer", "null"], minimum = 1000, maximum = 7776000000 }
+include_other_principals = { type = ["boolean", "null"] }
+offline = { type = ["boolean", "null"] }
+tainted = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_class_restore"
+description = "Restore a trashed View Class, its trashed view-owned records, and its confined .trash/ spec/Markdown files before TTL expiry."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_instance_list"
+description = "List placed View Instances filtered by class, workspace, surface, or lifecycle (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = ["string", "null"] }
+workspace_id = { type = ["string", "null"] }
+surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
+lifecycle = { anyOf = [{ type = "string", enum = ["constructing", "active", "soft_closed", "closed"] }, { type = "null" }] }
+include_closed = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_instance_create"
+description = "Instantiate or clone a View Instance on a target workspace/surface with schema-validated param_values and cycle-checked link_bindings."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "workspace_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+clone_from_instance_id = { type = ["string", "null"] }
+block_id = { type = ["string", "null"] }
+title_override = { type = ["string", "null"] }
+upgrade_policy = { anyOf = [{ type = "string", enum = ["follow_latest", "pin_version"] }, { type = "null" }] }
+pinned_class_version = { type = ["integer", "null"], minimum = 1 }
+surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
+workspace_id = { type = "string", minLength = 1 }
+workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
+container_id = { type = ["string", "null"] }
+page_slug = { type = ["string", "null"] }
+page_nav = { anyOf = [{ type = "string", enum = ["primary", "none"] }, { type = "null" }] }
+order = { type = ["integer", "null"], minimum = 0 }
+grid = { type = ["object", "null"] }
+split_ratio = { type = ["number", "null"], minimum = 0.2, maximum = 0.8 }
+size_slot = { anyOf = [{ type = "string", enum = ["sm", "md", "lg"] }, { type = "null" }] }
+pinned = { type = ["boolean", "null"] }
+tier_deltas = { type = ["object", "null"] }
+param_values = { type = ["object", "null"] }
+filter_state = { type = ["object", "null"] }
+link_bindings = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
+follows_selection_of = { type = ["string", "null"] }
+
+[[tools]]
+name = "view_instance_update"
+description = "CAS-update an isolated View Instance's param_values, filter_state, title_override, upgrade_policy, or selection/parameter links."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["instance_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+instance_id = { type = "string", minLength = 1 }
+title_override = { type = ["string", "null"] }
+clear_title_override = { type = ["boolean", "null"] }
+upgrade_policy = { anyOf = [{ type = "string", enum = ["follow_latest", "pin_version"] }, { type = "null" }] }
+pinned_class_version = { type = ["integer", "null"], minimum = 1 }
+param_values = { type = ["object", "null"] }
+filter_state = { type = ["object", "null"] }
+link_bindings = { anyOf = [{ type = "array", items = { type = "object" } }, { type = "null" }] }
+follows_selection_of = { type = ["string", "null"] }
+clear_follows_selection = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_instance_move"
+description = "CAS-move, reorder, resize, apply PerTierLayoutDeltas, or promote/demote a View Instance across inline/split/pane/grid/page/glance surfaces."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["instance_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+instance_id = { type = "string", minLength = 1 }
+surface = { anyOf = [{ type = "string", enum = ["inline", "split", "pane", "grid", "page", "glance"] }, { type = "null" }] }
+workspace_id = { type = ["string", "null"] }
+workspace_scope = { anyOf = [{ type = "string", enum = ["personal", "shared"] }, { type = "null" }] }
+container_id = { type = ["string", "null"] }
+clear_container_id = { type = ["boolean", "null"] }
+page_slug = { type = ["string", "null"] }
+page_nav = { anyOf = [{ type = "string", enum = ["primary", "none"] }, { type = "null" }] }
+order = { type = ["integer", "null"], minimum = 0 }
+grid = { type = ["object", "null"] }
+clear_grid = { type = ["boolean", "null"] }
+split_ratio = { type = ["number", "null"], minimum = 0.2, maximum = 0.8 }
+size_slot = { anyOf = [{ type = "string", enum = ["sm", "md", "lg"] }, { type = "null" }] }
+pinned = { type = ["boolean", "null"] }
+tier_deltas = { type = ["object", "null"] }
+clear_tier = { anyOf = [{ type = "string", enum = ["wide", "medium", "compact", "mobile"] }, { type = "null" }] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_instance_delete"
+description = "Soft-close (reversible 30s default undo window), restore, or force-close a single View Instance without touching its View Class, siblings, or shared data."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["instance_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+instance_id = { type = "string", minLength = 1 }
+undoable_ttl_ms = { type = ["integer", "null"], minimum = 1, maximum = 300000 }
+force_close = { type = ["boolean", "null"] }
+restore = { type = ["boolean", "null"] }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_record_list"
+description = "List schema-validated view_record rows owned by a View Class collection (read-only)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+collection = { type = ["string", "null"] }
+include_orphaned = { type = ["boolean", "null"] }
+limit = { type = ["integer", "null"], minimum = 1, maximum = 500 }
+
+[[tools]]
+name = "view_record_save"
+description = "Create or CAS-update a schema-validated view_record row (<= 5,000 rows per View Class; rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "collection", "data"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+collection = { type = "string", minLength = 1, maxLength = 48 }
+record_id = { type = ["string", "null"] }
+data = { type = "object" }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_record_delete"
+description = "Delete a single view_record row owned by a View Class (never deletes shared/domain nodes; rejected on Ring 3b/tainted classes)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["class_id", "record_id"]
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+class_id = { type = "string", minLength = 1 }
+record_id = { type = "string", minLength = 1 }
+expected_version = { type = ["integer", "null"], minimum = 0 }
+
+[[tools]]
+name = "view_recover"
+description = "Idempotently replay incomplete view_deletion_journal entries, reap expired soft_closed instances and expired .trash/ View Class artifacts, and optionally reconcile drifted widgets/<slug>.view.json mirrors."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties]
+store = { type = ["string", "null"] }
+now_ms = { type = ["integer", "null"] }
+reconcile_mirrors = { type = ["boolean", "null"] }
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/views.css"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "views.catalog"
+title = "Views"
+description = "View Class catalog, multi-instance dashboard, inspector, and lifecycle controls."
+icon = "eye"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:views",
+  "state.write:views",
+]
+reads = ["views"]
+writes = ["views"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "views.host"
+title = "View"
+description = "Runtime host, parameter/filter editor, and class inspector for a View Class or Instance."
+icon = "eye"
+cardinality = "multi"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:views",
+  "state.write:views",
+]
+reads = ["views"]
+writes = ["views"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "views.dashboard"
+title = "Views Dashboard"
+description = "Multi-instance responsive dashboard grid with per-tier move, resize, and reorder."
+icon = "eye"
+cardinality = "multi"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:views",
+  "state.write:views",
+]
+reads = ["views"]
+writes = ["views"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[[ui.blocks]]
+kind = "views.page"
+title = "Promoted View Page"
+description = "Standalone top-level promoted page host (/?view=v_<slug>) for a surface='page' View Instance."
+icon = "eye"
+cardinality = "multi"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:views",
+  "state.write:views",
+]
+reads = ["views"]
+writes = ["views"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:views",
+  "state.write:views",
+]
+reads = ["views"]
+writes = ["views"]
+
+[[ui.pages]]
+id = "views"
+title = "Views"
+description = "Browse View Classes, compose multi-view dashboards, inspect revisions, and manage view lifecycles."
+icon = "eye"
+aria_label = "Views"
+nav = "primary"
+nav_order = 45
+default_priority = 910
+mode = "module"
+layout = "split"
+widget = "views.catalog"
+detail_widget = "views.host"
+detail_title = "View"
+detail_param = "view_id"
+params = ["view_id", "tab", "section", "origin", "status", "workspace", "q"]
+param_defaults = { status = "active" }
+filter_params = ["tab", "origin", "status", "q"]
+keep_inactive_filters = true
+unwind_params = ["section", "view_id"]
+slash = "views"
+slash_arg_param = "view_id"
+omnibox = true
+focus = true
+
+[ui.pages.split]
+ratios = [0.58, 0.42]
+min_sizes_px = [340, 320]
+persist_key = "views.split"
+allow_swap_float = false
+drawer_below_px = 1120
+stack_below_px = 768
+
+[ui.pages.search]
+enabled = true
+label = "Views"
+placeholder = "Search views…"
+icon = "eye"
+detail_label = "View"
+detail_placeholder = "Search this view…"
+
+[ui.pages.offline]
+node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_record"]]
+row_table_tiers = []
+row_budget_pct = 20
+edge_budget_pct = 15
+
+[[ui.layouts]]
+id = "views"
+title = "Views"
+description = "Open the Views catalog, multi-view dashboard, and runtime inspector."
+command = "workbench.view.views"
+icon = "eye"
+
+[[ui.commands]]
+id = "views.open"
+title = "Views"
+description = "Open the Views catalog and multi-view dashboard."
+door = "read"
+target = "?view=views"
+aliases = ["views", "/views"]

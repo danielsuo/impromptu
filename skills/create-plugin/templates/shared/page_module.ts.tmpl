@@ -1,0 +1,145 @@
+// Strict, erasable-syntax TypeScript Workbench page module for `{{NAME}}`.
+// Requires first-party Ring 1 trust; zero cross-plugin imports.
+
+export const PAGE_ID = '{{PAGE_ID}}';
+export const PAGE_WIDGET_KIND = '{{SNAKE}}.page';
+
+export interface {{PASCAL}}PageParamsSignal {
+  peek(): Readonly<Record<string, unknown>>;
+  subscribe(listener: (value: Readonly<Record<string, unknown>>) => void): () => void;
+}
+
+export interface {{PASCAL}}PageContext {
+  readonly params: {{PASCAL}}PageParamsSignal;
+  readonly signal: AbortSignal;
+}
+
+export interface {{PASCAL}}PageManifest {
+  readonly schemaVersion: 1;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly icon: string;
+  readonly mode: 'module';
+  readonly slot: string;
+  readonly capabilities: {
+    readonly capabilities: readonly string[];
+    readonly reads: readonly string[];
+    readonly writes: readonly string[];
+  };
+}
+
+export interface {{PASCAL}}RegisterOptions {
+  readonly trust: 'first-party';
+  readonly replace?: boolean;
+  readonly signal?: AbortSignal;
+  readonly factory: (
+    root: HTMLElement,
+    ctx: {{PASCAL}}PageContext,
+  ) => void | Promise<void>;
+}
+
+export interface {{PASCAL}}WidgetRegistry {
+  register(
+    manifest: {{PASCAL}}PageManifest,
+    opts: {{PASCAL}}RegisterOptions,
+  ): void;
+}
+
+export interface {{PASCAL}}PageHost {
+  readonly signal?: AbortSignal;
+}
+
+export interface {{PASCAL}}PageHandle {
+  update(params: Readonly<Record<string, unknown>>): void;
+  destroy(): void;
+}
+
+export const PAGE_MANIFEST: {{PASCAL}}PageManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: PAGE_WIDGET_KIND,
+  title: '{{TITLE}}',
+  description: 'Open {{TITLE}}.',
+  icon: 'file',
+  mode: 'module',
+  slot: 'view',
+  capabilities: Object.freeze({
+    capabilities: Object.freeze(['ui.read', 'ui.navigate']),
+    reads: Object.freeze([]),
+    writes: Object.freeze([]),
+  }),
+});
+
+export function mount(
+  container: HTMLElement,
+  ctx?: {{PASCAL}}PageContext,
+): {{PASCAL}}PageHandle {
+  const root = document.createElement('section');
+  root.className = '{{KEBAB}}-page';
+  root.dataset['pageId'] = PAGE_ID;
+  root.dataset['widgetKind'] = PAGE_WIDGET_KIND;
+  root.style.color = 'var(--imp-fg)';
+
+  const header = document.createElement('header');
+  header.className = '{{KEBAB}}-page__header';
+
+  const heading = document.createElement('h2');
+  heading.className = '{{KEBAB}}-page__title';
+  heading.textContent = '{{TITLE}}';
+
+  const queryBadge = document.createElement('span');
+  queryBadge.className = '{{KEBAB}}-page__query';
+
+  const body = document.createElement('p');
+  body.className = '{{KEBAB}}-page__body';
+
+  header.append(heading, queryBadge);
+  root.append(header, body);
+
+  const update = (params: Readonly<Record<string, unknown>>): void => {
+    const rawQ = params['q'];
+    const q = typeof rawQ === 'string' ? rawQ.trim() : '';
+    const nextBadge = q ? `q=${q}` : 'all';
+    const nextBody = q
+      ? `Showing {{TITLE}} filtered by "${q}".`
+      : 'No data connected yet.';
+    if (queryBadge.textContent !== nextBadge) queryBadge.textContent = nextBadge;
+    if (body.textContent !== nextBody) body.textContent = nextBody;
+  };
+
+  let unsub: (() => void) | undefined;
+  let destroyed = false;
+  function destroy(): void {
+    if (destroyed) return;
+    destroyed = true;
+    unsub?.();
+    unsub = undefined;
+    root.remove();
+  }
+
+  if (ctx) {
+    update(ctx.params.peek());
+    unsub = ctx.params.subscribe(update);
+    ctx.signal.addEventListener('abort', destroy, { once: true });
+  } else {
+    update({});
+  }
+  container.append(root);
+
+  return { update, destroy };
+}
+
+export function registerWidgets(
+  registry: {{PASCAL}}WidgetRegistry,
+  host?: {{PASCAL}}PageHost,
+): void {
+  registry.register(PAGE_MANIFEST, {
+    trust: 'first-party',
+    replace: true,
+    ...(host?.signal ? { signal: host.signal } : {}),
+    factory(root: HTMLElement, ctx: {{PASCAL}}PageContext): void {
+      if (ctx.signal.aborted) return;
+      mount(root, ctx);
+    },
+  });
+}

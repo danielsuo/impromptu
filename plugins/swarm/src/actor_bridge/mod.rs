@@ -1212,17 +1212,17 @@ impl ActorBridge {
                         || actor.as_ref().is_some_and(|a| {
                             a.tags
                                 .iter()
-                                .any(|t| t.eq_ignore_ascii_case(crate::goal_pm::TAG_ROLE_LEAD))
+                                .any(|t| t.eq_ignore_ascii_case(crate::task_shepherd::TAG_ROLE_LEAD))
                                 || crate::role_fork::fork_parent_of_actor(a)
                                     .is_some_and(|p| strip_agent_prefix(&p).eq_ignore_ascii_case("lead"))
                         });
                     let pm_index = if is_lead_actor {
-                        match crate::goal_pm::list_active_pm_tasks(
+                        match crate::task_shepherd::list_active_pm_tasks(
                             &st,
-                            crate::goal_pm::MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES,
+                            crate::task_shepherd::MAX_ACTIVE_PM_TASKS_INDEX_ENTRIES,
                         ) {
                             Ok(entries) => {
-                                Some(crate::goal_pm::format_active_pm_tasks_index(&entries))
+                                Some(crate::task_shepherd::format_active_pm_tasks_index(&entries))
                             }
                             Err(err) => {
                                 eprintln!(
@@ -1253,7 +1253,7 @@ impl ActorBridge {
                         rt.last_pm_tasks_index.remove(&actor_id);
                         return Some(Message::user(format!(
                             "{} All previously listed PM-shepherded tasks have closed.",
-                            crate::goal_pm::ACTIVE_PM_TASKS_INDEX_TAG
+                            crate::task_shepherd::ACTIVE_PM_TASKS_INDEX_TAG
                         )));
                     }
                     None

@@ -111,6 +111,8 @@ export class ImpTextarea extends ImpElement {
             this.removeAttribute('data-scrollable');
             return;
         }
+        if (this.#lastW <= 0 && this.closest('[hidden]'))
+            return;
         const cs = this.ownerDocument.defaultView?.getComputedStyle(ta);
         const lh = (cs ? parseFloat(cs.lineHeight) : NaN) || ((cs ? parseFloat(cs.fontSize) : 14) || 14) * 1.4;
         const bdr = cs ? (parseFloat(cs.borderBlockStartWidth) || 0) + (parseFloat(cs.borderBlockEndWidth) || 0) : 0;
@@ -167,7 +169,7 @@ export class ImpTextarea extends ImpElement {
             this.resize();
         });
         if (typeof ResizeObserver !== 'undefined') {
-            this.#lastW = Math.round(this.clientWidth);
+            this.#lastW = this.closest('[hidden]') ? 0 : Math.round(this.clientWidth);
             (this.#ro = new ResizeObserver(() => { const w = Math.round(this.clientWidth); if (signal.aborted || !this.isConnected || w === this.#lastW)
                 return; this.#lastW = w; const v = this.ownerDocument.defaultView; if (!v?.requestAnimationFrame) {
                 this.resize();

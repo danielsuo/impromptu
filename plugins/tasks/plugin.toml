@@ -13,6 +13,7 @@ emits = [
 lifecycle_emits = [
     "task.created",
     "task.updated",
+    "task.reviewed",
     "task.approved",
     "task.unblocked",
     "task.needs_decision",
@@ -24,8 +25,6 @@ lifecycle_emits = [
     "task.force_override",
     "review.defect_recorded",
     "review.shift_left",
-    "wait.opened",
-    "wait.resolved",
     "message",
     "pulse.signal",
 ]
@@ -40,7 +39,6 @@ owns_edges = [
 ]
 reads_edges = [
     "about",
-    "awaits",
     "blocks",
     "child_of",
     "claims",
@@ -56,6 +54,7 @@ emit_allow = [
     "store.commit.apply",
     "task.created",
     "task.updated",
+    "task.reviewed",
     "task.approved",
     "task.unblocked",
     "task.needs_decision",
@@ -67,8 +66,6 @@ emit_allow = [
     "task.force_override",
     "review.defect_recorded",
     "review.shift_left",
-    "wait.opened",
-    "wait.resolved",
     "message",
     "trace.task_nudge",
     "pulse.signal",
@@ -97,12 +94,18 @@ tools = [
 lifecycle_emits = [
     "task.created",
     "task.updated",
+    "task.reviewed",
+    "task.approved",
     "task.needs_decision",
     "task.decided",
     "task.done",
+    "task.reopened",
     "task.grouped",
     "task.proposal_created",
     "task.force_override",
+    "review.defect_recorded",
+    "review.shift_left",
+    "message",
 ]
 
 [groups.config_schema]
@@ -216,6 +219,11 @@ state = "full"
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.task_dag"
+"x-category" = "plugins"
+"x-title" = "Task DAG Policy"
+"x-description" = "Fail-closed containment/dependency cycle vetoes and single-commit ancestor rollups."
+"x-order" = 47
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
@@ -239,6 +247,11 @@ state = "full"
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.task_organize"
+"x-category" = "plugins"
+"x-title" = "Task Organize Sweep"
+"x-description" = "Periodic cron.tick clustering sweep over standalone tasks."
+"x-order" = 48
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
@@ -263,6 +276,11 @@ state = "full"
 [groups.config_schema]
 type = "object"
 additionalProperties = false
+"x-section" = "plugins.task_freshness"
+"x-category" = "plugins"
+"x-title" = "Task Freshness"
+"x-description" = "Optional bounded trace.task_nudge fallback on cron.tick when pulse is absent."
+"x-order" = 49
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
@@ -536,12 +554,21 @@ anyOf = [
 [tools.parameters.properties.question]
 type = ["string", "null"]
 
+[tools.parameters.properties.why_blocked]
+type = ["string", "null"]
+
 [tools.parameters.properties.options]
 type = "array"
 default = []
 
 [tools.parameters.properties.options.items]
 type = "string"
+
+[tools.parameters.properties.recommendation]
+type = ["string", "null"]
+
+[tools.parameters.properties.decider]
+type = ["string", "null"]
 
 [tools.parameters.properties.decision_id]
 type = ["string", "null"]
@@ -699,9 +726,9 @@ widget = "tasks.board"
 detail_widget = "tasks.detail"
 detail_title = "Task"
 detail_param = "task"
-params = ["task", "tab", "scope", "focus", "status", "q"]
+params = ["task", "tab", "scope", "focus", "status", "filter", "q"]
 param_defaults = { status = "all" }
-filter_params = ["tab", "scope", "status", "q"]
+filter_params = ["tab", "scope", "status", "filter", "q"]
 keep_inactive_filters = true
 unwind_params = ["task", "focus"]
 slash = "tasks"
@@ -730,13 +757,6 @@ node_tag_tiers = [["task", "goal"], ["actor", "agent", "channel"]]
 row_table_tiers = []
 row_budget_pct = 25
 edge_budget_pct = 15
-
-[[ui.layouts]]
-id = "tasks"
-title = "Tasks"
-description = "Open Tasks board & decision queue."
-command = "workbench.view.tasks"
-icon = "check-square"
 
 [[ui.commands]]
 id = "tasks.open"

@@ -10,7 +10,7 @@ use impromptu_store::backend::{
 };
 use impromptu_store::{
     host_protected_writes_rules, is_authorized_self_target_caller, matches_urgent_kind,
-    store_table, urgent_targets_principal, Caller, CommitError, CommitOp, Handle, Node,
+    store_table, urgent_targets_principal, Caller, CommitOp, Handle, Node,
     ProtectedWritesRules, Store, StoreError, StoreEvent, StoreRecord, StoreWatchFilter,
     StoreWatcherConfig, StoreWatcherHooks,
 };
@@ -357,41 +357,6 @@ pub fn dependency_pair(src: &str, dst: &str, kind: &str) -> Option<(String, Stri
     }
 }
 
-pub fn detect_dependency_cycle(
-    dependent: &str,
-    prerequisite: &str,
-    prereqs_of: impl Fn(&str) -> Result<Vec<String>, CommitError>,
-) -> Result<(), CommitError> {
-    if dependent == prerequisite {
-        return Err(CommitError::Validation(format!(
-            "dependency cycle detected: {dependent} -> {dependent}"
-        )));
-    }
-    let mut stack = vec![(
-        prerequisite.to_string(),
-        vec![dependent.to_string(), prerequisite.to_string()],
-    )];
-    let mut visited = HashSet::new();
-    visited.insert(prerequisite.to_string());
-    while let Some((cur, path)) = stack.pop() {
-        for next in prereqs_of(&cur)? {
-            if next == dependent {
-                let mut cyc = path;
-                cyc.push(dependent.to_string());
-                return Err(CommitError::Validation(format!(
-                    "dependency cycle detected: {}",
-                    cyc.join(" -> ")
-                )));
-            }
-            if visited.insert(next.clone()) {
-                let mut next_path = path.clone();
-                next_path.push(next.clone());
-                stack.push((next, next_path));
-            }
-        }
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

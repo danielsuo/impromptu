@@ -21,8 +21,8 @@ use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::plugin_bridge::{
     emit_plugin_event, emit_plugin_status_event, ensure_plugin_tables, exec_store_table_rpc,
     extract_store_table_and_write, list_plugins, prune_retired_builtin_plugins,
-    publish_plugin_descriptors, row_to_json, seed_plugins_into_store, table_decl_to_spec,
-    PluginRecord, RowFormat,
+    publish_plugin_descriptors, row_to_json, seed_plugins_into_store, set_plugin_enabled,
+    table_decl_to_spec, PluginRecord, RowFormat,
 };
 use impromptu_store::{
     NodeQuery, RowData, SqlVal, Store, StoreRead, StoreReadResult, StoreRecord, TableQuery,
@@ -2574,8 +2574,91 @@ pub(crate) struct UiDesiredPluginSource {
     pub seeded_stores: Mutex<BTreeSet<String>>,
 }
 
+fn bundle_default_user_overlay(cfg_path: Option<&Path>) -> Option<PathBuf> {
+    let cp = cfg_path?;
+    if !impromptu_core::config::is_bundle_default_config_path(cp, &[]) {
+        return None;
+    }
+    let up = impromptu_core::config::default_config_path();
+    (up != cp && up.is_file()).then_some(up)
+}
+
+fn plugin_record_is_setup_provider(rec: &PluginRecord) -> bool {
+    rec.enabled
+        && load_cached_enable_spec(&rec.name, rec.path.trim(), &rec.source).is_some_and(|spec| {
+            spec.setup.as_ref().is_some_and(|s| !s.is_empty())
+                && impromptu_services::plugin_setup::is_harness_provider(&spec)
+        })
+}
+
+/// Propagates explicit `PATCH /api/settings` changes to `plugins.<name>.enabled` onto existing
+/// non-builtin Store `plugins` rows (e.g. `source = "config"` entries listed in `[plugins].paths`,
+/// whose `enabled` flag `seed_plugins_into_store` otherwise preserves).
+pub(crate) fn sync_patched_plugin_enables(
+    store: &Store,
+    user_path: &Path,
+    changed_paths: &[String],
+) {
+    let names: Vec<&str> = changed_paths
+        .iter()
+        .filter_map(|p| p.strip_prefix("plugins.")?.strip_suffix(".enabled"))
+        .filter(|n| !n.is_empty() && !n.contains('.'))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let Ok(root_obj) = load_plugin_config_root(Some(user_path)) else {
+        return;
+    };
+    let caller = impromptu_store::human_caller();
+    for name in names {
+        let Ok(Some(cur)) = store.table_get_versioned::<PluginRecord>(name) else {
+            continue;
+        };
+        if cur.removed || cur.source == "builtin" {
+            continue;
+        }
+        let next_enabled = match load_spec_for_entry(&cur.name, &cur.path, &cur.source, Some(user_path)) {
+            Ok(spec) => impromptu_core::plugin::is_spec_enabled_in_config(
+                &spec,
+                root_obj.as_ref(),
+                None,
+                None,
+            ),
+            Err(_) => match root_obj
+                .as_ref()
+                .and_then(|r| r.get("plugins"))
+                .and_then(|p| p.get(name))
+                .and_then(|e| e.get("enabled"))
+                .and_then(Value::as_bool)
+            {
+                Some(b) => b,
+                None => continue,
+            },
+        };
+        if next_enabled != cur.enabled {
+            let _ = set_plugin_enabled(store, &caller, name, Some(next_enabled));
+        }
+    }
+}
+
 impl DesiredPluginSource for UiDesiredPluginSource {
     fn list_desired(&self) -> Result<Vec<DesiredPluginEntry>, String> {
+        let user_overlay = bundle_default_user_overlay(self.cfg_path.as_deref());
+        self.list_desired_with_overlay(user_overlay.as_deref())
+    }
+
+    fn ensure_tables(&self, spec: &PluginSpec) -> Result<(), String> {
+        let store = self.active.borrow().store.clone();
+        ensure_plugin_tables(&store, std::slice::from_ref(spec), self.cfg_path.is_some())
+    }
+}
+
+impl UiDesiredPluginSource {
+    fn list_desired_with_overlay(
+        &self,
+        user_overlay: Option<&Path>,
+    ) -> Result<Vec<DesiredPluginEntry>, String> {
         let (store, store_id) = {
             let act = self.active.borrow();
             (act.store.clone(), act.store_id.clone())
@@ -2586,16 +2669,29 @@ impl DesiredPluginSource for UiDesiredPluginSource {
             lock_or_recover(&self.seeded_stores).insert(store_id)
         };
         let records = if should_seed {
-            seed_and_list_plugins_with_builtins(
+            let seeded = seed_and_list_plugins_with_builtins(
                 &store,
                 self.cfg_path.as_deref(),
                 &self.plugin_roots,
                 &self.builtin_plugin_roots,
-            )?
+            )?;
+            if let Some(up) = user_overlay {
+                seed_and_list_plugins_with_builtins(
+                    &store,
+                    Some(up),
+                    &self.plugin_roots,
+                    &self.builtin_plugin_roots,
+                )?
+            } else {
+                seeded
+            }
         } else {
             list_plugins(&store)?
         };
-        let root_obj = load_plugin_config_root(self.cfg_path.as_deref())?;
+        let root_obj = impromptu_services::plugin_setup::load_merged_config_root(
+            self.cfg_path.as_deref(),
+            user_overlay,
+        )?;
         let cfg_disabled =
             impromptu_core::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
         Ok(records
@@ -2612,6 +2708,10 @@ impl DesiredPluginSource for UiDesiredPluginSource {
                         && (impromptu_core::plugin::lookup_builtin_plugin("models").is_some()
                             || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-models")
                                 .is_some()))
+                    || (r.name == "gemini"
+                        && (impromptu_core::plugin::lookup_builtin_plugin("gemini").is_some()
+                            || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-gemini")
+                                .is_some()))
                     || (r.name == "flywheel"
                         && (impromptu_core::plugin::lookup_builtin_plugin("flywheel").is_some()
                             || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-flywheel")
@@ -2620,12 +2720,13 @@ impl DesiredPluginSource for UiDesiredPluginSource {
                                 &r.record,
                                 self.cfg_path.as_deref(),
                             )))
-                    || ((matches!(r.name.as_str(), "diff" | "workspace")
+                    || ((matches!(r.name.as_str(), "diff" | "views" | "workspace")
                         || crate::diff_rpc::plugin_record_declares_diff_contract(
                             &r.record,
                             self.cfg_path.as_deref(),
                         )
-                        || crate::attachments::plugin_record_declares_attachment_sources(&r.record))
+                        || crate::attachments::plugin_record_declares_attachment_sources(&r.record)
+                        || plugin_record_is_setup_provider(&r.record))
                         && crate::attachments::is_builtin_plugin_launchable(
                             &r.record,
                             self.cfg_path.as_deref(),
@@ -2662,11 +2763,6 @@ impl DesiredPluginSource for UiDesiredPluginSource {
                 }
             })
             .collect())
-    }
-
-    fn ensure_tables(&self, spec: &PluginSpec) -> Result<(), String> {
-        let store = self.active.borrow().store.clone();
-        ensure_plugin_tables(&store, std::slice::from_ref(spec), self.cfg_path.is_some())
     }
 }
 
@@ -3388,5 +3484,126 @@ default_enabled = true
         let mut legacy_payload = json!([{ "name": "workbench" }]);
         filter_plugins_json_by_stack(&mut legacy_payload, Some(&cfg_legacy), Some("base")).unwrap();
         assert_eq!(legacy_payload.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_desired_merges_bundle_user_overlay_and_hosts_enabled_builtin_setup_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("store.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        let stub_bin = tmp.path().join("stub-provider");
+        std::fs::write(&stub_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let write_provider = |name: &str| -> PathBuf {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("plugin.toml"),
+                format!(
+                    r#"
+name = "{name}"
+version = "0.1.0"
+cmd = ["{bin}"]
+default_enabled = false
+[contracts]
+agent_runtime = 1
+[[groups]]
+name = "{name}"
+kind = "capability"
+default_enabled = false
+[setup]
+docs_url = "https://docs.example.com/{name}"
+last_verified = "2026-12-24"
+update_instructions = "Rotate key."
+[[setup.secrets]]
+key = "PROV_KEY"
+optional = true
+"#,
+                    bin = stub_bin.display()
+                ),
+            )
+            .unwrap();
+            dir
+        };
+
+        // `ovprov`: listed in bundle-default `[plugins].paths` (source="config") AND builtin_roots.
+        // `cfgonly`: listed only in `[plugins].paths` (source="config", NOT in builtin_roots).
+        // `bionly`: omitted from `[plugins].paths` (source="builtin", in builtin_roots).
+        let ov_dir = write_provider("ovprov");
+        let cfg_dir = write_provider("cfgonly");
+        let bi_dir = write_provider("bionly");
+
+        let bundle_cfg = tmp.path().join("imp.default.toml");
+        std::fs::write(
+            &bundle_cfg,
+            format!(
+                "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.ovprov]\ngrant_manifest = true\n",
+                ov_dir.display(),
+                cfg_dir.display()
+            ),
+        )
+        .unwrap();
+        // Non-state-dir path is not treated as a bundle default by bundle_default_user_overlay.
+        assert!(bundle_default_user_overlay(Some(&bundle_cfg)).is_none());
+
+        let (active, _rx) = watch::channel(ActiveStore {
+            store: store.clone(),
+            store_path: db.clone(),
+            store_id: "s1".to_string(),
+            generation: 1,
+        });
+        let builtin_roots = vec![ov_dir.clone(), bi_dir.clone()];
+        let mut src = UiDesiredPluginSource {
+            active,
+            cfg_path: Some(bundle_cfg),
+            plugin_roots: Vec::new(),
+            builtin_plugin_roots: builtin_roots.clone(),
+            hot_reload: false,
+            seeded_stores: Mutex::new(BTreeSet::new()),
+        };
+
+        // Initial boot without user overlay: ovprov/cfgonly disabled, disabled bionly excluded.
+        let d0 = src.list_desired_with_overlay(None).unwrap();
+        assert!(!d0.iter().find(|e| e.name == "ovprov").unwrap().enabled);
+        assert!(!d0.iter().find(|e| e.name == "cfgonly").unwrap().enabled);
+        assert!(d0.iter().all(|e| e.name != "bionly"));
+
+        // Simulate PATCH /api/settings writing user overlay + re-seeding + sync_patched_plugin_enables.
+        let user_cfg = tmp.path().join("config.toml");
+        std::fs::write(
+            &user_cfg,
+            "[plugins.ovprov]\nenabled = true\n[plugins.cfgonly]\nenabled = true\n[plugins.bionly]\nenabled = true\n",
+        )
+        .unwrap();
+        seed_and_list_plugins_with_builtins(&store, Some(&user_cfg), &[], &builtin_roots).unwrap();
+        sync_patched_plugin_enables(
+            &store,
+            &user_cfg,
+            &["plugins.cfgonly.enabled".to_string()],
+        );
+
+        let d1 = src.list_desired_with_overlay(Some(&user_cfg)).unwrap();
+        assert!(d1.iter().find(|e| e.name == "ovprov").unwrap().enabled);
+        assert!(d1.iter().find(|e| e.name == "cfgonly").unwrap().enabled);
+        assert!(d1.iter().find(|e| e.name == "bionly").unwrap().enabled);
+
+        // hot_reload = true re-seeds from bundle then user overlay without snapping back to false.
+        src.hot_reload = true;
+        let d2 = src.list_desired_with_overlay(Some(&user_cfg)).unwrap();
+        assert!(d2.iter().find(|e| e.name == "ovprov").unwrap().enabled);
+        assert!(d2.iter().find(|e| e.name == "cfgonly").unwrap().enabled);
+        assert!(d2.iter().find(|e| e.name == "bionly").unwrap().enabled);
+
+        // Disabling in user overlay drops bionly from hosted builtins and disables ovprov/cfgonly.
+        std::fs::write(&user_cfg, "").unwrap();
+        sync_patched_plugin_enables(
+            &store,
+            &user_cfg,
+            &["plugins.cfgonly.enabled".to_string()],
+        );
+        let d3 = src.list_desired_with_overlay(Some(&user_cfg)).unwrap();
+        assert!(!d3.iter().find(|e| e.name == "ovprov").unwrap().enabled);
+        assert!(!d3.iter().find(|e| e.name == "cfgonly").unwrap().enabled);
+        assert!(d3.iter().all(|e| e.name != "bionly"));
     }
 }

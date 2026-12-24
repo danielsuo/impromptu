@@ -1262,8 +1262,10 @@ at `>= 1120px`, `<imp-drawer side="end">` overlay at `768..1119px`, full-width
 `pane-tasks`'s scroll offset, active tab, expanded sections/workstreams/batches,
 keyboard cursor, or active filters. Switching between tasks updates
 `tasks.detail` in place (`preserveDom`, zero close/reopen flash); closing via
-`Escape`, the drawer close button, backdrop/edge-swipe (overlay/mobile), or
-`Back` clears `task` and restores keyboard focus to the originating row.
+`Escape`, the drawer close button (desktop split, overlay drawer, and
+standalone; hidden in the mobile `< 768px` Workbench stack), backdrop/edge-swipe
+(overlay/mobile), or `Back` clears `task` and restores keyboard focus to the
+originating row.
 
 Ordered top-to-bottom for fast scanning and action:
 
@@ -1696,6 +1698,27 @@ on re-run:
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
+
+**M3 cutover status note:** Canonical CRUD/DAG ownership and `M3.3` shim
+retirement are complete: `plugins/tasks` (`impromptu_tasks`) is the sole owner
+of `task_*` CRUD/review tools (`expose_task_crud = true` by default, `[ui]`
+enabled, and `x-section` manifest contracts declared on `tasks`, `task_dag`,
+`task_organize`, and `task_freshness`) and `TaskDag`, with zero `swarm` or
+`flywheel` dependencies and zero raw `"waiting:"` strings in
+`plugins/tasks/src/`. `review_task_in_store` emits `task.reviewed`, and
+`plugins/swarm` (`src/waiting.rs`) solely reconciles `waiting:*`, `attention:*`,
+`awaits` edges, and `wait.{opened,resolved}` events (with `ui/src/api_inbox.rs`
+clearing the responding human's wait via `set_waiting_on_typed` when `Swarm`
+after-commit hooks are absent). Legacy `plugins/swarm` `goal_sync`,
+`goal_upsert`, duplicate `task_create`/`task_update`/`TaskDag`/`task_dag`/
+`TaskStatus`/`detect_dependency_cycle`/defect-rollup definitions, and
+`goal_pm.rs` (`goal_pm_test.rs`) are deleted; scoped PM shepherding lives in
+`plugins/swarm/src/task_shepherd.rs` (`tests/task_shepherd_test.rs`), preserving
+legacy `goal`/`step_of`/`blocks` read-compatibility and persisted
+`binding = "goal_shepherd"` / `goal.pm_receipt` wire names. The `M3.2`
+audit-noise cutover (removing the `wake_router.rs` `[task] ` / `[goal] ` prefix
+filter) remains tracked separately before flipping this spec's overall status to
+`landed`.
 
 ### 10.2 Key Edge Cases
 

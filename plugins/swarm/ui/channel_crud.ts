@@ -13,7 +13,7 @@ import type {ImpMenu, MenuItem} from '@imp/components/menu.js';
 import {shouldSuppressAutoFocus} from '@imp/components/omnibox_helpers.js';
 import {defineStack, type ImpStack} from '@imp/components/stack.js';
 import {showToast} from '@imp/components/toast.js';
-import type {ImpClient} from '@imp/core/client.js';
+import type {ImpClient} from '@imp/core/host/client.js';
 import {isEditableElement, isElementVisible} from '@imp/core/focus.js';
 import {copyText} from '@imp/core/format.js';
 import {LOADING_DELAY_MS} from '@imp/core/motion.js';

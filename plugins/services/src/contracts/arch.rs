@@ -290,7 +290,13 @@ const METRIC_SPECS: &[MetricSpec] = &[
     },
 ];
 
-const L1_SUBSTRATE_CRATES: &[&str] = &["impromptu_turn", "impromptu_store", "impromptu_workspace"];
+pub const L1_SUBSTRATE_CRATES: &[&str] = &[
+    "impromptu_turn",
+    "impromptu_store",
+    "impromptu_workspace",
+    "impromptu_models",
+    "impromptu_agents",
+];
 const CANONICAL_SHARED_EDGES: &[&str] = &[
     "assigned_to",
     "depends_on",
@@ -513,7 +519,7 @@ pub fn run_arch_check(opts: &ArchCheckOptions) -> Result<HealthReport, String> {
         &mut counts,
         &mut violations,
     );
-    check_g8_ui_manifests(&plugins, &mut counts, &mut violations);
+    check_g8_ui_manifests(&root, &plugins, &mut counts, &mut violations);
     check_g9_dead_surfaces(
         &root,
         &plugins,

@@ -413,7 +413,6 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
         CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
     };
     use impromptu_core::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_models::gemini::GeminiRuntime;
     use impromptu_models::oop_bin::build_models_plugin;
     use impromptu_models::QuotaGuard;
     use impromptu_turn::plugin::EventHandleResult;
@@ -422,7 +421,7 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
     let manifest: PluginManifest =
         toml::from_str(include_str!("../plugin.toml")).expect("plugins/models/plugin.toml");
     let group_names: Vec<&str> = manifest.groups.iter().map(|g| g.name.as_str()).collect();
-    assert_eq!(group_names, vec!["models", "gemini", "quota_guard"]);
+    assert_eq!(group_names, vec!["models", "quota_guard"]);
 
     // Returns `(HelloReply, 429_event_result)` for a given `group_configs` toggle map.
     async fn hello_and_probe(
@@ -483,61 +482,33 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
         (hello, probe)
     }
 
-    // 1. `[plugins.gemini] enabled = false`: disables `gemini/*` & `gemini_discover` while keeping
-    //    `models` (`echo` provider) and `quota_guard` (live 429 cooldown enforcement) active.
-    let (r1, p1) =
-        hello_and_probe(BTreeMap::from([("gemini".into(), GroupConfigEntry::disabled())])).await;
+    // 1. Default: provider-neutral `models` (`echo` provider) + `quota_guard` active, zero bundled `gemini`.
+    let (r1, p1) = hello_and_probe(BTreeMap::new()).await;
     assert_eq!(
         r1.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
         vec!["models"],
-        "gemini model must not register when gemini disabled"
+        "provider-neutral models plugin registers only `models` (gemini lives in peer plugins/gemini)"
     );
     assert!(!r1.tools.iter().any(|t| t.name == "gemini_discover"));
     assert!(!p1.emit.is_empty() && !p1.state_patch.is_empty(), "quota_guard must stay active");
 
     // 2. `[plugins.quota_guard] enabled = false`: disables `quota_guard` interception (zero emit,
-    //    zero cooldown state_patch on 429) while keeping `models` and `gemini` (including
-    //    `gemini/*` + `gemini_discover`) active, and existing `[plugins.gemini]` config loads.
-    let (r2, p2) = hello_and_probe(BTreeMap::from([
-        ("quota_guard".into(), GroupConfigEntry::disabled()),
-        (
-            "gemini".into(),
-            GroupConfigEntry {
-                enabled: true,
-                config: json!({"model": "gemini-2.5-flash", "retry": {"max_retries": 2}, "timeout_secs": 90}),
-            },
-        ),
-    ]))
-    .await;
-    assert_eq!(
-        r2.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-        vec!["models", "gemini"]
-    );
-    assert!(r2.tools.iter().any(|t| t.name == "gemini_discover"));
+    //    zero cooldown state_patch on 429) while keeping `models` active.
+    let (r2, p2) =
+        hello_and_probe(BTreeMap::from([("quota_guard".into(), GroupConfigEntry::disabled())]))
+            .await;
+    assert_eq!(r2.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["models"]);
     assert!(p2.emit.is_empty() && p2.state_patch.is_empty(), "quota_guard must not intercept");
 
     // 3. `[plugins.models] enabled = false`: disables `models` cleanly without panic or dangling
-    //    `models` provider / `advisor` while `gemini` + `quota_guard` stay active.
+    //    `models` provider / `advisor` while `quota_guard` stays active.
     let (r3, p3) =
         hello_and_probe(BTreeMap::from([("models".into(), GroupConfigEntry::disabled())])).await;
-    assert_eq!(r3.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["gemini"]);
-    assert!(r3.tools.iter().any(|t| t.name == "gemini_discover"));
+    assert!(r3.models.is_empty());
     assert!(!r3.tools.iter().any(|t| t.name == "advisor"));
     assert!(!p3.emit.is_empty() && !p3.state_patch.is_empty(), "quota_guard must stay active");
 
-    // 4. Backward-compatible `[plugins.gemini]` config parsing + strict rejection of malformed values
-    //    (zero silent `.unwrap_or_default()` swallowing invalid types or unknown fields).
-    let rt = GeminiRuntime::from_config_path(None);
-    rt.apply_group_config(&json!({
-        "model": "gemini-2.5-pro",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "retry": {"max_retries": 3},
-        "timeout_secs": 90
-    }))
-    .expect("valid [plugins.gemini] config");
-    assert!(rt.apply_group_config(&json!({"retry": {"max_retries": "three"}})).is_err());
-    assert!(rt.apply_group_config(&json!({"timeout_secs": -1})).is_err());
-    assert!(rt.apply_group_config(&json!({"unknown_gemini_knob": true})).is_err());
+    // 4. Strict fail-closed rejection of malformed `QuotaGuard` config values.
     assert!(QuotaGuard::from_config_value(&json!({"default_cooldown_ms": "fast"})).is_err());
     assert!(QuotaGuard::from_config_value(
         &json!({"default_cooldown_ms": 60_000, "max_cooldown_ms": 1_000})
@@ -773,12 +744,9 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
     let models_props =
         manifest.groups[0].config_schema.as_ref().unwrap()["properties"].as_object().unwrap();
     assert!(models_props.contains_key("exec_cmd"));
-    let gem_props =
+    let guard_props =
         manifest.groups[1].config_schema.as_ref().unwrap()["properties"].as_object().unwrap();
-    assert_eq!(gem_props["timeout_secs"]["maximum"], 3600);
-    assert_eq!(gem_props["temperature"]["maximum"], 2.0);
-    assert_eq!(gem_props["thinking_budget"]["minimum"], -1);
-    assert_eq!(gem_props["thinking_budget"]["maximum"], 1_000_000);
+    assert!(guard_props.contains_key("default_cooldown_ms"));
 
     // 2. `[models].cmd` `Exec` runtime MUST NOT be shadowed with `Echo` when `[plugins.models]`
     //    only configures `default`, while `exec_cmd` cleanly overrides it.
@@ -920,18 +888,17 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
     .unwrap();
     assert_eq!(complete("echo").await.reply.text, "FROM_GROUP_EXEC");
 
-    // 5. Gemini-only reload keeps `models.refresh` and `store.event` subscriptions matching
-    //    `plugins/models/plugin.toml`.
-    let mut gem_only = BTreeMap::new();
-    gem_only.insert("models".into(), GroupConfigEntry { enabled: false, config: Value::Null });
-    gem_only.insert("gemini".into(), GroupConfigEntry { enabled: true, config: Value::Null });
-    gem_only.insert("quota_guard".into(), GroupConfigEntry { enabled: false, config: Value::Null });
-    let gem_res: ConfigReloadResult = serde_json::from_value(
+    // 5. All-groups-disabled reload leaves zero active event subscriptions.
+    let mut none_enabled = BTreeMap::new();
+    none_enabled.insert("models".into(), GroupConfigEntry { enabled: false, config: Value::Null });
+    none_enabled
+        .insert("quota_guard".into(), GroupConfigEntry { enabled: false, config: Value::Null });
+    let none_res: ConfigReloadResult = serde_json::from_value(
         peer.call(
             METHOD_CONFIG_RELOAD,
             serde_json::to_value(ConfigReloadParams {
                 config: Value::Null,
-                group_configs: gem_only,
+                group_configs: none_enabled,
             })
             .unwrap(),
             to,
@@ -941,8 +908,7 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
         .unwrap(),
     )
     .unwrap();
-    let patterns: Vec<&str> = gem_res.events.iter().map(|e| e.pattern.as_str()).collect();
-    assert_eq!(patterns, vec!["models.refresh", "store.event"]);
+    assert!(none_res.events.is_empty(), "expected no events when both groups disabled");
 
     drop(peer);
     srv.abort();
@@ -1269,8 +1235,6 @@ async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracki
 
 #[test]
 fn profile_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
-    use impromptu_models::gemini::plugin::{is_gemini_model_spec, usage_to_catalog_delta};
-    use impromptu_models::gemini::{GeminiQuotaHint, GeminiUsage, GeminiUsageEvent};
     use impromptu_models::{apply_catalog_delta, CatalogDelta};
     use impromptu_store::open_store_path;
 
@@ -1356,44 +1320,6 @@ fn profile_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
     touched_late.updated_ms = t0 + 19 * 60_000;
     assert_eq!(touched_late.routing_block_until_ms(t0 + 20 * 60_000, 60_000), None);
 
-    // Case-insensitive `gemini:`/`gemini/` spec detection + non-finite header resilience.
-    assert!(is_gemini_model_spec("GEMINI:gemini-2.5-flash"));
-    assert!(is_gemini_model_spec("Gemini/gemini-2.5-flash"));
-    assert!(!is_gemini_model_spec("gateway:gemini-2.5-flash"));
-    let delta = usage_to_catalog_delta(&GeminiUsageEvent {
-        model_id: "gemini/gemini-2.5-flash".into(),
-        bare_model: "gemini-2.5-flash".into(),
-        surface: "gemini_api".into(),
-        tier: "standard".into(),
-        ts_ms: t0,
-        latency_ms: 12,
-        http_status: 429,
-        is_429: true,
-        usage: GeminiUsage::default(),
-        error: Some("429".into()),
-        quota: Some(GeminiQuotaHint {
-            bucket_key: "gemini:standard:gemini-2.5-flash".into(),
-            bucket_id: "standard:gemini-2.5-flash".into(),
-            surface: "gemini_api".into(),
-            capacity: Some(f64::NAN),
-            capacity_unit: Some("RPM".into()),
-            remaining_fraction: None,
-            remaining_units_est: None,
-            reset_time_ms: None,
-            reset_after_ms: None,
-            ratelimit_headers: Vec::new(),
-        }),
-    });
-    let gem = delta
-        .health_events
-        .first()
-        .and_then(|ev| ev.quota_profile.as_ref())
-        .expect("gemini quota_profile emitted");
-    assert_eq!(gem.pool_kind, QuotaPoolKind::Model);
-    assert_eq!(gem.stale_after_ms, DEFAULT_QUOTA_STALE_AFTER_MS);
-    assert!(gem.errors_429_tracked);
-    assert_eq!(gem.circuit_open_until_ms, Some(t0 + 60_000));
-    assert!(gem.clone().normalized().is_ok());
 }
 
 #[test]

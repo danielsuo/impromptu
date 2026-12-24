@@ -37,15 +37,38 @@ const MAX_ASSET_CAPS: usize = 512;
 const FRAME_ASSET_CAP_TTL: Duration = Duration::from_secs(15 * 60);
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
 
-/// Core modules withheld from sandboxed `<imp-frame>` importmaps (no direct network/SW/host/relay).
-const OMITTED_CORE_IMPORTS: &[&str] = &[
-    "ui/core/client.js",
-    "ui/core/platform.js",
-    "ui/core/sw.js",
-    "ui/core/transports/sse_worker.js",
-    "ui/core/transports/store.js",
-    "ui/core/webmcp/server.js",
-];
+/// Path prefix for host-only `@imp/core` modules structurally withheld from sandboxed frames
+/// (direct network, native bridge, SharedWorker/SSE, Service Worker facade, and server-drive relay).
+pub(crate) const HOST_CORE_PREFIX: &str = "ui/core/host/";
+/// Root Service Worker entrypoint withheld from sandboxed frames alongside `*.sw`/`*.worker`.
+pub(crate) const SW_CORE_ENTRY: &str = "ui/core/sw.js";
+/// Path-encoded filename suffixes (before `.js`/`.mjs`) withheld from sandboxed frames.
+pub(crate) const FRAME_EXCLUDED_CORE_SUFFIXES: &[&str] = &[".host", ".sw", ".worker"];
+
+/// Returns `true` when a `ui/core/`-relative path (with or without `.js`/`.mjs`) belongs to a
+/// host-only or worker execution zone and must stay out of sandboxed frames.
+pub(crate) fn is_frame_excluded_core_rel(rel: &str) -> bool {
+    let stem = rel
+        .strip_suffix(".js")
+        .or_else(|| rel.strip_suffix(".mjs"))
+        .unwrap_or(rel);
+    let host_rel = HOST_CORE_PREFIX.strip_prefix("ui/core/").unwrap_or("host/");
+    let sw_stem = SW_CORE_ENTRY
+        .strip_prefix("ui/core/")
+        .and_then(|s| s.strip_suffix(".js"))
+        .unwrap_or("sw");
+    stem.starts_with(host_rel)
+        || stem == sw_stem
+        || FRAME_EXCLUDED_CORE_SUFFIXES.iter().any(|sfx| stem.ends_with(sfx))
+}
+
+/// Returns `true` when a logical `ui/*` asset path belongs to a host-only or worker `ui/core/`
+/// execution zone and must be withheld from sandboxed frame importmaps, `srcUrl`, and public CORS.
+pub(crate) fn is_frame_excluded_core_asset(logical: &str) -> bool {
+    logical
+        .strip_prefix("ui/core/")
+        .is_some_and(is_frame_excluded_core_rel)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameProtocol {
@@ -510,7 +533,7 @@ fn parse_frame_src_url(
             || logical.starts_with("ui/gallery/")
             || !is_module_ext(logical)
             || !is_clean_rel_path(logical)
-            || OMITTED_CORE_IMPORTS.contains(&logical)
+            || is_frame_excluded_core_asset(logical)
             || !manifest.assets.contains_key(logical)
         {
             return Err("srcUrl is not a permitted immutable UI module".into());
@@ -715,7 +738,7 @@ pub(crate) fn build_frame_importmap_json(origin: &str, manifest: &AssetManifest)
         if !key.starts_with("ui/core/") || !key.ends_with(".js") {
             continue;
         }
-        if OMITTED_CORE_IMPORTS.contains(&key.as_str()) {
+        if is_frame_excluded_core_asset(key.as_str()) {
             continue;
         }
         let rel = &key["ui/core/".len()..];
@@ -1450,6 +1473,7 @@ mod tests {
         });
         assert!(!html.contains("transports/store.js"));
         assert!(!html.contains("transports/sse_worker.js"));
+        assert!(!html.contains("core/host/"));
         assert!(html.contains("transports/frame.js"));
         assert!(html.contains("<\\/script>"));
         assert!(html.contains("<\\!--<script>"));
@@ -1468,15 +1492,83 @@ mod tests {
         assert!(!imap.contains('<'));
         let parsed_imap: serde_json::Value = serde_json::from_str(&imap).unwrap();
         let imports = parsed_imap["imports"].as_object().expect("imports object");
-        assert!(m.assets.contains_key("ui/core/platform.js"), "manifest must pack ui/core/platform.js");
-        assert!(!imports.contains_key("@imp/core/platform"));
-        assert!(!imports.contains_key("@imp/core/platform.js"));
-        for omitted in OMITTED_CORE_IMPORTS {
-            assert!(!imap.contains(omitted), "{omitted} leaked into frame importmap: {imap}");
-            let src_url = format!("/assets/{}/{omitted}", m.asset_manifest_hash);
+        let expected_host_and_sw = [
+            "ui/core/host/client.js",
+            "ui/core/host/platform.js",
+            "ui/core/host/sse_worker.js",
+            "ui/core/host/store.js",
+            "ui/core/host/sw.js",
+            "ui/core/host/webmcp_server.js",
+            "ui/core/sw.js",
+        ];
+        for excluded in expected_host_and_sw {
+            assert!(m.assets.contains_key(excluded), "manifest must pack {excluded}");
+            assert!(is_frame_excluded_core_asset(excluded), "{excluded} must be frame-excluded");
+            assert!(!imap.contains(excluded), "{excluded} leaked into frame importmap: {imap}");
+            let src_url = format!("/assets/{}/{excluded}", m.asset_manifest_hash);
             assert!(
                 parse_frame_src_url(&src_url, "http://127.0.0.1:7700", "", m).is_err(),
-                "frame srcUrl must reject omitted core module {omitted}"
+                "frame srcUrl must reject excluded core module {excluded}"
+            );
+        }
+        for legacy_spec in [
+            "@imp/core/client",
+            "@imp/core/client.js",
+            "@imp/core/platform",
+            "@imp/core/platform.js",
+            "@imp/core/sw",
+            "@imp/core/sw.js",
+            "@imp/core/transports/store",
+            "@imp/core/transports/store.js",
+            "@imp/core/transports/sse_worker",
+            "@imp/core/transports/sse_worker.js",
+            "@imp/core/webmcp/server",
+            "@imp/core/webmcp/server.js",
+            "@imp/core/host/client",
+            "@imp/core/host/platform",
+            "@imp/core/host/store",
+            "@imp/core/host/sse_worker",
+            "@imp/core/host/sw",
+            "@imp/core/host/webmcp_server",
+        ] {
+            assert!(!imports.contains_key(legacy_spec), "{legacy_spec} leaked into frame importmap");
+        }
+        assert!(imports.contains_key("@imp/core/transport"));
+        assert!(imports.contains_key("@imp/core/transports/frame"));
+        assert!(imports.contains_key("@imp/core/reactive"));
+        assert!(!is_frame_excluded_core_asset("ui/core/reactive.js"));
+        assert!(!is_frame_excluded_core_asset("ui/core/transports/frame.js"));
+        assert!(!is_frame_excluded_core_asset("ui/core/webmcp/registry.js"));
+        // Synthetic future host/worker modules are excluded purely by path with zero denylist edits.
+        let mut synth = m.clone();
+        let sample_entry = m.assets["ui/core/reactive.js"].clone();
+        for future_excluded in [
+            "ui/core/host/future_secret.js",
+            "ui/core/host/nested/bridge.mjs",
+            "ui/core/cache.sw.js",
+            "ui/core/sync.worker.js",
+            "ui/core/relay.host.js",
+        ] {
+            synth.assets.insert(future_excluded.to_string(), sample_entry.clone());
+        }
+        synth.assets.insert("ui/core/future_safe.js".to_string(), sample_entry);
+        let synth_imap = build_frame_importmap_json("http://127.0.0.1:7700", &synth);
+        assert!(synth_imap.contains("ui/core/future_safe.js"));
+        for future_excluded in [
+            "ui/core/host/future_secret.js",
+            "ui/core/host/nested/bridge.mjs",
+            "ui/core/cache.sw.js",
+            "ui/core/sync.worker.js",
+            "ui/core/relay.host.js",
+        ] {
+            assert!(
+                !synth_imap.contains(future_excluded),
+                "synthetic {future_excluded} leaked into frame importmap: {synth_imap}"
+            );
+            let src_url = format!("/assets/{}/{future_excluded}", synth.asset_manifest_hash);
+            assert!(
+                parse_frame_src_url(&src_url, "http://127.0.0.1:7700", "", &synth).is_err(),
+                "frame srcUrl must reject synthetic {future_excluded}"
             );
         }
 
@@ -1576,6 +1668,9 @@ mod tests {
             "/user-assets/0123456789abcdef/widgets/..%2fsecret.js",
             "/user-assets/0123456789abcdef/widgets/data.json",
             &format!("/assets/{}/ui/core/transports/store.js", m.asset_manifest_hash),
+            &format!("/assets/{}/ui/core/host/store.js", m.asset_manifest_hash),
+            &format!("/assets/{}/ui/core/host/client.js", m.asset_manifest_hash),
+            &format!("/assets/{}/ui/core/sw.js", m.asset_manifest_hash),
         ] {
             assert!(
                 parse_frame_src_url(bad_url, "http://127.0.0.1:8080", "", m).is_err(),

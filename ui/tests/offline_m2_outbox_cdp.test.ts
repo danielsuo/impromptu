@@ -25,6 +25,7 @@ const MIME: Record<string, string> = {
 
 function resolveAsset(urlPath: string): string | null {
   const clean = urlPath.split('?')[0] ?? '/';
+  if (clean.startsWith('/core/host/')) return resolve(REPO_ROOT, 'ui/core/host/dist', `${clean.slice(11).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/transports/')) return resolve(REPO_ROOT, 'ui/core/transports/dist', `${clean.slice(17).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/webmcp/')) return resolve(REPO_ROOT, 'ui/core/webmcp/dist', `${clean.slice(13).replace(/\.js$/, '')}.js`);
   if (clean.startsWith('/core/')) return resolve(REPO_ROOT, 'ui/core/dist', `${clean.slice(6).replace(/\.js$/, '')}.js`);
@@ -65,7 +66,7 @@ import * as idbMod from '/core/idb.js';
 import * as stateMod from '/core/state.js';
 import * as memMod from '/core/transports/memory.js';
 import * as reactive from '/core/reactive.js';
-import * as clientMod from '/core/client.js';
+import * as clientMod from '/core/host/client.js';
 import * as widgetsMod from '/core/widgets.js';
 import * as wb from '/workbench/index.js';
 import * as swarm from '/swarm/index.js';

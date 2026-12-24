@@ -11,11 +11,13 @@ mod plugin_git;
 pub mod plugin_registry;
 mod plugin_share;
 mod plugin_toml;
+pub mod secret;
 pub mod setup;
 pub mod ui;
 pub mod upgrade;
 
 pub use inspect::{InspectArgs, InspectCommand};
+pub use secret::{DoctorArgs, PluginSetupCliArgs, SecretCommand};
 pub use setup::SetupCommand;
 pub use ui::UiCommand;
 
@@ -172,6 +174,13 @@ pub enum EngineCommand {
         #[command(subcommand)]
         command: SetupCommand,
     },
+    /// Manage plugin and provider secrets (OS keychain or `0600` AEAD vault; TTY or `--stdin` only).
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    /// Check secret-store integrity/permissions and plugin `[setup]` readiness.
+    Doctor(DoctorArgs),
     /// Check, sync, auto-update, or roll back binaries using the `[upgrade]` pipeline.
     Upgrade {
         #[command(subcommand)]
@@ -252,6 +261,16 @@ pub enum PluginCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Report `[setup]` readiness (`ready`, `needs_binary`, `outdated`, `needs_auth`, `needs_secret`, `error`).
+    Status {
+        /// Optional plugin ID or path (checks all discovered plugins when omitted).
+        target: Option<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or complete declarative `[setup]` steps (binaries, auth, secrets) for a plugin.
+    Setup(PluginSetupCliArgs),
     /// Reconcile [plugins.*] git sources in config.toml with the local plugin cache.
     Sync {
         /// Skip confirmation prompts for newly cloned plugins.
@@ -519,6 +538,8 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Serve { .. }
             | EngineCommand::Store { .. }
             | EngineCommand::Setup { .. }
+            | EngineCommand::Secret { .. }
+            | EngineCommand::Doctor(_)
             | EngineCommand::Flywheel { .. }
     ) || fmt != OutputFormat::Text
 }
@@ -606,6 +627,16 @@ pub async fn dispatch_cli_command(
             cli.opts.store.as_deref(),
             cli.opts.output_format,
             ui.is_some_and(crate::UiBackend::has_env_auth_token),
+        )),
+        EngineCommand::Secret { command } => Some(secret::run_secret_command(
+            command,
+            cli.opts.config.as_deref(),
+            cli.opts.output_format,
+        )),
+        EngineCommand::Doctor(args) => Some(secret::run_doctor_command(
+            args,
+            cli.opts.config.as_deref(),
+            cli.opts.output_format,
         )),
         EngineCommand::Upgrade { command } => Some(
             upgrade::run_upgrade_command(

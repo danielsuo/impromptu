@@ -1725,3 +1725,1221 @@ fn eff_prov_01_keys_by_provider_and_bare_model_never_exceeds_100_and_eff_land_ci
     );
     assert!(!land01.detail.contains("task-slow-1"), "detail={}", land01.detail);
 }
+
+fn clocked_mem_store(
+    start_ms: i64,
+) -> (Store, Caller, Arc<std::sync::atomic::AtomicI64>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let clock = Arc::new(AtomicI64::new(start_ms));
+    let reader = Arc::clone(&clock);
+    let backend: Arc<dyn StoreBackend> =
+        Arc::new(MemoryBackend::new().with_clock(Arc::new(move || reader.load(Ordering::SeqCst))));
+    let store = Store::from_backend_unhooked(backend);
+    let caller = Caller::human("alice").unwrap();
+    (store, caller, clock)
+}
+
+fn set_clock(clock: &std::sync::atomic::AtomicI64, ts_ms: i64) {
+    clock.store(ts_ms, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn put_task_node(
+    store: &Store,
+    caller: &Caller,
+    id: &str,
+    tags: &[&str],
+    body: serde_json::Value,
+) {
+    let mut all_tags = vec!["task".to_string()];
+    all_tags.extend(tags.iter().map(|t| (*t).to_string()));
+    store
+        .node_put(
+            caller,
+            NodePutReq {
+                id: Some(id.to_string()),
+                tags: all_tags,
+                body,
+                expected_version: None,
+            },
+        )
+        .unwrap();
+}
+
+fn emit_task_updated(
+    store: &Store,
+    caller: &Caller,
+    tid: &str,
+    prev_status: &str,
+    status: &str,
+) {
+    store
+        .emit_event(
+            caller,
+            "task.updated",
+            tid,
+            Some(json!({
+                "task_id": tid,
+                "prev_status": prev_status,
+                "status": status,
+            })),
+        )
+        .unwrap();
+}
+
+fn emit_dispatched(
+    store: &Store,
+    caller: &Caller,
+    tid: &str,
+    worker_id: &str,
+    attempt: Option<u64>,
+    round: Option<u64>,
+) {
+    let mut payload = json!({
+        "task_id": tid,
+        "worker_id": worker_id,
+        "role": "worker",
+    });
+    if let Some(a) = attempt {
+        payload["attempt"] = json!(a);
+    }
+    if let Some(r) = round {
+        payload["round"] = json!(r);
+    }
+    store
+        .emit_event(caller, "task.dispatched", &format!("node:{tid}"), Some(payload))
+        .unwrap();
+}
+
+fn metric_val(rep: &impromptu_flywheel::HealthReport, id: &str) -> Option<f64> {
+    rep.metrics.iter().find(|m| m.id == id).map(|m| m.value)
+}
+
+#[test]
+fn eff_land_01_queue_reads_created_at_and_subtracts_holds_and_depends_on() {
+    use impromptu_store::{CommitOp, Handle};
+    const MIN: i64 = 60_000;
+    let now = 1_800_000_000_000_i64;
+    let t0 = now - 500 * MIN;
+
+    // Store A: all 5 tasks sit held for hours (blocked, parked, live depends_on,
+    // deleted unsatisfied depends_on, and depends_on deleted post-dispatch) and are
+    // dispatched 1m after becoming ready. They also exercise created_at (int + float),
+    // created_ms (float), created_at_ms, and task.created fallback with invalid values.
+    let (store, caller, clock) = clocked_mem_store(t0);
+    let dep_live = Handle::Node("task-dep-live".into());
+    let dep_drop = Handle::Node("task-dep-drop".into());
+    let dep_clean = Handle::Node("task-dep-clean".into());
+
+    put_task_node(&store, &caller, "task-dep-live", &["status:in_progress"], json!({ "status": "in_progress", "created_at": t0 }));
+    put_task_node(&store, &caller, "task-dep-drop", &["status:in_progress"], json!({ "status": "in_progress", "created_at": t0 }));
+    put_task_node(&store, &caller, "task-dep-clean", &["status:in_progress"], json!({ "status": "in_progress", "created_at": t0 }));
+
+    // 1. created_at-only (int), created blocked for 300m -> todo -> dispatched +1m.
+    put_task_node(&store, &caller, "task-q-blocked", &["status:blocked"], json!({ "status": "blocked", "created_at": t0 }));
+    store
+        .emit_event(&caller, "task.created", "task-q-blocked", Some(json!({ "task_id": "task-q-blocked", "status": "blocked" })))
+        .unwrap();
+
+    // 2. created_at exact integral float (with invalid created_ms = 0), blocked + parked overlapping.
+    put_task_node(&store, &caller, "task-q-parked", &["status:blocked"], json!({ "status": "blocked", "created_ms": 0, "created_at": t0 as f64 }));
+    store
+        .emit_event(&caller, "task.created", "task-q-parked", Some(json!({ "task_id": "task-q-parked", "status": "blocked" })))
+        .unwrap();
+    store
+        .commit(
+            &[],
+            &[CommitOp::AddTags {
+                id: "task-q-parked".into(),
+                tags: vec!["parked".into()],
+                actor: caller.principal.clone(),
+            }],
+        )
+        .unwrap();
+
+    // 3. created_ms exact integral float, gated by live depends_on finishing at t0 + 400m.
+    put_task_node(&store, &caller, "task-q-dep", &["status:todo"], json!({ "status": "todo", "created_ms": t0 as f64 }));
+    store.edge_put_kind(&caller, "task-q-dep", &dep_live, "depends_on").unwrap();
+
+    // 4. created_at_ms (with fractional created_ms and >2^53 created_at ignored),
+    //    gated by unsatisfied depends_on deleted at t0 + 140m.
+    put_task_node(
+        &store,
+        &caller,
+        "task-q-dep-del",
+        &["status:todo"],
+        json!({
+            "status": "todo",
+            "created_ms": (t0 as f64) + 0.5,
+            "created_at": 1.0e17_f64,
+            "created_at_ms": t0,
+        }),
+    );
+    store.edge_put_kind(&caller, "task-q-dep-del", &dep_drop, "depends_on").unwrap();
+
+    // 5. task.created-only fallback (non-numeric/negative body fields),
+    //    gated by depends_on completed at t0 + 250m and deleted AFTER dispatch.
+    put_task_node(
+        &store,
+        &caller,
+        "task-q-dep-postdel",
+        &["status:todo"],
+        json!({ "status": "todo", "created_ms": "bad", "created_at": -5 }),
+    );
+    store
+        .emit_event(&caller, "task.created", "task-q-dep-postdel", Some(json!({ "task_id": "task-q-dep-postdel", "status": "todo" })))
+        .unwrap();
+    store.edge_put_kind(&caller, "task-q-dep-postdel", &dep_clean, "depends_on").unwrap();
+
+    // Unblock task-q-parked status at +100m while still parked until +200m.
+    set_clock(&clock, t0 + 100 * MIN);
+    emit_task_updated(&store, &caller, "task-q-parked", "blocked", "todo");
+
+    // Delete unsatisfied dep on task-q-dep-del at +140m, dispatch at +141m.
+    set_clock(&clock, t0 + 140 * MIN);
+    store.edge_delete_kind(&caller, "task-q-dep-del", &dep_drop, "depends_on").unwrap();
+    set_clock(&clock, t0 + 141 * MIN);
+    emit_dispatched(&store, &caller, "task-q-dep-del", "worker-task-q-dep-del", Some(1), Some(1));
+
+    // Remove parked tag at +200m, dispatch at +201m.
+    set_clock(&clock, t0 + 200 * MIN);
+    store
+        .commit(
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "task-q-parked".into(),
+                tags: vec!["parked".into()],
+                actor: caller.principal.clone(),
+            }],
+        )
+        .unwrap();
+    set_clock(&clock, t0 + 201 * MIN);
+    emit_dispatched(&store, &caller, "task-q-parked", "worker-task-q-parked", Some(1), Some(1));
+
+    // Complete dep-clean at +250m, dispatch at +251m, delete edge at +260m.
+    set_clock(&clock, t0 + 250 * MIN);
+    emit_task_updated(&store, &caller, "task-dep-clean", "in_progress", "done");
+    put_task_node(&store, &caller, "task-dep-clean", &["status:done"], json!({ "status": "done", "created_at": t0, "updated_at_ms": t0 + 250 * MIN }));
+    set_clock(&clock, t0 + 251 * MIN);
+    emit_dispatched(&store, &caller, "task-q-dep-postdel", "worker-task-q-dep-postdel", Some(1), Some(1));
+    set_clock(&clock, t0 + 260 * MIN);
+    store.edge_delete_kind(&caller, "task-q-dep-postdel", &dep_clean, "depends_on").unwrap();
+
+    // Unblock task-q-blocked at +300m, dispatch at +301m.
+    set_clock(&clock, t0 + 300 * MIN);
+    emit_task_updated(&store, &caller, "task-q-blocked", "blocked", "todo");
+    set_clock(&clock, t0 + 301 * MIN);
+    emit_dispatched(&store, &caller, "task-q-blocked", "worker-task-q-blocked", Some(1), Some(1));
+
+    // Promote dep-live at +400m, dispatch task-q-dep at +401m.
+    set_clock(&clock, t0 + 400 * MIN);
+    store
+        .emit_event(&caller, "task.promoted", "task-dep-live", Some(json!({ "task_id": "task-dep-live", "promoted_rev": 10 })))
+        .unwrap();
+    put_task_node(&store, &caller, "task-dep-live", &["status:done"], json!({ "status": "done", "created_at": t0, "promoted_at_ms": t0 + 400 * MIN }));
+    set_clock(&clock, t0 + 401 * MIN);
+    emit_dispatched(&store, &caller, "task-q-dep", "worker-task-q-dep", Some(1), Some(1));
+
+    // Mark all 5 landed at t0 + 450m (so each has 1m queue / 450m total = 0.222% share).
+    let landed = t0 + 450 * MIN;
+    set_clock(&clock, landed);
+    for (tid, body) in [
+        ("task-q-blocked", json!({ "status": "done", "created_at": t0, "promoted_at_ms": landed, "submitted_change": 101 })),
+        ("task-q-parked", json!({ "status": "done", "created_ms": 0, "created_at": t0 as f64, "promoted_at_ms": landed, "submitted_change": 102 })),
+        ("task-q-dep", json!({ "status": "done", "created_ms": t0 as f64, "promoted_at_ms": landed, "submitted_change": 103 })),
+        ("task-q-dep-del", json!({ "status": "done", "created_ms": (t0 as f64) + 0.5, "created_at": 1.0e17_f64, "created_at_ms": t0, "promoted_at_ms": landed, "submitted_change": 104 })),
+        ("task-q-dep-postdel", json!({ "status": "done", "created_ms": "bad", "created_at": -5, "promoted_at_ms": landed, "submitted_change": 105 })),
+    ] {
+        put_task_node(&store, &caller, tid, &["status:done"], body);
+    }
+
+    let rep_a = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 5,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_a.violations.iter().any(|v| v.fingerprint == "eff:land:stage_bottleneck:queue"),
+        "held/dep-gated tasks dispatched 1m after ready must not trigger queue EFF-LAND-01: {:?}",
+        rep_a.violations
+    );
+    assert_eq!(metric_val(&rep_a, "landing_time_p50_mins"), Some(450.0));
+    let qshare = metric_val(&rep_a, "queue_wait_share_pct")
+        .expect("all 5 created_at/float/fallback tasks must count toward queue_wait_share_pct");
+    assert!(
+        (qshare - (100.0 / 450.0)).abs() < 0.01,
+        "expected 1m/450m = 0.222% ready queue share, got {qshare}"
+    );
+
+    // Store B: interval subtraction preserves genuine ready wait before a hold,
+    // and already-done / post-dispatch depends_on edges subtract 0m.
+    let (store_b, caller_b, clock_b) = clocked_mem_store(t0 - 10 * MIN);
+    put_task_node(
+        &store_b,
+        &caller_b,
+        "task-already-done",
+        &["status:done"],
+        json!({ "status": "done", "created_at": t0 - 10 * MIN, "promoted_at_ms": t0 - 5 * MIN }),
+    );
+    put_task_node(
+        &store_b,
+        &caller_b,
+        "task-later-done",
+        &["status:done"],
+        json!({ "status": "done", "created_at": t0 - 10 * MIN, "promoted_at_ms": t0 + 50 * MIN }),
+    );
+    set_clock(&clock_b, t0);
+    // Ready 60m -> blocked 10m -> todo -> dispatched +1m => 61m (not 1m, not 71m).
+    put_task_node(&store_b, &caller_b, "task-partial", &["status:todo"], json!({ "status": "todo", "created_at": t0 }));
+    store_b
+        .emit_event(&caller_b, "task.created", "task-partial", Some(json!({ "task_id": "task-partial", "status": "todo" })))
+        .unwrap();
+    // Ready 60m with already-done dep at t0 and post-dispatch dep added at t0 + 65m => 60m.
+    put_task_node(&store_b, &caller_b, "task-noop-deps", &["status:todo"], json!({ "status": "todo", "created_at": t0 }));
+    store_b
+        .edge_put_kind(&caller_b, "task-noop-deps", &Handle::Node("task-already-done".into()), "depends_on")
+        .unwrap();
+
+    set_clock(&clock_b, t0 + 60 * MIN);
+    store_b
+        .commit(
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: "task-partial".into(),
+                    tags: vec!["status:todo".into()],
+                    actor: caller_b.principal.clone(),
+                },
+                CommitOp::AddTags {
+                    id: "task-partial".into(),
+                    tags: vec!["status:blocked".into()],
+                    actor: caller_b.principal.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    emit_task_updated(&store_b, &caller_b, "task-partial", "todo", "blocked");
+    emit_dispatched(&store_b, &caller_b, "task-noop-deps", "worker-task-noop-deps", Some(1), Some(1));
+
+    set_clock(&clock_b, t0 + 65 * MIN);
+    store_b
+        .edge_put_kind(&caller_b, "task-noop-deps", &Handle::Node("task-later-done".into()), "depends_on")
+        .unwrap();
+
+    set_clock(&clock_b, t0 + 70 * MIN);
+    store_b
+        .commit(
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: "task-partial".into(),
+                    tags: vec!["status:blocked".into()],
+                    actor: caller_b.principal.clone(),
+                },
+                CommitOp::AddTags {
+                    id: "task-partial".into(),
+                    tags: vec!["status:todo".into()],
+                    actor: caller_b.principal.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    emit_task_updated(&store_b, &caller_b, "task-partial", "blocked", "todo");
+    set_clock(&clock_b, t0 + 71 * MIN);
+    emit_dispatched(&store_b, &caller_b, "task-partial", "worker-task-partial", Some(1), Some(1));
+
+    let rep_b = evaluate_runtime_efficiency(
+        &store_b,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 2,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q_viol = rep_b
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:queue")
+        .expect("genuine 60m/61m ready waits must trigger queue EFF-LAND-01");
+    assert!(
+        q_viol.detail.contains("task-partial (61.0m)")
+            && q_viol.detail.contains("task-noop-deps (60.0m)"),
+        "unexpected queue detail: {}",
+        q_viol.detail
+    );
+}
+
+#[test]
+fn eff_land_01_splits_work_and_review_at_in_review_entry_and_handles_legacy_r1() {
+    use impromptu_flywheel::HealthSeverity;
+    use impromptu_store::CommitOp;
+    const MIN: i64 = 60_000;
+    let now = 1_800_000_000_000_i64;
+    let t0 = now - 400 * MIN;
+    let (store, caller, clock) = clocked_mem_store(t0);
+
+    // 3 tasks: 30m work, 120m waiting in_review, then atomic 1/1 review + task.approved.
+    for i in 0..3 {
+        let tid = format!("task-rev-{i}");
+        set_clock(&clock, t0);
+        put_task_node(&store, &caller, &tid, &["status:todo"], json!({ "status": "todo", "created_at": t0 }));
+        emit_dispatched(&store, &caller, &tid, &format!("worker-{tid}"), Some(1), Some(1));
+
+        set_clock(&clock, t0 + 30 * MIN);
+        emit_task_updated(&store, &caller, &tid, "in_progress", "in_review");
+
+        set_clock(&clock, t0 + 150 * MIN);
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(format!("rev-{i}")),
+                    tags: vec!["review".into()],
+                    body: json!({ "task_id": tid, "verdict": "approve", "created_ms": t0 + 150 * MIN }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store
+            .emit_event(&caller, "task.approved", &tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+        put_task_node(&store, &caller, &tid, &["status:approved"], json!({ "status": "approved", "created_at": t0, "updated_at_ms": t0 + 150 * MIN }));
+    }
+
+    // Legacy R1 task (no task.updated on R1): node.tags_added carries status:in_review
+    // in `tags` at +20m, approved at +25m, then peeled and R2 task.updated(in_review) at +300m.
+    set_clock(&clock, t0);
+    put_task_node(&store, &caller, "task-leg-tag", &["status:in_review"], json!({ "status": "in_review", "created_ms": t0 }));
+    emit_dispatched(&store, &caller, "task-leg-tag", "worker-task-leg-tag", Some(1), Some(1));
+    set_clock(&clock, t0 + 20 * MIN);
+    store
+        .commit(
+            &[],
+            &[CommitOp::AddTags {
+                id: "task-leg-tag".into(),
+                tags: vec!["needs-eyes".into()],
+                actor: caller.principal.clone(),
+            }],
+        )
+        .unwrap();
+    set_clock(&clock, t0 + 25 * MIN);
+    store
+        .emit_event(&caller, "task.approved", "task-leg-tag", Some(json!({ "task_id": "task-leg-tag" })))
+        .unwrap();
+    set_clock(&clock, t0 + 300 * MIN);
+    emit_task_updated(&store, &caller, "task-leg-tag", "in_progress", "in_review");
+
+    // Legacy R1 task with ONLY task.approved at +20m (no R1 in_review event or review node),
+    // followed by R2 task.updated(in_review) at +320m: work must be 20m, not 320m.
+    set_clock(&clock, t0);
+    put_task_node(&store, &caller, "task-leg-app", &["status:in_review"], json!({ "status": "in_review", "created_ms": t0 }));
+    emit_dispatched(&store, &caller, "task-leg-app", "worker-task-leg-app", Some(1), Some(1));
+    set_clock(&clock, t0 + 20 * MIN);
+    store
+        .emit_event(&caller, "task.approved", "task-leg-app", Some(json!({ "task_id": "task-leg-app" })))
+        .unwrap();
+    set_clock(&clock, t0 + 320 * MIN);
+    emit_task_updated(&store, &caller, "task-leg-app", "in_progress", "in_review");
+
+    let rep = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 3,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep.violations.iter().any(|v| v.fingerprint == "eff:land:stage_bottleneck:work"),
+        "review wait and R2 in_review must not inflate work stage: {:?}",
+        rep.violations
+    );
+    let rev = rep
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:review")
+        .expect("120m 1/1 review wait must trigger review EFF-LAND-01");
+    assert_eq!(rev.severity, HealthSeverity::Error);
+    assert!(rev.summary.contains("p90=120.0m"), "summary={}", rev.summary);
+    assert!(rev.detail.contains("N=4"), "detail={}", rev.detail);
+}
+
+#[test]
+fn eff_land_01_promote_excludes_peel_rework_and_captures_post_submit_stalls_and_recent_4h() {
+    use impromptu_store::CommitOp;
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 60 * MIN;
+    let now = 1_800_000_000_000_i64;
+
+    // Store A: 3 tasks peeled after 3m approved, 120m worker rework/re-review,
+    // re-approved, submitted +4m, promoted +5m => 12m promote dwell (not 127m).
+    let t0 = now - 4 * HOUR;
+    let (store_a, caller_a, clock_a) = clocked_mem_store(t0);
+    for (idx, tid) in ["task-peel-tags", "task-peel-upd", "task-peel-disp"]
+        .into_iter()
+        .enumerate()
+    {
+        set_clock(&clock_a, t0);
+        put_task_node(&store_a, &caller_a, tid, &["status:approved"], json!({ "status": "approved", "created_at": t0 }));
+        store_a
+            .emit_event(&caller_a, "task.approved", tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+
+        set_clock(&clock_a, t0 + 3 * MIN);
+        match idx {
+            0 => {
+                store_a
+                    .commit(
+                        &[],
+                        &[
+                            CommitOp::RemoveTags {
+                                id: tid.into(),
+                                tags: vec!["status:approved".into()],
+                                actor: caller_a.principal.clone(),
+                            },
+                            CommitOp::AddTags {
+                                id: tid.into(),
+                                tags: vec!["status:in_progress".into()],
+                                actor: caller_a.principal.clone(),
+                            },
+                        ],
+                    )
+                    .unwrap();
+            }
+            1 => emit_task_updated(&store_a, &caller_a, tid, "approved", "in_progress"),
+            _ => emit_dispatched(&store_a, &caller_a, tid, &format!("worker-{tid}-a2"), Some(2), Some(2)),
+        }
+
+        set_clock(&clock_a, t0 + 123 * MIN);
+        emit_task_updated(&store_a, &caller_a, tid, "in_review", "approved");
+        store_a
+            .emit_event(&caller_a, "task.approved", tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+
+        let sub = t0 + 127 * MIN;
+        let prom = t0 + 132 * MIN;
+        set_clock(&clock_a, prom);
+        put_task_node(
+            &store_a,
+            &caller_a,
+            tid,
+            &["status:done"],
+            json!({
+                "status": "done",
+                "created_at": t0,
+                "submitted_at_ms": sub,
+                "promoted_at_ms": prom,
+                "submitted_change": 200 + idx,
+                "updated_at_ms": t0 + 123 * MIN,
+            }),
+        );
+        store_a
+            .emit_event(&caller_a, "task.promoted", tid, Some(json!({ "task_id": tid, "promoted_rev": 200 + idx })))
+            .unwrap();
+    }
+    let rep_a = evaluate_runtime_efficiency(
+        &store_a,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 3,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rep_a.violations.iter().any(|v| v.fingerprint == "eff:land:stage_bottleneck:promote"),
+        "post-peel rework must not be billed to promote: {:?}",
+        rep_a.violations
+    );
+
+    // Store B: 3 older tasks (landed 10h ago) with 5m pre-submit + 180m post-submit
+    // canary stall (including status:blocked while awaiting promote), 3 recent tasks
+    // (landed 1h ago) with 4m pre-submit + 6m post-submit, and 1 still-approved task
+    // with submitted_at_ms but no promoted_at_ms (must be excluded until promoted).
+    let (store_b, caller_b, clock_b) = clocked_mem_store(now - 15 * HOUR);
+    for i in 0..3 {
+        let tid = format!("task-stall-{i}");
+        let app = now - 10 * HOUR - 185 * MIN;
+        let sub = app + 5 * MIN;
+        let prom = sub + 180 * MIN;
+        set_clock(&clock_b, app);
+        put_task_node(&store_b, &caller_b, &tid, &["status:approved"], json!({ "status": "approved", "created_at": app - MIN }));
+        store_b
+            .emit_event(&caller_b, "task.approved", &tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+        set_clock(&clock_b, sub + 10 * MIN);
+        store_b
+            .commit(
+                &[],
+                &[
+                    CommitOp::RemoveTags {
+                        id: tid.clone(),
+                        tags: vec!["status:approved".into()],
+                        actor: caller_b.principal.clone(),
+                    },
+                    CommitOp::AddTags {
+                        id: tid.clone(),
+                        tags: vec!["status:blocked".into()],
+                        actor: caller_b.principal.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        set_clock(&clock_b, prom - MIN);
+        emit_task_updated(&store_b, &caller_b, &tid, "blocked", "approved");
+        set_clock(&clock_b, prom);
+        put_task_node(
+            &store_b,
+            &caller_b,
+            &tid,
+            &["status:done"],
+            json!({
+                "status": "done",
+                "created_at": app - MIN,
+                "submitted_at_ms": sub,
+                "promoted_at_ms": prom,
+                "submitted_change": 300 + i,
+                "updated_at_ms": app,
+            }),
+        );
+    }
+    for i in 0..3 {
+        let tid = format!("task-fast-{i}");
+        let app = now - HOUR - 10 * MIN;
+        let sub = app + 4 * MIN;
+        let prom = sub + 6 * MIN;
+        set_clock(&clock_b, app);
+        store_b
+            .emit_event(&caller_b, "task.approved", &tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+        set_clock(&clock_b, prom);
+        put_task_node(
+            &store_b,
+            &caller_b,
+            &tid,
+            &["status:done"],
+            json!({
+                "status": "done",
+                "created_at": app - MIN,
+                "submitted_at_ms": sub,
+                "promoted_at_ms": prom,
+                "submitted_change": 400 + i,
+                "updated_at_ms": app,
+            }),
+        );
+    }
+    // Still awaiting promotion (status=approved, submitted_at_ms set, no promoted_at_ms).
+    let pending_app = now - HOUR;
+    set_clock(&clock_b, pending_app);
+    put_task_node(
+        &store_b,
+        &caller_b,
+        "task-awaiting-promote",
+        &["status:approved"],
+        json!({
+            "status": "approved",
+            "created_at": pending_app - MIN,
+            "approved_at_ms": pending_app,
+            "submitted_at_ms": pending_app + 2 * MIN,
+            "submitted_change": 499,
+            "updated_at_ms": pending_app,
+        }),
+    );
+
+    let rep_b = evaluate_runtime_efficiency(
+        &store_b,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 3,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let prom_v = rep_b
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:promote")
+        .expect("180m post-submit canary stall must trigger promote EFF-LAND-01");
+    assert!(
+        prom_v.summary.contains("p90=185.0m") && prom_v.summary.contains("N=6"),
+        "summary={}",
+        prom_v.summary
+    );
+    assert!(
+        prom_v.detail.contains("pre_submit_p90=5.0m post_submit_p90=180.0m")
+            && prom_v.detail.contains("recent_4h_p90=10.0m (N=3)"),
+        "detail={}",
+        prom_v.detail
+    );
+
+    // Sub-12h window omits recent_4h_p90.
+    let rep_short = evaluate_runtime_efficiency(
+        &store_b,
+        &EfficiencyAuditOptions {
+            window_hours: 6,
+            min_task_samples: 3,
+            now_ms: Some(now - 9 * HOUR),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let short_v = rep_short
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:promote")
+        .expect("6h window ending at now-9h captures stalled tasks");
+    assert!(!short_v.detail.contains("recent_4h_p90"), "detail={}", short_v.detail);
+}
+
+#[test]
+fn eff_land_01_lookback_prevents_retry_truncation_and_gates_by_stage_completion_and_now_ms() {
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 60 * MIN;
+    const DAY: i64 = 24 * HOUR;
+    let now = 1_800_000_000_000_i64;
+    let (store, caller, clock) = clocked_mem_store(now - 10 * DAY);
+
+    // 1. Pre-lookback tasks (created 10d ago, before 7d lookback): prior approve review
+    //    at -9d, retry dispatches at -2h (one explicit attempt=2, one legacy -a2 worker_id).
+    for tid in ["task-ancient-1", "task-ancient-2"] {
+        set_clock(&clock, now - 10 * DAY);
+        put_task_node(&store, &caller, tid, &["status:todo"], json!({ "status": "todo", "created_ms": now - 10 * DAY }));
+        emit_dispatched(&store, &caller, tid, &format!("worker-{tid}"), Some(1), Some(1));
+        set_clock(&clock, now - 9 * DAY);
+        store
+            .node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(format!("rev-{tid}")),
+                    tags: vec!["review".into()],
+                    body: json!({ "task_id": tid, "verdict": "approve", "created_ms": now - 9 * DAY }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+
+    // 2. Old task (created 40h ago, 120m queue, promoted 36h ago) touched by migration at -10m.
+    set_clock(&clock, now - 40 * HOUR);
+    put_task_node(&store, &caller, "task-migrated", &["status:todo"], json!({ "status": "todo", "created_ms": now - 40 * HOUR }));
+    set_clock(&clock, now - 38 * HOUR);
+    emit_dispatched(&store, &caller, "task-migrated", "worker-task-migrated", Some(1), Some(1));
+    set_clock(&clock, now - 37 * HOUR);
+    store
+        .emit_event(&caller, "task.approved", "task-migrated", Some(json!({ "task_id": "task-migrated" })))
+        .unwrap();
+
+    // 3. Lookback-only failure/compaction events at -35h must NOT leak into 24h findings.
+    set_clock(&clock, now - 35 * HOUR);
+    for i in 0..4 {
+        store
+            .emit_event(
+                &caller,
+                "task_dispatch.failed",
+                "role:lead",
+                Some(json!({ "task_id": format!("task-old-{i}"), "reason": "env: 'node': No such file or directory" })),
+            )
+            .unwrap();
+    }
+    store
+        .emit_event(&caller, "compaction.limit_reached", "agent:worker-old", Some(json!({ "agent_id": "worker-old" })))
+        .unwrap();
+
+    // 4. Cross-boundary task (created 30h ago, inside 7d lookback, outside 24h window):
+    //    R1 dispatched +1m, in_review at -29h, approved at -29h+2m, peeled at -29h+4m,
+    //    retry-dispatched at -2h, re-approved at -1h, submitted -55m, promoted -50m (12m promote).
+    set_clock(&clock, now - 30 * HOUR);
+    put_task_node(&store, &caller, "task-cross", &["status:todo"], json!({ "status": "todo", "created_ms": now - 30 * HOUR }));
+    set_clock(&clock, now - 30 * HOUR + MIN);
+    emit_dispatched(&store, &caller, "task-cross", "worker-task-cross", Some(1), Some(1));
+    set_clock(&clock, now - 29 * HOUR);
+    emit_task_updated(&store, &caller, "task-cross", "in_progress", "in_review");
+    set_clock(&clock, now - 29 * HOUR + 2 * MIN);
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("rev-cross".into()),
+                tags: vec!["review".into()],
+                body: json!({ "task_id": "task-cross", "verdict": "approve", "created_ms": now - 29 * HOUR + 2 * MIN }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .emit_event(&caller, "task.approved", "task-cross", Some(json!({ "task_id": "task-cross" })))
+        .unwrap();
+    set_clock(&clock, now - 29 * HOUR + 4 * MIN);
+    emit_task_updated(&store, &caller, "task-cross", "approved", "in_progress");
+
+    // 5. In-window retry events for ancient + cross tasks, plus in-lookback first dispatch
+    //    with attempt=2, round=1 (e.g. after a failed pre-dispatch spawn) that MUST be kept.
+    set_clock(&clock, now - 2 * HOUR);
+    emit_dispatched(&store, &caller, "task-ancient-1", "worker-task-ancient-1-a2", Some(2), Some(2));
+    emit_dispatched(&store, &caller, "task-ancient-2", "worker-task-ancient-2-a2", None, None);
+    emit_dispatched(&store, &caller, "task-cross", "worker-task-cross-a2", Some(2), Some(2));
+    put_task_node(&store, &caller, "task-a2-first", &["status:todo"], json!({ "status": "todo", "created_at": now - 2 * HOUR }));
+
+    set_clock(&clock, now - 2 * HOUR + 60 * MIN);
+    emit_dispatched(&store, &caller, "task-a2-first", "worker-task-a2-first-a2", Some(2), Some(1));
+    for tid in ["task-ancient-1", "task-ancient-2", "task-cross"] {
+        store
+            .emit_event(&caller, "task.approved", tid, Some(json!({ "task_id": tid })))
+            .unwrap();
+    }
+
+    set_clock(&clock, now - 50 * MIN);
+    for (idx, (tid, created)) in [
+        ("task-ancient-1", now - 10 * DAY),
+        ("task-ancient-2", now - 10 * DAY),
+        ("task-cross", now - 30 * HOUR),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put_task_node(
+            &store,
+            &caller,
+            tid,
+            &["status:done"],
+            json!({
+                "status": "done",
+                "created_ms": created,
+                "submitted_at_ms": now - 55 * MIN,
+                "promoted_at_ms": now - 50 * MIN,
+                "submitted_change": 500 + idx,
+                "updated_at_ms": now - HOUR,
+            }),
+        );
+    }
+
+    // Bump task-migrated's updated_at_ms into the 24h window without changing its old lifecycle.
+    set_clock(&clock, now - 10 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-migrated",
+        &["status:done"],
+        json!({
+            "status": "done",
+            "created_ms": now - 40 * HOUR,
+            "submitted_at_ms": now - 36 * HOUR,
+            "promoted_at_ms": now - 36 * HOUR,
+            "submitted_change": 599,
+            "updated_at_ms": now - 10 * MIN,
+        }),
+    );
+
+    let rep = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 1,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fps: Vec<&str> = rep.violations.iter().map(|v| v.fingerprint.as_str()).collect();
+    assert!(!fps.contains(&"eff:land:stage_bottleneck:review"), "violations={:?}", rep.violations);
+    assert!(!fps.contains(&"eff:land:stage_bottleneck:promote"), "violations={:?}", rep.violations);
+    assert!(!fps.contains(&"eff:land:stage_bottleneck:work"), "violations={:?}", rep.violations);
+    assert!(!fps.iter().any(|f| f.starts_with("eff:land:repeated_shift_left:")), "fps={fps:?}");
+    assert!(!fps.contains(&"eff:kv:compaction_thrash"), "fps={fps:?}");
+    let q_v = rep
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:queue")
+        .expect("in-lookback attempt=2 first dispatch (60m) must be kept");
+    assert!(
+        q_v.detail.contains("N=1") && q_v.detail.contains("task-a2-first (60.0m)"),
+        "only task-a2-first should appear in 24h queue samples: {}",
+        q_v.detail
+    );
+
+    // 6. Stale body.updated_at_ms (approved 25h ago, promoted 10m ago) MUST be included,
+    //    while --now-ms replay ignores future promoted_at_ms and future submitted_at_ms.
+    let (store_r, caller_r, clock_r) = clocked_mem_store(now - 25 * HOUR);
+    let tel_r = store_r.open_sibling("telemetry.db").unwrap().unwrap();
+    put_task_node(
+        &store_r,
+        &caller_r,
+        "task-stale-upd",
+        &["status:done"],
+        json!({
+            "status": "done",
+            "created_at": now - 25 * HOUR - 5 * MIN,
+            "approved_at_ms": now - 25 * HOUR,
+            "submitted_at_ms": now - 20 * MIN,
+            "promoted_at_ms": now - 10 * MIN,
+            "submitted_change": 701,
+            "updated_at_ms": now - 25 * HOUR,
+        }),
+    );
+    // Submitted before `now`, promoted AFTER `now` -> not yet landed at `now`.
+    set_clock(&clock_r, now - 10 * MIN);
+    put_task_node(
+        &store_r,
+        &caller_r,
+        "task-future-prom",
+        &["status:done"],
+        json!({
+            "status": "done",
+            "created_at": now - 30 * MIN,
+            "approved_at_ms": now - 20 * MIN,
+            "submitted_at_ms": now - 10 * MIN,
+            "promoted_at_ms": now + 60 * MIN,
+            "submitted_change": 702,
+            "updated_at_ms": now - 20 * MIN,
+        }),
+    );
+    // Submitted AFTER `now` -> must not count in landed_ids / uncached_tokens_per_landed_cl.
+    put_task_node(
+        &store_r,
+        &caller_r,
+        "task-future-sub",
+        &["status:done"],
+        json!({
+            "status": "done",
+            "created_at": now - 30 * MIN,
+            "approved_at_ms": now - 20 * MIN,
+            "submitted_at_ms": now + 30 * MIN,
+            "submitted_change": 703,
+            "updated_at_ms": now - 20 * MIN,
+        }),
+    );
+    insert_usage(
+        &tel_r,
+        &caller_r,
+        "u-future-sub",
+        now - 25 * MIN,
+        "worker-task-future-sub",
+        ("slot-a", "b-a"),
+        (Some(5_000), Some(0), None),
+    );
+    let rep_r = evaluate_runtime_efficiency(
+        &store_r,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_samples: 1,
+            min_task_samples: 1,
+            now_ms: Some(now),
+        },
+    )
+    .unwrap();
+    let prom_r = rep_r
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:promote")
+        .expect("task with stale updated_at_ms promoted in-window must be included");
+    assert!(
+        prom_r.detail.contains("N=1") && prom_r.detail.contains("task-stale-upd (1490.0m)"),
+        "future-promoted/submitted tasks must be excluded on replay: {}",
+        prom_r.detail
+    );
+    assert_eq!(metric_val(&rep_r, "uncached_tokens_per_landed_cl"), None);
+}
+
+#[test]
+fn eff_land_01_tracks_node_put_holds_and_task_lifecycle_events() {
+    use impromptu_store::Handle;
+    const MIN: i64 = 60_000;
+    const DAY: i64 = 24 * 60 * MIN;
+    let now = 1_800_000_000_000_i64;
+    let t0 = now - 500 * MIN;
+    let (store, caller, clock) = clocked_mem_store(now - 10 * DAY);
+
+    // 1. Pre-lookback task created blocked 10d ago (outside 7d lookback), later unblocked
+    //    in one commit via node.put(status:todo) followed by task.unblocked at the same ts.
+    put_task_node(
+        &store,
+        &caller,
+        "task-prelb-unblock",
+        &["status:blocked", "parked"],
+        json!({ "status": "blocked", "created_ms": now - 10 * DAY }),
+    );
+
+    set_clock(&clock, t0);
+    // 2. Legacy node.put-only blocked+parked task (no task.created/task.updated/tags delta),
+    //    unblocked via node.put(status:todo) + task.unblocked at +300m, dispatched +1m.
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-unblock",
+        &["status:blocked"],
+        json!({ "status": "blocked", "created_ms": t0 }),
+    );
+    // 3. Legacy node.put-only blocked+parked task unblocked strictly via node.put (no
+    //    task.unblocked): status flips to todo at +100m while parked until +200m, dispatch +1m.
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-parked",
+        &["status:blocked", "parked"],
+        json!({ "status": "blocked", "created_ms": t0 }),
+    );
+    // 4. Prerequisite closed via task.done (not task.updated) at +250m and later bumped by
+    //    migration at +400m; dependent dispatched at +251m => 1m queue wait (not 251m).
+    put_task_node(
+        &store,
+        &caller,
+        "task-dep-done-ev",
+        &["status:in_progress"],
+        json!({ "status": "in_progress", "created_at": t0 }),
+    );
+    put_task_node(
+        &store,
+        &caller,
+        "task-q-done-ev",
+        &["status:todo"],
+        json!({ "status": "todo", "created_at": t0 }),
+    );
+    store
+        .edge_put_kind(
+            &caller,
+            "task-q-done-ev",
+            &Handle::Node("task-dep-done-ev".into()),
+            "depends_on",
+        )
+        .unwrap();
+    // 5. Ready 60m, then task.needs_decision (no status field in payload) for 200m, then
+    //    task.decided(status=todo), dispatched +1m => 61m queue wait.
+    put_task_node(
+        &store,
+        &caller,
+        "task-q-decide",
+        &["status:todo"],
+        json!({ "status": "todo", "created_at": t0 }),
+    );
+    // 6. Legacy node.put-only in_review (30m work, 100m review) and approved -> blocked
+    //    (200m) -> approved (5m) before submit (3m + 5m + 5m = 13m promote, not 213m).
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:in_progress"],
+        json!({ "status": "in_progress", "created_ms": t0 }),
+    );
+    emit_dispatched(&store, &caller, "task-np-stages", "worker-task-np-stages", Some(1), Some(1));
+
+    set_clock(&clock, t0 + 10 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-unblock",
+        &["status:blocked", "parked"],
+        json!({ "status": "blocked", "created_ms": t0 }),
+    );
+
+    set_clock(&clock, t0 + 30 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:in_review"],
+        json!({ "status": "in_review", "created_ms": t0 }),
+    );
+
+    set_clock(&clock, t0 + 60 * MIN);
+    store
+        .emit_event(
+            &caller,
+            "task.needs_decision",
+            "task-q-decide",
+            Some(json!({ "task_id": "task-q-decide", "decision_id": "d1", "question": "ok?" })),
+        )
+        .unwrap();
+
+    set_clock(&clock, t0 + 100 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-parked",
+        &["status:todo", "parked"],
+        json!({ "status": "todo", "created_ms": t0 }),
+    );
+
+    set_clock(&clock, t0 + 130 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:approved"],
+        json!({ "status": "approved", "created_ms": t0 }),
+    );
+    store
+        .emit_event(
+            &caller,
+            "task.approved",
+            "task-np-stages",
+            Some(json!({ "task_id": "task-np-stages" })),
+        )
+        .unwrap();
+
+    set_clock(&clock, t0 + 133 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:blocked"],
+        json!({ "status": "blocked", "created_ms": t0 }),
+    );
+
+    set_clock(&clock, t0 + 200 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-parked",
+        &["status:todo"],
+        json!({ "status": "todo", "created_ms": t0 }),
+    );
+    set_clock(&clock, t0 + 201 * MIN);
+    emit_dispatched(&store, &caller, "task-np-parked", "worker-task-np-parked", Some(1), Some(1));
+
+    set_clock(&clock, t0 + 250 * MIN);
+    store
+        .emit_event(
+            &caller,
+            "task.done",
+            "task-dep-done-ev",
+            Some(json!({
+                "task_id": "task-dep-done-ev",
+                "prev_status": "in_progress",
+                "status": "done",
+                "resolution": "already_shipped",
+            })),
+        )
+        .unwrap();
+    set_clock(&clock, t0 + 251 * MIN);
+    emit_dispatched(&store, &caller, "task-q-done-ev", "worker-task-q-done-ev", Some(1), Some(1));
+
+    set_clock(&clock, t0 + 260 * MIN);
+    store
+        .emit_event(
+            &caller,
+            "task.decided",
+            "task-q-decide",
+            Some(json!({ "task_id": "task-q-decide", "decision_id": "d1", "status": "todo" })),
+        )
+        .unwrap();
+    set_clock(&clock, t0 + 261 * MIN);
+    emit_dispatched(&store, &caller, "task-q-decide", "worker-task-q-decide", Some(1), Some(1));
+
+    set_clock(&clock, t0 + 300 * MIN);
+    for (tid, created) in [
+        ("task-np-unblock", t0),
+        ("task-prelb-unblock", now - 10 * DAY),
+    ] {
+        put_task_node(
+            &store,
+            &caller,
+            tid,
+            &["status:todo"],
+            json!({ "status": "todo", "created_ms": created }),
+        );
+        store
+            .emit_event(
+                &caller,
+                "task.unblocked",
+                tid,
+                Some(json!({ "task_id": tid, "node_id": tid, "status": "todo" })),
+            )
+            .unwrap();
+    }
+    set_clock(&clock, t0 + 301 * MIN);
+    emit_dispatched(&store, &caller, "task-np-unblock", "worker-task-np-unblock", Some(1), Some(1));
+    emit_dispatched(
+        &store,
+        &caller,
+        "task-prelb-unblock",
+        "worker-task-prelb-unblock",
+        Some(1),
+        Some(1),
+    );
+
+    set_clock(&clock, t0 + 333 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:approved"],
+        json!({ "status": "approved", "created_ms": t0 }),
+    );
+    let sub = t0 + 338 * MIN;
+    let prom = t0 + 343 * MIN;
+    set_clock(&clock, prom);
+    put_task_node(
+        &store,
+        &caller,
+        "task-np-stages",
+        &["status:done"],
+        json!({
+            "status": "done",
+            "created_ms": t0,
+            "submitted_at_ms": sub,
+            "promoted_at_ms": prom,
+            "submitted_change": 801,
+        }),
+    );
+
+    // Migration touch bumps task-dep-done-ev's updated_at_ms past task-q-done-ev's dispatch.
+    set_clock(&clock, t0 + 400 * MIN);
+    put_task_node(
+        &store,
+        &caller,
+        "task-dep-done-ev",
+        &["status:done"],
+        json!({ "status": "done", "created_at": t0, "updated_at_ms": t0 + 400 * MIN }),
+    );
+
+    let rep = evaluate_runtime_efficiency(
+        &store,
+        &EfficiencyAuditOptions {
+            window_hours: 24,
+            min_task_samples: 1,
+            now_ms: Some(now),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q_v = rep
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:queue")
+        .expect("task-q-decide (61m) must be the sole slow queue sample");
+    assert!(
+        q_v.detail.contains("N=6")
+            && q_v.detail.contains("p90=61.0m")
+            && q_v.detail.contains(
+                "slowest=[task-q-decide (61.0m), task-np-parked (1.0m), task-np-unblock (1.0m)]"
+            ),
+        "unexpected queue detail: {}",
+        q_v.detail
+    );
+    assert!(
+        !rep.violations.iter().any(|v| v.fingerprint == "eff:land:stage_bottleneck:work"),
+        "node.put in_review must keep work at 30m: {:?}",
+        rep.violations
+    );
+    assert!(
+        !rep.violations.iter().any(|v| v.fingerprint == "eff:land:stage_bottleneck:promote"),
+        "node.put approved->blocked->approved must keep promote at 13m: {:?}",
+        rep.violations
+    );
+    let rev_v = rep
+        .violations
+        .iter()
+        .find(|v| v.fingerprint == "eff:land:stage_bottleneck:review")
+        .expect("node.put in_review must attribute 100m to review");
+    assert!(rev_v.detail.contains("task-np-stages (100.0m)"), "detail={}", rev_v.detail);
+}

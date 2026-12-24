@@ -1,23 +1,59 @@
 //! Domain-owned content-addressed blob persistence (`<state_dir>/blobs/<sha256>`),
 //! pointer `Node`s (`id = "blob:<sha256>"`, `tags = ["blob_ref"]`), strict path/MIME/size checks,
+//! bounded raster image thumbnail generation with a store-scoped in-memory LRU cache,
 //! and idempotent migration from legacy `ui_blobs` / `ui_blobs_b64` inline SQLite tables.
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use image::codecs::gif::GifDecoder;
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::codecs::png::PngDecoder;
+use image::codecs::webp::{WebPDecoder, WebPEncoder};
+use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageError, ImageFormat, Limits};
+use impromptu_core::lock_or_recover;
 use impromptu_store::{
     store_table, validate_store_relative_path, Caller, CommitError, CommitOp, Filter, Node,
-    NodeQuery, OrderBy, Precondition, Store, TableQuery,
+    NodeQuery, OrderBy, Precondition, Store, StoreRead, StoreReadResult, TableQuery,
+    MAX_STORE_FILE_ACTION_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{watch, Semaphore};
 
 pub const BLOB_DIR_PREFIX: &str = "blobs";
 pub const BLOB_REF_TAG: &str = "blob_ref";
 pub const BLOB_NODE_PREFIX: &str = "blob:";
 pub const DEFAULT_MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BLOB_LIST_LIMIT: usize = 100;
+
+/// Maximum allowed width or height (in pixels) for raster thumbnail decoding.
+pub const MAX_THUMB_SOURCE_DIM: u32 = 8192;
+/// Maximum allowed total pixel count (`width * height`) for raster thumbnail decoding.
+pub const MAX_THUMB_SOURCE_PIXELS: u64 = 32_000_000;
+/// Maximum decoded pixel-buffer allocation budget (128 MiB; fits 32 MP RGBA8, rejects 32 MP RGBA16).
+pub const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// Separate cap for PNG line-buffer/ancillary chunks (`iCCP`/`zTXt`/`iTXt`) and WebP `EXIF` chunks.
+const MAX_RASTER_AUX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
+/// Default in-memory thumbnail cache byte budget (32 MiB).
+pub const DEFAULT_THUMB_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default in-memory thumbnail cache entry limit.
+pub const DEFAULT_THUMB_CACHE_MAX_ENTRIES: usize = 512;
+/// Default cap on concurrent blocking thumbnail decode/resize jobs.
+pub const DEFAULT_THUMB_MAX_CONCURRENCY: usize = 4;
+/// Default cap on distinct active/queued single-flight thumbnail jobs.
+pub const DEFAULT_THUMB_MAX_IN_FLIGHT: usize = 64;
+/// Canonical default thumbnail tier used by `?thumb=1` and `thumb_url` metadata.
+pub const DEFAULT_THUMB_TIER: ThumbnailTier = ThumbnailTier::W640;
+const THUMB_JPEG_QUALITY: u8 = 80;
+const THUMB_ENTRY_OVERHEAD_BYTES: usize = 256;
 
 store_table! {
     /// Legacy inline binary attachment table (`ui_blobs`), retained read-only for migration and
@@ -63,6 +99,10 @@ pub struct StoredBlobMeta {
     pub filename: String,
     pub size_bytes: i64,
     pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +232,16 @@ fn pointer_meta_from_node(node: &Node, expected_id: &str) -> Result<StoredBlobMe
         .get("created_ms")
         .and_then(Value::as_i64)
         .unwrap_or(node.updated_at);
+    let (width, height) = if is_safe_inline_image(&mime_type) {
+        let w = b.get("width").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        let h = b.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        match (w, h) {
+            (Some(w), Some(h)) if validate_raster_dimensions(w, h).is_ok() => (Some(w), Some(h)),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     Ok(StoredBlobMeta {
         id: expected_id.to_string(),
         path,
@@ -199,18 +249,25 @@ fn pointer_meta_from_node(node: &Node, expected_id: &str) -> Result<StoredBlobMe
         filename,
         size_bytes,
         created_ms,
+        width,
+        height,
     })
 }
 
 fn pointer_body(meta: &StoredBlobMeta) -> Value {
-    json!({
+    let mut body = json!({
         "id": meta.id,
         "path": meta.path,
         "mime_type": meta.mime_type,
         "filename": meta.filename,
         "size_bytes": meta.size_bytes,
         "created_ms": meta.created_ms,
-    })
+    });
+    if let (Some(w), Some(h)) = (meta.width, meta.height) {
+        body["width"] = json!(w);
+        body["height"] = json!(h);
+    }
+    body
 }
 
 fn upsert_blob_pointer_node(
@@ -275,14 +332,24 @@ pub fn put_blob_in_store(
     let filename = sanitize_filename(raw_filename);
 
     if let Some(existing) = store.node_get(&node_id)?.filter(|n| !n.deleted) {
-        let meta = pointer_meta_from_node(&existing, &id)?;
+        let mut meta = pointer_meta_from_node(&existing, &id)?;
         if !store.file_exists(&rel_path)? {
             let _ = store.file_write(&rel_path, data, false)?;
+        }
+        if meta.width.is_none() || meta.height.is_none() {
+            if let Some((w, h)) = probe_raster_dimensions(&meta.mime_type, data) {
+                meta.width = Some(w);
+                meta.height = Some(h);
+            }
         }
         return Ok((meta, false));
     }
 
     let _ = store.file_write(&rel_path, data, false)?;
+    let (width, height) = match probe_raster_dimensions(&mime_type, data) {
+        Some((w, h)) => (Some(w), Some(h)),
+        None => (None, None),
+    };
     let meta = StoredBlobMeta {
         id,
         path: rel_path,
@@ -290,6 +357,8 @@ pub fn put_blob_in_store(
         filename,
         size_bytes,
         created_ms: store.now_ms(),
+        width,
+        height,
     };
     upsert_blob_pointer_node(store, caller, &meta)
 }
@@ -327,6 +396,8 @@ pub fn get_blob_from_store(store: &Store, raw_id: &str) -> Result<Option<StoredB
                 filename: sanitize_filename(Some(&rec.filename)),
                 size_bytes: rec.size_bytes,
                 created_ms: rec.created_ms,
+                width: None,
+                height: None,
             },
             data,
         }));
@@ -345,12 +416,65 @@ pub fn get_blob_from_store(store: &Store, raw_id: &str) -> Result<Option<StoredB
                 filename: sanitize_filename(Some(&rec.filename)),
                 size_bytes: rec.size_bytes,
                 created_ms: rec.created_ms,
+                width: None,
+                height: None,
             },
             data: rec.data,
         }));
     }
 
     Ok(None)
+}
+
+fn get_legacy_blob_meta(store: &Store, id: &str) -> Result<Option<StoredBlobMeta>, String> {
+    if let Some(rec) = store.try_table_get::<LegacyUiBlobB64>(id)? {
+        return Ok(Some(StoredBlobMeta {
+            id: rec.id,
+            path: blob_rel_path(id),
+            mime_type: normalize_mime(Some(&rec.mime_type)),
+            filename: sanitize_filename(Some(&rec.filename)),
+            size_bytes: rec.size_bytes,
+            created_ms: rec.created_ms,
+            width: None,
+            height: None,
+        }));
+    }
+    if let Some(rec) = store.try_table_get::<LegacyUiBlob>(id)? {
+        return Ok(Some(StoredBlobMeta {
+            id: rec.id,
+            path: blob_rel_path(id),
+            mime_type: normalize_mime(Some(&rec.mime_type)),
+            filename: sanitize_filename(Some(&rec.filename)),
+            size_bytes: rec.size_bytes,
+            created_ms: rec.created_ms,
+            width: None,
+            height: None,
+        }));
+    }
+    Ok(None)
+}
+
+/// Validates an already-fetched canonical `blob:<sha256>` pointer node and verifies its backing
+/// file without issuing a redundant `node_get` or loading blob payload bytes into memory.
+pub fn get_blob_meta_from_node(
+    store: &Store,
+    node: &Node,
+) -> Result<Option<StoredBlobMeta>, String> {
+    let raw_id = node
+        .id
+        .strip_prefix(BLOB_NODE_PREFIX)
+        .ok_or_else(|| format!("non-canonical blob_ref node id '{}'", node.id))?;
+    let id = validate_blob_id(raw_id)?;
+    if raw_id != id {
+        return Err(format!("non-canonical blob_ref node id '{}'", node.id));
+    }
+    if !node.deleted {
+        let meta = pointer_meta_from_node(node, &id)?;
+        if store.file_exists(&meta.path)? {
+            return Ok(Some(meta));
+        }
+    }
+    get_legacy_blob_meta(store, &id)
 }
 
 /// Checks metadata and file backing without loading blob payload bytes into memory.
@@ -360,33 +484,31 @@ pub fn get_blob_meta_from_store(
 ) -> Result<Option<StoredBlobMeta>, String> {
     let id = validate_blob_id(raw_id)?;
     let node_id = blob_node_id(&id);
-    if let Some(node) = store.node_get(&node_id)?.filter(|n| !n.deleted) {
-        let meta = pointer_meta_from_node(&node, &id)?;
+    if let Some(node) = store.node_get(&node_id)? {
+        return get_blob_meta_from_node(store, &node);
+    }
+    get_legacy_blob_meta(store, &id)
+}
+
+/// Fetches the store's thumbnail isolation scope and `blob_ref` pointer node in a single
+/// `StoreRead::Snapshot` round-trip, then verifies backing-file existence.
+fn get_blob_meta_and_scope(
+    store: &Store,
+    id: &str,
+) -> Result<(String, Option<StoredBlobMeta>), String> {
+    let snap = store.read_snapshot(vec![StoreRead::Node { id: blob_node_id(id) }])?;
+    let scope = scope_from_uid_or_store(store, &snap.store_uid);
+    let node = match snap.results.into_iter().next() {
+        Some(StoreReadResult::Node(node)) => node,
+        other => return Err(format!("unexpected snapshot result for blob '{id}': {other:?}")),
+    };
+    if let Some(node) = node.filter(|n| !n.deleted) {
+        let meta = pointer_meta_from_node(&node, id)?;
         if store.file_exists(&meta.path)? {
-            return Ok(Some(meta));
+            return Ok((scope, Some(meta)));
         }
     }
-    if let Some(rec) = store.try_table_get::<LegacyUiBlobB64>(id.as_str())? {
-        return Ok(Some(StoredBlobMeta {
-            id: rec.id,
-            path: blob_rel_path(&id),
-            mime_type: normalize_mime(Some(&rec.mime_type)),
-            filename: sanitize_filename(Some(&rec.filename)),
-            size_bytes: rec.size_bytes,
-            created_ms: rec.created_ms,
-        }));
-    }
-    if let Some(rec) = store.try_table_get::<LegacyUiBlob>(id.as_str())? {
-        return Ok(Some(StoredBlobMeta {
-            id: rec.id,
-            path: blob_rel_path(&id),
-            mime_type: normalize_mime(Some(&rec.mime_type)),
-            filename: sanitize_filename(Some(&rec.filename)),
-            size_bytes: rec.size_bytes,
-            created_ms: rec.created_ms,
-        }));
-    }
-    Ok(None)
+    Ok((scope, get_legacy_blob_meta(store, id)?))
 }
 
 pub fn blob_exists_in_store(store: &Store, raw_id: &str) -> Result<bool, String> {
@@ -462,7 +584,10 @@ pub fn delete_blob_in_store(store: &Store, caller: &Caller, raw_id: &str) -> Res
         let _ = store.node_delete(caller, &node_id, None)?;
         removed = true;
     }
-    if store.file_delete(&blob_rel_path(&id))? {
+    let file_res = store.file_delete(&blob_rel_path(&id));
+    let scope = store_thumbnail_scope(store);
+    global_thumbnail_cache().purge_blob(&scope, &id);
+    if file_res? {
         removed = true;
     }
     Ok(removed)
@@ -512,13 +637,20 @@ pub fn migrate_legacy_blobs_to_files(
             Err(e) => return Err(e),
         }
         let actual_len = i64::try_from(bytes.len()).map_err(|_| "blob too large".to_string())?;
+        let mime_type = normalize_mime(Some(mime_raw));
+        let (width, height) = match probe_raster_dimensions(&mime_type, &bytes) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
         let meta = StoredBlobMeta {
             id,
             path: rel_path,
-            mime_type: normalize_mime(Some(mime_raw)),
+            mime_type,
             filename: sanitize_filename(Some(filename_raw)),
             size_bytes: actual_len,
             created_ms,
+            width,
+            height,
         };
         let (_, created_ptr) = upsert_blob_pointer_node(store, caller, &meta)?;
         Ok(ExportRowResult::Exported(created_ptr))
@@ -597,6 +729,1212 @@ pub fn migrate_legacy_blobs_to_files(
     }
 
     Ok(report)
+}
+
+/// Canonical fixed thumbnail width tiers (pixels) preventing `?w=` cache-amplification DoS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ThumbnailTier {
+    W320,
+    W640,
+}
+
+impl ThumbnailTier {
+    pub const ALL: [Self; 2] = [Self::W320, Self::W640];
+
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::W320 => 320,
+            Self::W640 => 640,
+        }
+    }
+
+    pub const fn from_requested_width(px: u32) -> Self {
+        if px <= 320 {
+            Self::W320
+        } else {
+            Self::W640
+        }
+    }
+}
+
+/// Formats a strong HTTP content `ETag` (`"<sha256>"`) from a lowercase hex digest.
+pub fn blob_etag(sha256: &str) -> String {
+    format!("\"{sha256}\"")
+}
+
+/// Parses optional `?w=<px>` and `?thumb=1|0|true|false` parameters into a canonical
+/// [`ThumbnailTier`], clamping any positive integer width into `{320, 640}`.
+pub fn parse_thumbnail_request(
+    raw_w: Option<&str>,
+    raw_thumb: Option<&str>,
+) -> Result<Option<ThumbnailTier>, String> {
+    let thumb_flag = match raw_thumb {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => return Err(format!("invalid thumb parameter '{raw}' (expected 0, 1, true, or false)")),
+        },
+    };
+    let w_tier = match raw_w {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid width parameter '{raw}' (expected positive integer)"));
+            }
+            let digits = trimmed.trim_start_matches('0');
+            if digits.is_empty() {
+                return Err(format!("invalid width parameter '{raw}' (expected positive integer)"));
+            }
+            let px = digits.parse::<u32>().unwrap_or(u32::MAX);
+            Some(ThumbnailTier::from_requested_width(px))
+        }
+    };
+    match (w_tier, thumb_flag) {
+        (Some(_), Some(false)) => Err("conflicting w and thumb=0 query parameters".into()),
+        (Some(tier), _) => Ok(Some(tier)),
+        (None, Some(true)) => Ok(Some(DEFAULT_THUMB_TIER)),
+        (None, Some(false) | None) => Ok(None),
+    }
+}
+
+/// Typed failure returned by bounded raster thumbnail generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbnailError {
+    UnsupportedMime(String),
+    LimitExceeded(String),
+    Corrupt(String),
+}
+
+impl fmt::Display for ThumbnailError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedMime(m) | Self::LimitExceeded(m) | Self::Corrupt(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ThumbnailError {}
+
+/// Encoded content-addressed raster thumbnail payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedThumbnail {
+    pub mime_type: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub etag: String,
+    pub data: Arc<[u8]>,
+}
+
+/// Result of attempting to downscale a validated raster image to a [`ThumbnailTier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThumbnailOutcome {
+    /// Original bytes should be served unchanged (already `<= tier` or re-encoding did not shrink).
+    Original,
+    /// Downscaled raster payload strictly smaller than the original bytes.
+    Resized(GeneratedThumbnail),
+}
+
+/// Zero-copy owned or shared byte buffer returned by [`fetch_blob_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl AsRef<[u8]> for BlobBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+impl std::ops::Deref for BlobBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+/// Resolved blob or thumbnail response metadata and optional body for `GET`/`HEAD` serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobView {
+    pub mime_type: String,
+    pub filename: String,
+    pub etag: String,
+    pub content_len: i64,
+    pub not_modified: bool,
+    pub data: Option<BlobBytes>,
+}
+
+/// Typed error returned by [`ThumbnailCache::fetch_blob_view`] and [`fetch_blob_view`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobViewError {
+    Invalid(String),
+    NotFound(String),
+    Unprocessable(String),
+    Busy(String),
+    Internal(String),
+}
+
+fn raster_format_for_mime(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    }
+}
+
+fn matches_raster_magic(format: ImageFormat, data: &[u8]) -> bool {
+    match format {
+        ImageFormat::Png => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        ImageFormat::Jpeg => data.starts_with(&[0xFF, 0xD8, 0xFF]),
+        ImageFormat::Gif => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        ImageFormat::WebP => data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn validate_raster_dimensions(width: u32, height: u32) -> Result<(), ThumbnailError> {
+    if width == 0 || height == 0 {
+        return Err(ThumbnailError::Corrupt("image dimensions must be non-zero".into()));
+    }
+    if width > MAX_THUMB_SOURCE_DIM || height > MAX_THUMB_SOURCE_DIM {
+        return Err(ThumbnailError::LimitExceeded(format!(
+            "image dimensions {width}x{height} exceed max {MAX_THUMB_SOURCE_DIM}px per side"
+        )));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_THUMB_SOURCE_PIXELS {
+        return Err(ThumbnailError::LimitExceeded(format!(
+            "image pixel count {pixels} exceeds max {MAX_THUMB_SOURCE_PIXELS}"
+        )));
+    }
+    Ok(())
+}
+
+fn map_image_error(err: ImageError) -> ThumbnailError {
+    match err {
+        ImageError::Limits(e) => ThumbnailError::LimitExceeded(format!("image limit exceeded: {e}")),
+        other => ThumbnailError::Corrupt(format!("invalid raster image: {other}")),
+    }
+}
+
+fn make_limits(max_alloc: u64) -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_THUMB_SOURCE_DIM);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+fn orientation_swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+struct OpenedRaster<'a> {
+    format: ImageFormat,
+    decoder: Box<dyn ImageDecoder + 'a>,
+    disp_w: u32,
+    disp_h: u32,
+    orientation: Orientation,
+    total_bytes: u64,
+}
+
+fn validate_webp_frame_dimensions(
+    width: u32,
+    height: u32,
+    expected: Option<(u32, u32)>,
+) -> Result<(), ThumbnailError> {
+    validate_raster_dimensions(width, height)?;
+    if let Some((exp_w, exp_h)) = expected {
+        if width != exp_w || height != exp_h {
+            return Err(ThumbnailError::Corrupt(
+                "WebP frame dimensions do not match container".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn precheck_vp8_keyframe(
+    payload: &[u8],
+    expected: Option<(u32, u32)>,
+) -> Result<(), ThumbnailError> {
+    if payload.len() < 10 || (payload[0] & 1) != 0 || payload[3..6] != [0x9d, 0x01, 0x2a] {
+        return Ok(());
+    }
+    let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+    let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+    validate_webp_frame_dimensions(w, h, expected)
+}
+
+fn precheck_vp8l_header(
+    payload: &[u8],
+    expected: Option<(u32, u32)>,
+) -> Result<(), ThumbnailError> {
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return Ok(());
+    }
+    let hdr = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let w = (hdr & 0x3FFF) + 1;
+    let h = ((hdr >> 14) & 0x3FFF) + 1;
+    validate_webp_frame_dimensions(w, h, expected)
+}
+
+fn next_riff_chunk<'a>(
+    buf: &'a [u8],
+    pos: usize,
+    err_msg: &'static str,
+) -> Result<([u8; 4], &'a [u8], usize), ThumbnailError> {
+    let hdr = &buf[pos..pos + 8];
+    let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    let size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let rounded = size.saturating_add(size & 1);
+    let start = pos + 8;
+    let end = usize::try_from(size)
+        .ok()
+        .and_then(|n| start.checked_add(n))
+        .filter(|&end| end <= buf.len())
+        .ok_or_else(|| ThumbnailError::Corrupt(err_msg.into()))?;
+    let next = usize::try_from(rounded)
+        .ok()
+        .and_then(|n| start.checked_add(n))
+        .unwrap_or(buf.len());
+    Ok((fourcc, &buf[start..end], next))
+}
+
+fn precheck_webp_anmf(
+    payload: &[u8],
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<(), ThumbnailError> {
+    if payload.len() < 24 {
+        return Err(ThumbnailError::Corrupt("truncated WebP ANMF chunk".into()));
+    }
+    let frame_w = u32::from_le_bytes([payload[6], payload[7], payload[8], 0]) + 1;
+    let frame_h = u32::from_le_bytes([payload[9], payload[10], payload[11], 0]) + 1;
+    validate_raster_dimensions(frame_w, frame_h)?;
+    if frame_w > canvas_w || frame_h > canvas_h {
+        return Err(ThumbnailError::Corrupt(
+            "WebP ANMF frame exceeds canvas dimensions".into(),
+        ));
+    }
+    let mut pos = 16usize;
+    let mut saw_alpha = false;
+    while pos.saturating_add(8) <= payload.len() {
+        let (fourcc, sub, next) = next_riff_chunk(payload, pos, "truncated WebP ANMF subchunk")?;
+        match &fourcc {
+            b"ALPH" if !saw_alpha && pos == 16 => saw_alpha = true,
+            b"VP8 " => precheck_vp8_keyframe(sub, Some((frame_w, frame_h)))?,
+            b"VP8L" if !saw_alpha => precheck_vp8l_header(sub, Some((frame_w, frame_h)))?,
+            _ => return Err(ThumbnailError::Corrupt("unexpected WebP ANMF subchunk".into())),
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+fn precheck_webp_vp8x(data: &[u8]) -> Result<Orientation, ThumbnailError> {
+    if data.len() < 30 {
+        return Err(ThumbnailError::Corrupt("truncated WebP VP8X header".into()));
+    }
+    let canvas_w = u32::from_le_bytes([data[24], data[25], data[26], 0]) + 1;
+    let canvas_h = u32::from_le_bytes([data[27], data[28], data[29], 0]) + 1;
+    validate_raster_dimensions(canvas_w, canvas_h)?;
+
+    let (_, vp8x_payload, mut pos) = next_riff_chunk(data, 12, "invalid WebP VP8X chunk size")?;
+    if vp8x_payload.len() < 10 {
+        return Err(ThumbnailError::Corrupt("invalid WebP VP8X chunk size".into()));
+    }
+
+    // Match image-webp's VP8X scan bound so every recorded chunk is verified in-bounds and
+    // embedded VP8 keyframes are dimension-checked before Vp8Decoder allocates YUV planes.
+    let riff_size = u64::from(u32::from_le_bytes([data[4], data[5], data[6], data[7]]));
+    let max_pos = (pos as u64).saturating_add(riff_size.saturating_sub(12));
+    let mut exif_orientation = None;
+    while (pos as u64) < max_pos && pos.saturating_add(8) <= data.len() {
+        let (fourcc, payload, next) = next_riff_chunk(data, pos, "truncated WebP RIFF chunk")?;
+        match &fourcc {
+            b"EXIF" => {
+                let len = payload.len() as u64;
+                if len > MAX_RASTER_AUX_ALLOC_BYTES {
+                    return Err(ThumbnailError::LimitExceeded(format!(
+                        "WebP EXIF chunk {len} bytes exceeds max {MAX_RASTER_AUX_ALLOC_BYTES}"
+                    )));
+                }
+                if exif_orientation.is_none() {
+                    exif_orientation = Some(
+                        Orientation::from_exif_chunk(payload).unwrap_or(Orientation::NoTransforms),
+                    );
+                }
+            }
+            b"VP8 " => precheck_vp8_keyframe(payload, Some((canvas_w, canvas_h)))?,
+            b"VP8L" => precheck_vp8l_header(payload, Some((canvas_w, canvas_h)))?,
+            b"ANMF" => precheck_webp_anmf(payload, canvas_w, canvas_h)?,
+            _ => {}
+        }
+        pos = next;
+    }
+    Ok(exif_orientation.unwrap_or(Orientation::NoTransforms))
+}
+
+fn precheck_webp_header(data: &[u8]) -> Result<Orientation, ThumbnailError> {
+    if data.len() < 20 {
+        return Err(ThumbnailError::Corrupt("truncated WebP chunk header".into()));
+    }
+    match &data[12..16] {
+        b"VP8 " => {
+            precheck_vp8_keyframe(&data[20..], None)?;
+            Ok(Orientation::NoTransforms)
+        }
+        b"VP8L" => {
+            precheck_vp8l_header(&data[20..], None)?;
+            Ok(Orientation::NoTransforms)
+        }
+        b"VP8X" => precheck_webp_vp8x(data),
+        _ => Err(ThumbnailError::Corrupt("invalid WebP chunk header".into())),
+    }
+}
+
+fn precheck_raster_header(format: ImageFormat, data: &[u8]) -> Result<Orientation, ThumbnailError> {
+    match format {
+        ImageFormat::Png if data.len() >= 24 && &data[12..16] == b"IHDR" => {
+            let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+            let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+            validate_raster_dimensions(w, h)?;
+            Ok(Orientation::NoTransforms)
+        }
+        ImageFormat::Gif if data.len() >= 10 => {
+            let w = u32::from(u16::from_le_bytes([data[6], data[7]]));
+            let h = u32::from(u16::from_le_bytes([data[8], data[9]]));
+            validate_raster_dimensions(w, h)?;
+            Ok(Orientation::NoTransforms)
+        }
+        ImageFormat::WebP => precheck_webp_header(data),
+        _ => Ok(Orientation::NoTransforms),
+    }
+}
+
+fn open_bounded_decoder<'a>(mime: &str, data: &'a [u8]) -> Result<OpenedRaster<'a>, ThumbnailError> {
+    let norm = normalize_mime(Some(mime));
+    let Some(format) = raster_format_for_mime(&norm) else {
+        return Err(ThumbnailError::UnsupportedMime(format!(
+            "unsupported thumbnail MIME type '{norm}'"
+        )));
+    };
+    if data.is_empty() {
+        return Err(ThumbnailError::Corrupt("image payload is empty".into()));
+    }
+    if data.len() > MAX_STORE_FILE_ACTION_BYTES {
+        return Err(ThumbnailError::LimitExceeded(format!(
+            "image payload {} bytes exceeds max {MAX_STORE_FILE_ACTION_BYTES}",
+            data.len()
+        )));
+    }
+    if !matches_raster_magic(format, data) {
+        return Err(ThumbnailError::Corrupt(format!(
+            "image header does not match declared MIME type '{norm}'"
+        )));
+    }
+    // Reject oversized headers and truncated WebP chunks before reading ancillary metadata.
+    let prechecked_orientation = precheck_raster_header(format, data)?;
+
+    // Dispatch strictly to the four allowlisted decoders so extra compiled-in formats stay unused.
+    let cursor = Cursor::new(data);
+    let mut decoder: Box<dyn ImageDecoder + 'a> = match format {
+        ImageFormat::Png => Box::new(
+            PngDecoder::with_limits(cursor, make_limits(MAX_RASTER_AUX_ALLOC_BYTES))
+                .map_err(map_image_error)?,
+        ),
+        ImageFormat::Jpeg => Box::new(JpegDecoder::new(cursor).map_err(map_image_error)?),
+        ImageFormat::Gif => Box::new(GifDecoder::new(cursor).map_err(map_image_error)?),
+        ImageFormat::WebP => Box::new(WebPDecoder::new(cursor).map_err(map_image_error)?),
+        _ => {
+            return Err(ThumbnailError::UnsupportedMime(format!(
+                "unsupported thumbnail MIME type '{norm}'"
+            )));
+        }
+    };
+
+    let (raw_w, raw_h) = decoder.dimensions();
+    validate_raster_dimensions(raw_w, raw_h)?;
+    let total_bytes = decoder.total_bytes();
+    if total_bytes > MAX_THUMB_DECODE_ALLOC_BYTES {
+        return Err(ThumbnailError::LimitExceeded(format!(
+            "decoded image buffer {total_bytes} bytes exceeds max {MAX_THUMB_DECODE_ALLOC_BYTES}"
+        )));
+    }
+
+    // Read EXIF orientation only for JPEG/WebP; PNG's orientation path scans trailing chunks,
+    // and WebP's EXIF slice is parsed zero-copy in precheck_webp_vp8x to bypass image-webp's
+    // unbounded pre-read EXIF chunk allocation (including spoofed ANMF subchunk entries).
+    let orientation = match format {
+        ImageFormat::Jpeg => decoder.orientation().unwrap_or(Orientation::NoTransforms),
+        ImageFormat::WebP => prechecked_orientation,
+        _ => Orientation::NoTransforms,
+    };
+    let (disp_w, disp_h) =
+        if orientation_swaps_axes(orientation) { (raw_h, raw_w) } else { (raw_w, raw_h) };
+    Ok(OpenedRaster { format, decoder, disp_w, disp_h, orientation, total_bytes })
+}
+
+/// Probes display `(width, height)` from a safe inline raster header without decoding pixel data.
+/// Returns `None` for non-raster MIME types, corrupt headers, or images exceeding thumbnail limits.
+pub fn probe_raster_dimensions(mime: &str, data: &[u8]) -> Option<(u32, u32)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        open_bounded_decoder(mime, data).ok().map(|o| (o.disp_w, o.disp_h))
+    }))
+    .ok()
+    .flatten()
+}
+
+fn encode_thumbnail(
+    format: ImageFormat,
+    resized: &DynamicImage,
+) -> Result<(&'static str, Vec<u8>), ThumbnailError> {
+    let (w, h) = (resized.width(), resized.height());
+    if resized.color().has_alpha() {
+        let rgba = resized.to_rgba8();
+        if rgba.pixels().any(|p| p.0[3] < 255) {
+            let mut out = Vec::new();
+            WebPEncoder::new_lossless(&mut out)
+                .encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)
+                .map_err(map_image_error)?;
+            return Ok(("image/webp", out));
+        }
+    }
+    let rgb = resized.to_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, THUMB_JPEG_QUALITY)
+        .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+        .map_err(map_image_error)?;
+    if format == ImageFormat::Jpeg {
+        return Ok(("image/jpeg", jpeg));
+    }
+    let mut webp = Vec::new();
+    WebPEncoder::new_lossless(&mut webp)
+        .encode(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+        .map_err(map_image_error)?;
+    if webp.len() <= jpeg.len() {
+        Ok(("image/webp", webp))
+    } else {
+        Ok(("image/jpeg", jpeg))
+    }
+}
+
+fn generate_thumbnail_inner(
+    mime: &str,
+    data: &[u8],
+    tier: ThumbnailTier,
+) -> Result<ThumbnailOutcome, ThumbnailError> {
+    let mut opened = open_bounded_decoder(mime, data)?;
+    let target_w = tier.width();
+    if opened.disp_w <= target_w {
+        return Ok(ThumbnailOutcome::Original);
+    }
+
+    let mut limits = make_limits(MAX_THUMB_DECODE_ALLOC_BYTES);
+    limits.reserve(opened.total_bytes).map_err(map_image_error)?;
+    opened.decoder.set_limits(limits).map_err(map_image_error)?;
+    let decoded = DynamicImage::from_decoder(opened.decoder).map_err(map_image_error)?;
+
+    let disp_w = u64::from(opened.disp_w);
+    let disp_h = u64::from(opened.disp_h);
+    let scaled_h = ((disp_h * u64::from(target_w) + disp_w / 2) / disp_w)
+        .clamp(1, u64::from(MAX_THUMB_SOURCE_DIM));
+    let target_h = u32::try_from(scaled_h).unwrap_or(MAX_THUMB_SOURCE_DIM);
+
+    // Resize before applying EXIF rotation so we never rotate a full-resolution frame buffer.
+    let (pre_w, pre_h) = if orientation_swaps_axes(opened.orientation) {
+        (target_h, target_w)
+    } else {
+        (target_w, target_h)
+    };
+    let mut resized = decoded.resize_exact(pre_w, pre_h, FilterType::Triangle);
+    drop(decoded);
+    if opened.orientation != Orientation::NoTransforms {
+        resized.apply_orientation(opened.orientation);
+    }
+
+    let (out_mime, encoded) = encode_thumbnail(opened.format, &resized)?;
+    if encoded.len() >= data.len() {
+        return Ok(ThumbnailOutcome::Original);
+    }
+    let etag = blob_etag(&sha256_hex(&encoded));
+    Ok(ThumbnailOutcome::Resized(GeneratedThumbnail {
+        mime_type: out_mime,
+        width: resized.width(),
+        height: resized.height(),
+        etag,
+        data: Arc::from(encoded),
+    }))
+}
+
+/// Synchronously validates and downscales a safe inline raster blob (PNG/JPEG/GIF/WebP) to `tier`
+/// preserving aspect ratio and never upscaling or growing byte size. Callers on an async runtime
+/// should use [`fetch_blob_view`] or [`ThumbnailCache::fetch_blob_view`] for bounded blocking work.
+pub fn generate_thumbnail(
+    mime: &str,
+    data: &[u8],
+    tier: ThumbnailTier,
+) -> Result<ThumbnailOutcome, ThumbnailError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        generate_thumbnail_inner(mime, data, tier)
+    }))
+    .unwrap_or_else(|_| Err(ThumbnailError::Corrupt("raster decoder panicked on input".into())))
+}
+
+fn scope_from_uid_or_store(store: &Store, raw_uid: &str) -> String {
+    let uid = raw_uid.trim();
+    if !uid.is_empty() {
+        return format!("uid:{uid}");
+    }
+    if let Some(path) = store.path() {
+        return format!("path:{}", path.display());
+    }
+    format!("ptr:{:p}", Arc::as_ptr(store.backend()))
+}
+
+/// Derives a stable per-store isolation key for [`ThumbnailCache`] entries.
+pub fn store_thumbnail_scope(store: &Store) -> String {
+    let uid = store.sync_meta().map(|m| m.store_uid).unwrap_or_default();
+    scope_from_uid_or_store(store, &uid)
+}
+
+/// Capacity and concurrency bounds for [`ThumbnailCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbnailCacheConfig {
+    pub max_bytes: usize,
+    pub max_entries: usize,
+    pub max_concurrency: usize,
+    pub max_in_flight: usize,
+}
+
+impl Default for ThumbnailCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_THUMB_CACHE_MAX_BYTES,
+            max_entries: DEFAULT_THUMB_CACHE_MAX_ENTRIES,
+            max_concurrency: DEFAULT_THUMB_MAX_CONCURRENCY,
+            max_in_flight: DEFAULT_THUMB_MAX_IN_FLIGHT,
+        }
+    }
+}
+
+/// Snapshot of [`ThumbnailCache`] occupancy and activity counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThumbnailCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub in_flight: usize,
+    pub hits: u64,
+    pub generated: u64,
+    pub evictions: u64,
+    pub peak_active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ThumbCacheKey {
+    store_scope: String,
+    blob_id: String,
+    tier: ThumbnailTier,
+}
+
+#[derive(Clone)]
+enum CachedOutcome {
+    Original,
+    Resized(GeneratedThumbnail),
+    Rejected(String),
+}
+
+impl CachedOutcome {
+    fn accounted_bytes(&self) -> usize {
+        let payload = match self {
+            Self::Original => 0,
+            Self::Resized(t) => t.data.len(),
+            Self::Rejected(msg) => msg.len(),
+        };
+        THUMB_ENTRY_OVERHEAD_BYTES.saturating_add(payload)
+    }
+}
+
+#[derive(Clone)]
+enum FlightOutcome {
+    Original(Option<Arc<[u8]>>),
+    Resized(GeneratedThumbnail),
+    Rejected(String),
+}
+
+struct CacheEntry {
+    outcome: CachedOutcome,
+    bytes: usize,
+    seq: u64,
+}
+
+struct InFlight {
+    id: u64,
+    purged: Arc<AtomicBool>,
+    rx: watch::Receiver<Option<Result<FlightOutcome, BlobViewError>>>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<ThumbCacheKey, CacheEntry>,
+    lru: BTreeMap<u64, ThumbCacheKey>,
+    in_flight: HashMap<ThumbCacheKey, InFlight>,
+    total_bytes: usize,
+    next_seq: u64,
+    next_flight_id: u64,
+    hits: u64,
+    generated: u64,
+    evictions: u64,
+    active: usize,
+    peak_active: usize,
+}
+
+impl CacheState {
+    fn remove_entry(&mut self, key: &ThumbCacheKey) {
+        if let Some(prev) = self.entries.remove(key) {
+            self.lru.remove(&prev.seq);
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+        }
+    }
+
+    fn lookup(&mut self, key: &ThumbCacheKey) -> Option<CachedOutcome> {
+        let entry = self.entries.get_mut(key)?;
+        self.lru.remove(&entry.seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        entry.seq = self.next_seq;
+        self.lru.insert(entry.seq, key.clone());
+        self.hits = self.hits.saturating_add(1);
+        Some(entry.outcome.clone())
+    }
+
+    fn insert(&mut self, cfg: &ThumbnailCacheConfig, key: ThumbCacheKey, outcome: CachedOutcome) {
+        let bytes = outcome.accounted_bytes();
+        self.remove_entry(&key);
+        if cfg.max_entries == 0 || bytes > cfg.max_bytes {
+            return;
+        }
+        while self.entries.len() >= cfg.max_entries
+            || self.total_bytes.saturating_add(bytes) > cfg.max_bytes
+        {
+            let Some((_, oldest_key)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.lru.insert(seq, key.clone());
+        self.entries.insert(key, CacheEntry { outcome, bytes, seq });
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+}
+
+struct ThumbnailCacheInner {
+    cfg: ThumbnailCacheConfig,
+    semaphore: Arc<Semaphore>,
+    state: Mutex<CacheState>,
+}
+
+struct ActiveJobGuard<'a>(&'a ThumbnailCacheInner);
+
+impl<'a> ActiveJobGuard<'a> {
+    fn enter(inner: &'a ThumbnailCacheInner) -> Self {
+        let mut st = lock_or_recover(&inner.state);
+        st.active += 1;
+        st.peak_active = st.peak_active.max(st.active);
+        Self(inner)
+    }
+}
+
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = lock_or_recover(&self.0.state);
+        st.active = st.active.saturating_sub(1);
+    }
+}
+
+struct FlightCleanupGuard {
+    inner: Arc<ThumbnailCacheInner>,
+    key: ThumbCacheKey,
+    flight_id: u64,
+    armed: bool,
+}
+
+impl Drop for FlightCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = lock_or_recover(&self.inner.state);
+        if st.in_flight.get(&self.key).is_some_and(|f| f.id == self.flight_id) {
+            st.in_flight.remove(&self.key);
+        }
+    }
+}
+
+impl ThumbnailCacheInner {
+    fn purge_blob(&self, store_scope: &str, blob_id: &str) {
+        let mut st = lock_or_recover(&self.state);
+        for tier in ThumbnailTier::ALL {
+            let key = ThumbCacheKey {
+                store_scope: store_scope.to_string(),
+                blob_id: blob_id.to_string(),
+                tier,
+            };
+            st.remove_entry(&key);
+            if let Some(flight) = st.in_flight.remove(&key) {
+                flight.purged.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn compute_blocking(
+        &self,
+        store: &Store,
+        scope: &str,
+        id: &str,
+        tier: ThumbnailTier,
+    ) -> Result<FlightOutcome, BlobViewError> {
+        let _active = ActiveJobGuard::enter(self);
+        let Some(blob) = get_blob_from_store(store, id).map_err(BlobViewError::Internal)? else {
+            self.purge_blob(scope, id);
+            return Err(blob_not_found(id));
+        };
+        if !is_safe_inline_image(&blob.meta.mime_type) {
+            return Ok(FlightOutcome::Original(Some(Arc::from(blob.data))));
+        }
+        {
+            let mut st = lock_or_recover(&self.state);
+            st.generated = st.generated.saturating_add(1);
+        }
+        match generate_thumbnail(&blob.meta.mime_type, &blob.data, tier) {
+            Ok(ThumbnailOutcome::Resized(thumb)) => Ok(FlightOutcome::Resized(thumb)),
+            Ok(ThumbnailOutcome::Original) | Err(ThumbnailError::UnsupportedMime(_)) => {
+                Ok(FlightOutcome::Original(Some(Arc::from(blob.data))))
+            }
+            Err(err @ (ThumbnailError::LimitExceeded(_) | ThumbnailError::Corrupt(_))) => {
+                Ok(FlightOutcome::Rejected(err.to_string()))
+            }
+        }
+    }
+
+    fn finish_flight(
+        &self,
+        key: ThumbCacheKey,
+        flight_id: u64,
+        purged: &AtomicBool,
+        result: Result<FlightOutcome, BlobViewError>,
+    ) -> Result<FlightOutcome, BlobViewError> {
+        let mut st = lock_or_recover(&self.state);
+        let still_current = st.in_flight.get(&key).is_some_and(|f| f.id == flight_id);
+        if still_current {
+            st.in_flight.remove(&key);
+        }
+        if purged.load(Ordering::Acquire) {
+            return Err(blob_not_found(&key.blob_id));
+        }
+        if still_current {
+            if let Ok(ref outcome) = result {
+                let cached = match outcome {
+                    FlightOutcome::Original(_) => CachedOutcome::Original,
+                    FlightOutcome::Resized(t) => CachedOutcome::Resized(t.clone()),
+                    FlightOutcome::Rejected(msg) => CachedOutcome::Rejected(msg.clone()),
+                };
+                st.insert(&self.cfg, key, cached);
+            }
+        }
+        result
+    }
+
+    async fn resolve_miss(
+        self: &Arc<Self>,
+        store: Store,
+        key: ThumbCacheKey,
+    ) -> Result<FlightOutcome, BlobViewError> {
+        let mut rx = {
+            let mut st = lock_or_recover(&self.state);
+            if let Some(hit) = st.lookup(&key) {
+                return Ok(match hit {
+                    CachedOutcome::Original => FlightOutcome::Original(None),
+                    CachedOutcome::Resized(t) => FlightOutcome::Resized(t),
+                    CachedOutcome::Rejected(msg) => FlightOutcome::Rejected(msg),
+                });
+            }
+            if let Some(existing) = st.in_flight.get(&key) {
+                existing.rx.clone()
+            } else {
+                if st.in_flight.len() >= self.cfg.max_in_flight {
+                    return Err(BlobViewError::Busy("thumbnail generation queue is full".into()));
+                }
+                st.next_flight_id = st.next_flight_id.wrapping_add(1);
+                let flight_id = st.next_flight_id;
+                let purged = Arc::new(AtomicBool::new(false));
+                let (tx, rx) = watch::channel(None);
+                st.in_flight.insert(
+                    key.clone(),
+                    InFlight { id: flight_id, purged: Arc::clone(&purged), rx: rx.clone() },
+                );
+                let inner = Arc::clone(self);
+                let task_key = key.clone();
+                tokio::spawn(async move {
+                    let mut guard = FlightCleanupGuard {
+                        inner: Arc::clone(&inner),
+                        key: task_key.clone(),
+                        flight_id,
+                        armed: true,
+                    };
+                    let outcome = match Arc::clone(&inner.semaphore).acquire_owned().await {
+                        Err(_) => Err(BlobViewError::Internal("thumbnail semaphore closed".into())),
+                        Ok(_permit) if purged.load(Ordering::Acquire) => {
+                            Err(blob_not_found(&task_key.blob_id))
+                        }
+                        Ok(_permit) => {
+                            let work_inner = Arc::clone(&inner);
+                            let scope = task_key.store_scope.clone();
+                            let id = task_key.blob_id.clone();
+                            let tier = task_key.tier;
+                            tokio::task::spawn_blocking(move || {
+                                work_inner.compute_blocking(&store, &scope, &id, tier)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(BlobViewError::Internal(format!("thumbnail task failed: {e}")))
+                            })
+                        }
+                    };
+                    let final_res = inner.finish_flight(task_key, flight_id, &purged, outcome);
+                    guard.armed = false;
+                    let _ = tx.send(Some(final_res));
+                });
+                rx
+            }
+        };
+
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return res;
+            }
+            if rx.changed().await.is_err() {
+                return rx
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Err(BlobViewError::Internal("thumbnail task cancelled".into())));
+            }
+        }
+    }
+}
+
+fn blob_not_found(id: &str) -> BlobViewError {
+    BlobViewError::NotFound(format!("blob '{id}' not found"))
+}
+
+fn view_from_thumb(
+    filename: String,
+    thumb: GeneratedThumbnail,
+    include_body: bool,
+    not_modified: bool,
+) -> BlobView {
+    let content_len = i64::try_from(thumb.data.len()).unwrap_or(0);
+    let data = (include_body && !not_modified).then_some(BlobBytes::Shared(thumb.data));
+    BlobView {
+        mime_type: thumb.mime_type.to_string(),
+        filename,
+        etag: thumb.etag,
+        content_len,
+        not_modified,
+        data,
+    }
+}
+
+fn load_original_view(
+    inner: &ThumbnailCacheInner,
+    store: &Store,
+    meta: StoredBlobMeta,
+    include_body: bool,
+    not_modified: bool,
+    scope_hint: Option<&str>,
+) -> Result<BlobView, BlobViewError> {
+    let etag = blob_etag(&meta.id);
+    if not_modified || !include_body {
+        return Ok(BlobView {
+            mime_type: meta.mime_type,
+            filename: meta.filename,
+            etag,
+            content_len: meta.size_bytes,
+            not_modified,
+            data: None,
+        });
+    }
+    let Some(blob) = get_blob_from_store(store, &meta.id).map_err(BlobViewError::Internal)? else {
+        let owned_scope;
+        let scope = match scope_hint {
+            Some(s) => s,
+            None => {
+                owned_scope = store_thumbnail_scope(store);
+                &owned_scope
+            }
+        };
+        inner.purge_blob(scope, &meta.id);
+        return Err(blob_not_found(&meta.id));
+    };
+    let content_len = i64::try_from(blob.data.len()).unwrap_or(blob.meta.size_bytes);
+    Ok(BlobView {
+        mime_type: blob.meta.mime_type,
+        filename: blob.meta.filename,
+        etag,
+        content_len,
+        not_modified: false,
+        data: Some(BlobBytes::Owned(blob.data)),
+    })
+}
+
+/// Bounded, store-scoped in-memory LRU cache of raster thumbnails keyed by
+/// `(store_scope, blob_sha256, tier)` with single-flight deduplication and semaphore-bounded
+/// `spawn_blocking` decoding. Keeps `<state_dir>/blobs/` flat and never writes to read-only stores.
+pub struct ThumbnailCache {
+    inner: Arc<ThumbnailCacheInner>,
+}
+
+impl ThumbnailCache {
+    pub fn new(cfg: ThumbnailCacheConfig) -> Self {
+        let cfg = ThumbnailCacheConfig {
+            max_concurrency: cfg.max_concurrency.max(1),
+            max_in_flight: cfg.max_in_flight.max(1),
+            ..cfg
+        };
+        Self {
+            inner: Arc::new(ThumbnailCacheInner {
+                semaphore: Arc::new(Semaphore::new(cfg.max_concurrency)),
+                cfg,
+                state: Mutex::new(CacheState::default()),
+            }),
+        }
+    }
+
+    pub fn stats(&self) -> ThumbnailCacheStats {
+        let st = lock_or_recover(&self.inner.state);
+        ThumbnailCacheStats {
+            entries: st.entries.len(),
+            bytes: st.total_bytes,
+            in_flight: st.in_flight.len(),
+            hits: st.hits,
+            generated: st.generated,
+            evictions: st.evictions,
+            peak_active: st.peak_active,
+        }
+    }
+
+    pub fn contains(&self, store_scope: &str, blob_id: &str, tier: ThumbnailTier) -> bool {
+        let key = ThumbCacheKey {
+            store_scope: store_scope.to_string(),
+            blob_id: blob_id.to_string(),
+            tier,
+        };
+        lock_or_recover(&self.inner.state).entries.contains_key(&key)
+    }
+
+    /// Removes all cached tiers and marks any in-flight jobs purged for `(store_scope, blob_id)`.
+    pub fn purge_blob(&self, store_scope: &str, blob_id: &str) {
+        self.inner.purge_blob(store_scope, blob_id);
+    }
+
+    /// Resolves a full blob or canonical thumbnail for `store`, always verifying blob presence in
+    /// `store` first (purging stale entries when absent) and skipping body reads on `HEAD` or `304`.
+    pub async fn fetch_blob_view<F>(
+        &self,
+        store: Store,
+        raw_id: String,
+        tier: Option<ThumbnailTier>,
+        include_body: bool,
+        matches_etag: F,
+    ) -> Result<BlobView, BlobViewError>
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        let id = validate_blob_id(&raw_id).map_err(BlobViewError::Invalid)?;
+        let matcher = Arc::new(matches_etag);
+        let inner = Arc::clone(&self.inner);
+        let lookup_store = store.clone();
+        let lookup_id = id.clone();
+        let lookup_matcher = Arc::clone(&matcher);
+
+        enum FirstPass {
+            Ready(BlobView),
+            Miss { scope: String, meta: StoredBlobMeta, tier: ThumbnailTier },
+        }
+
+        let first = tokio::task::spawn_blocking(move || -> Result<FirstPass, BlobViewError> {
+            let orig_etag = blob_etag(&lookup_id);
+            let Some(tier) = tier else {
+                let not_modified = lookup_matcher(&orig_etag);
+                if include_body && !not_modified {
+                    let Some(blob) = get_blob_from_store(&lookup_store, &lookup_id)
+                        .map_err(BlobViewError::Internal)?
+                    else {
+                        let scope = store_thumbnail_scope(&lookup_store);
+                        inner.purge_blob(&scope, &lookup_id);
+                        return Err(blob_not_found(&lookup_id));
+                    };
+                    let content_len = i64::try_from(blob.data.len()).unwrap_or(blob.meta.size_bytes);
+                    return Ok(FirstPass::Ready(BlobView {
+                        mime_type: blob.meta.mime_type,
+                        filename: blob.meta.filename,
+                        etag: orig_etag,
+                        content_len,
+                        not_modified: false,
+                        data: Some(BlobBytes::Owned(blob.data)),
+                    }));
+                }
+                let Some(meta) = get_blob_meta_from_store(&lookup_store, &lookup_id)
+                    .map_err(BlobViewError::Internal)?
+                else {
+                    let scope = store_thumbnail_scope(&lookup_store);
+                    inner.purge_blob(&scope, &lookup_id);
+                    return Err(blob_not_found(&lookup_id));
+                };
+                return Ok(FirstPass::Ready(BlobView {
+                    mime_type: meta.mime_type,
+                    filename: meta.filename,
+                    etag: orig_etag,
+                    content_len: meta.size_bytes,
+                    not_modified,
+                    data: None,
+                }));
+            };
+
+            let (scope, meta_opt) = get_blob_meta_and_scope(&lookup_store, &lookup_id)
+                .map_err(BlobViewError::Internal)?;
+            let Some(meta) = meta_opt else {
+                inner.purge_blob(&scope, &lookup_id);
+                return Err(blob_not_found(&lookup_id));
+            };
+            if !is_safe_inline_image(&meta.mime_type) {
+                let not_modified = lookup_matcher(&orig_etag);
+                return load_original_view(
+                    &inner,
+                    &lookup_store,
+                    meta,
+                    include_body,
+                    not_modified,
+                    Some(&scope),
+                )
+                .map(FirstPass::Ready);
+            }
+
+            let key = ThumbCacheKey {
+                store_scope: scope.clone(),
+                blob_id: lookup_id,
+                tier,
+            };
+            let hit = lock_or_recover(&inner.state).lookup(&key);
+            match hit {
+                Some(CachedOutcome::Resized(thumb)) => {
+                    let not_modified = lookup_matcher(&thumb.etag);
+                    Ok(FirstPass::Ready(view_from_thumb(
+                        meta.filename,
+                        thumb,
+                        include_body,
+                        not_modified,
+                    )))
+                }
+                Some(CachedOutcome::Original) => {
+                    let not_modified = lookup_matcher(&orig_etag);
+                    load_original_view(
+                        &inner,
+                        &lookup_store,
+                        meta,
+                        include_body,
+                        not_modified,
+                        Some(&scope),
+                    )
+                    .map(FirstPass::Ready)
+                }
+                Some(CachedOutcome::Rejected(msg)) => Err(BlobViewError::Unprocessable(msg)),
+                None => Ok(FirstPass::Miss { scope, meta, tier }),
+            }
+        })
+        .await
+        .map_err(|e| BlobViewError::Internal(format!("blob lookup task failed: {e}")))??;
+
+        let (scope, meta, tier) = match first {
+            FirstPass::Ready(view) => return Ok(view),
+            FirstPass::Miss { scope, meta, tier } => (scope, meta, tier),
+        };
+
+        let key = ThumbCacheKey { store_scope: scope.clone(), blob_id: id, tier };
+        match self.inner.resolve_miss(store.clone(), key).await? {
+            FlightOutcome::Resized(thumb) => {
+                let not_modified = matcher(&thumb.etag);
+                Ok(view_from_thumb(meta.filename, thumb, include_body, not_modified))
+            }
+            FlightOutcome::Rejected(msg) => Err(BlobViewError::Unprocessable(msg)),
+            FlightOutcome::Original(Some(bytes)) => {
+                let etag = blob_etag(&meta.id);
+                let not_modified = matcher(&etag);
+                let content_len = i64::try_from(bytes.len()).unwrap_or(meta.size_bytes);
+                let data = (include_body && !not_modified).then_some(BlobBytes::Shared(bytes));
+                Ok(BlobView {
+                    mime_type: meta.mime_type,
+                    filename: meta.filename,
+                    etag,
+                    content_len,
+                    not_modified,
+                    data,
+                })
+            }
+            FlightOutcome::Original(None) => {
+                let not_modified = matcher(&blob_etag(&meta.id));
+                let inner = Arc::clone(&self.inner);
+                tokio::task::spawn_blocking(move || {
+                    load_original_view(&inner, &store, meta, include_body, not_modified, Some(&scope))
+                })
+                .await
+                .map_err(|e| BlobViewError::Internal(format!("blob read task failed: {e}")))?
+            }
+        }
+    }
+}
+
+/// Process-wide bounded [`ThumbnailCache`] shared by [`fetch_blob_view`] and
+/// [`delete_blob_in_store`].
+pub fn global_thumbnail_cache() -> &'static ThumbnailCache {
+    static CACHE: OnceLock<ThumbnailCache> = OnceLock::new();
+    CACHE.get_or_init(|| ThumbnailCache::new(ThumbnailCacheConfig::default()))
+}
+
+/// Resolves a full blob or canonical thumbnail through [`global_thumbnail_cache`].
+pub async fn fetch_blob_view<F>(
+    store: Store,
+    raw_id: String,
+    tier: Option<ThumbnailTier>,
+    include_body: bool,
+    matches_etag: F,
+) -> Result<BlobView, BlobViewError>
+where
+    F: Fn(&str) -> bool + Send + Sync + 'static,
+{
+    global_thumbnail_cache()
+        .fetch_blob_view(store, raw_id, tier, include_body, matches_etag)
+        .await
 }
 
 #[cfg(test)]
@@ -773,5 +2111,38 @@ mod tests {
         let loaded = get_blob_from_store(&store, &valid_id).unwrap().unwrap();
         assert_eq!(loaded.data, valid_bytes);
         assert_eq!(loaded.meta.size_bytes, valid_bytes.len() as i64);
+    }
+
+    #[test]
+    fn get_blob_meta_from_node_validates_canonical_id_and_backing_file() {
+        let store = in_memory_store();
+        let caller = human_caller();
+        let (meta, created) = put_blob_in_store(
+            &store,
+            &caller,
+            Some("text/plain"),
+            Some("note.txt"),
+            b"hello-node-meta",
+            DEFAULT_MAX_BLOB_BYTES,
+        )
+        .unwrap();
+        assert!(created);
+        let node = store.node_get(&blob_node_id(&meta.id)).unwrap().unwrap();
+        assert_eq!(get_blob_meta_from_node(&store, &node).unwrap().as_ref(), Some(&meta));
+
+        let mut spoof = node.clone();
+        spoof.id = "spoof-blob".into();
+        assert!(get_blob_meta_from_node(&store, &spoof).is_err());
+
+        let mut padded = node.clone();
+        padded.id = format!("blob: {}", meta.id);
+        assert!(get_blob_meta_from_node(&store, &padded).is_err());
+
+        let mut deleted = node.clone();
+        deleted.deleted = true;
+        assert_eq!(get_blob_meta_from_node(&store, &deleted).unwrap(), None);
+
+        store.file_delete(&meta.path).unwrap();
+        assert_eq!(get_blob_meta_from_node(&store, &node).unwrap(), None);
     }
 }

@@ -2,14 +2,18 @@
 //! and owner-scoped recent-blob listing. Delegates content-addressed disk persistence
 //! (`<state_dir>/blobs/<sha256>`) and `blob_ref` pointer nodes to [`impromptu_services::blobs`].
 
+use crate::multistore::extract_store_id_param;
+use crate::server::ApiErr;
+use axum::http::StatusCode;
 use impromptu_core::redact::is_sensitive_key_name;
 use impromptu_services::blobs::{
-    get_blob_meta_from_store, is_safe_inline_image, is_valid_64_hex, put_blob_in_store,
-    StoredBlobMeta, BLOB_NODE_PREFIX, BLOB_REF_TAG, DEFAULT_MAX_BLOB_BYTES, MAX_BLOB_LIST_LIMIT,
+    get_blob_meta_from_node, is_safe_inline_image, is_valid_64_hex, parse_thumbnail_request,
+    put_blob_in_store, BlobViewError, StoredBlobMeta, ThumbnailTier, BLOB_NODE_PREFIX,
+    BLOB_REF_TAG, DEFAULT_MAX_BLOB_BYTES, DEFAULT_THUMB_TIER, MAX_BLOB_LIST_LIMIT,
 };
-use impromptu_store::{Caller, Node, NodeQuery, Store};
+use impromptu_store::{opt_trimmed, Caller, Node, NodeQuery, Store};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Direct binary upload cap for `POST /api/blobs` (`8 MiB`), aligned with
 /// `impromptu_feedback::MAX_FEEDBACK_IMAGE_BYTES` and the client offline blob-cache entry cap so
@@ -19,6 +23,8 @@ pub(crate) const MAX_BLOB_BYTES: usize = impromptu_feedback::MAX_FEEDBACK_IMAGE_
 pub(crate) const MAX_RPC_ATTACHMENT_BYTES: usize = DEFAULT_MAX_BLOB_BYTES;
 pub(crate) const DEFAULT_RECENT_BLOBS_LIMIT: usize = 16;
 pub(crate) const MAX_RECENT_BLOBS_LIMIT: usize = 40;
+/// Canonical compact thumbnail tier advertised for 56x56 recent-attachment tray previews.
+pub(crate) const RECENT_THUMB_TIER: ThumbnailTier = ThumbnailTier::W320;
 
 const SENSITIVE_RECENT_FILES: &[&str] = &[
     ".env",
@@ -64,11 +70,59 @@ const SENSITIVE_RECENT_EXTS: &[&str] = &[
 ];
 const SSH_KEY_PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss"];
 
-/// Domain error returned when persisting blob bytes via [`store_blob_bytes_as`].
+/// Domain error returned when persisting or reading blobs via [`crate::blobs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BlobStoreError {
     Invalid(String),
+    NotFound(String),
+    Unprocessable(String),
+    Busy(String),
     Internal(String),
+}
+
+impl From<BlobViewError> for BlobStoreError {
+    fn from(err: BlobViewError) -> Self {
+        match err {
+            BlobViewError::Invalid(msg) => Self::Invalid(msg),
+            BlobViewError::NotFound(msg) => Self::NotFound(msg),
+            BlobViewError::Unprocessable(msg) => Self::Unprocessable(msg),
+            BlobViewError::Busy(msg) => Self::Busy(msg),
+            BlobViewError::Internal(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+impl From<BlobStoreError> for ApiErr {
+    fn from(err: BlobStoreError) -> Self {
+        match err {
+            BlobStoreError::Invalid(msg) => ApiErr::bad(msg),
+            BlobStoreError::NotFound(msg) => ApiErr::not_found(msg),
+            BlobStoreError::Unprocessable(msg) => ApiErr(StatusCode::UNPROCESSABLE_ENTITY, msg),
+            BlobStoreError::Busy(msg) => ApiErr(StatusCode::SERVICE_UNAVAILABLE, msg),
+            BlobStoreError::Internal(msg) => ApiErr(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        }
+    }
+}
+
+/// Extracts the target mounted store from `store_id` or its `store` query alias, rejecting
+/// conflicting values so callers passing `?store=other` never silently read the active store.
+pub(crate) fn extract_blob_store_id(q: &HashMap<String, String>) -> Result<Option<String>, ApiErr> {
+    let sid = extract_store_id_param(q, None)?;
+    let alias = opt_trimmed(q.get("store").map(String::as_str));
+    if let (Some(a), Some(b)) = (&sid, &alias) {
+        if a != b {
+            return Err(ApiErr::bad("conflicting store_id and store in query"));
+        }
+    }
+    Ok(sid.or(alias))
+}
+
+/// Parses optional `?w=<px>` / `?thumb=1` query parameters into a canonical [`ThumbnailTier`].
+pub(crate) fn parse_blob_thumb_tier(
+    q: &HashMap<String, String>,
+) -> Result<Option<ThumbnailTier>, ApiErr> {
+    parse_thumbnail_request(q.get("w").map(String::as_str), q.get("thumb").map(String::as_str))
+        .map_err(ApiErr::bad)
 }
 
 /// Returns `true` for container MIME types eligible for client-side `blob:` `<video>` thumbnails.
@@ -122,8 +176,9 @@ fn build_blob_json(
     base_path: &str,
     store_id: Option<&str>,
     include_blob_id: bool,
+    thumb_tier: ThumbnailTier,
 ) -> Value {
-    let mut map = Map::with_capacity(13);
+    let mut map = Map::with_capacity(16);
     if let Some(sid) = store_id {
         map.insert("ok".into(), Value::Bool(true));
         map.insert("store_id".into(), Value::String(sid.to_string()));
@@ -132,22 +187,36 @@ fn build_blob_json(
     if include_blob_id {
         map.insert("blobId".into(), Value::String(blob.id.clone()));
     }
-    map.insert("url".into(), Value::String(format!("{base_path}/api/blobs/{}", blob.id)));
+    let url = format!("{base_path}/api/blobs/{}", blob.id);
+    let is_image = is_safe_inline_image(&blob.mime_type);
+    map.insert("url".into(), Value::String(url.clone()));
+    if is_image {
+        if let (Some(w), Some(h)) = (blob.width, blob.height) {
+            if w > thumb_tier.width() {
+                map.insert(
+                    "thumb_url".into(),
+                    Value::String(format!("{url}?w={}", thumb_tier.width())),
+                );
+            }
+            map.insert("width".into(), json!(w));
+            map.insert("height".into(), json!(h));
+        }
+    }
     map.insert("filename".into(), Value::String(blob.filename.clone()));
     map.insert("mime_type".into(), Value::String(blob.mime_type.clone()));
     map.insert("size_bytes".into(), json!(blob.size_bytes));
     map.insert("created_ms".into(), json!(blob.created_ms));
-    map.insert("is_image".into(), Value::Bool(is_safe_inline_image(&blob.mime_type)));
+    map.insert("is_image".into(), Value::Bool(is_image));
     map.insert("is_video".into(), Value::Bool(is_safe_preview_video(&blob.mime_type)));
     Value::Object(map)
 }
 
 pub(crate) fn blob_meta_json(store_id: &str, blob: &StoredBlobMeta, base_path: &str) -> Value {
-    build_blob_json(blob, base_path, Some(store_id), false)
+    build_blob_json(blob, base_path, Some(store_id), false, DEFAULT_THUMB_TIER)
 }
 
 pub(crate) fn recent_blob_item_json(blob: &StoredBlobMeta, base_path: &str) -> Value {
-    build_blob_json(blob, base_path, None, true)
+    build_blob_json(blob, base_path, None, true, RECENT_THUMB_TIER)
 }
 
 pub(crate) fn stored_attachment_json(
@@ -157,7 +226,7 @@ pub(crate) fn stored_attachment_json(
     source_key: &str,
     rel_path: Option<String>,
 ) -> Value {
-    let mut out = build_blob_json(blob, base_path, Some(store_id), true);
+    let mut out = build_blob_json(blob, base_path, Some(store_id), true, DEFAULT_THUMB_TIER);
     out["source"] = Value::String(source_key.to_string());
     if let Some(p) = rel_path.filter(|p| !p.is_empty()) {
         out["path"] = Value::String(p);
@@ -222,7 +291,7 @@ fn collect_recent_owned_blobs(
         if is_sensitive_recent_filename(raw_name) {
             continue;
         }
-        let Some(meta) = get_blob_meta_from_store(store, id).ok().flatten() else {
+        let Some(meta) = get_blob_meta_from_node(store, &node).ok().flatten() else {
             continue;
         };
         if meta.size_bytes <= 0
@@ -357,6 +426,8 @@ mod tests {
             filename: "clip.mp4".into(),
             size_bytes: 42,
             created_ms: 1_700_000_000_000,
+            width: None,
+            height: None,
         };
         let url = format!("/imp/api/blobs/{}", meta.id);
         assert_eq!(
@@ -419,5 +490,139 @@ mod tests {
         let empty_path =
             stored_attachment_json("primary", &meta, "/imp", "fs:files", Some(String::new()));
         assert!(empty_path.get("path").is_none());
+
+        let wide_img = StoredBlobMeta {
+            id: "b".repeat(64),
+            path: format!("blobs/{}", "b".repeat(64)),
+            mime_type: "image/png".into(),
+            filename: "shot.png".into(),
+            size_bytes: 500_000,
+            created_ms: 1_700_000_000_000,
+            width: Some(1440),
+            height: Some(900),
+        };
+        let wide_json = blob_meta_json("primary", &wide_img, "/imp");
+        assert_eq!(wide_json["width"], 1440);
+        assert_eq!(wide_json["height"], 900);
+        assert_eq!(wide_json["thumb_url"], format!("/imp/api/blobs/{}?w=640", wide_img.id));
+        let wide_recent = recent_blob_item_json(&wide_img, "/imp");
+        assert_eq!(wide_recent["thumb_url"], format!("/imp/api/blobs/{}?w=320", wide_img.id));
+        assert_eq!(wide_recent["url"], format!("/imp/api/blobs/{}", wide_img.id));
+
+        let threshold_img = StoredBlobMeta { width: Some(640), height: Some(400), ..wide_img.clone() };
+        let threshold_json = blob_meta_json("primary", &threshold_img, "/imp");
+        assert_eq!(threshold_json["width"], 640);
+        assert_eq!(threshold_json["height"], 400);
+        assert!(threshold_json.get("thumb_url").is_none());
+        let threshold_recent = recent_blob_item_json(&threshold_img, "/imp");
+        assert_eq!(threshold_recent["thumb_url"], format!("/imp/api/blobs/{}?w=320", wide_img.id));
+
+        let small_recent_img = StoredBlobMeta { width: Some(320), height: Some(200), ..wide_img.clone() };
+        let small_recent = recent_blob_item_json(&small_recent_img, "/imp");
+        assert_eq!(small_recent["width"], 320);
+        assert!(small_recent.get("thumb_url").is_none());
+
+        let svg_meta = StoredBlobMeta { mime_type: "image/svg+xml".into(), ..wide_img };
+        let svg_json = blob_meta_json("primary", &svg_meta, "/imp");
+        assert!(svg_json.get("width").is_none());
+        assert!(svg_json.get("thumb_url").is_none());
+        assert!(recent_blob_item_json(&svg_meta, "/imp").get("thumb_url").is_none());
+    }
+
+    #[test]
+    fn blob_store_id_query_accepts_alias_and_rejects_conflicts() {
+        let q = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+        };
+        assert_eq!(extract_blob_store_id(&q(&[])).ok(), Some(None));
+        assert_eq!(
+            extract_blob_store_id(&q(&[("store_id", "other")])).ok(),
+            Some(Some("other".to_string()))
+        );
+        assert_eq!(
+            extract_blob_store_id(&q(&[("store", "other")])).ok(),
+            Some(Some("other".to_string()))
+        );
+        assert_eq!(
+            extract_blob_store_id(&q(&[("store_id", "other"), ("store", "other")])).ok(),
+            Some(Some("other".to_string()))
+        );
+        assert!(extract_blob_store_id(&q(&[("store_id", "default"), ("store", "other")])).is_err());
+    }
+
+    #[test]
+    fn list_recent_blobs_avoids_per_blob_node_get_reads() {
+        use impromptu_store::{
+            in_memory_store, CommitError, CommitOp, CommitResult, Handle, Precondition,
+            StoreBackend, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
+            StoreSubscription, TableSchema, TableSpec,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingBackend {
+            inner: Arc<dyn StoreBackend>,
+            node_gets: AtomicUsize,
+            node_queries: AtomicUsize,
+        }
+
+        impl StoreBackend for CountingBackend {
+            fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+                self.inner.ensure_table(schema)
+            }
+            fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
+            }
+            fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+                self.inner.commit(pre, ops)
+            }
+            fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+                match &req {
+                    StoreRead::Node { .. } => {
+                        self.node_gets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    StoreRead::Nodes { .. } => {
+                        self.node_queries.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                self.inner.read(req)
+            }
+            fn try_read_table_spec(
+                &self,
+                spec: &TableSpec,
+                req: StoreRead,
+            ) -> Result<Option<StoreReadResult>, String> {
+                self.inner.try_read_table_spec(spec, req)
+            }
+            fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+                self.inner.subscribe(handles)
+            }
+            fn subscribe_all(&self) -> StoreSubscription {
+                self.inner.subscribe_all()
+            }
+            fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+                self.inner.file_action(path, action)
+            }
+        }
+
+        let base = in_memory_store();
+        let alice = Caller::human("alice").unwrap();
+        for i in 0..8 {
+            let name = format!("item-{i}.txt");
+            let data = format!("payload-{i}");
+            store_blob_bytes_as(&base, &alice, Some("text/plain"), Some(&name), data.as_bytes())
+                .unwrap();
+        }
+        let counter = Arc::new(CountingBackend {
+            inner: Arc::clone(base.backend()),
+            node_gets: AtomicUsize::new(0),
+            node_queries: AtomicUsize::new(0),
+        });
+        let wrapped = Store::from_backend_unhooked(counter.clone());
+        let listed = list_recent_blobs_for_owner(&wrapped, "human:alice", 16).unwrap();
+        assert_eq!(listed.len(), 8);
+        assert_eq!(counter.node_queries.load(Ordering::Relaxed), 1);
+        assert_eq!(counter.node_gets.load(Ordering::Relaxed), 0, "expected 0 redundant node_get reads");
     }
 }

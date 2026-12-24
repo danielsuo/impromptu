@@ -10,9 +10,7 @@ export function clampToastDuration(raw) {
     const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
     if (n === 0 || n === Number.POSITIVE_INFINITY)
         return 0;
-    if (!Number.isFinite(n) || n < 0)
-        return DEFAULT_TOAST_DURATION_MS;
-    return Math.min(MAX_TOAST_DURATION_MS, Math.max(MIN_TOAST_DURATION_MS, Math.round(n)));
+    return !Number.isFinite(n) || n < 0 ? DEFAULT_TOAST_DURATION_MS : Math.min(MAX_TOAST_DURATION_MS, Math.max(MIN_TOAST_DURATION_MS, Math.round(n)));
 }
 const TONES = new Set(['neutral', 'info', 'ok', 'warn', 'danger']);
 const regions = new WeakMap();
@@ -134,8 +132,8 @@ export class ImpToast extends HTMLElement {
     set onUndo(v) { this._onUndo = v; if (v && !this.undo)
         this.undo = true; this._syncUi(); }
     get repeatCount() { return this._reps; }
-    get paused() { return this._hov || this._foc || this.contains(this.ownerDocument.activeElement); }
     get dismissed() { return this._done; }
+    get paused() { return this._hov || this._foc || this.contains(this.ownerDocument.activeElement); }
     connectedCallback() {
         upgrade(this, ['tone', 'message', 'description', 'action', 'undo', 'undoLabel', 'duration', 'onAction', 'onUndo']);
         if (this.hasAttribute('duration'))
@@ -292,14 +290,8 @@ export class ImpToast extends HTMLElement {
             msg.className = 'imp-toast-msg';
             desc.className = 'imp-toast-desc';
             acts.className = 'imp-toast-actions';
-            const mkBtn = (cls, kind) => {
-                const b = doc.createElement('button');
-                b.type = 'button';
-                b.className = cls;
-                if (kind)
-                    b.dataset['kind'] = kind;
-                return b;
-            };
+            const mkBtn = (cls, kind) => { const b = doc.createElement('button'); b.type = 'button'; b.className = cls; if (kind)
+                b.dataset['kind'] = kind; return b; };
             const [undo, act, close] = [mkBtn('imp-toast-btn', 'undo'), mkBtn('imp-toast-btn', 'action'), mkBtn('imp-toast-close')];
             close.setAttribute('aria-label', 'Dismiss');
             close.textContent = '×';
@@ -341,11 +333,43 @@ export class ImpToast extends HTMLElement {
         this._tm = setTimeout(() => { this._tm = null; this.dismiss('timeout'); }, Math.max(1, this._rem));
     } }
 }
+const applyOpts = (el, o, dur, reset) => {
+    const [al, af] = typeof o.action === 'object' && o.action ? [o.action.label, o.action.onAction] : [o.action ?? '', o.onAction ?? null];
+    el.tone = o.tone ?? 'neutral';
+    el.message = o.title ?? o.message ?? '';
+    if (reset || o.description)
+        el.description = o.description ?? '';
+    if (reset || af)
+        el.onAction = af;
+    if (reset || al)
+        el.action = al;
+    if (reset || o.undoLabel)
+        el.undoLabel = o.undoLabel || 'Undo';
+    if (typeof o.undo === 'function') {
+        el.undo = true;
+        el.onUndo = o.undo;
+    }
+    else if (o.undo === true) {
+        if (reset)
+            el.onUndo = null;
+        el.undo = true;
+    }
+    else if (o.undoStack && o.undoStack.humanEntries().length > 0) {
+        const st = o.undoStack;
+        el.undo = true;
+        el.onUndo = () => { void Promise.resolve(st.undo()).catch(() => { }); };
+    }
+    else if (reset) {
+        el.onUndo = null;
+        el.undo = false;
+    }
+    if (dur !== undefined)
+        el.duration = dur;
+};
 export function toast(options) {
     const [o, doc] = [typeof options === 'string' ? { title: options } : options, (typeof options === 'string' ? undefined : options.document) ?? document];
     const [reg, msg, desc, tone] = [ensureRegion(doc), o.title ?? o.message ?? '', o.description ?? '', o.tone ?? 'neutral'];
-    const [actLbl, actFn] = typeof o.action === 'object' && o.action ? [o.action.label, o.action.onAction] : [o.action ?? '', o.onAction ?? null];
-    const dur = o.durationMs !== undefined ? o.durationMs : o.duration;
+    const actLbl = typeof o.action === 'object' && o.action ? o.action.label : (o.action ?? ''), dur = o.durationMs !== undefined ? o.durationMs : o.duration;
     const active = Array.from(reg.querySelectorAll('imp-toast')).filter((t) => !t.dismissed);
     const dup = !o.undo && !o.undoStack && !actLbl ? active.find((t) => t.tone === tone && t.message === msg && t.description === desc && !t.undo && !t.action) : undefined;
     if (dup) {
@@ -356,33 +380,82 @@ export function toast(options) {
     while (active.length >= cap)
         active.shift()?.dismiss('evict');
     const el = doc.createElement('imp-toast');
-    el.message = msg;
-    if (desc)
-        el.description = desc;
-    el.tone = tone;
-    if (dur !== undefined)
-        el.duration = dur;
-    if (actLbl)
-        el.action = actLbl;
-    if (actFn)
-        el.onAction = actFn;
-    if (o.undoLabel)
-        el.undoLabel = o.undoLabel;
-    if (typeof o.undo === 'function') {
-        el.undo = true;
-        el.onUndo = o.undo;
-    }
-    else if (o.undo === true)
-        el.undo = true;
-    else if (o.undoStack && o.undoStack.humanEntries().length > 0) {
-        const st = o.undoStack;
-        el.undo = true;
-        el.onUndo = () => { void Promise.resolve(st.undo()).catch(() => { }); };
-    }
+    applyOpts(el, o, dur, false);
     (reg.isConnected ? reg : ensureRegion(doc)).appendChild(el);
     return el;
 }
 export const showToast = toast;
+export function createWorkingToasts(doc, signal, notify) {
+    const owners = new Map();
+    let armed = false;
+    const drop = (el) => { if (!el.dismissed)
+        try {
+            el.dismiss();
+        }
+        catch { /* noop */ } };
+    const arm = (on) => { if (signal && armed !== on) {
+        armed = on;
+        if (on)
+            signal.addEventListener('abort', clear, { once: true });
+        else
+            signal.removeEventListener('abort', clear);
+    } };
+    const clear = () => { for (const el of owners.keys())
+        drop(el); owners.clear(); arm(false); };
+    const rel = (el) => { const c = owners.get(el) ?? 0; if (c <= 1) {
+        owners.delete(el);
+        if (!owners.size)
+            arm(false);
+        return 0;
+    } owners.set(el, c - 1); return c - 1; };
+    const emit = (o) => { if (signal?.aborted)
+        return null; if (notify) {
+        notify(o);
+        return null;
+    } if (!doc?.body)
+        return null; try {
+        return toast({ ...o, document: doc });
+    }
+    catch {
+        return null;
+    } };
+    const open = (title, description) => { const el = emit({ title, ...(description ? { description } : {}), tone: 'info', durationMs: 0 }); if (!el || (el.repeatCount !== 1 && !owners.has(el)))
+        return null; owners.set(el, (owners.get(el) ?? 0) + 1); arm(true); return el; };
+    const settle = (el, o) => {
+        if (!el) {
+            emit(o);
+            return;
+        }
+        const rem = rel(el), tone = o.tone ?? 'neutral';
+        if (signal?.aborted || !doc?.body) {
+            if (!rem)
+                drop(el);
+            return;
+        }
+        if (rem > 0) {
+            emit(o);
+            return;
+        }
+        if (el.dismissed || !el.isConnected) {
+            if (tone === 'danger' || tone === 'warn')
+                emit(o);
+            return;
+        }
+        if (el.repeatCount > 1) {
+            drop(el);
+            emit(o);
+            return;
+        }
+        try {
+            applyOpts(el, o, o.durationMs ?? o.duration ?? DEFAULT_TOAST_DURATION_MS, true);
+        }
+        catch {
+            emit(o);
+        }
+    };
+    return { emit, open, settle, dismiss: (el) => { if (el && !rel(el))
+            drop(el); }, clear };
+}
 export function clearToasts(doc = document) {
     const reg = doc.querySelector('[data-imp-toast-region]');
     if (!reg)

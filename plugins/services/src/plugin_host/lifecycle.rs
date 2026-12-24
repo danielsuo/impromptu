@@ -162,8 +162,11 @@ impl PluginHost {
                         let st = PluginRuntimeStatus::stopped(name, *want_hash, false);
                         out.push(Action::Stop(name.clone(), "restarted", Some(st)));
                     } else if act.spec_hash != *want_hash {
-                        let want_spawn =
+                        let mut want_spawn =
                             super::types::compute_spawn_hash(want_spec, &self.0.config.extra_env);
+                        if let Some(setup_rt) = self.0.setup.get() {
+                            want_spawn ^= setup_rt.secret_metadata_hash(want_spec);
+                        }
                         let can_live_reload = act.spawn_hash == want_spawn
                             && act
                                 .prepared
@@ -379,6 +382,33 @@ impl PluginHost {
             return;
         };
         let name = spec.name.clone();
+        if spec.setup.is_some() {
+            if let Some(setup_rt) = self.0.setup.get() {
+                let report = crate::plugin_setup::evaluate_plugin_setup(
+                    &spec,
+                    true,
+                    setup_rt.secret_store.as_ref(),
+                    setup_rt.probe.as_ref(),
+                );
+                if let Some(ref st) = setup_rt.inbox_store {
+                    let caller = setup_rt.caller();
+                    let _ =
+                        crate::plugin_setup::sync_plugin_setup_inbox(st.as_ref(), &report, &caller);
+                }
+                if report.state != crate::plugin_setup::PluginSetupState::Ready {
+                    let msg = format!("[setup:{}] {}", report.state.as_str(), report.summary);
+                    self.publish_status(PluginRuntimeStatus::error(
+                        &name,
+                        spec_hash,
+                        restarts,
+                        msg,
+                        Some(host_now_ms()),
+                        false,
+                    ));
+                    return;
+                }
+            }
+        }
         self.publish_status(PluginRuntimeStatus {
             state: PluginRunState::Starting,
             restarts,
@@ -413,7 +443,11 @@ impl PluginHost {
             Some((s, d, e)) => (s, Some(d), Some(e)),
             None => (CancellationToken::new(), None, None),
         };
-        let spawn_hash = super::types::compute_spawn_hash(&prep.spec, &self.0.config.extra_env);
+        let mut spawn_hash =
+            super::types::compute_spawn_hash(&prep.spec, &self.0.config.extra_env);
+        if let Some(setup_rt) = self.0.setup.get() {
+            spawn_hash ^= setup_rt.secret_metadata_hash(&prep.spec);
+        }
         lock_or_recover(&self.0.state).active.insert(
             name.clone(),
             ActivePlugin {
@@ -453,7 +487,59 @@ impl PluginHost {
         for (k, v) in &self.0.config.extra_env {
             spec.env.insert(k.clone(), v.clone());
         }
-        let bridges = impromptu_turn::plugin::turn_host_bridges(self.0.store_bridge.clone(), None);
+        if let (Some(setup_rt), Some(setup_decl)) = (self.0.setup.get(), spec.setup.clone()) {
+            match setup_rt
+                .secret_store
+                .resolve_scoped_env_for_plugin(&name, &setup_decl)
+            {
+                Ok(resolved) => spec.scoped_secrets = resolved,
+                Err(err) => {
+                    let safe = impromptu_core::redact::redact_secrets(&err);
+                    return self.record_crash_and_backoff(&name, spec_hash, &safe, false);
+                }
+            }
+        }
+        let mut bridges =
+            impromptu_turn::plugin::turn_host_bridges(self.0.store_bridge.clone(), None);
+        let notify_map = lock_or_recover(&self.0.notify_handlers).clone();
+        let rpc_map = lock_or_recover(&self.0.host_rpc_handlers).clone();
+        if !notify_map.is_empty() || !rpc_map.is_empty() {
+            let prev = bridges.extra_rpcs.take();
+            bridges.extra_rpcs = Some(std::sync::Arc::new(move |reg, s| {
+                if let Some(ref p) = prev {
+                    p(reg, s)?;
+                }
+                for (method, cb) in &notify_map {
+                    let cb = std::sync::Arc::clone(cb);
+                    let plugin_name = s.name.clone();
+                    reg.register_notify(method.clone(), move |params: serde_json::Value| {
+                        let cb = std::sync::Arc::clone(&cb);
+                        let pn = plugin_name.clone();
+                        async move {
+                            cb(pn, params).await;
+                            Ok(())
+                        }
+                    })?;
+                }
+                for (method, cb) in &rpc_map {
+                    let cb = std::sync::Arc::clone(cb);
+                    let plugin_name = s.name.clone();
+                    reg.register_rpc(method.clone(), move |params: serde_json::Value| {
+                        let cb = std::sync::Arc::clone(&cb);
+                        let pn = plugin_name.clone();
+                        async move {
+                            cb(pn, params).await.map_err(|msg| {
+                                impromptu_core::rpc::RpcError::new(
+                                    impromptu_core::rpc::RpcErrorCode::InternalError,
+                                    msg,
+                                )
+                            })
+                        }
+                    })?;
+                }
+                Ok(())
+            }));
+        }
         let timeouts = Some((self.0.config.shutdown_grace, self.0.config.term_grace));
         let prep = match spawn_register_and_filter(
             spec,

@@ -1,4 +1,4 @@
-//! SSE event streaming (`/api/events`, `/api/agents/{id}/trajectory`), trace tailer, and sandboxed `/widget_frame`.
+//! SSE event streaming (`/api/events`, `/api/agents/{id}/trajectory`) and trace tailer.
 
 use crate::multistore::{
     mounted_stores_json, resolve_stores_filter, tag_value_store_id, MountedStore,
@@ -6,7 +6,7 @@ use crate::multistore::{
 use crate::server::{blocking, hdr, parse_u64, req_str, ActiveStore, ApiErr, AppState};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{self, HeaderName};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{sse::*, IntoResponse, Response};
 use impromptu_store::{
     opt_trimmed, pubsub::event_matches_handles, validate_identifier, Handle, Store,
@@ -22,568 +22,7 @@ use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
-use base64::Engine;
-use sha2::{Digest, Sha256};
-use std::io::Read as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-static FRAME_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn generate_frame_nonce() -> String {
-    let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !filled {
-        let mut h = Sha256::new();
-        h.update(FRAME_NONCE_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        h.update(std::process::id().to_le_bytes());
-        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            h.update(d.as_nanos().to_le_bytes());
-        }
-        let digest = h.finalize();
-        bytes.copy_from_slice(&digest[..16]);
-    }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-const WIDGET_FRAME_CSP_TEMPLATE: &str = "default-src 'none'; script-src 'nonce-__NONCE__' __ORIGIN__/assets/__HASH__/ui/ blob:; style-src 'unsafe-inline' __ORIGIN__/assets/__HASH__/ui/; img-src data: blob: __ORIGIN__/assets/__HASH__/ui/; font-src data: __ORIGIN__/assets/__HASH__/ui/; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
-
-fn build_widget_frame_csp(nonce: &str, origin: &str, asset_hash: &str) -> String {
-    WIDGET_FRAME_CSP_TEMPLATE
-        .replace("__NONCE__", nonce)
-        .replace("__ORIGIN__", origin)
-        .replace("__HASH__", asset_hash)
-}
-
-const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><style id="imp-tokens-css">/*__IMP_TOKENS_CSS__*/</style><style>
-  @layer overrides {
-    :root { color-scheme: light dark; }
-    html, body { margin: 0; padding: 0; font: 400 var(--imp-fs-sm, 13px)/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); color: var(--imp-fg); background: transparent; }
-    #root { width: 100%; box-sizing: border-box; padding: 6px; }
-  }
-</style><script type="importmap" nonce="__IMP_NONCE__">__IMP_IMPORTMAP__</script></head>
-<body><div id="root"></div><script nonce="__IMP_NONCE__">
-(() => {
-  const clearNonce = (el) => {
-    if (!el) return;
-    try { el.nonce = ''; } catch {}
-    try { el.removeAttribute('nonce'); } catch {}
-  };
-  const curScript = document.currentScript;
-  const BOOT_NONCE = curScript ? (curScript.nonce || curScript.getAttribute('nonce') || '') : '';
-  const hasImportmap = Boolean(document.querySelector('script[type="importmap"]'));
-  for (const s of document.querySelectorAll('script')) clearNonce(s);
-  if (curScript) curScript.remove();
-  let channelId = null;
-  window.addEventListener('error', (ev) => {
-    window.parent.postMessage({
-      type: 'widget.error',
-      id: channelId,
-      error: (ev && ev.message) ? String(ev.message) : 'script error',
-      filename: ev && ev.filename ? String(ev.filename) : '',
-      lineno: ev && ev.lineno ? Number(ev.lineno) : 0,
-    }, '*');
-  });
-  window.addEventListener('unhandledrejection', (ev) => {
-    const r = ev && ev.reason;
-    window.parent.postMessage({
-      type: 'widget.error',
-      id: channelId,
-      error: r && r.message ? String(r.message) : String(r || 'unhandled rejection'),
-    }, '*');
-  });
-  window.addEventListener('securitypolicyviolation', (ev) => {
-    window.parent.postMessage({
-      type: 'widget.csp_violation',
-      id: channelId,
-      directive: ev ? String(ev.violatedDirective || '') : '',
-      blocked: ev ? String(ev.blockedURI || '') : '',
-    }, '*');
-  });
-
-  let origCreateObjectURL = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-    ? URL.createObjectURL.bind(URL)
-    : null;
-  let blobLocked = false;
-  const lockBlobApi = () => {
-    if (blobLocked) return;
-    blobLocked = true;
-    const lockedFn = function lockedBlobUrlApi() {
-      throw new TypeError('URL.createObjectURL is locked in /widget_frame');
-    };
-    for (const ctor of [globalThis.URL, globalThis.webkitURL]) {
-      if (!ctor) continue;
-      for (const prop of ['createObjectURL', 'revokeObjectURL']) {
-        try {
-          Object.defineProperty(ctor, prop, {
-            value: lockedFn,
-            writable: false,
-            configurable: false,
-            enumerable: true,
-          });
-        } catch {}
-      }
-    }
-  };
-
-  let currentTables = {};
-  let currentState = {};
-  let currentThemeMode = 'system';
-  let currentTheme = 'light';
-  let currentDensity = 'default';
-  let currentTokens = {};
-  let currentSurfaceId = '';
-  let currentCapabilities = [];
-  let currentSelections = {};
-  let lastSelection = null;
-  let activeDestroy = null;
-  let activeUpdate = null;
-  const listeners = new Set();
-  const themeListeners = new Set();
-  const selectionListeners = new Set();
-  const pendingActions = new Map();
-  let reqSeq = 0;
-  let inited = false;
-  const root = document.getElementById('root');
-  const notify = (ev) => {
-    for (const cb of listeners) {
-      try { cb(ev); } catch {}
-    }
-  };
-  const appliedTokenKeys = new Set();
-  const applyTheme = (msg) => {
-    if (!msg || typeof msg !== 'object') return;
-    const dt = (msg.dataTheme === 'light' || msg.dataTheme === 'dark')
-      ? msg.dataTheme
-      : ((msg.theme === 'light' || msg.theme === 'dark') ? msg.theme : null);
-    const hasThemeInfo =
-      dt !== null ||
-      msg.theme === 'system' ||
-      msg.resolvedTheme === 'light' ||
-      msg.resolvedTheme === 'dark' ||
-      msg.dataTheme === null ||
-      msg.dataTheme === '';
-    if (hasThemeInfo) {
-      if (dt) {
-        document.documentElement.setAttribute('data-theme', dt);
-      } else if (msg.theme === 'system' || msg.dataTheme === null || msg.dataTheme === '') {
-        document.documentElement.removeAttribute('data-theme');
-      }
-      if (typeof msg.theme === 'string' && msg.theme.length > 0) {
-        currentThemeMode = msg.theme;
-      }
-      if (msg.resolvedTheme === 'dark' || msg.resolvedTheme === 'light') {
-        currentTheme = msg.resolvedTheme;
-      } else if (dt === 'dark' || dt === 'light') {
-        currentTheme = dt;
-      }
-      if (msg.resolvedTheme === 'dark' || msg.resolvedTheme === 'light' || msg.theme === 'dark' || msg.theme === 'light') {
-        const scheme = (msg.resolvedTheme === 'dark' || msg.resolvedTheme === 'light') ? msg.resolvedTheme : msg.theme;
-        document.documentElement.setAttribute('data-scheme', scheme);
-        document.documentElement.style.colorScheme = scheme;
-      } else if (msg.theme === 'system') {
-        document.documentElement.removeAttribute('data-scheme');
-        document.documentElement.style.colorScheme = '';
-      }
-    }
-    if (msg.density === 'compact' || msg.density === 'comfortable') {
-      currentDensity = msg.density;
-      document.documentElement.setAttribute('data-density', msg.density);
-    } else if (msg.density === 'default' || msg.density === null || msg.density === '') {
-      currentDensity = 'default';
-      document.documentElement.removeAttribute('data-density');
-    }
-    const hasTokens = Boolean(msg.tokens && typeof msg.tokens === 'object');
-    if (hasTokens) {
-      for (const oldKey of appliedTokenKeys) {
-        document.documentElement.style.removeProperty(oldKey);
-      }
-      appliedTokenKeys.clear();
-      const nextTokens = {};
-      for (const [k, v] of Object.entries(msg.tokens)) {
-        if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string' && !/[;{}]/.test(v)) {
-          document.documentElement.style.setProperty(k, v);
-          appliedTokenKeys.add(k);
-          nextTokens[k] = v;
-        }
-      }
-      currentTokens = nextTokens;
-    }
-    if (!hasThemeInfo && !hasTokens) return;
-    const detail = {
-      theme: currentThemeMode,
-      resolvedTheme: currentTheme,
-      density: currentDensity,
-      tokens: currentTokens
-    };
-    for (const cb of themeListeners) {
-      try { cb(currentTheme); } catch {}
-    }
-    notify({ type: 'theme', ...detail });
-    window.dispatchEvent(new CustomEvent('imp-widget-theme', { detail }));
-  };
-  const ACTION_TIMEOUT_MS = 15000;
-  const startPending = (reqId, sendFn) => {
-    if (!channelId) return Promise.resolve({ ok: false, error: 'widget not initialized' });
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (pendingActions.delete(reqId)) {
-          resolve({ ok: false, error: 'widget bridge request timed out' });
-        }
-      }, ACTION_TIMEOUT_MS);
-      pendingActions.set(reqId, (res) => {
-        clearTimeout(timer);
-        resolve(res);
-      });
-      sendFn();
-    });
-  };
-  window.IMP_WIDGET = {
-    action(cmd, payload) {
-      const reqId = 'wa-' + (++reqSeq);
-      return startPending(reqId, () => {
-        window.parent.postMessage({ type: 'widget.action', id: channelId, reqId, cmd: String(cmd || ''), payload: payload || {} }, '*');
-      });
-    },
-    callTool(tool, args, opts) {
-      const reqId = 'wt-' + (++reqSeq);
-      const o = (opts && typeof opts === 'object') ? opts : {};
-      return startPending(reqId, () => {
-        window.parent.postMessage({
-          type: 'widget.call_tool',
-          id: channelId,
-          reqId,
-          tool: String(tool || ''),
-          args: args === undefined ? {} : args,
-          door: o.door === 'two-way' ? 'two-way' : 'one-way',
-          ...(o.confirm && typeof o.confirm === 'object' ? { confirm: o.confirm } : {}),
-          ...(o.target && typeof o.target === 'object' ? { target: o.target } : {}),
-        }, '*');
-      });
-    },
-    confirmOneWay(req) {
-      const reqId = 'wc-' + (++reqSeq);
-      return startPending(reqId, () => {
-        window.parent.postMessage({ type: 'widget.action', id: channelId, reqId, cmd: 'confirm_one_way', payload: req || {} }, '*');
-      });
-    },
-    emit(kind, payload) {
-      if (!channelId) return;
-      window.parent.postMessage({ type: 'widget.emit', id: channelId, kind: String(kind || ''), payload: payload || {} }, '*');
-    },
-    store(action, params) {
-      if (typeof action !== 'string' || !action) {
-        return { ...currentTables };
-      }
-      const reqId = 'ws-' + (++reqSeq);
-      return startPending(reqId, () => {
-        window.parent.postMessage({ type: 'widget.store_rpc', id: channelId, reqId, action, params: params || {} }, '*');
-      });
-    },
-    table(name) {
-      const rows = currentTables[String(name || '')];
-      return Array.isArray(rows) ? rows : [];
-    },
-    getState() {
-      return { ...currentState };
-    },
-    setState(patch) {
-      if (patch && typeof patch === 'object') {
-        currentState = { ...currentState, ...patch };
-      }
-    },
-    onTheme(cb) {
-      if (typeof cb !== 'function') return () => {};
-      themeListeners.add(cb);
-      try { cb(currentTheme); } catch {}
-      return () => themeListeners.delete(cb);
-    },
-    onUpdate(cb) {
-      if (typeof cb !== 'function') return () => {};
-      listeners.add(cb);
-      if (inited) {
-        try { cb({ type: 'init', tables: { ...currentTables } }); } catch {}
-      }
-      return () => listeners.delete(cb);
-    },
-    select(sel) {
-      if (!sel || typeof sel !== 'object' || typeof sel.kind !== 'string' || !sel.kind.trim()) return;
-      const canSel = currentCapabilities.includes('ui.select') || currentCapabilities.includes('ui.*');
-      const norm = {
-        kind: String(sel.kind).trim().slice(0, 64),
-        id: typeof sel.id === 'string' ? sel.id.slice(0, 256) : String(sel.id ?? '').slice(0, 256),
-        ...(typeof sel.label === 'string' && sel.label ? { label: sel.label.slice(0, 256) } : {}),
-        ...(currentSurfaceId ? { surfaceId: currentSurfaceId.slice(0, 128) } : {}),
-        ts: typeof sel.ts === 'number' ? sel.ts : Date.now(),
-      };
-      if (canSel) {
-        if (norm.id) {
-          currentSelections[norm.kind] = norm;
-          lastSelection = norm;
-        } else {
-          delete currentSelections[norm.kind];
-          if (lastSelection && lastSelection.kind === norm.kind) {
-            const vals = Object.values(currentSelections);
-            lastSelection = vals.length > 0 ? vals[vals.length - 1] : null;
-          }
-        }
-        for (const cb of selectionListeners) {
-          try { cb(norm); } catch {}
-        }
-      }
-      if (channelId) {
-        window.parent.postMessage({ type: 'widget.select', id: channelId, selection: norm }, '*');
-      }
-    },
-    getSelection(kind) {
-      const k = typeof kind === 'string' ? kind.trim() : '';
-      return k ? (currentSelections[k] || null) : lastSelection;
-    },
-    onSelect(cb, filter) {
-      if (typeof cb !== 'function') return () => {};
-      const fKind = typeof filter === 'string' ? filter.trim() : (filter && typeof filter.kind === 'string' ? filter.kind.trim() : '');
-      const replay = typeof filter === 'object' && filter !== null ? filter.replayLatest !== false : true;
-      const wrapped = (sel) => {
-        if (!fKind || (sel && sel.kind === fKind)) cb(sel);
-      };
-      selectionListeners.add(wrapped);
-      if (replay) {
-        const cur = fKind ? currentSelections[fKind] : lastSelection;
-        if (cur) { try { cb(cur); } catch {} }
-      }
-      return () => selectionListeners.delete(wrapped);
-    }
-  };
-  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
-    if (!channelId) return;
-    window.parent.postMessage({ type: 'widget.resize', id: channelId, height: Math.ceil(document.documentElement.scrollHeight) }, '*');
-  }) : null;
-  if (ro) ro.observe(root);
-
-  const mountEsmGuest = (moduleJs, env) => {
-    if (typeof activeDestroy === 'function') {
-      try { activeDestroy(); } catch {}
-      activeDestroy = null;
-      activeUpdate = null;
-    }
-    if (!origCreateObjectURL) {
-      lockBlobApi();
-      return;
-    }
-    const guestUrl = origCreateObjectURL(new Blob([String(moduleJs)], { type: 'text/javascript' }));
-    const runEvent = '__imp_esm_' + Math.random().toString(36).slice(2) + '_' + (++reqSeq);
-    const runnerCode =
-      'import * as m from ' + JSON.stringify(guestUrl) + ';\n' +
-      'window.dispatchEvent(new CustomEvent(' + JSON.stringify(runEvent) + ', { detail: { ok: true, mod: m } }));\n';
-    const runnerUrl = origCreateObjectURL(new Blob([runnerCode], { type: 'text/javascript' }));
-
-    // Permanently seal URL.createObjectURL before executing any guest module code.
-    origCreateObjectURL = null;
-    lockBlobApi();
-
-    window.addEventListener(runEvent, async (ev) => {
-      const mod = ev && ev.detail ? ev.detail.mod : null;
-      const mountFn = mod && (typeof mod.mount === 'function' ? mod.mount : (typeof mod.default === 'function' ? mod.default : null));
-      if (!mountFn) {
-        if (channelId) {
-          window.parent.postMessage({ type: 'widget.error', id: channelId, error: 'ESM widget missing export mount(root, env)' }, '*');
-        }
-        return;
-      }
-      try {
-        const handle = await mountFn(root, env);
-        if (typeof handle === 'function') {
-          activeDestroy = handle;
-        } else if (handle && typeof handle === 'object') {
-          if (typeof handle.destroy === 'function') activeDestroy = handle.destroy;
-          if (typeof handle.update === 'function') activeUpdate = handle.update;
-        }
-        if (channelId) {
-          window.parent.postMessage({ type: 'widget.esm_mounted', id: channelId }, '*');
-          window.parent.postMessage({ type: 'widget.resize', id: channelId, height: Math.ceil(document.documentElement.scrollHeight) }, '*');
-        }
-      } catch (err) {
-        if (channelId) {
-          window.parent.postMessage({ type: 'widget.error', id: channelId, error: err && err.message ? String(err.message) : String(err) }, '*');
-        }
-      }
-    }, { once: true });
-
-    const modScript = document.createElement('script');
-    modScript.type = 'module';
-    if (BOOT_NONCE) modScript.nonce = BOOT_NONCE;
-    modScript.src = runnerUrl;
-    modScript.addEventListener('error', () => {
-      if (channelId) {
-        window.parent.postMessage({ type: 'widget.error', id: channelId, error: 'Failed to load ESM widget module' }, '*');
-      }
-    }, { once: true });
-    document.body.appendChild(modScript);
-    clearNonce(modScript);
-  };
-
-  const mountLegacyHtml = (htmlStr) => {
-    origCreateObjectURL = null;
-    lockBlobApi();
-    const tpl = document.createElement('template');
-    tpl.innerHTML = String(htmlStr);
-    const scripts = Array.from(tpl.content.querySelectorAll('script'));
-    for (const oldScript of scripts) oldScript.remove();
-    root.appendChild(tpl.content);
-    for (const oldScript of scripts) {
-      const s = document.createElement('script');
-      if (oldScript.type) s.type = oldScript.type;
-      if (BOOT_NONCE) s.nonce = BOOT_NONCE;
-      s.textContent = oldScript.textContent || '';
-      root.appendChild(s);
-      clearNonce(s);
-    }
-  };
-
-  window.addEventListener('message', (ev) => {
-    if (ev.source !== window.parent) return;
-    const msg = ev.data;
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'widget.theme') {
-      applyTheme(msg);
-      return;
-    }
-    if (msg.type === 'widget.init') {
-      channelId = msg.id || null;
-      currentSurfaceId = typeof msg.surfaceId === 'string' ? msg.surfaceId : '';
-      currentCapabilities = Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : [];
-      currentTables = (msg.tables && typeof msg.tables === 'object') ? msg.tables : {};
-      currentSelections = (msg.selections && typeof msg.selections === 'object') ? { ...msg.selections } : {};
-      const selVals = Object.values(currentSelections);
-      lastSelection = selVals.length > 0 ? selVals[selVals.length - 1] : null;
-      inited = true;
-      if (msg.theme || msg.dataTheme !== undefined || msg.density !== undefined || msg.tokens) {
-        applyTheme(msg);
-      }
-      root.textContent = '';
-      if (msg.css) {
-        const st = document.createElement('style');
-        st.textContent = String(msg.css);
-        root.appendChild(st);
-      }
-      if (typeof msg.moduleJs === 'string' && msg.moduleJs.length > 0) {
-        const env = Object.freeze({
-          surfaceId: String(msg.surfaceId || channelId || 'widget'),
-          widgetId: msg.widgetId ? String(msg.widgetId) : undefined,
-          storeId: msg.storeId ? String(msg.storeId) : undefined,
-          theme: currentTheme,
-          density: msg.density || currentDensity || 'default',
-          capabilities: Object.freeze(Array.isArray(msg.capabilities) ? msg.capabilities.map(String) : []),
-        });
-        mountEsmGuest(msg.moduleJs, env);
-      } else if (msg.html) {
-        mountLegacyHtml(msg.html);
-      } else {
-        origCreateObjectURL = null;
-        lockBlobApi();
-      }
-      notify({ type: 'init', tables: { ...currentTables } });
-      if (channelId) {
-        window.parent.postMessage({ type: 'widget.resize', id: channelId, height: Math.ceil(document.documentElement.scrollHeight) }, '*');
-      }
-      return;
-    }
-    if (msg.id && channelId && msg.id !== channelId) return;
-    if (msg.type === 'widget.store') {
-      currentTables = (msg.tables && typeof msg.tables === 'object') ? msg.tables : {};
-      const detail = { type: 'store', tables: { ...currentTables }, event: msg.event || null };
-      if (typeof activeUpdate === 'function') {
-        try { activeUpdate(detail); } catch {}
-      }
-      notify(detail);
-      window.dispatchEvent(new CustomEvent('imp-widget-store', { detail }));
-    } else if (msg.type === 'widget.event') {
-      const detail = { type: 'event', tables: { ...currentTables }, event: msg.event || null };
-      if (typeof activeUpdate === 'function') {
-        try { activeUpdate(detail); } catch {}
-      }
-      notify(detail);
-      window.dispatchEvent(new CustomEvent('imp-widget-event', { detail: msg.event || null }));
-    } else if (msg.type === 'widget.selection' && msg.selection && typeof msg.selection === 'object') {
-      const sel = msg.selection;
-      const kind = typeof sel.kind === 'string' ? sel.kind.trim() : '';
-      if (kind) {
-        if (sel.id) {
-          currentSelections[kind] = sel;
-          lastSelection = sel;
-        } else {
-          delete currentSelections[kind];
-          if (lastSelection && lastSelection.kind === kind) {
-            const vals = Object.values(currentSelections);
-            lastSelection = vals.length > 0 ? vals[vals.length - 1] : null;
-          }
-        }
-        for (const cb of selectionListeners) {
-          try { cb(sel); } catch {}
-        }
-        if (typeof activeUpdate === 'function') {
-          try { activeUpdate({ type: 'selection', selection: sel }); } catch {}
-        }
-        notify({ type: 'selection', selection: sel });
-        window.dispatchEvent(new CustomEvent('imp-widget-selection', { detail: sel }));
-      }
-    } else if (msg.type === 'widget.error') {
-      window.dispatchEvent(new CustomEvent('imp-widget-error', { detail: msg.error || 'Widget error' }));
-    } else if (msg.type === 'widget.action_result' && msg.reqId) {
-      const resolve = pendingActions.get(msg.reqId);
-      if (resolve) {
-        pendingActions.delete(msg.reqId);
-        resolve({
-          ok: !!msg.ok,
-          data: msg.data,
-          error: msg.error,
-          ...(msg.cancelled ? { cancelled: true } : {}),
-          ...(msg.door ? { door: msg.door } : {}),
-        });
-      }
-    }
-  });
-  window.parent.postMessage({ type: 'widget.ready', importmap: hasImportmap }, '*');
-})();
-</script></body></html>"#;
-
-pub(crate) async fn handle_widget_frame(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiErr> {
-    let origin =
-        crate::frame::resolve_request_origin_with(&headers, s.cfg.allow_remote).map_err(ApiErr::bad)?;
-    let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
-    let (manifest, theme_css) = blocking(move || {
-        let m = crate::asset_pack::load_asset_manifest_for_overlay(&overlay)
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let css = crate::asset_pack::read_theme_css(&overlay);
-        Ok::<_, ApiErr>((m, css))
-    })
-    .await?;
-    let safe_css = theme_css.replace("</", "<\\/");
-    let importmap_json = crate::frame::build_frame_importmap_json(&origin, &manifest);
-    let nonce = generate_frame_nonce();
-    let csp = build_widget_frame_csp(&nonce, &origin, &manifest.asset_manifest_hash);
-    let html = WIDGET_FRAME_HTML
-        .replacen("/*__IMP_TOKENS_CSS__*/", &safe_css, 1)
-        .replacen("__IMP_IMPORTMAP__", &importmap_json, 1)
-        .replace("__IMP_NONCE__", &nonce);
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
-            (header::CONTENT_SECURITY_POLICY, csp),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (header::REFERRER_POLICY, "no-referrer".to_string()),
-            (header::CACHE_CONTROL, "no-store".to_string()),
-        ],
-        html,
-    )
-        .into_response())
-}
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn spawn_sse<Fut: Future<Output = Result<(), ()>> + Send + 'static>(
     f: impl FnOnce(mpsc::Sender<Result<Event, Infallible>>) -> Fut + Send + 'static,
@@ -820,8 +259,11 @@ struct SseStoreCursor {
     pending_expected_schema: Option<u64>,
     fence_schema: bool,
     dirty: Arc<AtomicBool>,
+    push_live: Arc<AtomicBool>,
     cancel: CancellationToken,
 }
+
+const PUSH_BACKED_SSE_FALLBACK_POLL: Duration = Duration::from_secs(2);
 
 fn spawn_store_push_bridge(
     store: &Store,
@@ -829,11 +271,15 @@ fn spawn_store_push_bridge(
     dirty: Arc<AtomicBool>,
     wake: Arc<Notify>,
     parent_stop: &CancellationToken,
-) -> CancellationToken {
+) -> (CancellationToken, Arc<AtomicBool>) {
     let cancel = parent_stop.child_token();
     let sub = hf.map_or_else(|| store.subscribe_all().ok(), |hs| store.subscribe(hs).ok());
+    let push_live = Arc::new(AtomicBool::new(
+        sub.is_some() && store.backend().is_remote_rpc(),
+    ));
     if let Some(mut push_sub) = sub {
         let tok = cancel.clone();
+        let live = Arc::clone(&push_live);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -846,9 +292,11 @@ fn spawn_store_push_bridge(
                     }
                 }
             }
+            live.store(false, Ordering::Release);
+            wake.notify_one();
         });
     }
-    cancel
+    (cancel, push_live)
 }
 
 struct SseCursors {
@@ -918,7 +366,7 @@ impl SseCursors {
             let fence_schema = pending_expected_schema.is_some();
             // Always drain once after subscribing to close the `sync_meta` -> `subscribe` race.
             let dirty = Arc::new(AtomicBool::new(true));
-            let cancel = spawn_store_push_bridge(
+            let (cancel, push_live) = spawn_store_push_bridge(
                 &m.store,
                 c.hf.as_deref(),
                 Arc::clone(&dirty),
@@ -935,6 +383,7 @@ impl SseCursors {
                 pending_expected_schema,
                 fence_schema,
                 dirty,
+                push_live,
                 cancel,
             });
             if !initial {
@@ -1093,10 +542,99 @@ async fn emit_resync_if_needed(
     Ok((false, meta, max_gap))
 }
 
+fn value_has_visibility_marker(val: &Value, marker: &str) -> bool {
+    let tagged = format!("visibility:{marker}");
+    val.get("visibility")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(marker))
+        || val.get("tags").and_then(Value::as_array).is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case(&tagged))
+        })
+}
+
+fn payload_has_visibility_marker(payload: &Value, marker: &str) -> bool {
+    value_has_visibility_marker(payload, marker)
+        || payload
+            .get("body")
+            .filter(|b| b.is_object())
+            .is_some_and(|b| value_has_visibility_marker(b, marker))
+}
+
+fn sse_event_visible_to(
+    ev: &impromptu_store::StoreEvent,
+    store: &Store,
+    viewer: &str,
+) -> bool {
+    let is_human = impromptu_store::is_human_principal(viewer);
+    let has_owner_only = |p: &Value| {
+        payload_has_visibility_marker(p, "owner_only")
+            || payload_has_visibility_marker(p, "owner-only")
+    };
+    if has_owner_only(&ev.payload) && !is_human {
+        return false;
+    }
+    if payload_has_visibility_marker(&ev.payload, "private")
+        || payload_has_visibility_marker(&ev.payload, "self")
+    {
+        let owner = ev
+            .payload
+            .get("owner")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(ev.actor.as_str());
+        if owner != viewer {
+            return false;
+        }
+    }
+    // When a `> 16 KiB` `node.put` sets `body_omitted: true`, check the live node inside the
+    // blocking snapshot task so body-only `visibility` markers never leak metadata either.
+    if ev.kind == impromptu_store::StoreEventKind::NodePut.as_str()
+        && ev.payload.get("body_omitted").and_then(Value::as_bool) == Some(true)
+    {
+        let id = ev
+            .payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(ev.target.as_str());
+        let clean = id.strip_prefix("node:").unwrap_or(id);
+        if !clean.is_empty() {
+            let vis = match store.node_get(clean) {
+                Ok(Some(node)) => {
+                    let owner_only = impromptu_store::node_has_visibility_marker(&node, "owner_only")
+                        || impromptu_store::node_has_visibility_marker(&node, "owner-only");
+                    let priv_only = impromptu_store::node_has_visibility_marker(&node, "private")
+                        || impromptu_store::node_has_visibility_marker(&node, "self");
+                    (!owner_only || is_human) && (!priv_only || node.owner == viewer)
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if !vis {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn serialize_sse_store_event(ev: &impromptu_store::StoreEvent, store_id: &str) -> Option<Value> {
+    let mut val = serde_json::to_value(ev).ok()?;
+    if ev.kind == impromptu_store::StoreEventKind::NodePut.as_str() {
+        if let Some(payload) = val.get_mut("payload").and_then(Value::as_object_mut) {
+            payload.entry("updated_at").or_insert_with(|| json!(ev.created_at));
+        }
+    }
+    Some(tag_value_store_id(val, store_id))
+}
+
 async fn drain_store_cursor(
     entries: &mut [SseStoreCursor],
     idx: usize,
     hf: Option<&[Handle]>,
+    viewer: &str,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
     let initial_since = entries[idx].last_seq;
@@ -1110,11 +648,12 @@ async fn drain_store_cursor(
         let batch = remaining.clamp(1, SSE_REPLAY_BATCH_CAP);
         let since = entries[idx].last_seq;
         let s = entries[idx].store.clone();
+        let viewer_owned = viewer.to_string();
         // Fetch the event batch and `(store_uid, schema_version, head_seq, events_floor_seq)`
         // inside a single repeatable-read snapshot transaction (fail-closed on backend error) so
         // concurrent compaction — including selective mid-range pruning that preserves `since + 1`
         // while advancing `events_floor_seq` — always emits `resync` instead of skipping events.
-        let Ok((snap_meta, events)) = blocking(move || {
+        let Ok((snap_meta, raw_len, max_ev_seq, visible_events)) = blocking(move || {
             let mut snap = s.read_snapshot(vec![impromptu_store::StoreRead::EventsSince {
                 since_seq: since,
                 limit: Some(batch),
@@ -1128,13 +667,19 @@ async fn drain_store_cursor(
                     ));
                 }
             };
+            let raw_len = events.len();
+            let max_ev_seq = events.iter().map(|ev| ev.seq).max().unwrap_or(since);
+            let visible: Vec<_> = events
+                .into_iter()
+                .filter(|ev| sse_event_visible_to(ev, &s, &viewer_owned))
+                .collect();
             let sm = impromptu_store::StoreSyncMeta {
                 store_uid: snap.store_uid,
                 schema_version: snap.schema_version,
                 head_seq: snap.seq,
                 events_floor_seq: snap.events_floor_seq,
             };
-            Ok((sm, events))
+            Ok((sm, raw_len, max_ev_seq, visible))
         })
         .await
         else {
@@ -1167,15 +712,14 @@ async fn drain_store_cursor(
             .await?;
             return Ok(());
         }
-        if events.is_empty() {
+        if raw_len == 0 {
             break;
         }
-        for ev in &events {
+        for ev in &visible_events {
             entries[idx].last_seq = entries[idx].last_seq.max(ev.seq);
             if hf.as_ref().is_none_or(|f| event_matches_handles(ev, f)) {
-                if let Ok(val) = serde_json::to_value(ev) {
+                if let Some(tagged) = serialize_sse_store_event(ev, &entries[idx].store_id) {
                     let ev_id = format_sse_event_id(entries, idx, ev.seq);
-                    let tagged = tag_value_store_id(val, &entries[idx].store_id);
                     sse_send(tx, Some(&ev_id), "store_event", &tagged).await?;
                     if ev.kind == crate::ui_construct::UI_CONSTRUCT_EVENT_KIND
                         && !ev.payload.is_null()
@@ -1184,11 +728,33 @@ async fn drain_store_cursor(
                             tag_value_store_id(ev.payload.clone(), &entries[idx].store_id);
                         sse_send(tx, Some(&ev_id), "ui_construct", &ctagged).await?;
                     }
+                    if matches!(
+                        ev.kind.as_str(),
+                        "view.instance.created"
+                            | "view.instance.updated"
+                            | "view.instance.moved"
+                            | "view.instance.deleted"
+                            | "view.instance.restored"
+                            | "view.class.saved"
+                            | "view.class.reverted"
+                            | "view.class.deleted"
+                            | "view.class.restored"
+                            | "view.journal.recovered"
+                    ) {
+                        sse_send(
+                            tx,
+                            Some(&ev_id),
+                            "plugin_status",
+                            &serde_json::json!({ "source": "views" }),
+                        )
+                        .await?;
+                    }
                 }
             }
         }
-        remaining = remaining.saturating_sub(events.len());
-        if events.len() < batch {
+        entries[idx].last_seq = entries[idx].last_seq.max(max_ev_seq);
+        remaining = remaining.saturating_sub(raw_len);
+        if raw_len < batch {
             break;
         }
     }
@@ -1242,6 +808,7 @@ struct SseLoopCtx {
     init_schema_version: Option<u64>,
     init_cursors: HashMap<String, RequestedStoreCursor>,
     hf: Option<Vec<Handle>>,
+    viewer_principal: String,
     agent_filter: Option<String>,
     watch_scope: crate::hot_reload::UiWatchScope,
     last_fp: crate::hot_reload::UiBuildFingerprint,
@@ -1265,7 +832,7 @@ async fn run_sse_loop(
     sse_send(&tx, None, "ready", &c.ready).await?;
     for idx in 0..cursors.entries.len() {
         if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
-            drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+            drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
             if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                 wake.notify_one();
             }
@@ -1297,7 +864,7 @@ async fn run_sse_loop(
                         cur.schema_version = meta.schema_version;
                         cur.last_seq = meta.head_seq;
                         cur.dirty.store(true, Ordering::Release);
-                        cur.cancel = spawn_store_push_bridge(
+                        (cur.cancel, cur.push_live) = spawn_store_push_bridge(
                             &cur.store,
                             c.hf.as_deref(),
                             Arc::clone(&cur.dirty),
@@ -1376,17 +943,17 @@ async fn run_sse_loop(
             _ = wake.notified() => {
                 for idx in 0..cursors.entries.len() {
                     if cursors.entries[idx].dirty.swap(false, Ordering::AcqRel) {
-                        drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+                        drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
                         if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                             wake.notify_one();
                         }
                     }
                 }
             }
-            _ = tokio::time::sleep(c.poll) => {
+            _ = tokio::time::sleep(sse_fallback_poll(&cursors.entries, c.poll)) => {
                 for idx in 0..cursors.entries.len() {
                     cursors.entries[idx].dirty.store(false, Ordering::Release);
-                    drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &tx).await?;
+                    drain_store_cursor(&mut cursors.entries, idx, c.hf.as_deref(), &c.viewer_principal, &tx).await?;
                     if cursors.entries[idx].dirty.load(Ordering::Acquire) {
                         wake.notify_one();
                     }
@@ -1396,6 +963,21 @@ async fn run_sse_loop(
     }
     stream_stop.cancel();
     Ok(())
+}
+
+fn sse_fallback_poll(entries: &[SseStoreCursor], configured: Duration) -> Duration {
+    // Remote-RPC stores already stream live commits over `store/watch` and run their own
+    // server-side WAL safety poll, so keep default fallback reconciliation gentle instead of
+    // sending 4-5 `store/sync_meta` RPCs/sec per open SSE stream. Explicit sub-default test
+    // intervals and local-only/unsubscribed cursors keep `configured` unchanged.
+    if configured >= Duration::from_millis(crate::DEFAULT_STORE_POLL_MS)
+        && !entries.is_empty()
+        && entries.iter().all(|e| e.push_live.load(Ordering::Acquire))
+    {
+        configured.max(PUSH_BACKED_SSE_FALLBACK_POLL)
+    } else {
+        configured
+    }
 }
 
 pub(crate) async fn handle_get_events(
@@ -1572,7 +1154,7 @@ pub(crate) async fn handle_get_events(
     let sse_view = opt_trimmed(q.get("view").map(String::as_str));
     let (drive_rx, _drive_guard) = state
         .ui_drive
-        .connect_sse(sse_principal, sse_tab_id, sse_visible, sse_view, sse_tainted)
+        .connect_sse(sse_principal.clone(), sse_tab_id, sse_visible, sse_view, sse_tainted)
         .map_err(|(st, msg)| ApiErr(st, msg.into()))?;
     let ctx = SseLoopCtx {
         _sse_guard: state.presence.track_sse(),
@@ -1597,6 +1179,7 @@ pub(crate) async fn handle_get_events(
         init_schema_version,
         init_cursors,
         hf,
+        viewer_principal: sse_principal,
         agent_filter,
         watch_scope,
         last_fp: init_fp,
@@ -1845,10 +1428,11 @@ mod tests {
             pending_expected_schema: None,
             fence_schema: false,
             dirty: Arc::new(AtomicBool::new(false)),
+            push_live: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
         let mut entries = vec![cursor];
-        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
@@ -1888,11 +1472,12 @@ mod tests {
             pending_expected_schema: None,
             fence_schema: false,
             dirty: Arc::new(AtomicBool::new(false)),
+            push_live: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
         let mut entries = vec![cursor];
         let filter = vec![Handle::parse("agent:someone-else").unwrap()];
-        drain_store_cursor(&mut entries, 0, Some(&filter), &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, Some(&filter), "human:owner", &tx).await.unwrap();
         drop(tx);
 
         let resp = Sse::new(ReceiverStream::new(rx)).into_response();
@@ -1914,6 +1499,7 @@ mod tests {
             pending_expected_schema: None,
             fence_schema: false,
             dirty: Arc::new(AtomicBool::new(false)),
+            push_live: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         }
     }
@@ -1963,8 +1549,8 @@ mod tests {
             mk_test_cursor("alpha", &store_a, 0),
         ];
         let (tx, rx) = mpsc::channel(32);
-        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
-        drain_store_cursor(&mut entries, 1, None, &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, "human:owner", &tx).await.unwrap();
         drop(tx);
         let wire = String::from_utf8(
             to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
@@ -2041,8 +1627,8 @@ mod tests {
         let mut entries = vec![mk_test_cursor("alpha", &store_a, 0), cur_b];
 
         let (tx, rx) = mpsc::channel(16);
-        drain_store_cursor(&mut entries, 0, None, &tx).await.unwrap();
-        drain_store_cursor(&mut entries, 1, None, &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 0, None, "human:owner", &tx).await.unwrap();
+        drain_store_cursor(&mut entries, 1, None, "human:owner", &tx).await.unwrap();
         drop(tx);
         let wire = String::from_utf8(
             to_bytes(Sse::new(ReceiverStream::new(rx)).into_response().into_body(), 1024 * 1024)
@@ -2070,12 +1656,220 @@ mod tests {
         assert!(wire.contains("event: resync"), "expected resync for beta: {wire}");
     }
 
+    fn parse_sse_store_events(wire: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for frame in wire.split("\n\n") {
+            let mut is_store_ev = false;
+            let mut data = String::new();
+            for line in frame.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    is_store_ev = ev.trim() == "store_event";
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(d.trim_start());
+                }
+            }
+            if is_store_ev && !data.is_empty() {
+                out.push(serde_json::from_str(&data).unwrap());
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn drain_store_cursor_enforces_visibility_and_store_scope_for_inline_and_omitted_puts() {
+        let store_a = impromptu_store::in_memory_store();
+        let store_b = impromptu_store::in_memory_store();
+        let owner = impromptu_store::Caller::new("human:owner");
+        let bob = impromptu_store::Caller::new("human:bob");
+        let agent_a = impromptu_store::Caller::new("agent:a");
+
+        store_a
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("pub-small".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"text": "hello-inline"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("owner-tag".into()),
+                    tags: vec!["visibility:owner_only".into()],
+                    body: json!({"secret": "owner-tag-secret"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("owner-body".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"visibility": "owner_only", "secret": "owner-body-secret"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .node_put(
+                &bob,
+                impromptu_store::NodePutReq {
+                    id: Some("bob-priv".into()),
+                    tags: vec!["visibility:private".into()],
+                    body: json!({"secret": "bob-private-secret"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        let big = "Z".repeat(impromptu_store::MAX_NODE_PUT_INLINE_BODY_BYTES);
+        store_a
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("owner-big".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"visibility": "owner_only", "blob": big}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("pub-big".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"blob": big}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store_a
+            .node_put(
+                &agent_a,
+                impromptu_store::NodePutReq {
+                    id: Some("agent-self".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"visibility": "self", "secret": "agent-a-only"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        // Out-of-scope store_b put must never appear when subscribed only to store_a.
+        store_b
+            .node_put(
+                &owner,
+                impromptu_store::NodePutReq {
+                    id: Some("other-store".into()),
+                    tags: vec!["note".into()],
+                    body: json!({"secret": "store-b-only"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+
+        let drain_for = |viewer: &'static str| {
+            let sa = store_a.clone();
+            async move {
+                let mut entries = vec![mk_test_cursor("alpha", &sa, 0)];
+                let (tx, rx) = mpsc::channel(32);
+                drain_store_cursor(&mut entries, 0, None, viewer, &tx).await.unwrap();
+                drop(tx);
+                let wire = String::from_utf8(
+                    to_bytes(
+                        Sse::new(ReceiverStream::new(rx)).into_response().into_body(),
+                        2 * 1024 * 1024,
+                    )
+                    .await
+                    .unwrap()
+                    .to_vec(),
+                )
+                .unwrap();
+                let evs = parse_sse_store_events(&wire);
+                (entries[0].last_seq, wire, evs)
+            }
+        };
+
+        // Agent subscriber: sees only public + own self node, advances cursor past filtered seq 7.
+        let (last_a, wire_a, evs_a) = drain_for("agent:a").await;
+        assert_eq!(last_a, 7);
+        let ids_a: Vec<&str> = evs_a.iter().filter_map(|e| e["payload"]["id"].as_str()).collect();
+        assert_eq!(ids_a, vec!["pub-small", "pub-big", "agent-self"]);
+        assert_eq!(evs_a[0]["store_id"], "alpha");
+        assert_eq!(evs_a[0]["payload"]["body"]["text"], "hello-inline");
+        assert_eq!(evs_a[0]["payload"]["updated_at"], evs_a[0]["created_at"]);
+        assert!(evs_a[1]["payload"].get("body").is_none());
+        assert_eq!(evs_a[1]["payload"]["body_omitted"], json!(true));
+        for forbidden in
+            ["owner-tag-secret", "owner-body-secret", "bob-private-secret", "owner-big", "store-b-only"]
+        {
+            assert!(!wire_a.contains(forbidden), "leaked {forbidden} to agent:a");
+        }
+
+        // Human owner: sees owner_only (inline + omitted) + public, never bob-priv or agent-self or store_b.
+        let (last_o, wire_o, evs_o) = drain_for("human:owner").await;
+        assert_eq!(last_o, 7);
+        let ids_o: Vec<&str> = evs_o.iter().filter_map(|e| e["payload"]["id"].as_str()).collect();
+        assert_eq!(ids_o, vec!["pub-small", "owner-tag", "owner-body", "owner-big", "pub-big"]);
+        assert!(!wire_o.contains("bob-private-secret"));
+        assert!(!wire_o.contains("agent-a-only"));
+        assert!(!wire_o.contains("store-b-only"));
+        assert!(evs_o[3]["payload"].get("body").is_none());
+        assert_eq!(evs_o[3]["payload"]["body_omitted"], json!(true));
+
+        // Human bob: sees bob-priv + owner_only + public, never agent-self.
+        let (_, _, evs_b) = drain_for("human:bob").await;
+        let ids_b: Vec<&str> = evs_b.iter().filter_map(|e| e["payload"]["id"].as_str()).collect();
+        assert_eq!(
+            ids_b,
+            vec!["pub-small", "owner-tag", "owner-body", "bob-priv", "owner-big", "pub-big"]
+        );
+    }
+
     #[test]
-    fn widget_frame_importmap_omits_imp_client() {
-        let manifest = crate::asset_pack::embedded_asset_manifest();
-        let imap = crate::frame::build_frame_importmap_json("http://127.0.0.1:7700", manifest);
-        assert!(!imap.contains("core/client"), "client.js leaked into frame importmap: {imap}");
-        assert!(!imap.contains("core/platform"), "platform.js leaked into frame importmap: {imap}");
-        assert!(imap.contains("core/transports/frame.js"));
+    fn sse_fallback_poll_backs_off_only_when_every_cursor_is_push_live() {
+        let s1 = impromptu_store::in_memory_store();
+        let s2 = impromptu_store::in_memory_store();
+        let default_poll = Duration::from_millis(crate::DEFAULT_STORE_POLL_MS);
+
+        // Empty cursor list preserves configured interval.
+        assert_eq!(sse_fallback_poll(&[], default_poll), default_poll);
+
+        let make = |id: &str, store: Store, live: bool| SseStoreCursor {
+            store_id: id.to_string(),
+            store,
+            store_uid: "u".to_string(),
+            schema_version: 2,
+            last_seq: 0,
+            pending_expected_uid: None,
+            pending_expected_schema: None,
+            fence_schema: false,
+            dirty: Arc::new(AtomicBool::new(false)),
+            push_live: Arc::new(AtomicBool::new(live)),
+            cancel: CancellationToken::new(),
+        };
+        let entries = vec![make("a", s1, true), make("b", s2, true)];
+        assert_eq!(sse_fallback_poll(&entries, default_poll), PUSH_BACKED_SSE_FALLBACK_POLL);
+
+        // Explicit larger configured poll is never shortened.
+        let slow = Duration::from_secs(12);
+        assert_eq!(sse_fallback_poll(&entries, slow), slow);
+
+        // Explicit sub-default test interval stays fast.
+        let fast = Duration::from_millis(25);
+        assert_eq!(sse_fallback_poll(&entries, fast), fast);
+
+        // If any cursor drops out of live push (or is unsubscribed), immediately revert to default.
+        entries[1].push_live.store(false, Ordering::Release);
+        assert_eq!(sse_fallback_poll(&entries, default_poll), default_poll);
     }
 }

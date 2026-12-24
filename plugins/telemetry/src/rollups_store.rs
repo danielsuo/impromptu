@@ -9,7 +9,9 @@ use crate::quota_types::LatencyStats;
 use crate::usage_cursors::{
     UsageSourceCursor, ROLLUP_BACKFILL_CURSOR_KEY, ROLLUP_BACKFILL_CURSOR_SOURCE_ID,
 };
-use crate::usage_events_store::{telemetry_store, UsageEventRecord};
+use crate::usage_events_store::{
+    scan_usage_events_on_target, telemetry_store, ScanOrder, UsageEventQuery, UsageEventRecord,
+};
 use impromptu_store::{
     epoch_now_ms, store_table, Caller, CommitOp, Filter, OrderBy, Precondition, SqlVal, Store,
     StoreRecord, TableQuery,
@@ -1233,76 +1235,22 @@ fn scan_raw_usage_events_range<F>(
     target: &Store,
     since_ms: i64,
     until_excl_ms: Option<i64>,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<(), String>
 where
     F: FnMut(UsageEvent) -> Result<(), String>,
 {
-    let mut cursor_ts = since_ms.max(0);
-    let mut prev_key: Option<(i64, String)> = None;
-    loop {
-        if until_excl_ms.is_some_and(|u| cursor_ts >= u) {
-            break;
-        }
-        let mut tq = TableQuery::new()
-            .filter(Filter::gte("ts_ms", cursor_ts))
-            .order_by(OrderBy::asc("ts_ms"))
-            .order_by(OrderBy::asc("event_id"))
-            .limit(STORE_QUERY_PAGE_LIMIT);
-        if let Some(until_excl) = until_excl_ms {
-            tq = tq.filter(Filter::lt("ts_ms", until_excl));
-        }
-        let batch = target.table_query::<UsageEventRecord>(tq)?;
-        let raw_len = batch.len();
-        if raw_len == 0 {
-            break;
-        }
-        let last_key = batch.last().map(|r| (r.ts_ms, r.event_id.clone()));
-        let mut appended = 0usize;
-        for rec in batch {
-            if prev_key
-                .as_ref()
-                .is_some_and(|(pt, pid)| (rec.ts_ms, rec.event_id.as_str()) <= (*pt, pid.as_str()))
-            {
-                continue;
-            }
-            on_event(rec.into_event()?)?;
-            appended += 1;
-        }
-        if raw_len < STORE_QUERY_PAGE_LIMIT {
-            break;
-        }
-        let Some((lts, lpk)) = last_key else {
-            break;
-        };
-        if appended == 0 {
-            let mut eq_pk = lpk;
-            loop {
-                let eq_q = TableQuery::new()
-                    .filter(Filter::eq("ts_ms", lts))
-                    .filter(Filter::gt("event_id", eq_pk.as_str()))
-                    .order_by(OrderBy::asc("event_id"))
-                    .limit(STORE_QUERY_PAGE_LIMIT);
-                let eq_batch = target.table_query::<UsageEventRecord>(eq_q)?;
-                let elen = eq_batch.len();
-                if let Some(last) = eq_batch.last() {
-                    eq_pk = last.event_id.clone();
-                }
-                for rec in eq_batch {
-                    on_event(rec.into_event()?)?;
-                }
-                if elen < STORE_QUERY_PAGE_LIMIT {
-                    break;
-                }
-            }
-            cursor_ts = lts.saturating_add(1);
-            prev_key = None;
-        } else {
-            cursor_ts = lts;
-            prev_key = Some((lts, lpk));
-        }
-    }
-    Ok(())
+    let until_ms = match until_excl_ms {
+        Some(u) if u <= 0 => return Ok(()),
+        Some(u) => Some(u - 1),
+        None => None,
+    };
+    let q = UsageEventQuery {
+        since_ms,
+        until_ms,
+        ..Default::default()
+    };
+    scan_usage_events_on_target(target, &q, ScanOrder::Asc, None, on_event)
 }
 
 /// Outcome of a single bounded [`rollup_backfill_step`] / [`rollup_backfill_step_paced`] slice.

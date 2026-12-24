@@ -1,0 +1,1445 @@
+//! End-to-end HTTP + SSE integration tests for `ui/src/agents_rpc.rs` over a real `impromptu_ui`
+//! server, `PluginHost`, in-process `impromptu_agents` coordinator, builtin opt-in runtime
+//! plugins (`claude`, `codex`, `acp`), and a live `[contracts] agent_runtime = 1` peer plugin:
+//! - Default opt-in posture (`default_enabled = false`), zero subprocess spawns, zero
+//!   `setup_required` Inbox spam, and automatic **Agent Runtimes** Settings grouping.
+//! - Fail-closed human-only / CSRF / taint / RBAC gating (`403` + `Cache-Control: no-store`) on
+//!   every `/api/agents/*` mutation route and zero plaintext secret leaks.
+//! - Full session lifecycle (`open`, `resume`, `fork`, `turn`, `steer`, `cancel`, `checkpoints`,
+//!   file-level `revert`, `close`), live `GET /api/agents/sessions/{id}/events` SSE streaming,
+//!   all 5 `POST /api/agents/interactions/{id}/reply` verdicts (`Allow`, `AlwaysAllow`, `Deny`,
+//!   `Answer`, `ElicitationResponse`) through `InboxBroker`, and `GET /api/agents/quota` unified
+//!   `effective_bucket_key` snapshots + verified `reset_at_ms` + auto-resume wake cancel.
+
+use agent_test_common::http::raw_http;
+use impromptu_agents::effective_bucket_key;
+use impromptu_agents::wire::{
+    agent_origin, AgentCapabilities, AgentEvent, AgentEventEnvelope, AgentRuntimeDescriptor,
+    AgentSessionSpec, AgentToolPolicy, AgentUsageReport, CancelReason, CredentialBinding,
+    DefaultAgentPreset, DisjointTokenUsage, DoorClass, ElicitationMode, InteractionDecision,
+    InteractionPayload, InteractionRequest, InteractionVerdict, MessageRole, QuestionOption,
+    QuestionPrompt, QuotaSnapshot, RuntimeSessionHandle, RuntimeUsageSnapshot, SessionCheckpoint,
+    SessionIsolation, SteerInput, TurnCompletionStatus, TurnFailure, TurnFailureCode, TurnInput,
+    UsageCallOutcome, UsageContextTier, UsageCost, UsageCostSource, UsageSourceKind,
+    METHOD_RUNTIME_DESCRIBE, METHOD_RUNTIME_INTERACTION_REPLY, METHOD_RUNTIME_SESSION_CLOSE,
+    METHOD_RUNTIME_SESSION_OPEN, METHOD_RUNTIME_SESSION_REVERT, METHOD_RUNTIME_TURN_CANCEL,
+    METHOD_RUNTIME_TURN_START, METHOD_RUNTIME_TURN_STEER, METHOD_RUNTIME_USAGE_SNAPSHOT,
+    NOTIFY_AGENT_EVENT,
+};
+use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_services::inbox::{INBOX_KIND_SETUP_REQUIRED, INBOX_NODE_KIND};
+use impromptu_services::plugin_host::PluginHostSetup;
+use impromptu_services::plugin_setup::{HostRecipeExecutor, HostSetupProbe};
+use impromptu_services::secrets::SecretStore;
+use impromptu_store::{epoch_now_ms, open_store_path, NodeQuery};
+use impromptu_turn::plugin::{PluginBuilder, PluginPeerSlot};
+
+fn rpc_err(msg: impl Into<String>) -> RpcError {
+    RpcError::new(RpcErrorCode::InternalError, msg.into())
+}
+use impromptu_ui::api_ui_drive::TurnTokenSpec;
+use impromptu_ui::{ServerConfig, ServerHandle};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+const SYNTH_PLUGIN_TOML: &str = r#"
+name = "synthrt"
+version = "0.1.0"
+rpc_version = 1
+distribution = "external-only"
+default_enabled = false
+description = "Synthetic agent_runtime=1 peer plugin for /api/agents/* HTTP/SSE integration tests."
+cmd = ["impromptu-synthrt"]
+handshake = true
+
+[contracts]
+agent_runtime = 1
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "synthrt"
+"x-title" = "Synthetic Runtime"
+
+[config_schema.properties]
+mode = { type = "string", default = "fast", title = "Mode", description = "Synthetic mode.", "x-reload" = "hot" }
+
+[[groups]]
+name = "synthrt"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Synthetic agent runtime."
+"#;
+
+struct SynthSession {
+    session_id: String,
+    cwd: PathBuf,
+    seq: u64,
+    steers: Vec<String>,
+    cancels: Vec<CancelReason>,
+    waiters: BTreeMap<String, oneshot::Sender<InteractionDecision>>,
+    decisions: Vec<InteractionDecision>,
+}
+
+#[derive(Default)]
+struct SynthRuntimeState {
+    next_id: AtomicU64,
+    sessions: Mutex<BTreeMap<String, SynthSession>>,
+}
+
+static SYNTH_STATE: std::sync::OnceLock<Arc<SynthRuntimeState>> = std::sync::OnceLock::new();
+static REGISTER_ONCE: Once = Once::new();
+
+fn synth_state() -> Arc<SynthRuntimeState> {
+    Arc::clone(SYNTH_STATE.get_or_init(|| Arc::new(SynthRuntimeState::default())))
+}
+
+fn synth_descriptor() -> AgentRuntimeDescriptor {
+    AgentRuntimeDescriptor {
+        runtime_id: "synthrt".into(),
+        display_name: "Synthetic Runtime".into(),
+        provider_family: "synthetic".into(),
+        runtime_version: Some("1.0.0".into()),
+        capabilities: AgentCapabilities {
+            resume: true,
+            fork: true,
+            revert: true,
+            steer: true,
+            cancel: true,
+            mcp_attach: true,
+            hooks: true,
+            interactive_permissions: true,
+            interactive_questions: true,
+            interactive_elicitation: true,
+            subagents: false,
+            live_usage: true,
+            live_quota: true,
+        },
+        config_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+        }),
+        default_config: json!({}),
+        default_preset: DefaultAgentPreset {
+            agent_id: "synthrt".into(),
+            display_name: Some("Synthetic Agent".into()),
+            model: Some("synth-pro".into()),
+            effort: Some("high".into()),
+            mcp_capabilities: vec![],
+            system_prompt_append: None,
+            isolation: SessionIsolation::Shared,
+            tool_policy: AgentToolPolicy::default(),
+        },
+    }
+}
+
+async fn emit_synth_event(
+    peer: &PluginPeerSlot,
+    state: &SynthRuntimeState,
+    rsid: &str,
+    turn_id: Option<String>,
+    event: AgentEvent,
+) {
+    let env = {
+        let mut g = state.sessions.lock().unwrap();
+        let Some(s) = g.get_mut(rsid) else { return };
+        s.seq += 1;
+        AgentEventEnvelope {
+            seq: s.seq,
+            ts_ms: epoch_now_ms(),
+            session_id: s.session_id.clone(),
+            runtime_id: "synthrt".into(),
+            origin: agent_origin("synthrt"),
+            turn_id,
+            event,
+        }
+    };
+    if let (Ok(val), Some(p)) = (serde_json::to_value(env), peer.wait().await) {
+        let _ = p.notify(NOTIFY_AGENT_EVENT, val).await;
+    }
+}
+
+fn build_synth_plugin(state: Arc<SynthRuntimeState>) -> PluginBuilder {
+    let mut b = PluginBuilder::new("synthrt").version("0.1.0");
+    let peer = b.slot().clone();
+
+    b = b.rpc_method(METHOD_RUNTIME_DESCRIBE, move |_p: Value| async move {
+        serde_json::to_value(synth_descriptor()).map_err(|e| rpc_err(e.to_string()))
+    });
+
+    let st_open = Arc::clone(&state);
+    b = b.rpc_method(METHOD_RUNTIME_SESSION_OPEN, move |p: Value| {
+        let st = Arc::clone(&st_open);
+        async move {
+            let spec_val = p.get("spec").cloned().unwrap_or(p);
+            let spec: AgentSessionSpec =
+                serde_json::from_value(spec_val).map_err(|e| rpc_err(format!("bad spec: {e}")))?;
+            let n = st.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let rsid = format!("synth-rs-{n}");
+            st.sessions.lock().unwrap().insert(
+                rsid.clone(),
+                SynthSession {
+                    session_id: spec.session_id,
+                    cwd: PathBuf::from(spec.cwd),
+                    seq: 0,
+                    steers: Vec::new(),
+                    cancels: Vec::new(),
+                    waiters: BTreeMap::new(),
+                    decisions: Vec::new(),
+                },
+            );
+            serde_json::to_value(RuntimeSessionHandle {
+                runtime_session_id: rsid,
+                resolved_model: spec.model.or_else(|| Some("synth-pro".into())),
+                resolved_account_id: Some("acct_live".into()),
+                initial_checkpoint: None,
+            })
+            .map_err(|e| rpc_err(e.to_string()))
+        }
+    });
+
+    let st_turn = Arc::clone(&state);
+    let peer_turn = peer.clone();
+    b = b.rpc_method(METHOD_RUNTIME_TURN_START, move |p: Value| {
+        let st = Arc::clone(&st_turn);
+        let peer = peer_turn.clone();
+        async move {
+            let rsid = p["runtime_session_id"]
+                .as_str()
+                .ok_or_else(|| rpc_err("missing runtime_session_id"))?
+                .to_string();
+            let input: TurnInput =
+                serde_json::from_value(p["payload"].clone()).map_err(|e| rpc_err(e.to_string()))?;
+            let cwd = st
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&rsid)
+                .ok_or_else(|| rpc_err("unknown rsid"))?
+                .cwd
+                .clone();
+
+            tokio::spawn(async move {
+                let tid = input.turn_id.clone();
+                let prompt = input.prompt.clone();
+                if let Some(rest) = prompt.strip_prefix("write:") {
+                    if let Some((rel, content)) = rest.split_once('=') {
+                        let target = cwd.join(rel);
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&target, content.as_bytes());
+                    }
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::MessageDelta {
+                            role: MessageRole::Assistant,
+                            delta: format!("wrote {rest}"),
+                            item_id: None,
+                        },
+                    )
+                    .await;
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid,
+                            status: TurnCompletionStatus::Completed,
+                            message: Some(format!("wrote {rest}")),
+                            stop_reason: Some("end_turn".into()),
+                            error: None,
+                            usage: None,
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+                } else if let Some(kind) = prompt.strip_prefix("interact:") {
+                    let iid = format!("ix-{tid}");
+                    let payload = match kind {
+                        "question" => InteractionPayload::Question {
+                            questions: vec![QuestionPrompt {
+                                id: "q1".into(),
+                                prompt: "Pick rollout mode".into(),
+                                options: vec![
+                                    QuestionOption {
+                                        id: "canary".into(),
+                                        label: "Canary".into(),
+                                        description: None,
+                                    },
+                                    QuestionOption {
+                                        id: "full".into(),
+                                        label: "Full".into(),
+                                        description: None,
+                                    },
+                                ],
+                                multi_select: false,
+                                allow_free_text: false,
+                            }],
+                        },
+                        "elicitation" => InteractionPayload::Elicitation {
+                            server_name: "corp-mcp".into(),
+                            message: "Provide ticket ID".into(),
+                            mode: ElicitationMode::Form,
+                            requested_schema: Some(json!({
+                                "type": "object",
+                                "properties": { "ticket": { "type": "string" } },
+                                "required": ["ticket"]
+                            })),
+                            url: None,
+                        },
+                        _ => InteractionPayload::Permission {
+                            tool_name: format!("deploy_{kind}"),
+                            door: if kind == "always_case" {
+                                DoorClass::TwoWay
+                            } else {
+                                DoorClass::OneWay
+                            },
+                            scope: Some("workspace".into()),
+                            input_preview: json!({ "target": kind }),
+                            reason: Some(format!("Action {kind}")),
+                        },
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut g = st.sessions.lock().unwrap();
+                        if let Some(s) = g.get_mut(&rsid) {
+                            s.waiters.insert(iid.clone(), tx);
+                        }
+                    }
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::InteractionRequested {
+                            request: InteractionRequest {
+                                interaction_id: iid,
+                                title: format!("Confirm {kind}"),
+                                timeout_ms: Some(15_000),
+                                payload,
+                            },
+                        },
+                    )
+                    .await;
+                    let verdict = rx
+                        .await
+                        .map(|d| format!("{:?}", d.verdict))
+                        .unwrap_or_else(|_| "closed".into());
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid,
+                            status: TurnCompletionStatus::Completed,
+                            message: Some(format!("resolved:{verdict}")),
+                            stop_reason: Some("end_turn".into()),
+                            error: None,
+                            usage: None,
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+                } else if prompt == "hold" {
+                    // Hold turn active so steer + cancel can run against it.
+                    for _ in 0..200 {
+                        let cancelled = st
+                            .sessions
+                            .lock()
+                            .unwrap()
+                            .get(&rsid)
+                            .map(|s| !s.cancels.is_empty())
+                            .unwrap_or(true);
+                        if cancelled {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid,
+                            status: TurnCompletionStatus::Interrupted,
+                            message: None,
+                            stop_reason: Some("cancelled".into()),
+                            error: None,
+                            usage: None,
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+                } else if prompt == "ratelimit" {
+                    let now = epoch_now_ms();
+                    let reset_at_ms = now + 90_000;
+                    let cred = CredentialBinding::Subscription {
+                        account_id: "acct_live".into(),
+                        plan_tier: Some("pro".into()),
+                        windows: vec!["5h".into()],
+                    };
+                    let bucket_key =
+                        effective_bucket_key("synthetic", "synthrt", &cred).expect("bucket");
+                    let report = AgentUsageReport {
+                        provider_family: "synthetic".into(),
+                        model: "synth-pro".into(),
+                        credential: cred,
+                        tokens: DisjointTokenUsage {
+                            uncached_input_tokens: 500,
+                            output_tokens: 40,
+                            ..DisjointTokenUsage::default()
+                        },
+                        cost: UsageCost {
+                            cost_source: UsageCostSource::SubscriptionShadow,
+                            ..UsageCost::default()
+                        },
+                        call: UsageCallOutcome {
+                            status_code: Some(429),
+                            rate_limited: true,
+                            retry_after_ms: Some(90_000),
+                            ..UsageCallOutcome::default()
+                        },
+                        source_kind: UsageSourceKind::LiveTurn,
+                        context_tier: UsageContextTier::Standard,
+                        fast_mode: false,
+                        dedup_key: None,
+                        request_id: None,
+                        quota_profiles: vec![],
+                        quota_snapshots: vec![QuotaSnapshot {
+                            id: String::new(),
+                            bucket_key,
+                            constraint_id: "5h".into(),
+                            ts_ms: now,
+                            remaining_fraction: Some(0.0),
+                            remaining_units: Some(0.0),
+                            limit_units: Some(100.0),
+                            reset_at_ms: Some(reset_at_ms),
+                            local_mine: None,
+                            account_mine: None,
+                            pool_total: None,
+                            errors_429: 1,
+                            latency_p50_ms: Some(30),
+                            meta: None,
+                        }],
+                        extra: json!({}),
+                    };
+                    let mut failure =
+                        TurnFailure::new(TurnFailureCode::QuotaBlocked, "5h quota exhausted");
+                    failure.retryable = true;
+                    emit_synth_event(
+                        &peer,
+                        &st,
+                        &rsid,
+                        Some(tid.clone()),
+                        AgentEvent::TurnCompleted {
+                            turn_id: tid,
+                            status: TurnCompletionStatus::Failed,
+                            message: None,
+                            stop_reason: Some("rate_limited".into()),
+                            error: Some(failure),
+                            usage: Some(Box::new(report)),
+                            checkpoint: None,
+                        },
+                    )
+                    .await;
+                }
+            });
+            Ok(json!({ "ok": true }))
+        }
+    });
+
+    let st_steer = Arc::clone(&state);
+    b = b.rpc_method(METHOD_RUNTIME_TURN_STEER, move |p: Value| {
+        let st = Arc::clone(&st_steer);
+        async move {
+            let rsid = p["runtime_session_id"]
+                .as_str()
+                .ok_or_else(|| rpc_err("missing rsid"))?;
+            let inp: SteerInput =
+                serde_json::from_value(p["payload"].clone()).map_err(|e| rpc_err(e.to_string()))?;
+            if let Some(s) = st.sessions.lock().unwrap().get_mut(rsid) {
+                s.steers.push(inp.prompt);
+            }
+            Ok(json!({ "ok": true }))
+        }
+    });
+
+    let st_cancel = Arc::clone(&state);
+    b = b.rpc_method(METHOD_RUNTIME_TURN_CANCEL, move |p: Value| {
+        let st = Arc::clone(&st_cancel);
+        async move {
+            let rsid = p["runtime_session_id"]
+                .as_str()
+                .ok_or_else(|| rpc_err("missing rsid"))?;
+            let reason: CancelReason =
+                serde_json::from_value(p.get("reason").cloned().unwrap_or_else(|| json!("user")))
+                    .unwrap_or(CancelReason::UserRequested);
+            if let Some(s) = st.sessions.lock().unwrap().get_mut(rsid) {
+                s.cancels.push(reason);
+            }
+            Ok(json!({ "ok": true }))
+        }
+    });
+
+    let st_reply = Arc::clone(&state);
+    b = b.rpc_method(METHOD_RUNTIME_INTERACTION_REPLY, move |p: Value| {
+        let st = Arc::clone(&st_reply);
+        async move {
+            let rsid = p["runtime_session_id"]
+                .as_str()
+                .ok_or_else(|| rpc_err("missing rsid"))?;
+            let decision: InteractionDecision =
+                serde_json::from_value(p["payload"].clone()).map_err(|e| rpc_err(e.to_string()))?;
+            let mut g = st.sessions.lock().unwrap();
+            let s = g.get_mut(rsid).ok_or_else(|| rpc_err("unknown rsid"))?;
+            s.decisions.push(decision.clone());
+            if let Some(tx) = s.waiters.remove(&decision.interaction_id) {
+                let _ = tx.send(decision);
+            }
+            Ok(json!({ "ok": true }))
+        }
+    });
+
+    b = b.rpc_method(METHOD_RUNTIME_SESSION_REVERT, move |p: Value| async move {
+        let ckpt: SessionCheckpoint =
+            serde_json::from_value(p["payload"].clone()).map_err(|e| rpc_err(e.to_string()))?;
+        serde_json::to_value(ckpt).map_err(|e| rpc_err(e.to_string()))
+    });
+
+    let st_close = Arc::clone(&state);
+    b = b.rpc_method(METHOD_RUNTIME_SESSION_CLOSE, move |p: Value| {
+        let st = Arc::clone(&st_close);
+        async move {
+            if let Some(rsid) = p["runtime_session_id"].as_str() {
+                st.sessions.lock().unwrap().remove(rsid);
+            }
+            Ok(json!({ "ok": true }))
+        }
+    });
+
+    b = b.rpc_method(METHOD_RUNTIME_USAGE_SNAPSHOT, move |_p: Value| async move {
+        serde_json::to_value(RuntimeUsageSnapshot::default()).map_err(|e| rpc_err(e.to_string()))
+    });
+
+    b
+}
+
+fn ensure_builtins_registered() {
+    let st = synth_state();
+    REGISTER_ONCE.call_once(move || {
+        register_builtin_plugins(vec![
+            BuiltinEntry::new(
+                "agents",
+                "impromptu-agents",
+                Some(impromptu_agents::AGENTS_PLUGIN_TOML),
+                |launch, r, w| async move {
+                    impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                },
+            ),
+            BuiltinEntry::new(
+                "claude",
+                "impromptu-claude",
+                Some(include_str!("../../plugins/claude/plugin.toml")),
+                |_launch, r, w| async move { impromptu_claude::run_plugin_io(r, w).await },
+            ),
+            BuiltinEntry::new(
+                "codex",
+                "impromptu-codex",
+                Some(include_str!("../../plugins/codex/plugin.toml")),
+                |_launch, r, w| async move { impromptu_codex::run_plugin_io(r, w).await },
+            ),
+            BuiltinEntry::new(
+                "acp",
+                "impromptu-acp",
+                Some(include_str!("../../plugins/acp/plugin.toml")),
+                |_launch, r, w| async move { impromptu_acp::run_plugin_io(r, w).await },
+            ),
+            BuiltinEntry::new(
+                "synthrt",
+                "impromptu-synthrt",
+                Some(SYNTH_PLUGIN_TOML),
+                move |_launch, r, w| {
+                    let st = Arc::clone(&st);
+                    async move { build_synth_plugin(st).serve_io(r, w).await }
+                },
+            ),
+        ]);
+    });
+}
+
+async fn start_server(cfg: ServerConfig) -> Result<ServerHandle, String> {
+    ensure_builtins_registered();
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    impromptu_ui::start_server(cfg).await
+}
+
+async fn http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let has_origin = extra
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("origin") || k.eq_ignore_ascii_case("x-omit-origin"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if !matches!(method, "GET" | "HEAD") && !has_origin {
+        headers.push(("Origin", origin.as_str()));
+    }
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    for &(k, v) in extra {
+        if !k.eq_ignore_ascii_case("x-omit-origin") {
+            headers.push((k, v));
+        }
+    }
+    let resp = raw_http(addr, method, path, &headers, body).await;
+    (resp.status, resp.body().to_string(), resp.headers)
+}
+
+fn assert_no_store(headers: &str, label: &str) {
+    let ok = headers.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("cache-control:") && lower.contains("no-store")
+    });
+    assert!(ok, "{label} missing Cache-Control: no-store: {headers}");
+}
+
+async fn wait_for_json<F>(addr: SocketAddr, path: &str, label: &str, pred: F) -> Value
+where
+    F: Fn(&Value) -> bool,
+{
+    let mut last = String::new();
+    for _ in 0..80 {
+        let (st, body, hdrs) = http_call(addr, "GET", path, &[], None).await;
+        if st == 200 {
+            assert_no_store(&hdrs, path);
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                if pred(&v) {
+                    return v;
+                }
+            }
+        }
+        last = format!("status={st} body={body}");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    panic!("timed out waiting for {label} on {path}: {last}");
+}
+
+fn write_plugin_manifests(root: &std::path::Path) -> Vec<PathBuf> {
+    let specs: &[(&str, &str)] = &[
+        ("agents", impromptu_agents::AGENTS_PLUGIN_TOML),
+        ("claude", include_str!("../../plugins/claude/plugin.toml")),
+        ("codex", include_str!("../../plugins/codex/plugin.toml")),
+        ("acp", include_str!("../../plugins/acp/plugin.toml")),
+        ("synthrt", SYNTH_PLUGIN_TOML),
+    ];
+    let mut dirs = Vec::new();
+    for (name, toml_src) in specs {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("plugin.toml"), toml_src).unwrap();
+        dirs.push(d);
+    }
+    dirs
+}
+
+#[tokio::test]
+async fn agents_rpc_opt_in_posture_auth_403_lifecycle_interactions_checkpoints_quota_and_sse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let secret_store =
+        Arc::new(SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(false));
+    let plugin_dirs = write_plugin_manifests(&tmp.path().join("plugins"));
+    let paths_toml: String = plugin_dirs
+        .iter()
+        .map(|d| format!("\"{}\"", d.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!("[plugins]\npaths = [{paths_toml}]\n\n[plugins.agents]\nenabled = true\n"),
+    )
+    .unwrap();
+    let setup_rt = PluginHostSetup {
+        secret_store: Arc::clone(&secret_store),
+        probe: Arc::new(HostSetupProbe::default()),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: Some(Arc::new(store.clone())),
+    };
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots(plugin_dirs)
+        .with_plugin_setup(setup_rt);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. AC3 + EC4: claude, codex, acp are discovered with default_enabled=false, enabled=false,
+    //    settings_group="agent_runtimes" ("Agent Runtimes"), and ZERO setup_required Inbox cards.
+    let runtimes_init = wait_for_json(
+        addr,
+        "/api/agents/runtimes",
+        "agents plugin online with builtin runtimes",
+        |v| {
+            v["agents_plugin_running"] == json!(true)
+                && v["runtimes"]
+                    .as_array()
+                    .map(|a| a.len() >= 4)
+                    .unwrap_or(false)
+        },
+    )
+    .await;
+    assert_eq!(runtimes_init["contract_group"], "agent_runtimes");
+    assert_eq!(runtimes_init["contract_group_title"], "Agent Runtimes");
+    for opt_in in ["claude", "codex", "acp"] {
+        let row = runtimes_init["runtimes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["plugin_id"] == opt_in)
+            .unwrap_or_else(|| panic!("missing builtin runtime {opt_in}: {runtimes_init}"));
+        assert_eq!(row["default_enabled"], false, "{opt_in} must be opt-in");
+        assert_eq!(
+            row["enabled"], false,
+            "{opt_in} must stay disabled by default"
+        );
+        assert_eq!(
+            row["running"], false,
+            "{opt_in} must not spawn when disabled"
+        );
+    }
+    let setup_inbox: Vec<_> = store
+        .node_query(NodeQuery {
+            tags: vec![INBOX_NODE_KIND.into()],
+            limit: None,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|n| {
+            n.body.get("inbox_kind").and_then(Value::as_str) == Some(INBOX_KIND_SETUP_REQUIRED)
+                && n.body.get("status").and_then(Value::as_str) == Some("pending")
+        })
+        .collect();
+    assert!(
+        setup_inbox.is_empty(),
+        "disabled opt-in runtimes must emit 0 setup_required Inbox cards, got {setup_inbox:?}"
+    );
+
+    // Settings endpoint groups [contracts] agent_runtime = 1 plugins under "Agent Runtimes".
+    let (st_set, set_body, _) = http_call(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st_set, 200, "GET /api/settings: {set_body}");
+    let set_json: Value = serde_json::from_str(&set_body).unwrap();
+    for opt_in in ["claude", "codex", "acp"] {
+        let sec = set_json["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["plugin"] == opt_in)
+            .unwrap_or_else(|| panic!("missing settings section for {opt_in}"));
+        assert_eq!(sec["contractGroup"], "agent_runtimes");
+        assert_eq!(sec["contractGroupTitle"], "Agent Runtimes");
+    }
+
+    // Write-only secret stored for claude never leaks in /api/agents/runtimes or /api/plugins/setup.
+    let secret_val = "synth-test-token-never-echo-778899";
+    let (st_put, put_body, put_hdrs) = http_call(
+        addr,
+        "PUT",
+        "/api/plugins/claude/secrets",
+        &[],
+        Some(&json!({ "key": "ANTHROPIC_API_KEY", "value": secret_val }).to_string()),
+    )
+    .await;
+    assert_eq!(st_put, 200, "PUT secret: {put_body}");
+    assert_no_store(&put_hdrs, "PUT secret");
+    assert!(!put_body.contains(secret_val));
+    let (st_get_sec, _, _) = http_call(addr, "GET", "/api/plugins/claude/secrets", &[], None).await;
+    assert_eq!(
+        st_get_sec, 405,
+        "GET secrets must stay unmounted (write-only)"
+    );
+    let (st_rt_probe, rt_probe_body, rt_probe_hdrs) =
+        http_call(addr, "GET", "/api/agents/runtimes?probe=true", &[], None).await;
+    assert_eq!(st_rt_probe, 200);
+    assert_no_store(&rt_probe_hdrs, "GET /api/agents/runtimes?probe=true");
+    assert!(
+        !rt_probe_body.contains(secret_val),
+        "plaintext secret leaked in /api/agents/runtimes"
+    );
+
+    // 2. AC1 + EC1: Fail-closed human-only / CSRF / taint / agent-token 403 checks on mutations.
+    let agent_tok = srv
+        .mint_turn_token(TurnTokenSpec::new("turn-1", "agent:worker-untrusted"))
+        .expect("mint agent turn token");
+    assert!(srv.mark_turn_tainted("turn-1"));
+    // Tainted GET also fails closed (403 + no-store).
+    for get_route in [
+        "/api/agents/runtimes",
+        "/api/agents/sessions",
+        "/api/agents/interactions",
+        "/api/agents/quota",
+    ] {
+        let (st_tg, _, htg) =
+            http_call(addr, "GET", get_route, &[("x-imp-tainted", "1")], None).await;
+        assert_eq!(st_tg, 403, "tainted GET must be 403 on {get_route}");
+        assert_no_store(&htg, get_route);
+    }
+    let mutation_routes = [
+        (
+            "/api/agents/sessions",
+            json!({ "mode": "open", "agent_id": "synthrt" }),
+        ),
+        ("/api/agents/sessions/s1/turn", json!({ "prompt": "hi" })),
+        ("/api/agents/sessions/s1/steer", json!({ "text": "stop" })),
+        ("/api/agents/sessions/s1/cancel", json!({})),
+        (
+            "/api/agents/sessions/s1/revert",
+            json!({ "checkpoint_id": "c1" }),
+        ),
+        ("/api/agents/sessions/s1/close", json!({})),
+        ("/api/agents/sessions/s1/quota-wake/cancel", json!({})),
+        (
+            "/api/agents/interactions/ix-1/reply",
+            json!({ "verdict": "deny" }),
+        ),
+    ];
+    for (route, payload) in &mutation_routes {
+        let body_s = payload.to_string();
+        // Cross-site Origin -> 403
+        let (st_evil, _, h1) = http_call(
+            addr,
+            "POST",
+            route,
+            &[("Origin", "https://evil.example")],
+            Some(&body_s),
+        )
+        .await;
+        assert_eq!(st_evil, 403, "cross-site Origin must be 403 on {route}");
+        assert_no_store(&h1, route);
+
+        // Sec-Fetch-Site: cross-site -> 403
+        let (st_sfs, _, h2) = http_call(
+            addr,
+            "POST",
+            route,
+            &[("x-omit-origin", "1"), ("Sec-Fetch-Site", "cross-site")],
+            Some(&body_s),
+        )
+        .await;
+        assert_eq!(
+            st_sfs, 403,
+            "Sec-Fetch-Site: cross-site must be 403 on {route}"
+        );
+        assert_no_store(&h2, route);
+
+        // Tainted caller -> 403
+        let (st_taint, _, h3) = http_call(
+            addr,
+            "POST",
+            route,
+            &[("x-impromptu-tainted", "true")],
+            Some(&body_s),
+        )
+        .await;
+        assert_eq!(st_taint, 403, "tainted caller must be 403 on {route}");
+        assert_no_store(&h3, route);
+
+        // Tainted turn token -> 403
+        let (st_tok, _, h3b) = http_call(
+            addr,
+            "POST",
+            route,
+            &[("x-imp-turn-token", agent_tok.as_str())],
+            Some(&body_s),
+        )
+        .await;
+        assert_eq!(st_tok, 403, "tainted turn token must be 403 on {route}");
+        assert_no_store(&h3b, route);
+
+        // Non-human agent principal & webmcp source -> 403
+        for (k, v) in [
+            ("x-impromptu-principal", "agent:worker-untrusted"),
+            ("x-impromptu-source", "webmcp"),
+            ("x-impromptu-provenance", "untrusted_data"),
+        ] {
+            let (st_agent, _, h4) = http_call(addr, "POST", route, &[(k, v)], Some(&body_s)).await;
+            assert_eq!(st_agent, 403, "{k}={v} must be 403 on {route}");
+            assert_no_store(&h4, route);
+        }
+    }
+
+    // 3. Enable synthrt through the exact real UI route (POST /api/plugins/{id}/enable +
+    //    PATCH /api/settings plugins.groups.{id}.enabled = true) and drive every /api/agents/* route!
+    let base_hash = set_json["file"]["baseHash"]
+        .as_str()
+        .expect("settings file.baseHash");
+    let (st_en_set, en_set_body, _) = http_call(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(
+            &json!({
+                "baseHash": base_hash,
+                "ops": [{ "op": "set", "path": "plugins.synthrt.enabled", "value": true }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_en_set, 200,
+        "PATCH /api/settings enable synthrt: {en_set_body}"
+    );
+    let (st_tog, tog_body, _) = http_call(
+        addr,
+        "POST",
+        "/api/plugins/synthrt/toggle",
+        &[],
+        Some(&json!({ "enabled": true }).to_string()),
+    )
+    .await;
+    assert_eq!(st_tog, 200, "POST /api/plugins/synthrt/toggle: {tog_body}");
+
+    let rt_live = wait_for_json(
+        addr,
+        "/api/agents/runtimes",
+        "synthrt running & synced",
+        |v| {
+            v["runtimes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["plugin_id"] == "synthrt"))
+                .map(|r| {
+                    r["running"] == json!(true)
+                        && r["registered"] == json!(true)
+                        && r["setup"]["state"] == json!("ready")
+                        && r["runtime_id"] == json!("synthrt")
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    let synth_row = rt_live["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["plugin_id"] == "synthrt")
+        .unwrap();
+    assert_eq!(synth_row["capabilities"]["revert"], true);
+    assert_eq!(synth_row["default_preset"]["model"], "synth-pro");
+    assert_eq!(synth_row["models"], json!(["synth-pro"]));
+
+    // Open session in isolated workspace directory.
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("app.rs"), b"fn main() { println!(\"v0\"); }\n").unwrap();
+
+    let (st_open, open_body, open_hdrs) = http_call(
+        addr,
+        "POST",
+        "/api/agents/sessions",
+        &[],
+        Some(
+            &json!({
+                "mode": "open",
+                "agent_id": "synthrt",
+                "cwd": ws.to_string_lossy(),
+                "model_override": "synth-pro"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_open, 201,
+        "POST /api/agents/sessions (open): {open_body}"
+    );
+    assert_no_store(&open_hdrs, "POST /api/agents/sessions");
+    let opened: Value = serde_json::from_str(&open_body).unwrap();
+    let sid = opened["session"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string();
+
+    // Open live SSE subscription before starting turn 1.
+    let mut sse_stream = TcpStream::connect(addr).await.expect("connect sse");
+    let sse_req = format!(
+        "GET /api/agents/sessions/{sid}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+        addr.port()
+    );
+    sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+
+    // GET /api/agents/sessions lists the newly opened session.
+    let (st_list, list_body, list_hdrs) =
+        http_call(addr, "GET", "/api/agents/sessions", &[], None).await;
+    assert_eq!(st_list, 200, "GET /api/agents/sessions: {list_body}");
+    assert_no_store(&list_hdrs, "GET /api/agents/sessions");
+    let listed: Value = serde_json::from_str(&list_body).unwrap();
+    assert!(listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["session_id"] == sid));
+
+    // Turn 1 + Turn 2 mutate app.rs and create extra.txt, capturing deterministic checkpoints.
+    for (p, expected) in [("write:app.rs=v1\n", "v1\n"), ("write:app.rs=v2\n", "v2\n")] {
+        let (st_t, tb, th) = http_call(
+            addr,
+            "POST",
+            &format!("/api/agents/sessions/{sid}/turn"),
+            &[],
+            Some(&json!({ "prompt": p, "wait": true }).to_string()),
+        )
+        .await;
+        assert_eq!(st_t, 200, "POST turn ({p}): {tb}");
+        assert_no_store(&th, "POST turn");
+        assert_eq!(fs::read_to_string(ws.join("app.rs")).unwrap(), expected);
+    }
+
+    // Verify SSE stream emitted no-store headers and live agent.event data frames.
+    let mut sse_buf = vec![0_u8; 8192];
+    let mut sse_acc = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(250), sse_stream.read(&mut sse_buf)).await
+        {
+            if n == 0 {
+                break;
+            }
+            sse_acc.push_str(&String::from_utf8_lossy(&sse_buf[..n]));
+            if sse_acc.contains("wrote app.rs=v1") {
+                break;
+            }
+        }
+    }
+    assert!(
+        sse_acc.to_ascii_lowercase().contains("text/event-stream"),
+        "SSE must return text/event-stream: {sse_acc}"
+    );
+    assert!(
+        sse_acc.contains("wrote app.rs=v1"),
+        "SSE must deliver live turn event payload: {sse_acc}"
+    );
+    drop(sse_stream);
+
+    // Checkpoints list & atomic file-level revert back to turn-1 checkpoint ("v1\n").
+    let (st_ck, ck_body, ck_hdrs) = http_call(
+        addr,
+        "GET",
+        &format!("/api/agents/sessions/{sid}/checkpoints"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_ck, 200, "GET checkpoints: {ck_body}");
+    assert_no_store(&ck_hdrs, "GET checkpoints");
+    let ck_json: Value = serde_json::from_str(&ck_body).unwrap();
+    let ckpt1_id = ck_json["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["turn_seq"] == json!(1))
+        .and_then(|c| c["checkpoint_id"].as_str())
+        .unwrap_or_else(|| panic!("missing turn_seq=1 checkpoint: {ck_body}"))
+        .to_string();
+
+    let ckpt2_id = ck_json["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["turn_seq"] == json!(2))
+        .and_then(|c| c["checkpoint_id"].as_str())
+        .unwrap_or_else(|| panic!("missing turn_seq=2 checkpoint: {ck_body}"))
+        .to_string();
+
+    // Missing checkpoint returns exact 404 not_found without corrupting workspace.
+    let (st_bad_rev, bad_rev_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/revert"),
+        &[],
+        Some(&json!({ "checkpoint_id": "ckpt-missing" }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        st_bad_rev, 404,
+        "missing checkpoint must return 404: {bad_rev_body}"
+    );
+    let bad_rev_json: Value = serde_json::from_str(&bad_rev_body).unwrap();
+    assert_eq!(bad_rev_json["code"], json!("not_found"), "{bad_rev_body}");
+    assert_eq!(fs::read_to_string(ws.join("app.rs")).unwrap(), "v2\n");
+
+    let (st_rev, rev_body, rev_hdrs) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/revert"),
+        &[],
+        Some(&json!({ "checkpoint_id": ckpt1_id }).to_string()),
+    )
+    .await;
+    assert_eq!(st_rev, 200, "POST revert: {rev_body}");
+    assert_no_store(&rev_hdrs, "POST revert");
+    assert_eq!(
+        fs::read_to_string(ws.join("app.rs")).unwrap(),
+        "v1\n",
+        "POST /revert must atomically restore turn-1 file contents"
+    );
+
+    // Reverting to the now-superseded turn-2 checkpoint returns exact 409 superseded.
+    let (st_sup, sup_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/revert"),
+        &[],
+        Some(&json!({ "checkpoint_id": ckpt2_id }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        st_sup, 409,
+        "superseded checkpoint must return 409: {sup_body}"
+    );
+    let sup_json: Value = serde_json::from_str(&sup_body).unwrap();
+    assert_eq!(sup_json["code"], json!("superseded"), "{sup_body}");
+    assert_eq!(fs::read_to_string(ws.join("app.rs")).unwrap(), "v1\n");
+
+    // Reverting another session to `sid`'s checkpoint returns exact 403 ownership_mismatch.
+    let ws_other = tmp.path().join("workspace_other");
+    fs::create_dir_all(&ws_other).unwrap();
+    fs::write(ws_other.join("other.rs"), b"keep\n").unwrap();
+    let (st_other, other_body, _) = http_call(
+        addr,
+        "POST",
+        "/api/agents/sessions",
+        &[],
+        Some(
+            &json!({
+                "mode": "open",
+                "agent_id": "synthrt",
+                "cwd": ws_other.to_string_lossy()
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(st_other, 201, "POST open other session: {other_body}");
+    let other_json: Value = serde_json::from_str(&other_body).unwrap();
+    let other_sid = other_json["session"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_own, own_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{other_sid}/revert"),
+        &[],
+        Some(&json!({ "checkpoint_id": ckpt1_id }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        st_own, 403,
+        "foreign checkpoint must return 403: {own_body}"
+    );
+    let own_json: Value = serde_json::from_str(&own_body).unwrap();
+    assert_eq!(own_json["code"], json!("ownership_mismatch"), "{own_body}");
+    assert_eq!(
+        fs::read_to_string(ws_other.join("other.rs")).unwrap(),
+        "keep\n"
+    );
+    let (st_other_cl, other_cl_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{other_sid}/close"),
+        &[],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st_other_cl, 200, "close other session: {other_cl_body}");
+
+    // Exercise ALL 5 interaction reply verdicts through InboxBroker!
+    let interaction_cases: &[(&str, Value, InteractionVerdict)] = &[
+        (
+            "allow_case",
+            json!({ "verdict": "allow_once" }),
+            InteractionVerdict::AllowOnce,
+        ),
+        (
+            "always_case",
+            json!({ "verdict": "always_allow" }),
+            InteractionVerdict::AlwaysAllow,
+        ),
+        (
+            "deny_case",
+            json!({ "verdict": "deny", "reason": "unsafe target" }),
+            InteractionVerdict::Deny,
+        ),
+        (
+            "question",
+            json!({ "verdict": "answer", "answers": { "q1": ["canary"] } }),
+            InteractionVerdict::Answer,
+        ),
+        (
+            "elicitation",
+            json!({ "verdict": "accept", "content": { "ticket": "IMP-42" } }),
+            InteractionVerdict::Accept,
+        ),
+    ];
+    for (kind, reply_body, expected_verdict) in interaction_cases {
+        let (st_it, it_body, _) = http_call(
+            addr,
+            "POST",
+            &format!("/api/agents/sessions/{sid}/turn"),
+            &[],
+            Some(&json!({ "prompt": format!("interact:{kind}") }).to_string()),
+        )
+        .await;
+        assert!(
+            st_it == 200 || st_it == 202,
+            "start interact:{kind}: status={st_it} body={it_body}"
+        );
+        let ix_list = wait_for_json(
+            addr,
+            &format!("/api/agents/interactions?session_id={sid}"),
+            &format!("pending interaction {kind}"),
+            |v| {
+                v["interactions"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            },
+        )
+        .await;
+        let iid = ix_list["interactions"][0]["request"]["interaction_id"]
+            .as_str()
+            .or_else(|| ix_list["interactions"][0]["interaction_id"].as_str())
+            .unwrap_or_else(|| panic!("missing interaction_id: {ix_list}"))
+            .to_string();
+
+        let (st_rep, rep_body, rep_hdrs) = http_call(
+            addr,
+            "POST",
+            &format!("/api/agents/interactions/{iid}/reply"),
+            &[],
+            Some(&reply_body.to_string()),
+        )
+        .await;
+        assert_eq!(
+            st_rep, 200,
+            "POST /api/agents/interactions/{iid}/reply ({kind}): {rep_body}"
+        );
+        assert_no_store(&rep_hdrs, "POST interaction reply");
+
+        // Wait for session to return Ready before next interaction.
+        let _ = wait_for_json(
+            addr,
+            &format!("/api/agents/sessions/{sid}"),
+            &format!("session ready after {kind}"),
+            |v| v["session"]["status"] == json!("ready"),
+        )
+        .await;
+        let recorded = synth_state()
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|s| s.decisions.iter().map(|d| d.verdict))
+            .any(|v| v == *expected_verdict);
+        assert!(
+            recorded,
+            "runtime must receive verdict {expected_verdict:?}"
+        );
+    }
+
+    // Steer + Cancel on a held active turn.
+    let (st_hold, hold_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/turn"),
+        &[],
+        Some(&json!({ "prompt": "hold" }).to_string()),
+    )
+    .await;
+    assert!(st_hold == 200 || st_hold == 202, "hold turn: {hold_body}");
+    let (st_steer, steer_body, steer_hdrs) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/steer"),
+        &[],
+        Some(&json!({ "prompt": "focus on tests" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_steer, 200, "POST steer: {steer_body}");
+    assert_no_store(&steer_hdrs, "POST steer");
+    let (st_can, can_body, can_hdrs) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/cancel"),
+        &[],
+        Some(&json!({ "reason": "user_requested" }).to_string()),
+    )
+    .await;
+    assert_eq!(st_can, 200, "POST cancel: {can_body}");
+    assert_no_store(&can_hdrs, "POST cancel");
+    let _ = wait_for_json(
+        addr,
+        &format!("/api/agents/sessions/{sid}"),
+        "session settled after cancel",
+        |v| v["session"]["status"] != json!("running"),
+    )
+    .await;
+
+    // Rate-limit turn -> GET /api/agents/quota exposes unified effective_bucket_key + reset_at_ms
+    // + single deduped auto-resume wake; quota-wake/cancel clears it cleanly.
+    let (st_rl, rl_body, _) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/turn"),
+        &[],
+        Some(&json!({ "prompt": "ratelimit", "wait": true }).to_string()),
+    )
+    .await;
+    assert_eq!(st_rl, 200, "POST ratelimit turn: {rl_body}");
+
+    let (st_q, q_body, q_hdrs) = http_call(addr, "GET", "/api/agents/quota", &[], None).await;
+    assert_eq!(st_q, 200, "GET /api/agents/quota: {q_body}");
+    assert_no_store(&q_hdrs, "GET /api/agents/quota");
+    let q_json: Value = serde_json::from_str(&q_body).unwrap();
+    let has_bucket = q_json.to_string().contains("synthrt:sub:acct_live:5h");
+    assert!(
+        has_bucket,
+        "GET /api/agents/quota must include unified effective_bucket_key: {q_body}"
+    );
+    let active_wakes = q_json["auto_resumes"]
+        .as_array()
+        .or_else(|| q_json["quota_wakes"].as_array())
+        .or_else(|| q_json["wakes"].as_array())
+        .unwrap_or_else(|| panic!("missing wakes array in /api/agents/quota: {q_body}"));
+    let my_wakes: Vec<_> = active_wakes
+        .iter()
+        .filter(|w| w["session_id"] == sid && w["status"] == json!("active"))
+        .collect();
+    assert_eq!(my_wakes.len(), 1, "expected 1 scheduled wake: {q_body}");
+    assert!(my_wakes[0]["reset_at_ms"].as_i64().unwrap_or(0) > 0);
+
+    // P1.1: verify built-in `agents` shares the server's real file-backed Store (via
+    // `launch.spec.env` IMP_STORE_PATH), not an ephemeral in-memory store.
+    let persisted_sessions = store
+        .node_query(NodeQuery {
+            tags: vec![impromptu_agents::NODE_KIND_AGENT_SESSION.to_string()],
+            ..Default::default()
+        })
+        .expect("query agent_session");
+    assert!(
+        persisted_sessions
+            .iter()
+            .any(|n| n.body.get("session_id").and_then(Value::as_str) == Some(sid.as_str())),
+        "agent_session '{sid}' must persist in server Store"
+    );
+    let persisted_ckpts = store
+        .node_query(NodeQuery {
+            tags: vec![impromptu_agents::NODE_KIND_AGENT_CHECKPOINT.to_string()],
+            ..Default::default()
+        })
+        .expect("query agent_checkpoint");
+    assert!(
+        persisted_ckpts.iter().any(|n| {
+            n.body.get("session_id").and_then(Value::as_str) == Some(sid.as_str())
+                && n.body.get("checkpoint_id").and_then(Value::as_str) == Some(ckpt1_id.as_str())
+        }),
+        "agent_checkpoint '{ckpt1_id}' must persist in server Store"
+    );
+    let persisted_triggers = store
+        .node_query(NodeQuery {
+            tags: vec![impromptu_agents::NODE_KIND_CRON_TRIGGER.to_string()],
+            ..Default::default()
+        })
+        .expect("query cron_trigger");
+    assert!(
+        persisted_triggers.iter().any(|n| {
+            n.body.get("target_session_id").and_then(Value::as_str) == Some(sid.as_str())
+        }),
+        "cron_trigger quota wake for '{sid}' must persist in server Store"
+    );
+
+    let (st_wc, wc_body, wc_hdrs) = http_call(
+        addr,
+        "POST",
+        &format!("/api/agents/sessions/{sid}/quota-wake/cancel"),
+        &[],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(st_wc, 200, "POST quota-wake/cancel: {wc_body}");
+    assert_no_store(&wc_hdrs, "POST quota-wake/cancel");
+
+    // Resume + Fork + Close round-trip cleanly.
+    let (st_res, res_body, _) = http_call(
+        addr,
+        "POST",
+        "/api/agents/sessions",
+        &[],
+        Some(&json!({ "mode": "resume", "session_id": sid }).to_string()),
+    )
+    .await;
+    assert_eq!(st_res, 200, "POST sessions (resume): {res_body}");
+
+    let (st_fork, fork_body, _) = http_call(
+        addr,
+        "POST",
+        "/api/agents/sessions",
+        &[],
+        Some(&json!({ "mode": "fork", "parent_session_id": sid }).to_string()),
+    )
+    .await;
+    assert_eq!(st_fork, 201, "POST sessions (fork): {fork_body}");
+    let fork_json: Value = serde_json::from_str(&fork_body).unwrap();
+    let fork_sid = fork_json["session"]["session_id"].as_str().unwrap();
+    assert_ne!(fork_sid, sid);
+
+    for close_id in [fork_sid, sid.as_str()] {
+        let (st_cl, cl_body, cl_hdrs) = http_call(
+            addr,
+            "POST",
+            &format!("/api/agents/sessions/{close_id}/close"),
+            &[],
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_cl, 200, "POST close ({close_id}): {cl_body}");
+        assert_no_store(&cl_hdrs, "POST close");
+    }
+
+    srv.shutdown().await;
+}

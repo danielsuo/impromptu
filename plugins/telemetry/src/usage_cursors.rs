@@ -43,6 +43,42 @@ store_table! {
     }
 }
 
+impl From<impromptu_models::wire::UsageSourceCursor> for UsageSourceCursor {
+    fn from(w: impromptu_models::wire::UsageSourceCursor) -> Self {
+        Self {
+            key: w.key,
+            source_id: w.source_id,
+            path: w.path,
+            mtime_ms: w.mtime_ms,
+            size_bytes: w.size_bytes,
+            byte_offset: w.byte_offset,
+            processed_count: w.processed_count,
+            min_ts_ms: w.min_ts_ms,
+            max_ts_ms: w.max_ts_ms,
+            updated_at_ms: w.updated_at_ms,
+            inode: w.inode,
+        }
+    }
+}
+
+impl From<UsageSourceCursor> for impromptu_models::wire::UsageSourceCursor {
+    fn from(c: UsageSourceCursor) -> Self {
+        Self {
+            key: c.key,
+            source_id: c.source_id,
+            path: c.path,
+            mtime_ms: c.mtime_ms,
+            size_bytes: c.size_bytes,
+            byte_offset: c.byte_offset,
+            processed_count: c.processed_count,
+            min_ts_ms: c.min_ts_ms,
+            max_ts_ms: c.max_ts_ms,
+            updated_at_ms: c.updated_at_ms,
+            inode: c.inode,
+        }
+    }
+}
+
 /// Reserved `usage_source_cursors.key` tracking monotonic 3-tier `usage_rollup_{1m,1h,1d}`
 /// backfill progress across restarts without introducing a separate metadata table.
 pub(crate) const ROLLUP_BACKFILL_CURSOR_KEY: &str = "__system:usage_rollup_backfill_v1";

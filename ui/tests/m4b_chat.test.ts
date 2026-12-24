@@ -1566,4 +1566,24 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.match(css, /:scope\[mode='search'\]\s+\.imp-omnibox-input\s*\{[^}]*white-space:\s*pre;/);
     assert.match(css, /\.imp-omnibox-cat\s*\{[^}]*font-variant-numeric:\s*tabular-nums/);
   });
+
+  it('task-6764: <imp-feed> batches scroll reads before writes, defers row measurement to ResizeObserver, and evicts before inserting', () => {
+    const feedTs = readFileSync(join(UI_DIR, 'components', 'feed.ts'), 'utf8');
+    const onScroll = feedTs.slice(feedTs.indexOf('private _onScroll('), feedTs.indexOf('private _onResize('));
+    assert.ok(onScroll.length > 0);
+    // _lead() and scrollHeight must be read before _setPinned() / _renderWindow() writes.
+    assert.ok(onScroll.indexOf('this._lead()') < onScroll.indexOf('this._setPinned('), '_lead() read before _setPinned()');
+    assert.ok(onScroll.indexOf('sc.scrollHeight') < onScroll.indexOf('this._setPinned('), 'scrollHeight read before _setPinned()');
+    // When ResizeObserver is active, async scroll ticks return before synchronous _measureBatch().
+    const roGuard = onScroll.indexOf('if (!sync && this._ro)');
+    assert.ok(roGuard >= 0 && roGuard < onScroll.indexOf('this._measureBatch('), 'ResizeObserver guard precedes _measureBatch()');
+    // _renderWindow evicts departing rows before the insertBefore loop so kept rows never reparent on scroll-down.
+    const renderWin = feedTs.slice(feedTs.indexOf('private _renderWindow('), feedTs.indexOf('private _patchEntry('));
+    const evictIdx = renderWin.indexOf('e.wrap.remove()');
+    const insertIdx = renderWin.indexOf('log.insertBefore(e.wrap');
+    assert.ok(evictIdx >= 0 && insertIdx >= 0 && evictIdx < insertIdx, 'departing rows evicted before insertBefore');
+    assert.match(renderWin, /observe\(wrap,\s*\{\s*box:\s*'border-box'\s*\}\)/);
+    // Pending rAF window update is cancelled on disconnect.
+    assert.match(feedTs, /disconnectedCallback\(\): void \{ this\._cancelWin\(\);/);
+  });
 });

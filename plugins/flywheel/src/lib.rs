@@ -3,39 +3,55 @@
 //! automatic & on-demand `WorkspaceCleaner` (`store.commit.after` + `flywheel_cleanup` tool +
 //! `flywheel/cleanup` RPC), and bundled Impromptu development skills.
 
+pub mod capture;
 pub mod channel;
 pub mod cleanup;
+pub mod cli;
 pub mod config;
+pub mod control;
 pub mod coordination_health;
 pub mod diff_stat;
 pub mod efficiency;
 pub mod executor;
 mod github_http;
 pub mod health;
+pub mod health_findings;
 pub mod landing_gate;
+pub mod lkg;
 pub mod media;
 pub mod merge_train;
 pub mod pipeline;
+pub mod prewarm;
 pub mod promote_train;
+pub mod proof_receipt;
 pub mod shift_left;
 pub mod source;
+pub mod stage;
+pub mod tree_digest;
 pub mod triage;
 mod triage_context;
 pub mod triage_hot;
 pub mod ui_assets;
 pub mod ui_fast;
+pub mod ui_lane;
 pub mod ui_overlay;
 
 /// Compile-time embedded `/plugin-assets/flywheel/<sha16>/*` bundle for standalone `imp` binaries.
 pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
     (
+        "ui/dist/flywheel_glance_render.js",
+        include_bytes!("../ui/dist/flywheel_glance_render.js"),
+    ),
+    (
         "ui/dist/flywheel_health_render.js",
         include_bytes!("../ui/dist/flywheel_health_render.js"),
     ),
+    ("ui/dist/flywheel_offline.js", include_bytes!("../ui/dist/flywheel_offline.js")),
     ("ui/dist/flywheel_render.js", include_bytes!("../ui/dist/flywheel_render.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/flywheel.css", include_bytes!("../ui/flywheel.css")),
+    ("ui/glance.view.json", include_bytes!("../ui/glance.view.json")),
 ];
 
 /// Returns compile-time embedded v2 UI assets for `plugins/flywheel`.
@@ -59,7 +75,8 @@ pub use cleanup::{
 pub use config::{
     paths_alias_or_nest, sanitize_slug, CleanupConfig, FlywheelConfig, FlywheelExecutorConfig,
     FlywheelSourceConfig, HealthConfig, HealthGateMode, HealthSuiteConfig, HealthSuiteKind,
-    LandingConfig, PromotionConfig, ShiftLeftConfig, TriageMode, TriageModeKind, VerifyConfig,
+    LandingConfig, PromotionConfig, ShiftLeftConfig, TriageMode, TriageModeKind, UiFastLaneMode,
+    VerifyConfig,
     WorkspaceFlywheelConfig, WorkspaceMode, DEFAULT_HEALTH_HISTORY_LIMIT,
     DEFAULT_HEALTH_RATCHET_WARN_PCT, DEFAULT_REQUIRED_APPROVALS, DEFAULT_SHIFT_LEFT_COOLDOWN_MS,
     DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES, DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_TTL_SECS,
@@ -166,9 +183,11 @@ pub use merge_train::{
     ActivePrepState, ActivePromoteBatch, BaselineRedDiagnostic, CandidatePrepOutcome,
     HeadRebaseOutcome, IntegrationPrepReceipt, IntegrationWorkspaceOps, MergeTrainCoordinator,
     ShellIntegrationWorkspaceOps, StackCandidateOutcome, VerifyStackOutcome,
-    ACTION_MERGE_TRAIN_BASELINE_RED, ACTION_MERGE_TRAIN_FAILED, ACTION_MERGE_TRAIN_SHRUNK,
-    EVENT_BATCH_ASSEMBLED, EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED,
-    EVENT_BATCH_VERIFIED, REASON_BASELINE_RED, REASON_VERIFY_TIMEOUT,
+    ACTION_MERGE_TRAIN_BASELINE_RED, ACTION_MERGE_TRAIN_DEFERRED, ACTION_MERGE_TRAIN_FAILED,
+    ACTION_MERGE_TRAIN_SHRUNK, ACTION_STALE_PREP_RECOVERED, EVENT_BATCH_ASSEMBLED,
+    EVENT_BATCH_PEELED, EVENT_BATCH_PROMOTED, EVENT_BATCH_SUBMITTED, EVENT_BATCH_VERIFIED,
+    REASON_BASELINE_RED, REASON_PREP_LEASE_EXPIRED, REASON_PREP_OWNER_DEAD, REASON_TEMPFAIL,
+    REASON_VERIFY_TIMEOUT,
 };
 pub use pipeline::{
     build_configured_executors, FlywheelPipeline, FlywheelSyncReport, SyncSourcesReq,
@@ -185,6 +204,15 @@ pub use promote_train::{
     PROMOTER_DEPLOY_LOCK_FILENAME, PROMOTER_STAGE_DIR_NAME, PROMOTER_UI_ASSETS_DIR_NAME,
     PROMOTER_VERIFIED_STAMP_FILENAME, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
 };
+pub use proof_receipt::{
+    CheckRunRecord, CheckSpec, CheckSuiteSpec, PendingProofRun, ProofBeginOutcome,
+    ProofCachePolicy, ProofLookup, ProofPruneReport, ProofReceipt as VerifyProofReceipt,
+    ProofReceiptStore, ProofRejectReason, ProofRequirement, ProofRunOutcome, SkippedCheck,
+    TapeSeqRange, ToolEnvDigest, ToolEnvSpec, WorkspaceProofTarget,
+    DEFAULT_PROOF_RECEIPT_MAX_AGE_SECS, ENV_PROOF_CACHE_DIR, ENV_PROOF_MAX_AGE_SECS,
+    MAX_PROOF_RECEIPT_BYTES, MAX_PROOF_RECEIPT_CLOCK_SKEW_SECS, MAX_PROOF_RECEIPT_MAX_AGE_SECS,
+    PROOF_RECEIPTS_DIR_NAME, PROOF_RECEIPT_SCHEMA_VERSION,
+};
 pub use shift_left::{
     query_shift_left_status, shift_left_now_ms, ShiftLeftEntry, ShiftLeftLedger,
     ShiftLeftOccurrence, ShiftLeftProposal, ShiftLeftSignal, ShiftLeftSourceKind,
@@ -198,18 +226,28 @@ pub use source::{
     build_source, prune_stale_store_channel_bindings, CommandSource, FlywheelSource, GithubSource,
     StoreChannelSource, TAG_FLYWHEEL_SOURCE_REPLY,
 };
+pub use control::{
+    apply_train_follow_up, handle_control_rpc, ControlAction, ControlError, ControlFollowUp,
+    ControlReq, ControlResp, DagEdgePreview, DagUnresolvedRef, DoorClass, ProofReceipt, TrainLane,
+    UndoHint, UnparkItemOutcome, EVENT_TRACE_FLYWHEEL_CONTROL, MAX_BATCH_TASK_IDS,
+    MAX_CONTROL_REASON_CHARS, METHOD_FLYWHEEL_CONTROL, UNPARK_ALL_ONE_WAY_THRESHOLD,
+};
+pub use health_findings::{
+    build_health_findings_conflict_payload, handle_health_findings_triage,
+    HealthFindingsTriageOutcome, HealthFindingsTriageReq, METHOD_FLYWHEEL_HEALTH_FINDINGS,
+};
 pub use triage::{
-    author_matches_trusted, binding_node_id, build_triage_conflict_payload,
-    cl_revision_fingerprint, commit_binding_cas, handle_triage_rpc, is_human_principal,
-    issue_revision_fingerprint, load_all_bindings, load_binding_node, normalize_author,
-    pr_revision_fingerprint, reconcile_after_health_run, reconcile_clean_health_bindings,
-    reconcile_health_run_report, serialize_triage_binding,
+    author_matches_trusted, binding_node_id, build_triage_conflict_payload, build_triage_receipt,
+    cl_revision_fingerprint, commit_binding_cas, handle_triage_rpc, handle_triage_rpc_ext,
+    is_human_principal, issue_revision_fingerprint, load_all_bindings, load_binding_node,
+    normalize_author, pr_revision_fingerprint, reconcile_after_health_run,
+    reconcile_clean_health_bindings, reconcile_health_run_report, serialize_triage_binding,
     verify_human_triage_caller, ExecutionHandle, ExecutionPhase, ExecutionUpdate, FlywheelBinding,
     FlywheelTriage, HealthBindingAutoResolution, LandedArtifact, SourceItem, SourceItemKind,
-    TriageAction, TriageAuditEntry, TriageCounts, TriageReq, TriageResp, TriageRpcError,
-    TriageRpcInput, TriageRpcOutput, TriageState, EVENT_TRACE_FLYWHEEL_TRIAGE,
-    FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG, HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE,
-    METHOD_FLYWHEEL_TRIAGE,
+    TriageAction, TriageAuditEntry, TriageCounts, TriageMutationOpts, TriageExtOutcome, TriageReq,
+    TriageResp, TriageRpcError, TriageRpcInput, TriageRpcOutput, TriageState,
+    EVENT_TRACE_FLYWHEEL_TRIAGE, FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG,
+    HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE, METHOD_FLYWHEEL_TRIAGE,
 };
 pub use triage_hot::build_triage_list_payload;
 pub use ui_overlay::{
@@ -233,7 +271,7 @@ use impromptu_store::{
     STORE_SOCKET_ENV,
 };
 use impromptu_turn::plugin::{tool_decl_from_func, EventHandleResult, PluginBuilder};
-use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+use impromptu_turn::{ContextToolExt, FuncToolExt};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1091,7 +1129,16 @@ fn should_wake_promote_train(event: &Value) -> bool {
     let Some(kind) = event.get("kind").and_then(Value::as_str).map(str::trim) else {
         return true;
     };
-    if kind.is_empty() || kind.starts_with("task.") {
+    if kind.is_empty() || kind.starts_with("task.") || kind.starts_with("review.") {
+        return true;
+    }
+    if kind == StoreEventKind::EdgePut.as_str()
+        && event
+            .get("payload")
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_str)
+            == Some("requests_changes")
+    {
         return true;
     }
     if kind != StoreEventKind::NodePut.as_str()
@@ -1105,6 +1152,33 @@ fn should_wake_promote_train(event: &Value) -> bool {
             .iter()
             .any(|t| t.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(channel::TAG_TASK))),
         None => true,
+    }
+}
+
+fn map_triage_err_to_rpc(err: TriageRpcError) -> RpcError {
+    match err {
+        TriageRpcError::PermissionDenied(m) => RpcError::new(RpcErrorCode::Forbidden, m),
+        TriageRpcError::Conflict(m) => RpcError::new(RpcErrorCode::PreconditionFailed, m),
+        TriageRpcError::NotFound(m) => RpcError::new(RpcErrorCode::NotFound, m),
+        TriageRpcError::InvalidParams(m) => RpcError::new(RpcErrorCode::InvalidParams, m),
+        TriageRpcError::Internal(m) => RpcError::new(RpcErrorCode::InternalError, m),
+    }
+}
+
+fn map_control_err_to_rpc(err: ControlError) -> RpcError {
+    let body = err.to_json_body();
+    match err {
+        ControlError::PermissionDenied(m) => {
+            RpcError::with_data(RpcErrorCode::Forbidden, m, body)
+        }
+        ControlError::InvalidParams { message, .. } => {
+            RpcError::with_data(RpcErrorCode::InvalidParams, message, body)
+        }
+        ControlError::NotFound(m) => RpcError::with_data(RpcErrorCode::NotFound, m, body),
+        ControlError::Conflict { message, .. } => {
+            RpcError::with_data(RpcErrorCode::PreconditionFailed, message, body)
+        }
+        ControlError::Internal(m) => RpcError::with_data(RpcErrorCode::InternalError, m, body),
     }
 }
 
@@ -1372,6 +1446,8 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
     let slot_rpc = slot.clone();
     let slot_sync_rpc = slot.clone();
     let slot_triage_rpc = slot.clone();
+    let slot_control_rpc = slot.clone();
+    let slot_findings_rpc = slot.clone();
     let slot_sources_rpc = slot.clone();
     let slot_hrun_rpc = slot.clone();
     let slot_hstatus_rpc = slot.clone();
@@ -1399,6 +1475,7 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
     let train_hello = Arc::clone(&train_slot);
     let train_reload = Arc::clone(&train_slot);
     let train_ev = Arc::clone(&train_slot);
+    let train_control = Arc::clone(&train_slot);
     let booting_hello = Arc::clone(&train_booting);
     let booting_reload = Arc::clone(&train_booting);
     let booting_ev = Arc::clone(&train_booting);
@@ -1846,6 +1923,12 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 let req = input.base;
                 let detailed = input.detailed;
                 let source_filter = input.source_filter;
+                let ext_opts = TriageMutationOpts {
+                    priority: input.priority,
+                    expected_version: input.expected_version,
+                    note: input.note,
+                    client_op_id: input.client_op_id.clone(),
+                };
 
                 if detailed && req.action == TriageAction::List {
                     let store_b = store.clone();
@@ -1870,6 +1953,7 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             binding: None,
                             bindings: Vec::new(),
                         },
+                        receipt: None,
                         ui_payload: Some(payload),
                     });
                 }
@@ -1879,18 +1963,19 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 let caller_for_triage = caller.clone();
                 let req_for_triage = req.clone();
                 enum TriageCallOutcome {
-                    Resp(Box<TriageResp>),
+                    Resp(Box<TriageExtOutcome>),
                     ConflictPayload(Value),
                 }
                 let outcome = tokio::task::spawn_blocking(move || {
-                    match handle_triage_rpc(
+                    match handle_triage_rpc_ext(
                         &store_for_triage,
                         &caller_for_triage,
                         is_trusted_host,
                         &cfg_for_triage,
                         &req_for_triage,
+                        &ext_opts,
                     ) {
-                        Ok(resp) => Ok(TriageCallOutcome::Resp(Box::new(resp))),
+                        Ok(ext) => Ok(TriageCallOutcome::Resp(Box::new(ext))),
                         Err(TriageRpcError::Conflict(m)) if detailed => {
                             let bid = req_for_triage.binding_id.as_deref().unwrap_or("");
                             let payload = build_triage_conflict_payload(
@@ -1902,29 +1987,13 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             );
                             Ok(TriageCallOutcome::ConflictPayload(payload))
                         }
-                        Err(err) => Err(match err {
-                            TriageRpcError::PermissionDenied(m) => {
-                                RpcError::new(RpcErrorCode::Forbidden, m)
-                            }
-                            TriageRpcError::Conflict(m) => {
-                                RpcError::new(RpcErrorCode::PreconditionFailed, m)
-                            }
-                            TriageRpcError::NotFound(m) => {
-                                RpcError::new(RpcErrorCode::NotFound, m)
-                            }
-                            TriageRpcError::InvalidParams(m) => {
-                                RpcError::new(RpcErrorCode::InvalidParams, m)
-                            }
-                            TriageRpcError::Internal(m) => {
-                                RpcError::new(RpcErrorCode::InternalError, m)
-                            }
-                        }),
+                        Err(err) => Err(map_triage_err_to_rpc(err)),
                     }
                 })
                 .await
                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
 
-                let mut resp = match outcome {
+                let mut ext = match outcome {
                     TriageCallOutcome::ConflictPayload(payload) => {
                         return Ok(TriageRpcOutput {
                             base: TriageResp {
@@ -1933,6 +2002,7 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                                 binding: None,
                                 bindings: Vec::new(),
                             },
+                            receipt: None,
                             ui_payload: Some(payload),
                         });
                     }
@@ -1951,7 +2021,7 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 };
                 match req.action {
                     TriageAction::Accept => {
-                        if let Some(ref binding) = resp.binding {
+                        if let Some(ref binding) = ext.resp.binding {
                             let pipe = FlywheelPipeline::new(
                                 store.clone(),
                                 exec_caller.clone(),
@@ -1962,12 +2032,20 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                                 .await
                                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?
                             {
-                                resp.binding = Some(dispatched);
+                                if let Some(ref exec_id) = dispatched.execution_id {
+                                    if !ext.touched_ids.iter().any(|id| id == exec_id) {
+                                        ext.touched_ids.push(exec_id.clone());
+                                    }
+                                    if let Ok(seq) = store.head_seq() {
+                                        ext.store_seq = ext.store_seq.max(seq);
+                                    }
+                                }
+                                ext.resp.binding = Some(dispatched);
                             }
                         }
                     }
                     TriageAction::Reject => {
-                        if let Some(ref binding) = resp.binding {
+                        if let Some(ref binding) = ext.resp.binding {
                             let pipe = FlywheelPipeline::new(
                                 store.clone(),
                                 exec_caller.clone(),
@@ -1984,17 +2062,40 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                             }
                         }
                     }
+                    TriageAction::Reopen => {
+                        if let Some(ref handle) = ext.reopen_external_handle {
+                            let pipe = FlywheelPipeline::new(
+                                store.clone(),
+                                exec_caller.clone(),
+                                Arc::new(RwLock::new(cfg.clone())),
+                            );
+                            if let Err(err) = pipe
+                                .cancel_execution_handle(handle, req.reason.as_deref())
+                                .await
+                            {
+                                eprintln!(
+                                    "[flywheel] cancel_execution_handle({}) failed: {err}",
+                                    handle.execution_id
+                                );
+                            }
+                        }
+                    }
                     TriageAction::Defer | TriageAction::List => {}
                 }
 
+                let receipt = (req.action != TriageAction::List).then(|| {
+                    build_triage_receipt(&ext, req.action, input.client_op_id.as_deref())
+                });
                 let ui_payload = if detailed {
                     let now_ms = impromptu_store::epoch_now_ms();
-                    resp.binding.as_ref().map(|b| {
+                    ext.resp.binding.as_ref().map(|b| {
                         serde_json::json!({
                             "ok": true,
-                            "changed": resp.changed,
+                            "changed": ext.resp.changed,
                             "binding_id": b.binding_id,
+                            "cancelled_execution_id": ext.cancelled_execution_id,
                             "item": serialize_triage_binding(b, &cfg, now_ms),
+                            "receipt": receipt,
                         })
                     })
                 } else {
@@ -2002,11 +2103,234 @@ fn build_plugin_from_slot(slot: StoreSlot) -> PluginBuilder {
                 };
 
                 Ok(TriageRpcOutput {
-                    base: resp,
+                    base: ext.resp,
+                    receipt,
                     ui_payload,
                 })
             }
         })
+        .rpc_method(METHOD_FLYWHEEL_CONTROL, move |req: ControlReq| {
+            let slot = slot_control_rpc.clone();
+            let train_slot = Arc::clone(&train_control);
+            async move {
+                let store_path_opt = req.store_path.clone();
+                let (store, cfg, caller, is_trusted_host) = tokio::task::spawn_blocking(move || {
+                    let store = slot
+                        .open_store_for_triage(store_path_opt.as_deref())
+                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let (cfg, caller) = slot.current_config_and_caller();
+                    Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
+                })
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+
+                let http_envelope = req.http_envelope;
+                let store_for_ctrl = store.clone();
+                let cfg_for_ctrl = cfg.clone();
+                let caller_for_ctrl = caller.clone();
+                enum CtrlCallOutcome {
+                    Ok(Box<(ControlResp, ControlFollowUp)>),
+                    HttpErr(Value),
+                }
+                let ctrl_res = tokio::task::spawn_blocking(move || {
+                    let ledger = control::load_ledger_park_snapshots(&store_for_ctrl);
+                    match handle_control_rpc(
+                        &store_for_ctrl,
+                        &caller_for_ctrl,
+                        is_trusted_host,
+                        &cfg_for_ctrl,
+                        &req,
+                        &ledger,
+                    ) {
+                        Ok(pair) => Ok::<_, RpcError>(CtrlCallOutcome::Ok(Box::new(pair))),
+                        Err(err) if http_envelope => {
+                            let status = err.http_status();
+                            let mut body = err.to_json_body();
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("http_status".into(), serde_json::json!(status));
+                            }
+                            Ok(CtrlCallOutcome::HttpErr(body))
+                        }
+                        Err(err) => Err(map_control_err_to_rpc(err)),
+                    }
+                })
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+                let (resp, follow_up) = match ctrl_res {
+                    CtrlCallOutcome::HttpErr(body) => return Ok(body),
+                    CtrlCallOutcome::Ok(pair) => *pair,
+                };
+
+                if follow_up.wake_submit
+                    || follow_up.wake_promote
+                    || follow_up.clear_submit_cooldowns
+                {
+                    if let Some((ref train, _)) = *lock_or_recover(&train_slot) {
+                        apply_train_follow_up(train, &follow_up);
+                    }
+                }
+                if let Some(ref suite_id) = follow_up.recheck_suite_id {
+                    let has_suite = cfg.health.enabled
+                        && cfg.health.suites.iter().any(|s| s.enabled && s.id == *suite_id);
+                    if has_suite {
+                        let recheck_caller = if is_privileged_caller(&caller) {
+                            caller.clone()
+                        } else {
+                            Caller::new(STORE_PRINCIPAL)
+                        };
+                        let hreq = HealthRunReq {
+                            suite_id: Some(suite_id.clone()),
+                            force: true,
+                            ..Default::default()
+                        };
+                        let now_ms = impromptu_store::epoch_now_ms();
+                        if let Ok(mut report) =
+                            run_health_suites(&store, &recheck_caller, &cfg, &hreq, now_ms).await
+                        {
+                            let _ = reconcile_health_run_report(
+                                &store,
+                                &recheck_caller,
+                                &cfg,
+                                Some(suite_id.as_str()),
+                                now_ms,
+                                &mut report,
+                            );
+                        }
+                    }
+                }
+                serde_json::to_value(resp)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))
+            }
+        })
+        .rpc_method(
+            METHOD_FLYWHEEL_HEALTH_FINDINGS,
+            move |req: HealthFindingsTriageReq| {
+                let slot = slot_findings_rpc.clone();
+                async move {
+                    let store_path_opt = req.store_path.clone();
+                    let (store, cfg, caller, is_trusted_host) =
+                        tokio::task::spawn_blocking(move || {
+                            let store = slot
+                                .open_store_for_triage(store_path_opt.as_deref())
+                                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                            let (cfg, caller) = slot.current_config_and_caller();
+                            Ok::<_, RpcError>((store, cfg, caller, slot.is_trusted_triage_host()))
+                        })
+                        .await
+                        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+
+                    let http_envelope = req.http_envelope;
+                    let store_for_call = store.clone();
+                    let cfg_for_call = cfg.clone();
+                    let caller_for_call = caller.clone();
+                    let req_for_call = req.clone();
+                    enum FindingsCallOutcome {
+                        Ok(Box<HealthFindingsTriageOutcome>),
+                        Conflict(Value),
+                    }
+                    let call_res = tokio::task::spawn_blocking(move || {
+                        match handle_health_findings_triage(
+                            &store_for_call,
+                            &caller_for_call,
+                            is_trusted_host,
+                            &cfg_for_call,
+                            &req_for_call,
+                        ) {
+                            Ok(o) => Ok::<_, RpcError>(FindingsCallOutcome::Ok(Box::new(o))),
+                            Err(TriageRpcError::Conflict(m)) => {
+                                let mut body = build_health_findings_conflict_payload(
+                                    &store_for_call,
+                                    &req_for_call.suite_id,
+                                    req_for_call.expected_version,
+                                    &m,
+                                );
+                                if http_envelope {
+                                    if let Some(obj) = body.as_object_mut() {
+                                        obj.insert("http_status".into(), serde_json::json!(409));
+                                    }
+                                    Ok(FindingsCallOutcome::Conflict(body))
+                                } else {
+                                    Err(RpcError::with_data(
+                                        RpcErrorCode::PreconditionFailed,
+                                        m,
+                                        body,
+                                    ))
+                                }
+                            }
+                            Err(other) => Err(map_triage_err_to_rpc(other)),
+                        }
+                    })
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))??;
+                    let mut outcome = match call_res {
+                        FindingsCallOutcome::Conflict(body) => return Ok(body),
+                        FindingsCallOutcome::Ok(o) => *o,
+                    };
+
+                    if matches!(req.action, TriageAction::Accept | TriageAction::Reject) {
+                        let exec_caller = if is_trusted_host {
+                            req.caller_principal
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| Caller::from_external(s).ok())
+                                .unwrap_or_else(|| caller.clone())
+                        } else {
+                            caller.clone()
+                        };
+                        if req.action == TriageAction::Accept
+                            && outcome.binding.execution_id.is_none()
+                        {
+                            let pipe = FlywheelPipeline::new(
+                                store.clone(),
+                                exec_caller,
+                                Arc::new(RwLock::new(cfg.clone())),
+                            );
+                            if let Some(dispatched) = pipe
+                                .dispatch_accepted_binding(&outcome.binding.binding_id)
+                                .await
+                                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?
+                            {
+                                if let Some(ref exec_id) = dispatched.execution_id {
+                                    if !outcome.receipt.touched_ids.iter().any(|id| id == exec_id) {
+                                        outcome.receipt.touched_ids.push(exec_id.clone());
+                                    }
+                                    if let Ok(seq) = store.head_seq() {
+                                        outcome.receipt.store_seq =
+                                            outcome.receipt.store_seq.max(seq);
+                                    }
+                                }
+                                outcome.binding = dispatched;
+                            }
+                        } else if req.action == TriageAction::Reject && outcome.changed {
+                            let pipe = FlywheelPipeline::new(
+                                store.clone(),
+                                exec_caller,
+                                Arc::new(RwLock::new(cfg.clone())),
+                            );
+                            if let Err(err) = pipe
+                                .cancel_rejected_binding(&outcome.binding, req.reason.as_deref())
+                                .await
+                            {
+                                eprintln!(
+                                    "flywheel: cancel_rejected_binding on health/findings reject failed for {}: {err}",
+                                    outcome.binding.binding_id
+                                );
+                            } else if let Some(ref exec_id) = outcome.binding.execution_id {
+                                if !outcome.receipt.touched_ids.iter().any(|id| id == exec_id) {
+                                    outcome.receipt.touched_ids.push(exec_id.clone());
+                                }
+                                if let Ok(seq) = store.head_seq() {
+                                    outcome.receipt.store_seq = outcome.receipt.store_seq.max(seq);
+                                }
+                            }
+                        }
+                    }
+
+                    Ok(outcome.into_json(&cfg))
+                }
+            },
+        )
         .rpc_method(METHOD_FLYWHEEL_SYNC_SOURCES, move |req: SyncSourcesReq| {
             let slot = slot_sources_rpc.clone();
             async move {

@@ -493,6 +493,18 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
     assert_eq!(idf["interdiff"]["kind"], "rebased_3way");
     assert_eq!(idf["interdiff"]["base_moved"], true);
     assert_eq!(idf["interdiff"]["from_rev"], "s1");
+    let idf_hash = idf["rev"]["snapshot_hash"].as_str().unwrap();
+    let idf_tour = req_json(
+        addr,
+        "GET",
+        &format!("/api/diff/tour?change_ref=review:mockrev:42&snapshot_hash={idf_hash}"),
+        &h_get,
+        None,
+        200,
+    )
+    .await;
+    assert_full_coverage(&idf_tour);
+    assert_eq!(idf_tour["coverage"]["total_hunks"], 1);
 
     // Strict `old|new` DiffSide (rejects `left`/`right`) and path traversal rejection.
     let _ = req_json(
@@ -838,6 +850,222 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
     assert_eq!(ws_tmp["change_ref"], "patch:ws-ws-tmp");
     assert_eq!(ws_tmp["files"][0]["path"], "hello.txt");
 
+    // 10b. Viewer-scoped snapshot-hash ETags/304 on /api/diff/{snapshot,file,tour}
+    // (params, base=last_seen, cross-viewer/store, tour rebuild, mutable change & ro guard).
+    let assert_diff_etag = |r: &HttpReply, ctx: &str| -> String {
+        assert_eq!(header_val(r, "cache-control"), Some("private, no-cache"), "{ctx}");
+        let vary = header_val(r, "vary").unwrap_or("");
+        for tok in ["Accept-Encoding", "Cookie", "Authorization"] {
+            assert!(
+                vary.split(',').any(|p| p.trim().eq_ignore_ascii_case(tok)),
+                "{ctx} missing {tok} in Vary: {vary}"
+            );
+        }
+        let et = header_val(r, "etag").unwrap_or_else(|| panic!("{ctx} missing etag"));
+        assert!(et.starts_with("W/\""), "{ctx} expected weak etag, got {et}");
+        et.to_string()
+    };
+    let phash = psnap["rev"]["snapshot_hash"].as_str().unwrap();
+    let pfile_url = format!("/api/diff/file?change_ref=patch:demo1&snapshot_hash={phash}&path=src/math.rs");
+    let ptour_url = format!("/api/diff/tour?change_ref=patch:demo1&snapshot_hash={phash}");
+    let ls_url = "/api/diff/snapshot?change_ref=review:mockrev:42&base=last_seen";
+    for ep in [
+        "/api/diff/snapshot?change_ref=patch:demo1",
+        pfile_url.as_str(),
+        ptour_url.as_str(),
+        ls_url,
+    ] {
+        assert_eq!(raw_http(addr, "GET", ep, &[("If-None-Match", "*")], None).await.status, 401);
+        let r0 = raw_http(addr, "GET", ep, &h_get, None).await;
+        assert_eq!(r0.status, 200, "{ep}: {}", r0.body());
+        let et = assert_diff_etag(&r0, ep);
+        let strong_list = format!("\"old\", {}", et.strip_prefix("W/").unwrap());
+        let r304 = raw_http(
+            addr,
+            "GET",
+            ep,
+            &[h_get[0], ("If-None-Match", &strong_list), ("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+        assert_eq!(r304.status, 304, "{ep} 304");
+        assert!(r304.body().is_empty());
+        assert_eq!(assert_diff_etag(&r304, ep), et);
+        let rh = raw_http(addr, "HEAD", ep, &[h_get[0], ("If-None-Match", &et)], None).await;
+        assert_eq!(rh.status, 304, "{ep} HEAD 304");
+        assert!(rh.body().is_empty());
+        // Distinct viewer / bearer never shares 304.
+        let r_alice = raw_http(
+            addr,
+            "GET",
+            ep,
+            &[h_get[0], ("x-impromptu-principal", "human:alice"), ("If-None-Match", &et)],
+            None,
+        )
+        .await;
+        assert_eq!(r_alice.status, 200, "{ep} cross-viewer");
+        assert_ne!(assert_diff_etag(&r_alice, ep), et);
+        let r_dev = raw_http(
+            addr,
+            "GET",
+            ep,
+            &[("Authorization", owner_hdr.as_str()), ("If-None-Match", &et)],
+            None,
+        )
+        .await;
+        assert_eq!(r_dev.status, 200, "{ep} cross-bearer");
+    }
+    // Cross-store isolation with identical patch content.
+    let ps_et = assert_diff_etag(
+        &raw_http(addr, "GET", "/api/diff/snapshot?change_ref=patch:demo1", &h_get, None).await,
+        "psnap",
+    );
+    let _ = req_json(
+        addr,
+        "POST",
+        "/api/diff/snapshot?store_id=secondary",
+        &h_post,
+        Some(&json!({ "change_ref": "patch:demo1", "patch": SAMPLE_PATCH, "title": "Safe add" })),
+        200,
+    )
+    .await;
+    let ps_sec = raw_http(
+        addr,
+        "GET",
+        "/api/diff/snapshot?change_ref=patch:demo1&store_id=secondary",
+        &[h_get[0], ("If-None-Match", &ps_et)],
+        None,
+    )
+    .await;
+    assert_eq!(ps_sec.status, 200);
+    assert_ne!(assert_diff_etag(&ps_sec, "psnap-sec"), ps_et);
+    // File query params (ignore_whitespace, limit, cursor, kind) produce distinct ETags.
+    let pf_et = assert_diff_etag(&raw_http(addr, "GET", &pfile_url, &h_get, None).await, "pfile");
+    for variant in [
+        format!("{pfile_url}&ignore_whitespace=true"),
+        format!("{pfile_url}&limit=1"),
+        format!("{pfile_url}&cursor=0"),
+    ] {
+        let rv = raw_http(addr, "GET", &variant, &[h_get[0], ("If-None-Match", &pf_et)], None).await;
+        assert_eq!(rv.status, 200, "{variant}");
+        assert_ne!(assert_diff_etag(&rv, &variant), pf_et);
+    }
+    let mctx_url = format!("/api/diff/file?change_ref=review:mockrev:42&snapshot_hash={mhash}&path=src/lib.rs&kind=context&side=new&start=1&end=2");
+    let mctx_et = assert_diff_etag(&raw_http(addr, "GET", &mctx_url, &h_get, None).await, "mctx");
+    assert_eq!(raw_http(addr, "GET", &mctx_url, &[h_get[0], ("If-None-Match", &mctx_et)], None).await.status, 304);
+    let mbl_url = format!("/api/diff/file?change_ref=review:mockrev:42&snapshot_hash={mhash}&path=src/lib.rs&kind=blame&side=new&start=1&end=2");
+    let mbl = raw_http(addr, "GET", &mbl_url, &[h_get[0], ("If-None-Match", &mctx_et)], None).await;
+    assert_eq!(mbl.status, 200);
+    assert_ne!(assert_diff_etag(&mbl, "mblame"), mctx_et);
+    // Repeat GET /api/diff/snapshot on an unchanged external snapshot must not bump Store version.
+    let mck = msnap["change_key"].as_str().unwrap();
+    let dsnap_id = format!("dsnap:{mck}");
+    let _ = req_json(addr, "GET", "/api/diff/snapshot?change_ref=review:mockrev:42", &h_get, None, 200).await;
+    let dsnap_v1 = primary.node_get(&dsnap_id).unwrap().unwrap().version;
+    let _ = req_json(addr, "GET", "/api/diff/snapshot?change_ref=review:mockrev:42", &h_get, None, 200).await;
+    assert_eq!(primary.node_get(&dsnap_id).unwrap().unwrap().version, dsnap_v1, "unchanged GET /api/diff/snapshot must not write dsnap");
+    // Viewer-scoped weak ETag/304 on GET /api/diff/review + invalidation on wait/progress mutation.
+    let mrev_url = "/api/diff/review?change_ref=review:mockrev:42";
+    let mrev_et1 = assert_diff_etag(&raw_http(addr, "GET", mrev_url, &h_get, None).await, "mrev1");
+    assert_eq!(raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et1)], None).await.status, 304);
+    assert_eq!(
+        raw_http(addr, "GET", mrev_url, &[h_get[0], ("x-impromptu-principal", "human:alice"), ("If-None-Match", &mrev_et1)], None).await.status,
+        200,
+        "review ETag must be viewer-scoped"
+    );
+    let _ = req_json(
+        addr,
+        "POST",
+        "/api/diff/progress",
+        &h_post,
+        Some(&json!({ "change_ref": "review:mockrev:42", "add_reviewed_hashes": ["rh2"] })),
+        200,
+    )
+    .await;
+    let mrev2 = raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et1)], None).await;
+    assert_eq!(mrev2.status, 200, "progress update must invalidate review ETag");
+    let mrev_et2 = assert_diff_etag(&mrev2, "mrev2");
+    assert_ne!(mrev_et2, mrev_et1);
+    let _ = req_json(
+        addr,
+        "POST",
+        &format!("/api/diff/comments/{ext_cid}/reply"),
+        &h_post,
+        Some(&json!({ "body": "etag bump reply", "publish_state": "local_only", "reopen": true, "client_op_id": "op-etag-reply-1" })),
+        200,
+    )
+    .await;
+    let mrev3 = raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et2)], None).await;
+    assert_eq!(mrev3.status, 200, "comment mutation must invalidate review ETag");
+    let mrev_et3 = assert_diff_etag(&mrev3, "mrev3");
+    assert_ne!(mrev_et3, mrev_et2);
+    set_waiting_on_typed(
+        &primary,
+        &human_caller(),
+        SetWaitingOnReq { node_id: ext_cid.clone(), add: vec!["agent:worker2".into()], ..Default::default() },
+    )
+    .unwrap();
+    let mrev4 = raw_http(addr, "GET", mrev_url, &[h_get[0], ("If-None-Match", &mrev_et3)], None).await;
+    assert_eq!(mrev4.status, 200, "wait mutation must invalidate review ETag");
+    assert_ne!(assert_diff_etag(&mrev4, "mrev4"), mrev_et3);
+    // Newly posted/rebuilt tour yields a distinct ETag and 200.
+    let pt_et1 = assert_diff_etag(&raw_http(addr, "GET", &ptour_url, &h_get, None).await, "ptour1");
+    let _ = req_json(
+        addr,
+        "POST",
+        "/api/diff/tour",
+        &h_post,
+        Some(&json!({
+            "change_ref": "patch:demo1",
+            "snapshot_hash": phash,
+            "force_rebuild": true,
+            "candidate": {
+                "source": "synthesized",
+                "overview": "Updated S5a tour overview",
+                "tools_used": [],
+                "slices": []
+            }
+        })),
+        200,
+    )
+    .await;
+    let pt2 = raw_http(addr, "GET", &ptour_url, &[h_get[0], ("If-None-Match", &pt_et1)], None).await;
+    assert_eq!(pt2.status, 200, "rebuilt tour must invalidate ETag");
+    assert_ne!(assert_diff_etag(&pt2, "ptour2"), pt_et1);
+    // Mutable external change: advancing s2 -> s3 invalidates snapshot/file/tour ETags (never stale 304),
+    // while read-only unpinned mutable tour omits ETag (no-store).
+    let ms_url = "/api/diff/snapshot?change_ref=review:mockrev:99";
+    let mf_url = "/api/diff/file?change_ref=review:mockrev:99&path=src/lib.rs";
+    let mt_url = "/api/diff/tour?change_ref=review:mockrev:99";
+    let ms_et1 = assert_diff_etag(&raw_http(addr, "GET", ms_url, &h_get, None).await, "mut-s1");
+    let mf_et1 = assert_diff_etag(&raw_http(addr, "GET", mf_url, &h_get, None).await, "mut-f1");
+    let mt_et1 = assert_diff_etag(&raw_http(addr, "GET", mt_url, &h_get, None).await, "mut-t1");
+    let ro_mt = raw_http(
+        addr,
+        "GET",
+        mt_url,
+        &[("Authorization", ro_hdr.as_str()), ("If-None-Match", "*")],
+        None,
+    )
+    .await;
+    assert_eq!(ro_mt.status, 200);
+    assert_eq!(header_val(&ro_mt, "cache-control"), Some("no-store"));
+    assert!(header_val(&ro_mt, "etag").is_none());
+    let _ = req_json(
+        addr,
+        "POST",
+        "/api/diff/snapshot",
+        &h_post,
+        Some(&json!({ "change_ref": "review:mockrev:99", "label": "bump" })),
+        200,
+    )
+    .await;
+    for (ep, old_et) in [(ms_url, &ms_et1), (mf_url, &mf_et1), (mt_url, &mt_et1)] {
+        let rn = raw_http(addr, "GET", ep, &[h_get[0], ("If-None-Match", old_et)], None).await;
+        assert_eq!(rn.status, 200, "{ep} mutable advance must not 304");
+        assert_ne!(assert_diff_etag(&rn, ep), *old_et);
+    }
+
     // 11. Real `impromptu-git` snapshot/file/context/blob/tour/ws delegation when `git` is present.
     if git_bin.is_some() {
         let rr = repo_canon.to_string_lossy();
@@ -894,6 +1122,12 @@ async fn diff_api_end_to_end_patch_git_mock_oop_auth_multistore_and_idempotency(
         assert_full_coverage(&gtour);
         let ws_git = req_json(addr, "GET", "/api/diff/snapshot?change_ref=ws:ws-git", &h_get, None, 200).await;
         assert_eq!(ws_git["provider"], "git");
+        let gs_url = format!("/api/diff/snapshot?change_ref=git:@worktree&repo_root={rr}");
+        let gs_et1 = assert_diff_etag(&raw_http(addr, "GET", &gs_url, &h_get, None).await, "git-s1");
+        std::fs::write(repo_dir.join("app.txt"), "one\ntwo\nthree\ns5a-edit\n").unwrap();
+        let gs2 = raw_http(addr, "GET", &gs_url, &[h_get[0], ("If-None-Match", &gs_et1)], None).await;
+        assert_eq!(gs2.status, 200, "edited git worktree must not return stale 304");
+        assert_ne!(assert_diff_etag(&gs2, "git-s2"), gs_et1);
     } else {
         eprintln!("note: git CLI absent in sandbox; verified impromptu-git */describe discovery");
     }
@@ -975,6 +1209,16 @@ async fn duplicate_scheme_fails_closed_until_ordered_and_timeout_is_honored() {
     .unwrap();
     let snap = u.req("GET", "/api/diff/snapshot?change_ref=review:shared:7", None, 200).await;
     assert_eq!(snap["provider"], "beta");
+    // Same-length immediate rewrite of `config.toml` must invalidate the cached diff catalog.
+    std::fs::write(
+        &cfg_path,
+        "[plugins.diff]\nenabled = true\nprovider_priority = [\"beta\", \"alpha\"]\n\
+         [plugins.dup_a]\nenabled = true\n[plugins.dup_b]\nenabled = true\n\
+         [plugins.slowprov]\nenabled = true\n",
+    )
+    .unwrap();
+    let snap_a = u.req("GET", "/api/diff/snapshot?change_ref=review:shared:7", None, 200).await;
+    assert_eq!(snap_a["provider"], "alpha");
 
     // Manifest default timeout (150ms) times out a 600ms resolve with 504; raising config succeeds.
     let _ = u.req("GET", "/api/diff/snapshot?change_ref=review:slow:1", None, 504).await;

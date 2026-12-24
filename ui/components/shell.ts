@@ -49,8 +49,7 @@ export class ImpShell extends HTMLElement {
     const doc = this.ownerDocument, modal = getActiveModalRoot(doc);
     const regions = this._regions().filter((el) => isElementVisible(el) && !isElementInert(el) && (!modal || modal.contains(el)));
     if (!regions.length) return null;
-    const ae = doc.activeElement;
-    let cur = -1;
+    const ae = doc.activeElement; let cur = -1;
     for (let i = regions.length - 1; i >= 0; i--) if (ae && (regions[i] === ae || regions[i]!.contains(ae))) { cur = i; break; }
     for (let step = 1; step <= regions.length; step++) {
       const t = regions[cur < 0 ? (dir > 0 ? step - 1 : regions.length - step) : (cur + dir * step + regions.length * 2) % regions.length]!;
@@ -62,7 +61,7 @@ export class ImpShell extends HTMLElement {
   measure(): DOMRectReadOnly {
     const doc = this.ownerDocument, win = this.isConnected ? doc.defaultView : null;
     if (!win) return this._safeRect.peek();
-    this._bindVv(win);
+    this._bindVv(win); this._syncRails();
     const sr = this.getBoundingClientRect(), rtl = win.getComputedStyle(this).direction === 'rtl';
     const pcs = this._probe ? win.getComputedStyle(this._probe) : null;
     const [saT, saB, saL, saR] = pcs ? [px(pcs.paddingBlockStart), px(pcs.paddingBlockEnd), px(pcs.paddingInlineStart), px(pcs.paddingInlineEnd)] : [0, 0, 0, 0];
@@ -95,40 +94,35 @@ export class ImpShell extends HTMLElement {
         const a = (ch.getAttribute('anchor') ?? ch.dataset['anchor'] ?? '').trim(), p = ch.getAttribute('pin');
         if (ANCHOR_RE.test(a) && p !== 'none' && p !== 'docked') floats.push({ el: ch, anchor: a as FloatAnchor });
       } else if ((slot === 'topbar' || slot === 'rail' || slot === 'bottombar') && isElementVisible(ch)) {
-        const cr = ch.getBoundingClientRect();
-        if (cr.width <= 0 || cr.height <= 0) continue;
-        const loc = toLocal(cr);
-        chrome.push({ slot, rect: loc });
+        const cr = ch.getBoundingClientRect(); if (cr.width <= 0 || cr.height <= 0) continue;
+        const loc = toLocal(cr); chrome.push({ slot, rect: loc });
         if (slot === 'topbar') bT = Math.max(bT, Math.ceil(loc.bottom));
         else if (slot === 'bottombar') bB = Math.max(bB, Math.ceil(sr.height - loc.top));
         else if (rtl ? loc.left + loc.width >= sr.width / 2 : loc.left <= sr.width / 2) bS = Math.max(bS, Math.ceil(rtl ? sr.width - loc.left : loc.right));
         else bE = Math.max(bE, Math.ceil(rtl ? loc.right : sr.width - loc.left));
       }
     }
-    setV('--_shell-top', `${bT}px`); setV('--_shell-bottom', `${bB}px`);
-    setV('--_shell-start', `${bS}px`); setV('--_shell-end', `${bE}px`);
+    setV('--_shell-top', `${bT}px`); setV('--_shell-bottom', `${bB}px`); setV('--_shell-start', `${bS}px`); setV('--_shell-end', `${bE}px`);
     for (const { el, anchor } of floats) {
-      if (!isElementVisible(el)) continue;
-      const cr = el.getBoundingClientRect();
+      if (!isElementVisible(el)) continue; const cr = el.getBoundingClientRect();
       if (cr.width > 0 && cr.height > 0) chrome.push({ slot: 'float', anchor, rect: toLocal(cr) });
     }
     const { insets: raw } = computeSafeWorkRect({ width: sr.width, height: sr.height }, { chrome, safeArea, keyboardPx, rtl });
     const insets: ReservedInsets = { top: Math.ceil(raw.top), bottom: Math.ceil(raw.bottom), start: Math.ceil(raw.start), end: Math.ceil(raw.end) };
     const next = mkRect(sr.left + (rtl ? insets.end : insets.start), sr.top + insets.top, sr.width - insets.start - insets.end, sr.height - insets.top - insets.bottom);
     for (const k of ['top', 'bottom', 'start', 'end'] as const) setV(`--imp-reserve-${k}`, `${insets[k]}px`);
-    setV('--_shell-main-reserve-bottom', `${Math.max(0, insets.bottom - (chrome.some((c) => c.slot === 'bottombar') ? bB : keyboardPx))}px`);
+    const hasBot = chrome.some((c) => c.slot === 'bottombar'), me = hasBot ? this._mainEl() : null, drwB = Math.max(0, insets.bottom - (hasBot ? bB : keyboardPx)), mainB = `${hasBot && me && isElementVisible(me) && me.getBoundingClientRect().bottom > sr.bottom - bB + 1 ? Math.max(0, insets.bottom - keyboardPx) : drwB}px`, prevMainB = this.style.getPropertyValue('--_shell-main-reserve-bottom');
+    setV('--_shell-drawer-reserve-bottom', `${drwB}px`); setV('--_shell-main-reserve-bottom', mainB);
     if (!this.hasAttribute('data-safe-work-rect')) this.setAttribute('data-safe-work-rect', '');
     const tier = resolveViewportTier(sr.width || win.innerWidth);
     if (this.dataset['tier'] !== tier) this.dataset['tier'] = tier; this._tier.value = tier;
     const prev = this._safeRect.peek(); this._insets.value = insets; this._safeRect.value = next;
-    if (!sameRect(prev, next)) { this._drivable?.bumpEpoch(); this.dispatchEvent(new CustomEvent('imp-safe-rect-change', { bubbles: true, composed: true, detail: { rect: next, insets, keyboardOpen: kbOn } })); }
+    if (!sameRect(prev, next) || (prevMainB !== '' && mainB !== prevMainB)) { this._drivable?.bumpEpoch(); this.dispatchEvent(new CustomEvent('imp-safe-rect-change', { bubbles: true, composed: true, detail: { rect: next, insets, keyboardOpen: kbOn } })); }
     return next;
   }
 
   connectedCallback(): void {
-    for (const k of ['skipLabel', 'kbThreshold'] as const) {
-      if (Object.prototype.hasOwnProperty.call(this, k)) { const s = this as unknown as Record<string, unknown>, v = s[k]; delete s[k]; s[k] = v; }
-    }
+    for (const k of ['skipLabel', 'kbThreshold'] as const) if (Object.prototype.hasOwnProperty.call(this, k)) { const s = this as unknown as Record<string, unknown>, v = s[k]; delete s[k]; s[k] = v; }
     if (!this._skip) {
       const skip = document.createElement('a'), probe = document.createElement('div');
       skip.dataset['part'] = 'skip-link'; skip.href = `#${this._uid}-main`;
@@ -152,9 +146,8 @@ export class ImpShell extends HTMLElement {
     if (win) this._bindVv(win);
     if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(sched); this._syncRo(); }
     if (typeof MutationObserver === 'function') {
-      this._mo = new MutationObserver(() => { this._syncSkip(); this._syncRo(); sched(); });
-      this._mo.observe(this, { childList: true, attributes: true, attributeFilter: ['dir'] });
-      this._mo.observe(doc.documentElement, { attributes: true, attributeFilter: ['style', 'dir', 'data-text-scale', 'data-density'] });
+      this._mo = new MutationObserver((rs) => { if (rs.some((r) => r.type === 'childList')) this._syncMo(doc); this._syncRails(); this._syncSkip(); this._syncRo(); sched(); });
+      this._syncMo(doc);
     }
     this._drivable = attachDrivable(this, {
       kind: 'shell', label: () => this.getAttribute('aria-label') ?? 'Workspace shell',
@@ -191,20 +184,27 @@ export class ImpShell extends HTMLElement {
     vv.addEventListener('resize', fn, { passive: true, signal: vac.signal });
     vv.addEventListener('scroll', fn, { passive: true, signal: vac.signal });
   }
+  private _syncMo(doc: Document): void {
+    if (!this._mo) return; this._mo.disconnect();
+    this._mo.observe(this, { childList: true, attributes: true, attributeFilter: ['dir'] });
+    this._mo.observe(doc.documentElement, { attributes: true, attributeFilter: ['style', 'dir', 'data-text-scale', 'data-density'] });
+    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part']) this._mo.observe(c, { attributes: true, attributeFilter: ['hidden', 'data-slot', 'data-side', 'slot'] });
+  }
+  private _syncRails(): void {
+    let s = false, e = false;
+    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part'] && !c.hidden && (c.dataset['slot'] || c.getAttribute('slot')) === 'rail') { if (c.dataset['side'] === 'end') e = true; else s = true; }
+    this.toggleAttribute('data-has-rail-start', s); this.toggleAttribute('data-has-rail-end', e);
+  }
   private _syncRo(): void {
-    if (!this._ro) return;
-    this._ro.disconnect(); this._ro.observe(this);
-    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part'] && c.dataset['slot'] && c.dataset['slot'] !== 'main') this._ro.observe(c);
+    if (!this._ro) return; this._ro.disconnect(); this._ro.observe(this);
+    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part'] && c.dataset['slot'] && c.dataset['slot'] !== 'main') this._ro.observe(c, { box: 'border-box' });
   }
   private _mainEl(): HTMLElement | null {
-    for (const c of Array.from(this.children)) if (c instanceof HTMLElement && !c.dataset['part'] && (!c.dataset['slot'] || c.dataset['slot'] === 'main')) return c;
-    return null;
+    return (Array.from(this.children).find((c) => c instanceof HTMLElement && !c.dataset['part'] && (!c.dataset['slot'] || c.dataset['slot'] === 'main')) as HTMLElement | undefined) ?? null;
   }
   private _syncSkip(): void {
-    if (!this._skip) return;
-    this._skip.textContent = this.skipLabel;
-    const m = this._mainEl();
-    if (m) { if (!m.id) m.id = `${this._uid}-main`; this._skip.href = `#${m.id}`; }
+    if (!this._skip) return; this._skip.textContent = this.skipLabel;
+    const m = this._mainEl(); if (m) { if (!m.id) m.id = `${this._uid}-main`; this._skip.href = `#${m.id}`; }
   }
   private _regions(): HTMLElement[] {
     const out: HTMLElement[] = [];

@@ -10,6 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SELECT_XCODE="${REPO_ROOT}/mobile/ios/scripts/select_xcode.sh"
 ARCHIVE_SCRIPT="${REPO_ROOT}/mobile/ios/scripts/archive_testflight.sh"
+BUILD_RUST_SCRIPT="${REPO_ROOT}/mobile/ios/scripts/build_rust_phase.sh"
+IOS_WORKFLOW="${REPO_ROOT}/.github/workflows/ios.yml"
 
 TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
 mkdir -p "${TMP_BASE}"
@@ -128,7 +130,52 @@ if [[ "$*" == "-sdk iphoneos -version SDKVersion" ]]; then
   exit "${rc}"
 fi
 
-if [[ "${1:-}" == "archive" || "${1:-}" == "-exportArchive" ]]; then
+if [[ "${1:-}" == "archive" ]]; then
+  archive_path=""
+  ota_url="https://impromptu.github.io/impromptu/ota/ui-bundle-manifest.json"
+  ota_pub=""
+  prev=""
+  for arg in "$@"; do
+    if [[ "${prev}" == "-archivePath" ]]; then
+      archive_path="${arg}"
+    elif [[ "${arg}" == IMP_UI_BUNDLE_MANIFEST_URL=* ]]; then
+      raw="${arg#IMP_UI_BUNDLE_MANIFEST_URL=}"
+      # Mirror Xcode xcconfig evaluation: truncate unescaped // comments, then expand $(IMP_URL_SCHEME_SEP).
+      raw="${raw%%//*}"
+      raw="${raw//\$(IMP_URL_SCHEME_SEP)/:\/}"
+      ota_url="${raw}"
+    elif [[ "${arg}" == IMP_UI_BUNDLE_PUBLIC_KEY_HEX=* ]]; then
+      ota_pub="${arg#IMP_UI_BUNDLE_PUBLIC_KEY_HEX=}"
+    fi
+    prev="${arg}"
+  done
+  if [[ -n "${archive_path}" ]]; then
+    app_dir="${archive_path}/Products/Applications/Impromptu.app"
+    mkdir -p "${app_dir}/ui-bundle/ui/dist" "${app_dir}/www"
+    printf '<!doctype html>' > "${app_dir}/ui-bundle/ui/index.html"
+    printf '{}' > "${app_dir}/ui-bundle/ui/dist/asset_manifest.json"
+    printf '{}' > "${app_dir}/ui-bundle/ui-bundle-manifest.json"
+    if [[ "${STUB_OMIT_DEMO_SQLITE:-0}" != "1" ]]; then
+      printf 'SQLite format 3' > "${app_dir}/demo.sqlite"
+    fi
+    printf '<!doctype html>' > "${app_dir}/www/index.html"
+    cat > "${app_dir}/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>IMPUIBundleManifestURL</key>
+  <string>${STUB_PLIST_MANIFEST_URL:-${ota_url}}</string>
+  <key>IMPUIBundlePublicKeyHex</key>
+  <string>${ota_pub}</string>
+</dict>
+</plist>
+PLIST
+  fi
+  exit 0
+fi
+
+if [[ "${1:-}" == "-exportArchive" ]]; then
   exit 0
 fi
 
@@ -302,6 +349,216 @@ for case_spec in "27.0:27A266a:27.0" "27.2:27B52:27.2" "28.0:28A100:28.0"; do
   assert_contains "archive ${xc_v} preserves bundle override" "IMP_BUNDLE_IDENTIFIER=org.example.fork" "${log_txt}"
   assert_contains "archive ${xc_v} invokes exportArchive" "xcodebuild -exportArchive" "${log_txt}"
 done
+
+# 7b. Post-archive bundled asset + Info.plist gate and OTA release feed fail-closed validation.
+log="${WORK_DIR}/log_missing_sqlite"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_DEMO_SQLITE="1" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_missing_sqlite" --export-only)" || rc=$?
+assert_eq "archive rejects missing demo.sqlite before exportArchive" "1" "${rc}"
+assert_contains "archive missing sqlite diagnostic" "demo.sqlite" "${out}"
+assert_not_contains "archive missing sqlite never exports IPA" "xcodebuild -exportArchive" "$(cat "${log}")"
+
+log="${WORK_DIR}/log_truncated_plist"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_PLIST_MANIFEST_URL="https:" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_truncated_plist" --export-only)" || rc=$?
+assert_eq "archive rejects xcconfig //-truncated Info.plist IMPUIBundleManifestURL" "1" "${rc}"
+assert_not_contains "archive truncated plist never exports IPA" "xcodebuild -exportArchive" "$(cat "${log}")"
+
+log="${WORK_DIR}/log_ota_http"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  IMP_UI_BUNDLE_MANIFEST_URL="http://impromptu.github.io/impromptu/ota/manifest.json" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_ota_http" --export-only)" || rc=$?
+assert_eq "archive rejects cleartext http IMP_UI_BUNDLE_MANIFEST_URL" "1" "${rc}"
+assert_not_contains "archive http url never invokes archive" "xcodebuild archive" "$(cat "${log}")"
+
+log="${WORK_DIR}/log_ota_unpinned"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  IMP_UI_BUNDLE_MANIFEST_URL="https://impromptu.github.io/impromptu/ota/ui-bundle-manifest.json" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_ota_unpinned" --export-only)" || rc=$?
+assert_eq "archive rejects IMP_UI_BUNDLE_MANIFEST_URL without IMP_UI_BUNDLE_PUBLIC_KEY_HEX" "1" "${rc}"
+assert_not_contains "archive unpinned url never invokes archive" "xcodebuild archive" "$(cat "${log}")"
+
+log="${WORK_DIR}/log_ota_badkey"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  IMP_UI_BUNDLE_MANIFEST_URL="https://impromptu.github.io/impromptu/ota/ui-bundle-manifest.json" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="not-hex" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_ota_badkey" --export-only)" || rc=$?
+assert_eq "archive rejects malformed IMP_UI_BUNDLE_PUBLIC_KEY_HEX" "1" "${rc}"
+
+log="${WORK_DIR}/log_ota_ok"
+: > "${log}"
+rc=0
+out="$(STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  IMP_UI_BUNDLE_MANIFEST_URL="https://example.github.io/impromptu/ota/ui-bundle-manifest.json" \
+  IMP_UI_BUNDLE_PUBLIC_KEY_HEX="D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_ota_ok" --export-only)" || rc=$?
+assert_eq "archive accepts pinned https OTA release feed and expands xcconfig URL intact" "0" "${rc}"
+log_txt="$(cat "${log}")"
+assert_contains "archive passes xcconfig slash-safe OTA manifest URL" \
+  'IMP_UI_BUNDLE_MANIFEST_URL=https$(IMP_URL_SCHEME_SEP)/example.github.io/impromptu/ota/ui-bundle-manifest.json' "${log_txt}"
+assert_contains "archive normalizes lowercase Ed25519 pubkey hex" \
+  'IMP_UI_BUNDLE_PUBLIC_KEY_HEX=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a' "${log_txt}"
+assert_contains "archive pinned OTA proceeds to exportArchive" "xcodebuild -exportArchive" "${log_txt}"
+
+# 7c. Xcode PhaseScriptExecution contract: IMP_SKIP_BUNDLE_SYNC=1 passed as a
+# build setting (not only caller env), simulator ARCHS=arm64, and SDKROOT unset
+# when invoking cargo / sync_bundle.sh from build_rust_phase.sh.
+fake_repo="${WORK_DIR}/fake_repo"
+mkdir -p "${fake_repo}/mobile/ios/scripts" "${fake_repo}/mobile/scripts" "${fake_repo}/mobile/rust"
+cp "${ARCHIVE_SCRIPT}" "${fake_repo}/mobile/ios/scripts/archive_testflight.sh"
+cp "${SELECT_XCODE}" "${fake_repo}/mobile/ios/scripts/select_xcode.sh"
+cp "${REPO_ROOT}/mobile/ios/ExportOptions.plist" "${fake_repo}/mobile/ios/ExportOptions.plist"
+: > "${fake_repo}/mobile/rust/Cargo.toml"
+
+log="${WORK_DIR}/log_no_bundle"
+: > "${log}"
+rc=0
+out="$(ARCHIVE_SCRIPT="${fake_repo}/mobile/ios/scripts/archive_testflight.sh" \
+  STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_no_bundle" --export-only)" || rc=$?
+assert_eq "archive without pre-staged bundle exits 0" "0" "${rc}"
+assert_not_contains "archive without pre-staged bundle omits IMP_SKIP_BUNDLE_SYNC=1" \
+  "IMP_SKIP_BUNDLE_SYNC=1" "$(cat "${log}")"
+
+mkdir -p "${fake_repo}/mobile/bundle/ui-bundle"
+printf 'sqlite-fixture\n' > "${fake_repo}/mobile/bundle/demo.sqlite"
+printf '{"signature":"signed-fixture"}\n' > "${fake_repo}/mobile/bundle/ui-bundle/ui-bundle-manifest.json"
+
+log="${WORK_DIR}/log_with_bundle"
+: > "${log}"
+rc=0
+out="$(ARCHIVE_SCRIPT="${fake_repo}/mobile/ios/scripts/archive_testflight.sh" \
+  STUB_LOG="${log}" STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_with_bundle" --export-only)" || rc=$?
+assert_eq "archive with pre-staged bundle exits 0" "0" "${rc}"
+archive_line="$(grep '^xcodebuild archive ' "${log}" || true)"
+assert_contains "archive passes IMP_SKIP_BUNDLE_SYNC=1 as xcodebuild build setting" \
+  " IMP_SKIP_BUNDLE_SYNC=1" "${archive_line}"
+
+sim_cmd="$(python3 - "${IOS_WORKFLOW}" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+out = []
+capturing = False
+for raw in lines:
+    stripped = raw.strip()
+    if not capturing and "xcodebuild build" in stripped:
+        capturing = True
+    if capturing:
+        cont = stripped.endswith("\\")
+        out.append(stripped[:-1].strip() if cont else stripped)
+        if not cont:
+            break
+print(" ".join(out))
+PY
+)"
+sim_prefix="${sim_cmd%%xcodebuild build*}"
+sim_args="${sim_cmd#*xcodebuild build}"
+assert_not_contains "ios.yml does not pass IMP_SKIP_BUNDLE_SYNC as env prefix" \
+  "IMP_SKIP_BUNDLE_SYNC" "${sim_prefix}"
+assert_contains "ios.yml simulator build passes IMP_SKIP_BUNDLE_SYNC=1 build setting" \
+  " IMP_SKIP_BUNDLE_SYNC=1 " " ${sim_args} "
+assert_contains "ios.yml simulator build pins ARCHS=arm64" \
+  " ARCHS=arm64 " " ${sim_args} "
+
+RUST_STUB_BIN="${WORK_DIR}/rust_stub_bin"
+mkdir -p "${RUST_STUB_BIN}" "${WORK_DIR}/empty_home"
+cat > "${RUST_STUB_BIN}/rustup" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "target" && "${2:-}" == "list" ]]; then
+  printf 'aarch64-apple-ios-sim\n'
+  exit 0
+fi
+printf 'rustup %s\n' "$*" >> "${STUB_RUST_LOG}"
+EOF
+cat > "${RUST_STUB_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cargo SDKROOT_SET=%s DEPLOY=%s ARGS=%s\n' \
+  "${SDKROOT+yes}" "${IPHONEOS_DEPLOYMENT_TARGET:-}" "$*" >> "${STUB_RUST_LOG}"
+target=""
+target_dir=""
+profile="debug"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target) target="$2"; shift 2 ;;
+    --target-dir) target_dir="$2"; shift 2 ;;
+    --release) profile="release"; shift ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "${target_dir}/${target}/${profile}"
+printf 'fake-staticlib\n' > "${target_dir}/${target}/${profile}/libimpromptu_mobile.a"
+EOF
+cat > "${fake_repo}/mobile/scripts/sync_bundle.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'sync_bundle SDKROOT_SET=%s\n' "${SDKROOT+yes}" >> "${STUB_RUST_LOG}"
+EOF
+chmod 0755 "${RUST_STUB_BIN}/rustup" "${RUST_STUB_BIN}/cargo" "${fake_repo}/mobile/scripts/sync_bundle.sh"
+# Keep /opt/homebrew/bin and /usr/local/bin trailing so build_rust_phase.sh does
+# not prepend them ahead of RUST_STUB_BIN on macOS or Linux.
+RUST_STUB_PATH="${RUST_STUB_BIN}:${NO_XCODE_BIN}:/opt/homebrew/bin:/usr/local/bin"
+
+rust_log="${WORK_DIR}/rust_skip.log"
+: > "${rust_log}"
+rc=0
+out="$(env -u CARGO_TARGET_DIR \
+  HOME="${WORK_DIR}/empty_home" \
+  PATH="${RUST_STUB_PATH}" \
+  STUB_RUST_LOG="${rust_log}" \
+  SDKROOT="/fake/iPhoneSimulator27.2.sdk" \
+  PLATFORM_NAME="iphonesimulator" \
+  ARCHS="arm64" \
+  CONFIGURATION="Debug" \
+  IMP_SKIP_BUNDLE_SYNC="1" \
+  bash "${BUILD_RUST_SCRIPT}" --root "${fake_repo}" --out "${WORK_DIR}/rust_out" 2>&1)" || rc=$?
+assert_eq "build_rust_phase arm64 sim exits 0" "0" "${rc}"
+rust_log_txt="$(cat "${rust_log}")"
+assert_contains "build_rust_phase unsets SDKROOT and keeps deployment target for cargo" \
+  "cargo SDKROOT_SET= DEPLOY=17.5 " "${rust_log_txt}"
+assert_contains "build_rust_phase builds aarch64-apple-ios-sim" \
+  "--target aarch64-apple-ios-sim" "${rust_log_txt}"
+assert_not_contains "build_rust_phase skips x86_64-apple-ios when ARCHS=arm64" \
+  "x86_64-apple-ios" "${rust_log_txt}"
+assert_not_contains "build_rust_phase skips sync_bundle when IMP_SKIP_BUNDLE_SYNC=1" \
+  "sync_bundle " "${rust_log_txt}"
+if [[ -s "${WORK_DIR}/rust_out/libimpromptu_mobile.a" ]]; then
+  pass "build_rust_phase stages libimpromptu_mobile.a"
+else
+  fail "build_rust_phase stages libimpromptu_mobile.a" "missing output archive"
+fi
+
+rust_log_sync="${WORK_DIR}/rust_sync.log"
+: > "${rust_log_sync}"
+rc=0
+out="$(env -u CARGO_TARGET_DIR -u IMP_SKIP_BUNDLE_SYNC \
+  HOME="${WORK_DIR}/empty_home" \
+  PATH="${RUST_STUB_PATH}" \
+  STUB_RUST_LOG="${rust_log_sync}" \
+  SDKROOT="/fake/iPhoneOS27.2.sdk" \
+  PLATFORM_NAME="iphoneos" \
+  ARCHS="arm64" \
+  CONFIGURATION="Release" \
+  IMP_SKIP_RUST_BUILD="1" \
+  bash "${BUILD_RUST_SCRIPT}" --root "${fake_repo}" --out "${WORK_DIR}/rust_out_sync" 2>&1)" || rc=$?
+assert_eq "build_rust_phase sync fallback exits 0" "0" "${rc}"
+assert_eq "build_rust_phase unsets SDKROOT for sync_bundle fallback" \
+  "sync_bundle SDKROOT_SET=" "$(cat "${rust_log_sync}")"
 
 echo "=== [ios_toolchain_test] select_xcode.sh ==="
 

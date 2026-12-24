@@ -7,11 +7,11 @@
 use super::has_tag;
 use crate::actors::canonical_actor_id;
 use crate::edges::{
-    read_task_actor_edges, TaskStatus, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
+    read_task_actor_edges, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
     EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY, EDGE_KIND_WORKING_ON,
 };
 use crate::process::opt_trimmed;
-use crate::review_gate::DEFAULT_REVIEWER_ROLE_TAG;
+use crate::review_gate::{DEFAULT_REVIEWER_ROLE_TAG, STATUS_IN_REVIEW_NAME};
 use crate::store_util::statuses_of;
 use crate::task_dispatch::{TAG_CIRCUIT_OPEN, TAG_PARKED, TAG_STATUS_IN_REVIEW, TAG_TASK};
 use impromptu_core::{Event, EventQueue};
@@ -105,7 +105,7 @@ fn is_active_in_review_task(node: &Node) -> bool {
     if node.deleted || has_tag(node, TAG_PARKED) || has_tag(node, TAG_CIRCUIT_OPEN) {
         return false;
     }
-    let in_review = TaskStatus::InReview.as_str();
+    let in_review = STATUS_IN_REVIEW_NAME;
     let statuses = statuses_of(&node.tags, &node.body);
     if statuses.len() != 1 || !statuses.contains(in_review) {
         return false;

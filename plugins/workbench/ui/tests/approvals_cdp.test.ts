@@ -149,6 +149,29 @@ function buildShellHtml(): string {
     .sort()
     .map((f) => `  <link rel="stylesheet" href="/repo/plugins/workbench/ui/${f}">`)
     .join('\n');
+const TASKS_TEST_PAGE = {
+  id: 'tasks',
+  title: 'Tasks',
+  description: 'Open Tasks board and decision queue.',
+  icon: 'check-square',
+  nav: 'primary',
+  navOrder: 30,
+  defaultPriority: 20,
+  mode: 'module',
+  layout: 'split',
+  widget: 'tasks.board',
+  detailWidget: 'tasks.detail',
+  detailTitle: 'Task',
+  detailParam: 'task',
+  params: ['task', 'tab', 'scope', 'focus', 'status', 'q'],
+  paramDefaults: { status: 'all' },
+  filterParams: ['tab', 'scope', 'status', 'q'],
+  keepInactiveFilters: true,
+  unwindParams: ['task', 'focus'],
+  slash: 'tasks',
+  slashArgParam: 'focus',
+} as const;
+
   const inlineManifest = JSON.stringify({
     enabled: [
       {
@@ -159,6 +182,7 @@ function buildShellHtml(): string {
         entryUrl: '/plugin-assets/tasks/0123456789abcdef/ui/dist/index.js',
         styleUrls: ['/plugin-assets/tasks/0123456789abcdef/ui/tasks.css'],
         omnibox: { enabled: true },
+        pages: [TASKS_TEST_PAGE],
       },
     ],
     disabled: [],
@@ -511,6 +535,30 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
             entryUrl: '/plugin-assets/tasks/0123456789abcdef/ui/dist/index.js',
             styleUrls: ['/plugin-assets/tasks/0123456789abcdef/ui/tasks.css'],
             omnibox: { enabled: true },
+            pages: [
+              {
+                id: 'tasks',
+                title: 'Tasks',
+                description: 'Open Tasks board and decision queue.',
+                icon: 'check-square',
+                nav: 'primary',
+                navOrder: 30,
+                defaultPriority: 20,
+                mode: 'module',
+                layout: 'split',
+                widget: 'tasks.board',
+                detailWidget: 'tasks.detail',
+                detailTitle: 'Task',
+                detailParam: 'task',
+                params: ['task', 'tab', 'scope', 'focus', 'status', 'q'],
+                paramDefaults: { status: 'all' },
+                filterParams: ['tab', 'scope', 'status', 'q'],
+                keepInactiveFilters: true,
+                unwindParams: ['task', 'focus'],
+                slash: 'tasks',
+                slashArgParam: 'focus',
+              },
+            ],
           }],
           disabled: [],
           attachmentSources: [],
@@ -772,30 +820,41 @@ describe('One-tap network/tool-access approval card & Tasks Needs You (CDP)', { 
     assert.equal(xssCheck.sessionText, 'Allow 15m');
     assert.equal(xssCheck.hasOverlay, true);
 
-    // 4. In-flight disable + transient 503 error recovery (keeps card, re-enables, Retry toast).
+    // 4. 0ms optimistic dismiss + working toast -> transient 503 rollback (restores card, morphs toast to Retry).
     holdRespondId = 'inbox_aod_xss';
     failRespondOnceId = 'inbox_aod_xss';
-    await evalJs(`document.querySelector('#imp-wb-approval [data-decision="allow_once"]').click();`);
-    await waitFor(`document.getElementById('imp-wb-approval')?.dataset.busy === 'true'`, 'in-flight busy');
-    const allDisabled = await evalJs<boolean>(`
-      return [...document.querySelectorAll('#imp-wb-approval [data-part="actions"] > imp-button')].every((b) => b.disabled);
+    const frame0 = await evalJs<{ id: string | undefined; tone: string | null; dur: number | null; msg: string }>(`
+      document.querySelector('#imp-wb-approval [data-decision="allow_once"]').click();
+      const t = [...document.querySelectorAll('imp-toast')].filter((el) => !el.dismissed).at(-1) ?? null;
+      window.__apWorkToast = t;
+      return {
+        id: document.getElementById('imp-wb-approval')?.dataset.approvalId,
+        tone: t?.getAttribute('tone') ?? null,
+        dur: t ? t.duration : null,
+        msg: t?.message ?? '',
+      };
     `);
-    assert.equal(allDisabled, true);
+    assert.equal(frame0.id, 'inbox_aod1', 'approval dismisses at 0ms before POST settles');
+    assert.equal(frame0.tone, 'info');
+    assert.equal(frame0.dur, 0);
+    assert.match(frame0.msg, /^Allowing .* once\u2026$/);
     while (!releaseHeldRespond) await new Promise((r) => setTimeout(r, 15));
     releaseHeldRespond();
     releaseHeldRespond = null;
     await waitFor(
-      `!document.getElementById('imp-wb-approval')?.dataset.busy && [...document.querySelectorAll('imp-toast')].some((t) => t.textContent?.includes('Could not send approval'))`,
-      '503 error toast and re-enable',
+      `document.getElementById('imp-wb-approval')?.dataset.approvalId === 'inbox_aod_xss' && [...document.querySelectorAll('imp-toast')].some((t) => t.textContent?.includes('Could not send approval'))`,
+      '503 rollback and error toast',
     );
-    const reenabled = await evalJs<{ id: string; ok: boolean; hasRetry: boolean }>(`
+    const reenabled = await evalJs<{ id: string; ok: boolean; hasRetry: boolean; sameToast: boolean }>(`
+      const errT = [...document.querySelectorAll('imp-toast')].find((t) => t.textContent?.includes('Could not send approval'));
       return {
         id: document.getElementById('imp-wb-approval').dataset.approvalId,
         ok: [...document.querySelectorAll('#imp-wb-approval [data-part="actions"] > imp-button')].every((b) => !b.disabled),
         hasRetry: [...document.querySelectorAll('imp-toast')].some((t) => t.textContent?.includes('Retry')),
+        sameToast: errT === window.__apWorkToast,
       };
     `);
-    assert.deepEqual(reenabled, { id: 'inbox_aod_xss', ok: true, hasRetry: true });
+    assert.deepEqual(reenabled, { id: 'inbox_aod_xss', ok: true, hasRetry: true, sameToast: true });
 
     // 5. Multi-device 409 race -> dismisses cleanly + "Already resolved" toast.
     conflictRespondId = 'inbox_aod_xss';

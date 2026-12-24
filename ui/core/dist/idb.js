@@ -2,129 +2,155 @@
 // @generated
 // Partitioned IndexedDB storage, <=512 KiB CRC32 boot_snapshot, <=100ms purgeAll, and 5s leader lock (ui/SPEC.md §4.4).
 export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze(['about', 'approves', 'assigned_to', 'awaits', 'blocks', 'child_of', 'cites', 'claims', 'depends_on', 'derived_from', 'dismisses', 'forked_from', 'inbox_for', 'leads', 'mentions', 'proposes', 'relates_to', 'replies_to', 'requests_changes', 'review_by', 'step_of', 'subscribes', 'subtask_of', 'superseded_by', 'working_on']);
-const CANONICAL_WRITE_EDGE_SET = new Set(CANONICAL_WRITE_EDGE_KINDS);
-export const isCanonicalWriteEdgeKind = (kind) => typeof kind === 'string' && CANONICAL_WRITE_EDGE_SET.has(kind);
+export const isCanonicalWriteEdgeKind = (k) => isS(k) && CANONICAL_WRITE_EDGE_KINDS.includes(k);
 export function putEdge(src, dst, kind) { return { PutEdge: { src, dst, kind } }; }
 export function putRepliesToEdge(src, parentId) { return { PutEdge: { src, dst: `node:${parentId.trim().replace(/^node:/, '')}`, kind: 'replies_to' } }; }
-export const IDB_PREFIX = 'imp-ui-v2', MAX_BOOT_SNAPSHOT_BYTES = 524_288, DEFAULT_LEADER_TIMEOUT_MS = 5_000;
+export const IDB_PREFIX = 'imp-ui-v2', MAX_BOOT_SNAPSHOT_BYTES = 524288, DEFAULT_LEADER_TIMEOUT_MS = 5000;
 const N = null, U = undefined;
-let G = globalThis, A = Array.isArray, J = JSON, O = Object, Pr = Promise, ST = setTimeout, CT = clearTimeout, mx = Math.max, mn = Math.min, P = IDB_PREFIX + ':', LP = P + 'lock:', LG = 'imp-ui-v1:', E = encodeURIComponent, IN = /^[A-Za-z0-9._-]{1,64}$/, M = 'meta', R = 'records', B = 'boot_snapshot', OB = 'outbox', L = 'local', PG = 'pages', BL = 'blobs', RO = 'readonly', RW = 'readwrite', ENC = new TextEncoder(), DEC = new TextDecoder(), BAD = new Set(['__proto__', 'constructor', 'prototype']), CRC = new Uint32Array(256).map((_, i) => { let c = i; for (let k = 0; k < 8; k++)
-    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; }), crc = (b) => { let c = -1; for (let i = 0; i < b.length; i++)
-    c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; }, isO = (v) => !!v && typeof v === 'object' && !A(v), isS = (v) => typeof v === 'string', isN = (v) => typeof v === 'number', isQ = (v) => isN(v) && Number.isSafeInteger(v) && v >= 0, byT = (a, b) => (a.touchedAt ?? 0) - (b.touchedAt ?? 0), gSt = (k, v) => v !== U ? v : (() => { try {
-    return G[k] ?? N;
+let G = globalThis, A = Array.isArray, R = 'records', B = 'boot_snapshot', L = 'local', ENC = new TextEncoder(), DEC = new TextDecoder(), SB, BAD = new Set(['__proto__', 'constructor', 'prototype']), CRC = new Uint32Array(256).map((_, e) => { for (let t = 8; t--;)
+    e = (e >>> 1) ^ (e & 1 && 0xedb88320); return e; }), crc = (n) => {
+    let e = -1, t = 0;
+    for (; t < n.length - 3; t += 4) {
+        e = CRC[(e ^ n[t]) & 255] ^ (e >>> 8);
+        e = CRC[(e ^ n[t + 1]) & 255] ^ (e >>> 8);
+        e = CRC[(e ^ n[t + 2]) & 255] ^ (e >>> 8);
+        e = CRC[(e ^ n[t + 3]) & 255] ^ (e >>> 8);
+    }
+    for (; t < n.length; t++)
+        e = CRC[(e ^ n[t]) & 255] ^ (e >>> 8);
+    return ~e >>> 0;
+}, isO = (e) => !!e && typeof e === 'object' && !A(e), isS = (e) => typeof e === 'string', isN = (e) => typeof e === 'number', isQ = (e) => Number.isSafeInteger(e) && e >= 0, byT = (e, t) => (e.touchedAt ?? 0) - (t.touchedAt ?? 0), gSt = (t, e) => e !== U ? e : getWebStorage(t), mkBc = (e) => { try {
+    return new BroadcastChannel(e);
 }
 catch {
     return N;
-} })(), on = (t, e, f) => t?.addEventListener?.(e, f, { once: !0 }), off = (t, e, f) => t?.removeEventListener?.(e, f), mkBc = (n) => { try {
-    return typeof BroadcastChannel === 'function' ? new BroadcastChannel(n) : N;
+} }, rid = () => G.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2), okN = (e) => isO(e) && isS(e.id) && A(e.tags) && isS(e.owner) && isO(e.body) && isQ(e.version) && isN(e.updated_at), okR = (e) => isO(e) && isS(e.table) && (isS(e.pk) || isN(e.pk)) && isO(e.fields), okE = (e) => isO(e) && isS(e.src) && isS(e.dst) && isS(e.kind) && isN(e.created_at), okM = (e) => isO(e) && isS(e.storeId) && (e.storeUid == N || isS(e.storeUid)) && isQ(e.schemaVersion) && isQ(e.lastSeq) && isQ(e.lastTxSeq) && isN(e.updatedAt) && (e.completeScopes === U || (A(e.completeScopes) && e.completeScopes.every(isS))), okOb = (t) => { let e = isO(t) && isQ(t.order) && t.entry; return isO(e) && isS(e.clientOpId) && A(e.ops) && A(e.preconditions) && (e.action === U || (isO(e.action) && isS(e.action.kind) && isO(e.action.payload))) && (e.blobRefs === U || (A(e.blobRefs) && e.blobRefs.every(isS))); }, sortOb = (e) => e.filter(okOb).sort((e, t) => e.order - t.order).map((e) => e.entry), okRec = (e) => isO(e) && isS(e.key) && ((e.kind === 'n' && okN(e.value)) || (e.kind === 'r' && okR(e.value)) || (e.kind === 'e' && okE(e.value))), os = (e, t) => e.objectStore(t), ro = (t, e) => os(t.transaction(e, 'readonly'), e), reqP = (e) => new Promise((t, n) => { e.onsuccess = () => t(e.result); e.onerror = () => n(e.error); }), txP = (e) => new Promise((t, n) => { e.oncomplete = () => t(); e.onerror = e.onabort = () => n(e.error ?? new Error('abort')); }), delDb = (r, s) => new Promise((e) => { let n = setTimeout(e, 60), t = () => { clearTimeout(n); e(); }; try {
+    let e = r.deleteDatabase(s);
+    e.onsuccess = e.onerror = t;
+    e.onblocked = () => setTimeout(t, 20);
 }
 catch {
-    return N;
-} }, rid = () => G.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2), okN = (v) => isO(v) && isS(v.id) && A(v.tags) && isS(v.owner) && isO(v.body) && isQ(v.version) && isN(v.updated_at), okR = (v) => isO(v) && isS(v.table) && (isS(v.pk) || isN(v.pk)) && isO(v.fields), okE = (v) => isO(v) && isS(v.src) && isS(v.dst) && isS(v.kind) && isN(v.created_at), okM = (v) => isO(v) && isS(v.storeId) && (v.storeUid == N || isS(v.storeUid)) && isQ(v.schemaVersion) && isQ(v.lastSeq) && isQ(v.lastTxSeq) && isN(v.updatedAt), okOb = (x) => { let e = isO(x) && isQ(x.order) && x.entry; return isO(e) && isS(e.clientOpId) && A(e.ops) && A(e.preconditions) && (e.action === U || (isO(e.action) && isS(e.action.kind) && isO(e.action.payload))) && (e.blobRefs === U || (A(e.blobRefs) && e.blobRefs.every(isS))); }, sortOb = (xs) => xs.filter(okOb).sort((a, b) => a.order - b.order).map((x) => x.entry), okRec = (x) => isO(x) && isS(x.key) && ((x.kind === 'n' && okN(x.value)) || (x.kind === 'r' && okR(x.value)) || (x.kind === 'e' && okE(x.value))), os = (t, n) => t.objectStore(n), ro = (d, n) => os(d.transaction(n, RO), n), reqP = (r) => new Pr((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }), txP = (t) => new Pr((ok, no) => { t.oncomplete = () => ok(); t.onerror = t.onabort = () => no(t.error ?? new Error('abort')); }), delDb = (idb, n) => new Pr((ok) => { let t = ST(ok, 60), f = () => { CT(t); ok(); }; try {
-    let r = idb.deleteDatabase(n);
-    r.onsuccess = r.onerror = f;
-    r.onblocked = () => ST(f, 20);
-}
-catch {
-    f();
-} }), pack = (s, m, tr) => {
-    let n = mn(m, s.nodes.length), r = mn(m - n, s.rows.length), b = ENC.encode(J.stringify([1, s.viewId, s.meta, tr, s.nodes.slice(0, n), s.rows.slice(0, r), s.edges.slice(0, m - n - r)])), u = new Uint8Array(8 + b.length), dv = new DataView(u.buffer);
-    dv.setUint32(0, 0x31504d49, !0);
-    dv.setUint32(4, crc(b), !0);
-    u.set(b, 8);
-    return u;
-}, known = new Set(), live = new Set(), pbc = N, fire = (t, send) => { for (let f of [...live])
-    try {
-        f(t);
+    t();
+} }), rnk = (e, r) => {
+    if (!r)
+        return e;
+    let t = new Map();
+    for (let n of e) {
+        let e = r(n);
+        e = e === e ? e : Infinity;
+        t.get(e)?.push(n) ?? t.set(e, [n]);
     }
-    catch { } if (send)
+    return [...t.keys()].sort((e, t) => e - t).flatMap((e) => t.get(e));
+}, known = new Set(), live = new Set(), pbc = N, fire = (t, e) => { for (let e of [...live])
     try {
-        let c = pbc ?? mkBc(P + 'purge');
-        c?.postMessage(t);
-        if (c !== pbc)
-            c?.close();
+        e(t);
     }
-    catch { } }, rmK = (s, ok) => { try {
-    for (let i = (s?.length ?? 0) - 1; i >= 0; i--) {
-        let k = s.key(i);
-        if (k && ok(k))
-            s.removeItem(k);
+    catch { } if (e)
+    try {
+        let e = pbc ?? mkBc('imp-ui-v2:purge');
+        e?.postMessage(t);
+        if (e !== pbc)
+            e?.close();
+    }
+    catch { } }, rmK = (t, r) => { try {
+    for (let n = t?.length ?? 0; n--;) {
+        let e = t.key(n);
+        if (e && r(e))
+            t.removeItem(e);
     }
 }
-catch { } }, wipeDbs = async (i, o) => {
-    let dp = i ? `${P}${E(i)}:` : P, wp = 'imp.wb.v2:' + (i ? i + ':' : ''), lp = i ? `${LP}${E(i)}:` : P, ls = gSt('localStorage', o.localStorage), ss = gSt('sessionStorage', o.sessionStorage), ns = new Set(i ? ['impromptu-workbench-v1', 'imp-wb-v2:' + i] : []), mt = (n) => n.startsWith(dp) || n.startsWith(LG), km = (k) => k.startsWith(wp) || k.startsWith(lp) || (i ? k === 'imp:theme:' + i : k.startsWith(LG));
-    fire(i ? { instanceId: i } : N, !0);
-    if (i)
+catch { } }, wipeDbs = async (e, t) => {
+    let a = e ? encodeURIComponent(e) + ':' : '', o = 'imp.wb.v2:' + (e ? e + ':' : ''), i = gSt('local', t.localStorage), c = gSt('session', t.sessionStorage), n = new Set(e ? ['impromptu-workbench-v1', 'imp-wb-v2:' + e] : []), r = (e) => e.startsWith('imp-ui-v2:' + a) || e.startsWith('imp-ui-v1:'), l = (t) => t.startsWith(o) || t.startsWith(e ? 'imp-ui-v2:lock:' + a : 'imp-ui-v2:') || (e ? t === 'imp:theme:' + e : t.startsWith('imp-ui-v1:'));
+    fire(e ? { instanceId: e } : N, !0);
+    if (e)
         try {
-            for (let n of J.parse(ls?.getItem(wp + 'dbs') ?? '[]'))
-                if (isS(n) && mt(n))
-                    ns.add(n);
+            for (let e of JSON.parse(i?.getItem(o + 'dbs') ?? '[]'))
+                if (isS(e) && r(e))
+                    n.add(e);
         }
         catch { }
-    if (o.clearSession !== !1)
-        i ? rmK(ss, km) : (() => { try {
-            ss?.clear();
+    if (t.clearSession !== !1)
+        try {
+            e ? rmK(c, l) : c?.clear();
         }
-        catch { } })();
-    if (o.clearLocal !== !1)
-        rmK(ls, km);
-    for (let n of [...known])
-        if (mt(n)) {
-            ns.add(n);
-            known.delete(n);
+        catch { }
+    if (t.clearLocal !== !1)
+        rmK(i, l);
+    for (let e of [...known])
+        if (r(e)) {
+            n.add(e);
+            known.delete(e);
         }
-    let idb = o.indexedDB === U ? G.indexedDB : o.indexedDB;
-    if (!idb)
+    let s = t.indexedDB === U ? getIdbFactory() : t.indexedDB;
+    if (!s)
         return;
     try {
-        for (let d of await Pr.race([idb.databases?.() ?? [], new Pr((r) => ST(() => r([]), 30))]))
-            if (d.name && mt(d.name))
-                ns.add(d.name);
+        for (let e of await Promise.race([s.databases?.() ?? [], new Promise((e) => setTimeout(e, 30, []))]))
+            if (e.name && r(e.name))
+                n.add(e.name);
     }
     catch { }
-    await Pr.all([...ns].map((n) => delDb(idb, n)));
-}, rk = (t, pk) => `row:${t}:${J.stringify(pk)}`, ek = (s, k, d) => `edge:${s}:${isS(k) ? k : ''}:${d}`, pinsOf = (ob, ex) => {
-    let s = new Set(ex);
-    for (let e of ob)
-        for (let it of [...e.preconditions, ...e.ops]) {
-            let v = O.values(it)[0];
-            if (isO(v))
-                s.add(isS(v.table) ? rk(v.table, v.pk) : isS(v.src) && isS(v.dst) ? ek(v.src, v.kind, v.dst) : isS(v.id) ? 'node:' + v.id : '');
+    await Promise.all([...n].map((e) => delDb(s, e)));
+}, pinsOf = (n, e) => {
+    let t = new Set(e);
+    for (let e of n)
+        for (let n of [...e.preconditions, ...e.ops]) {
+            let e = Object.values(n)[0];
+            if (isO(e))
+                t.add(isS(e.table) ? `row:${e.table}:${JSON.stringify(e.pk)}` : isS(e.src) && isS(e.dst) ? `edge:${e.src}:${isS(e.kind) ? e.kind : ''}:${e.dst}` : isS(e.id) ? 'node:' + e.id : '');
         }
-    s.delete('');
-    return s;
-}, STORES = [[M, 'key'], [L, 'key'], [B, 'viewId'], [OB, 'order'], [R, 'key', [['c', 'collection'], ['t', 'touchedAt']]], [PG, 'key', [['s', 'scopeKey'], ['t', 'touchedAt']]], [BL, 'id', [['p', 'pinned'], ['t', 'touchedAt']]], ['drafts', 'key']], memL = new Map(), LTO = new WeakSet(), abErr = () => new DOMException('Aborted', 'AbortError'), toErr = () => { let e = O.assign(new Error('Leader lock timeout'), { name: 'TimeoutError' }); LTO.add(e); return e; };
+    t.delete('');
+    return t;
+}, STORES = [['meta', 'key'], [L, 'key'], [B, 'viewId'], ['outbox', 'order'], [R, 'key', [['c', 'collection'], ['t', 'touchedAt']]], ['pages', 'key', [['s', 'scopeKey'], ['t', 'touchedAt']]], ['blobs', 'id', [['p', 'pinned'], ['t', 'touchedAt']]], ['drafts', 'key']], memL = new Map(), LTO = new WeakSet(), toErr = () => { let e = new DOMException('TimeoutError', 'TimeoutError'); LTO.add(e); return e; };
 export function formatIdbName(principalHash, storeId, instanceId = 'default') {
-    let i = instanceId.trim(), p = principalHash.trim(), s = storeId.trim();
-    if (!IN.test(i) || !p || !s)
-        throw new Error('Invalid IDB scope');
-    return `${P}${E(i)}:${E(p)}:${E(s)}`;
+    let e = instanceId.trim(), t = principalHash.trim(), n = storeId.trim();
+    if (!/^[\w.-]{1,64}$/.test(e) || !t || !n)
+        throw Error('idb');
+    return 'imp-ui-v2:' + [e, t, n].map(encodeURIComponent).join(':');
 }
-export function encodeBootSnapshot(s) {
+export function encodeBootSnapshot(s, o) {
     if (!s.viewId.trim())
-        throw new Error('Invalid viewId');
-    let hi = s.nodes.length + s.rows.length + s.edges.length, u = pack(s, hi, !!s.truncated), mx = MAX_BOOT_SNAPSHOT_BYTES;
-    if (u.byteLength <= mx)
-        return u;
-    if ((u = pack(s, 0, !0)).byteLength > mx)
-        throw new Error('Oversize header');
-    for (let lo = 1; lo <= hi;) {
-        let m = (lo + hi) >> 1, c = pack(s, m, !0);
-        c.byteLength <= mx ? (u = c, lo = m + 1) : hi = m - 1;
-    }
-    return u;
+        throw Error('viewId');
+    let r = MAX_BOOT_SNAPSHOT_BYTES, a = SB ??= new Uint8Array(r), e = 8, n = !1, t = '', fl = () => { if (t) {
+        e += ENC.encodeInto(t, a.subarray(e)).written;
+        t = '';
+    } }, w = (n, s = r) => {
+        if (e + (t.length + n.length) * 3 <= s)
+            return (t += n, 1);
+        fl();
+        let r = ENC.encodeInto(n, a.subarray(e, s));
+        return r.read === n.length && (e += r.written);
+    };
+    if (!w(`[1,${JSON.stringify(s.viewId)},${JSON.stringify(s.meta)},`, r - 15))
+        throw Error('size');
+    fl();
+    let l = e;
+    w(s.truncated ? 'true' : 'false');
+    [rnk(s.nodes, o?.rankNode), rnk(s.rows, o?.rankRow), rnk(s.edges, o?.rankEdge)].forEach((t, s) => {
+        w(',[');
+        for (let e = 0; !n && e < t.length; e++)
+            if (!w((e ? ',' : '') + JSON.stringify(t[e]), r - 8 + s * 3))
+                n = !0;
+        w(s < 2 ? ']' : ']]');
+    });
+    fl();
+    if (n && !s.truncated)
+        ENC.encodeInto('true ', a.subarray(l));
+    let i = a.slice(0, e), c = new DataView(i.buffer);
+    c.setUint32(0, 0x31504d49, !0);
+    c.setUint32(4, crc(i.subarray(8)), !0);
+    return i;
 }
 export function decodeBootSnapshot(raw) {
-    let u = ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : N;
-    if (!u || u.byteLength < 10 || u.byteLength > MAX_BOOT_SNAPSHOT_BYTES)
+    let e = ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : N;
+    if (!e || e.byteLength < 10 || e.byteLength > MAX_BOOT_SNAPSHOT_BYTES)
         return N;
-    let dv = new DataView(u.buffer, u.byteOffset, u.byteLength), b = u.subarray(8);
-    if (dv.getUint32(0, !0) !== 0x31504d49 || dv.getUint32(4, !0) !== crc(b))
+    let t = new DataView(e.buffer, e.byteOffset, e.byteLength), n = e.subarray(8);
+    if (t.getUint32(0, !0) !== 0x31504d49 || t.getUint32(4, !0) !== crc(n))
         return N;
     try {
-        let a = J.parse(DEC.decode(b));
-        return A(a) && a[0] === 1 && isS(a[1]) && a[1].trim() && okM(a[2]) && A(a[4]) && A(a[5]) && A(a[6]) && a[4].every(okN) && a[5].every(okR) && a[6].every(okE)
-            ? { viewId: a[1], meta: a[2], truncated: !!a[3], nodes: a[4], rows: a[5], edges: a[6] } : N;
+        let e = JSON.parse(DEC.decode(n));
+        return A(e) && e[0] === 1 && isS(e[1]) && e[1].trim() && okM(e[2]) && A(e[4]) && A(e[5]) && A(e[6]) && e[4].every(okN) && e[5].every(okR) && e[6].every(okE) ? { viewId: e[1], meta: e[2], truncated: !!e[3], nodes: e[4], rows: e[5], edges: e[6] } : N;
     }
     catch {
         return N;
@@ -133,437 +159,565 @@ export function decodeBootSnapshot(raw) {
 export const onCrossTabPurge = (fn, sig) => {
     if (sig?.aborted)
         return () => { };
-    if (!pbc && (pbc = mkBc(P + 'purge'))) {
-        pbc.onmessage = (e) => { let d = e.data; if (d === N || isS(d) || (isO(d) && isS(d.instanceId)))
-            fire(d, !1); };
+    if (!pbc && (pbc = mkBc('imp-ui-v2:purge'))) {
+        pbc.onmessage = (t) => { let e = t.data; if (e === N || isS(e) || (isO(e) && isS(e.instanceId)))
+            fire(e, !1); };
         pbc.unref?.();
     }
     live.add(fn);
-    let rm = () => { live.delete(fn); off(sig, 'abort', rm); if (!live.size && pbc) {
+    let e = () => { live.delete(fn); sig?.removeEventListener?.('abort', e); if (!live.size && pbc) {
         pbc.close();
         pbc = N;
     } };
-    on(sig, 'abort', rm);
-    return rm;
+    sig?.addEventListener?.('abort', e, { once: !0 });
+    return e;
 };
+export const getWebStorage = (k, w = G) => { try {
+    return w?.[k === 'local' ? 'localStorage' : 'sessionStorage'] ?? N;
+}
+catch {
+    return N;
+} };
+export const getIdbFactory = (w = G) => { try {
+    return w?.indexedDB ?? N;
+}
+catch {
+    return N;
+} };
 export const purgeAll = (o = {}) => wipeDbs(N, o);
-export const purgeInstance = (instanceId, o = {}) => { let i = instanceId.trim(); return i ? wipeDbs(i, o) : Pr.resolve(); };
+export const purgeInstance = (instanceId, o = {}) => { let e = instanceId.trim(); return e ? wipeDbs(e, o) : Promise.resolve(); };
 export function createIdbStorage(opts) {
-    let iid = (opts.instanceId ?? 'default').trim(), sid = opts.storeId, dbName = formatIdbName(opts.principalHash, sid, iid), wSv = opts.schemaVersion, maxR = opts.maxRecords ?? 1e4, maxB = opts.maxBytes ?? 26_214_400, idb = opts.indexedDB === U ? G.indexedDB ?? N : opts.indexedDB, db = N, op = N, cl = !1, deg = !idb, ep = 0, mm = N, mo = [], mr = new Map(), ml = new Map(), ms = new Map(), dead = (my) => cl || my !== ep, has = (d, n) => d.objectStoreNames.contains(n), drop = (f) => { if (f)
-        ep++; op = N; let d = db; db = N; try {
-        d?.close();
+    let j = (opts.instanceId ?? 'default').trim(), w = opts.storeId, l = formatIdbName(opts.principalHash, w, j), h = opts.schemaVersion, eo = opts.maxRecords ?? (/Mobi|Android|iP(hone|ad|od)/i.test(G.navigator?.userAgent ?? '') ? 5e3 : 1e4), ei = opts.maxBytes ?? 26214400, u = opts.indexedDB === U ? getIdbFactory() : opts.indexedDB, o = N, p = N, t = !1, f = !u, m = f, e = 0, n = N, s = [], c, b = Promise.resolve(), r = new Map(), d = new Map(), a = new Map(), v = 0, y = !1, x = 0, i = new Map(), rC = (e = !1, t) => { r.clear(); v = 0; y = e; if (t) {
+        x = 0;
+        i.clear();
+    } }, rD = (e) => { v -= r.get(e)?.bytes ?? 0; r.delete(e); }, rS = (t) => { rC(!0); for (let e of t)
+        if (isO(e) && isS(e.key)) {
+            let t = okRec(e) && isN(e.bytes) ? e.bytes : 0;
+            v += t;
+            r.set(e.key, { ...e, bytes: t });
+        } }, drop = (n) => { if (n)
+        e++; p = N; let t = o; o = N; try {
+        t?.close();
     }
-    catch { } }, wipe = () => { mm = N; mo = []; mr.clear(); ml.clear(); ms.clear(); }, fail = (w) => { if (!deg) {
-        deg = !0;
-        opts.onDegraded?.(w);
-    } }, unsub = onCrossTabPurge((t) => { if (!t || t === dbName || (isO(t) && t.instanceId === iid)) {
+    catch { } }, fail = (e) => { if (!m) {
+        m = !0;
+        opts.onDegraded?.(e);
+    } }, k = onCrossTabPurge((e) => { if (!e || e === l || (isO(e) && e.instanceId === j)) {
         drop(!0);
-        wipe();
+        n = N;
+        c = U;
+        s = [];
+        d.clear();
+        a.clear();
+        rC(!1, !0);
         opts.onPurge?.();
-    } }), close = () => { if (!cl) {
-        cl = !0;
+    } }), close = () => { if (!t) {
+        t = !0;
         drop(!0);
-        unsub();
-        off(opts.signal, 'abort', close);
-    } }, conn = (my = ep) => deg || !idb || dead(my) ? Pr.resolve(N) : db ? Pr.resolve(db) : (op ??= (() => {
-        let g = ep;
-        return new Pr((ok, no) => {
-            let dn = !1, t = ST(() => { dn = !0; no(new Error('timeout')); }, opts.openTimeoutMs ?? 2500), r = idb.open(dbName, 1);
-            r.onupgradeneeded = () => { for (let [n, keyPath, ix] of STORES)
-                if (!has(r.result, n)) {
-                    let s = r.result.createObjectStore(n, { keyPath });
-                    for (let [a, b] of ix ?? [])
-                        s.createIndex(a, b);
+        k();
+        opts.signal?.removeEventListener?.('abort', close);
+    } }, conn = (r = e) => f || t || r !== e ? Promise.resolve(N) : o ? Promise.resolve(o) : (p ??= (() => {
+        let s = e, a = !1;
+        return new Promise((s, r) => {
+            let t = !1, n = setTimeout(() => { t = !0; r(new Error('timeout')); }, opts.openTimeoutMs ?? 2500), e = u.open(l, 1);
+            e.onupgradeneeded = () => { a = !0; for (let [t, keyPath, r] of STORES)
+                if (!e.result.objectStoreNames.contains(t)) {
+                    let n = e.result.createObjectStore(t, { keyPath });
+                    for (let [e, t] of r ?? [])
+                        n.createIndex(e, t);
                 } };
-            r.onsuccess = () => { CT(t); dn ? r.result.close() : (dn = !0, ok(r.result)); };
-            r.onerror = r.onblocked = () => { CT(t); if (!dn) {
-                dn = !0;
-                no(r.error ?? new Error('blocked'));
+            e.onsuccess = () => { clearTimeout(n); t ? e.result.close() : (t = !0, s(e.result)); };
+            e.onerror = e.onblocked = () => { clearTimeout(n); if (!t) {
+                t = !0;
+                r(e.error ?? new Error('blocked'));
             } };
-        }).then((d) => {
-            if (dead(g)) {
+        }).then((r) => {
+            if (t || s !== e) {
                 try {
-                    d.close();
+                    r.close();
                 }
                 catch { }
-                if (!cl && !db && !op)
-                    void delDb(idb, dbName);
+                if (!t && !o && !p)
+                    void delDb(u, l);
                 return N;
             }
-            known.add(dbName);
-            db = d;
-            d.onversionchange = () => { if (db === d)
+            if (a) {
+                if (n)
+                    n = { ...n, truncated: !0 };
+                rC(!0);
+                c = U;
+            }
+            known.add(l);
+            o = r;
+            r.onversionchange = () => { if (o === r)
                 drop(); };
-            d.onclose = () => { if (db === d)
-                db = op = N; };
-            return d;
-        }, (e) => { if (g === ep) {
-            op = N;
-            fail(e instanceof Error ? e.message : 'idb');
+            r.onclose = () => { if (o === r)
+                o = p = N; };
+            return r;
+        }, (t) => { if (s === e) {
+            p = N;
+            f = !0;
+            fail(t instanceof Error ? t.message : 'idb');
         } return N; });
-    })()).then((d) => dead(my) ? N : d), trim = (tx, n, kp, keep, sl, skip) => {
-        let s = os(tx, n), q = s.getAll();
-        q.onsuccess = () => {
-            let xs = q.result.filter((x) => isO(x) && x.pinned !== 1 && !skip?.has(x[kp])).sort((a, b) => (sl ? +(a.kind === 'snap') - +(b.kind === 'snap') : 0) || byT(a, b));
-            for (let x of xs.slice(0, mx(0, keep(xs.length)))) {
-                let k = x[kp];
-                s.delete(k);
-                if (n === R)
-                    mr.delete(k);
+    })()).then((n) => t || r !== e ? N : n), trim = (e, t, s, a, o, i) => {
+        let n = os(e, t), r = n.getAll();
+        r.onsuccess = () => {
+            let e = r.result.filter((e) => isO(e) && e.pinned !== 1 && (t !== 'blobs' || e.state !== 'staged') && !o?.has(e[s])).sort((e, n) => (t === 'pages' ? +(e.kind === 'snap') - +(n.kind === 'snap') : 0) || byT(e, n));
+            for (let t of e.slice(0, a ? Math.max(0, a(e.length)) : e.length)) {
+                let e = t[s];
+                n.delete(e);
+                i?.push(e);
             }
         };
-    }, half = (n) => Math.ceil(n / 2), allN = (n) => n, write = async (my, fn, w = 'write', strict) => {
-        let d = db && (!deg || strict) && !dead(my) ? db : await conn(my), le;
-        if (!d)
+    }, write = async (i, p, b = 'write', u) => {
+        let l = o && !(t || i !== e) ? o : await conn(i), d;
+        if (!l)
             return;
-        for (let st = 0; st < 5; st++)
+        for (let r = 0; r < 5; r++)
             try {
-                if (dead(my))
+                if (t || i !== e)
                     return;
-                if (st) {
-                    let ob = mo.length || st < 3 ? mo : sortOb(await reqP(ro(d, OB).getAll()));
-                    if (dead(my))
+                if (r) {
+                    let p = s.length || r < 3 ? s : sortOb(await reqP(ro(l, 'outbox').getAll())), u = [];
+                    if (t || i !== e)
                         return;
-                    let tx = d.transaction([M, R, B, PG, BL].filter((n) => has(d, n)), RW);
-                    if (st < 3 && has(d, BL))
-                        trim(tx, BL, 'id', st < 2 ? half : allN);
-                    if ((st === 2 || st === 3) && has(d, PG))
-                        trim(tx, PG, 'key', st < 3 ? half : allN, !0);
-                    if (st > 2) {
-                        os(tx, B).clear();
-                        ms.clear();
-                        trim(tx, R, 'key', st < 4 ? half : allN, !1, pinsOf(ob));
-                        if (st > 3) {
-                            os(tx, M).clear();
-                            mm = N;
+                    let o = l.transaction(['meta', R, B, 'pages', 'blobs'], 'readwrite'), d = os(o, 'meta');
+                    if (r < 3)
+                        trim(o, 'blobs', 'id', r < 2 ? (e) => (e + 1) >> 1 : U);
+                    if (r === 2 || r === 3)
+                        trim(o, 'pages', 'key', r < 3 ? (e) => (e + 1) >> 1 : U);
+                    if (r > 2) {
+                        os(o, B).clear();
+                        trim(o, R, 'key', r < 4 ? (e) => (e + 1) >> 1 : U, pinsOf(p), u);
+                        if (r > 3)
+                            d.clear();
+                        else {
+                            let t = d.get('m');
+                            t.onsuccess = () => { let e = t.result; if (isO(e) && okM(e.v))
+                                d.put({ ...e, v: { ...e.v, truncated: !0 } }); };
                         }
                     }
-                    await txP(tx);
-                    if (dead(my))
+                    await txP(o);
+                    if (t || i !== e)
                         return;
+                    if (r > 2) {
+                        a.clear();
+                        u.forEach(rD);
+                        if (r > 3) {
+                            n = N;
+                            c = 0;
+                        }
+                        else if (n)
+                            n = { ...n, truncated: !0 };
+                    }
                 }
-                return await fn(d, st);
+                await p(l, r);
+                if (!(t || i !== e))
+                    m = !1;
+                return;
             }
-            catch (e) {
-                if (dead(my))
+            catch (n) {
+                if (t || i !== e)
                     return;
-                le = e;
-                if (!(e instanceof Error && /Quota/i.test(e.name))) {
-                    fail(w);
-                    if (strict)
-                        throw e;
+                d = n;
+                if (!/Quota/i.test(n?.name)) {
+                    fail(b);
+                    if (u)
+                        throw n;
                     return;
                 }
             }
         fail('QuotaExceededError');
-        if (strict)
-            throw le;
-    }, okSv = (v) => wSv === U || v === wSv, okSn = (s, m) => !!s && s.meta.storeId === sid && okSv(s.meta.schemaVersion) && (!m || (s.meta.schemaVersion === m.schemaVersion && (s.meta.storeUid ?? N) === (m.storeUid ?? N) && s.meta.lastSeq >= m.lastSeq)), unp = (meta, list, outbox, localPersisted) => {
-        let nodes = [], rows = [], edges = [];
-        for (let x of list)
-            if (okRec(x))
-                (x.kind === 'n' ? nodes : x.kind === 'r' ? rows : edges).push(x.value);
-        return { meta, nodes, rows, edges, outbox, localPersisted };
-    }, clrR = (d, bl) => {
-        let tx = d.transaction([M, R, B, PG, ...(bl ? [BL] : [])].filter((n) => has(d, n)), RW);
-        for (let n of [M, R, B])
-            os(tx, n).clear();
-        if (has(d, PG))
-            trim(tx, PG, 'key', allN);
-        if (bl && has(d, BL))
-            trim(tx, BL, 'id', allN);
-        return txP(tx);
-    }, snDump = (s, outbox, localPersisted) => ({ meta: s.meta, nodes: s.nodes, rows: s.rows, edges: s.edges, outbox, localPersisted, fromBootSnapshot: !0 });
-    opts.signal?.aborted ? close() : on(opts.signal, 'abort', close);
-    return {
-        dbName, get degraded() { return deg; }, close, open: () => conn(ep), runWrite: (fn) => cl ? Pr.resolve() : write(ep, fn),
-        async load(vId) {
-            let my = ep, d = await conn(my), loc = O.fromEntries(ml);
-            if (!d) {
-                let s = vId ? decodeBootSnapshot(ms.get(vId)) : N;
-                return okSn(s, mm) ? snDump(s, [...mo], loc) : unp(mm, mr.values(), [...mo], loc);
+        if (u)
+            throw d;
+    }, okSn = (e, t) => !!e && e.meta.storeId === w && (h === U || e.meta.schemaVersion === h) && (!t || (e.meta.schemaVersion === t.schemaVersion && (e.meta.storeUid ?? N) === (t.storeUid ?? N) && e.meta.lastSeq >= t.lastSeq)), unp = (meta, s, outbox, localPersisted) => {
+        let t = [], n = [], r = [];
+        for (let e of s)
+            if (okRec(e))
+                (e.kind === 'n' ? t : e.kind === 'r' ? n : r).push(e.value);
+        return { meta, nodes: t, rows: n, edges: r, outbox, localPersisted };
+    }, clrR = async (s, a, r) => {
+        let n = s.transaction(['meta', R, B, 'pages', ...(r ? ['blobs'] : [])], 'readwrite');
+        for (let e of ['meta', R, B])
+            os(n, e).clear();
+        trim(n, 'pages', 'key');
+        if (r)
+            trim(n, 'blobs', 'id');
+        await txP(n);
+        if (!(t || a !== e)) {
+            rC(!0, !0);
+            c = U;
+        }
+    };
+    opts.signal?.aborted ? close() : opts.signal?.addEventListener?.('abort', close, { once: !0 });
+    let g = {
+        dbName: l, get degraded() { return m; }, inc: !0, get dirty() { return !!(x || i.size); }, close, open: () => conn(e), runWrite: (n) => t ? Promise.resolve() : write(e, n),
+        async load(i) {
+            let p = e, g = await conn(p), o = Object.fromEntries(d);
+            if (!g) {
+                let e = i ? decodeBootSnapshot(a.get(i)) : N;
+                return okSn(e, n) ? { meta: e.meta, nodes: e.nodes, rows: e.rows, edges: e.edges, outbox: [...s], localPersisted: o, fromBootSnapshot: !0 } : unp(n, r.values(), [...s], o);
             }
             try {
-                let tx = d.transaction([M, OB, L, vId ? B : R], RO), [m0, o0, l0, r0] = await Pr.all([reqP(os(tx, M).get('m')), reqP(os(tx, OB).getAll()), reqP(os(tx, L).getAll()), vId ? reqP(os(tx, B).get(vId)) : reqP(os(tx, R).getAll())]);
-                if (dead(my))
+                let m = g.transaction(['meta', 'outbox', L, i ? B : R], 'readonly'), [l, k, y, b] = await Promise.all([reqP(os(m, 'meta').get('m')), reqP(os(m, 'outbox').getAll()), reqP(os(m, L).getAll()), i ? reqP(os(m, B).get(i)) : reqP(os(m, R).getAll())]);
+                if (t || p !== e)
                     return unp(N, [], [], {});
-                let outbox = sortOb(o0);
-                loc = {};
-                ml.clear();
-                mo = outbox;
-                for (let x of l0)
-                    if (isO(x) && isS(x.key) && !BAD.has(x.key) && 'value' in x)
-                        ml.set(x.key, loc[x.key] = x.value);
-                let m = isO(m0) && okM(m0.v) ? { ...m0.v, storeUid: m0.v.storeUid ?? N } : N;
-                if (m && (!okSv(m.schemaVersion) || m.storeId !== sid)) {
-                    await clrR(d);
-                    if (my !== ep)
+                let f = sortOb(k);
+                o = {};
+                d.clear();
+                s = f;
+                for (let e of y)
+                    if (isO(e) && isS(e.key) && !BAD.has(e.key) && 'value' in e)
+                        d.set(e.key, o[e.key] = e.value);
+                let r = isO(l) && okM(l.v) ? { ...l.v, storeUid: l.v.storeUid ?? N } : N;
+                c = isO(l) ? l.w : U;
+                if (r && (!(h === U || r.schemaVersion === h) || r.storeId !== w)) {
+                    await clrR(g, p);
+                    if (t || p !== e)
                         return unp(N, [], [], {});
-                    mm = N;
-                    mr.clear();
-                    ms.clear();
-                    return unp(N, [], outbox, loc);
+                    n = N;
+                    a.clear();
+                    return unp(N, [], f, o);
                 }
-                mm = m;
-                if (!vId)
-                    return unp(m, r0, outbox, loc);
-                let s = isO(r0) ? decodeBootSnapshot(r0.b) : N;
-                if (okSn(s, m))
-                    return snDump(s, outbox, loc);
-                if (r0 && !s)
+                n = r;
+                if (!i) {
+                    rS(b);
+                    return unp(r, b, f, o);
+                }
+                let u = isO(b) ? decodeBootSnapshot(b.b) : N;
+                if (okSn(u, r))
+                    return { meta: u.meta, nodes: u.nodes, rows: u.rows, edges: u.edges, outbox: f, localPersisted: o, fromBootSnapshot: !0 };
+                if (b && !u)
                     try {
-                        os(d.transaction(B, RW), B).delete(vId);
+                        os(g.transaction(B, 'readwrite'), B).delete(i);
                     }
                     catch { }
-                let rs = await reqP(ro(d, R).getAll());
-                return dead(my) ? unp(N, [], [], {}) : unp(m, rs, outbox, loc);
+                let v = await reqP(ro(g, R).getAll());
+                return t || p !== e ? unp(N, [], [], {}) : (rS(v), unp(r, v, f, o));
             }
             catch {
-                if (my === ep)
+                if (p === e)
                     fail('load');
-                return unp(mm, mr.values(), [...mo], O.fromEntries(ml));
+                return unp(n, r.values(), [...s], Object.fromEntries(d));
             }
         },
-        async loadBootSnapshot(vId) {
-            let my = ep, d = await conn(my), raw = d ? await reqP(ro(d, B).get(vId)).then((r) => isO(r) ? r.b : N, () => N) : ms.get(vId), s = dead(my) ? N : decodeBootSnapshot(raw);
-            return s?.viewId === vId && okSn(s, N) ? s : N;
+        async loadBootSnapshot(r) {
+            let s = e, o = await conn(s), i = o ? await reqP(ro(o, B).get(r)).then((e) => isO(e) ? e.b : N, () => N) : a.get(r), n = t || s !== e ? N : decodeBootSnapshot(i);
+            return n?.viewId === r && okSn(n, N) ? n : N;
         },
-        async saveBootSnapshot(snap) {
-            if (cl)
+        async saveBootSnapshot(n, o) {
+            if (t)
                 return;
-            let my = ep, b = encodeBootSnapshot(snap), t = Date.now();
-            ms.set(snap.viewId, b);
-            if (ms.size > 5)
-                ms.delete(ms.keys().next().value);
-            await write(my, (d) => { let tx = d.transaction(B, RW); os(tx, B).put({ viewId: snap.viewId, b, touchedAt: t }); trim(tx, B, 'viewId', (n) => n - 5); return txP(tx); });
+            let r = e, b = encodeBootSnapshot(n, o), s = Date.now();
+            a.delete(n.viewId);
+            a.set(n.viewId, b);
+            if (a.size > 5)
+                a.delete(a.keys().next().value);
+            await write(r, (t) => { let e = t.transaction(B, 'readwrite'); os(e, B).put({ viewId: n.viewId, b, touchedAt: s }); trim(e, B, 'viewId', (e) => e - 5); return txP(e); });
         },
-        async readCollection(col) {
-            let my = ep, d = await conn(my), fb = () => [...mr.values()].filter((r) => r.collection === col);
-            return d ? reqP(ro(d, R).index('c').getAll(col)).then((xs) => dead(my) ? [] : xs.filter(okRec), fb) : fb();
+        async readCollection(o) {
+            let n = e, s = await conn(n), a = () => [...r.values()].filter((e) => e.collection === o && okRec(e));
+            return s ? reqP(ro(s, R).index('c').getAll(o)).then((r) => t || n !== e ? [] : r.filter(okRec), a) : a();
         },
-        async saveCheckpoint(data) {
-            if (cl)
-                return;
-            let my = ep, pins = pinsOf(mo, data.pinnedKeys), all = [], tot = 0, dm = data.meta, add = (key, collection, kind, value, touchedAt) => { let bytes = key.length + J.stringify(value).length; tot += bytes; all.push({ key, collection, kind, value, touchedAt, bytes }); };
-            for (let n of data.nodes)
-                if (!n.deleted)
-                    add('node:' + n.id, 'nodes', 'n', n, n.updated_at);
-            for (let r of data.rows)
-                add(rk(r.table, r.pk), 'table:' + r.table, 'r', r, dm.updatedAt);
-            for (let e of data.edges)
-                add(ek(e.src, e.kind, e.dst), 'edges', 'e', e, e.created_at);
-            let dk = new Set();
-            if (all.length > maxR || tot > maxB)
-                for (let r of all.filter((x) => !pins.has(x.key)).sort(byT)) {
-                    if (all.length - dk.size <= maxR && tot <= maxB)
-                        break;
-                    dk.add(r.key);
-                    tot -= r.bytes;
+        saveCheckpoint(o) {
+            if (t)
+                return Promise.resolve();
+            let k = e, l = async () => {
+                let m = o.meta, es = m.storeUid ?? m.storeEpoch ?? N, ea = m.schemaVersion, d = await conn(k);
+                if (d && !y)
+                    await g.load();
+                if (t || k !== e)
+                    return;
+                let q = !!n && ((n.storeUid ?? n.storeEpoch ?? N) !== es || n.schemaVersion !== ea), b = !!o.incremental && !q, l = (t, collection, kind, s, touchedAt) => {
+                    let e = !b ? r.get(t) : U, n = e?.value === s ? '' : JSON.stringify(s), a = n ? t.length + n.length : e.bytes;
+                    if (e && (!n || (e.bytes === a && JSON.stringify(e.value) === n))) {
+                        r.set(t, { ...e, value: s, touchedAt });
+                        i.delete(t);
+                    }
+                    else
+                        i.set(t, { key: t, collection, kind, value: s, touchedAt, bytes: a });
+                };
+                if (!b) {
+                    i.clear();
+                    for (let e of r.keys())
+                        i.set(e, 0);
                 }
-            let kept = dk.size ? all.filter((r) => !dk.has(r.key)) : all, su = dm.storeUid ?? dm.storeEpoch ?? N, sv = dm.schemaVersion, flip = !!mm && ((mm.storeUid ?? mm.storeEpoch ?? N) !== su || mm.schemaVersion !== sv), meta = { ...dm, storeId: sid, storeUid: su, schemaVersion: sv, instanceId: iid, principalHash: opts.principalHash }, syncM = () => { mr.clear(); for (let r of kept)
-                mr.set(r.key, r); };
-            mm = meta;
-            syncM();
-            if (flip)
-                ms.clear();
-            await write(my, async (d, st) => {
-                if (st === 3) {
-                    let u = kept.filter((r) => !pins.has(r.key)).sort(byT), h = new Set(u.slice(0, half(u.length)).map((r) => r.key));
-                    kept = kept.filter((r) => !h.has(r.key));
-                }
-                else if (st > 3)
-                    kept = kept.filter((r) => pins.has(r.key));
-                let ws = flip || st > 2, tx = d.transaction(ws ? [M, R, B] : [M, R], RW), rs = os(tx, R);
-                st > 3 ? (os(tx, M).clear(), mm = N) : os(tx, M).put({ key: 'm', v: meta });
-                rs.clear();
-                for (let r of kept)
-                    rs.put(r);
-                if (ws)
-                    os(tx, B).clear();
-                await txP(tx);
-                if (st > 2)
-                    syncM();
-            }, 'checkpoint');
-        },
-        async saveOutbox(es, o) {
-            if (cl)
-                return;
-            let my = ep, pv = mo, sn = mo = [...es], pr = o?.promoteBlobs, w = new Map(), ids = new Set(pr);
-            for (let e of sn)
-                for (let b of e.blobRefs ?? []) {
-                    ids.add(b);
-                    if (e.status !== 'acked')
-                        w.set(b, [...(w.get(b) ?? []), 'op:' + e.clientOpId]);
-                }
-            for (let e of pv)
-                for (let b of e.blobRefs ?? [])
-                    ids.add(b);
-            try {
-                await write(my, (d) => {
-                    let wb = ids.size > 0 && has(d, BL), tx = d.transaction(wb ? [OB, BL] : OB, RW), s = os(tx, OB);
-                    s.clear();
-                    sn.forEach((entry, order) => s.put({ order, entry }));
-                    if (wb)
-                        for (let id of ids) {
-                            let bs = os(tx, BL), q = bs.get(id);
-                            q.onsuccess = () => { let r = q.result; if (!isO(r))
-                                return; let nx = [...new Set([...(A(r.pinRefs) ? r.pinRefs.filter((p) => isS(p) && !p.startsWith('op:')) : []), ...(w.get(id) ?? [])])], st = pr?.includes(id) ? 'cached' : r.state; !nx.length && st === 'staged' ? bs.delete(id) : bs.put({ ...r, pinRefs: nx, pinned: +!!nx.length, ...(st ? { state: st } : {}) }); };
+                for (let e of o.deletedKeys ?? [])
+                    if (e)
+                        i.set(e, 0);
+                for (let e of o.nodes)
+                    e.deleted ? i.set('node:' + e.id, 0) : l('node:' + e.id, 'nodes', 'n', e, e.updated_at);
+                for (let e of o.rows)
+                    l(`row:${e.table}:${JSON.stringify(e.pk)}`, 'table:' + e.table, 'r', e, m.updatedAt);
+                for (let e of o.edges)
+                    l(`edge:${e.src}:${e.kind}:${e.dst}`, 'edges', 'e', e, e.created_at);
+                x = 1;
+                let u = async (er, u = 0) => {
+                    let ee = pinsOf(s, u > 3 ? U : o.pinnedKeys), l = new Map(), p = new Set(), f = r.size, g = v, z = q || u > 2, et = u > 2 || (q && !!o.incremental);
+                    for (let [t, n] of i) {
+                        let e = r.get(t);
+                        if (n) {
+                            l.set(t, n);
+                            g += n.bytes - (e?.bytes ?? 0);
+                            if (!e)
+                                f++;
                         }
-                    return txP(tx);
-                }, OB, !0);
+                        else {
+                            p.add(t);
+                            if (e) {
+                                f--;
+                                g -= e.bytes;
+                            }
+                        }
+                    }
+                    if (f > eo || g > ei || u > 2) {
+                        let e = [...r.values()].filter((e) => !p.has(e.key) && !l.has(e.key) && !ee.has(e.key));
+                        for (let t of l.values())
+                            if (!ee.has(t.key))
+                                e.push(t);
+                        e.sort(byT);
+                        for (let n = 0, t = u > 3 ? e.length : u > 2 ? (e.length + 1) >> 1 : 0; n < e.length && (n < t || f > eo || g > ei); n++) {
+                            let t = e[n];
+                            et = !0;
+                            l.delete(t.key);
+                            if (r.has(t.key))
+                                p.add(t.key);
+                            f--;
+                            g -= t.bytes;
+                        }
+                    }
+                    let h = !1, en = rid(), d = u > 3 ? N : { ...m, storeId: w, storeUid: es, schemaVersion: ea, instanceId: j, principalHash: opts.principalHash, ...((et || (b && n?.truncated && m.truncated === U)) && { truncated: !0 }) };
+                    if (er) {
+                        let n = er.transaction(z ? ['meta', R, B] : ['meta', R], 'readwrite'), a = os(n, 'meta'), s = os(n, R), o = a.get('m');
+                        o.onsuccess = () => {
+                            h = !y || (isO(o.result) ? o.result.w : U) !== c;
+                            if (h && b && d)
+                                d = { ...d, truncated: !0 };
+                            d ? a.put({ key: 'm', v: d, w: en }) : a.clear();
+                            if (h && !b) {
+                                s.clear();
+                                for (let [e, t] of r)
+                                    if (!p.has(e) && !l.has(e))
+                                        s.put(t);
+                            }
+                            else
+                                for (let e of p)
+                                    s.delete(e);
+                            for (let e of l.values())
+                                s.put(e);
+                            if (z)
+                                os(n, B).clear();
+                        };
+                        await txP(n);
+                        if (t || k !== e)
+                            return;
+                    }
+                    p.forEach(rD);
+                    for (let [e, t] of l) {
+                        v += t.bytes - (r.get(e)?.bytes ?? 0);
+                        r.set(e, t);
+                    }
+                    y = !(h && b);
+                    x = 0;
+                    i.clear();
+                    n = d;
+                    c = d ? en : 0;
+                    if (z)
+                        a.clear();
+                };
+                await (d ? write(k, u, 'checkpoint') : u());
+            };
+            return b = b.then(l, l);
+        },
+        async saveOutbox(p, c) {
+            if (t)
+                return;
+            let u = e, l = s, r = s = [...p], d = c?.promoteBlobs, a = c?.touch, [n, o] = c?.rename ?? [], i = new Set(d);
+            for (let t of [...r, ...l])
+                for (let e of t.blobRefs ?? [])
+                    i.add(e);
+            try {
+                await write(u, (s) => {
+                    let c = i.size > 0, e = s.transaction(c ? ['outbox', 'blobs'] : 'outbox', 'readwrite'), t = os(e, 'outbox'), l = (n) => {
+                        t.clear();
+                        n.forEach((entry, order) => t.put({ order, entry }));
+                        if (!c)
+                            return;
+                        let s = new Map(), a = os(e, 'blobs');
+                        for (let e of n)
+                            if (e.status !== 'acked')
+                                for (let t of e.blobRefs ?? [])
+                                    s.set(t, [...(s.get(t) ?? []), 'op:' + e.clientOpId]);
+                        for (let t of i) {
+                            let o = a.get(t);
+                            o.onsuccess = () => { let e = o.result; if (!isO(e))
+                                return; let n = [...new Set([...(A(e.pinRefs) ? e.pinRefs.filter((e) => isS(e) && !e.startsWith('op:')) : []), ...(s.get(t) ?? [])])], r = d?.includes(t) ? 'cached' : e.state; !n.length && r === 'staged' ? a.delete(t) : a.put({ ...e, pinRefs: n, pinned: +!!n.length, ...(r ? { state: r } : {}) }); };
+                        }
+                    };
+                    if (!a)
+                        l(r);
+                    else {
+                        let e = t.getAll();
+                        e.onsuccess = () => {
+                            let s = sortOb(e.result), i = new Map(r.map((e) => [e.clientOpId, e])), t = new Map();
+                            if (n && !s.some((e) => e.clientOpId === n || e.clientOpId === o))
+                                return;
+                            for (let e of s) {
+                                let r = e.clientOpId === n ? o : e.clientOpId, s = a.includes(r) ? i.get(r) : n && e.dependsOn.includes(n) ? { ...e, dependsOn: e.dependsOn.map((e) => e === n ? o : e) } : e;
+                                if (s && !t.has(r))
+                                    t.set(r, s);
+                            }
+                            if (!n)
+                                for (let n of a) {
+                                    let e = i.get(n);
+                                    if (e && !t.has(n) && !e.attempts && e.status === 'queued')
+                                        t.set(n, e);
+                                }
+                            l([...t.values()]);
+                        };
+                    }
+                    return txP(e);
+                }, 'outbox', !0);
             }
             catch (e) {
-                if (mo === sn)
-                    mo = pv;
+                if (s === r)
+                    s = l;
                 throw e;
             }
         },
-        async loadOutbox() { let my = ep, d = await conn(my); if (!d)
-            return [...mo]; try {
-            let xs = sortOb(await reqP(ro(d, OB).getAll()));
-            return dead(my) ? [] : (mo = xs, [...xs]);
+        async loadOutbox() { let r = e, a = await conn(r); if (!a)
+            return [...s]; try {
+            let n = sortOb(await reqP(ro(a, 'outbox').getAll()));
+            return t || r !== e ? [] : (s = n, [...n]);
         }
         catch {
-            return [...mo];
+            return [...s];
         } },
-        async getBlob(id) { let my = ep, d = await conn(my); if (!d || !has(d, BL))
-            return N; let r = await reqP(ro(d, BL).get(id)).catch(() => N); return !dead(my) && isO(r) && isS(r.id) ? r : N; },
-        async saveLocal(k, v) { if (cl || BAD.has(k))
-            return; let my = ep; v === U ? ml.delete(k) : ml.set(k, v); await write(my, (d) => { let tx = d.transaction(L, RW), s = os(tx, L); v === U ? s.delete(k) : s.put({ key: k, value: v }); return txP(tx); }); },
-        async clearRemoteCache(bl) { let my = ep; mm = N; mr.clear(); ms.clear(); let d = await conn(my); if (d && my === ep)
-            await clrR(d, bl).catch(() => { }); },
+        async getBlob(a) { let r = e, s = await conn(r); if (!s)
+            return N; let n = await reqP(ro(s, 'blobs').get(a)).catch(() => N); return !(t || r !== e) && isO(n) && isS(n.id) ? n : N; },
+        async saveLocal(n, r) { if (t || BAD.has(n))
+            return; let s = e; r === U ? d.delete(n) : d.set(n, r); await write(s, (s) => { let e = s.transaction(L, 'readwrite'), t = os(e, L); r === U ? t.delete(n) : t.put({ key: n, value: r }); return txP(e); }); },
+        clearRemoteCache(o) { let r = e, s = async () => { if (r !== e)
+            return; n = N; c = U; a.clear(); rC(!1, !0); let s = await conn(r); if (s && !(t || r !== e))
+            await clrR(s, r, o).catch(() => { }); }; return b = b.then(s, s); },
         async stats() {
-            let my = ep, z = () => ({ count: 0, bytes: 0 }), jn = (v) => { try {
-                return ENC.encode(J.stringify(v)).byteLength;
+            let c = e, o = () => ({ count: 0, bytes: 0 }), l = (e) => { try {
+                return ENC.encode(JSON.stringify(e)).byteLength;
             }
             catch {
                 return 0;
-            } }, add = (s, n) => { s.count++; s.bytes += n; }, o = { records: z(), bootSnapshots: z(), pages: z(), cachedBlobs: z(), stagedBlobs: z(), outbox: z(), drafts: z() }, d = await conn(my);
-            if (dead(my))
-                return o;
+            } }, i = (e, t) => { e.count++; e.bytes += isN(t) ? t : 0; }, n = { records: o(), bootSnapshots: o(), pages: o(), cachedBlobs: o(), stagedBlobs: o(), outbox: o(), drafts: o() }, d = await conn(c);
+            if (t || c !== e)
+                return n;
             if (!d) {
-                for (let r of mr.values())
-                    add(o.records, r.bytes);
-                for (let b of ms.values())
-                    add(o.bootSnapshots, b.byteLength);
-                for (let e of mo)
-                    add(o.outbox, jn(e));
-                return o;
+                for (let e of r.values())
+                    i(n.records, e.bytes);
+                for (let e of a.values())
+                    i(n.bootSnapshots, e.byteLength);
+                for (let e of s)
+                    i(n.outbox, l(e));
+                return n;
             }
-            let ns = [R, B, PG, BL, OB, 'drafts'].filter((n) => has(d, n));
-            if (!ns.length)
-                return o;
-            let tx = d.transaction(ns, RO), rd = (n) => has(d, n) ? reqP(os(tx, n).getAll()).catch(() => []) : Pr.resolve([]), [rs, bs, ps, bls, obs, drs] = await Pr.all([rd(R), rd(B), rd(PG), rd(BL), rd(OB), rd('drafts')]);
-            if (dead(my))
-                return o;
-            for (let x of rs)
-                if (isO(x))
-                    add(o.records, isN(x.bytes) ? x.bytes : 0);
-            for (let x of bs)
-                if (isO(x))
-                    add(o.bootSnapshots, ArrayBuffer.isView(x.b) ? x.b.byteLength : 0);
-            for (let x of ps)
-                if (isO(x))
-                    add(o.pages, isN(x.bytes) ? x.bytes : 0);
-            for (let x of bls)
-                if (isO(x))
-                    add(x.pinned === 1 ? o.stagedBlobs : o.cachedBlobs, isN(x.size) ? x.size : 0);
-            for (let x of obs)
-                add(o.outbox, jn(x));
-            for (let x of drs)
-                add(o.drafts, jn(x));
-            return o;
+            let u = [R, B, 'pages', 'blobs', 'outbox', 'drafts'], p = d.transaction(u, 'readonly'), m = await Promise.all(u.map((e) => reqP(os(p, e).getAll()).catch(() => [])));
+            if (!(t || c !== e))
+                [n.records, n.bootSnapshots, n.pages, N, n.outbox, n.drafts].forEach((t, r) => { for (let e of m[r])
+                    if (r > 3)
+                        i(t, l(e));
+                    else if (isO(e))
+                        i(t ?? (e.pinned === 1 || e.state === 'staged' ? n.stagedBlobs : n.cachedBlobs), r === 1 ? ArrayBuffer.isView(e.b) && e.b.byteLength : t ? e.bytes : e.size); });
+            return n;
         },
-        async purge() { drop(!0); wipe(); known.delete(dbName); fire(dbName, !0); if (idb)
-            await delDb(idb, dbName); },
+        async purge() { drop(!0); n = N; c = U; s = []; d.clear(); a.clear(); rC(!1, !0); known.delete(l); fire(l, !0); if (u)
+            await delDb(u, l); },
     };
+    return g;
 }
 export function createLeaderLock(o = {}) {
-    let tabId = o.tabId ?? rid(), ttl = mx(60, o.leaseTtlMs ?? 4e3), locks = o.locks === U ? G.navigator?.locks ?? N : o.locks, st = gSt('localStorage', o.storage), get = (k) => { try {
-        let a = J.parse((st ? st.getItem(k) : memL.get(k)) ?? '');
-        return A(a) && isS(a[0]) && isN(a[1]) ? [a[0], a[1]] : N;
+    let u = o.tabId ?? rid(), l = Math.max(60, o.leaseTtlMs ?? 4e3), r = o.locks === U ? G.navigator?.locks ?? N : o.locks, e = gSt('local', o.storage), get = (n) => { try {
+        let t = JSON.parse((e ? e.getItem(n) : memL.get(n)) ?? '');
+        return A(t) && isS(t[0]) && isN(t[1]) ? [t[0], t[1]] : N;
     }
     catch {
         return N;
-    } }, set = (k, v) => { let s = v ? J.stringify(v) : N; try {
-        if (st) {
-            s ? st.setItem(k, s) : st.removeItem(k);
+    } }, set = (n, r) => { let t = r ? JSON.stringify(r) : N; try {
+        if (e) {
+            t ? e.setItem(n, t) : e.removeItem(n);
             return;
         }
     }
     catch {
-        st = N;
-    } s ? memL.set(k, s) : memL.delete(k); }, withLock = async (name, timeoutMs = DEFAULT_LEADER_TIMEOUT_MS, fn, sig) => {
-        if (sig?.aborted)
-            throw abErr();
-        let key = name.startsWith(LP) ? name : LP + name, ms = mx(0, timeoutMs);
-        if (locks) {
-            if (!ms)
-                return locks.request(key, { mode: 'exclusive', ifAvailable: !0 }, (lk) => { if (!lk)
-                    throw toErr(); if (sig?.aborted)
-                    throw abErr(); return fn(); });
-            let ac = new AbortController(), tm0 = !1, got = !1, tm = ST(() => { if (!got) {
-                tm0 = !0;
-                ac.abort();
-            } }, ms), ab = () => { if (!got)
-                ac.abort(); };
-            on(sig, 'abort', ab);
+        e = N;
+    } t ? memL.set(n, t) : memL.delete(n); }, withLock = async (a, p = DEFAULT_LEADER_TIMEOUT_MS, c, t) => {
+        if (t?.aborted)
+            throw new DOMException('Aborted', 'AbortError');
+        let e = a.startsWith('imp-ui-v2:lock:') ? a : 'imp-ui-v2:lock:' + a, i = Math.max(0, p);
+        if (r) {
+            if (!i)
+                return r.request(e, { mode: 'exclusive', ifAvailable: !0 }, (e) => { if (!e)
+                    throw toErr(); if (t?.aborted)
+                    throw new DOMException('Aborted', 'AbortError'); return c(); });
+            let s = new AbortController(), o = !1, n = !1, l = setTimeout(() => { if (!n) {
+                o = !0;
+                s.abort();
+            } }, i), a = () => { if (!n)
+                s.abort(); };
+            t?.addEventListener?.('abort', a, { once: !0 });
             try {
-                return await locks.request(key, { mode: 'exclusive', signal: ac.signal }, () => { got = !0; CT(tm); off(sig, 'abort', ab); if (sig?.aborted)
-                    throw abErr(); return fn(); });
+                return await r.request(e, { mode: 'exclusive', signal: s.signal }, () => { n = !0; clearTimeout(l); t?.removeEventListener?.('abort', a); if (t?.aborted)
+                    throw new DOMException('Aborted', 'AbortError'); return c(); });
             }
             catch (e) {
-                throw !got && tm0 ? toErr() : !got && sig?.aborted ? abErr() : e;
+                throw !n && o ? toErr() : !n && t?.aborted ? new DOMException('Aborted', 'AbortError') : e;
             }
             finally {
-                CT(tm);
-                off(sig, 'abort', ab);
+                clearTimeout(l);
+                t?.removeEventListener?.('abort', a);
             }
         }
-        let tok = `${tabId}:${rid()}`, end = Date.now() + ms, bc = mkBc(o.channelName ?? key);
+        let s = `${u}:${rid()}`, d = Date.now() + i, n = mkBc(o.channelName ?? e);
         try {
             for (;;) {
-                if (sig?.aborted)
-                    throw abErr();
-                let now = Date.now(), cur = get(key);
-                if (!cur || cur[1] <= now) {
-                    set(key, [tok, now + ttl]);
-                    if (get(key)?.[0] === tok)
+                if (t?.aborted)
+                    throw new DOMException('Aborted', 'AbortError');
+                let r = Date.now(), a = get(e);
+                if (!a || a[1] <= r) {
+                    set(e, [s, r + l]);
+                    if (get(e)?.[0] === s)
                         break;
                 }
-                if (end <= now)
+                if (d <= r)
                     throw toErr();
-                await new Pr((r) => {
-                    let f = () => { CT(t); off(sig, 'abort', f); if (bc)
-                        bc.onmessage = N; r(); }, t = ST(f, mn(end - now, cur ? mx(10, cur[1] - now) : 20, 50));
-                    on(sig, 'abort', f);
-                    if (bc)
-                        bc.onmessage = (e) => { if (e.data === key)
-                            f(); };
+                await new Promise((i) => {
+                    let s = () => { clearTimeout(o); t?.removeEventListener?.('abort', s); if (n)
+                        n.onmessage = N; i(); }, o = setTimeout(s, Math.min(d - r, a ? Math.max(10, a[1] - r) : 20, 50));
+                    t?.addEventListener?.('abort', s, { once: !0 });
+                    if (n)
+                        n.onmessage = (t) => { if (t.data === e)
+                            s(); };
                 });
             }
-            let hb = setInterval(() => { if (get(key)?.[0] === tok)
-                set(key, [tok, Date.now() + ttl]); }, mx(20, (ttl / 3) | 0)), rel = () => { clearInterval(hb); if (get(key)?.[0] === tok) {
-                set(key, N);
+            let a = setInterval(() => { if (get(e)?.[0] === s)
+                set(e, [s, Date.now() + l]); }, Math.max(20, (l / 3) | 0)), r = () => { clearInterval(a); if (get(e)?.[0] === s) {
+                set(e, N);
                 try {
-                    bc?.postMessage(key);
+                    n?.postMessage(e);
                 }
                 catch { }
             } };
-            hb.unref?.();
-            on(G, 'pagehide', rel);
+            a.unref?.();
+            G.addEventListener?.('pagehide', r, { once: !0 });
             try {
-                return await fn();
+                return await c();
             }
             finally {
-                off(G, 'pagehide', rel);
-                rel();
+                G.removeEventListener?.('pagehide', r);
+                r();
             }
         }
         finally {
-            bc?.close();
+            n?.close();
         }
     };
-    return { tabId, usesWebLocks: !!locks, withLock, tryLock: (n, ms, fn, s) => withLock(n, ms, fn, s).then((value) => ({ acquired: true, value }), (e) => { if (e instanceof Error && LTO.has(e))
+    return { tabId: u, usesWebLocks: !!r, withLock, tryLock: (e, t, n, r) => withLock(e, t, n, r).then((value) => ({ acquired: true, value }), (e) => { if (e instanceof Error && LTO.has(e))
             return { acquired: false }; throw e; }) };
 }

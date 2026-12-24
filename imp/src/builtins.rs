@@ -1,4 +1,4 @@
-//! In-process registration of all 24 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 29 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -19,14 +19,19 @@ use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(split_store_sqlite)]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 24 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 29 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
+    "acp",
+    "agents",
+    "claude",
     "codemode",
+    "codex",
     "compaction",
     "cron",
     "feedback",
     "flywheel",
     "fs",
+    "gemini",
     "github",
     "knowledge",
     "mcp",
@@ -61,9 +66,39 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 24 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 29 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
+        BuiltinEntry::new(
+            "acp",
+            "impromptu-acp",
+            Some(include_str!("../../plugins/acp/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_acp::run_plugin_io_with_scoped_secrets(r, w, launch.spec.scoped_secrets)
+                    .await
+            },
+        ),
+        BuiltinEntry::new(
+            "agents",
+            "impromptu-agents",
+            Some(include_str!("../../plugins/agents/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+            },
+        ),
+        BuiltinEntry::new(
+            "claude",
+            "impromptu-claude",
+            Some(include_str!("../../plugins/claude/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_claude::run_plugin_io_with_scoped_secrets(
+                    r,
+                    w,
+                    launch.spec.scoped_secrets,
+                )
+                .await
+            },
+        ),
         BuiltinEntry::new(
             "codemode",
             "impromptu-codemode",
@@ -71,6 +106,15 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
                 impromptu_codemode::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
+            },
+        ),
+        BuiltinEntry::new(
+            "codex",
+            "impromptu-codex",
+            Some(include_str!("../../plugins/codex/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_codex::run_plugin_io_with_scoped_secrets(r, w, launch.spec.scoped_secrets)
+                    .await
             },
         ),
         BuiltinEntry::new(
@@ -119,6 +163,19 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             },
         ),
         BuiltinEntry::new(
+            "gemini",
+            "impromptu-gemini",
+            Some(include_str!("../../plugins/gemini/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_gemini::run_gemini_plugin_io_with_scoped_secrets(
+                    r,
+                    w,
+                    launch.spec.scoped_secrets,
+                )
+                .await
+            },
+        ),
+        BuiltinEntry::new(
             "github",
             "impromptu-github",
             Some(include_str!("../../plugins/github/plugin.toml")),
@@ -163,7 +220,9 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             "impromptu-rbac",
             Some(include_str!("../../plugins/services/plugin.toml")),
             |_launch, r, w| async move {
-                impromptu_services::rbac::build_rbac_oop_plugin().serve_io(r, w).await
+                impromptu_services::rbac::build_rbac_oop_plugin()
+                    .serve_io(r, w)
+                    .await
             },
         ),
         BuiltinEntry::new(
@@ -233,7 +292,9 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                     SWARM_CONSUMED,
                     impromptu_swarm::Swarm::from_config_and_host,
                 );
-                impromptu_swarm::attach_oop_swarm_domain_tools(builder).serve_io(r, w).await
+                impromptu_swarm::attach_oop_swarm_domain_tools(builder)
+                    .serve_io(r, w)
+                    .await
             },
         ),
         BuiltinEntry::new(
@@ -313,12 +374,34 @@ pub type EmbeddedPluginUiAssetTable = &'static [(&'static str, EmbeddedUiAssetLi
 /// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
 pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
     const ASSETS: EmbeddedPluginUiAssetTable = &[
-        (impromptu_workbench::PLUGIN_NAME, impromptu_workbench::EMBEDDED_UI_ASSETS),
-        (impromptu_speech2text::PLUGIN_NAME, impromptu_speech2text::EMBEDDED_UI_ASSETS),
-        (impromptu_models::PLUGIN_NAME, impromptu_models::embedded_ui_assets()),
-        (impromptu_flywheel::PLUGIN_NAME, impromptu_flywheel::embedded_ui_assets()),
-        (impromptu_tasks::PLUGIN_NAME, impromptu_tasks::embedded_ui_assets()),
-        (impromptu_swarm::PLUGIN_NAME, impromptu_swarm::embedded_ui_assets()),
+        (
+            impromptu_workbench::PLUGIN_NAME,
+            impromptu_workbench::EMBEDDED_UI_ASSETS,
+        ),
+        (
+            impromptu_speech2text::PLUGIN_NAME,
+            impromptu_speech2text::EMBEDDED_UI_ASSETS,
+        ),
+        (
+            impromptu_models::PLUGIN_NAME,
+            impromptu_models::embedded_ui_assets(),
+        ),
+        (
+            impromptu_flywheel::PLUGIN_NAME,
+            impromptu_flywheel::embedded_ui_assets(),
+        ),
+        (
+            impromptu_tasks::PLUGIN_NAME,
+            impromptu_tasks::embedded_ui_assets(),
+        ),
+        (
+            impromptu_swarm::PLUGIN_NAME,
+            impromptu_swarm::embedded_ui_assets(),
+        ),
+        (
+            impromptu_agents::PLUGIN_NAME,
+            impromptu_agents::embedded_ui_assets(),
+        ),
     ];
     ASSETS
 }
@@ -337,12 +420,15 @@ pub fn oss_builtin_contract_methods() -> Vec<impromptu_core::rpc::MethodSpec> {
 
 /// Mounts `impromptu_net`'s `emit_event` tool onto `ctx` using the `EmitRouter` extension.
 pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
-    if let Some(er) = ctx.extensions.get::<Arc<impromptu_core::emit::EmitRouter>>() {
+    if let Some(er) = ctx
+        .extensions
+        .get::<Arc<impromptu_core::emit::EmitRouter>>()
+    {
         ctx.tool(impromptu_net::emit_event_tool(&er));
     }
 }
 
-/// Idempotently registers all 24 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Idempotently registers all 29 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
@@ -399,9 +485,9 @@ pub fn resolve_store_server_uses_postgres(opts: &StoreServerCliOpts<'_>) -> Resu
             }
             Ok(true)
         }
-        Some(other) => {
-            Err(format!("unsupported --backend '{other}' (expected 'sqlite' or 'postgres')"))
-        }
+        Some(other) => Err(format!(
+            "unsupported --backend '{other}' (expected 'sqlite' or 'postgres')"
+        )),
         None => {
             if let Some(u) = db_url {
                 let _ = impromptu_postgres_store::PostgresConfig::parse(u)?;
@@ -423,7 +509,11 @@ pub fn resolve_store_server_uses_postgres(opts: &StoreServerCliOpts<'_>) -> Resu
 /// strict `GraphSchemaRegistry` enforcement active by default (overridable via explicit
 /// `[store] schema_mode = "warn"`).
 pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
-    run_store_server_with_opts(StoreServerCliOpts { listen, ..Default::default() }).await
+    run_store_server_with_opts(StoreServerCliOpts {
+        listen,
+        ..Default::default()
+    })
+    .await
 }
 
 /// Runs the embedded `core::rpc` store server (`--backend sqlite` default or `--backend postgres`)
@@ -452,8 +542,9 @@ pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<
             }
         };
     }
-    let opener =
-        Arc::new(store_sqlite_rpc::SharedStoreOpener::new(store_sqlite_rpc::SqliteStoreOpener));
+    let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
+        store_sqlite_rpc::SqliteStoreOpener,
+    ));
     let operator_cfg = opts.config_path.map(Path::to_path_buf);
     let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, cfg_path| {
         configure_sqlite_rpc_store_schemas(store, operator_cfg.as_deref().or(cfg_path))
@@ -525,7 +616,10 @@ pub fn run_inspect_efficiency_report(
             .map_err(|e| format!("failed to serialize efficiency HealthReport: {e}"))?;
         println!("{rendered}");
     } else {
-        print!("{}", impromptu_flywheel::render_efficiency_text(&report, args.verbose));
+        print!(
+            "{}",
+            impromptu_flywheel::render_efficiency_text(&report, args.verbose)
+        );
     }
 
     if args.check
@@ -534,7 +628,10 @@ pub fn run_inspect_efficiency_report(
         let msg = if ratchet_failures.is_empty() {
             "runtime efficiency check failed (status='fail')".to_string()
         } else {
-            format!("runtime efficiency check failed: {}", ratchet_failures.join("; "))
+            format!(
+                "runtime efficiency check failed: {}",
+                ratchet_failures.join("; ")
+            )
         };
         return Err(msg);
     }
@@ -550,80 +647,90 @@ pub fn auto_mode_telemetry_sink(
     static JUDGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let st = store.cloned()?;
-    Some(Arc::new(move |ev: impromptu_services::policy::AutoModeTelemetryEvent| {
-        let st = st.clone();
-        Box::pin(async move {
-            let caller = impromptu_store::store_caller();
-            let model_id = ev.usage.model_id.trim();
-            let provider = ev.usage.provider.as_deref().unwrap_or("").trim();
-            let ts_ms = ev.ts_ms.max(0);
-            let seq = JUDGE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tokens_in = u64::try_from(ev.usage.tokens_in).unwrap_or(0);
-            let tokens_cached = u64::try_from(ev.usage.tokens_cached).unwrap_or(0).min(tokens_in);
-            let tokens_cw = u64::try_from(ev.usage.tokens_cache_write).unwrap_or(0);
-            let tokens_out = u64::try_from(ev.usage.tokens_out).unwrap_or(0);
-            let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
-            let cw_other = (tokens_cw > 0).then_some(tokens_cw);
-            let input_uncached = tokens_in.saturating_sub(tokens_cached).saturating_sub(tokens_cw);
-            let has_tokens = tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
-            let usage_ev = impromptu_telemetry::UsageEvent {
-                event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
-                dedup_key: None,
-                ts_ms,
-                provenance: impromptu_telemetry::ObservationProvenance {
-                    source_kind: impromptu_telemetry::SourceKind::LiveTurn,
-                    source_id: "auto_mode_judge".to_string(),
-                    precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
-                    agent_id: ev.principal.clone(),
-                    ..Default::default()
-                },
-                target: impromptu_telemetry::ModelTargetRef {
-                    provider: provider.to_string(),
-                    endpoint: "auto_mode.judge".to_string(),
-                    bucket_key: if provider.is_empty() {
-                        "auto_mode.judge".to_string()
-                    } else {
-                        provider.to_string()
+    Some(Arc::new(
+        move |ev: impromptu_services::policy::AutoModeTelemetryEvent| {
+            let st = st.clone();
+            Box::pin(async move {
+                let caller = impromptu_store::store_caller();
+                let model_id = ev.usage.model_id.trim();
+                let provider = ev.usage.provider.as_deref().unwrap_or("").trim();
+                let ts_ms = ev.ts_ms.max(0);
+                let seq = JUDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tokens_in = u64::try_from(ev.usage.tokens_in).unwrap_or(0);
+                let tokens_cached = u64::try_from(ev.usage.tokens_cached)
+                    .unwrap_or(0)
+                    .min(tokens_in);
+                let tokens_cw = u64::try_from(ev.usage.tokens_cache_write).unwrap_or(0);
+                let tokens_out = u64::try_from(ev.usage.tokens_out).unwrap_or(0);
+                let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
+                let cw_other = (tokens_cw > 0).then_some(tokens_cw);
+                let input_uncached = tokens_in
+                    .saturating_sub(tokens_cached)
+                    .saturating_sub(tokens_cw);
+                let has_tokens =
+                    tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
+                let usage_ev = impromptu_telemetry::UsageEvent {
+                    event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
+                    dedup_key: None,
+                    ts_ms,
+                    provenance: impromptu_telemetry::ObservationProvenance {
+                        source_kind: impromptu_telemetry::SourceKind::LiveTurn,
+                        source_id: "auto_mode_judge".to_string(),
+                        precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
+                        agent_id: ev.principal.clone(),
+                        ..Default::default()
                     },
-                    model: model_id.to_string(),
-                    ..Default::default()
-                },
-                tokens: has_tokens.then_some(impromptu_telemetry::TokenUsage {
-                    input_uncached: Some(input_uncached),
-                    cache_read: Some(tokens_cached),
-                    cache_write_other: cw_other,
-                    output_visible: Some(tokens_out),
-                    output_thought: (tokens_thought > 0).then_some(tokens_thought),
-                    ..Default::default()
-                }),
-                cost: None,
-                outcome: impromptu_telemetry::CallOutcome {
-                    http_attempts: 1,
-                    completed_turns: u64::from(!ev.usage.is_429),
-                    errors_429: u64::from(ev.usage.is_429),
-                    errors_other: u64::from(ev.error.is_some() && !ev.usage.is_429),
-                    requests_429_tracked: 1,
-                    latency_ms: Some(ev.usage.latency_ms),
-                    http_status: ev.usage.http_status,
-                    ..Default::default()
-                },
-            };
-            let _ = impromptu_telemetry::ingest_usage(&st, &caller, &[usage_ev]);
-            let target = if model_id.is_empty() { ev.tool_name.as_str() } else { model_id };
-            let _ = st.emit_event(
-                &caller,
-                "model.judge.completed",
-                target,
-                serde_json::to_value(&ev).ok(),
-            );
-        })
-    }))
+                    target: impromptu_telemetry::ModelTargetRef {
+                        provider: provider.to_string(),
+                        endpoint: "auto_mode.judge".to_string(),
+                        bucket_key: if provider.is_empty() {
+                            "auto_mode.judge".to_string()
+                        } else {
+                            provider.to_string()
+                        },
+                        model: model_id.to_string(),
+                        ..Default::default()
+                    },
+                    tokens: has_tokens.then_some(impromptu_telemetry::TokenUsage {
+                        input_uncached: Some(input_uncached),
+                        cache_read: Some(tokens_cached),
+                        cache_write_other: cw_other,
+                        output_visible: Some(tokens_out),
+                        output_thought: (tokens_thought > 0).then_some(tokens_thought),
+                        ..Default::default()
+                    }),
+                    cost: None,
+                    outcome: impromptu_telemetry::CallOutcome {
+                        http_attempts: 1,
+                        completed_turns: u64::from(!ev.usage.is_429),
+                        errors_429: u64::from(ev.usage.is_429),
+                        errors_other: u64::from(ev.error.is_some() && !ev.usage.is_429),
+                        requests_429_tracked: 1,
+                        latency_ms: Some(ev.usage.latency_ms),
+                        http_status: ev.usage.http_status,
+                        ..Default::default()
+                    },
+                };
+                let _ = impromptu_telemetry::ingest_usage(&st, &caller, &[usage_ev]);
+                let target = if model_id.is_empty() {
+                    ev.tool_name.as_str()
+                } else {
+                    model_id
+                };
+                let _ = st.emit_event(
+                    &caller,
+                    "model.judge.completed",
+                    target,
+                    serde_json::to_value(&ev).ok(),
+                );
+            })
+        },
+    ))
 }
 
 /// Extension graph-schema registration callback for downstream host overlays (registered via
 /// [`register_extra_graph_schemas`]).
-pub type ExtraGraphSchemaFn =
-    fn(&mut impromptu_store::GraphSchemaRegistry) -> Result<(), String>;
+pub type ExtraGraphSchemaFn = fn(&mut impromptu_store::GraphSchemaRegistry) -> Result<(), String>;
 
 fn extra_graph_schema_fns() -> &'static std::sync::Mutex<Vec<ExtraGraphSchemaFn>> {
     static EXTRA: std::sync::OnceLock<std::sync::Mutex<Vec<ExtraGraphSchemaFn>>> =
@@ -634,7 +741,9 @@ fn extra_graph_schema_fns() -> &'static std::sync::Mutex<Vec<ExtraGraphSchemaFn>
 /// Registers an idempotent downstream graph-schema provider included in
 /// [`register_builtin_graph_schemas`] and enforced by [`run_store_server`].
 pub fn register_extra_graph_schemas(f: ExtraGraphSchemaFn) {
-    let mut guard = extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = extra_graph_schema_fns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !guard.iter().any(|cur| std::ptr::fn_addr_eq(*cur, f)) {
         guard.push(f);
     }
@@ -655,14 +764,21 @@ pub fn register_builtin_graph_schemas(
     impromptu_knowledge::register_knowledge_graph_schemas(reg)?;
     impromptu_tape::register_tape_graph_schemas(reg)?;
     impromptu_github::register_github_graph_schemas(reg)?;
-    for kind in [impromptu_cron::trigger::CRON_TRIGGER_KIND, "ui_construction", "onboarding_state"] {
+    impromptu_agents::register_agent_graph_schemas(reg)?;
+    for kind in [
+        impromptu_cron::trigger::CRON_TRIGGER_KIND,
+        "ui_construction",
+        "onboarding_state",
+    ] {
         let schema = impromptu_store::NodeSchema::new(impromptu_store::NodeKind::new(kind)?);
         if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
             reg.register_node(schema)?;
         }
     }
-    let extras: Vec<ExtraGraphSchemaFn> =
-        extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let extras: Vec<ExtraGraphSchemaFn> = extra_graph_schema_fns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     for extra in extras {
         extra(reg)?;
     }
@@ -725,7 +841,10 @@ fn configure_sqlite_rpc_store_schemas(
             let v = serde_json::to_value(ns).map_err(|e| e.to_string())?;
             let mapped: impromptu_store_sqlite::NodeSchema =
                 serde_json::from_value(v).map_err(|e| e.to_string())?;
-            if reg.node_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+            if reg
+                .node_schema(mapped.kind.as_str())
+                .is_none_or(|cur| cur != &mapped)
+            {
                 reg.register_node(mapped)?;
             }
         }
@@ -733,7 +852,10 @@ fn configure_sqlite_rpc_store_schemas(
             let v = serde_json::to_value(es).map_err(|e| e.to_string())?;
             let mapped: impromptu_store_sqlite::EdgeSchema =
                 serde_json::from_value(v).map_err(|e| e.to_string())?;
-            if reg.edge_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+            if reg
+                .edge_schema(mapped.kind.as_str())
+                .is_none_or(|cur| cur != &mapped)
+            {
                 reg.register_edge(mapped)?;
             }
         }
@@ -752,7 +874,10 @@ pub fn backfill_and_validate_builtin_store(
     store: &impromptu_store::Store,
     validate_only: bool,
 ) -> Result<
-    (Option<impromptu_swarm::GraphBackfillReport>, impromptu_store::GraphValidationReport),
+    (
+        Option<impromptu_swarm::GraphBackfillReport>,
+        impromptu_store::GraphValidationReport,
+    ),
     String,
 > {
     let registry = builtin_strict_graph_schema_registry()?;
@@ -764,7 +889,9 @@ pub fn backfill_and_validate_builtin_store(
         } else {
             impromptu_store::human_caller()
         };
-        Some(impromptu_swarm::backfill_typed_graph(store, &caller, &registry)?)
+        Some(impromptu_swarm::backfill_typed_graph(
+            store, &caller, &registry,
+        )?)
     };
     let validation = store.validate_graph_against(&registry)?;
     Ok((backfill, validation))

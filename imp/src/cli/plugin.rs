@@ -42,6 +42,12 @@ pub async fn run_plugin_command(
         PluginCommand::Remove { name } => lifecycle::cmd_remove(name, cfg),
         PluginCommand::Update { name } => lifecycle::cmd_update(name.as_deref(), cfg),
         PluginCommand::List { json } => lifecycle::cmd_list(cfg, *json || fmt == OutputFormat::Json),
+        PluginCommand::Status { target, json } => super::secret::cmd_plugin_status(
+            target.as_deref(),
+            cfg,
+            *json || fmt == OutputFormat::Json,
+        ),
+        PluginCommand::Setup(args) => super::secret::cmd_plugin_setup(args, cfg, fmt).await,
         PluginCommand::Sync { yes } => lifecycle::cmd_sync(cfg, *yes),
         PluginCommand::Init { name, dir } => scaffold::cmd_init(name, dir.as_deref()),
         PluginCommand::Test { target, tool, args } => {

@@ -1,10 +1,12 @@
-// Offline page-cache keys, SWR helpers & durable causal outbox actions for plugins/tasks/ui
-// (`specs/offline.md` §§4.2, 4.3, 5.2, M2.5). Zero cross-plugin imports, zero DOM side effects.
+// Offline page-cache keys, scoped frame-0 SWR, 8-item detail LRU, single-flight GETs & durable causal
+// outbox actions for plugins/tasks/ui (`specs/offline.md`). Zero cross-plugin imports, zero DOM side effects.
 
 import type { BadgeTone } from '@imp/components/badge';
-import type { ImpClient } from '@imp/core/client';
+import type { ImpClient } from '@imp/core/host/client';
 import { mintClientOpId } from '@imp/core/dispatch';
-import type { ReadonlySignal } from '@imp/core/reactive';
+import { IDB_PREFIX, type PurgeTarget, formatIdbName, onCrossTabPurge } from '@imp/core/idb';
+import { type IdleDeadlineLike, type Queue, createQueue } from '@imp/core/queue';
+import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
 import {
   type CommitOp,
   type JsonObject,
@@ -32,6 +34,9 @@ import {
   isTerminalStatus,
   normalizeTaskStatus,
   parseTaskDetailResponse,
+  parseTaskRow,
+  resolveTaskDiscussionThreadId,
+  unresolvedPrereqsOf,
 } from './tasks_model.js';
 
 export const ACTION_TASK_CREATE = 'task.create' as const;
@@ -39,6 +44,19 @@ export const ACTION_TASK_UPDATE = 'task.update' as const;
 export const ACTION_TASK_DECIDE = 'task.decide' as const;
 export const ACTION_TASK_PROPOSAL_RESOLVE = 'task.proposal_resolve' as const;
 export const TASKS_SUMMARY_SNAP_KEY = 'snap:tasks_summary' as const;
+export const TASKS_LOADING_DELAY_MS = 120;
+export const TASKS_DETAIL_LRU_MAX = 8;
+export const TASKS_PREFETCH_DWELL_MS = 80;
+export const TASKS_PREFETCH_MAX_CONCURRENCY = 2;
+export const TASKS_PREFETCH_IDLE_TOP_N = 5;
+export const TASKS_PREFETCH_FRESH_MS = 15_000;
+export const TASKS_PREFETCH_NAV_YIELD_MS = 200;
+const TASKS_PAGE_MIRROR_MAX = 8;
+const TASKS_BOARD_SEED_MAX = 64;
+const PANE_ATTRS = ['hidden', 'data-pane-hidden', 'data-pane-inactive'];
+const TASKS_SWR_META_KEY = '_imp_swr';
+const INITIAL_HELLO_GRACE_MS = 2_000;
+const STORE_WEAK_ETAG_SEQ_RE = /^W\/"[^":]+:(\d+):[^":]+:[0-9a-f]+"$/;
 
 const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
 const STATUS_RANK: Readonly<Record<PendingStatus, number>> = {
@@ -60,9 +78,39 @@ const ALL_STATUS_TAGS: readonly string[] = [
   'status:archived',
 ];
 
-/** Minimal structural contract for the host-published offline page cache (`specs/offline.md` §4.2). */
+export interface TasksOfflineCachePartition {
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly dbName?: string;
+}
+
+export interface TasksCacheScopeInput {
+  readonly instanceId?: string;
+  readonly principalHash?: string;
+  readonly storeId?: string;
+}
+
+export interface TasksPeekPageOptions extends TasksCacheScopeInput {
+  readonly storeUid?: string | null;
+  readonly schemaVersion?: number;
+  readonly allowStale?: boolean;
+  readonly maxAgeMs?: number;
+}
+
+export interface TasksCachedPageHit<T = JsonValue> {
+  readonly payload: T;
+  readonly stale?: boolean;
+  readonly asOfSeq?: number;
+  readonly storeUid?: string | null;
+  readonly schemaVersion?: number;
+}
+
+/** Minimal structural contract for the host-published offline page cache (`specs/offline.md`). */
 export interface TasksOfflineCacheLike {
-  getPage<T = JsonValue>(key: string): Promise<{ readonly payload: T; readonly stale?: boolean } | null>;
+  readonly partition?: TasksOfflineCachePartition;
+  peekPage?<T = JsonValue>(key: string, opts?: TasksPeekPageOptions): TasksCachedPageHit<T> | null;
+  getPage<T = JsonValue>(key: string): Promise<TasksCachedPageHit<T> | null>;
   putPage(input: {
     readonly key: string;
     readonly scopeKey: string;
@@ -72,9 +120,119 @@ export interface TasksOfflineCacheLike {
     readonly pinned?: 0 | 1;
     readonly stale?: boolean;
   }): Promise<boolean>;
+  deletePage?(key: string): Promise<void>;
+  handleAuthRequired?(): Promise<void>;
 }
 
-/** Minimal structural contract for the unified `ui/core` causal outbox (`specs/offline.md` §5.1). */
+export interface TasksCacheScope {
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly dbName: string;
+  readonly viewer: string;
+  readonly hasExplicitPrincipal: boolean;
+  readonly partitionKey: string;
+  readonly key: string;
+}
+
+export type TasksLoadState =
+  | 'quiet'
+  | 'skeleton'
+  | 'offline'
+  | 'error'
+  | 'content'
+  | 'empty'
+  | 'empty_filtered';
+
+export interface TasksLoadStateInput {
+  readonly waitingUncached: boolean;
+  readonly skeletonReady: boolean;
+  readonly offlineUncached: boolean;
+  readonly hasError: boolean;
+  readonly hasLoadedData: boolean;
+  readonly hasItems: boolean;
+  readonly isEmpty?: boolean;
+  readonly hasActiveFilter?: boolean;
+}
+
+export type TasksCacheWipeReason = 'auth' | 'purge' | 'scope' | 'unmount' | 'manual';
+export type TasksCacheLeaseKind = 'board' | 'detail' | 'watcher';
+
+export interface TasksCachedPageResult {
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly stale: boolean;
+  readonly source: 'offline_cache' | 'memory';
+}
+
+export interface TasksJsonGetOptions {
+  readonly scope?: TasksCacheScope;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly signal?: AbortSignal;
+  readonly etag?: string | null;
+  readonly cachedRaw?: JsonValue;
+  readonly bypassInFlight?: boolean;
+  readonly bypassEtag?: boolean;
+  readonly priority?: RequestPriority;
+  readonly prefetch?: boolean;
+}
+
+export interface TasksJsonGetResult {
+  readonly status: number;
+  readonly notModified: boolean;
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly serverSeq: number | null;
+  readonly hadForeground?: boolean;
+}
+
+export interface TaskDetailInitialHit {
+  readonly detail: TaskDetailPayload;
+  readonly isSeed: boolean;
+  readonly raw?: JsonValue;
+  readonly etag: string | null;
+  readonly stale: boolean;
+  readonly patchedAtGen: number;
+  readonly source: 'lru' | 'offline_cache' | 'seed';
+  readonly freshPrefetch?: boolean;
+  readonly asOfSeq?: number | null;
+}
+
+export interface ResolveInitialTaskDetailOptions {
+  readonly curSeq?: number;
+  readonly nowMs?: number;
+  readonly freshMs?: number;
+  readonly consumePrefetch?: boolean;
+}
+
+export interface TasksBoardSeedLookup {
+  readonly row: TaskRow;
+  readonly byId?: ReadonlyMap<string, TaskRow>;
+  readonly patchedAtGen?: number;
+}
+
+export interface TasksSyncDecision {
+  readonly action: 'none' | 'auth_required' | 'store_changed' | 'reload';
+  readonly recoveredLive: boolean;
+}
+
+export interface TasksSyncSnapshot {
+  readonly storeId: string;
+  readonly phase?: string | undefined;
+  readonly lastSeq: number;
+  readonly authRequired?: boolean | undefined;
+  readonly lastSyncedAt?: number | null | undefined;
+}
+
+export interface TasksSyncTracker {
+  observe(sync: TasksSyncSnapshot, nowMs?: number): TasksSyncDecision;
+  markFetchStarted(): void;
+  markFetchSucceeded(serverSeq?: number | null, nowMs?: number): void;
+  markFetchFailed(): void;
+  reset(sync?: TasksSyncSnapshot | null): void;
+}
+
+/** Minimal structural contract for the unified `ui/core` causal outbox (`specs/offline.md`). */
 export interface TasksOutboxState {
   readonly sync: ReadonlySignal<SyncStatus>;
   readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
@@ -360,6 +518,1249 @@ function toTaskApiError(err: unknown): TaskApiError {
   );
 }
 
+type TasksFetchClient = Pick<ImpClient, 'fetch'>;
+
+interface TasksPageMirrorEntry {
+  readonly scopeKey: string;
+  readonly partitionKey: string;
+  readonly viewer: string;
+  readonly kind: 'feed' | 'thread' | 'tasks' | 'snap';
+  readonly raw: JsonValue;
+  etag: string | null;
+  stale: boolean;
+  readonly writeGen: number;
+  persistedInOc: TasksOfflineCacheLike | null;
+}
+
+interface TasksDetailLruEntry {
+  readonly scopeKey: string;
+  readonly detail: TaskDetailPayload;
+  readonly raw?: JsonValue;
+  etag: string | null;
+  stale: boolean;
+  readonly patchedAtGen: number;
+  readonly writeGen: number;
+  persistedInOc: TasksOfflineCacheLike | null;
+  ocPayloadRef: unknown;
+  at: number | null;
+  seq: number | null;
+  sSeq: number | null;
+  mGen: number;
+  pf: boolean;
+}
+
+interface TasksBoardSeedEntry {
+  readonly scopeKey: string;
+  readonly row: TaskRow;
+  readonly byId?: ReadonlyMap<string, TaskRow>;
+  readonly patchedAtGen: number;
+}
+
+type TasksBoardSeedProvider = (taskId: string, scope: TasksCacheScope) => TasksBoardSeedLookup | null;
+type TasksWipeListener = (reason: TasksCacheWipeReason) => void;
+
+interface TasksInFlightEntry {
+  readonly key: string;
+  readonly partitionKey: string;
+  readonly url: string;
+  readonly viewer: string;
+  readonly hasExplicitPrincipal: boolean;
+  readonly startedMutGen: number;
+  readonly ac: AbortController;
+  readonly promise: Promise<TasksJsonGetResult>;
+  refs: number;
+  fgRefs: number;
+}
+
+interface TasksClientStore {
+  activeScope: TasksCacheScope | null;
+  epoch: number;
+  mutationGen: number;
+  writeSeq: number;
+  authBlocked: boolean;
+  boardLeases: number;
+  detailLeases: number;
+  watcherLeases: number;
+  unsubPurge: (() => void) | null;
+  readonly detailLru: Map<string, TasksDetailLruEntry>;
+  readonly boardSeeds: Map<string, TasksBoardSeedEntry>;
+  readonly seedProviders: Set<TasksBoardSeedProvider>;
+  readonly pageMirror: Map<string, TasksPageMirrorEntry>;
+  readonly inFlight: Map<string, TasksInFlightEntry>;
+  readonly wipeListeners: Set<TasksWipeListener>;
+  readonly pfWipe: Set<TasksWipeListener>;
+}
+
+const tasksClientStores = new WeakMap<TasksFetchClient, TasksClientStore>();
+const activeTasksClientStores = new Set<TasksClientStore>();
+let purgeBc: BroadcastChannel | null = null;
+
+const unref = (h: unknown): void => { (h as { unref?: () => void } | null)?.unref?.(); };
+const fin = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const nn = (v: number | undefined, d: number): number => Math.max(0, Math.trunc(v ?? d));
+const isNewer = (v: number, g: number, cv: number, cg: number): boolean => v > cv || (v === cv && g > cg);
+const fireWipe = (fns: Set<TasksWipeListener>, r: TasksCacheWipeReason): void => {
+  for (const f of [...fns]) { try { f(r); } catch { /* isolate listener */ } }
+};
+
+function getClientStore(client: TasksFetchClient, create: true): TasksClientStore;
+function getClientStore(client: TasksFetchClient, create: false): TasksClientStore | undefined;
+function getClientStore(client: TasksFetchClient, create: boolean): TasksClientStore | undefined {
+  const existing = tasksClientStores.get(client);
+  if (existing || !create) return existing;
+  const store: TasksClientStore = {
+    activeScope: null, epoch: 0, mutationGen: 0, writeSeq: 0, authBlocked: false,
+    boardLeases: 0, detailLeases: 0, watcherLeases: 0, unsubPurge: null,
+    detailLru: new Map(), boardSeeds: new Map(), seedProviders: new Set(),
+    pageMirror: new Map(), inFlight: new Map(), wipeListeners: new Set(), pfWipe: new Set(),
+  };
+  tasksClientStores.set(client, store);
+  return store;
+}
+
+function safeFormatDbName(principalHash: string, storeId: string, instanceId: string): string {
+  try {
+    return formatIdbName(principalHash, storeId, instanceId);
+  } catch {
+    return '';
+  }
+}
+
+function matchesTasksPurgeTarget(target: PurgeTarget, scope: TasksCacheScope | null): boolean {
+  if (target === null) return true;
+  if (!scope) return false;
+  if (typeof target === 'string') {
+    if (scope.dbName && target === scope.dbName) return true;
+    const formatted = safeFormatDbName(scope.principalHash, scope.storeId, scope.instanceId);
+    return Boolean(formatted && target === formatted);
+  }
+  return isObj(target) && target.instanceId === scope.instanceId;
+}
+
+const totalLeases = (s: TasksClientStore): number => s.boardLeases + s.detailLeases + s.watcherLeases;
+const viewLeases = (s: TasksClientStore): number => s.boardLeases + s.detailLeases;
+const storeHasCachedData = (s: TasksClientStore): boolean => s.detailLru.size > 0 || s.boardSeeds.size > 0 || s.pageMirror.size > 0;
+
+function ensurePurgeSubscription(store: TasksClientStore): void {
+  activeTasksClientStores.add(store);
+  if (!purgeBc && typeof BroadcastChannel === 'function') {
+    try {
+      const bc = new BroadcastChannel(`${IDB_PREFIX}:cache-purge`);
+      unref(bc);
+      bc.onmessage = (ev: MessageEvent) => {
+        const d: unknown = ev.data;
+        if (!isObj(d) || typeof d['dbName'] !== 'string' || typeof d['instanceId'] !== 'string') return;
+        for (const s of [...activeTasksClientStores]) {
+          const sc = s.activeScope;
+          if (sc && (matchesTasksPurgeTarget(d['dbName'], sc) || ((!sc.dbName || !d['dbName']) && d['instanceId'] === sc.instanceId))) {
+            wipeClientStore(s, 'purge', { notify: true, clearActiveScope: true });
+          }
+        }
+      };
+      purgeBc = bc;
+    } catch { /* ignore */ }
+  }
+  if (store.unsubPurge) return;
+  store.unsubPurge = onCrossTabPurge((target) => {
+    if (matchesTasksPurgeTarget(target, store.activeScope)) {
+      wipeClientStore(store, 'purge', { notify: true, clearActiveScope: true });
+    }
+  });
+}
+
+function maybeReleasePurgeSubscription(store: TasksClientStore): void {
+  if (totalLeases(store) > 0 || store.pfWipe.size > 0 || storeHasCachedData(store)) return;
+  if (store.unsubPurge) {
+    const off = store.unsubPurge;
+    store.unsubPurge = null;
+    off();
+  }
+  activeTasksClientStores.delete(store);
+  if (!activeTasksClientStores.size && purgeBc) {
+    try { purgeBc.close(); } catch { /* ignore */ }
+    purgeBc = null;
+  }
+}
+
+function notifyHostAuthWipe(cache?: TasksOfflineCacheLike | null): void {
+  if (typeof cache?.handleAuthRequired !== 'function') return;
+  try { void cache.handleAuthRequired().catch(() => undefined); } catch { /* best-effort after local wipe */ }
+}
+
+function wipeClientStore(
+  store: TasksClientStore,
+  reason: TasksCacheWipeReason,
+  opts: {
+    readonly notify?: boolean;
+    readonly clearActiveScope?: boolean;
+    readonly nextScope?: TasksCacheScope;
+    readonly clearAuthBlock?: boolean;
+    readonly keepSummarySnaps?: boolean;
+    readonly cache?: TasksOfflineCacheLike | null;
+  } = {},
+): void {
+  store.epoch += 1;
+  if (reason === 'auth') store.authBlocked = true;
+  else if (reason === 'manual' || reason === 'unmount' || opts.clearAuthBlock) store.authBlocked = false;
+  store.detailLru.clear();
+  store.boardSeeds.clear();
+  if (opts.keepSummarySnaps) {
+    for (const [k, entry] of [...store.pageMirror.entries()]) {
+      if (entry.kind !== 'snap') store.pageMirror.delete(k);
+    }
+  } else {
+    store.pageMirror.clear();
+  }
+  const abortPf: TasksInFlightEntry[] = [];
+  for (const [k, e] of [...store.inFlight]) {
+    if (!e.fgRefs) { store.inFlight.delete(k); abortPf.push(e); }
+  }
+  if (reason === 'auth' || reason === 'purge') store.inFlight.clear();
+  if (opts.nextScope !== undefined) store.activeScope = opts.nextScope;
+  else if (opts.clearActiveScope) store.activeScope = null;
+  if (reason === 'auth') notifyHostAuthWipe(opts.cache);
+  fireWipe(store.pfWipe, reason);
+  for (const e of abortPf) if (!e.ac.signal.aborted) e.ac.abort();
+  if (opts.notify) fireWipe(store.wipeListeners, reason);
+  maybeReleasePurgeSubscription(store);
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function lruTouch<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+}
+
+function readClientInstanceId(client?: TasksFetchClient | null): string {
+  if (!client || typeof client !== 'object') return '';
+  const raw = (client as { readonly instanceId?: unknown }).instanceId;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/** Resolves the canonical `(instanceId, principalHash, storeId)` + viewer cache scope. */
+export function resolveTasksCacheScope(opts: {
+  readonly client?: TasksFetchClient | null;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly storeId?: string;
+  readonly viewer?: string;
+  readonly scope?: TasksCacheScopeInput;
+} = {}): TasksCacheScope {
+  const part = opts.cache?.partition;
+  const instanceId = (opts.scope?.instanceId ?? part?.instanceId ?? readClientInstanceId(opts.client)).trim() || 'default';
+  const explicitPrincipal = (opts.scope?.principalHash ?? part?.principalHash ?? '').trim();
+  const viewer = (opts.viewer ?? '').trim().toLowerCase();
+  const hasExplicitPrincipal = explicitPrincipal.length > 0;
+  const principalHash = hasExplicitPrincipal ? explicitPrincipal : (viewer ? `viewer:${viewer}` : 'anon');
+  const storeId = (opts.scope?.storeId ?? opts.storeId ?? part?.storeId ?? '').trim() || 'default';
+  const partitionKey = [instanceId, principalHash, storeId].map(encodeURIComponent).join(':');
+  const key = `${partitionKey}\0${viewer}`;
+  const dbName = part?.dbName?.trim() || safeFormatDbName(principalHash, part?.storeId?.trim() || storeId, instanceId);
+  return Object.freeze({ instanceId, principalHash, storeId, dbName, viewer, hasExplicitPrincipal, partitionKey, key });
+}
+
+function isWatcherCompatibleScope(prev: TasksCacheScope, next: TasksCacheScope): boolean {
+  return next.viewer === ''
+    && prev.hasExplicitPrincipal === next.hasExplicitPrincipal
+    && prev.instanceId === next.instanceId
+    && prev.storeId === next.storeId
+    && (!next.hasExplicitPrincipal || prev.principalHash === next.principalHash);
+}
+
+/**
+ * Aligns a client's in-memory L1 caches to `scope`, wiping the 8-item detail LRU,
+ * board-row seeds, and page mirror synchronously whenever `(instanceId, principalHash, storeId)`
+ * or the active viewer changes. Returns `true` when a prior scope was wiped.
+ */
+export function syncTasksCacheScope(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  opts: { readonly fromWatcher?: boolean } = {},
+): boolean {
+  const store = getClientStore(client, true);
+  const prev = store.activeScope;
+  if (!prev) {
+    store.activeScope = scope;
+    return false;
+  }
+  if (prev.key === scope.key) return false;
+  if (opts.fromWatcher && isWatcherCompatibleScope(prev, scope)) return false;
+  // A viewer-less watcher seeded the initial scope before board/detail attached with its viewer handle.
+  if (
+    !opts.fromWatcher
+    && scope.viewer !== ''
+    && isWatcherCompatibleScope(scope, prev)
+    && !store.detailLru.size
+    && !store.boardSeeds.size
+    && (scope.hasExplicitPrincipal
+      ? [...store.pageMirror.values()].every((e) => e.kind === 'snap')
+      : !store.pageMirror.size)
+  ) {
+    store.activeScope = scope;
+    return false;
+  }
+  wipeClientStore(store, 'scope', {
+    notify: false,
+    nextScope: scope,
+    clearAuthBlock: prev.instanceId !== scope.instanceId || prev.principalHash !== scope.principalHash,
+  });
+  return true;
+}
+
+/** Acquires a ref-counted L1 cache lease; releasing the last board/detail lease wipes the detail LRU & seeds synchronously. */
+export function acquireTasksCacheLease(
+  client: TasksFetchClient,
+  kind: TasksCacheLeaseKind,
+  opts: {
+    readonly scope?: TasksCacheScope;
+    readonly onWipe?: TasksWipeListener;
+  } = {},
+): () => void {
+  const store = getClientStore(client, true);
+  if (kind === 'board') store.boardLeases += 1;
+  else if (kind === 'detail') store.detailLeases += 1;
+  else store.watcherLeases += 1;
+  if (opts.onWipe) store.wipeListeners.add(opts.onWipe);
+  if (opts.scope) {
+    syncTasksCacheScope(client, opts.scope, { fromWatcher: kind === 'watcher' });
+  }
+  ensurePurgeSubscription(store);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (opts.onWipe) store.wipeListeners.delete(opts.onWipe);
+    if (kind === 'board') {
+      store.boardLeases = Math.max(0, store.boardLeases - 1);
+      if (store.boardLeases === 0) store.boardSeeds.clear();
+    } else if (kind === 'detail') {
+      store.detailLeases = Math.max(0, store.detailLeases - 1);
+    } else {
+      store.watcherLeases = Math.max(0, store.watcherLeases - 1);
+    }
+    if (totalLeases(store) === 0) {
+      wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: true });
+    } else if ((kind === 'board' || kind === 'detail') && viewLeases(store) === 0) {
+      wipeClientStore(store, 'unmount', { notify: false, clearActiveScope: false, keepSummarySnaps: true });
+    } else {
+      maybeReleasePurgeSubscription(store);
+    }
+  };
+}
+
+/** Synchronously wipes in-memory Tasks L1 caches (detail LRU, board seeds, page mirror) for one or all clients. */
+export function clearTasksMemoryCache(
+  client?: TasksFetchClient | null,
+  reason: TasksCacheWipeReason = 'manual',
+  cache?: TasksOfflineCacheLike | null,
+): void {
+  const notify = reason === 'auth' || reason === 'purge';
+  if (client) {
+    const store = getClientStore(client, false);
+    if (store) {
+      wipeClientStore(store, reason, { notify, clearActiveScope: true, ...(cache !== undefined ? { cache } : {}) });
+      return;
+    }
+    if (reason === 'auth') notifyHostAuthWipe(cache);
+    return;
+  }
+  for (const store of [...activeTasksClientStores]) {
+    wipeClientStore(store, reason, { notify, clearActiveScope: true, ...(cache !== undefined ? { cache } : {}) });
+  }
+}
+
+export function getTasksCacheEpoch(client: TasksFetchClient): number {
+  return getClientStore(client, false)?.epoch ?? 0;
+}
+
+export function getTasksMutationGen(client: TasksFetchClient): number {
+  return getClientStore(client, false)?.mutationGen ?? 0;
+}
+
+function clearDetailFresh(store: TasksClientStore | undefined, dropEtag: boolean): void {
+  if (!store) return;
+  for (const e of store.detailLru.values()) {
+    if (dropEtag) e.etag = null;
+    e.at = null;
+    e.pf = false;
+  }
+}
+
+/** Clears L1 detail prefetch/TTL freshness while keeping payloads and ETags for 304 SWR. */
+export function invalidateTasksDetailFreshness(client: TasksFetchClient): void {
+  clearDetailFresh(getClientStore(client, false), false);
+}
+
+/** Bumps the client's mutation generation and drops cached ETags while keeping L1 payloads for zero-flash SWR. */
+export function invalidateTasksClientEtags(client: TasksFetchClient): number {
+  const store = getClientStore(client, true);
+  store.mutationGen += 1;
+  clearDetailFresh(store, true);
+  for (const e of store.pageMirror.values()) e.etag = null;
+  return store.mutationGen;
+}
+
+/** Strict 4-way load-state classifier (quiet 0-120ms, delayed skeleton, content, empty vs filtered-empty). */
+export function resolveTasksLoadState(input: TasksLoadStateInput): TasksLoadState {
+  if (input.waitingUncached) return input.skeletonReady ? 'skeleton' : 'quiet';
+  if (input.offlineUncached && !input.hasLoadedData && !input.hasItems) return 'offline';
+  if (input.hasError && !input.hasLoadedData && !input.hasItems) return 'error';
+  if (input.isEmpty) return input.hasActiveFilter ? 'empty_filtered' : 'empty';
+  return 'content';
+}
+
+/** Returns `true` when a Store sync snapshot signals auth-required or `paused_auth`. */
+export function isTasksSyncAuthRequired(sync?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null): boolean {
+  return Boolean(sync && (sync.authRequired === true || sync.phase === 'paused_auth'));
+}
+
+/**
+ * Tracks Store `sync` transitions so initial boot hydration (`hydrating` IDB load + initial SSE `hello`)
+ * never triggers redundant duplicate GETs, while real SSE commits, store switches, `authRequired`, and
+ * `offline`/`reconnecting -> live` recoveries always reload.
+ */
+const SYNC_NONE: TasksSyncDecision = { action: 'none', recoveredLive: false };
+const SYNC_RELOAD: TasksSyncDecision = { action: 'reload', recoveredLive: false };
+const SYNC_RECOVER: TasksSyncDecision = { action: 'reload', recoveredLive: true };
+const isBootPhase = (p: string): boolean => p === 'hydrating' || p === 'connecting';
+
+export function createTasksSyncTracker(initial?: TasksSyncSnapshot | null): TasksSyncTracker {
+  let sid = '', ph = '', seq = 0, okAt = 0;
+  let waitHello = false, seenLive = false, seenOff = false, wasAuth = false;
+  let tried = false, busy = false, failed = false, srvSeq: number | null = null;
+
+  const init = (s?: TasksSyncSnapshot | null): void => {
+    sid = s?.storeId ?? '';
+    ph = s?.phase ?? '';
+    seq = fin(s?.lastSeq) ?? 0;
+    wasAuth = isTasksSyncAuthRequired(s);
+    seenLive = ph === 'live';
+    seenOff = ph === 'offline';
+    waitHello = !wasAuth && (isBootPhase(ph) || ((ph === 'live' || ph === 'reconnecting') && seq <= 0 && s?.lastSyncedAt === null));
+    tried = busy = failed = false;
+    okAt = 0;
+    srvSeq = null;
+  };
+  init(initial);
+
+  return {
+    observe(s, nowMs = Date.now()): TasksSyncDecision {
+      const np = s.phase ?? '', ns = fin(s.lastSeq) ?? 0;
+      if (isTasksSyncAuthRequired(s)) {
+        sid = s.storeId; ph = np; seq = ns;
+        wasAuth = seenOff = failed = true;
+        waitHello = tried = busy = false;
+        srvSeq = null;
+        return { action: 'auth_required', recoveredLive: false };
+      }
+      if (s.storeId !== sid) { init(s); return { action: 'store_changed', recoveredLive: false }; }
+      const pp = ph, ps = seq, pa = wasAuth, wLive = seenLive, wOff = seenOff;
+      ph = np; seq = ns; wasAuth = false;
+      if (np === 'offline') { seenOff = true; waitHello = false; return SYNC_NONE; }
+      const fresh = tried && !failed;
+      const recent = fresh && (busy || (okAt > 0 && nowMs - okAt <= INITIAL_HELLO_GRACE_MS));
+      const initReconn = pp === 'reconnecting' && !wLive && !wOff && !pa && recent;
+      const live = np === 'live';
+      if (live) { seenLive = true; seenOff = false; }
+      if (live && (pp === 'offline' || pa || (pp === 'reconnecting' && !initReconn))) {
+        waitHello = false;
+        return SYNC_RECOVER;
+      }
+      if (np === 'reconnecting' && (wLive || wOff)) waitHello = false;
+      if ((isBootPhase(np) || (np === 'reconnecting' && !wLive && !wOff)) && fresh) return SYNC_NONE;
+      if (ns > 0 && ns < ps) srvSeq = null;
+      const chg = ns !== ps && ns > 0;
+      const covered = srvSeq !== null && ns > 0 && ns >= ps && ns <= srvSeq;
+      if (live && (isBootPhase(pp) || initReconn)) {
+        if (!fresh) { waitHello = false; return SYNC_RECOVER; }
+        if (!chg) { if (ns > 0 || s.lastSyncedAt != null) waitHello = false; return SYNC_NONE; }
+      }
+      if (waitHello && live) {
+        if (!chg) { if (s.lastSyncedAt != null) waitHello = false; return SYNC_NONE; }
+        waitHello = false;
+        if (ps <= 0 && fresh) {
+          if (srvSeq !== null) return covered ? SYNC_NONE : SYNC_RELOAD;
+          if (recent) return SYNC_NONE;
+        }
+      }
+      return !chg || (covered && fresh) ? SYNC_NONE : SYNC_RELOAD;
+    },
+    markFetchStarted() { tried = busy = true; failed = false; },
+    markFetchSucceeded(ss, nowMs = Date.now()) {
+      tried = true; busy = failed = false; okAt = nowMs;
+      if (typeof ss === 'number' && Number.isSafeInteger(ss) && ss >= 0) srvSeq = srvSeq === null ? ss : Math.max(srvSeq, ss);
+    },
+    markFetchFailed() { busy = false; failed = true; },
+    reset: init,
+  };
+}
+
+function cacheMatchesScope(cache: TasksOfflineCacheLike, scope: TasksCacheScope): boolean {
+  const part = cache.partition;
+  if (!part) return true;
+  if (part.instanceId.trim() !== scope.instanceId) return false;
+  if (part.principalHash.trim() !== scope.principalHash) return false;
+  const partStore = part.storeId.trim() || 'default';
+  // Workbench mounts one default-partitioned OfflineCache whose keys encode non-default storeIds;
+  // any explicitly non-default partition must match scope.storeId verbatim.
+  return partStore === scope.storeId || partStore === 'default';
+}
+
+function buildPeekOpts(cache: TasksOfflineCacheLike, scope: TasksCacheScope): TasksPeekPageOptions | undefined {
+  const part = cache.partition;
+  if (!part) return undefined;
+  const partStore = part.storeId.trim() || 'default';
+  return {
+    instanceId: scope.instanceId,
+    principalHash: scope.principalHash,
+    storeId: partStore === 'default' ? partStore : scope.storeId,
+  };
+}
+
+function peekOfflineCacheRaw(
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): TasksCachedPageHit<JsonValue> | null {
+  if (!cache || typeof cache.peekPage !== 'function' || !cacheMatchesScope(cache, scope)) return null;
+  try {
+    return cache.peekPage<JsonValue>(key, buildPeekOpts(cache, scope));
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps top-level `tasks`/`proposals` intact so host `stripDeletedNode` continues working on cached pages. */
+function wrapTasksCachedPayload(raw: JsonValue, scope: TasksCacheScope, etag: string | null): JsonValue {
+  if (!isObj(raw)) return raw;
+  const meta: Record<string, JsonValue> = { v: 1, scope: scope.partitionKey };
+  if (scope.viewer) meta['viewer'] = scope.viewer;
+  if (etag) meta['etag'] = etag;
+  if (Array.isArray(raw['tasks'])) meta['tc'] = raw['tasks'].length;
+  if (Array.isArray(raw['proposals'])) meta['pc'] = raw['proposals'].length;
+  return { ...(raw as Record<string, JsonValue>), [TASKS_SWR_META_KEY]: meta };
+}
+
+function unwrapTasksCachedPayload(
+  payload: JsonValue,
+  scope: TasksCacheScope,
+  stale: boolean,
+): { readonly raw: JsonValue; readonly etag: string | null } | null {
+  if (!isObj(payload)) return { raw: payload, etag: null };
+  if (!Object.prototype.hasOwnProperty.call(payload, TASKS_SWR_META_KEY)) {
+    const rawStore = typeof payload['store_id'] === 'string' ? payload['store_id'].trim() : '';
+    if (rawStore && rawStore !== scope.storeId) return null;
+    return { raw: payload, etag: null };
+  }
+  const meta = payload[TASKS_SWR_META_KEY];
+  if (!isObj(meta) || meta['v'] !== 1) return null;
+  if (typeof meta['scope'] !== 'string' || meta['scope'] !== scope.partitionKey) return null;
+  const metaViewer = typeof meta['viewer'] === 'string' ? meta['viewer'] : '';
+  if (metaViewer && scope.viewer && metaViewer !== scope.viewer) return null;
+  const { [TASKS_SWR_META_KEY]: _drop, ...rest } = payload as Record<string, JsonValue>;
+  const rawEtag = typeof meta['etag'] === 'string' && meta['etag'].trim() ? meta['etag'].trim() : null;
+  const tcMismatch = typeof meta['tc'] === 'number' && Array.isArray(rest['tasks']) && rest['tasks'].length !== meta['tc'];
+  const pcMismatch = typeof meta['pc'] === 'number' && Array.isArray(rest['proposals']) && rest['proposals'].length !== meta['pc'];
+  return { raw: rest, etag: stale || tcMismatch || pcMismatch ? null : rawEtag };
+}
+
+function mirrorMatchesScope(entry: TasksPageMirrorEntry, scope: TasksCacheScope): boolean {
+  if (entry.scopeKey === scope.key) return true;
+  return entry.kind === 'snap'
+    && scope.hasExplicitPrincipal
+    && entry.partitionKey === scope.partitionKey
+    && (entry.viewer === '' || scope.viewer === '');
+}
+
+/** Synchronously reads a cached Tasks page from host L1 `peekPage` (or scoped in-memory mirror before IDB settles). */
+export function peekTasksPage(
+  client: TasksFetchClient | null | undefined,
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): TasksCachedPageResult | null {
+  const store = client ? getClientStore(client, false) : undefined;
+  const ocHit = peekOfflineCacheRaw(cache, key, scope);
+  const rawMem = store?.pageMirror.get(key);
+  const mem = rawMem && mirrorMatchesScope(rawMem, scope) ? rawMem : undefined;
+  if (mem && cache && mem.persistedInOc === cache && !ocHit) {
+    // Host L1 dropped/purged/deleted this entry; never resurrect it from the local mirror.
+    store!.pageMirror.delete(key);
+    return null;
+  }
+  if (ocHit) {
+    const stale = ocHit.stale === true;
+    const unwrapped = unwrapTasksCachedPayload(ocHit.payload, scope, stale);
+    if (unwrapped) {
+      if (mem && mem.persistedInOc === null && !stale) {
+        // Newer in-flight putPage has not yet committed to host L1.
+        lruTouch(store!.pageMirror, key, mem);
+        return { raw: mem.raw, etag: mem.etag, stale: mem.stale, source: 'memory' };
+      }
+      const etag = unwrapped.etag === null
+        ? null
+        : (mem && mem.persistedInOc === cache ? mem.etag : unwrapped.etag);
+      return { raw: unwrapped.raw, etag, stale, source: 'offline_cache' };
+    }
+  }
+  if (mem && store) {
+    lruTouch(store.pageMirror, key, mem);
+    return { raw: mem.raw, etag: mem.etag, stale: mem.stale, source: 'memory' };
+  }
+  return null;
+}
+
+/** Reads a cached Tasks page asynchronously from `offlineCache.getPage` with fail-closed scope verification. */
+export async function getTasksPage(
+  cache: TasksOfflineCacheLike | null | undefined,
+  key: string,
+  scope: TasksCacheScope,
+): Promise<TasksCachedPageResult | null> {
+  if (!cache || !cacheMatchesScope(cache, scope)) return null;
+  const hit = await cache.getPage<JsonValue>(key).catch(() => null);
+  if (!hit || !cacheMatchesScope(cache, scope)) return null;
+  const stale = hit.stale === true;
+  const unwrapped = unwrapTasksCachedPayload(hit.payload, scope, stale);
+  return unwrapped ? { raw: unwrapped.raw, etag: unwrapped.etag, stale, source: 'offline_cache' } : null;
+}
+
+/** Persists a Tasks page into the scoped in-memory mirror (if leased) and host `offlineCache.putPage`. */
+export function putTasksPage(
+  client: TasksFetchClient | null | undefined,
+  cache: TasksOfflineCacheLike | null | undefined,
+  scope: TasksCacheScope,
+  input: {
+    readonly key: string;
+    readonly scopeKey: string;
+    readonly kind: 'tasks' | 'snap';
+    readonly raw: JsonValue;
+    readonly etag?: string | null;
+    readonly asOfSeq?: number;
+    readonly stale?: boolean;
+    readonly expectedEpoch?: number;
+    readonly mirror?: boolean;
+  },
+): Promise<boolean> {
+  const store = client ? getClientStore(client, false) : undefined;
+  if (store && input.expectedEpoch !== undefined && store.epoch !== input.expectedEpoch) {
+    return Promise.resolve(false);
+  }
+  const etag = input.etag?.trim() || null;
+  const stale = input.stale === true;
+  let memEntry: TasksPageMirrorEntry | null = null;
+  const canMirror = Boolean(
+    store
+    && input.mirror !== false
+    && (viewLeases(store) > 0 || (input.kind === 'snap' && store.watcherLeases > 0))
+    && (!store.activeScope || store.activeScope.key === scope.key || (input.kind === 'snap' && isWatcherCompatibleScope(store.activeScope, scope))),
+  );
+  if (canMirror && store) {
+    if (!store.activeScope) store.activeScope = scope;
+    memEntry = {
+      scopeKey: scope.key,
+      partitionKey: scope.partitionKey,
+      viewer: scope.viewer,
+      kind: input.kind,
+      raw: input.raw,
+      etag,
+      stale,
+      writeGen: ++store.writeSeq,
+      persistedInOc: null,
+    };
+    lruSet(store.pageMirror, input.key, memEntry, TASKS_PAGE_MIRROR_MAX);
+  }
+  if (!cache || !cacheMatchesScope(cache, scope)) return Promise.resolve(false);
+  const startEpoch = store?.epoch ?? 0;
+  const wrapped = wrapTasksCachedPayload(input.raw, scope, etag);
+  return cache.putPage({
+    key: input.key,
+    scopeKey: input.scopeKey,
+    kind: input.kind,
+    payload: wrapped,
+    ...(input.asOfSeq !== undefined ? { asOfSeq: input.asOfSeq } : {}),
+    ...(stale ? { stale: true } : {}),
+  }).then((ok) => {
+    if (
+      ok
+      && store
+      && memEntry
+      && store.epoch === startEpoch
+      && store.pageMirror.get(input.key)?.writeGen === memEntry.writeGen
+      && peekOfflineCacheRaw(cache, input.key, scope) !== null
+    ) {
+      memEntry.persistedInOc = cache;
+    }
+    return ok;
+  }).catch(() => false);
+}
+
+/** Merges a newer-version `TaskRow` over an older detailed row without dropping omitted detail-only fields. */
+export function mergeNewerTaskRow(older: TaskRow, newer: TaskRow): TaskRow {
+  return Object.freeze({
+    ...older,
+    ...newer,
+    ...(newer.description === undefined && older.description !== undefined ? { description: older.description } : {}),
+    ...(newer.summary === undefined && older.summary !== undefined ? { summary: older.summary } : {}),
+    ...(newer.acceptance === undefined && older.acceptance !== undefined ? { acceptance: older.acceptance } : {}),
+    ...(newer.steps === undefined && older.steps !== undefined ? { steps: older.steps } : {}),
+    ...(newer.decision_history === undefined && older.decision_history !== undefined ? { decision_history: older.decision_history } : {}),
+    ...(newer.origins.length === 0 && older.origins.length > 0 && newer.derived_from.length === older.derived_from.length
+      ? { origins: older.origins }
+      : {}),
+  });
+}
+
+function toSeedPrereq(id: string, byId?: ReadonlyMap<string, TaskRow>): TaskPrereqEntry {
+  const hit = byId?.get(id);
+  return {
+    id,
+    exists: true,
+    title: hit?.title ?? id,
+    status: hit?.status ?? null,
+    ...(hit ? { resolved: hit.status === 'done' } : {}),
+  };
+}
+
+/** Builds a frame-0 partial `TaskDetailPayload` from a board `TaskRow` (including ancestor crumbs to prevent CLS). */
+export function buildTaskDetailSeed(
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+  storeId = 'default',
+): TaskDetailPayload {
+  const ancestors: TaskRow[] = [];
+  const seen = new Set<string>([row.id]);
+  let pid = row.parent_id?.trim() || '';
+  while (pid && !seen.has(pid) && ancestors.length < 16) {
+    seen.add(pid);
+    const parent = byId?.get(pid);
+    if (!parent) break;
+    ancestors.push(parent);
+    pid = parent.parent_id?.trim() || '';
+  }
+  if (ancestors.length === 0 && row.parent_id?.trim()) {
+    const parentId = row.parent_id.trim();
+    const stub = parseTaskRow({
+      id: parentId,
+      title: row.parent_title?.trim() || parentId,
+      status: 'in_progress',
+      is_container: true,
+    });
+    if (stub) ancestors.push(stub);
+  }
+  const children: TaskRow[] = [];
+  if (byId) {
+    for (const cid of row.children_ids) {
+      const child = byId.get(cid);
+      if (child) children.push(child);
+    }
+  }
+  const edges = row.edges ?? null;
+  const relatesTo = edges?.relates_to ? [...edges.relates_to] : [];
+  const unblockIds = edges?.unblocks ?? [];
+  const discussionThreadId = resolveTaskDiscussionThreadId(row);
+  return {
+    store_id: storeId.trim() || 'default',
+    task: row,
+    children,
+    ancestors,
+    relates_to: relatesTo,
+    ...(relatesTo.length > 0 ? { related: relatesTo.map((id) => toSeedPrereq(id, byId)) } : {}),
+    ...(unblockIds.length > 0 ? { unblocks: unblockIds.map((id) => toSeedPrereq(id, byId)) } : {}),
+    ...(edges ? { edges } : {}),
+    ...(discussionThreadId ? { thread_id: discussionThreadId, discussion_thread_id: discussionThreadId } : {}),
+    ...(row.channel ? { thread_channel: row.channel } : {}),
+    ...(row.activity_thread_id !== undefined ? { activity_thread_id: row.activity_thread_id } : {}),
+    readiness_ready: unresolvedPrereqsOf(row, byId ?? new Map()).length === 0,
+    readiness_unblocks_count: Math.max(row.unblocks_count ?? 0, row.attention?.unblocks_count ?? 0, unblockIds.length),
+    timeline: [],
+  };
+}
+
+/** Registers a live board-row seed provider scoped strictly to its owning `tasks.board` mount. */
+export function registerTasksBoardSeedProvider(
+  client: TasksFetchClient,
+  provider: TasksBoardSeedProvider,
+): () => void {
+  const store = getClientStore(client, true);
+  store.seedProviders.add(provider);
+  return () => {
+    store.seedProviders.delete(provider);
+  };
+}
+
+/** Records a board-row seed for instant frame-0 `tasks.detail` painting without overwriting higher-version seeds. */
+export function seedTaskDetailFromRow(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+  patchedAtGen = 0,
+): void {
+  const store = getClientStore(client, true);
+  syncTasksCacheScope(client, scope);
+  const prev = store.boardSeeds.get(row.id);
+  if (prev && prev.scopeKey === scope.key && isNewer(prev.row.version, prev.patchedAtGen, row.version, patchedAtGen)) return;
+  lruSet(store.boardSeeds, row.id, {
+    scopeKey: scope.key,
+    row,
+    ...(byId ? { byId } : {}),
+    patchedAtGen,
+  }, TASKS_BOARD_SEED_MAX);
+  ensurePurgeSubscription(store);
+}
+
+/** Records a local post-mutation/optimistic board-row patch and advances any older L1 detail entry for the same task. */
+export function recordTasksLocalRowPatch(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  row: TaskRow,
+  byId?: ReadonlyMap<string, TaskRow>,
+): number {
+  const gen = invalidateTasksClientEtags(client);
+  seedTaskDetailFromRow(client, scope, row, byId, gen);
+  const store = getClientStore(client, true);
+  const cur = store.detailLru.get(row.id);
+  if (cur && cur.scopeKey === scope.key && row.version >= cur.detail.task.version) {
+    store.detailLru.set(row.id, {
+      scopeKey: scope.key,
+      detail: { ...cur.detail, task: mergeNewerTaskRow(cur.detail.task, row) },
+      etag: null,
+      stale: true,
+      patchedAtGen: gen,
+      writeGen: ++store.writeSeq,
+      persistedInOc: cur.persistedInOc,
+      ocPayloadRef: null,
+      at: null, seq: null, sSeq: null, mGen: gen, pf: false,
+    });
+  }
+  return gen;
+}
+
+/** Inserts or promotes a full `TaskDetailPayload` in the bounded 8-item scoped L1 LRU (never downgrading `version`). */
+export function putTaskDetailLru(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  detail: TaskDetailPayload,
+  opts: {
+    readonly raw?: JsonValue;
+    readonly etag?: string | null;
+    readonly stale?: boolean;
+    readonly patchedAtGen?: number;
+    readonly expectedEpoch?: number;
+    readonly persistedInOc?: TasksOfflineCacheLike | null;
+    readonly ocPayloadRef?: unknown;
+    readonly fetchedAtMs?: number | null;
+    readonly asOfSeq?: number | null;
+    readonly syncSeq?: number | null;
+    readonly fetchedMutGen?: number;
+    readonly prefetched?: boolean;
+  } = {},
+): number | null {
+  const store = getClientStore(client, true);
+  if (opts.expectedEpoch !== undefined) {
+    if (store.epoch !== opts.expectedEpoch) return null;
+    if (store.activeScope && store.activeScope.key !== scope.key && !isWatcherCompatibleScope(scope, store.activeScope)) {
+      return null;
+    }
+  }
+  syncTasksCacheScope(client, scope);
+  const taskId = detail.task.id;
+  if (!taskId) return null;
+  const patchedAtGen = opts.patchedAtGen ?? 0;
+  const prev = store.detailLru.get(taskId);
+  if (prev && prev.scopeKey === scope.key && isNewer(prev.detail.task.version, prev.patchedAtGen, detail.task.version, patchedAtGen)) return null;
+  const writeGen = ++store.writeSeq, stale = opts.stale === true;
+  const at = stale ? null : fin(opts.fetchedAtMs), seq = fin(opts.asOfSeq);
+  lruSet(store.detailLru, taskId, {
+    scopeKey: scope.key, detail, ...(opts.raw !== undefined ? { raw: opts.raw } : {}),
+    etag: opts.etag?.trim() || null, stale, patchedAtGen, writeGen,
+    persistedInOc: opts.persistedInOc ?? null, ocPayloadRef: opts.ocPayloadRef ?? null,
+    at, seq, sSeq: opts.syncSeq !== undefined ? fin(opts.syncSeq) : seq,
+    mGen: opts.fetchedMutGen ?? store.mutationGen, pf: Boolean(opts.prefetched && at !== null),
+  }, TASKS_DETAIL_LRU_MAX);
+  ensurePurgeSubscription(store);
+  return writeGen;
+}
+
+/** Binds an existing 8-item LRU entry to host `offlineCache` L1 once `putPage` commits so later host wipes drop it. */
+export function markTaskDetailPersisted(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  writeGen: number,
+  cache: TasksOfflineCacheLike,
+  cacheKey: string,
+  expectedEpoch: number,
+): void {
+  const store = getClientStore(client, false);
+  if (!store || store.epoch !== expectedEpoch) return;
+  const entry = store.detailLru.get(taskId);
+  if (!entry || entry.scopeKey !== scope.key || entry.writeGen !== writeGen) return;
+  const ocHit = peekOfflineCacheRaw(cache, cacheKey, scope);
+  if (!ocHit) return;
+  entry.persistedInOc = cache;
+  entry.ocPayloadRef = ocHit.payload;
+}
+
+/** Evicts a single task from the scoped 8-item L1 detail LRU and board-row seeds (e.g. on HTTP 404). */
+export function deleteTaskDetailCache(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  cache?: TasksOfflineCacheLike | null,
+  cacheKey?: string,
+): void {
+  const store = getClientStore(client, false);
+  if (store) {
+    if (store.detailLru.get(taskId)?.scopeKey === scope.key) store.detailLru.delete(taskId);
+    if (store.boardSeeds.get(taskId)?.scopeKey === scope.key) store.boardSeeds.delete(taskId);
+    if (cacheKey && store.pageMirror.get(cacheKey)?.scopeKey === scope.key) store.pageMirror.delete(cacheKey);
+    maybeReleasePurgeSubscription(store);
+  }
+  if (cache && cacheKey && typeof cache.deletePage === 'function' && cacheMatchesScope(cache, scope)) {
+    void cache.deletePage(cacheKey).catch(() => undefined);
+  }
+}
+
+/** Returns task IDs currently in the client's 8-item L1 detail LRU in oldest-to-newest order. */
+export function getTasksDetailLruKeys(client: TasksFetchClient, scope?: TasksCacheScope): readonly string[] {
+  const store = getClientStore(client, false);
+  if (!store) return [];
+  if (!scope) return [...store.detailLru.keys()];
+  const out: string[] = [];
+  for (const [id, entry] of store.detailLru.entries()) {
+    if (entry.scopeKey === scope.key) out.push(id);
+  }
+  return out;
+}
+
+function lookupBoardSeed(store: TasksClientStore | undefined, taskId: string, scope: TasksCacheScope): TasksBoardSeedEntry | null {
+  if (!store) return null;
+  let best: TasksBoardSeedEntry | null = null;
+  const saved = store.boardSeeds.get(taskId);
+  if (saved && saved.scopeKey === scope.key) best = saved;
+  for (const provider of store.seedProviders) {
+    const hit = provider(taskId, scope);
+    if (!hit || hit.row.id !== taskId) continue;
+    const gen = hit.patchedAtGen ?? 0;
+    if (
+      !best
+      || hit.row.version > best.row.version
+      || (hit.row.version === best.row.version && gen >= best.patchedAtGen)
+    ) {
+      best = { scopeKey: scope.key, row: hit.row, ...(hit.byId ? { byId: hit.byId } : {}), patchedAtGen: gen };
+    }
+  }
+  return best;
+}
+
+function isEntryFresh(
+  st: TasksClientStore,
+  e: TasksDetailLruEntry,
+  curSeq: number | undefined,
+  nowMs = Date.now(),
+  freshMs = TASKS_PREFETCH_FRESH_MS,
+): boolean {
+  if (e.stale || e.at === null || e.mGen !== st.mutationGen) return false;
+  const age = nowMs - e.at;
+  if (age < 0 || age > Math.max(0, freshMs)) return false;
+  if (curSeq !== undefined && Number.isFinite(curSeq) && e.seq !== null) {
+    if (curSeq > e.seq || (e.sSeq !== null && curSeq < e.sSeq)) return false;
+  }
+  return true;
+}
+
+function isLruFresh(
+  st: TasksClientStore,
+  scope: TasksCacheScope,
+  id: string,
+  cache: TasksOfflineCacheLike | null,
+  curSeq: number | undefined,
+  nowMs: number,
+  freshMs: number,
+  meta?: { readonly version: number; readonly patchedAtGen?: number } | null,
+): boolean {
+  const e = st.detailLru.get(id);
+  if (!e || e.scopeKey !== scope.key) return false;
+  if (cache && e.persistedInOc === cache) {
+    const oc = peekOfflineCacheRaw(cache, tasksDetailCacheKey(id, scope.storeId), scope);
+    if (!oc) { st.detailLru.delete(id); st.boardSeeds.delete(id); return false; }
+    if (oc.stale === true) return false;
+  }
+  if (!isEntryFresh(st, e, curSeq, nowMs, freshMs)) return false;
+  const cv = e.detail.task.version, cg = e.patchedAtGen;
+  if (meta && isNewer(meta.version, meta.patchedAtGen ?? 0, cv, cg)) return false;
+  const sd = st.boardSeeds.get(id);
+  return !(sd && sd.scopeKey === scope.key && isNewer(sd.row.version, sd.patchedAtGen, cv, cg));
+}
+
+/**
+ * Synchronously resolves frame-0 task detail from (1) the scoped 8-item L1 LRU,
+ * (2) host `offlineCache.peekPage`, or (3) a scoped board-row seed, enforcing
+ * version/optimistic monotonicity so stale entries never overwrite newer data.
+ */
+export function resolveInitialTaskDetail(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  cache: TasksOfflineCacheLike | null | undefined,
+  storeId?: string,
+  opts?: ResolveInitialTaskDetailOptions,
+): TaskDetailInitialHit | null {
+  if (!taskId) return null;
+  const store = getClientStore(client, false);
+  const cacheKey = tasksDetailCacheKey(taskId, storeId ?? scope.storeId);
+  const ocRawHit = peekOfflineCacheRaw(cache, cacheKey, scope);
+
+  let lru = store?.detailLru.get(taskId);
+  if (lru && lru.scopeKey !== scope.key) lru = undefined;
+  let droppedByHost = false;
+  if (lru && cache && lru.persistedInOc === cache && !ocRawHit) {
+    store!.detailLru.delete(taskId);
+    store!.boardSeeds.delete(taskId);
+    lru = undefined;
+    droppedByHost = true;
+  }
+
+  let full: TaskDetailInitialHit | null = null;
+  if (lru && store) {
+    lruTouch(store.detailLru, taskId, lru);
+    full = {
+      detail: lru.detail, isSeed: false, ...(lru.raw !== undefined ? { raw: lru.raw } : {}),
+      etag: lru.etag, stale: lru.stale, patchedAtGen: lru.patchedAtGen, source: 'lru',
+      ...(lru.seq !== null ? { asOfSeq: lru.seq } : {}),
+    };
+  }
+  if (ocRawHit && (!lru || lru.ocPayloadRef !== ocRawHit.payload)) {
+    const stale = ocRawHit.stale === true;
+    const unwrapped = unwrapTasksCachedPayload(ocRawHit.payload, scope, stale);
+    const parsed = unwrapped ? parseTaskDetailResponse(unwrapped.raw) : null;
+    if (parsed && unwrapped && (!full || parsed.task.version > full.detail.task.version)) {
+      if (store && viewLeases(store) > 0) {
+        putTaskDetailLru(client, scope, parsed, {
+          raw: unwrapped.raw, etag: unwrapped.etag, stale, patchedAtGen: 0,
+          persistedInOc: cache ?? null, ocPayloadRef: ocRawHit.payload,
+        });
+      }
+      full = { detail: parsed, isSeed: false, raw: unwrapped.raw, etag: unwrapped.etag, stale, patchedAtGen: 0, source: 'offline_cache' };
+    }
+  }
+  if (full && lru && lru.persistedInOc === cache && ocRawHit?.stale === true && !full.stale) {
+    full = { ...full, stale: true, etag: null };
+  }
+
+  const seed = droppedByHost ? null : lookupBoardSeed(store, taskId, scope);
+  if (full) {
+    if (seed && isNewer(seed.row.version, seed.patchedAtGen, full.detail.task.version, full.patchedAtGen)) {
+      return {
+        detail: { ...full.detail, task: mergeNewerTaskRow(full.detail.task, seed.row) },
+        isSeed: false, etag: null, stale: true,
+        patchedAtGen: Math.max(full.patchedAtGen, seed.patchedAtGen), source: full.source,
+      };
+    }
+    if (full.source === 'lru' && !full.stale && store && lru?.pf && isEntryFresh(store, lru, opts?.curSeq, opts?.nowMs, opts?.freshMs)) {
+      if (opts?.consumePrefetch) lru.pf = false;
+      return { ...full, freshPrefetch: true };
+    }
+    return full;
+  }
+  if (seed) {
+    return {
+      detail: buildTaskDetailSeed(seed.row, seed.byId, scope.storeId),
+      isSeed: true,
+      etag: null,
+      stale: true,
+      patchedAtGen: seed.patchedAtGen,
+      source: 'seed',
+    };
+  }
+  return null;
+}
+
+function readHeader(res: Response, name: string): string | null {
+  try {
+    const v = res.headers?.get?.(name);
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseServerSeq(res: Response, etag: string | null): number | null {
+  const hdr = readHeader(res, 'x-imp-store-seq');
+  if (hdr && /^\d+$/.test(hdr)) {
+    const n = Number(hdr);
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  if (etag) {
+    const m = STORE_WEAK_ETAG_SEQ_RE.exec(etag);
+    if (m?.[1]) {
+      const n = Number(m[1]);
+      if (Number.isSafeInteger(n) && n >= 0) return n;
+    }
+  }
+  return null;
+}
+
+function makeAbortError(): TaskApiError {
+  return new TaskApiError('Request cancelled.', { status: 0, aborted: true });
+}
+
+const isJoinableFlight = (store: TasksClientStore, entry: TasksInFlightEntry): boolean =>
+  !entry.ac.signal.aborted && (entry.fgRefs > 0 || entry.startedMutGen === store.mutationGen);
+
+function findCompatibleFlight(store: TasksClientStore, scope: TasksCacheScope, url: string): TasksInFlightEntry | undefined {
+  const exact = store.inFlight.get(`${scope.key}\0${url}`);
+  if (exact && isJoinableFlight(store, exact)) return exact;
+  if (!scope.hasExplicitPrincipal) return undefined;
+  for (const entry of store.inFlight.values()) {
+    if (
+      isJoinableFlight(store, entry)
+      && entry.hasExplicitPrincipal
+      && entry.partitionKey === scope.partitionKey
+      && entry.url === url
+      && (entry.viewer === '' || scope.viewer === '')
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+const taskPath = (id: string, sub = ''): string => `${TASKS_LIST_PATH}/${encodeURIComponent(id)}${sub}`;
+const propPath = (id: string): string => `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(id)}/resolve`;
+const taskDetailUrl = (id: string, storeId?: string): string => buildTasksMutationUrl(taskPath(id), storeId);
+
+/** Returns `true` when a joinable single-flight `GET /api/tasks/<id>` is currently active. */
+export function hasInFlightTaskDetail(
+  client: TasksFetchClient,
+  scope: TasksCacheScope,
+  taskId: string,
+  storeId?: string,
+): boolean {
+  if (!taskId) return false;
+  const store = getClientStore(client, false);
+  return Boolean(store && findCompatibleFlight(store, scope, taskDetailUrl(taskId, storeId)));
+}
+
+/**
+ * Coalesces identical concurrent `/api/tasks*` GETs per `(client, scope, url)` with
+ * ref-counted abort isolation (aborting one caller never aborts sibling callers),
+ * conditional `If-None-Match` ETag/304 support, and synchronous L1 wipe on HTTP 401.
+ */
+export function singleFlightTasksGet(
+  client: TasksFetchClient,
+  url: string,
+  opts: TasksJsonGetOptions = {},
+): Promise<TasksJsonGetResult> {
+  const callerSig = opts.signal;
+  if (callerSig?.aborted) return Promise.reject(makeAbortError());
+  const scope = opts.scope ?? resolveTasksCacheScope({ client, ...(opts.cache !== undefined ? { cache: opts.cache } : {}) });
+  const store = getClientStore(client, true);
+  const flightKey = `${scope.key}\0${url}`;
+  const isPrefetch = opts.prefetch === true;
+
+  let entry = opts.bypassInFlight ? undefined : findCompatibleFlight(store, scope, url);
+  if (!entry) {
+    const ac = new AbortController();
+    const startEpoch = store.epoch;
+    const startedMutGen = store.mutationGen;
+    const priority = opts.priority ?? (isPrefetch ? 'low' : undefined);
+    const sendEtag = !opts.bypassEtag && opts.cachedRaw !== undefined ? (opts.etag?.trim() || null) : null;
+    const cachedRaw = sendEtag ? opts.cachedRaw : undefined;
+    const cacheRef = opts.cache;
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (sendEtag) headers['if-none-match'] = sendEtag;
+    let created: TasksInFlightEntry | null = null;
+    let finished = false;
+    const fetchOnce = async (hdrs: Record<string, string>): Promise<Response> => {
+      let r: Response;
+      try {
+        r = await client.fetch(url, { headers: hdrs, signal: ac.signal, ...(priority ? { priority } : {}) });
+      } catch (err) {
+        throw toTaskApiError(err);
+      }
+      if (ac.signal.aborted) throw makeAbortError();
+      if (r.status === 401) {
+        if (store.epoch === startEpoch) {
+          wipeClientStore(store, 'auth', { notify: true, clearActiveScope: true, ...(cacheRef !== undefined ? { cache: cacheRef } : {}) });
+        }
+        throw await readTaskError(r);
+      }
+      if ((r.ok || r.status === 304) && store.epoch === startEpoch && (created?.fgRefs ?? 0) > 0) {
+        store.authBlocked = false;
+      }
+      return r;
+    };
+    const run = async (): Promise<TasksJsonGetResult> => {
+      try {
+        let res = await fetchOnce(headers);
+        let etag = readHeader(res, 'etag');
+        if (res.status === 304) {
+          if (cachedRaw !== undefined) {
+            const outEtag = etag ?? sendEtag;
+            return { status: 304, notModified: true, raw: cachedRaw, etag: outEtag, serverSeq: parseServerSeq(res, outEtag) };
+          }
+          res = await fetchOnce({ accept: 'application/json' });
+          etag = readHeader(res, 'etag');
+        }
+        if (!res.ok) throw await readTaskError(res);
+        const raw = (await res.json()) as JsonValue;
+        return { status: res.status, notModified: false, raw, etag, serverSeq: parseServerSeq(res, etag) };
+      } finally {
+        finished = true;
+        if (created && store.inFlight.get(flightKey) === created) store.inFlight.delete(flightKey);
+      }
+    };
+    const promise = run();
+    promise.catch(() => undefined);
+    created = {
+      key: flightKey, partitionKey: scope.partitionKey, url, viewer: scope.viewer,
+      hasExplicitPrincipal: scope.hasExplicitPrincipal, startedMutGen, ac, promise, refs: 0, fgRefs: 0,
+    };
+    if (!finished) store.inFlight.set(flightKey, created);
+    entry = created;
+  }
+
+  const active = entry;
+  active.refs += 1;
+  if (!isPrefetch) active.fgRefs += 1;
+  return new Promise<TasksJsonGetResult>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      active.refs = Math.max(0, active.refs - 1);
+      if (!isPrefetch) active.fgRefs = Math.max(0, active.fgRefs - 1);
+      if (active.refs === 0) {
+        if (store.inFlight.get(active.key) === active) store.inFlight.delete(active.key);
+        active.ac.abort();
+      }
+      reject(makeAbortError());
+    };
+    callerSig?.addEventListener('abort', onAbort, { once: true });
+    const settle = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      active.refs = Math.max(0, active.refs - 1);
+      callerSig?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    active.promise.then(
+      (v) => settle(() => resolve(isPrefetch && active.fgRefs > 0 ? { ...v, hadForeground: true } : v)),
+      (e: unknown) => settle(() => reject(e)),
+    );
+  });
+}
+
 /** Sends an idempotent JSON mutation to a tasks endpoint with `client_op_id` + `Idempotency-Key`. */
 export async function requestTaskJson(
   client: Pick<ImpClient, 'fetch'>,
@@ -388,6 +1789,9 @@ export async function requestTaskJson(
   } catch (err) {
     throw toTaskApiError(err);
   }
+  if (res.status === 401) {
+    clearTasksMemoryCache(client, 'auth');
+  }
   if (res.status === 202 || !res.ok) {
     throw await readTaskError(res);
   }
@@ -395,30 +1799,498 @@ export async function requestTaskJson(
   return isObj(parsed) ? parsed : {};
 }
 
-/** Fetches a single task detail payload from the server (returning both parsed and raw JSON for caching). */
+export interface RequestTaskDetailOptions {
+  readonly scope?: TasksCacheScope;
+  readonly cache?: TasksOfflineCacheLike | null;
+  readonly etag?: string | null;
+  readonly cachedRaw?: JsonValue;
+  readonly cachedParsed?: TaskDetailPayload;
+  readonly bypassInFlight?: boolean;
+  readonly bypassEtag?: boolean;
+  readonly priority?: RequestPriority;
+  readonly prefetch?: boolean;
+}
+
+/** Fetches a single task detail payload via single-flight GET (returning parsed, raw JSON, and ETag metadata). */
 export async function requestTaskDetail(
   client: Pick<ImpClient, 'fetch'>,
   taskId: string,
   storeId?: string,
   signal?: AbortSignal,
-): Promise<{ readonly parsed: TaskDetailPayload; readonly raw: JsonValue }> {
-  const url = buildTasksMutationUrl(`${TASKS_LIST_PATH}/${encodeURIComponent(taskId)}`, storeId);
-  let res: Response;
-  try {
-    res = await client.fetch(url, {
-      headers: { accept: 'application/json' },
-      ...(signal ? { signal } : {}),
-    });
-  } catch (err) {
-    throw toTaskApiError(err);
-  }
-  if (!res.ok) {
-    throw await readTaskError(res);
-  }
-  const raw = (await res.json()) as JsonValue;
-  const parsed = parseTaskDetailResponse(raw);
+  opts?: RequestTaskDetailOptions,
+): Promise<{
+  readonly parsed: TaskDetailPayload;
+  readonly raw: JsonValue;
+  readonly etag: string | null;
+  readonly notModified: boolean;
+  readonly serverSeq: number | null;
+  readonly hadForeground?: boolean;
+}> {
+  const url = taskDetailUrl(taskId, storeId);
+  const scope = opts?.scope ?? resolveTasksCacheScope({
+    client,
+    ...(opts?.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(storeId !== undefined ? { storeId } : {}),
+  });
+  const res = await singleFlightTasksGet(client, url, { ...opts, scope, ...(signal ? { signal } : {}) });
+  const parsed = res.notModified && opts?.cachedParsed && opts.cachedRaw !== undefined && res.raw === opts.cachedRaw
+    ? opts.cachedParsed
+    : parseTaskDetailResponse(res.raw);
   if (!parsed) throw new Error('Invalid task detail payload');
-  return { parsed, raw };
+  return {
+    parsed, raw: res.raw, etag: res.etag, notModified: res.notModified, serverSeq: res.serverSeq,
+    ...(res.hadForeground ? { hadForeground: true } : {}),
+  };
+}
+
+export type TasksPrefetchDwellSource = 'pointer' | 'focus';
+
+export interface TasksNetworkConnectionLike {
+  readonly saveData?: boolean;
+  readonly effectiveType?: string;
+  readonly type?: string;
+  readonly metered?: boolean;
+  readonly expensive?: boolean;
+  readonly isExpensive?: boolean;
+  readonly isConstrained?: boolean;
+  addEventListener?(type: string, fn: () => void, opts?: { readonly signal?: AbortSignal }): void;
+  removeEventListener?(type: string, fn: () => void): void;
+}
+
+export interface TasksNavigatorLike {
+  readonly onLine?: boolean;
+  readonly connection?: TasksNetworkConnectionLike | null;
+}
+
+export interface TasksPaneElementLike {
+  readonly isConnected?: boolean;
+  readonly hidden?: boolean | string;
+  readonly parentElement?: TasksPaneElementLike | null;
+  hasAttribute?(name: string): boolean;
+  getAttribute?(name: string): string | null;
+}
+
+export interface TasksPrefetchGateInput {
+  readonly client?: TasksFetchClient | null | undefined;
+  readonly doc?: {
+    readonly hidden?: boolean;
+    readonly visibilityState?: string;
+    readonly defaultView?: { readonly navigator?: TasksNavigatorLike } | null;
+  } | null | undefined;
+  readonly el?: TasksPaneElementLike | null | undefined;
+  readonly nav?: TasksNavigatorLike | null | undefined;
+  readonly connection?: TasksNetworkConnectionLike | null | undefined;
+  readonly sync?: Pick<TasksSyncSnapshot, 'phase' | 'authRequired'> | null | undefined;
+  readonly hidden?: boolean | undefined;
+  readonly online?: boolean | undefined;
+  readonly authBlocked?: boolean | undefined;
+  readonly disabled?: boolean | undefined;
+  readonly paused?: boolean | undefined;
+}
+
+function paneHidden(el: TasksPaneElementLike): boolean {
+  if (el.isConnected === false) return true;
+  for (let c: TasksPaneElementLike | null | undefined = el; c; c = c.parentElement) {
+    if (c.hidden || c.hasAttribute?.('hidden') || c.getAttribute?.(PANE_ATTRS[1]!) === 'true' || c.getAttribute?.(PANE_ATTRS[2]!) === 'true') return true;
+  }
+  return false;
+}
+
+const docHidden = (d: { readonly hidden?: boolean; readonly visibilityState?: string } | null | undefined): boolean =>
+  Boolean(d && (d.hidden === true || d.visibilityState === 'hidden'));
+
+/** Returns `true` strictly when online, live-synced, visible, unconstrained (no `saveData` / `<= 3g`), and authed. */
+export function canTasksPrefetch(i: TasksPrefetchGateInput = {}): boolean {
+  if (i.disabled || i.paused || i.authBlocked || i.online === false) return false;
+  if (i.client && getClientStore(i.client, false)?.authBlocked) return false;
+  const d = 'doc' in i ? i.doc : (typeof document !== 'undefined' ? document : null);
+  const n = ('nav' in i ? i.nav : (d?.defaultView?.navigator ?? globalThis.navigator)) as TasksNavigatorLike | null | undefined;
+  const s = i.sync, c = 'connection' in i ? i.connection : n?.connection;
+  if (n?.onLine === false || (i.hidden ?? docHidden(d)) || (i.el && paneHidden(i.el))) return false;
+  if (s && (isTasksSyncAuthRequired(s) || s.phase !== 'live')) return false;
+  return !c || !(
+    c.saveData === true || c.type === 'none'
+    || (typeof c.effectiveType === 'string' && /^(?:slow-2g|2g|3g)$/i.test(c.effectiveType.trim()))
+    || c.metered === true || c.expensive === true || c.isExpensive === true || c.isConstrained === true
+  );
+}
+
+export interface TasksDetailPrefetcherOptions {
+  readonly client: TasksFetchClient;
+  readonly signal: AbortSignal;
+  readonly hostSignal?: AbortSignal;
+  readonly doc?: Document | null;
+  readonly el?: HTMLElement | null;
+  readonly sync?: ReadonlySignal<TasksSyncSnapshot> | undefined;
+  readonly getCache?: () => TasksOfflineCacheLike | null;
+  readonly getScope?: (cache: TasksOfflineCacheLike | null, storeId?: string) => TasksCacheScope;
+  readonly getActiveTaskId?: () => string;
+  readonly getRowMeta?: (taskId: string) => { readonly version: number; readonly patchedAtGen?: number } | null;
+  readonly canFetchTask?: (taskId: string) => boolean;
+  readonly isBusy?: () => boolean;
+  readonly isPrimaryLoading?: () => boolean;
+  readonly isDisabled?: () => boolean;
+  readonly getNavigator?: () => TasksNavigatorLike | null | undefined;
+  readonly maxConcurrency?: number;
+  readonly dwellMs?: number;
+  readonly freshMs?: number;
+  readonly navYieldMs?: number;
+  readonly idleFallbackMs?: number;
+  readonly idleTimeoutMs?: number;
+  readonly now?: () => number;
+}
+
+export interface TasksDetailPrefetcher {
+  readonly activeCount: number;
+  readonly queuedCount: number;
+  readonly pendingDwellCount: number;
+  canPrefetch(): boolean;
+  syncScope(): boolean;
+  dwell(taskId: string, source?: TasksPrefetchDwellSource): void;
+  cancelDwell(source?: TasksPrefetchDwellSource, taskId?: string): void;
+  prefetchNow(taskId: string): boolean;
+  scheduleIdle(taskIds: readonly string[]): void;
+  deferIdle(ms?: number): void;
+  yieldToNavigation(opts?: { readonly keepKey?: string; readonly ms?: number }): void;
+  resume(): void;
+  cancelAll(clearCooldown?: boolean): void;
+  dispose(): void;
+}
+
+type IdleWin = {
+  readonly requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, o?: { readonly timeout: number }) => number;
+  readonly cancelIdleCallback?: (id: number) => void;
+  readonly requestAnimationFrame?: (cb: (ts: number) => void) => number;
+  readonly cancelAnimationFrame?: (id: number) => void;
+  readonly MutationObserver?: typeof MutationObserver;
+  readonly navigator?: TasksNavigatorLike;
+};
+
+interface ActivePf { readonly ac: AbortController; idle: boolean; done: boolean; }
+
+/** Creates a tenant-fenced, network-gated, bounded 2-way intent & P2 idle task-detail prefetcher. */
+export function createTasksDetailPrefetcher(o: TasksDetailPrefetcherOptions): TasksDetailPrefetcher {
+  const { client, el = null, sync } = o, st = getClientStore(client, true);
+  const ac = new AbortController(), sig = ac.signal;
+  const doc = o.doc !== undefined ? o.doc : (typeof document !== 'undefined' ? document : null);
+  const win = doc?.defaultView ?? null, w = win as unknown as IdleWin | null, iw = (w ?? globalThis) as unknown as IdleWin;
+  const now = o.now ?? Date.now;
+  const maxC = Math.max(1, Math.min(TASKS_PREFETCH_MAX_CONCURRENCY, Math.trunc(o.maxConcurrency ?? TASKS_PREFETCH_MAX_CONCURRENCY)));
+  const dwellMs = nn(o.dwellMs, TASKS_PREFETCH_DWELL_MS), freshMs = nn(o.freshMs, TASKS_PREFETCH_FRESH_MS);
+  const yieldMs = nn(o.navYieldMs, TASKS_PREFETCH_NAV_YIELD_MS), idleFb = nn(o.idleFallbackMs, 250);
+  const idleTo = Math.max(idleFb, nn(o.idleTimeoutMs, 1_500));
+
+  const dw = new Map<TasksPrefetchDwellSource, { k: string; t: ReturnType<typeof setTimeout> }>();
+  const act = new Map<string, ActivePf>(), cd = new Map<string, number>();
+  let cdGen = st.mutationGen, iq: string[] = [], lq: string[] = [], p2: Queue | null = null;
+  let rafId: number | null = null, dt: ReturnType<typeof setTimeout> | null = null, yt: ReturnType<typeof setTimeout> | null = null;
+  let yUntil = 0, ep = 0, dead = false, wasAuth = false;
+  let scKey: string | null = null, curC: TasksOfflineCacheLike | null = null;
+  let conn: TasksNetworkConnectionLike | null = null, mo: MutationObserver | null = null, offSync: (() => void) | null = null;
+
+  const setT = (fn: () => void, ms: number) => { const t = setTimeout(fn, ms); unref(t); return t; };
+  const clrT = (t: ReturnType<typeof setTimeout> | null): null => { if (t !== null) clearTimeout(t); return null; };
+  const cacheOf = () => (o.getCache ? o.getCache() : getTasksOfflineCache());
+  const readEnv = () => untrack(() => {
+    const cache = cacheOf(), storeId = sync?.peek().storeId;
+    const scope = o.getScope ? o.getScope(cache, storeId) : resolveTasksCacheScope({ client, cache, ...(storeId !== undefined ? { storeId } : {}) });
+    return { cache, storeId, scope };
+  });
+  const navOf = () => (o.getNavigator ? o.getNavigator() : (w?.navigator ?? (globalThis.navigator as TasksNavigatorLike | undefined))) ?? null;
+  const onGate = () => { if (!allowed()) cancelAll(); };
+  const bindConn = (n: TasksNetworkConnectionLike | null) => {
+    if (dead || n === conn) return;
+    conn?.removeEventListener?.('change', onGate);
+    (conn = n)?.addEventListener?.('change', onGate, { signal: sig });
+  };
+  const allowed = (): boolean => {
+    if (dead || sig.aborted || o.hostSignal?.aborted) return false;
+    const nav = navOf(), c = nav?.connection ?? null;
+    bindConn(c);
+    return canTasksPrefetch({ client, doc, el, nav, connection: c, sync: sync?.peek(), disabled: o.isDisabled?.() === true });
+  };
+  const cancelDwell = (src?: TasksPrefetchDwellSource, id?: string): void => {
+    for (const [s, d] of [...dw]) {
+      if ((!src || s === src) && (!id || d.k === id)) { clearTimeout(d.t); dw.delete(s); }
+    }
+    if (id && iq.includes(id) && ![...dw.values()].some((d) => d.k === id)) iq = iq.filter((k) => k !== id);
+  };
+  const stopIdle = () => {
+    dt = clrT(dt);
+    if (rafId !== null) { w?.cancelAnimationFrame?.(rafId); rafId = null; }
+    if (p2) { const q = p2; p2 = null; q.dispose(); }
+  };
+  const drop = (k: string, e: ActivePf, abort: boolean) => {
+    if (e.done) return;
+    e.done = true;
+    if (act.get(k) === e) act.delete(k);
+    if (abort) e.ac.abort();
+  };
+  const cancelAll = (clrCd = false): void => {
+    ep++; cancelDwell(); stopIdle(); yt = clrT(yt); yUntil = 0; iq = []; lq = [];
+    if (clrCd) { cd.clear(); cdGen = st.mutationGen; }
+    for (const [k, e] of [...act]) drop(k, e, true);
+  };
+  const syncScope = (): boolean => {
+    if (dead) return false;
+    const { cache, scope } = readEnv(), pk = scKey, pc = curC, wiped = syncTasksCacheScope(client, scope);
+    const chg = wiped || (pk !== null && pk !== scope.key) || (pc !== null && pc !== cache);
+    scKey = scope.key; curC = cache;
+    if (chg && !wiped) cancelAll(true);
+    return chg;
+  };
+  const guard = (chk = true): boolean => {
+    if (dead || (chk && syncScope())) return false;
+    if (!allowed()) { cancelAll(); return false; }
+    return true;
+  };
+  const skip = (id: string, env = readEnv()): boolean => {
+    if (!id || id === o.getActiveTaskId?.() || act.has(id)) return true;
+    if (cdGen !== st.mutationGen) { cd.clear(); cdGen = st.mutationGen; }
+    const exp = cd.get(id);
+    if (exp !== undefined) { if (now() < exp) return true; cd.delete(id); }
+    if ((o.canFetchTask && !o.canFetchTask(id)) || hasInFlightTaskDetail(client, env.scope, id, env.storeId)) return true;
+    return isLruFresh(st, env.scope, id, env.cache, sync?.peek().lastSeq, now(), freshMs, o.getRowMeta?.(id));
+  };
+  const armYield = () => {
+    const rem = yUntil - now();
+    if (dead || yt !== null || rem <= 0 || (!iq.length && !lq.length)) return;
+    yt = setT(() => { yt = null; if (guard(false)) { pump(false, false); armIdle(); } }, rem);
+  };
+  const idleArmed = () => Boolean(p2 || rafId !== null || dt !== null);
+  const runP2 = () => {
+    if (!lq.length || p2 || act.size >= maxC || !guard(false)) return;
+    if (now() < yUntil || o.isBusy?.()) { armIdle(); return; }
+    const q = createQueue({
+      idleFallbackMs: idleFb, idleTimeoutMs: idleTo, onError: () => {},
+      host: {
+        now, setTimeout: (cb, ms) => setT(cb, ms) as unknown as number, clearTimeout: (id) => clearTimeout(id),
+        requestIdleCallback: iw.requestIdleCallback?.bind(iw), cancelIdleCallback: iw.cancelIdleCallback?.bind(iw),
+        isHidden: () => docHidden(doc) || Boolean(el && paneHidden(el)), onVisibilityChange: () => () => {},
+      },
+    });
+    (p2 = q).schedule('P2', () => {
+      if (p2 === q) { p2 = null; q.dispose(); }
+      if (!guard()) return;
+      if (now() < yUntil || o.isBusy?.()) armIdle(); else pump(true, false);
+    }, { key: 'pf', droppable: true, signal: sig });
+  };
+  const armIdle = () => {
+    if (!lq.length || idleArmed() || act.size >= maxC || !guard(false)) return;
+    if (now() < yUntil) { armYield(); return; }
+    if (o.isBusy?.()) { dt = setT(() => { dt = null; armIdle(); }, yieldMs || 50); return; }
+    if (typeof w?.requestAnimationFrame === 'function') rafId = w.requestAnimationFrame(() => { rafId = null; runP2(); });
+    else runP2();
+  };
+  const fetchOne = async (id: string, env: ReturnType<typeof readEnv>, cs: AbortSignal, myEp: number): Promise<boolean> => {
+    const { cache, storeId, scope } = env, sEp = st.epoch, sMg = st.mutationGen, sSeq = sync?.peek().lastSeq;
+    const ck = tasksDetailCacheKey(id, scope.storeId), lru = st.detailLru.get(id);
+    let hint: { etag: string; cachedRaw: JsonValue; cachedParsed?: TaskDetailPayload } | null = null, inOc = false;
+    if (lru && lru.scopeKey === scope.key) {
+      if (!lru.stale && lru.etag && lru.raw !== undefined) {
+        hint = { etag: lru.etag, cachedRaw: lru.raw, cachedParsed: lru.detail };
+        inOc = Boolean(cache && lru.persistedInOc === cache);
+      }
+    } else {
+      const oc = peekOfflineCacheRaw(cache, ck, scope);
+      const u = oc && oc.stale !== true ? unwrapTasksCachedPayload(oc.payload, scope, false) : null;
+      if (u?.etag) { hint = { etag: u.etag, cachedRaw: u.raw }; inOc = true; }
+    }
+    const r = await requestTaskDetail(client, id, storeId, cs, { scope, cache, prefetch: true, priority: 'low', ...hint });
+    if (cs.aborted || ep !== myEp || st.epoch !== sEp || st.mutationGen !== sMg || !allowed()) return true;
+    const aft = readEnv();
+    if (aft.scope.key !== scope.key || aft.cache !== cache) return true;
+    const m = o.getRowMeta?.(id);
+    if (r.parsed.task.id !== id || (m && isNewer(m.version, m.patchedAtGen ?? 0, r.parsed.task.version, sMg))) return false;
+    const asOfSeq = r.serverSeq ?? sSeq ?? null;
+    const wg = putTaskDetailLru(client, scope, r.parsed, {
+      raw: r.raw, etag: r.etag, patchedAtGen: sMg, expectedEpoch: sEp,
+      fetchedAtMs: now(), asOfSeq, syncSeq: sSeq ?? null, fetchedMutGen: sMg, prefetched: !r.hadForeground,
+    });
+    if (wg === null || !cache || r.hadForeground) return true;
+    const mark = () => markTaskDetailPersisted(client, scope, id, wg, cache, ck, sEp);
+    if (r.notModified && inOc) mark();
+    else void putTasksPage(client, cache, scope, {
+      key: ck, scopeKey: 'tasks:detail', kind: 'tasks', raw: r.raw, etag: r.etag,
+      expectedEpoch: sEp, mirror: false, ...(asOfSeq !== null ? { asOfSeq } : {}),
+    }).then((ok) => { if (ok && ep === myEp) mark(); });
+    return true;
+  };
+  const launch = (id: string, idle: boolean, env: ReturnType<typeof readEnv>) => {
+    if (skip(id, env)) return;
+    const e: ActivePf = { ac: new AbortController(), idle, done: false };
+    const sEp = st.epoch, myEp = ep, sk = env.scope.key;
+    act.set(id, e);
+    const fail = () => {
+      if (freshMs > 0 && !e.ac.signal.aborted && ep === myEp && st.epoch === sEp && scKey === sk) lruSet(cd, id, now() + freshMs, 64);
+    };
+    fetchOne(id, env, e.ac.signal, myEp).then(
+      (ok) => { if (!ok) fail(); },
+      (err: unknown) => { if (!(err instanceof TaskApiError && err.aborted)) fail(); },
+    ).finally(() => {
+      if (e.done) return;
+      drop(id, e, false);
+      if (!dead) { if (iq.length) pump(false, false); else if (lq.length) armIdle(); }
+    });
+  };
+  const pump = (idle: boolean, force: boolean) => {
+    if (!guard()) return;
+    if (now() < yUntil) { armYield(); return; }
+    const env = readEnv();
+    if (force || !o.isPrimaryLoading?.()) {
+      while (act.size < maxC && iq.length) {
+        launch(iq.shift()!, false, env);
+        if (force && o.isPrimaryLoading?.()) break;
+      }
+    }
+    if (idle && !o.isBusy?.()) while (act.size < maxC && lq.length) launch(lq.shift()!, true, env);
+    if (act.size < maxC && lq.length) armIdle();
+  };
+  const push = (id: string, front: boolean): boolean => {
+    const ex = act.get(id);
+    if (ex) { if (front) ex.idle = false; return false; }
+    if (skip(id)) return false;
+    iq = iq.filter((k) => k !== id); lq = lq.filter((k) => k !== id);
+    if (front) iq.unshift(id); else iq.push(id);
+    if (iq.length > 8) { if (front) iq.pop(); else iq.shift(); }
+    if (front && act.size >= maxC) {
+      let v: [string, ActivePf] | undefined;
+      for (const p of act) if (p[1].idle) v = p;
+      v ??= act.entries().next().value;
+      if (v) drop(v[0], v[1], true);
+    }
+    pump(false, front);
+    return true;
+  };
+  const deferIdle = (ms = yieldMs): void => {
+    if (dead || (!lq.length && !idleArmed())) return;
+    stopIdle();
+    if (lq.length && allowed()) dt = setT(() => { dt = null; armIdle(); }, nn(ms, yieldMs));
+  };
+  const onWipe: TasksWipeListener = () => { scKey = st.activeScope?.key ?? null; curC = null; cancelAll(true); };
+  const dispose = (): void => {
+    if (dead) return;
+    dead = true;
+    st.pfWipe.delete(onWipe);
+    offSync?.(); mo?.disconnect();
+    conn?.removeEventListener?.('change', onGate);
+    offSync = mo = conn = null;
+    cancelAll(true);
+    o.signal.removeEventListener('abort', dispose);
+    o.hostSignal?.removeEventListener('abort', dispose);
+    ac.abort();
+    maybeReleasePurgeSubscription(st);
+  };
+
+  if (o.signal.aborted || o.hostSignal?.aborted) { dead = true; ac.abort(); }
+  else {
+    const init = readEnv();
+    syncTasksCacheScope(client, init.scope);
+    scKey = init.scope.key; curC = init.cache;
+    st.pfWipe.add(onWipe);
+    ensurePurgeSubscription(st);
+    o.signal.addEventListener('abort', dispose, { once: true });
+    o.hostSignal?.addEventListener('abort', dispose, { once: true });
+    doc?.addEventListener?.('visibilitychange', onGate, { signal: sig });
+    win?.addEventListener?.('offline', () => cancelAll(), { signal: sig });
+    win?.addEventListener?.('pagehide', () => cancelAll(), { signal: sig });
+    bindConn(navOf()?.connection ?? null);
+    if (el && typeof iw.MutationObserver === 'function') {
+      try {
+        mo = new iw.MutationObserver(onGate);
+        for (let c: HTMLElement | null = el; c; c = c.parentElement) {
+          mo.observe(c, { attributes: true, attributeFilter: PANE_ATTRS });
+          if (c === doc?.body) break;
+        }
+      } catch { mo = null; }
+    }
+    if (sync) {
+      offSync = effect(() => {
+        const s = sync.value, auth = isTasksSyncAuthRequired(s), ph = s.phase;
+        untrack(() => {
+          if (auth) {
+            wasAuth = true;
+            if (!st.wipeListeners.size && !st.authBlocked) clearTasksMemoryCache(client, 'auth', cacheOf());
+            else { st.authBlocked = true; cancelAll(true); }
+            return;
+          }
+          if (wasAuth && ph === 'live') { wasAuth = false; st.authBlocked = false; }
+          syncScope();
+          if (ph !== 'live') cancelAll();
+        });
+      });
+    }
+  }
+
+  return {
+    get activeCount() { return act.size; },
+    get queuedCount() { return iq.length + lq.length; },
+    get pendingDwellCount() { return dw.size; },
+    canPrefetch: allowed,
+    syncScope,
+    dwell(raw, src = 'pointer') {
+      const id = raw.trim();
+      if (dead || !id) { cancelDwell(src); return; }
+      syncScope();
+      if (!guard(false)) return;
+      if (skip(id)) { cancelDwell(src); return; }
+      const cur = dw.get(src);
+      if (cur?.k === id) return;
+      if (cur) clearTimeout(cur.t);
+      const t = setT(() => {
+        if (dw.get(src)?.t === t) dw.delete(src);
+        if (guard()) push(id, false);
+      }, dwellMs);
+      dw.set(src, { k: id, t });
+    },
+    cancelDwell,
+    prefetchNow(raw) {
+      const id = raw.trim();
+      if (dead || !id) return false;
+      syncScope();
+      cancelDwell(undefined, id);
+      if (!guard(false)) return false;
+      yt = clrT(yt); yUntil = 0;
+      const ok = push(id, true);
+      if (lq.length || p2 || rafId !== null) deferIdle();
+      return ok;
+    },
+    scheduleIdle(ids) {
+      if (dead) return;
+      syncScope();
+      if (!guard(false)) return;
+      const env = readEnv(), aid = o.getActiveTaskId?.() ?? '', seen = new Set<string>(), next: string[] = [];
+      for (const raw of ids) {
+        if (seen.size >= TASKS_PREFETCH_IDLE_TOP_N) break;
+        const id = raw.trim();
+        if (!id || id === aid || seen.has(id) || (o.canFetchTask && !o.canFetchTask(id))) continue;
+        seen.add(id);
+        if (!iq.includes(id) && !skip(id, env)) next.push(id);
+      }
+      if (next.length === lq.length && next.every((id, i) => id === lq[i]) && (!next.length || idleArmed() || yt !== null || act.size >= maxC)) return;
+      stopIdle();
+      lq = next;
+      if (lq.length) armIdle();
+    },
+    deferIdle,
+    yieldToNavigation(yo) {
+      if (dead) return;
+      const keep = yo?.keepKey?.trim() || '';
+      cancelDwell(); stopIdle(); yt = clrT(yt); iq = [];
+      if (keep) lq = lq.filter((k) => k !== keep);
+      for (const [k, e] of [...act]) if (k === keep) e.idle = false; else drop(k, e, true);
+      const ms = nn(yo?.ms, yieldMs);
+      yUntil = ms > 0 ? now() + ms : 0;
+      if (yUntil) armYield();
+    },
+    resume() {
+      if (!guard(false)) return;
+      if (iq.length) pump(false, false);
+      if (lq.length) armIdle();
+    },
+    cancelAll,
+    dispose,
+  };
 }
 
 function entryCreatesNode(e: OutboxEntry, nodeId: string): boolean {
@@ -476,11 +2348,9 @@ function buildCreateBody(input: TaskCreateInput, id: string): JsonObject {
     title: input.title,
     priority: input.priority ?? 2,
   };
-  if (input.summary) body['summary'] = input.summary;
-  if (input.description) body['description'] = input.description;
-  if (input.status) body['status'] = input.status;
-  if (input.owner) body['owner'] = input.owner;
-  if (input.channel) body['channel'] = input.channel;
+  for (const k of ['summary', 'description', 'status', 'owner', 'channel'] as const) {
+    if (input[k]) body[k] = input[k];
+  }
   const tags = input.tags ? safeTags(input.tags) : [];
   if (tags.length > 0) body['tags'] = tags;
   if (input.parent_id?.trim()) body['parent_id'] = input.parent_id.trim();
@@ -566,14 +2436,9 @@ function buildUpdateBody(input: TaskUpdateInput, link: boolean): JsonObject {
     if (remD.length > 0) body['remove_depends_on'] = remD;
     return body;
   }
-  if (input.title !== undefined) body['title'] = input.title;
-  if (input.summary !== undefined) body['summary'] = input.summary;
-  if (input.description !== undefined) body['description'] = input.description;
-  if (input.status !== undefined) body['status'] = input.status;
-  if (input.priority !== undefined) body['priority'] = input.priority;
-  if (input.parked_reason !== undefined) body['parked_reason'] = input.parked_reason;
-  if (input.comment !== undefined) body['comment'] = input.comment;
-  if (input.reply !== undefined) body['reply'] = input.reply;
+  for (const k of ['title', 'summary', 'description', 'status', 'priority', 'parked_reason', 'comment', 'reply'] as const) {
+    if (input[k] !== undefined) body[k] = input[k];
+  }
   const addT = input.add_tags ? safeTags(input.add_tags) : [];
   const remT = input.remove_tags ? safeTags(input.remove_tags) : [];
   if (addT.length > 0) body['add_tags'] = addT;
@@ -662,7 +2527,8 @@ export async function enqueueTaskUpdate(
   const link = isLinkUpdate(input);
   const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
   const outbox = peekTasksOutbox(state);
-  const coalesceKey = link || opts?.allowCoalesce === false ? undefined : `task:upd:${taskId}`;
+  const hasReply = typeof input.reply === 'string' && input.reply.trim().length > 0;
+  const coalesceKey = link || hasReply || opts?.allowCoalesce === false ? undefined : `task:upd:${taskId}`;
   // Only fold into a prior unsent PATCH when no later op (e.g. decide/link) targets the same task.
   let canCoalesce = false;
   let body = buildUpdateBody(input, link);
@@ -686,7 +2552,7 @@ export async function enqueueTaskUpdate(
     door: 'two-way',
     ...(dependsOn.length > 0 ? { dependsOn } : {}),
     ops: buildUpdateOps(taskId, body, link, now),
-    mergePolicy: 'cas',
+    mergePolicy: hasReply && input.expected_version === undefined ? 'additive' : 'cas',
     ...(coalesceKey && (canCoalesce || !outbox.some((e) => e.coalesceKey === coalesceKey && isUnsent(e)))
       ? { coalesceKey }
       : {}),
@@ -774,6 +2640,27 @@ function shouldQueueAfterError(err: unknown, signal?: AbortSignal): boolean {
   return !apiErr.aborted && isRetryableTaskStatus(apiErr.status);
 }
 
+async function tryLive(
+  client: TasksFetchClient,
+  outbox: TasksOutboxState | null | undefined,
+  depOpts: Parameters<typeof resolveTaskOutboxDeps>[1],
+  method: 'POST' | 'PATCH',
+  path: string,
+  body: Record<string, unknown>,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<{ data?: Record<string, unknown>; tried: boolean }> {
+  if (outbox && (outbox.sync.peek().phase !== 'live' || resolveTaskOutboxDeps(peekTasksOutbox(outbox), depOpts).length > 0)) {
+    return { tried: false };
+  }
+  try {
+    return { data: await requestTaskJson(client, method, path, body, storeId, signal), tried: true };
+  } catch (err) {
+    if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
+    return { tried: true };
+  }
+}
+
 export async function submitTaskCreate(opts: {
   readonly client: Pick<ImpClient, 'fetch'>;
   readonly outbox?: TasksOutboxState | null;
@@ -781,36 +2668,14 @@ export async function submitTaskCreate(opts: {
   readonly storeId?: string;
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
-  const { client, outbox, input, storeId, signal } = opts;
-  const now = Date.now();
-  const taskId = input.id?.trim() || mintTaskId(now);
-  const clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
+  const { client, outbox, input, storeId, signal } = opts, now = Date.now();
+  const taskId = input.id?.trim() || mintTaskId(now), clientOpId = input.client_op_id?.trim() || mintClientOpId(now);
   const body = buildCreateBody(input, taskId);
-  const refIds = [
-    asStr(body['parent_id']),
-    ...asStrList(body['depends_on']),
-    asStr(body['origin_message_id']),
-    ...asStrList(body['origins']),
-  ];
-  const hasDeps = outbox
-    ? resolveTaskOutboxDeps(peekTasksOutbox(outbox), { clientOpId, refIds }).length > 0
-    : false;
-  const isLive = !outbox || outbox.sync.peek().phase === 'live';
-  if (isLive && !hasDeps) {
-    try {
-      const data = await requestTaskJson(
-        client,
-        'POST',
-        TASKS_LIST_PATH,
-        { ...body, client_op_id: clientOpId },
-        storeId,
-        signal,
-      );
-      const created = isObj(data['task']) ? asStr(data['task']['id']) : '';
-      return { queued: false, clientOpId, taskId: created || taskId, data };
-    } catch (err) {
-      if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
-    }
+  const refIds = [asStr(body['parent_id']), ...asStrList(body['depends_on']), asStr(body['origin_message_id']), ...asStrList(body['origins'])];
+  const live = await tryLive(client, outbox, { clientOpId, refIds }, 'POST', TASKS_LIST_PATH, { ...body, client_op_id: clientOpId }, storeId, signal);
+  if (live.data) {
+    const created = isObj(live.data['task']) ? asStr(live.data['task']['id']) : '';
+    return { queued: false, clientOpId, taskId: created || taskId, data: live.data };
   }
   const queued = await enqueueTaskCreate(outbox!, { ...input, id: taskId, client_op_id: clientOpId });
   return { queued: true, clientOpId: queued.entry.clientOpId, taskId: queued.taskId, entry: queued.entry };
@@ -824,34 +2689,12 @@ export async function submitTaskUpdate(opts: {
   readonly storeId?: string;
   readonly signal?: AbortSignal;
 }): Promise<TaskMutationResult> {
-  const { client, outbox, taskId, input, storeId, signal } = opts;
-  const link = isLinkUpdate(input);
-  const clientOpId = input.client_op_id?.trim() || mintClientOpId();
-  const body = buildUpdateBody(input, link);
+  const { client, outbox, taskId, input, storeId, signal } = opts, link = isLinkUpdate(input);
+  const clientOpId = input.client_op_id?.trim() || mintClientOpId(), body = buildUpdateBody(input, link);
   const refIds = link ? [asStr(body['parent_id']), ...asStrList(body['add_depends_on'])] : [];
-  const hasDeps = outbox
-    ? resolveTaskOutboxDeps(peekTasksOutbox(outbox), { clientOpId, targetTaskId: taskId, refIds }).length > 0
-    : false;
-  const isLive = !outbox || outbox.sync.peek().phase === 'live';
-  let attemptedLive = false;
-  if (isLive && !hasDeps) {
-    attemptedLive = true;
-    const path = `${TASKS_LIST_PATH}/${encodeURIComponent(taskId)}${link ? '/link' : ''}`;
-    try {
-      const data = await requestTaskJson(
-        client,
-        link ? 'POST' : 'PATCH',
-        path,
-        { ...body, client_op_id: clientOpId },
-        storeId,
-        signal,
-      );
-      return { queued: false, clientOpId, taskId, data };
-    } catch (err) {
-      if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
-    }
-  }
-  const entry = await enqueueTaskUpdate(outbox!, taskId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !attemptedLive });
+  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId, refIds }, link ? 'POST' : 'PATCH', taskPath(taskId, link ? '/link' : ''), { ...body, client_op_id: clientOpId }, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
+  const entry = await enqueueTaskUpdate(outbox!, taskId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
   return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
 }
 
@@ -869,25 +2712,8 @@ export async function submitTaskDecide(opts: {
   if (input.decision_id) body['decision_id'] = input.decision_id;
   if (input.answer !== undefined) body['answer'] = input.answer;
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
-  const hasDeps = outbox
-    ? resolveTaskOutboxDeps(peekTasksOutbox(outbox), { clientOpId, targetTaskId: taskId }).length > 0
-    : false;
-  const isLive = !outbox || outbox.sync.peek().phase === 'live';
-  if (isLive && !hasDeps) {
-    try {
-      const data = await requestTaskJson(
-        client,
-        'POST',
-        `${TASKS_LIST_PATH}/${encodeURIComponent(taskId)}/decide`,
-        body,
-        storeId,
-        signal,
-      );
-      return { queued: false, clientOpId, taskId, data };
-    } catch (err) {
-      if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
-    }
-  }
+  const live = await tryLive(client, outbox, { clientOpId, targetTaskId: taskId }, 'POST', taskPath(taskId, '/decide'), body, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, taskId, data: live.data };
   const entry = await enqueueTaskDecide(outbox!, taskId, { ...input, client_op_id: clientOpId });
   return { queued: true, clientOpId: entry.clientOpId, taskId, entry };
 }
@@ -905,37 +2731,9 @@ export async function submitTaskProposalResolve(opts: {
   const body: Record<string, unknown> = { action: input.action, client_op_id: clientOpId };
   if (input.title && input.title.trim()) body['title'] = input.title.trim();
   if (input.expected_version !== undefined) body['expected_version'] = input.expected_version;
-  const hasDeps = outbox
-    ? resolveTaskOutboxDeps(peekTasksOutbox(outbox), {
-        clientOpId,
-        targetProposalId: proposalId,
-        refIds: input.member_ids ?? [],
-      }).length > 0
-    : false;
-  const isLive = !outbox || outbox.sync.peek().phase === 'live';
-  let attemptedLive = false;
-  if (isLive && !hasDeps) {
-    attemptedLive = true;
-    try {
-      const data = await requestTaskJson(
-        client,
-        'POST',
-        `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(proposalId)}/resolve`,
-        body,
-        storeId,
-        signal,
-      );
-      return { queued: false, clientOpId, data };
-    } catch (err) {
-      if (!outbox || !shouldQueueAfterError(err, signal)) throw err;
-    }
-  }
-  const entry = await enqueueTaskProposalResolve(
-    outbox!,
-    proposalId,
-    { ...input, client_op_id: clientOpId },
-    { allowCoalesce: !attemptedLive },
-  );
+  const live = await tryLive(client, outbox, { clientOpId, targetProposalId: proposalId, refIds: input.member_ids ?? [] }, 'POST', propPath(proposalId), body, storeId, signal);
+  if (live.data) return { queued: false, clientOpId, data: live.data };
+  const entry = await enqueueTaskProposalResolve(outbox!, proposalId, { ...input, client_op_id: clientOpId }, { allowCoalesce: !live.tried });
   return { queued: true, clientOpId: entry.clientOpId, entry };
 }
 
@@ -1040,35 +2838,23 @@ export function registerTaskOutboxExecutors(opts: {
     const id = asStr(p['id']).trim();
     return id ? { id, body: p['body'] as JsonObject } : null;
   };
+  const bind = (
+    kind: string,
+    fn: (p: { id: string; body: JsonObject }, e: OutboxEntry) => readonly ['POST' | 'PATCH', string, string?],
+  ) => reg(kind, async (e, ctx) => {
+    const p = readBody(e);
+    if (!p) return { ok: false, kind: 'validation', message: `Invalid ${kind} payload.` };
+    const [m, path, cid] = fn(p, e);
+    return run(e, ctx, m, path, p.body, cid);
+  }, opts.signal);
   const offs = [
-    reg(ACTION_TASK_CREATE, async (entry, ctx) => {
-      const parsed = readBody(entry);
-      if (!parsed) return { ok: false, kind: 'validation', message: 'Invalid task.create payload.' };
-      return run(entry, ctx, 'POST', TASKS_LIST_PATH, parsed.body);
-    }, opts.signal),
-    reg(ACTION_TASK_UPDATE, async (entry, ctx) => {
-      const parsed = readBody(entry);
-      if (!parsed) return { ok: false, kind: 'validation', message: 'Invalid task.update payload.' };
-      const link = entry.action?.payload['mode'] === 'link';
-      const path = `${TASKS_LIST_PATH}/${encodeURIComponent(parsed.id)}${link ? '/link' : ''}`;
-      return run(entry, ctx, link ? 'POST' : 'PATCH', path, parsed.body, parsed.id);
-    }, opts.signal),
-    reg(ACTION_TASK_DECIDE, async (entry, ctx) => {
-      const parsed = readBody(entry);
-      if (!parsed) return { ok: false, kind: 'validation', message: 'Invalid task.decide payload.' };
-      return run(entry, ctx, 'POST', `${TASKS_LIST_PATH}/${encodeURIComponent(parsed.id)}/decide`, parsed.body, parsed.id);
-    }, opts.signal),
-    reg(ACTION_TASK_PROPOSAL_RESOLVE, async (entry, ctx) => {
-      const parsed = readBody(entry);
-      if (!parsed) return { ok: false, kind: 'validation', message: 'Invalid task.proposal_resolve payload.' };
-      return run(
-        entry,
-        ctx,
-        'POST',
-        `${TASKS_PROPOSAL_RESOLVE_PREFIX}/${encodeURIComponent(parsed.id)}/resolve`,
-        parsed.body,
-      );
-    }, opts.signal),
+    bind(ACTION_TASK_CREATE, () => ['POST', TASKS_LIST_PATH]),
+    bind(ACTION_TASK_UPDATE, (p, e) => {
+      const link = e.action?.payload['mode'] === 'link';
+      return [link ? 'POST' : 'PATCH', taskPath(p.id, link ? '/link' : ''), p.id];
+    }),
+    bind(ACTION_TASK_DECIDE, (p) => ['POST', taskPath(p.id, '/decide'), p.id]),
+    bind(ACTION_TASK_PROPOSAL_RESOLVE, (p) => ['POST', propPath(p.id)]),
   ];
   return () => { for (const off of offs) off(); };
 }
@@ -1130,7 +2916,7 @@ function patchTaskRow(cur: TaskRow, entry: OutboxEntry, index: ReadonlyMap<strin
   if (kind === ACTION_TASK_DECIDE) {
     if (body['action'] !== 'resolve') return cur;
     const resume = normalizeTaskStatus(entry.action?.payload['resume_status'] ?? cur.decision?.resume_status ?? 'in_progress');
-    return { ...cur, status: resume, decision: null, updated_at: updatedAt };
+    return { ...cur, status: resume, decision: null, attention: null, attention_reason: null, updated_at: updatedAt };
   }
   if (entry.action?.payload['mode'] === 'link') {
     const depSet = new Set(cur.depends_on);
@@ -1276,6 +3062,7 @@ export function applyTaskDetailOutboxOverlay(
     : (task.parent_id && byId.has(task.parent_id) ? [byId.get(task.parent_id)!] : []);
   return {
     detail: {
+      ...(base ?? {}),
       store_id: base?.store_id ?? (storeId || 'default'),
       task,
       children,

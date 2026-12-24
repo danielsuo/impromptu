@@ -8,6 +8,7 @@ import { type FormatKind, MISSING_VALUE, copyText, formatNumber, formatValue } f
 import type { QueryCompleteness, QueryResult } from '../core/mount';
 import { attachPress } from '../core/press';
 import { type Virtualizer, createVirtualizer } from '../core/virtual';
+import { createVisibleResizeObserver, isInInactivePane } from './scroll_helpers';
 
 export type { FormatKind, JsonObject, JsonValue, QueryCompleteness, QueryResult };
 export const IMP_TABLE_TAG = 'imp-table';
@@ -155,6 +156,7 @@ export class ImpTable<T = JsonObject> extends ElementBase {
   private _widths = new Map<string, number>();
   private _edits = new Map<string, Map<string, JsonValue>>();
   private _mounted = new Map<string, LiveRow>();
+  private _lastTop = 0; private _lastLeft = 0; private _hidden = false;
   declare private _query: QueryResult<T> | undefined;
   declare private _order: Int32Array | undefined;
   declare private _indexByKey: Map<string, number> | undefined;
@@ -251,16 +253,24 @@ export class ImpTable<T = JsonObject> extends ElementBase {
       this.prepend(this._viewport); this.append(this._footer);
     }
     this._virt = createVirtualizer({ count: this._items.length, estimateSize: this._estHeight(), keyFor: (i) => this._keyAt(i), overscan: 6, signal });
-    const onViewport = (): void => { if (!signal.aborted) { this._syncViewport(); this._renderRows(false); this._maybeLoadMore(); } };
+    this._lastTop = 0; this._lastLeft = 0; this._hidden = this._isHidden();
+    const onViewport = (): void => {
+      if (signal.aborted) return;
+      if (this._isHidden()) { this._hidden = true; return; }
+      const vp = this._viewport;
+      if (this._hidden) {
+        this._hidden = false;
+        if (this._lastTop > 0 && vp.scrollTop === 0) { this._syncViewport(this._lastTop); this._renderRows(false); vp.scrollTop = this._lastTop; }
+        if (this._lastLeft !== 0 && vp.scrollLeft === 0) vp.scrollLeft = this._lastLeft;
+      }
+      this._syncViewport(); this._renderRows(false); this._maybeLoadMore();
+    };
     this._moreBtn.addEventListener('click', () => void this._loadMore(true), { signal });
     this._viewport.addEventListener('scroll', onViewport, { passive: true, signal });
     this._viewport.addEventListener('keydown', (e) => this._onKeyDown(e), { signal });
     this._body.addEventListener('click', (e) => this._onBodyClick(e, false), { signal });
     this._body.addEventListener('dblclick', (e) => this._onBodyClick(e, true), { signal });
-    if (typeof ResizeObserver === 'function') {
-      const ro = new ResizeObserver(onViewport);
-      ro.observe(this._viewport); signal.addEventListener('abort', () => ro.disconnect(), { once: true });
-    }
+    createVisibleResizeObserver(this, onViewport, { probe: this._viewport, onHide: () => { this._hidden = true; }, onResume: onViewport, signal }).observe(this._viewport);
     this._syncViewport(); this._render(false); this._attachDrivable(signal);
   }
 
@@ -330,10 +340,17 @@ export class ImpTable<T = JsonObject> extends ElementBase {
   private _colWidth(c: TableColumn<T>): number {
     return clampColumnWidth(this._widths.get(c.id) ?? (typeof c.width === 'number' ? c.width : c.pin ? 144 : 120), c.minWidth, c.maxWidth);
   }
-  private _setTop(top?: number): void { if (top !== undefined) { this._viewport.scrollTop = top; this._syncViewport(); } }
-  private _syncViewport(): void {
-    const vp = this._viewport, hh = this._header?.getBoundingClientRect().height || this._estHeight();
-    this._virt?.setViewport(vp.scrollTop, Math.max(0, vp.clientHeight - hh));
+  private _isHidden(): boolean { return isInInactivePane(this) || this._viewport.clientHeight <= 0; }
+  private _setTop(top?: number): void {
+    if (top === undefined) return;
+    if (this._isHidden()) { this._hidden = true; this._lastTop = top; return; }
+    this._hidden = false; this._viewport.scrollTop = top; this._syncViewport();
+  }
+  private _syncViewport(topOv?: number): void {
+    if (this._isHidden()) { this._hidden = true; return; }
+    const vp = this._viewport, hh = this._header?.getBoundingClientRect().height || this._estHeight(), top = topOv ?? vp.scrollTop;
+    this._virt?.setViewport(top, Math.max(0, vp.clientHeight - hh));
+    if (topOv === undefined) { this._lastTop = top; this._lastLeft = vp.scrollLeft; }
     const maxX = vp.scrollWidth - vp.clientWidth, x = Math.abs(vp.scrollLeft);
     this.toggleAttribute('data-scroll-start', maxX > 1 && x > 0.5);
     this.toggleAttribute('data-scroll-end', maxX > 1 && x < maxX - 0.5);
@@ -348,15 +365,15 @@ export class ImpTable<T = JsonObject> extends ElementBase {
     this._order = keys.length && this._items.length > 1 ? sortTableIndices(this._items.length, keys) : undefined;
   }
   private _captureAnchor(): readonly [string, number] | null {
-    const v = this._virt, top = this._viewport?.scrollTop ?? 0, i = v && this._items.length && top > 0 ? v.indexAtOffset(top) : -1;
+    const v = this._virt, top = this._viewport ? (this._isHidden() ? this._lastTop : this._viewport.scrollTop) : 0, i = v && this._items.length && top > 0 ? v.indexAtOffset(top) : -1;
     return i >= 0 ? [this._keyAt(i), top - v!.offsetOf(i)] : null;
   }
   private _resetVirt(anchor: readonly [string, number] | null): number | undefined {
     const v = this._virt;
     if (!v) return undefined;
     this._syncViewport(); v.setItems({ count: this._items.length, estimateSize: this._estHeight(), keyFor: (i) => this._keyAt(i) }); this._syncPin();
-    const ai = anchor ? this._indexOf(anchor[0]) : -1;
-    const top = clamp(ai >= 0 ? v.offsetOf(ai) + anchor![1] : this._viewport.scrollTop, 0, Math.max(0, v.totalSize - v.viewportSize));
+    const ai = anchor ? this._indexOf(anchor[0]) : -1, base = this._isHidden() ? this._lastTop : this._viewport.scrollTop;
+    const top = clamp(ai >= 0 ? v.offsetOf(ai) + anchor![1] : base, 0, Math.max(0, v.totalSize - v.viewportSize));
     v.setViewport(top, v.viewportSize);
     return top;
   }
@@ -481,7 +498,7 @@ export class ImpTable<T = JsonObject> extends ElementBase {
     const rg = this.error ? { startIndex: 0, endIndex: 0, offsetBefore: 0, offsetAfter: 0, items: [] } : this._virt.range();
     this._topPad.style.setProperty('--_space-top', `${rg.offsetBefore}px`);
     this._botPad.style.setProperty('--_space-bottom', `${rg.offsetAfter}px`);
-    const keep = new Set(rg.items.map((x) => String(x.key))), eh = this._estHeight(), hh = this._header.getBoundingClientRect().height || eh, sel = this.selection !== 'none';
+    const keep = new Set(rg.items.map((x) => String(x.key))), eh = this._estHeight(), hh = isInInactivePane(this) ? eh : (this._header.getBoundingClientRect().height || eh), sel = this.selection !== 'none';
     for (const [k, r] of this._mounted) if (!keep.has(k)) { r.el.remove(); this._mounted.delete(k); }
     let cur = this._body.firstChild;
     for (const it of rg.items) {

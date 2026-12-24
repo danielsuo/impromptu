@@ -13,6 +13,13 @@ import type {CommandSpec} from '@imp/core/dispatch.js';
 import {computed, effect, type ReadonlySignal, signal, untrack} from '@imp/core/reactive.js';
 import type {EdgeRecord, JsonObject, NodeRecord, TableRowRecord} from '@imp/core/state.js';
 import type {WidgetContext} from '@imp/core/widgets.js';
+import {
+  formatSwarmPartitionKey,
+  getSharedOfflineCache,
+  isSwarmAuthBlocked,
+  registerSwarmWipeHook,
+  resolveSwarmPartition,
+} from './channel_mute.js';
 
 import {
   type AgentMutationPayload,
@@ -178,7 +185,7 @@ function createCoalescedRefresher<T>(opts: {
   readonly getCurrent: () => T;
   readonly onUpdate: (next: T) => void;
   readonly getEpoch?: () => number;
-}): () => Promise<T> {
+}): (force?: boolean) => Promise<T> {
   let inflight: Promise<T> | null = null;
   let dirty = false;
   const run = async (): Promise<T> => {
@@ -204,10 +211,10 @@ function createCoalescedRefresher<T>(opts: {
       dirty = false;
     }
   };
-  return () => {
+  return (force = true) => {
     if (opts.signal.aborted) return Promise.resolve(opts.getCurrent());
     if (inflight) {
-      dirty = true;
+      if (force) dirty = true;
       return inflight;
     }
     inflight = run();
@@ -221,7 +228,7 @@ export function createCatalogRefresher(opts: {
   readonly fetchCatalog: (signal: AbortSignal) => Promise<AgentsApiResult<ModelCatalogSnapshot>>;
   readonly getCurrent: () => ModelCatalogSnapshot;
   readonly onUpdate: (next: ModelCatalogSnapshot) => void;
-}): () => Promise<ModelCatalogSnapshot> {
+}): (force?: boolean) => Promise<ModelCatalogSnapshot> {
   return createCoalescedRefresher({
     signal: opts.signal,
     getCurrent: opts.getCurrent,
@@ -287,9 +294,13 @@ export function createAgentsSyncController(opts: {
 }): AgentsSyncController {
   const { ctx, doc, api, autoLoadCatalog } = opts;
   const sig = ctx.signal;
-  const catalog = signal<ModelCatalogSnapshot>(EMPTY_MODEL_CATALOG);
-  const rolePools = signal<RolePoolsSnapshot | null>(null);
-  const rolePoolsLoaded = signal<boolean>(!autoLoadCatalog || !api.getRolePools);
+  const authBlocked = (): boolean => isSwarmAuthBlocked(ctx.state.sync?.peek());
+  const canPeek = autoLoadCatalog && !authBlocked();
+  const warmCat = canPeek ? (api.peekModelCatalog?.() ?? null) : null;
+  const warmPools = canPeek ? (api.peekRolePools?.() ?? null) : null;
+  const catalog = signal<ModelCatalogSnapshot>(warmCat ?? EMPTY_MODEL_CATALOG);
+  const rolePools = signal<RolePoolsSnapshot | null>(warmPools);
+  const rolePoolsLoaded = signal<boolean>(!autoLoadCatalog || !api.getRolePools || warmPools !== null);
   const localUpserts = signal<ReadonlyMap<string, NodeRecord>>(new Map());
   const localDeletes = signal<ReadonlyMap<string, number>>(new Map());
   const pendingDeleteInStore = new Set<string>();
@@ -322,26 +333,36 @@ export function createAgentsSyncController(opts: {
     },
   });
 
-  const clearOverlay = (): void => {
+  const clearOverlay = (reseed = false, resetCat = false): void => {
     pendingDeleteInStore.clear();
     if (localUpserts.peek().size > 0) localUpserts.value = new Map();
     if (localDeletes.peek().size > 0) localDeletes.value = new Map();
     poolEpoch++;
-    if (rolePools.peek() !== null) rolePools.value = null;
-    const initialPoolLoaded = !autoLoadCatalog || !api.getRolePools;
+    const ok = reseed && autoLoadCatalog && !authBlocked();
+    if (resetCat) {
+      const nextCat = ok ? (api.peekModelCatalog?.() ?? EMPTY_MODEL_CATALOG) : EMPTY_MODEL_CATALOG;
+      if (catalog.peek() !== nextCat) catalog.value = nextCat;
+    }
+    const nextPools = ok ? (api.peekRolePools?.() ?? null) : null;
+    if (rolePools.peek() !== nextPools) rolePools.value = nextPools;
+    const initialPoolLoaded = !autoLoadCatalog || !api.getRolePools || nextPools !== null;
     if (rolePoolsLoaded.peek() !== initialPoolLoaded) rolePoolsLoaded.value = initialPoolLoaded;
   };
+  let curPart = resolveSwarmPartition(getSharedOfflineCache(), opts.getStoreId?.() || ctx.state.sync?.peek().storeId);
+  registerSwarmWipeHook(() => clearOverlay(false, true), () => curPart, sig);
 
   // Watch live `plugins` and `models` tables plus per-row signals for in-place field updates,
   // since `queryTable` only marks a query dirty on insert/delete or filtered/ordered columns.
-  const watchTableDigest = (tableName: string): (() => string) => {
+  const watchTableDigest = (tableName: string): (() => string | null) => {
     if (!autoLoadCatalog || typeof ctx.state.queryTable !== 'function') return () => '';
     try {
       const qSig = queryTableSafe(ctx.state, { kind: 'table', table: tableName }, sig);
       return () => {
         try {
+          const q = qSig.value;
+          if (q.completeness === 'loading' && q.items.length === 0) return null;
           const rows: TableRowRecord[] = [];
-          for (const item of qSig.value.items) {
+          for (const item of q.items) {
             const base = toTableRow(tableName, item);
             if (!base) continue;
             let live: TableRowRecord | null = null;
@@ -385,8 +406,8 @@ export function createAgentsSyncController(opts: {
       const becameVisible = wasPaneVisible === false && visible;
       wasPaneVisible = visible;
       if (becameVisible && autoLoadCatalog) {
-        void refreshCatalog();
-        if (api.getRolePools) void refreshRolePools();
+        void refreshCatalog(false);
+        if (api.getRolePools) void refreshRolePools(false);
       }
     },
     recordUpsert(payload, mode, prev, storeItems) {
@@ -453,40 +474,48 @@ export function createAgentsSyncController(opts: {
         bindSwarmResumeSync(doc, ctx, bus, () => {
           onResume?.();
           if (autoLoadCatalog && readActiveView() === 'agents') {
-            void refreshCatalog();
-            if (api.getRolePools) void refreshRolePools();
+            void refreshCatalog(false);
+            if (api.getRolePools) void refreshRolePools(false);
           }
         }, readActiveView);
       }
       const readPluginsDigest = watchTableDigest('plugins');
       const readModelsDigest = watchTableDigest('models');
       const poolStopNode = ctx.state.node?.('state:human:owner:swarm.pool.stopped');
-      let prevCatalogDigest: string | null = null;
+      let prevPd: string | null = null;
+      let prevMd: string | null = null;
       let prevSyncPhase: string | null = null;
       let prevStoreKey: string | null = null;
       let prevLastSeq: number | null = null;
       let prevAgentsView: boolean | null = null;
       let prevActorIdsDigest: string | null = null;
       let prevPoolStopVer: number | null = null;
+      let prevAuth = false;
 
       effect(() => {
         const sync = ctx.state.sync?.value;
         const params = paramsSig.value;
         const paramStore = typeof params['store_id'] === 'string' ? params['store_id'].trim() : '';
-        const storeKey = `${sync?.storeId ?? ''}\x01${paramStore || opts.getStoreId?.().trim() || ''}`;
+        const effSid = paramStore || opts.getStoreId?.().trim() || sync?.storeId || '';
+        curPart = resolveSwarmPartition(getSharedOfflineCache(), effSid);
+        const storeKey = `${sync?.storeId ?? ''}\x01${paramStore || opts.getStoreId?.().trim() || ''}\x01${formatSwarmPartitionKey(curPart)}`;
         const phase = sync?.phase ?? 'live';
+        const auth = isSwarmAuthBlocked(sync);
         const lastSeq = typeof sync?.lastSeq === 'number' ? sync.lastSeq : null;
         const storeSwitched = prevStoreKey !== null && storeKey !== prevStoreKey;
         const storeReset = !storeSwitched && prevLastSeq !== null && lastSeq !== null && lastSeq < prevLastSeq;
-        const reconnected = prevSyncPhase !== null && prevSyncPhase !== 'live' && phase === 'live';
+        const reconnected = !auth && ((prevSyncPhase !== null && prevSyncPhase !== 'live' && phase === 'live') || (prevAuth && phase === 'live'));
         const isAgentsView = readActiveView() === 'agents';
         const returnedToView = prevAgentsView === false && isAgentsView;
+        const becameAuth = auth && !prevAuth;
         prevStoreKey = storeKey;
         prevSyncPhase = phase;
+        prevAuth = auth;
         prevLastSeq = lastSeq;
         prevAgentsView = isAgentsView;
 
-        if (storeSwitched || storeReset) clearOverlay();
+        if (becameAuth) clearOverlay(false, true);
+        else if (storeSwitched || storeReset) clearOverlay(storeSwitched, storeSwitched);
 
         const aq = actorsQuery.value;
         const curUp = localUpserts.peek();
@@ -509,9 +538,13 @@ export function createAgentsSyncController(opts: {
           }
         }
 
-        const digest = `${readPluginsDigest()}\x00${readModelsDigest()}`;
-        const digestChanged = prevCatalogDigest !== null && digest !== prevCatalogDigest;
-        prevCatalogDigest = digest;
+        const pd = readPluginsDigest();
+        const md = readModelsDigest();
+        if (storeSwitched) { prevPd = null; prevMd = null; }
+        const digestChanged = (pd !== null && prevPd !== null && pd !== prevPd)
+          || (md !== null && prevMd !== null && md !== prevMd);
+        if (pd !== null) prevPd = pd;
+        if (md !== null) prevMd = md;
         const actorIdsDigest = aq.items
           .map((n) => `${n.id}:${n.deleted ? 1 : 0}:${n.tags.includes('offline') ? 1 : 0}:${n.tags.includes('retired') ? 1 : 0}`)
           .sort()
@@ -521,13 +554,15 @@ export function createAgentsSyncController(opts: {
         const poolStopVer = (poolStopNode?.value as { readonly version?: number } | undefined)?.version ?? 0;
         const poolStopChanged = prevPoolStopVer !== null && poolStopVer !== prevPoolStopVer;
         prevPoolStopVer = poolStopVer;
-        if (autoLoadCatalog && (digestChanged || reconnected || storeSwitched || storeReset || returnedToView)) {
-          void refreshCatalog();
+        const baseHard = reconnected || storeSwitched || storeReset;
+        const hardCat = digestChanged || baseHard;
+        const hardPool = baseHard || ((actorsChanged || poolStopChanged || digestChanged) && isAgentsView && rolePools.peek()?.enabled === true);
+        if (autoLoadCatalog && !auth && (hardCat || returnedToView)) {
+          if (returnedToView) wasPaneVisible = true;
+          void refreshCatalog(hardCat);
         }
-        if (autoLoadCatalog && api.getRolePools
-            && (reconnected || storeSwitched || storeReset || returnedToView
-              || ((actorsChanged || poolStopChanged) && isAgentsView && rolePools.peek()?.enabled === true))) {
-          void refreshRolePools();
+        if (autoLoadCatalog && !auth && api.getRolePools && (hardPool || returnedToView)) {
+          void refreshRolePools(hardPool);
         }
       }, { signal: sig, owner: ctx.owner });
     },

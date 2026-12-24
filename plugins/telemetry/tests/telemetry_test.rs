@@ -1387,7 +1387,7 @@ fn anthropic_unified_overage_clamps_to_zero_and_local_mine_overlay_preserves_met
         live_turn_event_id, CallOutcome, ContextTier, ModelTargetRef, ObservationProvenance,
         SourceKind, TokenUsage, UsageEvent,
     };
-    use impromptu_turn::quota_contract::{
+    use impromptu_models::wire::{
         CapabilityValue, GuardrailAxis, GuardrailAxisKind, GuardrailCompleteness, QuotaConstraint,
         QuotaPoolKind, QuotaProfile, SharingScope, UnavailableReason,
     };

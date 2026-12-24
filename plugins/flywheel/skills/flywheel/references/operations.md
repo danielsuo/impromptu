@@ -26,6 +26,31 @@ intake (no fixed-cadence batching; `plugins/feedback` only persists/lists
 4.  **Eval harvest**: On `status:done` with a landed revision after `>= 1`
     reviewer `changes` round, user correction, or non-trivial debugging loop,
     invoke `[flywheel.landing].eval_extract_cmd` when configured.
+5.  **Isolated Lane 3 UI fast-deploy & pre-warmed workspaces** (strictly scoped
+    by `FlywheelConfig::is_task_in_scope`; never acquires Lane 1 `submit_lock`,
+    Lane 2 `promote_lock`, `.promoter_deploy.lock`, or `dev_stage_lease.json`):
+    -   *Option A (`ui_fast_lane = "express"`)*: Routes eligible `status:todo`
+        pure-UI tasks with tag `ui-fast` and a compact `[ui-fast]` prompt block,
+        verifies `diff_stat` + lock-free ephemeral `ui-fast`, pairs with
+        `[swarm.review_fast_track]` (or `1/1` review), and submits approved
+        pure-UI tasks on Lane 3 without contending with `Batch K` / `Batch K+1`
+        (non-UI diffs set `ui_fast_fallback = true` and wake Lane 1).
+    -   *Option B (`ui_fast_lane = "optimistic"`)*: Applies verified pure
+        `.css`/`.ts` diffs (`<= ui_overlay_max_source_lines`, max `80`) onto
+        `UiOverlayStack` (`ui_overlay_root` or `IMP_UI_ASSETS_ROOT`) with
+        `/readyz` auto-rollback, optional `upload_draft_cmd`, TTL expiry
+        (`ui_overlay_ttl_secs`), single-patch `revert` on `requests_changes` /
+        `fast_track_invalidated` / upload / submit failure, and automatic
+        `reconcile` on `@HEAD` advance (conflicts/ineligible diffs fall back to
+        Option A).
+    -   *Pre-warmed `@HEAD` pool (`[flywheel.workspace].prewarm_pool_size`)*:
+        Maintains clean `git worktree` / `jj workspace` / custom-hook slots
+        (`sync_cmd`, `prewarm_root`, `prewarm_ttl_secs`), assigns
+        `workspace_id` + `workspace_path` to in-scope `todo` tasks, invalidates
+        or refreshes stale/expired slots, and quarantines dirty slots when
+        `preserve_dirty = true` (CLI:
+        `imp flywheel` subcommands `ui-lane`, `ui-overlay`, `prewarm`,
+        `capture`, `tree-digest`, `proof`, and `lkg`).
 
 ## 2. Automatic & On-Demand Self-Cleanup (`Cleanup` / `flywheel_cleanup`)
 
@@ -51,7 +76,7 @@ Primitive (`core/`)       | Contract                                            
 `Context` + `Extensions`  | `funcs`, `sources`, CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`, `fork()`, transactional `install()`, `run()` | `plugins/turn/` (`Turn`, `Model`), `core/src/watch.rs` (`ConfigWatch<T>`)
 `Event` + `EventQueue`    | `{ kind, payload, priority, meta }`, priority-then-FIFO, single-event write-before-emit dispatch                                    | `ui/src/sse.rs`, `ui/core/motion.ts`
 `Func` (`on` + `StateFn`) | `(Input, Option<StateFn>) -> BoxFut<Result<Output, String>>`, `OR` dispatch, `state_patch`                                          | `DoorClass` (`plugins/turn/`), `ui/core/doors.ts`
-`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `plugins/store/src/watcher.rs`, `plugins/cron/`, `ui/core/transports/store.ts`
+`Source`                  | Async producer pushing `Event`s until `CancellationToken`                                                                           | `plugins/store/src/watcher.rs`, `plugins/cron/`, `ui/core/host/store.ts`
 `emit` (`EmitRouter`)     | Depth-bounded (`16`) local + `<scheme>://` routing via `Func` handlers                                                              | Cross-actor wakes & UI/net delivery
 `Plugin` (`core::Plugin`) | Atomic install/toggle group bridged to `plugin.toml` `[[groups]]` (`rpc_version = 1`, `config/reload`)                              | `plugins/services/src/plugin_host/`, `ui/components/`, `ui/src/plugin_graph.rs`
 
@@ -91,8 +116,18 @@ Primitive (`core/`)       | Contract                                            
     multi-page sync cursors fail closed, commit digests only for delivered
     items, and advance the terminal cursor only on `!has_more`, and (3)
     committed-only reads use a verified committed base revision separate from
-    display/pending parent metadata; attach one post-final-edit verbatim
-    `exit 0` receipt per required stage.
+    display/pending parent metadata; for untrusted media/codec parsers and
+    sandboxed view/capability lifecycles (paired with `doctor.sh` `#15a`/`#15b`
+    and `eval/suites/safety/`), verify (1) third-party decoder ancillary-chunk
+    and embedded-frame headers are bounded against input length and an explicit
+    allocation cap before pre-read allocation (since `catch_unwind` cannot catch
+    OOM aborts), (2) every create, update, fork, and revert path re-validates
+    under current `(ring, tainted)` state, threads `sandboxed` from the trust
+    ring, and gates new or widened JS paradigms and mutating doors/capabilities
+    on human approval, and (3) dual-language validators, capability/scope
+    denylists, and read-only snapshot freezers share exact JSON shapes (such as
+    `UiDocument` array `commands`/`nodes`) and fail closed on missing doors;
+    attach one post-final-edit verbatim `exit 0` receipt per required stage.
 -   **§5b `dev -> main` Promotion (Self-Hosted Only)**: Skip on unrelated repos
     and doc/test/offline-CLI diffs; never touch live `main` directly.
     1.  *Stage `dev`*: Run `stage_dev_cmd` under

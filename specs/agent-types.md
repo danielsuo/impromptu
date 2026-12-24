@@ -87,7 +87,7 @@ configuration lives in `core/src/config.rs`, `core/src/stack.rs`,
 | **`plugins/knowledge/`** | Versioned Store-backed items + hybrid BM25 / Damerau-Levenshtein / trigram search. `memory.rs`: KV-cache-safe hydration, `<knowledge-decisions-delta>`, fenced `<knowledge-base-data>`, `provenance:owner-approved:`. `tools.rs`: `visibility:board` vs `visibility:owner_only`. | `memory.rs:103,735,744` sniffs `lead*`/`host_lead` (16 KiB vs 8 KiB cap) and `reviewer*` by string prefix. `visibility:owner_only` is enforced only in `knowledge` tools, not on raw `store/read`. |
 | **`plugins/skills/` & `skills/`** | `isolation.rs`: `no_global_skills` / `IMP_SKILLS_ISOLATED` / `IMP_NO_USER_SKILLS`. `discovery.rs`: `scope_agents_md_to_role`, `~/.config/impromptu/{agents,instructions}.md`. Repo `skills/`: `explain`, `hacking-impromptu`, `research`, `review`, `specify`, `verify`, `wayfinder`. | Role-section slicing and `resolve_role_settings` assume `[roles.*]`; bundles should supply their own `skills/` directory and optional `no_global_skills = true` cleanly. |
 | **`plugins/flywheel/`** | Leaf-mergeable `[flywheel]` config, `LandingGate` (`store.commit.before`), `WorkspaceCleaner` (`store.commit.after`), `ChannelPopulator`, bundled `skills/flywheel/`. | Great precedent for a domain plugin bundling skills + policy, but no cycle-time metrics extractor yet. |
-| **`ui/`** | `api_agents.rs` (`/api/agents`), `api.rs` (`/api/roles/pools`), `surface_verify.rs` (Tier-2 zero-JS `ViewSpec` v1, closed 12-atom union, `surfaceTainted` clamping), `ui_construct.rs`, `standalone_assets.rs` (`*.view.json`), `oop_widgets`/`oop_layouts`, `/widget_frame`. | `api_agents.rs:598,775,907` rejects any role outside `AgentRole::ALL`. `api.rs:593` hardcodes `row.has_role("lead")` for sort rank; `ui/src/lib.rs:2050` sets `is_lead: true`. |
+| **`ui/`** | `api_agents.rs` (`/api/agents`), `api.rs` (`/api/roles/pools`), `surface_verify.rs` (Tier-2 zero-JS `ViewSpec` v1, closed 12-atom union, `surfaceTainted` clamping), `ui_construct.rs`, `standalone_assets.rs` (`*.view.json`), `oop_widgets`/`oop_layouts`, `<imp-frame>` (`/api/frame/{cap}`). | `api_agents.rs:598,775,907` rejects any role outside `AgentRole::ALL`. `api.rs:593` hardcodes `row.has_role("lead")` for sort rank; `ui/src/lib.rs:2050` sets `is_lead: true`. |
 
 <!-- mdformat on -->
 
@@ -381,8 +381,8 @@ commitments*, *workflow-improvement proposals (with preview/undo)*, and
 -   Prefer **Tier-1** layouts (`ui/windows/*.json`) and **Tier-2** zero-JS
     declarative `ViewSpec` documents (`ui/panes/*.view.json`, validated
     server-side by `ui/src/surface_verify.rs`, with `surfaceTainted` clamping
-    when displaying untrusted external data). Reserve **Tier-3** `/widget_frame`
-    iframes (strict CSP) for genuinely custom interactivity.
+    when displaying untrusted external data). Reserve **Tier-3** `<imp-frame>`
+    (`/api/frame/{cap}`, strict CSP) iframes for genuinely custom interactivity.
 -   Bundle UI surfaces mount in `impromptu-ui` only when the corresponding
     deployment is active and carry the bundle's `TrustRing` provenance (so a
     Ring 2/3 bundle cannot shadow core panes).

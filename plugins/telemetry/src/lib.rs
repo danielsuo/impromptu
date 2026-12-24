@@ -92,10 +92,11 @@ pub use usage_events_store::{
     agent_model_from_row, build_live_usage_event, delete_quota_profile, drop_legacy_quota_tables,
     ensure_usage_events_tables, ensure_usage_events_tables as ensure_telemetry_tables,
     get_quota_profile, ingest_quota, ingest_usage, migrate_legacy_usage_to_events,
-    prune_quota_snapshots, prune_usage_events, query_quota_profiles,
+    prune_quota_snapshots, prune_usage_events, query_live_turn_dedup_keys, query_quota_profiles,
     query_quota_profiles_with_burn,
     query_quota_snapshots, query_quota_snapshots_filtered, query_usage_events,
-    query_usage_events_filtered, read_str_step, telemetry_store, IngestQuotaStats,
+    query_usage_events_filtered, read_str_step, scan_usage_events_filtered, telemetry_store,
+    IngestQuotaStats,
     IngestUsageStats, LiveEventContext, QuotaProfileRecord, QuotaSnapshotRecord, UsageEventQuery,
     UsageEventRecord, MAX_USAGE_QUERY_LIMIT,
 };
@@ -1339,7 +1340,8 @@ async fn ingest_usage_via_rpc_or_local(
 ) -> Result<IngestUsageResult, RpcError> {
     // Validate first so invalid input always maps to `InvalidParams` regardless of backend path.
     for ev in events {
-        ev.clone().normalized().map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+        crate::events::normalize_usage_event(ev.clone())
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
     }
     if let Some(store_path) = local_sqlite_store_path(store_target) {
         let actor =

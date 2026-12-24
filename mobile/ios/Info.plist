@@ -35,6 +35,10 @@
   <string>$(CURRENT_PROJECT_VERSION)</string>
   <key>IMPKeychainService</key>
   <string>$(IMP_KEYCHAIN_SERVICE)</string>
+  <key>IMPUIBundleManifestURL</key>
+  <string>$(IMP_UI_BUNDLE_MANIFEST_URL)</string>
+  <key>IMPUIBundlePublicKeyHex</key>
+  <string>$(IMP_UI_BUNDLE_PUBLIC_KEY_HEX)</string>
   <key>ITSAppUsesNonExemptEncryption</key>
   <false/>
   <key>LSRequiresIPhoneOS</key>

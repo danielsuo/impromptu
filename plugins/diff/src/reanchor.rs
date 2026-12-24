@@ -163,6 +163,13 @@ pub fn reanchor_comment(
     let target_hash = target.rev.snapshot_hash.clone();
     let orig_rev = anchor.rev_id.clone();
     let same_snapshot = anchor.snapshot_hash == target_hash;
+    // External review providers that sync independently of snapshot resolution emit
+    // `snapshot_hash = "rev:<rev_id>"`; treat a matching non-interdiff revision as exact
+    // once the target file is verified present (when its `FileDiff` is not cached locally).
+    let same_rev_tag = target.interdiff.is_none()
+        && !target.rev.rev_id.is_empty()
+        && anchor.rev_id == target.rev.rev_id
+        && anchor.snapshot_hash.strip_prefix("rev:") == Some(target.rev.rev_id.as_str());
 
     match &anchor.target {
         AnchorTarget::Change => ResolvedAnchor {
@@ -262,6 +269,8 @@ pub fn reanchor_comment(
                 slice_id: anchor.slice_id.as_deref(),
                 original_rev_id: &orig_rev,
                 same_snapshot,
+                same_rev_tag: same_rev_tag
+                    && (*side == DiffSide::New || anchor.base_rev == target.rev.base_rev),
             },
             target,
             file_diffs,
@@ -282,6 +291,8 @@ pub fn reanchor_comment(
                     slice_id: anchor.slice_id.as_deref(),
                     original_rev_id: &orig_rev,
                     same_snapshot,
+                    same_rev_tag: same_rev_tag
+                        && (*side == DiffSide::New || anchor.base_rev == target.rev.base_rev),
                 },
                 target,
                 file_diffs,
@@ -321,6 +332,7 @@ struct LineRangeQuery<'a> {
     slice_id: Option<&'a str>,
     original_rev_id: &'a str,
     same_snapshot: bool,
+    same_rev_tag: bool,
 }
 
 fn reanchor_line_or_range(
@@ -354,6 +366,23 @@ fn reanchor_line_or_range(
         return outdated_at_path(target_hash, q.original_rev_id, &fm.path, renamed, "file_deleted");
     }
     let Some(fd) = file_diffs.get(&fm.path) else {
+        if q.same_rev_tag && !renamed {
+            return ResolvedAnchor {
+                status: ReanchorStatus::Exact,
+                target_snapshot_hash: target_hash,
+                original_rev_id: q.original_rev_id.to_string(),
+                path: Some(fm.path.clone()),
+                side: Some(q.side),
+                start_line: Some(q.start_line),
+                end_line: Some(q.end_line),
+                hunk_id: q.hunk_id.map(str::to_string),
+                slice_id: q.slice_id.map(str::to_string),
+                spans: Vec::new(),
+                surviving_hunk_ids: Vec::new(),
+                renamed: false,
+                reason: None,
+            };
+        }
         return outdated_at_path(
             target_hash,
             q.original_rev_id,
@@ -650,6 +679,7 @@ fn reanchor_multi_hunk(
                 slice_id: anchor.slice_id.as_deref(),
                 original_rev_id: &anchor.rev_id,
                 same_snapshot,
+                same_rev_tag: false,
             },
             target,
             file_diffs,

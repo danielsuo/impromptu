@@ -1987,7 +1987,7 @@ fn task_is_dispatch_eligible(
     status: &str,
 ) -> bool {
     if container_ids.contains(node.id.as_str())
-        || crate::goal_pm::node_declared_pm_owner(node).is_some()
+        || crate::task_shepherd::node_declared_pm_owner(node).is_some()
     {
         return false;
     }
@@ -4527,7 +4527,7 @@ impl TaskDispatcher {
             "circuit_open": trip_circuit,
             "global_circuit_open": ledger.circuit_open,
         });
-        let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+        let esc_target = crate::task_shepherd::resolve_escalation_target_for_node(
             &self.store,
             task_id,
             &self.cfg.escalation_target,
@@ -7320,7 +7320,7 @@ impl TaskDispatcher {
             slot.parked = true;
             slot.retired = true;
             report.role_escalated.push(tag);
-            let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+            let esc_target = crate::task_shepherd::resolve_escalation_target_for_node(
                 &self.store,
                 ctx.scope_id,
                 ctx.escalation_target,
@@ -8443,11 +8443,11 @@ impl TaskDispatcher {
                 .filter(|n| !n.deleted)
                 .and_then(|n| status_of(&n.tags, &n.body));
             let is_terminal = is_missing_or_deleted
-                || cur_status.as_deref().is_some_and(crate::goal_pm::is_goal_terminal_status);
-            let declared_owner = node.as_ref().and_then(crate::goal_pm::goal_declared_pm_owner);
+                || cur_status.as_deref().is_some_and(crate::task_shepherd::is_shepherd_terminal_status);
+            let declared_owner = node.as_ref().and_then(crate::task_shepherd::task_declared_pm_owner);
             let below_multi_child = !is_terminal
                 && !node.as_ref().is_some_and(|n| {
-                    crate::goal_pm::is_multi_child_parent_sync(&self.store, n).unwrap_or(false)
+                    crate::task_shepherd::is_multi_child_parent_sync(&self.store, n).unwrap_or(false)
                 });
             let Some(rec) = ledger.goal_scopes.get_mut(&goal_id) else {
                 continue;
@@ -8782,12 +8782,12 @@ impl TaskDispatcher {
             slot.next_retry_at_ms = None;
         }
         if ctx.is_terminal && !rec.receipt_emitted {
-            self.emit_goal_pm_receipt(&ctx, &slot.principal);
+            self.emit_task_pm_receipt(&ctx, &slot.principal);
             rec.receipt_emitted = true;
         }
     }
 
-    fn emit_goal_pm_receipt(&self, ctx: &GoalRetireCtx<'_>, principal: &str) {
+    fn emit_task_pm_receipt(&self, ctx: &GoalRetireCtx<'_>, principal: &str) {
         let pm_bare = strip_agent_prefix(principal);
         let pm_id = norm_actor_id(principal);
         let status = ctx.cur_status.unwrap_or("deleted");
@@ -8795,9 +8795,9 @@ impl TaskDispatcher {
             .goal_node
             .and_then(|n| opt_trimmed_str(n.body.get("title").and_then(Value::as_str)))
             .unwrap_or(ctx.goal_id);
-        let title = crate::goal_pm::compact_single_line(raw_title, 96);
-        let origin_thread_id = ctx.goal_node.and_then(crate::goal_pm::goal_origin_thread_id);
-        let steps = crate::goal_pm::parent_child_ids(&self.store, ctx.goal_id).unwrap_or_default();
+        let title = crate::task_shepherd::compact_single_line(raw_title, 96);
+        let origin_thread_id = ctx.goal_node.and_then(crate::task_shepherd::task_origin_thread_id);
+        let steps = crate::task_shepherd::parent_child_ids(&self.store, ctx.goal_id).unwrap_or_default();
         let step_count = steps.len();
         let done_steps = steps
             .iter()
@@ -8823,7 +8823,7 @@ impl TaskDispatcher {
         // `wake.preview` for `recipient`.
         let _ = self.store.emit_event(
             ctx.caller,
-            crate::goal_pm::EVENT_GOAL_PM_RECEIPT,
+            crate::task_shepherd::EVENT_TASK_PM_RECEIPT,
             &format!("node:{}", ctx.goal_id),
             Some(json!({
                 "goal_id": ctx.goal_id,
@@ -9006,11 +9006,11 @@ impl TaskDispatcher {
                 .as_ref()
                 .filter(|n| !n.deleted)
                 .and_then(|n| status_of(&n.tags, &n.body));
-            let is_terminal = node.as_ref().is_none_or(crate::goal_pm::is_goal_terminal_node);
-            let declared_owner = node.as_ref().and_then(crate::goal_pm::goal_declared_pm_owner);
+            let is_terminal = node.as_ref().is_none_or(crate::task_shepherd::is_shepherd_terminal_node);
+            let declared_owner = node.as_ref().and_then(crate::task_shepherd::task_declared_pm_owner);
             let below_multi_child = !is_terminal
                 && !node.as_ref().is_some_and(|n| {
-                    crate::goal_pm::is_multi_child_parent_sync(&self.store, n).unwrap_or(false)
+                    crate::task_shepherd::is_multi_child_parent_sync(&self.store, n).unwrap_or(false)
                 });
             let keys: Vec<String> = rec.role_slots.keys().cloned().collect();
             for key in keys {
@@ -9207,7 +9207,7 @@ impl TaskDispatcher {
         };
         eprintln!("[task_dispatch] {text}");
         report.role_escalated.push(format!("{}:{}", ctx.role, ctx.task_id));
-        let esc_target = crate::goal_pm::resolve_escalation_target_for_node(
+        let esc_target = crate::task_shepherd::resolve_escalation_target_for_node(
             &self.store,
             ctx.task_id,
             ctx.escalation_target,
@@ -9386,7 +9386,7 @@ impl TaskDispatcher {
             }
         } else if req.pool.binding == PoolBinding::GoalShepherd {
             if let Some(declared) =
-                req.scope_node.and_then(crate::goal_pm::goal_declared_pm_owner)
+                req.scope_node.and_then(crate::task_shepherd::task_declared_pm_owner)
             {
                 let declared_bare = strip_agent_prefix(&declared).to_string();
                 if principal != declared_bare {
@@ -9456,15 +9456,15 @@ impl TaskDispatcher {
         if req.pool.binding == PoolBinding::GoalShepherd {
             let existing_default_pm = req
                 .scope_node
-                .and_then(crate::goal_pm::goal_origin_thread_id)
+                .and_then(crate::task_shepherd::task_origin_thread_id)
                 .and_then(|tid| {
-                    crate::goal_pm::resolve_active_pm_for_node_sync(&self.store, &tid, true)
+                    crate::task_shepherd::resolve_active_pm_for_node_sync(&self.store, &tid, true)
                         .ok()
                         .flatten()
                 })
                 .map(|s| s.pm_id);
             prompt.push('\n');
-            prompt.push_str(&crate::goal_pm::format_pm_scope_gate_briefing(
+            prompt.push_str(&crate::task_shepherd::format_pm_scope_gate_briefing(
                 req.scope_id,
                 &principal,
                 existing_default_pm.as_deref(),
@@ -9503,9 +9503,9 @@ impl TaskDispatcher {
         if req.pool.binding == PoolBinding::GoalShepherd {
             if let Ok(ref mut spec) = spec_res {
                 if let Some(origin_tid) =
-                    req.scope_node.and_then(crate::goal_pm::goal_origin_thread_id)
+                    req.scope_node.and_then(crate::task_shepherd::task_origin_thread_id)
                 {
-                    spec.meta[crate::goal_pm::META_ORIGIN_THREAD_ID] = json!(origin_tid);
+                    spec.meta[crate::task_shepherd::META_ORIGIN_THREAD_ID] = json!(origin_tid);
                     spec.meta[crate::activity::META_ACTIVE_THREAD] = json!(origin_tid);
                 }
                 if self.actor_last_turn_error(&principal).is_some() {
@@ -10074,7 +10074,7 @@ impl TaskDispatcher {
                             ..Default::default()
                         })?;
                         for g in nodes {
-                            if !crate::goal_pm::is_goal_terminal_node(&g)
+                            if !crate::task_shepherd::is_shepherd_terminal_node(&g)
                                 && seen_ids.insert(g.id.clone())
                             {
                                 goals.push(g);
@@ -10090,10 +10090,10 @@ impl TaskDispatcher {
                         if has_tag(&goal.tags, TAG_MANUAL) || has_tag(&goal.tags, TAG_PARKED) {
                             continue;
                         }
-                        let Some(pm_id) = crate::goal_pm::goal_declared_pm_owner(goal) else {
+                        let Some(pm_id) = crate::task_shepherd::task_declared_pm_owner(goal) else {
                             continue;
                         };
-                        if !crate::goal_pm::is_multi_child_parent_sync(&self.store, goal)? {
+                        if !crate::task_shepherd::is_multi_child_parent_sync(&self.store, goal)? {
                             continue;
                         }
                         let pm_bare = strip_agent_prefix(&pm_id).to_string();
@@ -10109,7 +10109,7 @@ impl TaskDispatcher {
                         if let Some(existing) =
                             self.store.node_get(&pm_id)?.filter(|n| !n.deleted)
                         {
-                            if crate::goal_pm::is_non_pm_existing_actor(&existing) {
+                            if crate::task_shepherd::is_non_pm_existing_actor(&existing) {
                                 continue;
                             }
                             let actor = Actor::from_node(&existing, None);
@@ -10503,7 +10503,7 @@ impl TaskDispatcher {
         for (gid, rec) in &ledger.goal_scopes {
             let open = nodes_by_id
                 .get(gid.as_str())
-                .is_some_and(|n| !crate::goal_pm::is_goal_terminal_node(n));
+                .is_some_and(|n| !crate::task_shepherd::is_shepherd_terminal_node(n));
             if open {
                 for slot in rec.role_slots.values() {
                     if !slot.retired {

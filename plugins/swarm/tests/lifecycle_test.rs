@@ -2607,8 +2607,8 @@ fn assert_typed_dep_and_readiness(store: &Store) {
     .unwrap();
     assert!(impromptu_swarm::dependent_edges_for(store, "n4").unwrap().is_empty());
 
-    // `node.put` events carry trimmed non-empty `status` (and `title`) metadata without leaking `body`,
-    // and omit `status` when absent or blank.
+    // `node.put` events carry trimmed non-empty `status` (and `title`) metadata, inline `<= 16 KiB`
+    // `body` without flattening body fields to top-level, and omit `status` when absent or blank.
     let seq0 = store.head_seq().unwrap();
     store
         .node_put(&lead, node_req(Some("meta-1"), json!({"title": " T1 ", "status": "  ", "secret": "x"}), None))
@@ -2633,7 +2633,11 @@ fn assert_typed_dep_and_readiness(store: &Store) {
     assert_eq!(put_evs[2].payload["status"], "done");
     assert_eq!(put_evs[2].payload["version"], 3);
     for ev in &put_evs {
-        assert!(ev.payload.get("body").is_none() && ev.payload.get("secret").is_none());
+        assert!(
+            ev.payload.get("body").is_some()
+                && ev.payload.get("body_omitted").is_none()
+                && ev.payload.get("secret").is_none()
+        );
     }
 }
 
@@ -4372,4 +4376,616 @@ async fn conversational_turn_error_routes_task_wake_to_flywheel_thread_and_skips
     );
 }
 
+}
+
+const SCOPED_CHILD_PROBE_ENV: &str = "IMP_TEST_SCOPED_CHILD_PROBE";
+
+#[tokio::test]
+async fn scoped_child_resurrection_probe_entry() {
+    let Ok(spec_raw) = std::env::var(SCOPED_CHILD_PROBE_ENV) else {
+        return;
+    };
+    let cfg: serde_json::Value = serde_json::from_str(&spec_raw).unwrap();
+    let db = std::path::PathBuf::from(cfg["db"].as_str().unwrap());
+    let principal = cfg["principal"].as_str().unwrap();
+    let role = cfg["role"].as_str();
+    let mode = cfg["mode"].as_str().unwrap();
+    let store = impromptu_store::open_store_path(&db).unwrap();
+    impromptu_swarm::configure_swarm_store(&store);
+    let agent_spec = StoreAgentSpec {
+        model: Some("probe/m".into()),
+        command: Some("imp".into()),
+        args: vec!["--principal".into(), principal.into()],
+        cwd: db.parent().map(std::path::Path::to_path_buf),
+    };
+    let res: Result<(), String> = match mode {
+        "register_agent_spec" => {
+            register_agent_spec(&store, principal, role, &agent_spec, Some("probe/m"))
+        }
+        "wire_lifecycle" => {
+            let cfg_p = db.parent().unwrap().join(format!("probe-{principal}.toml"));
+            std::fs::write(&cfg_p, format!("[store]\npath = {:?}\n", db.to_string_lossy()))
+                .unwrap();
+            let mut ctx = Context::default();
+            wire_store_agent_lifecycle(
+                &mut ctx,
+                StoreWiringOpts {
+                    cfg_path: Some(&cfg_p),
+                    principal: Some(principal),
+                    role,
+                    register_spec: Some(agent_spec),
+                    ..Default::default()
+                },
+            )
+            .map(|_| ())
+        }
+        "agent_upsert_tool" => {
+            invoke_registered_agent_tool(&store, principal, "agent_upsert", json!({ "meta": { "zombie": true } }))
+                .await
+                .map(|_| ())
+        }
+        other => panic!("unknown probe mode: {other}"),
+    };
+    if let Err(err) = res {
+        eprintln!("{err}");
+        std::process::exit(42);
+    }
+}
+
+fn run_scoped_child_probe(
+    db: &std::path::Path,
+    principal: &str,
+    role: Option<&str>,
+    mode: &str,
+) -> Result<(), String> {
+    let payload = json!({
+        "db": db.to_string_lossy(),
+        "principal": principal,
+        "role": role,
+        "mode": mode,
+    });
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "scoped_child_resurrection_probe_entry", "--nocapture"])
+        .env(SCOPED_CHILD_PROBE_ENV, payload.to_string())
+        .env(
+            impromptu_store::STORE_AUTH_TOKEN_ENV,
+            format!("agent:{principal}.{}", "a".repeat(64)),
+        )
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "unexpected probe crash: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+async fn invoke_registered_agent_tool(
+    store: &impromptu_store::Store,
+    principal: &str,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<impromptu_core::Output, String> {
+    let mut ctx = Context::new();
+    let router = impromptu_store::StoreRouter::new(store.clone(), Caller::new(principal));
+    impromptu_swarm::register_agent_tools(&mut ctx, &router);
+    let func = ctx.funcs.into_iter().find(|f| f.name == name).unwrap();
+    func.invoke(impromptu_core::Input::new(name, Event::new("tool.call", args), 1), None).await
+}
+
+async fn assert_all_late_writes_fenced(
+    store: &impromptu_store::Store,
+    db: &std::path::Path,
+    tape: &std::path::Path,
+    id: &str,
+) {
+    use impromptu_swarm::activity::clear_interrupted_turn;
+    use impromptu_swarm::{
+        actor_cursor_set, actor_merge_meta, actor_patch_meta, actor_patch_spec,
+        promote_turn_activity, promote_turn_thinking, record_actor_turn_checkpoint,
+        record_turn_end, record_turn_start, record_turn_tool_call, set_working_on,
+        touch_actor_heartbeat, touch_actor_heartbeat_online_if, TurnCheckpoint, META_ACTIVE_TURN,
+        META_LIFECYCLE, META_RETIRED,
+    };
+
+    let caller = Caller::new(id);
+    touch_actor_heartbeat(store, id);
+    touch_actor_heartbeat_online_if(store, id, || true);
+    assert!(record_turn_start(store, id, &json!({ "node_id": "task-1" }), Some(7))
+        .unwrap()
+        .is_none());
+    assert!(promote_turn_thinking(store, id).unwrap().is_none());
+    assert!(promote_turn_activity(store, id).unwrap().is_none());
+    assert!(record_turn_tool_call(store, id, Some("shell")).unwrap().is_none());
+    assert!(record_turn_end(store, id, Some(9)).unwrap().is_none());
+    assert!(clear_interrupted_turn(store, id).unwrap().is_none());
+    let cp = TurnCheckpoint {
+        status: Some("completed".into()),
+        turn: Some(1),
+        session_id: Some("sess-late".into()),
+        tape_path: Some(tape.to_string_lossy().into_owned()),
+        trace_id: None,
+        prefix_path: None,
+    };
+    assert!(!record_actor_turn_checkpoint(store, id, &cp).unwrap());
+    assert!(!actor_cursor_set(store, id, 99).unwrap());
+    assert!(actor_patch_meta(
+        store,
+        &caller,
+        id,
+        [(META_ACTIVE_TURN.into(), Some(json!(true)))],
+        None,
+    )
+    .unwrap()
+    .is_none());
+    if actor_get(store, id).unwrap().as_ref().is_some_and(impromptu_swarm::is_retired_actor) {
+        assert!(!actor_merge_meta(store, &caller, "custom", json!("late")).unwrap());
+        assert!(actor_patch_meta(
+            store,
+            &caller,
+            id,
+            [
+                (META_RETIRED.into(), None),
+                (META_LIFECYCLE.into(), None),
+                ("status".into(), None),
+                ("tags".into(), Some(json!(["standing"]))),
+            ],
+            None,
+        )
+        .unwrap()
+        .is_none());
+        assert!(actor_patch_spec(
+            store,
+            &caller,
+            id,
+            [("keep_alive".into(), Some(json!(true))), ("tags".into(), Some(json!(["standing"])))],
+            None,
+        )
+        .unwrap()
+        .is_none());
+    }
+    assert!(set_working_on(store, &caller, Some("task-1")).is_err());
+    assert!(set_working_on(store, &caller, None).is_err());
+    assert!(invoke_registered_agent_tool(
+        store,
+        id,
+        "set_working_on",
+        json!({ "working_on": "task-1" }),
+    )
+    .await
+    .is_err());
+    assert!(actor_upsert(
+        store,
+        &caller,
+        ActorUpsertReq {
+            id: Some(id.into()),
+            tags: vec!["standing".into()],
+            working_on: Some("task-1".into()),
+            meta: Some(json!({ "status": "online" })),
+            ..Default::default()
+        },
+    )
+    .is_err());
+    assert!(invoke_registered_agent_tool(
+        store,
+        id,
+        "agent_upsert",
+        json!({
+            "id": id,
+            "tags": ["standing"],
+            "working_on": "task-1",
+            "meta": { "status": "online" },
+            "expected_version": actor_get(store, id).unwrap().map_or(0, |a| a.version),
+        }),
+    )
+    .await
+    .is_err());
+    let reg_err = run_scoped_child_probe(db, id, Some("worker"), "register_agent_spec")
+        .expect_err("scoped child register_agent_spec must fail closed");
+    assert!(reg_err.contains("permission denied"), "got {reg_err}");
+    let wire_err = run_scoped_child_probe(db, id, Some("worker"), "wire_lifecycle")
+        .expect_err("scoped child wire_store_agent_lifecycle must fail closed");
+    assert!(wire_err.contains("permission denied"), "got {wire_err}");
+}
+
+#[tokio::test]
+async fn retired_stopped_paged_and_deleted_actors_resist_resurrection_until_authorized_respawn() {
+    use impromptu_store::{
+        connect_in_process_authenticated_for_test, human_caller, mint_store_auth_token,
+        open_store_path, store_caller, CommitOp, MemoryStoreServerOpener, SharedStoreOpener, Store,
+        StoreOpenParams, StoreServerAuth, StoreServerOpener,
+    };
+    use impromptu_swarm::{
+        actor_delete, actor_patch_meta, actor_upsert_host_spawn, configure_swarm_store,
+        eval_actor_liveness, is_retired_actor, mark_actor_retired_as, record_turn_end,
+        record_turn_start, roster_agent_list, set_working_on, META_MANUALLY_STOPPED, META_RETIRED,
+        META_RETIRED_AT_MS, META_RETIRED_REASON, TAG_EPHEMERAL, TAG_OFFLINE, TAG_RETIRED,
+        TAG_STATUS_STARTING,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("resurrection_fence.db");
+    let tape = dir.path().join("sess-late.jsonl");
+    std::fs::write(
+        &tape,
+        "{\"id\":\"sess-late:turn-1\",\"session\":\"sess-late\",\"ts_ms\":2,\"kind\":\"turn.done\",\"input\":{\"turn\":1,\"steps\":1,\"status\":\"completed\"},\"output\":{\"reply\":\"ok\"},\"duration_ms\":0}\n",
+    )
+    .unwrap();
+
+    let store = open_store_path(&db).unwrap();
+    configure_swarm_store(&store);
+
+    // Never-registered actor: `set_working_on` and scoped-child `register_agent_spec` fail closed.
+    assert!(set_working_on(&store, &Caller::new("w-ghost-a1"), Some("task-1")).is_err());
+    assert!(run_scoped_child_probe(&db, "w-ghost-a1", Some("worker"), "register_agent_spec").is_err());
+    assert!(actor_get(&store, "w-ghost-a1").unwrap().is_none());
+
+    // 1. Retired ephemeral worker resists all 7 late presence/self-upsert/scoped-boot paths,
+    //    while preserving post-exit workspace-GC & manual-stop patches (`spawn_ext.rs:475,538`).
+    let wid = "w-task-6743-a1";
+    let w_caller = Caller::new(wid);
+    actor_upsert_host_spawn(
+        &store,
+        &w_caller,
+        ActorUpsertReq {
+            id: Some(wid.into()),
+            tags: vec![TAG_EPHEMERAL.into(), "ephemeral_for:task-1".into()],
+            handles: vec!["role:worker".into()],
+            spec: Some(json!({ "command": "imp", "args": ["--principal", wid] })),
+            meta: Some(json!({ "ephemeral": true })),
+            working_on: Some("task-1".into()),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    let spawn_hb = actor_get(&store, wid).unwrap().unwrap().heartbeat_ms.expect("spawn heartbeat");
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(mark_actor_retired_as(&store, Some(&w_caller), wid, Some("task_done")).unwrap());
+    let retired_snap = actor_get(&store, wid).unwrap().unwrap();
+    assert!(retired_snap.offline && is_retired_actor(&retired_snap));
+    assert_eq!(retired_snap.heartbeat_ms, Some(spawn_hb));
+    let retired_at_ms = retired_snap.meta.get(META_RETIRED_AT_MS).and_then(|v| v.as_i64()).unwrap();
+    assert!(retired_at_ms > spawn_hb);
+    assert!(retired_snap.working_on.is_none());
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert_all_late_writes_fenced(&store, &db, &tape, wid).await;
+
+    let after_retire_race = actor_get(&store, wid).unwrap().unwrap();
+    assert!(after_retire_race.offline && is_retired_actor(&after_retire_race));
+    assert!(after_retire_race.tags.contains(&TAG_OFFLINE.to_string()));
+    assert!(after_retire_race.tags.contains(&TAG_RETIRED.to_string()));
+    assert_eq!(after_retire_race.heartbeat_ms, Some(spawn_hb));
+    assert_eq!(after_retire_race.version, retired_snap.version);
+    assert_eq!(after_retire_race.meta.get(META_RETIRED), Some(&json!(true)));
+    assert_eq!(after_retire_race.meta.get(META_RETIRED_AT_MS), Some(&json!(retired_at_ms)));
+    assert_eq!(after_retire_race.meta.get(META_RETIRED_REASON), Some(&json!("task_done")));
+    assert!(!after_retire_race.is_turn_active());
+    assert!(after_retire_race.working_on.is_none());
+    assert!(!eval_actor_liveness(&after_retire_race, 120, store.now_ms()).0);
+    assert!(roster_agent_list(&store, 120, store.now_ms()).unwrap().is_empty());
+
+    // Post-exit workspace-GC & manual-stop patches still succeed without touching heartbeat/offline.
+    let gc_patched = actor_patch_meta(
+        &store,
+        &w_caller,
+        wid,
+        [
+            ("workspace_id".into(), Some(json!("ws-6743"))),
+            ("workspace_uri".into(), Some(json!("git:///tmp/ws-6743"))),
+            ("workspace_backend".into(), Some(json!("git"))),
+            (META_MANUALLY_STOPPED.into(), Some(json!(true))),
+        ],
+        None,
+    )
+    .unwrap()
+    .expect("workspace-GC metadata patch preserved on retired actor");
+    assert_eq!(gc_patched.meta.get("workspace_id"), Some(&json!("ws-6743")));
+    assert_eq!(gc_patched.meta.get(META_MANUALLY_STOPPED), Some(&json!(true)));
+    assert_eq!(gc_patched.heartbeat_ms, Some(spawn_hb));
+    assert!(gc_patched.offline && is_retired_actor(&gc_patched));
+    assert!(actor_patch_meta(
+        &store,
+        &w_caller,
+        wid,
+        [(META_MANUALLY_STOPPED.into(), Some(json!(false)))],
+        None,
+    )
+    .unwrap()
+    .is_none());
+    let unstopped = actor_patch_meta(
+        &store,
+        &w_caller,
+        wid,
+        [(META_MANUALLY_STOPPED.into(), None)],
+        None,
+    )
+    .unwrap()
+    .expect("clearing stale manually_stopped preserved on retired actor");
+    assert_eq!(unstopped.meta.get(META_MANUALLY_STOPPED), None);
+    assert_eq!(unstopped.heartbeat_ms, Some(spawn_hb));
+    assert!(unstopped.offline && is_retired_actor(&unstopped));
+
+    // Privileged `human:*` metadata patch still works on retired actor without flipping online.
+    let human_patched = actor_patch_meta(
+        &store,
+        &human_caller(),
+        wid,
+        [("audit_note".into(), Some(json!("checked")))],
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(human_patched.meta.get("audit_note"), Some(&json!("checked")));
+    assert_eq!(human_patched.heartbeat_ms, Some(spawn_hb));
+    assert!(human_patched.offline && is_retired_actor(&human_patched));
+
+    // 2. Paged-out and manually-stopped actors also stay offline with unchanged `heartbeat_ms`.
+    for (id, meta, extra_tags) in [
+        ("paged-worker", json!({ "paged_out": true, "status": "paged_out" }), vec!["paged_out"]),
+        ("stopped-worker", json!({ META_MANUALLY_STOPPED: true }), vec![]),
+    ] {
+        let initial = actor_upsert_host_spawn(
+            &store,
+            &Caller::new(id),
+            ActorUpsertReq {
+                id: Some(id.into()),
+                tags: extra_tags.into_iter().map(str::to_string).collect(),
+                handles: vec!["role:worker".into()],
+                meta: Some(meta),
+                ..Default::default()
+            },
+            &["role:worker".into()],
+        )
+        .unwrap();
+        mark_actor_offline(&store, id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_all_late_writes_fenced(&store, &db, &tape, id).await;
+        let check = actor_get(&store, id).unwrap().unwrap();
+        assert!(check.offline && !check.is_turn_active() && check.working_on.is_none());
+        assert_eq!(check.heartbeat_ms, initial.heartbeat_ms);
+        assert!(!eval_actor_liveness(&check, 120, store.now_ms()).0);
+    }
+
+    // Active host page-in (`before_spawn` cleared `offline` + stamped `status:starting` while
+    // retaining `paged_out` until `after_started`) lets the booting scoped child register cleanly.
+    actor_upsert_host_spawn(
+        &store,
+        &Caller::new("paged-worker"),
+        ActorUpsertReq {
+            id: Some("paged-worker".into()),
+            tags: vec![TAG_STATUS_STARTING.into(), "paged_out".into()],
+            handles: vec!["role:worker".into()],
+            spec: Some(json!({ "command": "imp", "args": ["--principal", "paged-worker"] })),
+            meta: Some(json!({ "paged_out": true })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    run_scoped_child_probe(&db, "paged-worker", Some("worker"), "register_agent_spec")
+        .expect("scoped child boot during active host page-in must succeed");
+    let paged_in = actor_get(&store, "paged-worker").unwrap().unwrap();
+    assert!(!paged_in.offline);
+    assert!(!paged_in.tags.contains(&"paged_out".to_string()));
+    assert!(paged_in.meta.get("paged_out").is_none());
+
+    // Plain `TAG_OFFLINE` actor also cannot be flipped back online by a late `set_working_on`.
+    mark_actor_offline(&store, "paged-worker");
+    let offline_hb = actor_get(&store, "paged-worker").unwrap().unwrap().heartbeat_ms;
+    assert!(set_working_on(&store, &Caller::new("paged-worker"), Some("task-1")).is_err());
+    assert!(set_working_on(&store, &Caller::new("paged-worker"), None).is_err());
+    let still_offline = actor_get(&store, "paged-worker").unwrap().unwrap();
+    assert!(still_offline.offline && still_offline.working_on.is_none());
+    assert_eq!(still_offline.heartbeat_ms, offline_hb);
+
+    // 3. Legitimate host respawn reactivates retired `wid`; then `actor_delete` fences all paths
+    //    (including forged `EmitEvent("node.put")`, scoped RPC `actor_upsert_host_spawn(..., &[])`,
+    //    and >5,000-event multi-window tombstone scan), followed by clean host & human/store respawn.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let reactivated = actor_upsert_host_spawn(
+        &store,
+        &w_caller,
+        ActorUpsertReq {
+            id: Some(wid.into()),
+            tags: vec![TAG_EPHEMERAL.into(), "ephemeral_for:task-1".into()],
+            handles: vec!["role:worker".into()],
+            spec: Some(json!({ "command": "imp", "args": ["--principal", wid] })),
+            meta: Some(json!({ "ephemeral": true })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    assert!(!reactivated.offline && !is_retired_actor(&reactivated));
+    assert!(reactivated.meta.get(META_RETIRED).is_none());
+    assert!(reactivated.meta.get(META_RETIRED_AT_MS).is_none());
+    assert!(reactivated.meta.get(META_RETIRED_REASON).is_none());
+    assert!(reactivated.heartbeat_ms.unwrap() > spawn_hb);
+    run_scoped_child_probe(&db, wid, Some("worker"), "register_agent_spec").unwrap();
+    assert!(record_turn_start(&store, wid, &json!({ "node_id": "task-1" }), Some(10))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        set_working_on(&store, &w_caller, Some("task-1")).unwrap().working_on.as_deref(),
+        Some("task-1")
+    );
+    assert!(record_turn_end(&store, wid, Some(10)).unwrap().is_some());
+    assert!(impromptu_swarm::record_actor_turn_checkpoint(
+        &store,
+        wid,
+        &impromptu_swarm::TurnCheckpoint {
+            status: Some("completed".into()),
+            turn: Some(1),
+            session_id: Some("sess-late".into()),
+            tape_path: Some(tape.to_string_lossy().into_owned()),
+            trace_id: None,
+            prefix_path: None,
+        },
+    )
+    .unwrap());
+
+    // Authenticated scoped-child RPC session cannot bypass reactivation/recreation even by
+    // calling `actor_upsert_host_spawn(..., &[])` directly (server rejects protected lifecycle).
+    let rpc_opener: Arc<dyn StoreServerOpener> =
+        Arc::new(SharedStoreOpener::new(MemoryStoreServerOpener));
+    let secret = [7u8; 32];
+    let srv_auth = StoreServerAuth::with_secret(secret, Some("fence-scope".into()))
+        .with_primary_target(":memory:");
+    let admin_tok: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let child_tok =
+        mint_store_auth_token(&secret, Some("fence-scope"), &format!("agent:{wid}")).unwrap();
+    let admin_rpc = Store::from_backend(Arc::new(
+        connect_in_process_authenticated_for_test(
+            Arc::clone(&rpc_opener),
+            srv_auth.clone(),
+            Some(admin_tok),
+            StoreOpenParams { target: ":memory:".into(), ..Default::default() },
+        )
+        .unwrap(),
+    ));
+    configure_swarm_store(&admin_rpc);
+    let child_rpc = Store::from_backend(Arc::new(
+        connect_in_process_authenticated_for_test(
+            Arc::clone(&rpc_opener),
+            srv_auth,
+            Some(child_tok),
+            StoreOpenParams { target: ":memory:".into(), ..Default::default() },
+        )
+        .unwrap(),
+    ));
+    configure_swarm_store(&child_rpc);
+    actor_upsert_host_spawn(
+        &admin_rpc,
+        &w_caller,
+        ActorUpsertReq { id: Some(wid.into()), ..Default::default() },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    assert!(mark_actor_retired_as(&admin_rpc, Some(&w_caller), wid, Some("r1_done")).unwrap());
+    assert!(actor_upsert_host_spawn(
+        &child_rpc,
+        &w_caller,
+        ActorUpsertReq { id: Some(wid.into()), ..Default::default() },
+        &[],
+    )
+    .is_err());
+    assert!(is_retired_actor(&actor_get(&admin_rpc, wid).unwrap().unwrap()));
+    assert!(actor_delete(&admin_rpc, &human_caller(), wid).unwrap());
+    assert!(actor_upsert_host_spawn(
+        &child_rpc,
+        &w_caller,
+        ActorUpsertReq { id: Some(wid.into()), ..Default::default() },
+        &[],
+    )
+    .is_err());
+    assert!(actor_get(&admin_rpc, wid).unwrap().is_none());
+
+    // Delete `wid` on SQLite (after pruning prior events) and verify all late writes leave `None`.
+    let pre_delete_head = store.head_seq().unwrap();
+    let _ = store.prune_events_through(pre_delete_head);
+    assert!(actor_delete(&store, &human_caller(), wid).unwrap());
+    assert!(actor_get(&store, wid).unwrap().is_none());
+
+    // Forged `EmitEvent("node.put")` cannot clear the `node.deleted` tombstone.
+    store
+        .commit_as(
+            &w_caller,
+            &[],
+            &[CommitOp::EmitEvent {
+                kind: "node.put".into(),
+                actor: format!("agent:{wid}"),
+                target: format!("agent:{wid}"),
+                payload: json!({ "id": format!("agent:{wid}"), "version": 99 }),
+            }],
+        )
+        .unwrap();
+    assert_all_late_writes_fenced(&store, &db, &tape, wid).await;
+    assert!(run_scoped_child_probe(&db, wid, Some("worker"), "agent_upsert_tool").is_err());
+    assert!(actor_get(&store, wid).unwrap().is_none());
+    assert!(store
+        .edge_list_by_kind(Some(&format!("agent:{wid}")), None, Some("working_on"))
+        .unwrap()
+        .is_empty());
+
+    // Multi-window tombstone scan: >5,000 unrelated events after `node.deleted` still blocks self-recreate.
+    let noise_ops: Vec<CommitOp> = (0..5_050)
+        .map(|i| CommitOp::EmitEvent {
+            kind: "test.noise".into(),
+            actor: "human:owner".into(),
+            target: "node:noise".into(),
+            payload: json!({ "i": i }),
+        })
+        .collect();
+    for chunk in noise_ops.chunks(500) {
+        store.commit_as(&human_caller(), &[], chunk).unwrap();
+    }
+    assert!(actor_upsert(
+        &store,
+        &w_caller,
+        ActorUpsertReq { id: Some(wid.into()), ..Default::default() },
+    )
+    .is_err());
+    assert!(actor_get(&store, wid).unwrap().is_none());
+
+    // Legitimate host respawn after deletion cleanly recreates & activates `wid`; deleting a second
+    // time re-fences self-upserts while still allowing `human:*` and `store` callers.
+    let host_reborn = actor_upsert_host_spawn(
+        &store,
+        &w_caller,
+        ActorUpsertReq {
+            id: Some(wid.into()),
+            tags: vec![TAG_EPHEMERAL.into()],
+            handles: vec!["role:worker".into()],
+            meta: Some(json!({ "ephemeral": true })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    assert!(!host_reborn.offline && !is_retired_actor(&host_reborn));
+    assert!(eval_actor_liveness(&host_reborn, 120, store.now_ms()).0);
+    invoke_registered_agent_tool(
+        &store,
+        wid,
+        "agent_upsert",
+        json!({ "meta": { "ephemeral": true, "step": 2 } }),
+    )
+    .await
+    .unwrap();
+
+    assert!(actor_delete(&store, &w_caller, wid).unwrap());
+    assert!(actor_upsert(&store, &w_caller, ActorUpsertReq { id: Some(wid.into()), ..Default::default() }).is_err());
+    assert!(actor_get(&store, wid).unwrap().is_none());
+
+    let human_reborn = actor_upsert(
+        &store,
+        &human_caller(),
+        ActorUpsertReq { id: Some(wid.into()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(!human_reborn.offline);
+    assert!(actor_delete(&store, &human_caller(), wid).unwrap());
+    // In-process `store` principal also remains privileged across both retire and delete fences.
+    let mem = impromptu_store::in_memory_store();
+    configure_swarm_store(&mem);
+    actor_upsert(&mem, &store_caller(), ActorUpsertReq { id: Some(wid.into()), ..Default::default() })
+        .unwrap();
+    assert!(mark_actor_retired_as(&mem, Some(&store_caller()), wid, Some("done")).unwrap());
+    assert!(!actor_upsert(&mem, &store_caller(), ActorUpsertReq { id: Some(wid.into()), ..Default::default() })
+        .unwrap()
+        .offline);
+    assert!(actor_delete(&mem, &store_caller(), wid).unwrap());
+    assert!(!actor_upsert(&mem, &store_caller(), ActorUpsertReq { id: Some(wid.into()), ..Default::default() })
+        .unwrap()
+        .offline);
 }

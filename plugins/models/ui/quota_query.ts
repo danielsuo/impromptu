@@ -1,9 +1,10 @@
-// Pure filtering, conditional telemetry <imp-plot> series & models.omnibox.models provider (specs/workbench.md §§2.3, 4.2).
+// Pure filtering, route parsing, conditional telemetry <imp-plot> series & models.omnibox.models provider (specs/workbench.md).
 
 import type { OmniboxItem, OmniboxProvider, OmniboxProviderContext } from '@imp/components/omnibox';
 import type { AxisSpec, PlotMark } from '@imp/components/plot';
 import { formatNumber } from '@imp/core/format';
 import {
+  DEFAULT_QUOTA_WINDOW,
   HEALTH_RANK,
   MODELS_OMNIBOX_PROVIDER_ID,
   RESET_PASSED_LABEL,
@@ -17,12 +18,16 @@ import {
   type QuotaHealth,
   type QuotaScopeFilter,
   type QuotaSnapshot,
+  type QuotaWindowId,
   type SlotMetricKey,
   type SlotSeries5mPoint,
   type SlotSeriesHourPoint,
   computeEffectiveCeiling,
   formatPct1,
   formatShortDuration,
+  isSafeRecordKey,
+  normalizeScopeFilter,
+  normalizeWindowId,
   providerBucketIdKey,
   round2,
   summarizeGuardrailEnforcement,
@@ -928,4 +933,88 @@ export function createModelsOmniboxProvider(
       return buildItems(ctx);
     },
   };
+}
+
+export interface QuotaRouteState {
+  readonly scope?: QuotaScopeFilter;
+  readonly window?: QuotaWindowId;
+  readonly query?: string;
+  readonly pool?: string | null;
+  readonly model?: string | null;
+}
+
+export function parseQuotaParams(params: Readonly<Record<string, unknown>>): QuotaRouteState {
+  const str = (k: string): string | null => {
+    const v = params[k];
+    return typeof v === 'string' && v.length > 0 ? v : null;
+  };
+  const rawScope = str('scope');
+  const rawTab = str('tab');
+  const rawView = str('view');
+  const scope: QuotaScopeFilter | undefined =
+    rawScope !== null
+      ? normalizeScopeFilter(rawScope)
+      : rawTab !== null
+        ? normalizeScopeFilter(rawTab)
+        : rawView === 'guardrails'
+          ? 'shared-slot'
+          : undefined;
+  const rawWin = str('window');
+  const rawStatus = str('status');
+  const baseQ = str('q') ?? '';
+  const query =
+    rawStatus && rawStatus !== 'all' && !/\bstatus:/i.test(baseQ)
+      ? `${baseQ ? `${baseQ} ` : ''}status:${rawStatus}`
+      : baseQ;
+  const pool = str('focus') ?? str('pool');
+  const model = str('model');
+  return {
+    ...(scope !== undefined ? { scope } : {}),
+    ...(rawWin !== null ? { window: normalizeWindowId(rawWin) } : {}),
+    ...(query ? { query } : {}),
+    ...(pool ? { pool } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
+function searchParamsToRecord(sp: URLSearchParams): Readonly<Record<string, string>> {
+  const obj = Object.create(null) as Record<string, string>;
+  for (const [k, v] of sp.entries()) {
+    if (isSafeRecordKey(k)) obj[k] = v;
+  }
+  return obj;
+}
+
+export function parseQuotaRoute(urlOrHash: string): QuotaRouteState | null {
+  const raw = urlOrHash.trim();
+  if (!raw) return null;
+  if (raw.startsWith('?') || raw.includes('?view=') || raw.includes('&view=')) {
+    const qIdx = raw.indexOf('?');
+    const sp = new URLSearchParams(qIdx >= 0 ? raw.slice(qIdx + 1) : raw);
+    const v = sp.get('view');
+    if (v !== 'quota' && v !== 'guardrails') return null;
+    return parseQuotaParams(searchParamsToRecord(sp));
+  }
+  const clean = raw.startsWith('#') ? raw.slice(1) : raw;
+  const qIdx = clean.indexOf('?');
+  const path = (qIdx >= 0 ? clean.slice(0, qIdx) : clean).replace(/\/+$/, '');
+  if (path !== '/quota' && path !== '/guardrails') return null;
+  const sp = new URLSearchParams(qIdx >= 0 ? clean.slice(qIdx + 1) : '');
+  const rec = searchParamsToRecord(sp);
+  if (path === '/guardrails' && rec['scope'] === undefined && rec['tab'] === undefined) {
+    return parseQuotaParams({ ...rec, tab: 'slots' });
+  }
+  return parseQuotaParams(rec);
+}
+
+export function formatQuotaRoute(route: QuotaRouteState): string {
+  const params = new URLSearchParams();
+  params.set('view', 'quota');
+  if (route.scope === 'models') params.set('tab', 'models');
+  else if (route.scope === 'shared-slot') params.set('tab', 'slots');
+  if (route.window && route.window !== DEFAULT_QUOTA_WINDOW) params.set('window', route.window);
+  if (route.query?.trim()) params.set('q', route.query.trim());
+  if (route.pool) params.set('focus', route.pool);
+  if (route.model) params.set('model', route.model);
+  return `?${params.toString()}`;
 }

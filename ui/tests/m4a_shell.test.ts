@@ -196,7 +196,9 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       // Verify compiled dist/*.js emits valid relative ES2022 .js specifiers (no bare or .ts imports).
       for (const name of [...M4A, 'scroll_helpers'] as const) {
         const js = readFileSync(join(COMP_DIR, 'dist', `${name}.js`), 'utf8');
-        const allowed = name === 'scroll' ? /^(?:\.\.\/core\/[a-z_]+|\.\/scroll_helpers)\.js$/ : /^\.\.\/core\/[a-z_]+\.js$/;
+        const allowed = name === 'scroll' || name === 'pane' || name === 'split'
+          ? /^(?:\.\.\/core\/[a-z_]+|\.\/scroll_helpers)\.js$/
+          : /^\.\.\/core\/[a-z_]+\.js$/;
         for (const m of js.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)) {
           assert.match(m[1]!, allowed, `${name}.js unexpected import specifier ${m[1]}`);
         }
@@ -273,6 +275,13 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
     assert.match(scrollCss, /:scope\[bounce='false'\]\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
     assert.match(scrollCss, /:root:not\(\[data-motion='full'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
     assert.match(scrollCss, /:root:is\(\[data-motion='reduce'\],\s*\[data-motion='reduced'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
+
+    // Guard against Blink full-subtree :has() invalidation on <imp-shell> (use synced attrs;
+    // bottombar-local :has() is scoped strictly away from the main content subtree).
+    const shellCss = stripComments(readFileSync(join(COMP_DIR, 'shell.css'), 'utf8'));
+    assert.doesNotMatch(shellCss, /:scope[^\s{,>+~]*:has\(/, 'shell.css must not use :has() on the root :scope');
+    assert.match(shellCss, /:scope:not\(\[data-has-rail-start\]\)/);
+    assert.match(shellCss, /:scope:not\(\[data-has-rail-end\]\)/);
   });
 
   it('task-58: KeyboardScrollAnchor, readVisualViewportInsets & attachKeyboardScrollAnchor preserve scroll place across mobile keyboard transitions', async () => {
@@ -610,6 +619,273 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       hook.deregister();
       if (prevRo === undefined) delete g['ResizeObserver'];
       else g['ResizeObserver'] = prevRo;
+    }
+  });
+
+  it('scopes ImpShell --_shell-main-reserve-bottom for docked vs overlaying bottombar (incl. fractional DPR & VK)', async () => {
+    const { registerHooks } = await import('node:module');
+    const { pathToFileURL } = await import('node:url');
+    const hook = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.startsWith('../core/') && context.parentURL?.includes('/ui/components/')) {
+          return nextResolve(pathToFileURL(join(UI_DIR, 'core', 'dist', `${specifier.slice(8).replace(/\.js$/, '')}.js`)).href, context);
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    const prevEl = g['Element'], prevHtml = g['HTMLElement'], prevCe = g['CustomEvent'];
+    const rect = (top: number, bottom: number, width = 1440) => ({
+      x: 0, y: top, left: 0, top, right: width, bottom, width, height: bottom - top, toJSON: () => ({}),
+    });
+    class FakeEl {
+      nodeType = 1;
+      isConnected = true;
+      hidden = false;
+      inert = false;
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      vars = new Map<string, string>();
+      events: string[] = [];
+      ownerDocument: unknown = null;
+      box = rect(0, 0, 0);
+      style = {
+        getPropertyValue: (k: string) => this.vars.get(k) ?? '',
+        setProperty: (k: string, v: string) => { this.vars.set(k, v); },
+      };
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      toggleAttribute(k: string, on?: boolean): boolean {
+        const next = on ?? !this.attrs.has(k);
+        if (next) this.attrs.set(k, ''); else this.attrs.delete(k);
+        return next;
+      }
+      getBoundingClientRect() { return this.box; }
+      dispatchEvent(ev: { type: string }): boolean { this.events.push(ev.type); return true; }
+    }
+    g['Element'] = FakeEl;
+    g['HTMLElement'] = FakeEl;
+    if (typeof g['CustomEvent'] !== 'function') {
+      g['CustomEvent'] = class { type: string; init?: unknown; constructor(type: string, init?: unknown) { this.type = type; this.init = init; } };
+    }
+    try {
+      const { ImpShell } = (await import(`${pathToFileURL(join(COMP_DIR, 'dist', 'shell.js')).href}?overlay-reserve-test=1`)) as {
+        ImpShell: new () => FakeEl & { measure(): DOMRectReadOnly };
+      };
+      let extKb = '0px';
+      const docEl = new FakeEl();
+      const win = {
+        innerWidth: 1440,
+        innerHeight: 900,
+        visualViewport: null,
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: (el: FakeEl) => ({
+          direction: 'ltr',
+          display: el.hidden ? 'none' : 'block',
+          visibility: 'visible',
+          getPropertyValue: (k: string) => (el === docEl && k === '--imp-inset-kb' ? extKb : ''),
+        }),
+      };
+      const doc = { defaultView: win, documentElement: docEl, activeElement: null };
+      const shell = new ImpShell();
+      const main = new FakeEl();
+      const bot = new FakeEl();
+      main.dataset['slot'] = 'main';
+      bot.dataset['slot'] = 'bottombar';
+      for (const el of [shell, main, bot]) el.ownerDocument = doc;
+      main.parentElement = shell;
+      bot.parentElement = shell;
+      shell.children = [main, bot];
+      shell.box = rect(0, 900);
+
+      // 1. Docked bottombar (including fractional DPR 828.4 -> ceil 72px): main absorbs 0px overlap.
+      main.box = rect(40, 828.4);
+      bot.box = rect(828.4, 900);
+      shell.measure();
+      assert.equal(shell.vars.get('--imp-reserve-bottom'), '72px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '0px');
+      assert.equal(shell.vars.get('--_shell-drawer-reserve-bottom'), '0px');
+
+      // 2. Same-height transition to overlaying bottombar: main reserves 72px, drawer stays 0px, emits event.
+      shell.events.length = 0;
+      main.box = rect(40, 900);
+      shell.measure();
+      assert.equal(shell.vars.get('--imp-reserve-bottom'), '72px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '72px');
+      assert.equal(shell.vars.get('--_shell-drawer-reserve-bottom'), '0px');
+      assert.deepEqual(shell.events, ['imp-safe-rect-change']);
+
+      // 3. Overlaying bottombar grows (multiline / active filters / attachments) + 280px VK open: no VK double-pad.
+      extKb = '280px';
+      main.box = rect(40, 620);
+      bot.box = rect(500, 620);
+      shell.measure();
+      assert.equal(shell.vars.get('--imp-reserve-bottom'), '400px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '120px');
+      assert.equal(shell.vars.get('--_shell-drawer-reserve-bottom'), '0px');
+
+      // 4. Overlaying bottombar + bottom-anchored float: main reserves both, drawer reserves float delta only.
+      extKb = '0px';
+      const fl = new FakeEl();
+      fl.dataset['slot'] = 'float';
+      fl.dataset['anchor'] = 'bottom-center';
+      fl.ownerDocument = doc;
+      fl.parentElement = shell;
+      fl.box = rect(796, 840, 200);
+      shell.children = [main, bot, fl];
+      main.box = rect(40, 900);
+      bot.box = rect(840, 900);
+      shell.measure();
+      assert.equal(shell.vars.get('--imp-reserve-bottom'), '104px');
+      assert.equal(shell.vars.get('--_shell-main-reserve-bottom'), '104px');
+      assert.equal(shell.vars.get('--_shell-drawer-reserve-bottom'), '44px');
+    } finally {
+      hook.deregister();
+      for (const [k, v] of [['Element', prevEl], ['HTMLElement', prevHtml], ['CustomEvent', prevCe]] as const) {
+        if (v === undefined) delete g[k]; else g[k] = v;
+      }
+    }
+  });
+
+  it('task-6764: ImpScroll skips scrollHeight reads in unpinned/detached _onMutate, unpin, and drains MO in scrollToBottom', async () => {
+    const { registerHooks } = await import('node:module');
+    const { pathToFileURL } = await import('node:url');
+    const hook = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.startsWith('../core/') && context.parentURL?.includes('/ui/components/')) {
+          return nextResolve(pathToFileURL(join(UI_DIR, 'core', 'dist', `${specifier.slice(8).replace(/\.js$/, '')}.js`)).href, context);
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    const saved = new Map<string, unknown>();
+    for (const k of ['Element', 'HTMLElement', 'CustomEvent', 'MutationObserver', 'ResizeObserver']) saved.set(k, g[k]);
+    interface MoRec { type: string; target: FakeEl; addedNodes: FakeEl[]; }
+    let moCb: ((ms: MoRec[]) => void) | null = null;
+    let pendingMo: MoRec[] = [];
+    let shReads = 0;
+    let chReads = 0;
+    class FakeEl {
+      nodeType = 1; isConnected = true; hidden = false; className = ''; type = ''; textContent = '';
+      scrollTop = 0; scrollLeft = 0; scrollWidth = 0; clientWidth = 400; offsetHeight = 32;
+      _ch = 400; _sh = 2000;
+      dataset: Record<string, string> = {}; style: Record<string, string> = {};
+      attrs = new Map<string, string>(); children: FakeEl[] = [];
+      parentElement: FakeEl | null = null; ownerDocument: unknown;
+      constructor() { this.ownerDocument = doc; }
+      get parentNode(): FakeEl | null { return this.parentElement; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get previousSibling(): FakeEl | null {
+        const p = this.parentElement; if (!p) return null;
+        const i = p.children.indexOf(this); return i > 0 ? p.children[i - 1]! : null;
+      }
+      get nextSibling(): FakeEl | null {
+        const p = this.parentElement; if (!p) return null;
+        const i = p.children.indexOf(this); return i >= 0 && i + 1 < p.children.length ? p.children[i + 1]! : null;
+      }
+      get scrollHeight(): number { shReads++; return this._sh; }
+      get clientHeight(): number { chReads++; return this._ch; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      toggleAttribute(k: string, on?: boolean): boolean { const n = on ?? !this.attrs.has(k); if (n) this.attrs.set(k, ''); else this.attrs.delete(k); return n; }
+      appendChild(n: FakeEl): FakeEl { return this.insertBefore(n, null); }
+      append(...ns: FakeEl[]): void { for (const n of ns) this.insertBefore(n, null); }
+      insertBefore(n: FakeEl, ref: FakeEl | null): FakeEl {
+        const idx = this.children.indexOf(n); if (idx >= 0) this.children.splice(idx, 1);
+        n.parentElement = this;
+        const ri = ref ? this.children.indexOf(ref) : -1;
+        if (ri >= 0) this.children.splice(ri, 0, n); else this.children.push(n);
+        return n;
+      }
+      contains(n: unknown): boolean { return n === this || this.children.some((c) => c.contains(n)); }
+      closest(): null { return null; }
+      querySelectorAll(): FakeEl[] { return []; }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      dispatchEvent(): boolean { return true; }
+      getAnimations(): unknown[] { return []; }
+    }
+    const doc = { createElement: () => new FakeEl(), defaultView: null, addEventListener: () => {}, removeEventListener: () => {} };
+    g['Element'] = FakeEl;
+    g['HTMLElement'] = FakeEl;
+    g['CustomEvent'] = class { type: string; constructor(type: string) { this.type = type; } };
+    g['MutationObserver'] = class {
+      constructor(cb: (ms: MoRec[]) => void) { moCb = cb; }
+      observe(): void {}
+      disconnect(): void {}
+      takeRecords(): MoRec[] { const out = pendingMo; pendingMo = []; return out; }
+    };
+    g['ResizeObserver'] = class { observe(): void {} disconnect(): void {} };
+    try {
+      const { ImpScroll } = (await import(`${pathToFileURL(join(COMP_DIR, 'dist', 'scroll.js')).href}?t6764=1`)) as {
+        ImpScroll: new () => FakeEl & {
+          connectedCallback(): void; disconnectedCallback(): void;
+          attributeChangedCallback(n: string, o: string | null, v: string | null): void;
+          scrollToBottom(): void;
+        };
+      };
+      const sc = new ImpScroll();
+      sc.setAttribute('pin', 'bottom');
+      sc.setAttribute('load-dir', 'start');
+      sc.setAttribute('has-more', '');
+      const log = new FakeEl();
+      sc.appendChild(log);
+      sc.connectedCallback();
+      assert.ok(moCb, 'ImpScroll registers MutationObserver');
+
+      // 1. Detached-node mutation while pinned reads 0 scrollHeight/clientHeight.
+      const detached = new FakeEl();
+      shReads = 0; chReads = 0;
+      moCb([{ type: 'childList', target: detached, addedNodes: [new FakeEl()] }]);
+      assert.equal(shReads, 0);
+      assert.equal(chReads, 0);
+
+      // 2. Unpinning (bottom -> none) with unchanged visible load-more chrome reads 0 geometry.
+      sc.scrollTop = 800;
+      sc.setAttribute('pin', 'none');
+      shReads = 0; chReads = 0;
+      sc.attributeChangedCallback('pin', 'bottom', 'none');
+      assert.equal(shReads, 0);
+      assert.equal(chReads, 0);
+
+      // 3. Subtree mutation while unpinned with visible load-more chrome reads 0 geometry.
+      shReads = 0; chReads = 0;
+      moCb([{ type: 'childList', target: log, addedNodes: [new FakeEl()] }]);
+      assert.equal(shReads, 0);
+      assert.equal(chReads, 0);
+
+      // 4. Direct childList mutation while unpinned still keeps load-more first with 0 geometry reads.
+      const extra = new FakeEl();
+      sc.insertBefore(extra, sc.firstChild);
+      shReads = 0; chReads = 0;
+      moCb([{ type: 'childList', target: sc, addedNodes: [extra] }]);
+      assert.equal(sc.firstChild?.dataset['part'], 'load-more');
+      assert.equal(shReads, 0);
+      assert.equal(chReads, 0);
+
+      // 5. scrollToBottom() drains pending MO records and restores chrome order on direct childList.
+      sc.setAttribute('pin', 'bottom');
+      sc.attributeChangedCallback('pin', 'none', 'bottom');
+      const tail = new FakeEl();
+      sc.appendChild(tail);
+      pendingMo = [{ type: 'childList', target: sc, addedNodes: [tail] }];
+      shReads = 0;
+      sc.scrollToBottom();
+      assert.equal(pendingMo.length, 0, 'pending MO records drained');
+      assert.equal(sc.children[sc.children.length - 1]?.dataset['part'], 'jump-anchor');
+      assert.equal(sc.scrollTop, 1600);
+      assert.equal(shReads, 1, 'scrollToBottom reads scrollHeight once');
+      sc.disconnectedCallback();
+    } finally {
+      hook.deregister();
+      for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
     }
   });
 });

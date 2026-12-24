@@ -28,7 +28,7 @@
     overflow: hidden;
   }
 
-  .imp-wb-topbar-title[data-depth='1']:not([data-root-action='true']) {
+  .imp-wb-topbar-title[data-depth='1']:not([data-root-action='true']) > .imp-wb-breadcrumb-list {
     padding-inline-start: var(--imp-space-2);
   }
 
@@ -49,6 +49,7 @@
     padding: 0;
     list-style: none;
     min-inline-size: 0;
+    min-block-size: var(--imp-control-md);
     max-inline-size: 100%;
   }
 
@@ -174,6 +175,10 @@
   }
 
   @media (any-pointer: coarse), (max-width: 767px) {
+    .imp-wb-breadcrumb-list {
+      min-block-size: var(--imp-touch-min);
+    }
+
     .imp-wb-breadcrumb-trigger {
       min-inline-size: var(--imp-touch-min);
       min-block-size: var(--imp-touch-min);

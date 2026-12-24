@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_USAGE_QUERY_LIMIT: usize = 250_000;
 pub const USAGE_EVENT_RETENTION_MS: i64 = 14 * 86_400_000;
 const STORE_QUERY_PAGE_LIMIT: usize = 5000;
+const PREFETCH_IN_CHUNK: usize = 400;
 const BATCH_COMMIT_CHUNK: usize = 250;
 const LEGACY_MIGRATION_DEDUP_TOLERANCE_MS: i64 = 5_000;
 
@@ -160,7 +161,7 @@ fn u64_to_i64_sat(v: u64) -> i64 {
 
 impl UsageEventRecord {
     pub fn from_event(ev: &UsageEvent) -> Result<Self, String> {
-        let clean = ev.clone().normalized()?;
+        let clean = crate::events::normalize_usage_event(ev.clone())?;
         let payload = serde_json::to_value(&clean).map_err(|e| e.to_string())?;
         let tokens = clean.tokens.as_ref();
         Ok(Self {
@@ -398,7 +399,7 @@ pub fn ingest_usage(
     // 1. Normalize every incoming event, stripping `dedup_key` on retry/zero-token/429 attempts.
     let mut normalized: Vec<(UsageEvent, UsageEventRecord)> = Vec::with_capacity(events.len());
     for ev in events {
-        let clean = ev.clone().normalized()?;
+        let clean = crate::events::normalize_usage_event(ev.clone())?;
         let rec = UsageEventRecord::from_event(&clean)?;
         normalized.push((clean, rec));
     }
@@ -603,7 +604,6 @@ pub fn ingest_usage(
 
     // Prefetch existing rows in bounded IN-clauses so large batches (e.g., 5k+ backfill events)
     // run ~25 queries instead of 10k+ per-row round-trips.
-    const PREFETCH_IN_CHUNK: usize = 400;
     let mut prefetched_by_eid: HashMap<String, (UsageEventRecord, u64)> =
         HashMap::with_capacity(winners.len());
     for chunk_recs in winners.chunks(PREFETCH_IN_CHUNK) {
@@ -848,29 +848,79 @@ fn push_eq_opt(mut q: TableQuery, col: &str, raw: Option<&str>) -> TableQuery {
     q
 }
 
-fn build_usage_event_page_query(
-    q: &UsageEventQuery,
-    cursor_ts: i64,
-    eq_ts: bool,
-    gt_event_id: Option<&str>,
-) -> TableQuery {
-    let mut tq = TableQuery::new();
-    if eq_ts {
-        tq = tq.filter(Filter::eq("ts_ms", cursor_ts));
-        if let Some(id) = gt_event_id {
-            tq = tq.filter(Filter::gt("event_id", id));
-        }
-        tq = tq.order_by(OrderBy::asc("event_id")).limit(STORE_QUERY_PAGE_LIMIT);
-    } else {
-        tq = tq
-            .filter(Filter::gte("ts_ms", cursor_ts))
-            .order_by(OrderBy::asc("ts_ms"))
-            .order_by(OrderBy::asc("event_id"))
-            .limit(STORE_QUERY_PAGE_LIMIT);
-        if let Some(until) = q.until_ms {
-            tq = tq.filter(Filter::lte("ts_ms", until));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanOrder {
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy)]
+struct UsageScanSpec<'a> {
+    q: &'a UsageEventQuery,
+    order: ScanOrder,
+    max_rows: Option<usize>,
+}
+
+impl UsageScanSpec<'_> {
+    fn reached_limit(self, emitted: usize) -> bool {
+        self.max_rows.is_some_and(|m| emitted >= m)
+    }
+
+    fn remaining_page_limit(self, emitted: usize) -> usize {
+        self.max_rows
+            .map_or(STORE_QUERY_PAGE_LIMIT, |m| m.saturating_sub(emitted))
+            .clamp(1, STORE_QUERY_PAGE_LIMIT)
+    }
+
+    fn already_seen(self, prev: &(i64, String), row: &UsageEventRecord) -> bool {
+        let cur = (row.ts_ms, row.event_id.as_str());
+        let bound = (prev.0, prev.1.as_str());
+        match self.order {
+            ScanOrder::Asc => cur <= bound,
+            ScanOrder::Desc => cur >= bound,
         }
     }
+}
+
+fn build_usage_event_page_query(
+    spec: UsageScanSpec<'_>,
+    cursor_ts: i64,
+    eq_ts_bound_id: Option<&str>,
+    page_limit: usize,
+) -> TableQuery {
+    let q = spec.q;
+    let mut tq = TableQuery::new();
+    if let Some(id) = eq_ts_bound_id {
+        tq = tq.filter(Filter::eq("ts_ms", cursor_ts));
+        tq = match spec.order {
+            ScanOrder::Asc => tq.filter(Filter::gt("event_id", id)).order_by(OrderBy::asc("event_id")),
+            ScanOrder::Desc => {
+                tq.filter(Filter::lt("event_id", id)).order_by(OrderBy::desc("event_id"))
+            }
+        };
+    } else {
+        match spec.order {
+            ScanOrder::Asc => {
+                tq = tq
+                    .filter(Filter::gte("ts_ms", cursor_ts))
+                    .order_by(OrderBy::asc("ts_ms"))
+                    .order_by(OrderBy::asc("event_id"));
+                if let Some(until) = q.until_ms {
+                    tq = tq.filter(Filter::lte("ts_ms", until));
+                }
+            }
+            ScanOrder::Desc => {
+                tq = tq
+                    .filter(Filter::gte("ts_ms", q.since_ms.max(0)))
+                    .order_by(OrderBy::desc("ts_ms"))
+                    .order_by(OrderBy::desc("event_id"));
+                if cursor_ts < i64::MAX {
+                    tq = tq.filter(Filter::lte("ts_ms", cursor_ts));
+                }
+            }
+        }
+    }
+    tq = tq.limit(page_limit.clamp(1, STORE_QUERY_PAGE_LIMIT));
     tq = push_eq_opt(tq, "task_id", q.task_id.as_deref());
     tq = push_eq_opt(tq, "session_id", q.session_id.as_deref());
     tq = push_eq_opt(tq, "endpoint", q.endpoint.as_deref());
@@ -879,21 +929,24 @@ fn build_usage_event_page_query(
     push_eq_opt(tq, "model", q.model.as_deref())
 }
 
-fn drain_same_ts_events(
+fn drain_same_ts_events<F>(
     store: &Store,
-    q: &UsageEventQuery,
-    ts: i64,
-    after_id: String,
-    out: &mut Vec<UsageEvent>,
-    target_limit: usize,
-) -> Result<(), String> {
-    let mut cursor_id = after_id;
-    while out.len() < target_limit {
+    spec: UsageScanSpec<'_>,
+    bound: (i64, String),
+    emitted: &mut usize,
+    on_event: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(UsageEvent) -> Result<(), String>,
+{
+    let (ts, mut cursor_id) = bound;
+    while !spec.reached_limit(*emitted) {
+        let page_limit = spec.remaining_page_limit(*emitted);
         let page = store.table_query::<UsageEventRecord>(build_usage_event_page_query(
-            q,
+            spec,
             ts,
-            true,
             Some(&cursor_id),
+            page_limit,
         ))?;
         let plen = page.len();
         if plen == 0 {
@@ -903,37 +956,50 @@ fn drain_same_ts_events(
             cursor_id = last.event_id.clone();
         }
         for row in page {
-            out.push(row.into_event()?);
-            if out.len() >= target_limit {
+            on_event(row.into_event()?)?;
+            *emitted += 1;
+            if spec.reached_limit(*emitted) {
                 break;
             }
         }
-        if plen < STORE_QUERY_PAGE_LIMIT {
+        if plen < page_limit {
             break;
         }
     }
     Ok(())
 }
 
-/// Queries [`UsageEvent`] rows from sibling `telemetry.db` with keyset pagination past 5,000 rows
-/// up to [`MAX_USAGE_QUERY_LIMIT`], ordered by `(ts_ms, event_id)`.
-pub fn query_usage_events_filtered(
-    store: &Store,
+pub(crate) fn scan_usage_events_on_target<F>(
+    target: &Store,
     q: &UsageEventQuery,
-) -> Result<Vec<UsageEvent>, String> {
-    let target = telemetry_store(store)?;
-    target.ensure_record_table::<UsageEventRecord>()?;
-    let target_limit = q.limit.unwrap_or(MAX_USAGE_QUERY_LIMIT).clamp(1, MAX_USAGE_QUERY_LIMIT);
-    let mut out = Vec::new();
-    let mut cursor_ts = q.since_ms.max(0);
+    order: ScanOrder,
+    max_rows: Option<usize>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(UsageEvent) -> Result<(), String>,
+{
+    let since_ms = q.since_ms.max(0);
+    let until_ms = q.until_ms.unwrap_or(i64::MAX);
+    if since_ms > until_ms || max_rows == Some(0) {
+        return Ok(());
+    }
+    let spec = UsageScanSpec { q, order, max_rows };
+    let mut emitted = 0usize;
+    let mut cursor_ts = match order {
+        ScanOrder::Asc => since_ms,
+        ScanOrder::Desc => until_ms,
+    };
     let mut prev_key: Option<(i64, String)> = None;
 
-    while out.len() < target_limit {
-        if q.until_ms.is_some_and(|u| cursor_ts > u) {
-            break;
-        }
+    while !spec.reached_limit(emitted) && cursor_ts >= since_ms && cursor_ts <= until_ms {
+        let page_limit = if prev_key.is_none() {
+            spec.remaining_page_limit(emitted)
+        } else {
+            STORE_QUERY_PAGE_LIMIT
+        };
         let batch = target.table_query::<UsageEventRecord>(build_usage_event_page_query(
-            q, cursor_ts, false, None,
+            spec, cursor_ts, None, page_limit,
         ))?;
         let raw_len = batch.len();
         if raw_len == 0 {
@@ -942,37 +1008,124 @@ pub fn query_usage_events_filtered(
         let last_key = batch.last().map(|r| (r.ts_ms, r.event_id.clone()));
         let mut appended = 0usize;
         for row in batch {
-            if prev_key
-                .as_ref()
-                .is_some_and(|(pt, pid)| (row.ts_ms, row.event_id.as_str()) <= (*pt, pid.as_str()))
-            {
+            if prev_key.as_ref().is_some_and(|prev| spec.already_seen(prev, &row)) {
                 continue;
             }
-            out.push(row.into_event()?);
+            on_event(row.into_event()?)?;
+            emitted += 1;
             appended += 1;
-            if out.len() >= target_limit {
+            if spec.reached_limit(emitted) {
                 break;
             }
         }
-        if raw_len < STORE_QUERY_PAGE_LIMIT || out.len() >= target_limit {
+        if raw_len < page_limit || spec.reached_limit(emitted) {
             break;
         }
         let Some((last_ts, last_id)) = last_key else {
             break;
         };
         if appended == 0 {
-            drain_same_ts_events(&target, q, last_ts, last_id, &mut out, target_limit)?;
-            cursor_ts = last_ts.saturating_add(1);
-            prev_key = None;
+            // Resume from `prev_key` (not `last_id`) so concurrent inserts before the cursor
+            // at the same `ts_ms` can never shift the boundary and re-emit seen rows.
+            let drain_bound = prev_key.take().unwrap_or((last_ts, last_id));
+            let drained_ts = drain_bound.0;
+            drain_same_ts_events(target, spec, drain_bound, &mut emitted, &mut on_event)?;
+            let next_ts = match order {
+                ScanOrder::Asc => drained_ts.checked_add(1),
+                ScanOrder::Desc => drained_ts.checked_sub(1),
+            };
+            let Some(next) = next_ts else {
+                break;
+            };
+            cursor_ts = next;
         } else {
             cursor_ts = last_ts;
             prev_key = Some((last_ts, last_id));
         }
     }
+    Ok(())
+}
+
+/// Streams matching [`UsageEvent`] rows from sibling `telemetry.db` in ascending
+/// `(ts_ms, event_id)` order via uncapped keyset pagination (never clamped to
+/// [`MAX_USAGE_QUERY_LIMIT`]; honors `q.limit` only when explicitly `Some`).
+pub fn scan_usage_events_filtered<F>(
+    store: &Store,
+    q: &UsageEventQuery,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(UsageEvent) -> Result<(), String>,
+{
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<UsageEventRecord>()?;
+    scan_usage_events_on_target(&target, q, ScanOrder::Asc, q.limit, on_event)
+}
+
+/// Queries [`UsageEvent`] rows from sibling `telemetry.db` with keyset pagination past 5,000 rows,
+/// returning the most-recent `limit` (default/max [`MAX_USAGE_QUERY_LIMIT`]) matching rows in
+/// ascending `(ts_ms, event_id)` order.
+///
+/// Callers that must never truncate past [`MAX_USAGE_QUERY_LIMIT`] should use
+/// [`scan_usage_events_filtered`] or materialized `usage_rollup_{1m,1h,1d}` tables.
+pub fn query_usage_events_filtered(
+    store: &Store,
+    q: &UsageEventQuery,
+) -> Result<Vec<UsageEvent>, String> {
+    let target = telemetry_store(store)?;
+    target.ensure_record_table::<UsageEventRecord>()?;
+    let target_limit = q.limit.unwrap_or(MAX_USAGE_QUERY_LIMIT).clamp(1, MAX_USAGE_QUERY_LIMIT);
+    let mut out = Vec::new();
+    scan_usage_events_on_target(&target, q, ScanOrder::Desc, Some(target_limit), |ev| {
+        out.push(ev);
+        Ok(())
+    })?;
+    out.reverse();
     Ok(out)
 }
 
-/// Queries [`UsageEvent`] rows from sibling `telemetry.db` ordered by `(ts_ms, event_id)`.
+/// Returns the subset of `candidate_keys` already persisted as [`SourceKind::LiveTurn`] rows in
+/// sibling `telemetry.db`, using bounded `IN` lookups over `idx_usage_events_dedup` (zero Store
+/// queries when `candidate_keys` is empty, and never capped at [`MAX_USAGE_QUERY_LIMIT`]).
+pub fn query_live_turn_dedup_keys<I, S>(
+    store: &Store,
+    candidate_keys: I,
+) -> Result<HashSet<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut unique: Vec<String> = candidate_keys
+        .into_iter()
+        .map(|s| s.as_ref().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    unique.sort_unstable();
+    let target = telemetry_store(store)?;
+    let mut matched = HashSet::new();
+    for chunk in unique.chunks(PREFETCH_IN_CHUNK) {
+        let rows = target.try_table_query::<UsageEventRecord>(
+            TableQuery::new()
+                .filter(Filter::is_in("dedup_key", chunk.iter().cloned()))
+                .filter(Filter::eq("source_kind", SourceKind::LiveTurn.as_str()))
+                .limit(PREFETCH_IN_CHUNK),
+        )?;
+        for row in rows {
+            if let Some(dk) = row.dedup_key {
+                matched.insert(dk);
+            }
+        }
+    }
+    Ok(matched)
+}
+
+/// Queries the most-recent `limit` [`UsageEvent`] rows from sibling `telemetry.db` in ascending
+/// `(ts_ms, event_id)` order.
 pub fn query_usage_events(
     store: &Store,
     since_ms: i64,

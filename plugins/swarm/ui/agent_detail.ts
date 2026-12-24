@@ -12,6 +12,7 @@ import { defineStack, type ImpStack } from '@imp/components/stack.js';
 import { defineStateCard, type ImpStateCard } from '@imp/components/state_card.js';
 import { formatDate, formatRelativeTime } from '@imp/core/format.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
+import { createDelayedLoader } from './channel_mute.js';
 
 import {
   type AgentNavCaps,
@@ -158,6 +159,7 @@ export interface AgentDetailModel {
   readonly workingOn: readonly AgentWorkItem[];
   readonly workingEmptyText: string;
   readonly activity: readonly AgentActivityItem[];
+  readonly bodyLoading?: boolean;
 }
 
 /** Store snapshot and sync flags passed into `projectAgentDetail`. */
@@ -1029,8 +1031,9 @@ export function createAgentDetailView(
 
   const workingSec = makeSection('working-on', 'Working on', 'working');
   const activitySec = makeSection('recent-activity', 'Recent activity', 'activity');
+  const loader = createDelayedLoader(doc, 3, false, sig, scroll);
 
-  inner.append(nav, stateCard, head, attnBanner, workingSec.sec, activitySec.sec);
+  inner.append(nav, stateCard, head, attnBanner, loader.el, workingSec.sec, activitySec.sec);
   scroll.appendChild(inner);
 
   const readCaps = (): AgentNavCaps => cb.getNavCaps ? cb.getNavCaps() : readWorkbenchNavCaps(doc);
@@ -1073,6 +1076,8 @@ export function createAgentDetailView(
       lastAttnSig = '';
       workingList.reset(m.key);
       activityList.reset(m.key);
+      stateCard.hidden = true;
+      loader.sync(false, stateCard);
       scroll.scrollTop = 0;
     }
 
@@ -1083,7 +1088,10 @@ export function createAgentDetailView(
     if (m.kind !== 'ready') {
       head.hidden = attnBanner.hidden = workingSec.sec.hidden = activitySec.sec.hidden = true;
       lastAttnSig = '';
-      if (m.kind === 'loading') {
+      const isLoad = m.kind === 'loading';
+      loader.sync(isLoad, head);
+      loader.setState({ hasContent: false, loading: isLoad, offlineEmpty: m.kind === 'offline', hasFilter: false });
+      if (isLoad) {
         nav.hidden = inShell;
         stateCard.hidden = true;
       } else {
@@ -1107,10 +1115,14 @@ export function createAgentDetailView(
       return;
     }
 
+    const bodyLoad = Boolean(m.bodyLoading && m.workingOn.length === 0 && m.activity.length === 0);
     nav.hidden = inShell;
     nameEl.hidden = compactHead;
     stateCard.hidden = true;
-    head.hidden = workingSec.sec.hidden = activitySec.sec.hidden = false;
+    head.hidden = false;
+    workingSec.sec.hidden = activitySec.sec.hidden = bodyLoad;
+    loader.sync(bodyLoad, workingSec.sec);
+    loader.setState({ hasContent: true, loading: bodyLoad, offlineEmpty: false, hasFilter: false });
 
     if (avatar.name !== m.id) avatar.name = m.id;
     if (m.avatar && avatar.src !== m.avatar) avatar.src = m.avatar;
@@ -1233,8 +1245,8 @@ export function createAgentDetailView(
       if (s.h.textContent !== heading) s.h.textContent = heading;
       s.count.textContent = n > 0 ? String(n) : '';
       s.count.hidden = s.list.hidden = n === 0;
-      s.empty.hidden = n > 0;
-      if (n === 0 && s.empty.textContent !== emptyText) s.empty.textContent = emptyText;
+      s.empty.hidden = n > 0 || Boolean(m.bodyLoading);
+      if (n === 0 && !m.bodyLoading && s.empty.textContent !== emptyText) s.empty.textContent = emptyText;
     };
     const caps = readCaps();
     syncSec(workingSec, isHuman ? 'Active tasks & goals' : 'Working on', m.workingOn.length, m.workingEmptyText);
@@ -1288,9 +1300,12 @@ export function createAgentDetailView(
     currentActiveTarget = null;
     workingList.reset();
     activityList.reset();
+    stateCard.hidden = true;
+    loader.sync(false, stateCard);
     delete scroll.dataset['agentId'];
     delete scroll.dataset['state'];
     delete scroll.dataset['profileKind'];
+    delete scroll.dataset['loadState'];
   };
 
   return { element: scroll, update, focusHeading, reset };

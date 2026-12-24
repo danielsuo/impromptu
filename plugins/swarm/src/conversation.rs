@@ -642,30 +642,30 @@ pub fn reply_in_store_with_peers(
     // `StoreWatcher` stays quiet while explicit human `@lead` and PM cross-task escalations pass
     // straight through.
     if !isolated_branch && !to_handles.is_empty() {
-        let target_is_work_node = target_node.as_ref().is_some_and(crate::goal_pm::is_work_node);
+        let target_is_work_node = target_node.as_ref().is_some_and(crate::task_shepherd::is_work_node);
         let shepherd = node_id
             .as_deref()
             .and_then(|nid| {
-                crate::goal_pm::resolve_active_pm_for_node_sync(s, nid, true).ok().flatten()
+                crate::task_shepherd::resolve_active_pm_for_node_sync(s, nid, true).ok().flatten()
             })
             .or_else(|| {
                 if target_is_work_node {
                     return None;
                 }
                 thread_id.as_deref().and_then(|tid| {
-                    crate::goal_pm::resolve_active_pm_for_node_sync(s, tid, true).ok().flatten()
+                    crate::task_shepherd::resolve_active_pm_for_node_sync(s, tid, true).ok().flatten()
                 })
             });
         if let Some(shepherd) = shepherd {
             if let Ok(pm_handle) = Handle::parse(&shepherd.pm_id) {
                 let from_pm = actor == shepherd.pm_id
-                    || crate::goal_pm::is_pm_shepherd_actor_sync(s, &actor);
+                    || crate::task_shepherd::is_pm_shepherd_actor_sync(s, &actor);
                 let redirect_lead = !is_human_principal(&actor) && !from_pm;
                 let mut rewritten = Vec::with_capacity(to_handles.len());
                 for h in to_handles {
                     let hs = h.as_str();
-                    let next = if hs.eq_ignore_ascii_case(crate::goal_pm::TAG_ROLE_PM)
-                        || (redirect_lead && crate::goal_pm::is_lead_target_sync(s, &hs))
+                    let next = if hs.eq_ignore_ascii_case(crate::task_shepherd::TAG_ROLE_PM)
+                        || (redirect_lead && crate::task_shepherd::is_lead_target_sync(s, &hs))
                     {
                         pm_handle.clone()
                     } else {

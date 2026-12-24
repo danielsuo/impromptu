@@ -16,6 +16,11 @@
     background: var(--imp-surface-2);
   }
 
+  .imp-wb-settings[hidden],
+  .imp-wb-setting-row[hidden] {
+    display: none;
+  }
+
   .imp-wb-settings:focus-visible {
     outline-offset: -2px;
   }
@@ -118,6 +123,37 @@
     max-inline-size: 100%;
   }
 
+  .imp-wb-settings-empty-workspace {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--imp-space-2);
+    padding: var(--imp-space-2) var(--imp-space-3);
+    border-radius: var(--imp-radius-md);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    background: var(--imp-surface-1);
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-sm);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-settings-empty-workspace[hidden] {
+    display: none;
+  }
+
+  .imp-wb-settings-empty-workspace-link {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--imp-accent);
+    font: inherit;
+    font-weight: var(--imp-fw-medium);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
   .imp-wb-settings-banner-actions {
     display: flex;
     align-items: center;
@@ -157,10 +193,24 @@
 
   section.imp-wb-settings-cat {
     content-visibility: auto;
-    contain-intrinsic-size: auto 1200px;
+    contain-intrinsic-block-size: auto var(--_cat-est, 1200px);
+  }
+
+  section.imp-wb-settings-cat[data-lazy='deferred'] {
+    min-block-size: var(--_cat-est, 1200px);
+    contain-intrinsic-block-size: var(--_cat-est, 1200px);
+    box-sizing: border-box;
   }
 
   section.imp-wb-settings-cat:first-of-type {
+    content-visibility: visible;
+  }
+
+  section.imp-wb-settings-cat[data-near='true'] {
+    content-visibility: visible;
+  }
+
+  section.imp-wb-settings-cat:first-of-type > .imp-wb-settings-sec:first-of-type {
     content-visibility: visible;
   }
 
@@ -215,7 +265,40 @@
     gap: var(--imp-space-1);
     min-inline-size: 0;
     content-visibility: auto;
-    contain-intrinsic-size: auto 800px;
+    contain-intrinsic-block-size: auto var(--_sec-est, 800px);
+  }
+
+  .imp-wb-settings-sec[data-lazy='deferred'] {
+    min-block-size: var(--_sec-est, 160px);
+    contain-intrinsic-block-size: var(--_sec-est, 160px);
+    box-sizing: border-box;
+  }
+
+  .imp-wb-settings-sec[data-lazy='deferred'] > .imp-wb-settings-sec-title {
+    padding-block: var(--imp-space-2);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+  }
+
+  .imp-wb-settings-chunk {
+    flex: 0 0 auto;
+    inline-size: 100%;
+    block-size: var(--_chunk-est, 110px);
+    min-inline-size: 0;
+    contain: strict;
+    contain-intrinsic-block-size: var(--_chunk-est, 110px);
+  }
+
+  .imp-wb-settings-sec[data-lazy='deferred']:focus-visible,
+  .imp-wb-settings-chunk:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: -2px;
+    border-radius: var(--imp-radius-xs);
+  }
+
+  /* Keep feedback-capture clones visible while deferred shells/chunks hold exact reserved block-size. */
+  html[data-imp-capture='1'] section.imp-wb-settings-cat,
+  html[data-imp-capture='1'] .imp-wb-settings-sec {
+    content-visibility: visible;
   }
 
   .imp-wb-settings-sec-head {
@@ -254,8 +337,6 @@
     border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     scroll-margin-block-end: var(--imp-space-4);
     min-inline-size: 0;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 88px;
   }
 
   .imp-wb-setting-row[data-modified='true'] {
@@ -580,6 +661,11 @@
   .imp-wb-pair-body [hidden],
   [data-part='offline-shell'] [hidden] {
     display: none;
+  }
+
+  section.imp-wb-settings-cat[data-part='offline-shell'] {
+    --_cat-est: 300px;
+    --_sec-est: 260px;
   }
 
   section.imp-wb-devices {
@@ -912,6 +998,11 @@
 
     .imp-wb-storage-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    section.imp-wb-settings-cat[data-part='offline-shell'] {
+      --_cat-est: 400px;
+      --_sec-est: 360px;
     }
   }
 

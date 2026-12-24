@@ -2,6 +2,7 @@
 # Hermetic red-green regression tests for G1-OSS, G2-OSS, and G3 verifier gates
 # in verifiers/doctor.sh, verifiers/test.sh, and verifiers/pre_push_audit.sh.
 set -euo pipefail
+unset BASH_ENV
 export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -587,5 +588,76 @@ EOF
 assert_pass \
   "G3 doctor.sh scans all ui/**/*.css and allows dynamic imp-\${kind} prefixes + ternary conditions" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
+
+# ---------------------------------------------------------------------------
+# doctor.sh [arch-ratchet] preserves explicit caller CARGO_TARGET_DIR for its
+# own repo root, and re-scopes to ws-<hash> for foreign --root or unset env.
+# ---------------------------------------------------------------------------
+ARCH_FIX="${TMP_ROOT}/arch_fix"
+ARCH_OTHER="${TMP_ROOT}/arch_other"
+ARCH_BIN="${TMP_ROOT}/arch_fake_bin"
+ARCH_SHARED="${TMP_ROOT}/arch_shared_target"
+ARCH_EXPLICIT="${TMP_ROOT}/arch_explicit_target"
+ARCH_LOG="${TMP_ROOT}/arch_cargo_td.log"
+make_fixture "${ARCH_FIX}"
+make_fixture "${ARCH_OTHER}"
+mkdir -p "${ARCH_BIN}"
+cp "${DOCTOR_SH}" "${TEST_SH}" "${ROOT}/verifiers/_cargo_env.sh" "${ARCH_FIX}/verifiers/"
+chmod +x "${ARCH_FIX}/verifiers/doctor.sh" "${ARCH_FIX}/verifiers/test.sh"
+for req in README.md compile.sh mutants.sh; do
+  printf '# fixture\n' > "${ARCH_FIX}/verifiers/${req}"
+done
+for d in "${ARCH_FIX}" "${ARCH_OTHER}"; do
+  printf '[package]\nname = "impromptu"\nversion = "0.0.1"\nedition = "2021"\n' > "${d}/imp/Cargo.toml"
+  printf -- '-   `imp/` (`impromptu`): Minimal fixture CLI crate.\n' >> "${d}/ARCHITECTURE.md"
+  cp "${ROOT}/verifiers/arch_ratchet.toml" "${d}/verifiers/arch_ratchet.toml"
+done
+cat > "${ARCH_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+td="${CARGO_TARGET_DIR:-UNSET}"
+printf '%s\n' "${td}" > "${ARCH_CARGO_LOG}"
+mkdir -p "${td}/debug"
+cat > "${td}/debug/imp" <<'IMP'
+#!/usr/bin/env bash
+exit 0
+IMP
+chmod +x "${td}/debug/imp"
+EOF
+chmod +x "${ARCH_BIN}/cargo"
+
+check_arch_target_dir() {
+  local mode="$1"
+  local target_root="$2"
+  rm -rf "${ARCH_EXPLICIT}" "${ARCH_SHARED}" "${ARCH_LOG}"
+  local -a env_args=(
+    -u IMP_BIN -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+    "PATH=${ARCH_BIN}:${PATH}"
+    "IMP_ARCH_SKIP_PATH=1"
+    "CARGO_BUILD_TARGET_DIR=${ARCH_SHARED}"
+    "ARCH_CARGO_LOG=${ARCH_LOG}"
+  )
+  if [[ "${mode}" == "unset" ]]; then
+    env_args=(-u CARGO_TARGET_DIR "${env_args[@]}")
+  else
+    env_args+=("CARGO_TARGET_DIR=${ARCH_EXPLICIT}")
+  fi
+  env "${env_args[@]}" "${ARCH_FIX}/verifiers/doctor.sh" --root "${target_root}" --strict || return 1
+  [[ -s "${ARCH_LOG}" ]] || { echo "expected fake cargo invocation" >&2; return 1; }
+  local got
+  got="$(cat "${ARCH_LOG}")"
+  if [[ "${mode}" == "preserve" ]]; then
+    [[ "${got}" == "${ARCH_EXPLICIT}" ]] || { echo "expected ${ARCH_EXPLICIT}, got ${got}" >&2; return 1; }
+  else
+    [[ "${got}" == "${ARCH_SHARED}/ws-"* ]] || { echo "expected ${ARCH_SHARED}/ws-*, got ${got}" >&2; return 1; }
+  fi
+}
+
+assert_pass "doctor.sh arch-ratchet preserves explicit CARGO_TARGET_DIR for own root" \
+  check_arch_target_dir preserve "${ARCH_FIX}"
+assert_pass "doctor.sh arch-ratchet re-scopes CARGO_TARGET_DIR for foreign --root" \
+  check_arch_target_dir rescope "${ARCH_OTHER}"
+assert_pass "doctor.sh arch-ratchet scopes CARGO_TARGET_DIR when unset" \
+  check_arch_target_dir unset "${ARCH_FIX}"
 
 echo "=== [test_oss_gates] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

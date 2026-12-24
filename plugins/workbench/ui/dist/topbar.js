@@ -12,14 +12,8 @@ import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, attachFeedbackTriggerGuard, mak
 import { ACTION_BLOB_UPLOAD, ACTION_FEEDBACK_SUBMIT, ACTION_REPLY_SEND, UNAVAILABLE_OFFLINE } from './offline_cache.js';
 export const MAX_TOP_STATUS_SLOTS = 2;
 const VIEW_TITLES = Object.freeze({
-    chat: 'Chat',
-    tasks: 'Tasks',
-    flywheel: 'Flywheel',
-    quota: 'Quota',
-    agents: 'Agents',
     settings: 'Settings',
 });
-/** Formats a non-negative navigation/breadcrumb badge count (`''` when `< 1`, capped at `cap+`, default `99`). */
 export function formatNavBadgeCount(count, cap = 99) {
     if (!Number.isFinite(count) || count < 1)
         return '';
@@ -31,7 +25,6 @@ let topbarActionSeq = 0;
 export const SYNC_QUEUE_POPOVER_ID = 'imp-wb-sync-queue';
 const SYNC_CHIP_TICK_MS = 60_000;
 const isJsonRecord = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-/** Formats the quiet shell-owned `#pane-topbar` sync chip (`null` when healthy/hidden; `specs/offline.md` §4.3). */
 export function formatSyncChipState(sync, nowMs = Date.now()) {
     const reviewCount = Math.max(0, (sync.conflictCount ?? 0) + (sync.unknownCount ?? 0) + (sync.failedCount ?? 0));
     const pendingCount = Math.max(0, sync.visiblePendingCount ?? sync.pendingCount ?? 0);
@@ -118,7 +111,6 @@ export function formatSyncChipState(sync, nowMs = Date.now()) {
     }
     return null;
 }
-/** Collects transitive non-acked `dependsOn` dependent IDs for `rootId` (excluding `rootId`). */
 export function collectOutboxDependents(outbox, rootId) {
     const seen = new Set([rootId]);
     const out = [];
@@ -177,7 +169,6 @@ function extractLocalFields(entry) {
     }
     return out;
 }
-/** Builds a compact local-vs-server field diff for a `conflict` outbox entry. */
 export function buildConflictDiffRows(entry) {
     const cf = entry.conflict;
     if (!cf)
@@ -403,7 +394,6 @@ function getEditableSpec(entry) {
     }
     return null;
 }
-/** Builds the `ConflictChoice` for `Keep mine`, rebasing action `expected_version` onto `serverVersion`. */
 export function buildKeepMineChoice(entry) {
     const sv = entry.conflict?.serverVersion;
     if (entry.action && typeof sv === 'number' && Number.isFinite(sv)) {
@@ -414,7 +404,6 @@ export function buildKeepMineChoice(entry) {
     }
     return 'keep-mine';
 }
-/** Renders the interactive Sync & Queue popover/sheet body (`specs/offline.md` §§4.3, 5.4). */
 export function renderSyncQueuePanel(root, opts) {
     defineBadge();
     defineButton();
@@ -1012,12 +1001,19 @@ export function selectTopStatusSlots(all) {
 }
 export function attachBarRoving(container, getButtons, signal) {
     const syncTabStops = (preferred) => {
-        const enabled = getButtons().filter((b) => !b.disabled && !b.hidden && !b.inert);
+        const buttons = getButtons();
+        const enabled = buttons.filter((b) => !b.disabled && !b.hidden && !b.inert);
         const active = preferred && enabled.includes(preferred)
             ? preferred
-            : enabled.find((b) => b.tabIndex === 0) ?? enabled[0] ?? null;
-        for (const btn of getButtons()) {
-            btn.tabIndex = btn === active ? 0 : -1;
+            : enabled.find((b) => b.getAttribute('tabindex') === '0')
+                ?? enabled.find((b) => b.getAttribute('tabindex') === null && b.tabIndex === 0)
+                ?? enabled[0]
+                ?? null;
+        for (const btn of buttons) {
+            const next = btn === active ? 0 : -1;
+            const nextAttr = next === 0 ? '0' : '-1';
+            if (btn.getAttribute('tabindex') !== nextAttr)
+                btn.tabIndex = next;
         }
     };
     container.addEventListener('focusin', (ev) => {
@@ -1281,7 +1277,7 @@ export function mountWorkbenchTopbar(root, opts) {
                     try {
                         cleanup?.();
                     }
-                    catch { /* ignore teardown error */ }
+                    catch { }
                     host.remove();
                 },
             };
@@ -1712,7 +1708,6 @@ export function mountWorkbenchTopbar(root, opts) {
             const dot = rootActionDot;
             const sep = rootActionSep;
             currentRootAction = rootAction;
-            // Update the root action button in place so live state/tail updates preserve DOM identity & focus.
             const isOnly = list.length === 1;
             const wantLiClass = isOnly
                 ? 'imp-wb-breadcrumb-item imp-wb-breadcrumb-leaf'
@@ -1804,8 +1799,6 @@ export function mountWorkbenchTopbar(root, opts) {
     let currentHasUpdate = false;
     const syncReloadVisibility = () => {
         const hasViewRefresh = mountedActions.some((entry) => entry.spec.icon === 'refresh-cw' || entry.spec.id === 'refresh');
-        // Avoid rendering two adjacent `refresh-cw` icons (view-local refresh + shell reload-ui)
-        // when the active view owns its refresh action and no UI update is waiting to reload.
         reloadBtn.hidden = hasViewRefresh && !currentHasUpdate;
     };
     const syncActionsRoving = attachBarRoving(actionsEl, () => mountedActions.map((m) => m.btn), opts.signal);
@@ -1897,8 +1890,6 @@ export function mountWorkbenchTopbar(root, opts) {
                 btn.title = wantTitle;
             const isLoading = spec.loading === true;
             const isDisabled = spec.disabled === true;
-            // Keep loading-only actions focusable (aria-disabled + click guard) so keyboard/pointer
-            // activation does not drop focus to <body> while an action is in flight.
             btn.disabled = isDisabled;
             syncAttr(btn, 'aria-busy', isLoading ? 'true' : undefined);
             syncAttr(btn, 'aria-disabled', isLoading && !isDisabled ? 'true' : undefined);
@@ -1979,8 +1970,6 @@ export function mountWorkbenchTopbar(root, opts) {
         const fromPointer = tabsPointerActive;
         tabsPointerActive = false;
         const entry = mountedTabs.find((t) => t.btn === ev.target);
-        // Avoid scrolling a partially visible tab out from under the pointer between pointerdown and click;
-        // selection change reveals it after click, while keyboard focus reveals immediately.
         if (!entry || (fromPointer && !entry.btn.matches?.(':focus-visible')))
             return;
         revealTab(entry.btn);
@@ -1997,7 +1986,20 @@ export function mountWorkbenchTopbar(root, opts) {
         })
         : null;
     tabsRo?.observe(tabsEl);
+    let tabsMeasureRaf = null;
+    let pendingTabsResetScroll = false;
+    let pendingTabsRevealBtn = null;
+    const cancelTabsMeasure = () => {
+        if (tabsMeasureRaf !== null) {
+            doc.defaultView?.cancelAnimationFrame?.(tabsMeasureRaf);
+            tabsMeasureRaf = null;
+        }
+        pendingTabsResetScroll = false;
+        pendingTabsRevealBtn = null;
+    };
+    opts.signal.addEventListener('abort', cancelTabsMeasure, { once: true });
     const clearMountedTabs = () => {
+        cancelTabsMeasure();
         currentViewTabs = null;
         lastTabsViewId = '';
         lastSelectedTabKey = '';
@@ -2086,8 +2088,11 @@ export function mountWorkbenchTopbar(root, opts) {
             bar.dataset['hasTabs'] = 'true';
         const focusInside = nextEntries.some((e) => e.btn === doc.activeElement);
         if (!focusInside && selectedBtn) {
-            for (const e of nextEntries)
-                e.btn.tabIndex = e.btn === selectedBtn ? 0 : -1;
+            for (const e of nextEntries) {
+                const next = e.btn === selectedBtn ? 0 : -1;
+                if (e.btn.getAttribute('tabindex') !== (next === 0 ? '0' : '-1'))
+                    e.btn.tabIndex = next;
+            }
         }
         else {
             syncTabsRoving();
@@ -2097,18 +2102,44 @@ export function mountWorkbenchTopbar(root, opts) {
         const selectionChanged = selectedKey !== lastSelectedTabKey;
         lastTabsViewId = viewId;
         lastSelectedTabKey = selectedKey;
-        if (viewChanged && tabsEl.scrollLeft)
-            tabsEl.scrollLeft = 0;
-        if ((viewChanged || selectionChanged) && selectedBtn) {
-            revealTab(selectedBtn);
+        const raf = doc.defaultView?.requestAnimationFrame;
+        if (typeof raf === 'function') {
+            if (viewChanged)
+                pendingTabsResetScroll = true;
+            if ((viewChanged || selectionChanged) && selectedBtn)
+                pendingTabsRevealBtn = selectedBtn;
+            if (tabsMeasureRaf === null) {
+                tabsMeasureRaf = raf.call(doc.defaultView, () => {
+                    tabsMeasureRaf = null;
+                    const resetScroll = pendingTabsResetScroll;
+                    const targetBtn = pendingTabsRevealBtn;
+                    pendingTabsResetScroll = false;
+                    pendingTabsRevealBtn = null;
+                    if (opts.signal.aborted || tabsEl.parentNode !== bar)
+                        return;
+                    if (resetScroll && tabsEl.scrollLeft)
+                        tabsEl.scrollLeft = 0;
+                    if (targetBtn && targetBtn.parentNode === tabsEl)
+                        revealTab(targetBtn);
+                    else
+                        syncTabsFade();
+                });
+            }
         }
         else {
-            syncTabsFade();
+            if (viewChanged && tabsEl.scrollLeft)
+                tabsEl.scrollLeft = 0;
+            if ((viewChanged || selectionChanged) && selectedBtn) {
+                revealTab(selectedBtn);
+            }
+            else {
+                syncTabsFade();
+            }
         }
     };
     const stopTitle = effect(() => {
         const v = opts.view.value;
-        const fallback = VIEW_TITLES[v] ?? 'Impromptu';
+        const fallback = opts.getViewTitle?.(v) ?? VIEW_TITLES[v] ?? 'Impromptu';
         const rawSegments = opts.breadcrumbs?.value ?? [];
         renderBreadcrumbs(rawSegments, fallback);
     });
@@ -2127,7 +2158,6 @@ export function mountWorkbenchTopbar(root, opts) {
             untrack(() => renderViewTabs(v, tabs, depth));
         })
         : null;
-    // Isolated from stopTitle so reactive update-ready state changes never rebuild breadcrumbs or disturb focus.
     const stopUpdate = effect(() => {
         const hasUpdate = Boolean(opts.updateAvailable?.value?.trim());
         currentHasUpdate = hasUpdate;
@@ -2144,8 +2174,6 @@ export function mountWorkbenchTopbar(root, opts) {
         }
         syncReloadVisibility();
     });
-    // Fixed trailing feedback trigger: stays anchored rightmost immediately after reloadBtn,
-    // and detaches cleanly when feedback is disabled or unconfigured.
     const stopFeedback = fbOpts
         ? effect(() => {
             const enabled = fbOpts.enabled.value;
@@ -2185,9 +2213,6 @@ export function mountWorkbenchTopbar(root, opts) {
             }
         })
         : null;
-    // Quiet shell-owned offline/sync status chip + Sync & Queue popover (specs/offline.md §§4.3, 5.4).
-    // Kept outside [data-part="top-status"] so MAX_TOP_STATUS_SLOTS stays reserved for plugins, and
-    // detached when healthy so #pane-topbar keeps zero extra chrome or DOM children.
     const syncOpts = opts.sync;
     let syncBtn = null;
     let syncIcon = null;

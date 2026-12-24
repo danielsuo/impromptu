@@ -93,7 +93,8 @@ pub use schema::{
     TaskProposalGraphNode, TasksSchemaProvider, WorkingOnEdge,
 };
 pub use engine::{
-    allocate_task_id_and_seq_op_in_store, bootstrap_legacy_seq_max_in_store, create_task_in_store,
+    allocate_task_id_and_seq_op_in_store, bind_discussion_thread_in_store,
+    bind_reply_discussion_thread_in_store, bootstrap_legacy_seq_max_in_store, create_task_in_store,
     decide_task_in_store, get_live_task_node_in_store, hydrate_superseded_by_in_store,
     link_task_in_store, node_to_task, now_unix_ms, plan_create_in_store, plan_update_in_store,
     update_task_in_store, upsert_task_seq_if_higher_op_in_store, TaskEngine, TaskFreshness,
@@ -131,7 +132,8 @@ pub use types::{
     EVENT_CRON_TICK, EVENT_TASK_APPROVED, EVENT_TASK_CREATED, EVENT_TASK_DECIDED, EVENT_TASK_DONE,
     EVENT_TASK_FORCE_OVERRIDE, EVENT_TASK_GROUPED, EVENT_TASK_NEEDS_DECISION,
     EVENT_TASK_PROPOSAL_CREATED,
-    EVENT_TASK_REOPENED, EVENT_TASK_UNBLOCKED, EVENT_TASK_UPDATED, EVENT_TRACE_TASK_NUDGE,
+    EVENT_TASK_REOPENED, EVENT_TASK_REVIEWED, EVENT_TASK_UNBLOCKED, EVENT_TASK_UPDATED,
+    EVENT_TRACE_TASK_NUDGE,
     EVENT_PULSE_COLLECTED, EVENT_PULSE_SIGNAL, METHOD_TASKS_MIGRATE, PULSE_COLLECT_TASKS,
     TASKS_BIN_NAME, TASKS_DAG_EPOCH_NODE_ID, TASKS_MIGRATION_V1_NODE_ID, TASKS_PLUGIN_TOML,
     TASKS_SEQ_NODE_ID, TASK_DAG_NAME, TASK_FRESHNESS_NAME, TASK_ORGANIZE_NAME, TASK_PULSE_NAME,

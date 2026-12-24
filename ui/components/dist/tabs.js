@@ -47,6 +47,7 @@ export class ImpTabs extends Host {
     _refl = false;
     _ready = false;
     _moving = false;
+    _indRaf = 0;
     _ac = null;
     _lac = null;
     _gac = null;
@@ -162,8 +163,16 @@ export class ImpTabs extends Host {
         this._val = resolveActiveTabId(this._ord, this._val, -1, this._dis);
         this._render(true);
         if (typeof ResizeObserver === 'function' && this._list) {
-            const ro = new ResizeObserver(() => { if (!ac.signal.aborted)
-                this._placeInd(true); });
+            const ro = new ResizeObserver((entries) => {
+                if (ac.signal.aborted)
+                    return;
+                const cr = entries[0]?.contentRect;
+                if (cr && cr.width === 0 && cr.height === 0) {
+                    this._ready = false;
+                    return;
+                }
+                this._placeInd(true);
+            });
             ro.observe(this._list);
             ac.signal.addEventListener('abort', () => ro.disconnect(), { once: true });
         }
@@ -222,6 +231,7 @@ export class ImpTabs extends Host {
     disconnectedCallback() {
         if (this._moving)
             return;
+        this._cancelIndRaf();
         this._gac?.abort();
         this._gac = null;
         this._lac?.abort();
@@ -372,19 +382,32 @@ export class ImpTabs extends Host {
             nodes.push(slot);
         }
         list.replaceChildren(...nodes);
-        attachRovingFocus(list, { orientation: this._ori, selector: '[role="tab"]:not([aria-disabled="true"])', loop: true, signal });
-        list.addEventListener('keydown', (e) => {
-            if (!NAV_KEYS.has(e.key) || e.isComposing || e.keyCode === 229)
+        // Initial tabIndex is already set above; defer attachRovingFocus until first focus/key
+        // so mounting does not synchronously force getComputedStyle() via isElementVisible().
+        let roving = false;
+        const ensureRoving = () => {
+            if (roving || signal.aborted)
                 return;
-            const f = d.activeElement instanceof HTMLElement ? d.activeElement : null;
-            if (!f || !list.contains(f) || f.getAttribute('role') !== 'tab')
-                return;
-            ensureFocusVisible(f);
-            if (this._act === 'automatic' && f.dataset['tabId'])
-                this._select(f.dataset['tabId'], true, false);
-        }, { signal });
+            roving = true;
+            attachRovingFocus(list, { orientation: this._ori, selector: '[role="tab"]:not([aria-disabled="true"])', loop: true, signal });
+            list.addEventListener('keydown', (e) => {
+                if (!NAV_KEYS.has(e.key) || e.isComposing || e.keyCode === 229)
+                    return;
+                const f = d.activeElement instanceof HTMLElement ? d.activeElement : null;
+                if (!f || !list.contains(f) || f.getAttribute('role') !== 'tab')
+                    return;
+                ensureFocusVisible(f);
+                if (this._act === 'automatic' && f.dataset['tabId'])
+                    this._select(f.dataset['tabId'], true, false);
+            }, { signal });
+        };
+        this.addEventListener('focusin', ensureRoving, { capture: true, once: true, signal });
+        this.addEventListener('keydown', ensureRoving, { capture: true, once: true, signal });
         this._syncPanels();
-        this._placeInd(instant);
+        if (instant && (!this._ready || this._isHidden()))
+            this._scheduleInd();
+        else
+            this._placeInd(instant);
     }
     _syncPanels() {
         const active = this._dis ? '' : this._val;
@@ -427,35 +450,110 @@ export class ImpTabs extends Host {
             }
         }
     }
+    _isHidden() {
+        return !this.isConnected || Boolean(this.hidden) || Boolean(this.closest?.('[hidden]'));
+    }
+    _cancelIndRaf() {
+        if (!this._indRaf)
+            return;
+        this.ownerDocument?.defaultView?.cancelAnimationFrame?.(this._indRaf);
+        this._indRaf = 0;
+    }
+    _cancelGlide(ind) {
+        if (!this._gac)
+            return;
+        this._gac.abort();
+        this._gac = null;
+        ind.getAnimations?.().forEach((a) => a.cancel());
+    }
+    _scheduleInd() {
+        if (this._isHidden()) {
+            this._cancelIndRaf();
+            if (this._ind) {
+                this._cancelGlide(this._ind);
+                if (!this._val || this._dis || !this._ancs.has(this._val))
+                    this._ind.hidden = true;
+                if (this._ind.style.transform)
+                    this._ind.style.transform = '';
+            }
+            this._ready = false;
+            return;
+        }
+        const win = this.ownerDocument?.defaultView;
+        if (typeof win?.requestAnimationFrame !== 'function') {
+            this._placeInd(true);
+            return;
+        }
+        if (this._indRaf)
+            return;
+        this._indRaf = win.requestAnimationFrame(() => {
+            this._indRaf = 0;
+            if (this._ac && !this._ac.signal.aborted)
+                this._placeInd(true);
+        });
+    }
     _placeInd(instant) {
+        const hadRaf = this._indRaf !== 0;
+        this._cancelIndRaf();
         const list = this._list, ind = this._ind, anc = this._val && !this._dis ? this._ancs.get(this._val) : undefined;
         if (!list || !ind)
             return;
         if (!anc) {
-            ind.hidden = true;
-            ind.style.transform = '';
+            this._cancelGlide(ind);
+            if (!ind.hidden)
+                ind.hidden = true;
+            if (ind.style.transform)
+                ind.style.transform = '';
             this._ready = false;
+            return;
+        }
+        if (this._isHidden()) {
+            const recheck = this._ready || hadRaf;
+            this._cancelGlide(ind);
+            if (ind.style.transform)
+                ind.style.transform = '';
+            this._ready = false;
+            // Same-frame hide -> mutate -> unhide keeps _list's box, so ResizeObserver won't fire.
+            const win = recheck ? this.ownerDocument?.defaultView : null;
+            if (typeof win?.requestAnimationFrame === 'function') {
+                this._indRaf = win.requestAnimationFrame(() => {
+                    this._indRaf = 0;
+                    if (this._ac && !this._ac.signal.aborted && !this._isHidden())
+                        this._placeInd(true);
+                });
+            }
             return;
         }
         const lr = list.getBoundingClientRect(), ar = anc.getBoundingClientRect();
         const sized = ar.width > 0 && ar.height > 0;
-        ind.hidden = false;
         if (instant || !this._ready || !sized) {
-            this._gac?.abort();
-            this._gac = null;
-            ind.getAnimations?.().forEach((a) => a.cancel());
-            ind.style.transform = '';
+            // Complete all style/layout reads (and WAAPI cancel) before dirtying `ind`.
+            this._cancelGlide(ind);
+            if (!sized) {
+                if (!ind.hidden)
+                    ind.hidden = true;
+                if (ind.style.transform)
+                    ind.style.transform = '';
+                this._ready = false;
+                return;
+            }
             const d = this.closest('[dir]')?.getAttribute('dir');
             const rtl = d === 'rtl' || (d !== 'ltr' && this.ownerDocument.defaultView?.getComputedStyle?.(list)?.direction === 'rtl');
             const x = rtl ? lr.right - ar.right - list.scrollLeft : ar.left - lr.left + list.scrollLeft;
             const y = ar.top - lr.top + list.scrollTop;
+            if (ind.hidden)
+                ind.hidden = false;
+            if (ind.style.transform)
+                ind.style.transform = '';
             ind.style.setProperty('--_ind-x', `${x}px`);
             ind.style.setProperty('--_ind-y', `${y}px`);
             ind.style.setProperty('--_ind-w', `${ar.width}px`);
             ind.style.setProperty('--_ind-h', `${ar.height}px`);
-            this._ready = sized;
+            this._ready = true;
             return;
         }
+        if (ind.hidden)
+            ind.hidden = false;
         if (!this._gac) {
             const gac = (this._gac = new AbortController());
             this._ac?.signal.addEventListener('abort', () => gac.abort(), { once: true, signal: gac.signal });

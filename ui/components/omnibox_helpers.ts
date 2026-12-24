@@ -2,6 +2,7 @@
  * Domain-free Omnibox query routing, multi-token fuzzy/prefix/acronym scoring,
  * match-span extraction, category grouping, and version-memoized source caching.
  */
+import { getWebStorage } from '../core/idb';
 import type { JsonValue, UiState } from '../core/state';
 import {
   type PageSearchQuery,
@@ -645,7 +646,7 @@ function readPersistedMap(key: string): Record<string, JsonValue> {
   const sv = persistHost.state?.local<Record<string, JsonValue>>('persisted', key, {}).peek();
   if (sv && typeof sv === 'object' && !Array.isArray(sv)) return { ...sv };
   try {
-    const p: unknown = JSON.parse(globalThis.localStorage?.getItem(key) ?? 'null');
+    const p: unknown = JSON.parse(getWebStorage('local')?.getItem(key) ?? 'null');
     if (p && typeof p === 'object' && !Array.isArray(p)) return { ...(p as Record<string, JsonValue>) };
   } catch { /* storage unavailable */ }
   return { ...(memStore.get(key) ?? {}) };
@@ -657,8 +658,9 @@ function writePersistedMap(key: string, next: Record<string, JsonValue>): void {
   if (!persistHost.persist) return;
   if (persistHost.state) persistHost.state.local<Record<string, JsonValue>>('persisted', key, {}).value = out;
   try {
-    if (!Object.keys(out).length) globalThis.localStorage?.removeItem(key);
-    else globalThis.localStorage?.setItem(key, JSON.stringify(out));
+    const st = getWebStorage('local');
+    if (!Object.keys(out).length) st?.removeItem(key);
+    else st?.setItem(key, JSON.stringify(out));
   } catch { /* noop */ }
 }
 export const loadTargetDraft = (bucket: string, scopeId: string): string => {

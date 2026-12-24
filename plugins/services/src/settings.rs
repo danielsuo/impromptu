@@ -284,6 +284,12 @@ pub struct SettingsSectionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_group_title: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contracts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled_field: Option<SettingFieldView>,
     pub fields: Vec<SettingFieldView>,
 }
@@ -352,6 +358,25 @@ pub struct SettingsSectionSpec {
 pub struct SettingsCatalog {
     sections: Vec<SettingsSectionSpec>,
     by_path: BTreeMap<String, SettingFieldSpec>,
+    setup_secrets: BTreeMap<String, BTreeSet<String>>,
+    plugin_contracts: BTreeMap<String, BTreeMap<String, u32>>,
+}
+
+pub const CONTRACT_AGENT_RUNTIME: &str = "agent_runtime";
+pub const SETTINGS_GROUP_AGENT_RUNTIMES: &str = "agent_runtimes";
+pub const SETTINGS_GROUP_AGENT_RUNTIMES_TITLE: &str = "Agent Runtimes";
+
+fn resolve_contract_group(
+    contracts: &BTreeMap<String, u32>,
+) -> (Option<String>, Option<String>) {
+    if contracts.get(CONTRACT_AGENT_RUNTIME) == Some(&1) {
+        (
+            Some(SETTINGS_GROUP_AGENT_RUNTIMES.to_string()),
+            Some(SETTINGS_GROUP_AGENT_RUNTIMES_TITLE.to_string()),
+        )
+    } else {
+        (None, None)
+    }
 }
 
 /// Resolved target of a settings path against [`SettingsCatalog`].
@@ -965,6 +990,23 @@ impl SettingsCatalog {
         self.sections.iter().find(|s| s.id == id)
     }
 
+    /// Returns `(plugin_id, secret_key)` when `segments` attempts to write a declared
+    /// `[[setup.secrets]]` key into `config.toml` (e.g. `plugins.<id>.<KEY>` or
+    /// `plugins.<id>.env.<KEY>` or `plugins.policy.<id>.env.<KEY>`).
+    pub fn matching_setup_secret<'a>(&'a self, segments: &[String]) -> Option<(&'a str, &'a str)> {
+        let (plugin, leaf) = match segments {
+            [p, id, leaf] if p == "plugins" => (id.as_str(), leaf.as_str()),
+            [p, id, env, leaf] if p == "plugins" && env == "env" => (id.as_str(), leaf.as_str()),
+            [p, pol, id, env, leaf] if p == "plugins" && pol == "policy" && env == "env" => {
+                (id.as_str(), leaf.as_str())
+            }
+            _ => return None,
+        };
+        let (pid, keys) = self.setup_secrets.get_key_value(plugin)?;
+        let matched = keys.iter().find(|k| k.eq_ignore_ascii_case(leaf))?;
+        Some((pid.as_str(), matched.as_str()))
+    }
+
     /// Resolves `path` to either a declared field or a dynamic `record_map` leaf.
     pub fn resolve_target(&self, path: &str) -> Result<Option<ResolvedSettingTarget>, String> {
         let segs = split_setting_path(path)?;
@@ -1225,6 +1267,15 @@ impl SettingsCatalog {
 
     /// Registers a discovered [`PluginSpec`]'s `[config_schema]` and every `[[groups]]` schema.
     pub fn add_plugin_spec(&mut self, spec: &PluginSpec) {
+        if let Some(ref setup) = spec.setup {
+            if !setup.secrets.is_empty() {
+                let entry = self.setup_secrets.entry(spec.name.clone()).or_default();
+                for s in &setup.secrets {
+                    entry.insert(s.key.clone());
+                    entry.insert(s.effective_env_var().to_string());
+                }
+            }
+        }
         let plugin_owner = SettingOwner::plugin(
             spec.name.clone(),
             spec.kind,
@@ -1240,6 +1291,10 @@ impl SettingsCatalog {
             )
         });
 
+        if !spec.contracts.is_empty() {
+            self.plugin_contracts
+                .insert(spec.name.clone(), spec.contracts.clone());
+        }
         let mut primary_enabled_attached = false;
         if let Some(schema) = spec
             .config_schema
@@ -2202,6 +2257,13 @@ pub fn build_settings_snapshot(params: SnapshotBuildParams<'_>) -> SettingsSnaps
             }
             fields.push(v);
         }
+        let contracts = sec
+            .plugin
+            .as_deref()
+            .and_then(|p| params.catalog.plugin_contracts.get(p))
+            .cloned()
+            .unwrap_or_default();
+        let (contract_group, contract_group_title) = resolve_contract_group(&contracts);
         sections.push(SettingsSectionView {
             id: sec.id.clone(),
             category: sec.category,
@@ -2209,6 +2271,9 @@ pub fn build_settings_snapshot(params: SnapshotBuildParams<'_>) -> SettingsSnaps
             description: sec.description.clone(),
             order: sec.order,
             plugin: sec.plugin.clone(),
+            contract_group,
+            contract_group_title,
+            contracts,
             enabled_field,
             fields,
         });

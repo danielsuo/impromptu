@@ -842,19 +842,31 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     ac.abort();
   });
 
-  it('7. scopes thread search via resolveChatPageSearchScope, split scope chips & registerPageSearchHost, syncs ARIA, and expands matching disclosures', async () => {
-    // resolveChatPageSearchScope targets open non-hidden thread when mobile (<768px), focused, or omnibox-targeted.
-    assert.equal(wb.resolveChatPageSearchScope({ thread: '', viewportWidth: 443 }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: '', viewportWidth: 1440, threadTargeted: true }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 375 }), 'thread');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 443 }), 'thread');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 767 }), 'thread');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 443, threadHidden: true }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadHidden: true, threadTargeted: true }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 768 }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440 }), 'feed');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadTargeted: true }), 'thread');
-    assert.equal(wb.resolveChatPageSearchScope({ thread: 't1', viewportWidth: 1440, threadFocused: true }), 'thread');
+  it('7. scopes split detail search via resolvePageSearchScope, split scope chips & registerPageSearchHost, syncs ARIA, and expands matching disclosures', async () => {
+    // resolvePageSearchScope targets open non-hidden split detail when stacked (< stackBelowPx), focused, or omnibox-targeted.
+    const chatPage = wb.normalizeWorkbenchPageInput({
+      id: 'chat',
+      plugin: 'swarm',
+      title: 'Chat',
+      icon: 'message-circle',
+      layout: 'split',
+      widget: 'swarm.feed',
+      detailWidget: 'swarm.thread',
+      detailParam: 'thread',
+      params: ['channel', 'thread', 'q'],
+      split: { stackBelowPx: 768, drawerBelowPx: 1120 },
+    })!;
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: '' }, viewportWidth: 443 }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: '' }, viewportWidth: 1440, detailTargeted: true }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 375 }), 'detail');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 443 }), 'detail');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 767 }), 'detail');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 443, detailHidden: true }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 1440, detailHidden: true, detailTargeted: true }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 768 }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 1440 }), 'page');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 1440, detailTargeted: true }), 'detail');
+    assert.equal(wb.resolvePageSearchScope({ page: chatPage, params: { view: 'chat', thread: 't1' }, viewportWidth: 1440, detailFocused: true }), 'detail');
 
     const doc = new FakeDoc();
     doc.documentElement.setAttribute('data-motion', 'reduce');
@@ -930,17 +942,17 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
       getViewMeta: () => chatMeta,
       getScopes: () => (showSplit
         ? [
-            { id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID, filterBox: null },
+            { id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: 'search-thread', filterBox: null },
             { id: 'chat', label: 'Chat', root: feedPane as unknown as HTMLElement, meta: chatMeta, actionId: 'filter' },
           ]
-        : [{ id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID, filterBox: null }]),
+        : [{ id: 'thread', label: 'Thread', root: threadPane as unknown as HTMLElement, meta: threadMeta, actionId: 'search-thread', filterBox: null }]),
       routeKey,
       signal: ac.signal,
     });
     helpers.registerPageSearchHost(shell as unknown as Element, (req) => {
       ctrl.toggle({
         trigger: req.trigger ?? null,
-        actionId: req.actionId ?? wb.THREAD_PAGE_SEARCH_ACTION_ID,
+        actionId: req.actionId ?? 'search-thread',
         scopeId: 'thread',
         filterBox: null,
         scopeRoot: req.scopeRoot,
@@ -953,7 +965,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     assert.equal(helpers.requestPageSearch({
       scopeRoot: threadPane as unknown as HTMLElement,
       trigger: threadTrigger as unknown as HTMLElement,
-      actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID,
+      actionId: 'search-thread',
     }), true);
 
     assert.equal(box.dataset['searchView'], 'thread');
@@ -988,7 +1000,7 @@ describe('page-scoped omnibox helpers, Settings index, routing & controller (tas
     helpers.requestPageSearch({
       scopeRoot: threadPane as unknown as HTMLElement,
       trigger: threadTrigger as unknown as HTMLElement,
-      actionId: wb.THREAD_PAGE_SEARCH_ACTION_ID,
+      actionId: 'search-thread',
     });
     const scopeChips = box.querySelectorAll('[data-part="page-search-scope"]');
     assert.deepEqual(scopeChips.map((c) => `${c.dataset['scopeId']}:${c.getAttribute('aria-pressed')}`), ['thread:true', 'chat:false']);

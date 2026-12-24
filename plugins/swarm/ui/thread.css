@@ -4,7 +4,7 @@
     from { opacity: 0; transform: translateX(var(--_x, var(--imp-space-2))); }
   }
 
-  @scope (.swarm-thread) to (imp-frame, imp-markdown, imp-dialog) {
+  @scope (.swarm-thread, .swarm-agent-pane) to (imp-frame, imp-markdown, imp-dialog) {
     :scope {
       display: flex;
       flex-direction: column;
@@ -15,14 +15,13 @@
       min-block-size: 0;
       border-inline-start: var(--imp-border-width) solid var(--imp-border);
       background: var(--imp-surface-1);
+      overflow-x: clip;
+      font-variant-numeric: tabular-nums lining-nums;
+      animation: swarm-thread-enter var(--imp-duration-normal) var(--imp-ease-spring);
     }
 
     :scope:dir(rtl) { --_x: calc(0px - var(--imp-space-2)); }
 
-    .imp-message-footer {
-      display: none;
-    }
-    :scope:where(:not([hidden])) { animation: swarm-thread-enter var(--imp-duration-normal) var(--imp-ease-spring); }
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { animation: none; }
     @media (prefers-reduced-motion: reduce) { :root:not([data-motion='full']) :scope { animation: none; } }
 
@@ -30,12 +29,13 @@
       padding-block-end: max(var(--imp-inset-kb, 0px), var(--imp-inset-bottom, 0px));
     }
 
+    .imp-message-footer,
     :scope[hidden],
     :scope [hidden] {
       display: none;
     }
 
-    :scope:is([data-layout='drawer'], [data-layout='stack']) {
+    :scope[data-layout]:not([data-layout='split']) {
       inline-size: 100%;
       border-inline-start: 0;
       animation: none;
@@ -61,7 +61,6 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-variant-numeric: tabular-nums lining-nums;
     }
 
     .swarm-thread-title:has(+ div:not([hidden])) {
@@ -73,7 +72,6 @@
       flex: 0 0 auto;
       font-size: var(--imp-fs-xs);
       color: var(--imp-fg-muted);
-      font-variant-numeric: tabular-nums lining-nums;
       white-space: nowrap;
     }
 
@@ -87,6 +85,7 @@
       block-size: 100%;
       min-inline-size: 0;
       min-block-size: 0;
+      contain: layout style;
     }
 
     .swarm-replies-divider {
@@ -97,7 +96,6 @@
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-medium);
       color: var(--imp-fg-muted);
-      font-variant-numeric: tabular-nums lining-nums;
       user-select: none;
     }
 
@@ -140,11 +138,11 @@
       min-block-size: 0;
     }
 
-    .swarm-chat-thread-slot[hidden] {
+    :scope [hidden] {
       display: none;
     }
 
-    :scope:is([data-layout='drawer'], [data-layout='stack']) .swarm-chat-thread-slot {
+    :scope[data-layout]:not([data-layout='split']) .swarm-chat-thread-slot {
       inline-size: 100%;
     }
   }

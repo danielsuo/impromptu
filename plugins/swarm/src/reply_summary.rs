@@ -238,162 +238,12 @@ fn normalize_explicit_mention(raw: &str) -> Option<String> {
     Some(s.to_ascii_lowercase())
 }
 
-const MAX_EMBED_MASK_PASSES: usize = 32;
-
-fn collect_code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let mut ranges = Vec::new();
-    let mut code_depth = 0usize;
-    for (ev, range) in Parser::new(text).into_offset_iter() {
-        match ev {
-            Event::Start(Tag::CodeBlock(_)) => {
-                code_depth += 1;
-                ranges.push(range);
-            }
-            Event::End(TagEnd::CodeBlock) => code_depth = code_depth.saturating_sub(1),
-            Event::Code(_) => ranges.push(range),
-            _ if code_depth > 0 => ranges.push(range),
-            _ => {}
-        }
-    }
-    ranges
-}
-
-fn in_ranges(pos: usize, ranges: &[std::ops::Range<usize>]) -> bool {
-    ranges.iter().any(|r| r.contains(&pos))
-}
-
-fn find_closed_embeds(
-    text: &str,
-    code_ranges: &[std::ops::Range<usize>],
-    first_only: bool,
-) -> Vec<std::ops::Range<usize>> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' || in_ranges(i, code_ranges) {
-            i += 1;
-            continue;
-        }
-        let rest = &text[i + 1..];
-        let matched = if starts_with_ci(rest, "html-inline") {
-            Some(("html-inline".len(), "</html-inline>"))
-        } else if starts_with_ci(rest, "html-widget") {
-            Some(("html-widget".len(), "</html-widget>"))
-        } else {
-            None
-        };
-        let Some((name_len, close_tag)) = matched else {
-            i += 1;
-            continue;
-        };
-        let after = i + 1 + name_len;
-        let Some(&next_b) = bytes.get(after) else { break };
-        if next_b != b'>' && !next_b.is_ascii_whitespace() {
-            i = after;
-            continue;
-        }
-        let Some(rel_gt) = bytes[after..].iter().position(|&b| b == b'>') else {
-            break;
-        };
-        let open_end = after + rel_gt + 1;
-        let mut search = open_end;
-        let mut found_end = None;
-        while search + close_tag.len() <= bytes.len() {
-            if bytes[search] == b'<'
-                && !in_ranges(search, code_ranges)
-                && starts_with_ci(&text[search..], close_tag)
-            {
-                found_end = Some(search + close_tag.len());
-                break;
-            }
-            search += 1;
-        }
-        if let Some(close_end) = found_end {
-            out.push(i..close_end);
-            if first_only {
-                break;
-            }
-            i = close_end;
-        } else {
-            i = open_end;
-        }
-    }
-    out
-}
-
-/// Strips closed `<html-inline>`/`<html-widget>` blocks (outside code spans/blocks) and then
-/// delegates to [`crate::wake_router::strip_markdown_code`].
-///
-/// Removing one embed per pass prevents a standalone `</html-widget>` line from opening a
-/// CommonMark type-7 HTML block that would swallow immediately following prose or code spans.
-fn strip_code_and_embeds(text: &str) -> String {
-    if !text.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<html-")) {
-        return crate::wake_router::strip_markdown_code(text);
-    }
-    let mut buf = text.to_string();
-    for pass in 0..MAX_EMBED_MASK_PASSES {
-        let code_ranges = collect_code_ranges(&buf);
-        let spans = find_closed_embeds(&buf, &code_ranges, pass + 1 < MAX_EMBED_MASK_PASSES);
-        if spans.is_empty() {
-            break;
-        }
-        for span in spans.into_iter().rev() {
-            let repl = if buf[span.clone()].contains('\n') { "\n" } else { " " };
-            buf.replace_range(span, repl);
-        }
-    }
-    crate::wake_router::strip_markdown_code(&buf)
-}
-
-fn is_blocked_lead(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'.' | b'_' | b'%' | b'+' | b'/' | b'=' | b':' | b'&' | b'?' | b'#' | b'@' | b'\\' | b'-'
-        )
-}
-
 fn is_mention_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
-fn is_inside_url(bytes: &[u8], at_start: usize) -> bool {
-    let mut i = at_start;
-    while i > 0 {
-        let b = bytes[i - 1];
-        if b.is_ascii_whitespace() || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`') {
-            break;
-        }
-        i -= 1;
-    }
-    if i >= at_start {
-        return false;
-    }
-    let lower = String::from_utf8_lossy(&bytes[i..at_start]).to_ascii_lowercase();
-    if lower.contains("mailto:") || lower.contains("www.") {
-        return true;
-    }
-    let lb = lower.as_bytes();
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find("://") {
-        let idx = pos + rel;
-        let mut s = idx;
-        while s > 0 && (lb[s - 1].is_ascii_alphanumeric() || matches!(lb[s - 1], b'+' | b'.' | b'-'))
-        {
-            s -= 1;
-        }
-        if lb[s..idx].iter().any(u8::is_ascii_alphabetic) {
-            return true;
-        }
-        pos = idx + 3;
-    }
-    false
-}
-
 /// Extracts unique lowercase non-role direct-mention candidates from `body.to` and prose,
-/// mirroring `plugins/swarm/ui/tokens.ts` (`extractMentions` + `isSelfMentionTarget`).
+/// mirroring `plugins/swarm/src/wake_router.rs` and `plugins/swarm/ui/tokens.ts`.
 fn extract_node_mentions(node: &Node, raw_body: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(arr) = node.body.get("to").and_then(Value::as_array) {
@@ -406,11 +256,13 @@ fn extract_node_mentions(node: &Node, raw_body: &str) -> Vec<String> {
     if !raw_body.contains('@') || out.len() >= MAX_REPLY_SUMMARY_MENTIONS {
         return out;
     }
-    let prose = strip_code_and_embeds(raw_body);
+    let prose = crate::mention_mask::strip_markdown_code(raw_body);
     let bytes = prose.as_bytes();
+    let mut url_cache: (usize, usize, Option<usize>) = (0, 0, None);
     let mut i = 0;
     while i < bytes.len() && out.len() < MAX_REPLY_SUMMARY_MENTIONS {
-        if bytes[i] != b'@' || (i > 0 && is_blocked_lead(bytes[i - 1])) {
+        if bytes[i] != b'@' || (i > 0 && crate::mention_mask::is_blocked_mention_lead(bytes[i - 1]))
+        {
             i += 1;
             continue;
         }
@@ -419,11 +271,9 @@ fn extract_node_mentions(node: &Node, raw_body: &str) -> Vec<String> {
             i = start;
             continue;
         }
-        // Skip `@role:<name>` without emitting bare `role`.
-        if starts_with_ci(&prose[start..], "role:")
-            && bytes.get(start + 5).is_some_and(u8::is_ascii_alphanumeric)
-        {
-            let mut end = start + 6;
+        // Skip `@role:<name>` (and bare `@role:`) without emitting bare `role`.
+        if starts_with_ci(&prose[start..], "role:") {
+            let mut end = start + 5;
             while end < bytes.len() && is_mention_char(bytes[end]) {
                 end += 1;
             }
@@ -431,13 +281,24 @@ fn extract_node_mentions(node: &Node, raw_body: &str) -> Vec<String> {
             continue;
         }
         let mut end = start + 1;
-        while end < bytes.len() && end - start < MAX_MENTION_LEN && is_mention_char(bytes[end]) {
+        while end < bytes.len() && is_mention_char(bytes[end]) {
             end += 1;
         }
-        let blocked_tail = bytes.get(end).is_some_and(|&b| is_mention_char(b) || b == b'@');
-        if !blocked_tail && !is_inside_url(bytes, i) {
-            let clean = prose[start..end].trim_end_matches('.');
-            if !clean.is_empty() {
+        let has_colon_suffix = if bytes.get(end) == Some(&b':') {
+            let mut k = end + 1;
+            while k < bytes.len() && matches!(bytes[k], b'.' | b':' | b'-') {
+                k += 1;
+            }
+            bytes.get(k).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        } else {
+            false
+        };
+        if !has_colon_suffix
+            && bytes.get(end) != Some(&b'@')
+            && !crate::mention_mask::is_inside_url_span(bytes, i, &mut url_cache)
+        {
+            let clean = prose[start..end].trim_end_matches(['.', '-']);
+            if !clean.is_empty() && clean.len() <= MAX_MENTION_LEN {
                 push_mention(&mut out, clean.to_ascii_lowercase());
             }
         }

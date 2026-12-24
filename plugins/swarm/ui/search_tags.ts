@@ -14,11 +14,27 @@ import {
   sanitizeNodeSearchTag,
   splitSearchTagTokens,
 } from '@imp/components/omnibox_helpers.js';
+import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import type { ImpStateCard } from '@imp/components/state_card.js';
-import { type ReadonlySignal, type Signal, computed, signal, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { JsonValue } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import type { SwarmSharedBus } from './bus.js';
+import { type AnyUiState, type SwarmSharedBus, acquireSwarmBus, queryNodes } from './bus.js';
+import { mergeChannelNodes } from './channel_crud.js';
+import {
+  type SwarmCachePartition,
+  type SwarmOfflineCacheLike,
+  getSharedOfflineCache,
+  isSwarmAuthBlocked,
+  syncClearFilterAction,
+} from './channel_mute.js';
+import {
+  CHANNEL_QUERY_TAGS,
+  MAIN_CHANNEL,
+  buildVisibleChannels,
+  projectPluginChannels,
+  projectUserChannels,
+} from './channels.js';
 import {
   type AgentActiveThread,
   type AgentStatusFilter,
@@ -29,8 +45,38 @@ import {
   buildThreadRows,
   filterAgents,
   filterOmniMessages,
+  stripAgentPrincipal,
 } from './graph.js';
-import { isDirectSelfMention } from './mentions.js';
+import { DEFAULT_HISTORY_PAGE_SIZE, type HistoryPager } from './history.js';
+import {
+  type FeedPrefetchSnapshot,
+  type SwarmNetworkConnectionLike,
+  type SwarmPrefetchGateInput,
+  type SwarmPrefetchPool,
+  type SwarmPrefetchTask,
+  type SwarmPrefetcher,
+  type SwarmPrefetcherOptions,
+  bindIntentPrefetch,
+  canSwarmPrefetch,
+  createSwarmPrefetcher,
+  createThreadPrefetchTaskFactory,
+  getSwarmPrefetchPool,
+  threadPrefetchRev,
+} from './embed_pool.js';
+import {
+  SWARM_PREFETCH_DWELL_MS,
+  SWARM_PREFETCH_FRESH_MS,
+  SWARM_PREFETCH_IDLE_TOP_N,
+  SWARM_PREFETCH_MAX_CONCURRENCY,
+  SWARM_PREFETCH_NAV_YIELD_MS,
+  type SwarmPrefetchDwellSource,
+  clearHydratedThreads,
+  isDirectSelfMention,
+  pickTopUnreadThreads,
+  resolveThreadPrefetchTarget,
+  retainWarmThreadLru,
+  warmThreadLruSize,
+} from './mentions.js';
 import { createStreamRowStabilizer } from './message_body.js';
 import {
   TAG_SWARM_WAKE,
@@ -542,12 +588,20 @@ export function createThreadSearch(opts: {
   };
 
   let emptyCard: ImpStateCard | null = null;
+  let clearBtn: ImpButton | null = null;
+  const dismissEmpty = (): void => {
+    if (!emptyCard) return;
+    emptyCard.hidden = true;
+    if (clearBtn) syncClearFilterAction(emptyCard, clearBtn, false);
+  };
   const hideEmpty = (): void => {
-    if (emptyCard) emptyCard.hidden = true;
+    dismissEmpty();
     delete wrap.dataset['filterActive'];
     delete wrap.dataset['filterQuery'];
   };
   const showEmpty = (q: string): void => {
+    const clean = q.trim();
+    if (!clean) { dismissEmpty(); return; }
     if (!emptyCard) {
       emptyCard = doc.createElement('imp-state-card') as ImpStateCard;
       emptyCard.className = 'swarm-thread-state';
@@ -555,16 +609,16 @@ export function createThreadSearch(opts: {
       emptyCard.kind = 'empty';
       emptyCard.icon = 'search';
       emptyCard.setAttribute('title', 'No matching messages');
-      const btn = doc.createElement('imp-button') as ImpButton;
-      btn.variant = 'secondary';
-      btn.size = 'sm';
-      btn.dataset['action'] = 'clear-thread-filter';
-      btn.textContent = 'Clear filter';
-      btn.addEventListener('click', () => setFilter(''), { signal: ctx.signal });
-      emptyCard.appendChild(btn);
+      clearBtn = doc.createElement('imp-button') as ImpButton;
+      clearBtn.variant = 'secondary';
+      clearBtn.size = 'sm';
+      clearBtn.dataset['action'] = 'clear-thread-filter';
+      clearBtn.textContent = 'Clear filter';
+      clearBtn.addEventListener('click', () => setFilter(''), { signal: ctx.signal });
       feed.parentNode?.insertBefore(emptyCard, feed);
     }
-    emptyCard.description = `No messages in this thread matched "${q}".`;
+    if (clearBtn) syncClearFilterAction(emptyCard, clearBtn, true);
+    emptyCard.description = `No messages in this thread matched "${clean}".`;
     emptyCard.hidden = false;
     feed.hidden = true;
   };
@@ -677,7 +731,7 @@ export function createThreadSearch(opts: {
       wrap.dataset['filterActive'] = 'true';
       wrap.dataset['filterQuery'] = q;
       const rootMsg = vm.messagesById.get(vm.rootId) ?? null;
-      if (!rootMsg) { if (emptyCard) emptyCard.hidden = true; return vm.rows; }
+      if (!rootMsg) { dismissEmpty(); return vm.rows; }
       void readStore.state.value;
       const liveCur = readStore.cursorFor(vm.rootId, bus.readOverride.value, vm.rootChannel);
       const ctxFor = makeCtxFor(vm, readThreadWaiting(feed), liveCur);
@@ -687,7 +741,7 @@ export function createThreadSearch(opts: {
         showEmpty(q);
         return [];
       }
-      if (emptyCard) emptyCard.hidden = true;
+      dismissEmpty();
       const built = buildThreadRows(rootMsg, matchedReplies, undefined, opts.expandedAudits?.value);
       const raw = matchedReplies.length === 0 ? built.slice(0, 1) : built;
       return stab.stabilize(raw, vm.knowledge);
@@ -833,4 +887,290 @@ export function registerAgentsPageSearch(opts: {
       });
     },
   }, opts.signal);
+}
+
+export interface SwarmOmniboxConfig {
+  readonly enabled?: boolean;
+  readonly nodeTags?: readonly string[];
+  readonly excludeTags?: readonly string[];
+  readonly excludeTagPrefixes?: readonly string[];
+}
+
+const AGENT_GO_FILTERS: readonly (readonly [string, string, string])[] = [
+  ['all', 'All agents', 'Show the full agent roster'],
+  ['attention', 'Needs attention', 'Agents waiting on input or stalled'],
+  ['working', 'Working', 'Agents running an active turn'],
+  ['idle', 'Idle', 'Online agents ready for work'],
+  ['offline', 'Offline', 'Stopped or disconnected agents'],
+];
+
+/**
+ * Creates the opt-in `swarm.omnibox.go` provider (`>`) exposing visible Chat channels
+ * (`main`, user, and plugin channels) plus Agents status filters and live agents.
+ */
+export function createSwarmGoProvider(
+  state: AnyUiState,
+  opts: {
+    readonly signal: AbortSignal;
+    readonly document?: Document | null;
+    readonly view?: ReadonlySignal<string>;
+    readonly omniboxConfig?: SwarmOmniboxConfig;
+    readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
+  },
+): OmniboxProvider {
+  if (opts.omniboxConfig?.enabled !== true) {
+    return { id: 'swarm.omnibox.go', triggers: ['>'], query: () => [] };
+  }
+  const bus = opts.document ? acquireSwarmBus(opts.document, opts.signal) : null;
+  const chSig = queryNodes(state, undefined, opts.signal, CHANNEL_QUERY_TAGS);
+  const actorSig = queryNodes(state, undefined, opts.signal, ['actor', 'agent']);
+  const rec = (v: unknown): Record<string, unknown> | null =>
+    typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  const str = (r: Record<string, unknown> | null, k: string): string =>
+    typeof r?.[k] === 'string' ? (r[k] as string).trim() : '';
+  const clip = (s: string, max: number): string => {
+    const one = s.replace(/\s+/g, ' ').trim();
+    return one.length <= max ? one : `${one.slice(0, max - 1)}\u2026`;
+  };
+  return {
+    id: 'swarm.omnibox.go',
+    triggers: ['>'],
+    query: ({ query, signal }) => {
+      if (signal.aborted || opts.signal.aborted) return [];
+      const activeView = (opts.view?.peek() ?? bus?.route.peek().view ?? '').trim().toLowerCase();
+      const inChat = activeView === 'chat';
+      const inAgents = activeView === 'agents';
+      const hasQuery = query.trim().length > 0;
+      const chNodes = bus ? mergeChannelNodes(chSig.peek().items, bus.channelOverlay.peek()) : chSig.peek().items;
+      const visible = buildVisibleChannels(projectPluginChannels(chNodes), projectUserChannels(chNodes));
+      const activeCh = inChat && bus ? (bus.activeChannel.peek() || MAIN_CHANNEL) : '';
+      const out: OmniboxItem[] = visible.map((ch, idx) => ({
+        id: `swarm.go:channel:${ch.id}`,
+        label: `> ${ch.label}`,
+        description: clip(ch.description || (ch.source === 'plugin' ? 'Plugin channel' : 'Channel'), 72),
+        category: 'Channels',
+        icon: 'inbox',
+        badge: activeCh === ch.id ? 'Current' : 'channel',
+        keywords: [ch.id, ch.label, ...(ch.plugin ? [ch.plugin] : []), 'channel'],
+        scoreBoost: (inChat ? 560 : 260) - Math.min(40, idx),
+        onSelect: () => { opts.navigate?.({ view: 'chat', channel: ch.id === MAIN_CHANNEL ? '' : ch.id, thread: '' }); },
+      }));
+      if (inAgents || hasQuery) {
+        AGENT_GO_FILTERS.forEach(([status, label, description], idx) => {
+          out.push({
+            id: `swarm.go:agents:${status}`,
+            label,
+            description,
+            category: 'Agent filters',
+            icon: 'filter',
+            badge: 'Filter',
+            keywords: [status, label, 'agent', 'agents', 'filter'],
+            scoreBoost: (inAgents ? 560 : 120) - idx,
+            onSelect: () => { opts.navigate?.({ view: 'agents', status, q: '', agent: '', human: '', focus: '' }); },
+          });
+        });
+        const seen = new Set<string>();
+        for (const node of actorSig.peek().items) {
+          if (seen.size >= 60) break;
+          const tags = Array.isArray(node.tags) ? node.tags : [];
+          if (node.deleted || !tags.includes('agent') || tags.includes('human') || node.id.startsWith('human:')) continue;
+          const body = rec(node.body);
+          const name = stripAgentPrincipal(node.id || str(body, 'name'));
+          if (!name || seen.has(name)) continue;
+          seen.add(name);
+          const role = str(body, 'role') || str(rec(body?.['spec']), 'role') || tags.find((t) => t.startsWith('role:'))?.slice(5) || '';
+          const status = str(body, 'status') || str(rec(body?.['meta']), 'status') || (tags.includes('stopped') ? 'offline' : 'online');
+          const live = status === 'online' || status === 'working';
+          out.push({
+            id: `swarm.go:agent:${name}`,
+            label: `@${name}`,
+            description: [role, status].filter(Boolean).join(' \u00b7 ') || 'Agent',
+            category: 'Agents',
+            icon: 'bot',
+            badge: status,
+            keywords: [name, role, status, 'agent'],
+            scoreBoost: (inAgents ? 480 : 110) + (live ? 15 : 0),
+            onSelect: () => { opts.navigate?.({ view: 'agents', agent: name, human: '', focus: '' }); },
+          });
+        }
+      }
+      return out;
+    },
+  };
+}
+
+export {
+  SWARM_PREFETCH_DWELL_MS,
+  SWARM_PREFETCH_FRESH_MS,
+  SWARM_PREFETCH_IDLE_TOP_N,
+  SWARM_PREFETCH_MAX_CONCURRENCY,
+  SWARM_PREFETCH_NAV_YIELD_MS,
+  type SwarmNetworkConnectionLike,
+  type SwarmPrefetchDwellSource,
+  type SwarmPrefetchGateInput,
+  type SwarmPrefetchPool,
+  type SwarmPrefetchTask,
+  type SwarmPrefetcher,
+  type SwarmPrefetcherOptions,
+  bindIntentPrefetch,
+  canSwarmPrefetch,
+  createSwarmPrefetcher,
+  getSwarmPrefetchPool,
+  pickTopUnreadThreads,
+  resolveThreadPrefetchTarget,
+  warmThreadLruSize,
+};
+
+const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hidden="true"]';
+
+/** Wires `80 ms` hover/focus/`j,k` dwell, `0 ms` `pointerdown`, and P2 idle top-5 unread thread prefetch on `swarm.feed`. */
+export function attachFeedThreadPrefetch(opts: {
+  readonly doc: Document;
+  readonly wrap: HTMLElement;
+  readonly feed: HTMLElement;
+  readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'>;
+  readonly bus: object;
+  readonly history: Pick<HistoryPager, 'api' | 'state'> & { readonly hasCache?: boolean };
+  readonly inChatSig: ReadonlySignal<boolean>;
+  readonly activeThreadSig: ReadonlySignal<string>;
+  readonly activeChannelSig: ReadonlySignal<string>;
+  readonly unreadCounts: ReadonlySignal<ReadonlyMap<string, number>>;
+  readonly getStoreId: () => string;
+  readonly getViewer: () => string;
+  readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
+  readonly getCache?: () => SwarmOfflineCacheLike | null;
+  readonly getSnapshot: () => FeedPrefetchSnapshot;
+  readonly canFetch?: () => boolean;
+  readonly pageSize?: number;
+  readonly now?: () => number;
+  readonly idleFallbackMs?: number;
+  readonly navYieldMs?: number;
+  readonly getConnection?: () => SwarmNetworkConnectionLike | null | undefined;
+}): SwarmPrefetcher {
+  const { doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig, activeChannelSig, unreadCounts } = opts;
+  const sig = ctx.signal;
+  const limit = Math.max(1, Math.min(100, Math.trunc(opts.pageSize ?? DEFAULT_HISTORY_PAGE_SIZE)));
+  const now = opts.now ?? (() => Date.now());
+  const cacheOf = (): SwarmOfflineCacheLike | null =>
+    opts.getCache ? opts.getCache() : (history.hasCache === false ? null : getSharedOfflineCache());
+  retainWarmThreadLru(bus, sig);
+
+  const isInactive = (): boolean =>
+    !inChatSig.peek() || Boolean(wrap.hidden || wrap.closest?.(INACTIVE_PANE_SEL));
+  const makeTask = createThreadPrefetchTaskFactory({
+    bus,
+    api: history.api,
+    limit,
+    defaultChannel: MAIN_CHANNEL,
+    signal: sig,
+    now,
+    getCache: cacheOf,
+    getSync: () => ctx.state.sync?.peek(),
+    getStoreId: opts.getStoreId,
+    getViewer: opts.getViewer,
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    getActiveThread: () => activeThreadSig.peek().trim(),
+    getSnapshot: opts.getSnapshot,
+    ...(opts.canFetch ? { canFetch: opts.canFetch } : {}),
+  });
+
+  let lastIdleSig = '';
+  const pf = createSwarmPrefetcher({
+    doc,
+    sync: ctx.state.sync,
+    getStoreId: opts.getStoreId,
+    getViewer: opts.getViewer,
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    getCache: cacheOf,
+    isPaused: isInactive,
+    isBusy: () => history.state.peek().loading,
+    pool: getSwarmPrefetchPool(bus),
+    now,
+    ...(opts.idleFallbackMs !== undefined ? { idleFallbackMs: opts.idleFallbackMs } : {}),
+    ...(opts.navYieldMs !== undefined ? { navYieldMs: opts.navYieldMs } : {}),
+    ...(opts.getConnection ? { getConnection: opts.getConnection } : {}),
+    signal: sig,
+    ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}),
+    onWipe: () => { lastIdleSig = ''; clearHydratedThreads(bus); },
+  });
+
+  bindIntentPrefetch({
+    host: feed,
+    prefetcher: pf,
+    resolve: (t, kind) => resolveThreadPrefetchTarget(t, kind, untrack(opts.getSnapshot).graph.messagesById),
+    makeTask,
+    signal: sig,
+  });
+  feed.addEventListener('imp-select', (ev) => {
+    const raw = (ev as CustomEvent<{ readonly keys?: readonly string[] }>).detail?.keys?.[0]?.trim() ?? '';
+    const msgs = untrack(opts.getSnapshot).graph.messagesById;
+    const m = raw ? msgs.get(raw) : undefined;
+    const rootId = m ? (m.rootId || m.id) : '';
+    const root = rootId ? (msgs.get(rootId) ?? m) : undefined;
+    const task = root && root.replyCount > 0 ? makeTask(rootId) : null;
+    if (task) pf.dwell(task, 'focus');
+    else pf.cancelDwell('focus');
+  }, { signal: sig });
+  const defer = (): void => pf.deferIdle();
+  feed.addEventListener('scroll', defer, { capture: true, passive: true, signal: sig });
+  feed.addEventListener('wheel', defer, { passive: true, signal: sig });
+  feed.addEventListener('keydown', defer, { passive: true, signal: sig });
+
+  const scheduleTop = (force = false): void => {
+    if (sig.aborted || !pf.canPrefetch()) { lastIdleSig = ''; return; }
+    const snap = untrack(opts.getSnapshot);
+    const ch = activeChannelSig.peek();
+    const open = activeThreadSig.peek().trim();
+    const top = pickTopUnreadThreads(snap.channelMessages, unreadCounts.peek(), open, SWARM_PREFETCH_IDLE_TOP_N);
+    const tasks: SwarmPrefetchTask[] = [];
+    const parts: string[] = [];
+    for (const id of top) {
+      const t = makeTask(id);
+      if (t) { tasks.push(t); parts.push(`${id}@${threadPrefetchRev(snap, id)}`); }
+    }
+    const nextSig = `${ch}\0${parts.join(',')}`;
+    if (!force && nextSig === lastIdleSig) return;
+    lastIdleSig = nextSig;
+    pf.scheduleIdle(tasks);
+  };
+
+  const syncGateSig = computed<'live' | 'auth' | 'off'>(() => {
+    const s = ctx.state.sync?.value;
+    return isSwarmAuthBlocked(s) ? 'auth' : ((s?.phase ?? 'live') === 'live' ? 'live' : 'off');
+  });
+  let prevInChat: boolean | null = null;
+  let prevCh: string | null = null;
+  let prevThread: string | null = null;
+  effect(() => {
+    const inChat = inChatSig.value;
+    const ch = activeChannelSig.value;
+    const th = activeThreadSig.value.trim();
+    const counts = unreadCounts.value;
+    const snap = opts.getSnapshot();
+    const gate = syncGateSig.value;
+    void counts;
+    void snap.completeness;
+    void snap.queryHasMore;
+    void snap.queryNextCursor;
+    const navChanged = prevInChat !== null && (prevInChat !== inChat || prevCh !== ch || prevThread !== th);
+    const keepKey = prevInChat !== null && inChat && prevCh === ch && th && th !== prevThread ? th : undefined;
+    prevInChat = inChat;
+    prevCh = ch;
+    prevThread = th;
+    untrack(() => {
+      if (!inChat || gate !== 'live') {
+        lastIdleSig = '';
+        pf.cancelAll(gate === 'auth');
+        return;
+      }
+      if (navChanged) pf.yieldToNavigation(keepKey ? { keepKey } : undefined);
+      scheduleTop(navChanged);
+    });
+  }, { signal: sig, ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}) });
+
+  doc.addEventListener?.('visibilitychange', () => {
+    if (!doc.hidden && doc.visibilityState !== 'hidden') scheduleTop(true);
+  }, { signal: sig });
+
+  return pf;
 }

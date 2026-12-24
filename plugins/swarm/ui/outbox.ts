@@ -1,6 +1,6 @@
-// Unified causal outbox helpers for swarm messages, reactions, channels & read markers (specs/offline.md §5.2, M2.3-M2.4).
+// Unified causal outbox helpers for swarm messages, reactions, channels & read markers (specs/offline.md).
 
-import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/client.js';
+import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import type { UiState as MountUiState } from '@imp/core/mount.js';
 import { effect, untrack } from '@imp/core/reactive.js';
@@ -28,7 +28,13 @@ import type {
   ChannelsApiClient,
   ChannelsApiResult,
 } from './channel_crud.js';
-import { normalizeChannelParam } from './channel_mute.js';
+import {
+  getSharedOfflineCache,
+  invalidateSwarmGet,
+  normalizeChannelParam,
+  singleFlightGet,
+  wipeSwarmAuth,
+} from './channel_mute.js';
 import {
   type InlineOutboxHooks,
   type InlineOutboxState,
@@ -600,20 +606,35 @@ export function createChannelHttpRequester(opts?: {
     const sid = (opts?.getStoreId?.() ?? '').trim();
     const url = !sid || sid === 'default' ? path : `${path}?store_id=${encodeURIComponent(sid)}`;
     const opId = typeof body?.['client_op_id'] === 'string' ? body['client_op_id'] : '';
-    const fn = cl.fetch.bind(cl);
-    let res: Response;
+    const cache = opts?.fetchFn ? null : getSharedOfflineCache();
+    let ok: boolean, status: number, headers: Headers | null, text = '', parsed: unknown = null;
     try {
-      res = await fn(url, {
-        method,
-        cache: 'no-store',
-        headers: {
-          accept: 'application/json',
-          ...(body && { 'content-type': 'application/json' }),
-          ...(opId && { 'idempotency-key': opId }),
-        },
-        ...(body && { body: JSON.stringify(body) }),
-        ...(signal && { signal }),
-      });
+      if (method === 'GET') {
+        const r = await singleFlightGet(cl, url, { storeId: sid, signal, cache });
+        ok = r.ok; status = r.status; headers = r.headers; text = r.text; parsed = r.json;
+      } else {
+        const fn = cl.fetch.bind(cl);
+        const res = await fn(url, {
+          method,
+          cache: 'no-store',
+          headers: {
+            accept: 'application/json',
+            ...(body && { 'content-type': 'application/json' }),
+            ...(opId && { 'idempotency-key': opId }),
+          },
+          ...(body && { body: JSON.stringify(body) }),
+          ...(signal && { signal }),
+        });
+        ok = res.ok; status = res.status; headers = res.headers;
+        if (status === 401) wipeSwarmAuth(cache, sid);
+        if (ok) invalidateSwarmGet(cl, '/api/channels');
+        try {
+          text = await res.text();
+          if (text) parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+      }
     } catch (err) {
       const aborted = err instanceof Error && err.name === 'AbortError';
       const error = aborted
@@ -621,18 +642,10 @@ export function createChannelHttpRequester(opts?: {
         : (err instanceof Error && err.message ? err.message : 'Network request failed.');
       return { ok: false, status: 0, error, ...(aborted && { aborted: true }) };
     }
-    const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
-    let text = '';
-    let parsed: unknown = null;
-    try {
-      text = await res.text();
-      if (text) parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
+    const retryAfterMs = parseRetryAfterMs(headers?.get('retry-after') ?? null);
     const obj = isObj(parsed) ? parsed : null;
     const code = obj ? asStr(obj['code']) : '';
-    if (res.status === 202) {
+    if (status === 202) {
       return {
         ok: false,
         status: 202,
@@ -641,14 +654,14 @@ export function createChannelHttpRequester(opts?: {
         ...(retryAfterMs !== undefined && { retryAfterMs }),
       };
     }
-    if (!res.ok) {
+    if (!ok) {
       const error = (obj && (asStr(obj['error']) || asStr(obj['message'])))
         || text.trim()
-        || `Request failed (${res.status}).`;
+        || `Request failed (${status}).`;
       const sv = obj && typeof obj['server_version'] === 'number' ? obj['server_version'] : undefined;
       return {
         ok: false,
-        status: res.status,
+        status,
         error,
         ...(code && { code }),
         ...(retryAfterMs !== undefined && { retryAfterMs }),
@@ -659,7 +672,7 @@ export function createChannelHttpRequester(opts?: {
     const deduped = obj && typeof obj['deduped'] === 'boolean' ? obj['deduped'] : undefined;
     return {
       ok: true,
-      status: res.status,
+      status,
       data: obj ?? {},
       ...(seq !== undefined && { seq }),
       ...(deduped !== undefined && { deduped }),

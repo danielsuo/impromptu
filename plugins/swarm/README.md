@@ -13,10 +13,10 @@ Composable sub-agent supervision and cross-agent Store coordination plugins.
     `ActorBridge` (agent-scope Store sync, at-least-once post-turn watcher
     cursor commits, `InReviewReconciler` startup/periodic sweep for orphaned
     `status:in_review` tasks, restart ledger, node watches, escalation) plus
-    `TaskDispatcher` (`src/task_dispatch.rs`, opt-in bounded
-    task watcher/dispatcher with `PathLocks::patterns_overlap` file-lock
+    `TaskDispatcher` (`src/task_dispatch.rs`, opt-in bounded task
+    watcher/dispatcher with `PathLocks::patterns_overlap` file-lock
     serialization, WIP caps, `dev` sandbox spawning, role pools, and `>=2`
-    failure circuit breaker), `TaskDag`, `ReviewGate`, `WakeRouter`,
-    `PathLocks`, `PoolCaps`, `AttentionCap`, and the `Swarm` bundle hosted
-    in-process or via the out-of-process `impromptu-swarm` (`plugin.toml`,
-    `scope = "store"`) binary.
+    failure circuit breaker), `ReviewGate`, `WakeRouter`, `PathLocks`,
+    `PoolCaps`, `AttentionCap`, and the `Swarm` bundle hosted in-process or via
+    the out-of-process `impromptu-swarm` (`plugin.toml`, `scope = "store"`)
+    binary.

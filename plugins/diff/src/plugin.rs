@@ -334,6 +334,27 @@ fn json_output<T: Serialize>(value: &T) -> Result<Output, String> {
     Ok(Output { value: serde_json::to_value(value).map_err(|e| e.to_string())?, ..Default::default() })
 }
 
+async fn run_blocking_rpc<T, F>(f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, RpcError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, format!("diff worker join: {e}")))?
+}
+
+async fn run_blocking_tool<T, F>(f: F) -> Result<Output, String>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let resp = tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("diff worker join: {e}"))??;
+    json_output(&resp)
+}
+
 /// Agent-scoped Diff Mode capability plugin (`pub struct Diff`, bare domain noun per `AGENTS.md`).
 #[derive(Clone)]
 pub struct Diff {
@@ -392,11 +413,13 @@ pub fn build_diff_tools(slot: &DiffStoreSlot) -> Vec<Func> {
                 move |req: DiffListReq, inp: Input| {
                     let s = s.clone();
                     async move {
-                        let eng = s.engine_for_store(req.store.as_deref())?;
                         let (_cfg, fb) = s.current_config_and_caller();
                         let caller = resolve_input_caller(&inp, fb)?;
-                        let resp = eng.list(&caller, &req).map_err(String::from)?;
-                        json_output(&resp)
+                        run_blocking_tool(move || {
+                            let eng = s.engine_for_store(req.store.as_deref())?;
+                            eng.list(&caller, &req).map_err(String::from)
+                        })
+                        .await
                     }
                 },
             )
@@ -436,11 +459,13 @@ pub fn build_diff_tools(slot: &DiffStoreSlot) -> Vec<Func> {
                 move |req: DiffIngestSnapshotReq, inp: Input| {
                     let s = s.clone();
                     async move {
-                        let eng = s.engine_for_store(req.store.as_deref())?;
                         let (_cfg, fb) = s.current_config_and_caller();
                         let caller = resolve_input_caller(&inp, fb)?;
-                        let resp = eng.ingest_snapshot(&caller, &req).map_err(String::from)?;
-                        json_output(&resp)
+                        run_blocking_tool(move || {
+                            let eng = s.engine_for_store(req.store.as_deref())?;
+                            eng.ingest_snapshot(&caller, &req).map_err(String::from)
+                        })
+                        .await
                     }
                 },
             )
@@ -524,11 +549,13 @@ pub fn build_diff_tools(slot: &DiffStoreSlot) -> Vec<Func> {
                 move |req: DiffProgressReq, inp: Input| {
                     let s = s.clone();
                     async move {
-                        let eng = s.engine_for_store(req.store.as_deref())?;
                         let (_cfg, fb) = s.current_config_and_caller();
                         let caller = resolve_input_caller(&inp, fb)?;
-                        let resp = eng.progress(&caller, &req).map_err(String::from)?;
-                        json_output(&resp)
+                        run_blocking_tool(move || {
+                            let eng = s.engine_for_store(req.store.as_deref())?;
+                            eng.progress(&caller, &req).map_err(String::from)
+                        })
+                        .await
                     }
                 },
             )
@@ -546,11 +573,13 @@ pub fn build_diff_tools(slot: &DiffStoreSlot) -> Vec<Func> {
                 move |req: DiffReviewReq, inp: Input| {
                     let s = s.clone();
                     async move {
-                        let eng = s.engine_for_store(req.store.as_deref())?;
                         let (_cfg, fb) = s.current_config_and_caller();
                         let caller = resolve_input_caller(&inp, fb)?;
-                        let resp = eng.review(&caller, &req).map_err(String::from)?;
-                        json_output(&resp)
+                        run_blocking_tool(move || {
+                            let eng = s.engine_for_store(req.store.as_deref())?;
+                            eng.review(&caller, &req).map_err(String::from)
+                        })
+                        .await
                     }
                 },
             )
@@ -708,13 +737,13 @@ pub fn build_plugin_from_slot(slot: DiffStoreSlot) -> PluginBuilder {
         .tool_funcs(tool_funcs)
         .rpc_method(METHOD_DIFF_LIST, move |req: DiffListReq| {
             let s = s_list.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.list(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_SNAPSHOT, move |req: DiffSnapshotReq| {
             let s = s_snap.clone();
@@ -728,23 +757,23 @@ pub fn build_plugin_from_slot(slot: DiffStoreSlot) -> PluginBuilder {
         })
         .rpc_method(METHOD_DIFF_INGEST_SNAPSHOT, move |req: DiffIngestSnapshotReq| {
             let s = s_ingest_snap.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.ingest_snapshot(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_CAPTURE, move |req: DiffCaptureReq| {
             let s = s_cap.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.capture(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_FILE, move |req: DiffFileReq| {
             let s = s_file.clone();
@@ -768,23 +797,23 @@ pub fn build_plugin_from_slot(slot: DiffStoreSlot) -> PluginBuilder {
         })
         .rpc_method(METHOD_DIFF_PROGRESS, move |req: DiffProgressReq| {
             let s = s_prog.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.progress(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_REVIEW, move |req: DiffReviewReq| {
             let s = s_rev.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.review(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_REANCHOR, move |req: DiffReanchorReq| {
             let s = s_reanchor.clone();
@@ -798,53 +827,53 @@ pub fn build_plugin_from_slot(slot: DiffStoreSlot) -> PluginBuilder {
         })
         .rpc_method(METHOD_DIFF_INGEST_REVIEW, move |req: DiffIngestReviewReq| {
             let s = s_ingest_rev.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.ingest_review(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_SUBMIT_REVIEW, move |req: DiffSubmitReviewReq| {
             let s = s_submit.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (cfg, caller) = s.current_config_and_caller();
                 eng.submit_review(&caller, &cfg, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_REPLY, move |req: DiffReplyReq| {
             let s = s_reply.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.reply(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_ADDRESSED, move |req: DiffAddressedReq| {
             let s = s_addr.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.mark_addressed(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .rpc_method(METHOD_DIFF_RESOLVE, move |req: DiffResolveReq| {
             let s = s_resolve.clone();
-            async move {
+            run_blocking_rpc(move || {
                 let eng = s
                     .engine_for_store(req.store.as_deref())
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 let (_cfg, caller) = s.current_config_and_caller();
                 eng.resolve(&caller, &req).map_err(diff_err_to_rpc)
-            }
+            })
         })
         .on_hello(move |params, reply, _| {
             let flags = resolve_group_flags(&params.group_configs);

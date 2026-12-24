@@ -1,0 +1,36 @@
+// Shared zero-runtime SyncTransport type contracts used by frame-safe and host transports.
+
+import type { CommitErrorKind, CommitOp, EdgeRecord, EntityKey, Handle, JsonObject, JsonValue, NodeRecord, Precondition, SqlScalar, TableRowRecord } from '../idb.js';
+
+export type ResyncReason = 'gap_exceeded' | 'cursor_ahead' | 'store_changed' | 'schema_changed';
+export type ConnectionState = 'live' | 'reconnecting' | 'offline' | 'auth_required';
+export interface WireStoreMeta { readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; }
+export interface NodeQuerySpec { readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[]; readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly orderBy?: { readonly field: 'updated_at' | 'id' | `body.${string}`; readonly dir: 'asc' | 'desc' }; readonly limit?: number; readonly cursor?: string; }
+export type TableFilter = { readonly op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'like'; readonly col: string; readonly val: SqlScalar } | { readonly op: 'in'; readonly col: string; readonly vals: readonly SqlScalar[] } | { readonly op: 'is_null'; readonly col: string } | { readonly op: 'is_not_null'; readonly col: string };
+export interface TableQuerySpec { readonly kind: 'table'; readonly table: string; readonly pkCol?: string; readonly filters?: readonly TableFilter[]; readonly orderBy?: readonly { readonly col: string; readonly dir: 'asc' | 'desc' }[]; readonly limit?: number; readonly cursor?: string; }
+export type TransportReadQuery = NodeQuerySpec | TableQuerySpec | { readonly kind: 'node'; readonly id: string } | { readonly kind: 'table_get'; readonly table: string; readonly pk: string | number } | { readonly kind: 'edges'; readonly nodeId: string; readonly dir: 'out' | 'in'; readonly edgeKind?: string } | { readonly kind: 'tag_counts'; readonly prefix?: string } | { readonly kind: 'sync_meta' } | { readonly kind: 'snapshot'; readonly reads: readonly TransportReadQuery[] };
+export interface ReadSyncHeaders { readonly storeUid?: string; readonly schemaVersion?: number; readonly eventsFloorSeq?: number; }
+export type TransportReadResult =
+  | ({ readonly kind: 'nodes'; readonly items: readonly NodeRecord[]; readonly totalExact: number | null; readonly hasMore: boolean; readonly nextCursor: string | null; readonly asOfSeq: number } & ReadSyncHeaders)
+  | ({ readonly kind: 'table'; readonly items: readonly TableRowRecord[]; readonly totalExact: number | null; readonly hasMore: boolean; readonly nextCursor: string | null; readonly asOfSeq: number } & ReadSyncHeaders)
+  | ({ readonly kind: 'node'; readonly node: NodeRecord | null; readonly asOfSeq: number } & ReadSyncHeaders) | ({ readonly kind: 'edges'; readonly edges: readonly EdgeRecord[]; readonly asOfSeq: number } & ReadSyncHeaders) | ({ readonly kind: 'tag_counts'; readonly counts: Readonly<Record<string, number>>; readonly asOfSeq: number } & ReadSyncHeaders)
+  | { readonly kind: 'sync_meta'; readonly storeUid: string; readonly schemaVersion: number; readonly asOfSeq: number; readonly eventsFloorSeq: number } | { readonly kind: 'snapshot'; readonly storeUid: string; readonly schemaVersion: number; readonly asOfSeq: number; readonly eventsFloorSeq: number; readonly results: readonly TransportReadResult[] };
+export type SyncDeltaOp =
+  | { readonly kind: 'put_node'; readonly node: NodeRecord } | { readonly kind: 'patch_node'; readonly id: string; readonly patch: JsonObject; readonly version: number; readonly updated_at: number } | { readonly kind: 'delete_node'; readonly id: string; readonly version?: number } | { readonly kind: 'set_tags'; readonly id: string; readonly tags: readonly string[]; readonly version: number; readonly updated_at: number }
+  | { readonly kind: 'put_edge'; readonly edge: EdgeRecord } | { readonly kind: 'delete_edge'; readonly src: string; readonly dst: Handle; readonly edgeKind?: string }
+  | { readonly kind: 'table_put'; readonly row: TableRowRecord } | { readonly kind: 'table_patch'; readonly table: string; readonly pk: string | number; readonly fields: Readonly<Record<string, SqlScalar>>; readonly version?: number } | { readonly kind: 'table_delete'; readonly table: string; readonly pk: string | number }
+  | { readonly kind: 'emit_event'; readonly eventKind: string; readonly target: string; readonly payload?: JsonObject };
+export type InboundSyncEvent =
+  | { readonly kind: 'hello'; readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; readonly maxGap?: number; readonly bootId?: string; readonly uiVersion?: string; readonly stores?: readonly WireStoreMeta[] }
+  | { readonly kind: 'delta'; readonly storeId: string; readonly txSeq: number; readonly lastSeq: number; readonly ops: readonly SyncDeltaOp[]; readonly echoedOpIds?: readonly string[] }
+  | { readonly kind: 'resync'; readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly requestedSince?: number; readonly maxGap?: number }
+  | { readonly kind: 'status'; readonly state: ConnectionState; readonly silent?: boolean };
+export interface TransportCommitRequest { readonly storeId: string; readonly clientOpId: string; readonly preconditions: readonly Precondition[]; readonly ops: readonly CommitOp[]; }
+export type TransportCommitResult =
+  | { readonly ok: true; readonly headSeq: number; readonly nodeIds?: readonly string[]; readonly newVersions?: Readonly<Record<EntityKey, number>>; readonly deduplicated?: boolean; readonly outcomeTruncated?: boolean }
+  | { readonly ok: false; readonly kind: CommitErrorKind | 'network' | 'auth_required' | 'unknown'; readonly code?: string; readonly message: string; readonly sent?: boolean; readonly pending?: boolean; readonly retryAfterMs?: number; readonly seq?: number; readonly storeUid?: string; readonly serverVersion?: number; readonly serverRecord?: JsonValue; readonly serverNode?: NodeRecord | null; readonly serverRow?: TableRowRecord | null };
+export type OpProbeStatus = 'pending' | 'committed' | 'rejected' | 'unknown' | 'not_found';
+export interface OpProbeResult { readonly status: OpProbeStatus; readonly committed: boolean; readonly code?: string; readonly headSeq?: number; readonly bootId?: string; readonly outcome?: JsonValue; readonly error?: string; readonly notFound?: boolean; }
+export type SyncCursor = { readonly storeId: string; readonly storeUid?: string | null; readonly storeEpoch?: string | null; readonly sinceSeq: number; readonly schemaVersion?: number | null };
+export type ReadResultFor<Q extends TransportReadQuery> = Extract<TransportReadResult, { readonly kind: Q['kind'] extends 'table_get' ? 'table' : Q['kind'] }>;
+export interface SyncTransport { connect(cursor: SyncCursor, onEvent: (ev: InboundSyncEvent) => void, signal: AbortSignal): void; read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>>; commit(req: TransportCommitRequest, signal: AbortSignal): Promise<TransportCommitResult>; probeOp?(storeId: string, clientOpId: string, signal: AbortSignal): Promise<OpProbeResult>; }

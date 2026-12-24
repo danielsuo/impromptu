@@ -38,6 +38,8 @@ pub const OP_DEDUPE_MAX_ROWS: usize = 50_000;
 pub const OP_DEDUPE_PRUNE_BATCH: usize = 256;
 pub const OP_DEDUPE_MAX_OUTCOME_BYTES: usize = 64 * 1024;
 pub const MAX_SNAPSHOT_READS: usize = 64;
+/// Maximum serialized UTF-8 JSON byte size of `Node::body` inlined into `node.put` event payloads.
+pub const MAX_NODE_PUT_INLINE_BODY_BYTES: usize = 16 * 1024;
 const MAX_MERGE_PATCH_DEPTH: usize = 32;
 
 fn is_false(b: &bool) -> bool {
@@ -1387,6 +1389,30 @@ pub fn validate_snapshot_reads(reads: &[StoreRead]) -> Result<(), String> {
     Ok(())
 }
 
+struct BoundedJsonLen {
+    len: usize,
+    max: usize,
+}
+
+impl std::io::Write for BoundedJsonLen {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(buf.len());
+        if self.len > self.max {
+            return Err(std::io::Error::other("size limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_fits(val: &Value, max_bytes: usize) -> bool {
+    let mut counter = BoundedJsonLen { len: 0, max: max_bytes };
+    serde_json::to_writer(&mut counter, val).is_ok() && counter.len <= max_bytes
+}
+
 pub fn node_put_event_payload(
     id: &str,
     tags: &[String],
@@ -1409,6 +1435,11 @@ pub fn node_put_event_payload(
         .or_else(|| opt_trimmed_str(body["status"].as_str()))
     {
         obj.insert("status".into(), json!(v));
+    }
+    if serialized_json_fits(body, MAX_NODE_PUT_INLINE_BODY_BYTES) {
+        obj.insert("body".into(), body.clone());
+    } else {
+        obj.insert("body_omitted".into(), json!(true));
     }
     Value::Object(obj)
 }
@@ -2814,4 +2845,70 @@ pub fn default_query_incoming_tree<B: StoreBackend + ?Sized>(
         Vec::new()
     };
     Ok(IncomingTreeResult { items, has_more, next_before_ts, next_before_id, tag_entries })
+}
+
+#[cfg(test)]
+mod node_put_inline_tests {
+    use super::*;
+
+    fn body_of_exact_json_len(target: usize) -> Value {
+        let overhead = serde_json::to_vec(&json!({"d": ""})).unwrap().len();
+        assert!(target >= overhead);
+        let val = json!({"d": "x".repeat(target - overhead)});
+        assert_eq!(serde_json::to_vec(&val).unwrap().len(), target);
+        val
+    }
+
+    #[test]
+    fn node_put_event_payload_inlines_up_to_exact_16_kib_and_omits_above() {
+        let tags = vec!["task".to_string(), "status:in_progress".to_string()];
+
+        let small = json!({"title": "  Ship S1b  ", "n": 7});
+        let p_small = node_put_event_payload("n1", &tags, "human:owner", 3, &small);
+        assert_eq!(p_small["id"], "n1");
+        assert_eq!(p_small["tags"], json!(tags));
+        assert_eq!(p_small["owner"], "human:owner");
+        assert_eq!(p_small["version"], 3);
+        assert_eq!(p_small["title"], "Ship S1b");
+        assert_eq!(p_small["status"], "in_progress");
+        assert_eq!(p_small["body"], small);
+        assert!(p_small.get("body_omitted").is_none());
+
+        let exact = body_of_exact_json_len(MAX_NODE_PUT_INLINE_BODY_BYTES);
+        let p_exact = node_put_event_payload("n-exact", &tags, "human:owner", 4, &exact);
+        assert_eq!(p_exact["body"], exact);
+        assert!(p_exact.get("body_omitted").is_none());
+
+        let over = body_of_exact_json_len(MAX_NODE_PUT_INLINE_BODY_BYTES + 1);
+        let p_over = node_put_event_payload("n-over", &tags, "human:owner", 5, &over);
+        assert!(p_over.get("body").is_none());
+        assert_eq!(p_over["body_omitted"], json!(true));
+        assert_eq!(p_over["id"], "n-over");
+        assert_eq!(p_over["tags"], json!(tags));
+        assert_eq!(p_over["owner"], "human:owner");
+        assert_eq!(p_over["version"], 5);
+    }
+
+    #[test]
+    fn node_put_event_payload_measures_utf8_and_escaped_json_bytes() {
+        // Each 'é' is 2 UTF-8 bytes; each '\n' serializes to 2 JSON bytes (`\n`).
+        let overhead = serde_json::to_vec(&json!({"u": ""})).unwrap().len();
+        let rem = MAX_NODE_PUT_INLINE_BODY_BYTES - overhead;
+        assert_eq!(rem % 2, 0);
+
+        let utf8_exact = json!({"u": "é".repeat(rem / 2)});
+        assert_eq!(serde_json::to_vec(&utf8_exact).unwrap().len(), MAX_NODE_PUT_INLINE_BODY_BYTES);
+        let p_ok = node_put_event_payload("u1", &[], "agent:w", 1, &utf8_exact);
+        assert_eq!(p_ok["body"], utf8_exact);
+        assert!(p_ok.get("body_omitted").is_none());
+
+        let esc_over = json!({"u": format!("{}a", "\n".repeat(rem / 2))});
+        assert_eq!(
+            serde_json::to_vec(&esc_over).unwrap().len(),
+            MAX_NODE_PUT_INLINE_BODY_BYTES + 1
+        );
+        let p_omit = node_put_event_payload("u2", &[], "agent:w", 2, &esc_over);
+        assert!(p_omit.get("body").is_none());
+        assert_eq!(p_omit["body_omitted"], json!(true));
+    }
 }

@@ -12,6 +12,21 @@ pub(super) fn check_g1_dag(
     counts: &mut BTreeMap<&'static str, u64>,
     violations: &mut Vec<HealthViolation>,
 ) {
+    if root.join("contracts").exists() {
+        inc(counts, "l2_sibling_dep_edges");
+        push_violation(
+            violations,
+            ViolationInput {
+                gate_id: "G1",
+                severity: HealthSeverity::Error,
+                path: "contracts".into(),
+                line: None,
+                subject: "top-level-contracts-dir",
+                summary: "disallowed top-level `contracts/` directory".into(),
+                detail: "Keep two top-level tiers (`core/` + `plugins/`); pure wire schemas live in L1 substrate crates (e.g. `plugins/models::wire`).",
+            },
+        );
+    }
     let mut plugin_pkgs: BTreeSet<String> = BTreeSet::new();
     for p in plugins {
         if let Some(pkg) = &p.cargo_name {
@@ -26,6 +41,24 @@ pub(super) fn check_g1_dag(
             continue;
         };
         let is_l1 = L1_SUBSTRATE_CRATES.contains(&pkg.as_str());
+        if pkg == "impromptu_models" && p.cargo_deps.iter().any(|d| d == "reqwest") {
+            let cargo_rel = format!("{}/Cargo.toml", p.rel_dir);
+            let line =
+                fs::read_to_string(root.join(&cargo_rel)).ok().and_then(|raw| find_line_of(&raw, "reqwest"));
+            inc(counts, "l2_sibling_dep_edges");
+            push_violation(
+                violations,
+                ViolationInput {
+                    gate_id: "G1",
+                    severity: HealthSeverity::Error,
+                    path: cargo_rel,
+                    line,
+                    subject: "impromptu_models->reqwest",
+                    summary: "L1 substrate `impromptu_models` must not depend on `reqwest`".into(),
+                    detail: "Provider HTTP transports live in peer L2/L3 provider plugins (e.g. `plugins/gemini/`).",
+                },
+            );
+        }
         for dep in &p.cargo_deps {
             let is_workspace_crate = plugin_pkgs.contains(dep)
                 || matches!(
@@ -41,7 +74,18 @@ pub(super) fn check_g1_dag(
                     "impromptu_store" => {
                         matches!(dep.as_str(), "impromptu_core" | "impromptu_turn")
                     }
-                    _ => true,
+                    "impromptu_models" => matches!(
+                        dep.as_str(),
+                        "impromptu_core" | "impromptu_turn" | "impromptu_store"
+                    ),
+                    "impromptu_agents" => matches!(
+                        dep.as_str(),
+                        "impromptu_core"
+                            | "impromptu_store"
+                            | "impromptu_turn"
+                            | "impromptu_models"
+                    ),
+                    _ => false,
                 }
             } else {
                 // L2/L3 plugin may depend on core or L1 substrate, never sibling L2/L3 plugin crates.
@@ -62,7 +106,7 @@ pub(super) fn check_g1_dag(
                         line,
                         subject: &format!("{pkg}->{dep}"),
                         summary: format!("disallowed sibling/layer dependency edge `{pkg}` -> `{dep}`"),
-                        detail: "Plugins may only depend on core and L1 substrate crates (turn, store, workspace).",
+                        detail: "Plugins may only depend on core and L1 substrate crates (turn, store, workspace, models, agents).",
                     },
                 );
             }
@@ -1213,12 +1257,47 @@ fn extract_orm_table_defs(body: &str) -> Vec<(usize, String)> {
 // G8: UI manifest schema canonicalization
 // ---------------------------------------------------------------------------
 
+fn push_g8_error(
+    counts: &mut BTreeMap<&'static str, u64>,
+    violations: &mut Vec<HealthViolation>,
+    finding: super::super::arch_pages::PageGateFinding,
+) {
+    inc(counts, "ui_manifest_drift");
+    push_violation(
+        violations,
+        ViolationInput {
+            gate_id: "G8",
+            severity: HealthSeverity::Error,
+            path: finding.path,
+            line: finding.line,
+            subject: &finding.subject,
+            summary: finding.summary,
+            detail: finding.detail,
+        },
+    );
+}
+
 pub(super) fn check_g8_ui_manifests(
+    root: &Path,
     plugins: &[LoadedPlugin],
     counts: &mut BTreeMap<&'static str, u64>,
     violations: &mut Vec<HealthViolation>,
 ) {
+    use super::super::arch_pages::{
+        parse_ui_pages_from_ui_table, scan_workbench_page_isolation, MvpPageMode,
+        MvpPluginPageDecl, PageGateFinding, SETTINGS_PAGE_ID, WORKBENCH_PLUGIN,
+        WORKBENCH_SIBLING_VIEW_IDS,
+    };
+
     let mut block_owners: BTreeMap<String, String> = BTreeMap::new();
+    let mut sibling_widgets: BTreeSet<String> = BTreeSet::new();
+    let mut sibling_views: BTreeSet<String> = WORKBENCH_SIBLING_VIEW_IDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut all_pages: Vec<(String, MvpPluginPageDecl)> = Vec::new();
+    let mut chrome_entries: Vec<(String, String, Option<String>, bool)> = Vec::new();
+
     for p in plugins {
         let is_oss = p.layer == "oss";
         let mpath = format!("{}/plugin.toml", p.rel_dir);
@@ -1240,17 +1319,17 @@ pub(super) fn check_g8_ui_manifests(
         } else if is_oss && p.has_ui_dir && ui_sec.is_none() {
             inc(counts, "ui_manifest_drift");
             push_violation(
-                    violations,
-                    ViolationInput {
-                        gate_id: "G8",
-                        severity: HealthSeverity::Error,
-                        path: mpath.clone(),
-                        line: Some(1),
-                        subject: "missing_ui_section",
-                        summary: format!("{}/ui/ exists without [ui] section in {mpath}", p.rel_dir),
-                        detail: "Declare `[ui]` assets/views in plugin.toml whenever plugins/<p>/ui/ exists.",
-                    },
-                );
+                violations,
+                ViolationInput {
+                    gate_id: "G8",
+                    severity: HealthSeverity::Error,
+                    path: mpath.clone(),
+                    line: Some(1),
+                    subject: "missing_ui_section",
+                    summary: format!("{}/ui/ exists without [ui] section in {mpath}", p.rel_dir),
+                    detail: "Declare `[ui]` assets/views in plugin.toml whenever plugins/<p>/ui/ exists.",
+                },
+            );
         }
         if let Some(tbl) = ui_sec {
             let plugin_name = p
@@ -1265,9 +1344,16 @@ pub(super) fn check_g8_ui_manifests(
             } else {
                 crate::blocks::TrustRing::Ring1b
             };
+            let mut own_blocks: BTreeSet<String> = BTreeSet::new();
+            let mut blocks_parsed = false;
             match crate::blocks::parse_ui_blocks_from_ui_table(plugin_name, tbl, ring) {
                 Ok(decls) => {
+                    blocks_parsed = true;
                     for decl in decls {
+                        own_blocks.insert(decl.kind.clone());
+                        if plugin_name != WORKBENCH_PLUGIN {
+                            sibling_widgets.insert(decl.kind.clone());
+                        }
                         if let Some(prev) = block_owners.get(&decl.kind) {
                             inc(counts, "ui_manifest_drift");
                             push_violation(
@@ -1318,23 +1404,140 @@ pub(super) fn check_g8_ui_manifests(
                     }
                 }
             }
-            if !is_oss {
-                continue;
+
+            let (pages, page_findings) =
+                parse_ui_pages_from_ui_table(plugin_name, &p.dir_name, &mpath, tbl);
+            for finding in page_findings {
+                push_g8_error(counts, violations, finding);
             }
-            for legacy in ["stylesheets", "omnibox_providers"] {
+            let ui_entry = tbl.get("entry").and_then(toml::Value::as_str);
+            let plugin_dir = root.join(&p.rel_dir);
+            for page in pages {
+                if plugin_name == WORKBENCH_PLUGIN && page.id != SETTINGS_PAGE_ID {
+                    push_g8_error(
+                        counts,
+                        violations,
+                        PageGateFinding {
+                            path: mpath.clone(),
+                            line: None,
+                            subject: format!("wb_extra_page:{}", page.id),
+                            summary: format!(
+                                "[[ui.pages]] `{}` in {mpath}: workbench may only own `settings`",
+                                page.id
+                            ),
+                            detail: "Declare non-shell pages in the owning plugin's plugin.toml.",
+                        },
+                    );
+                }
+                match page.mode {
+                    MvpPageMode::Module => {
+                        if ui_entry != Some("ui/dist/index.js") {
+                            push_g8_error(
+                                counts,
+                                violations,
+                                PageGateFinding {
+                                    path: mpath.clone(),
+                                    line: None,
+                                    subject: format!("ui_page_entry:{}", page.id),
+                                    summary: format!(
+                                        "[[ui.pages]] `{}` in {mpath} uses mode = \"module\" without `[ui].entry = \"ui/dist/index.js\"`",
+                                        page.id
+                                    ),
+                                    detail: "Set `[ui].entry = \"ui/dist/index.js\"` for mode = \"module\" pages, or switch to mode = \"frame\".",
+                                },
+                            );
+                        } else if !plugin_dir.join("ui/dist/index.js").is_file() {
+                            push_g8_error(
+                                counts,
+                                violations,
+                                PageGateFinding {
+                                    path: mpath.clone(),
+                                    line: None,
+                                    subject: format!("ui_page_missing_entry:{}", page.id),
+                                    summary: format!(
+                                        "[[ui.pages]] `{}` in {mpath} requires missing `{}/ui/dist/index.js`",
+                                        page.id, p.rel_dir
+                                    ),
+                                    detail: "Build the plugin UI bundle so `ui/dist/index.js` exists in the plugin asset tree.",
+                                },
+                            );
+                        }
+                        if blocks_parsed {
+                            for (field, kind) in [
+                                ("widget", page.widget.as_deref()),
+                                ("detail_widget", page.detail_widget.as_deref()),
+                                ("nav_widget", page.nav_widget.as_deref()),
+                            ] {
+                                if let Some(k) = kind {
+                                    if !own_blocks.contains(k) {
+                                        push_g8_error(
+                                            counts,
+                                            violations,
+                                            PageGateFinding {
+                                                path: mpath.clone(),
+                                                line: None,
+                                                subject: format!("ui_page_undeclared_block:{}:{k}", page.id),
+                                                summary: format!(
+                                                    "[[ui.pages]] `{}` {field} `{k}` in {mpath} is not declared in [[ui.blocks]]",
+                                                    page.id
+                                                ),
+                                                detail: "Declare every page widget, detail_widget, and nav_widget in the same plugin's [[ui.blocks]].",
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MvpPageMode::Frame => {
+                        for (field, rel_entry) in [
+                            ("frame_entry", page.frame_entry.as_deref()),
+                            ("detail_frame_entry", page.detail_frame_entry.as_deref()),
+                        ] {
+                            if let Some(fe) = rel_entry {
+                                if !plugin_dir.join(fe).is_file() {
+                                    push_g8_error(
+                                        counts,
+                                        violations,
+                                        PageGateFinding {
+                                            path: mpath.clone(),
+                                            line: None,
+                                            subject: format!("ui_page_missing_frame:{}:{field}", page.id),
+                                            summary: format!(
+                                                "[[ui.pages]] `{}` {field} `{fe}` in {mpath} is missing on disk",
+                                                page.id
+                                            ),
+                                            detail: "Compile the frame module so the confined `ui/dist/<rel>.{js,mjs}` file exists.",
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if plugin_name != WORKBENCH_PLUGIN {
+                    sibling_views.insert(page.id.clone());
+                    for alias in &page.aliases {
+                        sibling_views.insert(alias.id.clone());
+                    }
+                }
+                all_pages.push((mpath.clone(), page));
+            }
+
+            for legacy in ["stylesheets", "omnibox_providers", "route"] {
                 if tbl.contains_key(legacy) {
                     inc(counts, "ui_manifest_drift");
                     push_violation(
                         violations,
                         ViolationInput {
                             gate_id: "G8",
-                            severity: HealthSeverity::Warning,
+                            severity: HealthSeverity::Error,
                             path: mpath.clone(),
                             line: None,
                             subject: &format!("legacy_ui_key:{legacy}"),
                             summary: format!("[ui] in {mpath} uses legacy key `{legacy}`"),
                             detail:
-                                "Migrate legacy [ui] alias keys to canonical declarative UI keys.",
+                                "Migrate legacy [ui] alias keys to canonical `[ui].styles` / `[[ui.pages]]`.",
                         },
                     );
                 }
@@ -1342,28 +1545,149 @@ pub(super) fn check_g8_ui_manifests(
             if let Some(layouts) = tbl.get("layouts").and_then(|v| v.as_array()) {
                 for l in layouts {
                     if let Some(req) = l.get("requires_plugin").and_then(|v| v.as_str()) {
-                        if req != p.dir_name {
+                        if req != p.dir_name && req != plugin_name {
                             let lid = l.get("id").and_then(|v| v.as_str()).unwrap_or("layout");
                             inc(counts, "ui_manifest_drift");
                             push_violation(
-                    violations,
-                    ViolationInput {
-                        gate_id: "G8",
-                        severity: HealthSeverity::Warning,
-                        path: mpath.clone(),
-                        line: None,
-                        subject: &format!("sibling_layout:{lid}:{req}"),
-                        summary: format!(
-                                    "[ui.layouts] `{lid}` in {mpath} hardcodes sibling plugin `requires_plugin = \"{req}\"`"
-                                ),
-                        detail: "Each plugin should own its own [ui.layouts] rather than workbench hardcoding sibling views.",
-                    },
-                );
+                                violations,
+                                ViolationInput {
+                                    gate_id: "G8",
+                                    severity: HealthSeverity::Error,
+                                    path: mpath.clone(),
+                                    line: None,
+                                    subject: &format!("sibling_layout:{lid}:{req}"),
+                                    summary: format!(
+                                        "[ui.layouts] `{lid}` in {mpath} hardcodes sibling plugin `requires_plugin = \"{req}\"`"
+                                    ),
+                                    detail: "Each plugin must own its own [[ui.pages]]/[[ui.layouts]] rather than hardcoding sibling views.",
+                                },
+                            );
                         }
                     }
                 }
             }
+            if let Some(chrome) = tbl.get("chrome").and_then(|v| v.as_array()) {
+                for c in chrome {
+                    let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("chrome");
+                    let cmd = c.get("command").and_then(|v| v.as_str()).map(str::to_string);
+                    let has_view = c.get("view").is_some();
+                    chrome_entries.push((mpath.clone(), cid.to_string(), cmd, has_view));
+                }
+            }
         }
+    }
+
+    // Global 3-pass uniqueness across OSS and downstream stack plugins (primary ID, alias ID, slash).
+    let mut id_owners: BTreeMap<String, String> = BTreeMap::new();
+    for (mpath, page) in &all_pages {
+        if let Some(prev) = id_owners.get(&page.id) {
+            push_g8_error(
+                counts,
+                violations,
+                PageGateFinding {
+                    path: mpath.clone(),
+                    line: None,
+                    subject: format!("dup_ui_page:{}", page.id),
+                    summary: format!(
+                        "duplicate [[ui.pages]] id `{}` in {mpath} (also declared in {prev})",
+                        page.id
+                    ),
+                    detail: "Each [[ui.pages]] id must be globally unique across workspace and stack plugins.",
+                },
+            );
+        } else {
+            id_owners.insert(page.id.clone(), mpath.clone());
+        }
+    }
+    for (mpath, page) in &all_pages {
+        for alias in &page.aliases {
+            if let Some(prev) = id_owners.get(&alias.id) {
+                push_g8_error(
+                    counts,
+                    violations,
+                    PageGateFinding {
+                        path: mpath.clone(),
+                        line: None,
+                        subject: format!("dup_ui_page_alias:{}", alias.id),
+                        summary: format!(
+                            "duplicate [[ui.pages]] alias id `{}` on page `{}` in {mpath} (collides with {prev})",
+                            alias.id, page.id
+                        ),
+                        detail: "Each [[ui.pages.aliases]] id must not collide with any page or alias id.",
+                    },
+                );
+            } else {
+                id_owners.insert(alias.id.clone(), mpath.clone());
+            }
+        }
+    }
+    let mut slash_owners: BTreeMap<String, String> = BTreeMap::new();
+    for (mpath, page) in &all_pages {
+        if let Some(sl) = &page.slash {
+            if let Some(prev) = slash_owners.get(sl) {
+                push_g8_error(
+                    counts,
+                    violations,
+                    PageGateFinding {
+                        path: mpath.clone(),
+                        line: None,
+                        subject: format!("dup_ui_page_slash:{sl}"),
+                        summary: format!(
+                            "duplicate [[ui.pages]] slash `/{sl}` on page `{}` in {mpath} (also declared in {prev})",
+                            page.id
+                        ),
+                        detail: "Each [[ui.pages]] slash trigger must be unique across plugins (or set `slash = \"\"`).",
+                    },
+                );
+            } else {
+                slash_owners.insert(sl.clone(), mpath.clone());
+            }
+        }
+    }
+    for (mpath, page) in &all_pages {
+        for alias in &page.aliases {
+            if let Some(sl) = &alias.slash {
+                if let Some(prev) = slash_owners.get(sl) {
+                    push_g8_error(
+                        counts,
+                        violations,
+                        PageGateFinding {
+                            path: mpath.clone(),
+                            line: None,
+                            subject: format!("dup_ui_page_slash:{sl}"),
+                            summary: format!(
+                                "duplicate [[ui.pages]] slash `/{sl}` on alias `{}` in {mpath} (also declared in {prev})",
+                                alias.id
+                            ),
+                            detail: "Each [[ui.pages.aliases]] slash trigger must be unique across plugins.",
+                        },
+                    );
+                } else {
+                    slash_owners.insert(sl.clone(), mpath.clone());
+                }
+            }
+        }
+    }
+    for (mpath, cid, cmd, has_view) in chrome_entries {
+        let is_view_cmd = cmd.as_deref().is_some_and(|c| c.starts_with("workbench.view."));
+        if has_view || is_view_cmd || id_owners.contains_key(&cid) {
+            push_g8_error(
+                counts,
+                violations,
+                PageGateFinding {
+                    path: mpath.clone(),
+                    line: None,
+                    subject: format!("dup_ui_chrome_page:{cid}"),
+                    summary: format!(
+                        "[[ui.chrome]] `{cid}` in {mpath} duplicates a page view entry"
+                    ),
+                    detail: "Remove page-duplicating [[ui.chrome]] entries; [[ui.pages]] generates nav slots and routes.",
+                },
+            );
+        }
+    }
+    for finding in scan_workbench_page_isolation(root, &sibling_widgets, &sibling_views) {
+        push_g8_error(counts, violations, finding);
     }
 }
 

@@ -19,15 +19,17 @@ use crate::engine::{node_to_task, now_unix_ms};
 use crate::projection::{
     build_origin_entry, build_prereq_entry, completed_at_ms_of, count_done_windows,
     deferred_until_ms_of, extract_task_areas, file_scopes_of, is_snoozed, project_workstreams,
-    stage_entered_ms_of, AttentionReason, MergeTrainSummary, NeedsYouCounts, StageCounts,
-    TaskAttention, TaskChangeView, TaskEdgeGraph, TaskEdgesView, TaskReviewView, WorkstreamView,
+    snippet_chars, stage_entered_ms_of, AttentionReason, MergeTrainSummary, NeedsYouCounts,
+    StageCounts, TaskAttention, TaskChangeView, TaskEdgeGraph, TaskEdgesView, TaskReviewView,
+    TaskTriageContext, TaskTriageItem, TaskTriageRelatedTask, WorkstreamView,
 };
 use crate::types::{
     blocked_kind_of, has_open_decision, has_tag, is_container_node, parse_node_handle,
     status_of_node, validate_task_id, BlockedKind, TaskGetResp, TaskListView, TaskReadiness,
-    TaskStatus, TAG_CIRCUIT_OPEN, TAG_PREFIX_CHANNEL, TAG_TASK, TAG_TASK_PROPOSAL,
+    TaskStatus, EDGE_KIND_DERIVED_FROM, TAG_CIRCUIT_OPEN, TAG_PREFIX_CHANNEL, TAG_SUPERSEDED,
+    TAG_TASK, TAG_TASK_PROPOSAL,
 };
-use impromptu_store::{Caller, CommitOp, Node, Precondition, Store};
+use impromptu_store::{Caller, CommitOp, Handle, Node, Precondition, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -84,12 +86,181 @@ pub fn is_active_pending_proposal(node: &Node, now_ms: i64) -> bool {
         && !is_snoozed(node, None, now_ms)
 }
 
-/// Resolves a task's preferred discussion thread ID (`discussion_thread_id` -> `thread_id` -> `origin_thread_id`).
+/// Resolves a task's internal activity/coordination thread ID (`activity_thread_id`), if set.
+pub fn task_activity_thread_id(node: &Node) -> Option<String> {
+    non_empty_str(&node.body, "activity_thread_id").map(str::to_string)
+}
+
+/// Resolves a task's preferred human-facing discussion thread ID
+/// (`discussion_thread_id` -> non-activity `thread_id` -> `origin_thread_id`).
 pub fn task_thread_id(node: &Node) -> Option<String> {
+    let activity = non_empty_str(&node.body, "activity_thread_id");
     non_empty_str(&node.body, "discussion_thread_id")
-        .or_else(|| non_empty_str(&node.body, "thread_id"))
+        .or_else(|| non_empty_str(&node.body, "thread_id").filter(|t| Some(*t) != activity))
         .or_else(|| non_empty_str(&node.body, "origin_thread_id"))
         .map(str::to_string)
+}
+
+/// Resolves a node's channel from `body.channel` or its `channel:<name>` tag.
+pub fn node_channel_name(node: &Node) -> Option<String> {
+    non_empty_str(&node.body, "channel").map(str::to_string).or_else(|| {
+        node.tags
+            .iter()
+            .find_map(|t| t.strip_prefix(TAG_PREFIX_CHANNEL))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Returns `true` when `thread_id` or any `derived_from` origin is shared with at least one
+/// other live, non-`superseded` task (`1:N` provenance).
+pub fn is_shared_discussion_thread(
+    store: &Store,
+    task_id: &str,
+    thread_id: Option<&str>,
+    derived_from: &[String],
+    active_nodes: &[Node],
+) -> bool {
+    let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if active_nodes.iter().any(|n| {
+        n.id != task_id
+            && !n.deleted
+            && has_tag(&n.tags, TAG_TASK)
+            && !has_tag(&n.tags, TAG_SUPERSEDED)
+            && (task_thread_id(n).as_deref() == Some(tid)
+                || non_empty_str(&n.body, "origin_thread_id") == Some(tid))
+    }) {
+        return true;
+    }
+    let mut sibling_ids = BTreeSet::new();
+    for raw in derived_from {
+        let Some(oid) = parse_node_handle(raw).or_else(|| {
+            let t = raw.trim();
+            (!t.is_empty()).then_some(t)
+        }) else {
+            continue;
+        };
+        let dst = Handle::Node(oid.to_string()).as_str();
+        if let Ok(edges) = store.edge_list_kind(None, Some(&dst), Some(EDGE_KIND_DERIVED_FROM)) {
+            for e in edges {
+                if e.src != task_id {
+                    sibling_ids.insert(e.src);
+                }
+            }
+        }
+    }
+    if sibling_ids.is_empty() {
+        return false;
+    }
+    let ids: Vec<String> = sibling_ids.into_iter().take(64).collect();
+    let Ok(map) = snapshot_nodes_map(store, &ids) else {
+        return false;
+    };
+    map.values().any(|n| {
+        !n.deleted && has_tag(&n.tags, TAG_TASK) && !has_tag(&n.tags, TAG_SUPERSEDED)
+    })
+}
+
+/// Resolved discussion and distinct activity thread payload for a task detail read.
+#[derive(Debug, Clone)]
+pub struct TaskDetailThreads {
+    pub thread_id: Option<String>,
+    pub thread_channel: Option<String>,
+    pub shared_thread: bool,
+    pub thread: Vec<Value>,
+    pub activity_thread_id: Option<String>,
+    pub activity_thread: Vec<Value>,
+}
+
+fn msg_belongs_to_thread(msg: &Value, thread_id: &str) -> bool {
+    msg.get("id").and_then(Value::as_str) == Some(thread_id)
+        || msg.get("thread_id").and_then(Value::as_str) == Some(thread_id)
+}
+
+/// Resolves a task's live discussion thread root ID (when present and non-deleted) and
+/// target channel (defaulting a live thread root without an explicit channel to `"main"`,
+/// otherwise falling back to the task's own channel).
+pub fn resolve_live_discussion_target(
+    store: &Store,
+    task: &Node,
+) -> Result<(Option<String>, Option<String>), String> {
+    let live_root = match task_thread_id(task) {
+        Some(tid) => store.node_get(&tid)?.filter(|n| !n.deleted),
+        None => None,
+    };
+    let live_tid = live_root.as_ref().map(|n| n.id.clone());
+    let channel = live_root
+        .as_ref()
+        .map(|n| node_channel_name(n).unwrap_or_else(|| "main".to_string()))
+        .or_else(|| node_channel_name(task));
+    Ok((live_tid, channel))
+}
+
+/// Separates a task's human-facing discussion thread from a distinct `activity_thread_id`
+/// and resolves `thread_channel` and `shared_thread` via a caller-supplied thread loader.
+pub fn resolve_task_detail_threads<F>(
+    store: &Store,
+    root_node: &Node,
+    derived_from: &[String],
+    active_nodes: &[Node],
+    mut load_thread: F,
+) -> TaskDetailThreads
+where
+    F: FnMut(Option<String>) -> (Option<String>, Vec<Value>),
+{
+    let activity_thread_id = task_activity_thread_id(root_node);
+    let (thread_id, mut thread) = load_thread(task_thread_id(root_node));
+    let activity_thread = match activity_thread_id.as_deref() {
+        Some(act_id) if thread_id.as_deref() != Some(act_id) => {
+            thread.retain(|m| !msg_belongs_to_thread(m, act_id));
+            let mut act_msgs = load_thread(Some(act_id.to_string())).1;
+            act_msgs.retain(|m| msg_belongs_to_thread(m, act_id));
+            act_msgs
+        }
+        _ => Vec::new(),
+    };
+    let thread_channel = thread_id
+        .as_deref()
+        .and_then(|tid| store.node_get(tid).ok().flatten())
+        .filter(|n| !n.deleted)
+        .map(|n| node_channel_name(&n).unwrap_or_else(|| "main".to_string()))
+        .or_else(|| node_channel_name(root_node));
+    let shared_thread = is_shared_discussion_thread(
+        store,
+        &root_node.id,
+        thread_id.as_deref(),
+        derived_from,
+        active_nodes,
+    );
+    TaskDetailThreads {
+        thread_id,
+        thread_channel,
+        shared_thread,
+        thread,
+        activity_thread_id,
+        activity_thread,
+    }
+}
+
+/// Collapses whitespace into single spaces, strips control characters, and truncates on a
+/// UTF-8 char boundary to at most `max_bytes`, returning `None` when empty.
+pub fn flatten_single_line_bytes(raw: &str, max_bytes: usize) -> Option<String> {
+    let flat: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let mut end = flat.len().min(max_bytes);
+    while end > 0 && !flat.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trimmed = flat[..end].trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Normalized viewer human-handle set used to match `me` / human principals.
@@ -1169,4 +1340,151 @@ pub fn build_projected_task_get_resp(
         },
         timeline,
     })
+}
+
+const MAX_TRIAGE_RELATED_TASKS: usize = 16;
+const MAX_TRIAGE_TASK_LOOKUPS: usize = 64;
+
+fn is_task_ref_id(tok: &str) -> bool {
+    tok.strip_prefix("task-").is_some_and(|r| {
+        !r.is_empty()
+            && r.len() <= 48
+            && !r.ends_with('-')
+            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && r.bytes().any(|b| b.is_ascii_digit())
+    })
+}
+
+/// Appends bounded, deduplicated `task-<id>` references found in `text` into `out`.
+pub fn collect_task_refs(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() && out.len() < MAX_TRIAGE_RELATED_TASKS {
+        if &bytes[i..i + 5] == b"task-"
+            && (i == 0
+                || !matches!(
+                    bytes[i - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'/'
+                ))
+        {
+            let mut end = i + 5;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                end += 1;
+            }
+            while end > i + 5 && bytes[end - 1] == b'-' {
+                end -= 1;
+            }
+            let cand = &text[i..end];
+            if is_task_ref_id(cand) && !out.iter().any(|x| x == cand) {
+                out.push(cand.to_string());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Merges revision-matched external triage RPC contexts, filters `related_links` against a
+/// caller-supplied page-ID predicate and disabled plugins, and resolves trusted
+/// `related_task_ids` in one bounded Store snapshot.
+pub fn finalize_triage_items(
+    store: &Store,
+    items: &mut [TaskTriageItem],
+    rpc_contexts: &HashMap<String, (String, Value)>,
+    disabled: &BTreeSet<String>,
+    is_valid_page_id: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut lookup_ids = BTreeSet::new();
+    for item in items.iter_mut() {
+        let prev_reason = item.context.as_ref().and_then(|c| c.re_triage_reason.clone());
+        if let (Some(want_rev), Some((got_rev, raw_ctx))) =
+            (item.expected_revision.as_deref(), rpc_contexts.get(&item.id))
+        {
+            if want_rev == got_rev {
+                if let Ok(mut parsed) = serde_json::from_value::<TaskTriageContext>(raw_ctx.clone())
+                {
+                    if parsed.re_triage_reason.is_none() {
+                        parsed.re_triage_reason = prev_reason;
+                    }
+                    item.context = Some(parsed);
+                }
+            }
+        }
+        let Some(ctx) = item.context.as_mut() else { continue };
+        if !item.trusted {
+            ctx.automated = false;
+            ctx.related_task_ids.clear();
+            ctx.related_tasks.clear();
+        } else {
+            ctx.related_task_ids.retain(|id| is_task_ref_id(id));
+            ctx.related_task_ids.truncate(MAX_TRIAGE_RELATED_TASKS);
+            for tid in &ctx.related_task_ids {
+                if lookup_ids.len() < MAX_TRIAGE_TASK_LOOKUPS {
+                    lookup_ids.insert(tid.clone());
+                }
+            }
+        }
+        ctx.related_links.retain_mut(|lk| {
+            if lk.label.trim().is_empty()
+                || !is_valid_page_id(&lk.view)
+                || lk.plugin.as_deref().is_some_and(|p| disabled.contains(p))
+            {
+                return false;
+            }
+            lk.params.retain(|k, v| {
+                is_valid_page_id(k)
+                    && k != "view"
+                    && k != "replace"
+                    && v.len() <= 256
+                    && !v.chars().any(char::is_control)
+            });
+            true
+        });
+        ctx.related_links.truncate(4);
+        if let Some(clean_ask) = ctx.summary.as_deref().or(ctx.headline.as_deref()) {
+            if !clean_ask.trim().is_empty() {
+                item.ask = clean_ask.to_string();
+            }
+        }
+    }
+    if lookup_ids.is_empty() {
+        return Ok(());
+    }
+    let lookup_vec: Vec<String> = lookup_ids.iter().cloned().collect();
+    let resolved = snapshot_nodes_map(store, &lookup_vec)?;
+    for item in items.iter_mut() {
+        if !item.trusted {
+            continue;
+        }
+        let Some(ctx) = item.context.as_mut() else { continue };
+        if ctx.related_task_ids.is_empty() {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut tasks_out = Vec::new();
+        for tid in std::mem::take(&mut ctx.related_task_ids) {
+            if !seen.insert(tid.clone()) || !lookup_ids.contains(&tid) {
+                continue;
+            }
+            match resolved.get(&tid).filter(|n| !n.deleted && has_tag(&n.tags, TAG_TASK)) {
+                Some(n) => tasks_out.push(TaskTriageRelatedTask {
+                    id: tid,
+                    exists: true,
+                    title: non_empty_str(&n.body, "title").map(|t| {
+                        snippet_chars(&t.split_whitespace().collect::<Vec<_>>().join(" "), 120)
+                    }),
+                    status: Some(status_of_node(n).as_str().to_string()),
+                }),
+                None => tasks_out.push(TaskTriageRelatedTask {
+                    id: tid,
+                    exists: false,
+                    title: None,
+                    status: None,
+                }),
+            }
+        }
+        ctx.related_tasks = tasks_out;
+    }
+    Ok(())
 }

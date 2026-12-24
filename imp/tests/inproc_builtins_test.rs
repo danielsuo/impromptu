@@ -83,7 +83,7 @@ done
 #[tokio::test] // allow_core_test
 async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 24);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 29);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -1608,4 +1608,733 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
 
     let report = strict_store.validate_graph_against(&reg).unwrap();
     assert!(report.is_clean(), "expected 0 strict errors, got: {report:?}");
+}
+
+#[tokio::test] // allow_core_test
+async fn plugin_host_inproc_providers_receive_rotate_override_and_isolate_vault_secrets() {
+    use agent_test_common::http::{LoopbackServer, Resp};
+    use impromptu_core::plugin::PluginSpec;
+    use impromptu_core::Event;
+    use impromptu_services::plugin_bridge::{emit_plugin_status_event, StorePluginBridge};
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+        PluginHostSetup, PluginRunState, PluginRuntimeStatus,
+    };
+    use impromptu_services::plugin_setup::{
+        AuthProbeOutcome, BinaryProbeOutcome, HostRecipeExecutor, SetupProbe,
+    };
+    use impromptu_core::plugin::{SetupAuthDecl, SetupBinaryDecl};
+    use impromptu_services::secrets::{SecretScope, SecretStore, SetSecretOptions};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    struct EnvGuard(&'static str, Option<String>);
+    impl EnvGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self(key, prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    struct ReadyProbe;
+    impl SetupProbe for ReadyProbe {
+        fn has_binary(&self, _: &str) -> bool {
+            true
+        }
+        fn probe_binary(&self, decl: &SetupBinaryDecl, _: Option<&str>) -> BinaryProbeOutcome {
+            let ver = match decl.effective_binary() {
+                "codex" => {
+                    // Match `plugins/codex/plugin.toml`'s declared `identity_match` + semver.
+                    let id = decl.identity_match.as_deref().unwrap_or("codex-cli");
+                    format!("{id} 99.0.0")
+                }
+                "claude" => "99.0.0 (Claude Code)".to_string(),
+                other => format!("{other} 99.0.0"),
+            };
+            BinaryProbeOutcome::Found {
+                path: format!("/usr/local/bin/{}", decl.effective_binary()),
+                version_output: ver,
+            }
+        }
+        fn probe_auth(&self, _: &str, _: &SetupAuthDecl) -> AuthProbeOutcome {
+            AuthProbeOutcome::Unauthenticated { detail: None }
+        }
+    }
+    struct BuiltinDesired(Vec<(String, PathBuf)>);
+    impl DesiredPluginSource for BuiltinDesired {
+        fn list_desired(&self) -> Result<Vec<DesiredPluginEntry>, String> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(n, p)| DesiredPluginEntry {
+                    name: n.clone(),
+                    path: p.clone(),
+                    enabled: true,
+                    removed: false,
+                    source: "builtin".into(),
+                })
+                .collect())
+        }
+        fn ensure_tables(&self, _: &PluginSpec) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct StoreStatusSink {
+        store: impromptu_store::Store,
+        snapshots: Mutex<Vec<String>>,
+    }
+    impl EmitSink for StoreStatusSink {
+        fn emit_plugin_event(&self, _: &str, _: Event) -> Result<(), String> {
+            Ok(())
+        }
+        fn emit_status(&self, status: &PluginRuntimeStatus) -> Result<(), String> {
+            let v = serde_json::to_value(status).map_err(|e| e.to_string())?;
+            self.snapshots.lock().unwrap().push(v.to_string());
+            emit_plugin_status_event(&self.store, v).map(|_| ())
+        }
+    }
+
+    register_oss_builtins();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Fake provider CLIs recording exact post-scrub child env + argv.
+    let claude_env = tmp.path().join("claude.env");
+    let claude_argv = tmp.path().join("claude.argv");
+    let fake_claude = tmp.path().join("fake-claude");
+    write_executable(
+        &fake_claude,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" > "{argv}"
+printf 'A=%s|O=%s|G=%s' "${{ANTHROPIC_API_KEY-<NONE>}}" "${{OPENAI_API_KEY-<NONE>}}" "${{GEMINI_API_KEY-<NONE>}}" > "{envf}"
+echo '{{"type":"system","subtype":"init","session_id":"ph-claude-sid","model":"claude-sonnet-4-6"}}'
+while IFS= read -r line; do
+  if [[ "$line" == *'"type":"user"'* ]]; then
+    echo '{{"type":"result","subtype":"success","is_error":false,"session_id":"ph-claude-sid","result":"ok","num_turns":1,"duration_ms":2}}'
+  fi
+done
+"#,
+            argv = claude_argv.display(),
+            envf = claude_env.display(),
+        ),
+    );
+
+    let codex_env = tmp.path().join("codex.env");
+    let codex_argv = tmp.path().join("codex.argv");
+    let fake_codex = tmp.path().join("fake-codex");
+    write_executable(
+        &fake_codex,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" > "{argv}"
+printf 'A=%s|O=%s|G=%s' "${{ANTHROPIC_API_KEY-<NONE>}}" "${{OPENAI_API_KEY-<NONE>}}" "${{GEMINI_API_KEY-<NONE>}}" > "{envf}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"userAgent":"codex/1.0"}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"thread/start"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"ph-codex-thr"}},"model":"gpt-5.4"}}}}\n' "$id"
+  elif [[ -n "$id" ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+  fi
+done
+"#,
+            argv = codex_argv.display(),
+            envf = codex_env.display(),
+        ),
+    );
+
+    let acp_env = tmp.path().join("acp.env");
+    let acp_argv = tmp.path().join("acp.argv");
+    let fake_acp = tmp.path().join("fake-acp-gemini");
+    write_executable(
+        &fake_acp,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1-}}" == "--version" ]]; then echo "1.0.0"; exit 0; fi
+printf '%s\n' "$@" > "{argv}"
+printf 'A=%s|O=%s|G=%s' "${{ANTHROPIC_API_KEY-<NONE>}}" "${{OPENAI_API_KEY-<NONE>}}" "${{GEMINI_API_KEY-<NONE>}}" > "{envf}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}},"agentInfo":{{"name":"acp","version":"1.0"}}}}}}\n' "$id"
+  elif [[ "$line" == *'"method":"session/new"'* ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ph-acp-sid"}}}}\n' "$id"
+  elif [[ -n "$id" ]]; then
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+  fi
+done
+"#,
+            argv = acp_argv.display(),
+            envf = acp_env.display(),
+        ),
+    );
+
+    let gemini_ok = json!({
+        "models": [{
+            "name": "models/gemini-2.5-flash",
+            "displayName": "Gemini 2.5 Flash",
+            "supportedGenerationMethods": ["generateContent"],
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536
+        }]
+    });
+    let gemini_srv = LoopbackServer::start_handler({
+        let body = gemini_ok.clone();
+        move |_req| Resp::ok(body.clone())
+    })
+    .await;
+
+    let cfg_path = tmp.path().join("host.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"[plugins]
+paths = []
+
+[plugins.gemini]
+enabled = true
+grant_manifest = true
+default_model = "gemini-2.5-flash"
+base_url = {base_url:?}
+stream = false
+
+[plugins.claude]
+enabled = true
+grant_manifest = true
+binary_path = {claude:?}
+
+[plugins.codex]
+enabled = true
+grant_manifest = true
+binary_path = {codex:?}
+request_timeout_ms = 3000
+max_restart_attempts = 0
+
+[plugins.acp]
+enabled = true
+grant_manifest = true
+preset = "gemini"
+gemini_binary_path = {acp:?}
+handshake_timeout_ms = 3000
+"#,
+            base_url = gemini_srv.base_url,
+            claude = fake_claude.to_string_lossy(),
+            codex = fake_codex.to_string_lossy(),
+            acp = fake_acp.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let gem_k1 = "opaque-ph-gem-vault-k1-11111111";
+    let gem_k2 = "opaque-ph-gem-vault-k2-22222222";
+    let gem_k3 = "opaque-ph-gem-vault-k3-33333333";
+    let claude_k1 = "opaque-ph-claude-vault-k1-444444";
+    let claude_k2 = "opaque-ph-claude-vault-k2-555555";
+    let codex_k1 = "opaque-ph-codex-vault-k1-666666";
+    let codex_k2 = "opaque-ph-codex-vault-k2-777777";
+    let acp_k1 = "opaque-ph-acp-vault-k1-88888888";
+    let acp_k2 = "opaque-ph-acp-vault-k2-99999999";
+    let stale_gem = "opaque-ph-gem-stale-env-aaaaaaa";
+    let stale_claude = "opaque-ph-claude-stale-env-bbbb";
+    let stale_codex = "opaque-ph-codex-stale-env-ccccc";
+
+    let db_path = tmp.path().join("host_store.db");
+    let store = impromptu_store::open_store_path(&db_path).unwrap();
+    let bridge = Arc::new(StorePluginBridge::default());
+    bridge.attach(&store, "plugin-host", &[], &[], &[]).unwrap();
+    let secrets =
+        Arc::new(SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(true));
+    secrets
+        .set_secret("GEMINI_API_KEY", gem_k1, SetSecretOptions::for_plugin("gemini"))
+        .unwrap();
+    secrets
+        .set_secret("ANTHROPIC_API_KEY", claude_k1, SetSecretOptions::for_plugin("claude"))
+        .unwrap();
+    secrets
+        .set_secret("OPENAI_API_KEY", codex_k1, SetSecretOptions::for_plugin("codex"))
+        .unwrap();
+    secrets
+        .set_secret("GEMINI_API_KEY", acp_k1, SetSecretOptions::for_plugin("acp"))
+        .unwrap();
+
+    let sink = Arc::new(StoreStatusSink { store: store.clone(), snapshots: Mutex::new(Vec::new()) });
+    let desired_entries: Vec<(String, PathBuf)> = ["gemini", "claude", "codex", "acp"]
+        .into_iter()
+        .map(|name| {
+            let entry = lookup_builtin_plugin(name).unwrap();
+            let dir = tmp.path().join("builtin_manifests").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("plugin.toml"), entry.manifest_toml.unwrap()).unwrap();
+            (name.to_string(), dir)
+        })
+        .collect();
+    let desired = Arc::new(BuiltinDesired(desired_entries));
+    let host = Arc::new(PluginHost::new(
+        PluginHostConfig {
+            cfg_path: Some(cfg_path.clone()),
+            lock_path: Some(tmp.path().join("host.lock")),
+            tick_interval: Duration::from_millis(40),
+            ..Default::default()
+        },
+        desired,
+        sink.clone(),
+        Some(bridge),
+    ));
+    host.attach_setup(PluginHostSetup {
+        secret_store: Arc::clone(&secrets),
+        probe: Arc::new(ReadyProbe),
+        executor: Arc::new(HostRecipeExecutor),
+        inbox_store: Some(Arc::new(store.clone())),
+    });
+
+    async fn exercise_all_four(host: &PluginHost, ws: &Path, tag: &str) {
+        let to = Some(Duration::from_secs(5));
+        for p in ["gemini", "claude", "codex", "acp"] {
+            let st = host.status(p).unwrap_or_else(|| panic!("missing status for {p}"));
+            assert_eq!(st.state, PluginRunState::Running, "{p} not running: {st:?}");
+            assert_eq!(st.pid, None, "{p} must execute in-process without a child PID");
+        }
+        let rep = host
+            .call_rpc(
+                "gemini",
+                "tools/call",
+                json!({
+                    "name": "gemini_discover",
+                    "args": { "write_store": false },
+                    "turn": 1
+                }),
+                to,
+            )
+            .await
+            .expect("gemini_discover via PluginHost");
+        assert!(rep.is_object(), "unexpected gemini_discover reply: {rep}");
+
+        for (plugin, needs_turn) in [("claude", true), ("codex", false), ("acp", false)] {
+            let h = host
+                .call_rpc(
+                    plugin,
+                    "agent_runtime/session_open",
+                    json!({
+                        "session_id": format!("{plugin}-{tag}"),
+                        "agent_id": format!("ag-{plugin}"),
+                        "runtime_id": plugin,
+                        "cwd": ws.to_string_lossy(),
+                        "open_mode": { "mode": "create" }
+                    }),
+                    to,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{plugin} session_open ({tag}) failed: {e}"));
+            let rsid = h["runtime_session_id"].as_str().unwrap().to_string();
+            if needs_turn {
+                host.call_rpc(
+                    plugin,
+                    "agent_runtime/turn_start",
+                    json!({
+                        "runtime_session_id": rsid,
+                        "payload": {
+                            "turn_id": format!("turn-{tag}"),
+                            "prompt": "ping"
+                        }
+                    }),
+                    to,
+                )
+                .await
+                .expect("claude turn_start");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let _ = host
+                .call_rpc(
+                    plugin,
+                    "agent_runtime/session_close",
+                    json!({ "runtime_session_id": rsid }),
+                    to,
+                )
+                .await;
+        }
+    }
+
+    {
+        // Phase 1: vault-only (all ambient env vars scrubbed) + strict cross-plugin isolation.
+        let _ea = EnvGuard::set("ANTHROPIC_API_KEY", None);
+        let _eo = EnvGuard::set("OPENAI_API_KEY", None);
+        let _eg = EnvGuard::set("GEMINI_API_KEY", None);
+        let _egg = EnvGuard::set("GOOGLE_API_KEY", None);
+
+        host.reconcile_once().await.expect("initial reconcile");
+        exercise_all_four(&host, &ws, "k1").await;
+
+        assert_eq!(
+            gemini_srv.requests.lock().unwrap().last().unwrap().headers.get("x-goog-api-key"),
+            Some(&gem_k1.to_string())
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_env).unwrap(),
+            format!("A={claude_k1}|O=<NONE>|G=<NONE>")
+        );
+        assert_eq!(
+            fs::read_to_string(&codex_env).unwrap(),
+            format!("A=<NONE>|O={codex_k1}|G=<NONE>")
+        );
+        assert_eq!(
+            fs::read_to_string(&acp_env).unwrap(),
+            format!("A=<NONE>|O=<NONE>|G={acp_k1}")
+        );
+
+        // Phase 2: ambient env populated with stale keys + live rotation in SecretStore while
+        // PluginHost is running (no manual restart_plugin or process restart; secret_metadata_hash
+        // changes spec_hash & spawn_hash so reconcile_once automatically respawns all 4 in-proc).
+        let _ea2 = EnvGuard::set("ANTHROPIC_API_KEY", Some(stale_claude));
+        let _eo2 = EnvGuard::set("OPENAI_API_KEY", Some(stale_codex));
+        let _eg2 = EnvGuard::set("GEMINI_API_KEY", Some(stale_gem));
+        let _egg2 = EnvGuard::set("GOOGLE_API_KEY", Some(stale_gem));
+
+        let prev_hashes: BTreeMap<String, u64> = host
+            .statuses()
+            .into_iter()
+            .map(|(k, v)| (k, v.spec_hash))
+            .collect();
+
+        secrets
+            .set_secret("GEMINI_API_KEY", gem_k2, SetSecretOptions::for_plugin("gemini"))
+            .unwrap();
+        secrets
+            .set_secret("ANTHROPIC_API_KEY", claude_k2, SetSecretOptions::for_plugin("claude"))
+            .unwrap();
+        secrets
+            .set_secret("OPENAI_API_KEY", codex_k2, SetSecretOptions::for_plugin("codex"))
+            .unwrap();
+        secrets
+            .set_secret("GEMINI_API_KEY", acp_k2, SetSecretOptions::for_plugin("acp"))
+            .unwrap();
+
+        host.reconcile_once().await.expect("reconcile after live secret rotation");
+        for p in ["gemini", "claude", "codex", "acp"] {
+            let st = host.status(p).unwrap();
+            assert_eq!(st.state, PluginRunState::Running);
+            assert_ne!(st.spec_hash, prev_hashes[p], "{p} spec_hash must update on secret rotate");
+        }
+
+        exercise_all_four(&host, &ws, "k2").await;
+        assert_eq!(
+            gemini_srv.requests.lock().unwrap().last().unwrap().headers.get("x-goog-api-key"),
+            Some(&gem_k2.to_string())
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_env).unwrap(),
+            format!("A={claude_k2}|O=<NONE>|G=<NONE>")
+        );
+        assert_eq!(
+            fs::read_to_string(&codex_env).unwrap(),
+            format!("A=<NONE>|O={codex_k2}|G=<NONE>")
+        );
+        assert_eq!(
+            fs::read_to_string(&acp_env).unwrap(),
+            format!("A=<NONE>|O=<NONE>|G={acp_k2}")
+        );
+
+        // Phase 3: deleting vault override falls back to ambient env on reconcile, and saving
+        // `gem_k3` immediately re-overrides ambient env on the next reconcile.
+        secrets
+            .delete_secret("GEMINI_API_KEY", &SecretScope::Plugin("gemini".into()))
+            .unwrap();
+        host.reconcile_once().await.unwrap();
+        host.call_rpc(
+            "gemini",
+            "tools/call",
+            json!({
+                "name": "gemini_discover",
+                "args": { "write_store": false },
+                "turn": 2
+            }),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            gemini_srv.requests.lock().unwrap().last().unwrap().headers.get("x-goog-api-key"),
+            Some(&stale_gem.to_string())
+        );
+
+        secrets
+            .set_secret("GEMINI_API_KEY", gem_k3, SetSecretOptions::for_plugin("gemini"))
+            .unwrap();
+        host.reconcile_once().await.unwrap();
+        host.call_rpc(
+            "gemini",
+            "tools/call",
+            json!({
+                "name": "gemini_discover",
+                "args": { "write_store": false },
+                "turn": 3
+            }),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            gemini_srv.requests.lock().unwrap().last().unwrap().headers.get("x-goog-api-key"),
+            Some(&gem_k3.to_string())
+        );
+
+        host.shutdown().await;
+    }
+
+    // Phase 4: zero secret leakage across argv, PluginHost statuses, Store events, config, and DB.
+    let all_secrets = [
+        gem_k1, gem_k2, gem_k3, claude_k1, claude_k2, codex_k1, codex_k2, acp_k1, acp_k2,
+        stale_gem, stale_claude, stale_codex,
+    ];
+    let argv_blob = [
+        fs::read_to_string(&claude_argv).unwrap(),
+        fs::read_to_string(&codex_argv).unwrap(),
+        fs::read_to_string(&acp_argv).unwrap(),
+    ]
+    .join("\n");
+    let status_blob = sink.snapshots.lock().unwrap().join("\n");
+    let cfg_blob = fs::read_to_string(&cfg_path).unwrap();
+    let db_bytes = fs::read(&db_path).unwrap();
+    let db_lossy = String::from_utf8_lossy(&db_bytes);
+    for secret in all_secrets {
+        assert!(!argv_blob.contains(secret), "secret leaked in child argv");
+        assert!(!status_blob.contains(secret), "secret leaked in PluginHost status");
+        assert!(!cfg_blob.contains(secret), "secret leaked in config.toml");
+        assert!(!db_lossy.contains(secret), "secret leaked in store.db");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn headless_imp_cli_injects_vault_secret_overrides_env_and_redacts_errors() {
+    use agent_test_common::find_runfile_any;
+    use agent_test_common::http::{LoopbackServer, Resp};
+
+    let vault_k1 = "opaque-headless-gemini-vault-k1-73571";
+    let vault_k2 = "opaque-headless-gemini-vault-k2-84682";
+    let stale_env = "opaque-headless-gemini-stale-env-12345";
+    let stale_goog = "opaque-headless-google-stale-env-67890";
+    let sibling_openai = "opaque-headless-openai-sibling-24680";
+
+    let ok_reply = Resp::ok(json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": { "parts": [{ "text": "headless-vault-pong" }] }
+        }],
+        "usageMetadata": { "promptTokenCount": 4, "candidatesTokenCount": 2 }
+    }));
+    let models_reply = Resp::ok(json!({
+        "models": [{
+            "name": "models/gemini-2.5-flash",
+            "displayName": "Gemini 2.5 Flash",
+            "supportedGenerationMethods": ["generateContent"],
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536
+        }]
+    }));
+    let err_body = json!({
+        "error": { "code": 401, "message": format!("rejected secret {vault_k2}") }
+    })
+    .to_string();
+    let srv = LoopbackServer::start_handler(move |req| {
+        if !req.path.contains(":generateContent") {
+            return models_reply.clone();
+        }
+        if req.body.to_string().contains("ping-401") {
+            Resp::raw(401, "application/json", err_body.clone())
+        } else {
+            ok_reply.clone()
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let store_path = tmp.path().join("headless.db");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = tmp.path().join("headless.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"model = "gemini/gemini-2.5-flash"
+
+[store]
+path = {store:?}
+
+[plugins]
+paths = []
+
+[plugins.gemini]
+enabled = true
+grant_manifest = true
+default_model = "gemini-2.5-flash"
+base_url = {base_url:?}
+stream = false
+retry = {{ max_retries = 0 }}
+"#,
+            store = store_path.to_string_lossy(),
+            base_url = srv.base_url,
+        ),
+    )
+    .unwrap();
+
+    let imp = find_runfile_any(&["imp"]);
+    let save_secret = |plugin: &str, key: &str, val: &str| {
+        let mut child = retry_etxtbsy(|| {
+            Command::new(&imp)
+                .arg("--config")
+                .arg(&cfg_path)
+                .args(["secret", "set", key, "--plugin", plugin, "--stdin", "--json"])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("IMP_STATE_DIR", &state_dir)
+                .env("IMP_SECRET_BACKEND", "vault")
+                .env_remove("GEMINI_API_KEY")
+                .env_remove("GOOGLE_API_KEY")
+                .env_remove("OPENAI_API_KEY")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .expect("spawn imp secret set");
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), val.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "imp secret set failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!combined.contains(val), "imp secret set echoed secret");
+    };
+
+    // (a) Vault-only headless run with process env scrubbed + sibling plugin secret stored.
+    save_secret("gemini", "GEMINI_API_KEY", vault_k1);
+    save_secret("codex", "OPENAI_API_KEY", sibling_openai);
+
+    let run1 = retry_etxtbsy(|| {
+        Command::new(&imp)
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(["run", "-p"])
+            .arg("ping-1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("IMP_STATE_DIR", &state_dir)
+            .env("IMP_SECRET_BACKEND", "vault")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .output()
+    })
+    .expect("run headless imp (vault-only)");
+    let out1 = String::from_utf8_lossy(&run1.stdout);
+    let err1 = String::from_utf8_lossy(&run1.stderr);
+    assert!(run1.status.success(), "vault-only headless imp failed:\nout={out1}\nerr={err1}");
+    assert!(out1.contains("headless-vault-pong"), "unexpected stdout: {out1}");
+    assert!(!out1.contains(vault_k1) && !err1.contains(vault_k1));
+
+    // (b) Rotated vault secret overrides existing GEMINI_API_KEY + GOOGLE_API_KEY in process env.
+    save_secret("gemini", "GEMINI_API_KEY", vault_k2);
+    let run2 = retry_etxtbsy(|| {
+        Command::new(&imp)
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(["run", "-p"])
+            .arg("ping-2")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("IMP_STATE_DIR", &state_dir)
+            .env("IMP_SECRET_BACKEND", "vault")
+            .env("GEMINI_API_KEY", stale_env)
+            .env("GOOGLE_API_KEY", stale_goog)
+            .output()
+    })
+    .expect("run headless imp (vault overrides env)");
+    let out2 = String::from_utf8_lossy(&run2.stdout);
+    let err2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(run2.status.success(), "override headless imp failed:\nout={out2}\nerr={err2}");
+    assert!(out2.contains("headless-vault-pong"), "unexpected stdout: {out2}");
+    assert!(!out2.contains(vault_k2) && !err2.contains(vault_k2));
+
+    // (c) Upstream 401 echoing opaque vault secret is redacted on headless CLI + Store surfaces.
+    let run3 = retry_etxtbsy(|| {
+        Command::new(&imp)
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(["run", "-p"])
+            .arg("ping-401")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("IMP_STATE_DIR", &state_dir)
+            .env("IMP_SECRET_BACKEND", "vault")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .output()
+    })
+    .expect("run headless imp (401 redaction)");
+    assert!(!run3.status.success(), "expected non-zero exit on 401");
+    let out3 = String::from_utf8_lossy(&run3.stdout);
+    let err3 = String::from_utf8_lossy(&run3.stderr);
+    assert!(!out3.contains(vault_k2), "vault secret leaked on stdout: {out3}");
+    assert!(!err3.contains(vault_k2), "vault secret leaked on stderr: {err3}");
+
+    let gen_reqs: Vec<_> = srv
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.contains(":generateContent"))
+        .cloned()
+        .collect();
+    assert_eq!(gen_reqs.len(), 3);
+    assert_eq!(gen_reqs[0].headers.get("x-goog-api-key").map(String::as_str), Some(vault_k1));
+    assert_eq!(gen_reqs[1].headers.get("x-goog-api-key").map(String::as_str), Some(vault_k2));
+    assert_eq!(gen_reqs[2].headers.get("x-goog-api-key").map(String::as_str), Some(vault_k2));
+    // Every request (including background `models.refresh` discovery) used only vault_k1/vault_k2,
+    // never stale_env, stale_goog, or sibling_openai, and never put the key in the URL.
+    for req in srv.requests.lock().unwrap().iter() {
+        let hdr = req.headers.get("x-goog-api-key").map(String::as_str);
+        assert!(
+            matches!(hdr, Some(k) if k == vault_k1 || k == vault_k2),
+            "unexpected x-goog-api-key on {}: {hdr:?}",
+            req.path
+        );
+        assert!(!req.path.contains(vault_k1) && !req.path.contains(vault_k2));
+    }
+
+    if store_path.exists() {
+        let db = fs::read(&store_path).unwrap();
+        let db_s = String::from_utf8_lossy(&db);
+        for s in [vault_k1, vault_k2, stale_env, stale_goog, sibling_openai] {
+            assert!(!db_s.contains(s), "secret leaked into headless store.db");
+        }
+    }
 }

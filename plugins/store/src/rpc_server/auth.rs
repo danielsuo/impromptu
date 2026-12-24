@@ -528,23 +528,28 @@ fn has_visibility_marker(node: &Node, marker: &str) -> bool {
     crate::policy::node_has_visibility_marker(node, marker)
 }
 
-fn payload_has_visibility_marker(payload: &Value, marker: &str) -> bool {
+fn value_has_visibility_marker(val: &Value, marker: &str) -> bool {
     let tagged = format!("visibility:{marker}");
-    if payload
+    if val
         .get("visibility")
         .and_then(Value::as_str)
         .is_some_and(|v| v.trim().eq_ignore_ascii_case(marker))
     {
         return true;
     }
-    payload
-        .get("tags")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .any(|t| t.trim().eq_ignore_ascii_case(&tagged))
-        })
+    val.get("tags").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.trim().eq_ignore_ascii_case(&tagged))
+    })
+}
+
+fn payload_has_visibility_marker(payload: &Value, marker: &str) -> bool {
+    value_has_visibility_marker(payload, marker)
+        || payload
+            .get("body")
+            .filter(|b| b.is_object())
+            .is_some_and(|b| value_has_visibility_marker(b, marker))
 }
 
 fn backend_node_visible(
@@ -909,12 +914,21 @@ impl SessionReadPolicy {
                         return Ok(false);
                     }
                 }
-                if payload_has_visibility_marker(&ev.payload, "owner_only") && !*is_human {
+                if (payload_has_visibility_marker(&ev.payload, "owner_only")
+                    || payload_has_visibility_marker(&ev.payload, "owner-only"))
+                    && !*is_human
+                {
                     return Ok(false);
                 }
                 if (payload_has_visibility_marker(&ev.payload, "private")
                     || payload_has_visibility_marker(&ev.payload, "self"))
-                    && ev.actor != *bound
+                    && ev
+                        .payload
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&ev.actor)
+                        != *bound
                 {
                     return Ok(false);
                 }
@@ -1569,5 +1583,88 @@ mod session_scoped_backend_tests {
                 overwrite: false,
             })
             .is_ok());
+    }
+
+    #[test]
+    fn is_event_visible_filters_inline_node_put_body_visibility_even_after_delete() {
+        use crate::backend::Caller;
+        use std::collections::HashMap;
+
+        let inner = crate::memory::MemoryBackend::new();
+        let owner = Caller::new("human:owner");
+        let w1 = Caller::new("agent:w1");
+        let store = Store::from_backend_unhooked(Arc::new(inner));
+
+        // Create and delete restricted nodes so live-node lookup returns None; inline `payload.body`
+        // visibility markers (and `payload.owner` when updated by `store`) must still gate replay.
+        store
+            .node_put(
+                &owner,
+                crate::backend::NodePutReq {
+                    id: Some("del-owner".into()),
+                    tags: vec!["note".into()],
+                    body: serde_json::json!({"visibility": "owner_only", "secret": "s1"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store.node_delete(&owner, "del-owner", None).unwrap();
+
+        store
+            .node_put(
+                &w1,
+                crate::backend::NodePutReq {
+                    id: Some("del-priv".into()),
+                    tags: vec!["note".into()],
+                    body: serde_json::json!({"visibility": "private", "secret": "s2"}),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        // Update by privileged `store` keeps `owner: agent:w1` while setting `actor: store`.
+        store
+            .node_put(
+                &Caller::new("store"),
+                crate::backend::NodePutReq {
+                    id: Some("del-priv".into()),
+                    tags: vec!["note".into()],
+                    body: serde_json::json!({"visibility": "private", "secret": "s2-v2"}),
+                    expected_version: Some(1),
+                },
+            )
+            .unwrap();
+        store.node_delete(&w1, "del-priv", None).unwrap();
+
+        let evs = store.events_since(0, Some(20)).unwrap();
+        let w1_pol = SessionReadPolicy::Principal {
+            bound: "agent:w1".into(),
+            is_human: false,
+            restricted_tables: BTreeSet::new(),
+        };
+        let w2_pol = SessionReadPolicy::Principal {
+            bound: "agent:w2".into(),
+            is_human: false,
+            restricted_tables: BTreeSet::new(),
+        };
+        let owner_pol = SessionReadPolicy::Principal {
+            bound: "human:owner".into(),
+            is_human: true,
+            restricted_tables: BTreeSet::new(),
+        };
+
+        let visible_puts = |pol: &SessionReadPolicy| -> Vec<(String, u64)> {
+            let mut cache = HashMap::new();
+            evs.iter()
+                .filter(|e| {
+                    e.kind == "node.put"
+                        && pol.is_event_visible(store.backend().as_ref(), e, &mut cache).unwrap()
+                })
+                .map(|e| (e.target.clone(), e.payload["version"].as_u64().unwrap()))
+                .collect()
+        };
+
+        assert_eq!(visible_puts(&w1_pol), vec![("del-priv".into(), 1), ("del-priv".into(), 2)]);
+        assert!(visible_puts(&w2_pol).is_empty());
+        assert_eq!(visible_puts(&owner_pol), vec![("del-owner".into(), 1)]);
     }
 }

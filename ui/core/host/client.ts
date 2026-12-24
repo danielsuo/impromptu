@@ -1,0 +1,235 @@
+// Unified baseUrl-aware HTTP/SSE client with single-flight 401 refresh and GET dedup (specs/mobile-native.md 3.2).
+
+export interface EventSourceLike {
+  onopen: ((ev: Event) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  addEventListener(type: string, fn: (ev: MessageEvent) => void): void;
+  close(): void;
+}
+
+export type AuthStrategy =
+  | { readonly kind: 'cookie'; readonly refreshSession?: () => Promise<boolean> }
+  | { readonly kind: 'bearer'; readonly getAccessToken: (forceRefresh?: boolean) => Promise<string> };
+
+export interface SseOpenOptions {
+  readonly lastEventId?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface ImpClientOptions {
+  readonly baseUrl?: string;
+  readonly instanceId?: string;
+  readonly auth?: AuthStrategy;
+  readonly fetch?: typeof fetch;
+  readonly createEventSource?: (url: string) => EventSourceLike;
+  readonly onAuthRequired?: () => void;
+  readonly sseRetryMs?: number;
+  readonly sseMaxRetryMs?: number;
+}
+
+export interface ImpClient {
+  readonly baseUrl: string;
+  readonly instanceId: string;
+  readonly authKind?: AuthStrategy['kind'];
+  resolveUrl(path: string): string;
+  isPluginAssetUrl(url: string): boolean;
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  json<T>(path: string, init?: RequestInit): Promise<T>;
+  openSse(path: string, opts?: SseOpenOptions): EventSourceLike;
+  fetchBlobObjectUrl(blobId: string, signal?: AbortSignal): Promise<string>;
+}
+
+export interface ImpHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+}
+
+export interface FetchEventSourceOptions extends SseOpenOptions {
+  readonly retryMs?: number;
+  readonly maxRetryMs?: number;
+}
+
+const G = globalThis,
+  SCH = /^[a-z][a-z0-9+.-]*:\/\//i,
+  BD = /^(blob|data):/,
+  { max, min } = Math,
+  noop = (): void => {},
+  isS = (v: unknown): v is string => typeof v === 'string',
+  cxl = (b?: { cancel(): Promise<unknown> } | null): void => { void b?.cancel().catch(noop); },
+  abErr = (): Error => Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+  chk = (s?: AbortSignal | null): void => { if (s?.aborted) throw abErr(); },
+  onAb = (s: AbortSignal | null | undefined, f: () => void): void => s?.addEventListener('abort', f, { once: true }),
+  offAb = (s: AbortSignal | null | undefined, f: () => void): void => s?.removeEventListener('abort', f),
+  jRes = async (r: Response, fb: string): Promise<unknown> => {
+    if (r.ok) return r.json();
+    let s = r.status, a = s === 401, o = (await r.json().catch(noop)) as Record<string, unknown> | undefined,
+      c = (isS(o?.code) && o.code) || (a ? 'auth_required' : '');
+    throw Object.assign(new Error((isS(o?.error) && o.error) || `${fb} (${s})`), {
+      name: a ? 'AuthRequiredError' : 'ImpHttpError', status: s, ...(c && { code: c }),
+    });
+  };
+
+export const normalizeBaseUrl = (s = ''): string => !(s = s.trim().replace(/\/+$/, '')) || SCH.test(s) ? s : '/' + s.replace(/^\/+/, '');
+
+/** `fetch` + `ReadableStream` SSE reader implementing `EventSourceLike` (Bearer + `Last-Event-ID`). */
+export function createFetchEventSource(fx: (init: RequestInit) => Promise<Response>, o: FetchEventSourceOptions = {}): EventSourceLike {
+  let s = o.signal, ls = new Map<string, Set<(ev: MessageEvent) => void>>(), x = s?.aborted ? 1 : 0, id = o.lastEventId ?? '',
+    rm = max(0, o.retryMs ?? 1e3), mx = max(rm, o.maxRetryMs ?? 15e3), n = 0,
+    a: AbortController | undefined, c: ReadableStreamDefaultReader<Uint8Array> | undefined, tm: ReturnType<typeof setTimeout> | undefined,
+    close = (): void => { if (!x) { x = 1; offAb(s, close); clearTimeout(tm); ls.clear(); a?.abort(); cxl(c); a = c = undefined; } },
+    es: EventSourceLike = {
+      onopen: null, onerror: null, close,
+      addEventListener(t, f) { if (!x) ls.set(t, (ls.get(t) ?? new Set()).add(f)); },
+    },
+    err = (rc?: boolean): void => {
+      a = c = undefined;
+      if (!x && (es.onerror?.(new Event('error')), !x))
+        rc ? (tm = setTimeout(go, ++n < 2 ? rm : min(max(mx, rm), max(rm, 10) * 2 ** min(n - 1, 6)))) : close();
+    },
+    go = async (): Promise<void> => {
+      if (x) return;
+      let ac = a = new AbortController(),
+        r = await fx({ method: 'GET', headers: { accept: 'text/event-stream', ...(id && { 'Last-Event-ID': id }) }, cache: 'no-store', signal: ac.signal }).catch(noop),
+        sp = /^(204|401|403)$/.test(`${r?.status}`), b = r?.body;
+      if (x || ac.signal.aborted) return cxl(b);
+      if (!r?.ok || sp || !b) return (cxl(b), err(!sp));
+      n = 0; es.onopen?.(new Event('open'));
+      if (x || ac.signal.aborted) return cxl(b);
+      let rd = c = b.getReader(), dc = new TextDecoder(), f0 = 1, cr = false, bf = '', ev = '', pid = id, dl: string[] = [],
+        feed = (t: string): void => {
+          if (f0 && t) { f0 = 0; t = t.replace(/^\ufeff/, ''); }
+          if (cr && t) { cr = false; t = t.replace(/^\n/, ''); }
+          if (!t) return;
+          cr = t.endsWith('\r');
+          let ps = (bf + t).split(/\r\n?|\n/);
+          bf = ps.pop()!;
+          for (let l of ps) {
+            if (!l) {
+              // Commit `id:` only on a complete frame boundary (blank line) per WHATWG EventSource.
+              id = pid; let k = ev || 'message', fs = dl.length ? ls.get(k) : undefined, d = dl.join('\n');
+              ev = ''; dl = [];
+              if (fs) { let m = new MessageEvent(k, { data: d, lastEventId: id }); for (let f of [...fs]) if (!x) f(m); }
+            } else if (l[0] !== ':') {
+              let i = l.indexOf(':'), k = i < 0 ? l : l.slice(0, i), v = i < 0 ? '' : l.slice(i + 1).replace(/^ /, '');
+              k === 'data' ? dl.push(v) : k === 'event' ? (ev = v) : k === 'id' ? (v.includes('\0') || (pid = v)) : k === 'retry' && /^\d+$/.test(v) && +v < 2 ** 53 && (rm = min(+v, 6e4));
+            }
+            if (x) return;
+          }
+        };
+      try {
+        for (let k; !x && !(k = await rd.read()).done;) feed(dc.decode(k.value, { stream: true }));
+        if (!x) feed(dc.decode());
+      } catch {}
+      err(true);
+    };
+  if (!x) { onAb(s, close); queueMicrotask(go); }
+  return es;
+}
+
+export function createImpClient(o: ImpClientOptions = {}): ImpClient {
+  type Ref = { ok?: boolean; t?: string; e?: unknown };
+  type Fl = { a: AbortController; n: number; p: Promise<unknown> };
+  let base = normalizeBaseUrl(o.baseUrl), auth: AuthStrategy = o.auth ?? { kind: 'cookie' },
+    br = auth.kind === 'bearer', dc: RequestCredentials = br ? 'omit' : 'same-origin',
+    hs = SCH.test(base), u0 = hs ? new URL(base) : undefined,
+    bo = u0 ? u0.origin : '', bp = u0 ? u0.pathname.replace(/\/+$/, '') : base,
+    inf: Promise<Ref> | undefined, gen = 0, mg = 0, mi = 0, last: Ref = {}, nt = -1,
+    sf = new Map<string, Fl>(),
+    clr = (): void => { mg++; sf.clear(); },
+    mOf = (i?: RequestInit): string => (i?.method ?? 'GET').toUpperCase(),
+    url = (p: string): string => !p ? base || '/' : SCH.test(p) || BD.test(p) ? p : /^[?#]/.test(p) ? (base || '/') + p : `${base}/${p.replace(/^\/+/, '')}`,
+    note = (): void => { clr(); if (nt !== gen) { nt = gen; try { o.onAuthRequired?.(); } catch {} } },
+    raw = (u: string, i: RequestInit | undefined, own: boolean, t?: string): Promise<Response> => {
+      let f = o.fetch ?? G.fetch, h: Headers | undefined;
+      if (br && own && t) (h = new Headers(i?.headers)).set('authorization', `Bearer ${t}`);
+      if (typeof f !== 'function') throw new TypeError('fetch is unavailable');
+      return f.call(o.fetch ? undefined : G, u, { ...i, ...(h && { headers: h }), credentials: i?.credentials ?? dc });
+    },
+    go = <T>(p: string, s: AbortSignal | null | undefined, fn: (u: string, own: boolean, g: number, t?: string) => Promise<T>): Promise<T> => {
+      chk(s);
+      let u = url(p), ex = BD.test(p) ? '' : hs ? bo : G.location?.origin || (SCH.test(p) ? '' : 'http://a'), own = false, g = gen, t: string | undefined;
+      try { let z = new URL(u, ex || undefined); own = !!ex && z.origin === ex && (!bp || (z.pathname + '/').startsWith(bp + '/')); } catch {}
+      return !own || (!inf && !br) ? fn(u, own, g) : (async () => {
+        do {
+          if (inf) { await inf; chk(s); }
+          g = gen;
+          if (auth.kind === 'bearer') { t = (await auth.getAccessToken(false)).trim(); chk(s); }
+        } while (inf || g !== gen);
+        return fn(u, own, g, t);
+      })();
+    },
+    send = (u: string, own: boolean, g: number, t: string | undefined, i?: RequestInit): Promise<Response> =>
+      raw(u, i, own, t).then(async (r) => {
+        let s = i?.signal;
+        if (r.status !== 401 || !own || s?.aborted) return r;
+        if ((auth.kind !== 'bearer' && !auth.refreshSession) || (G.ReadableStream && i?.body instanceof ReadableStream)) return (note(), r);
+        let rf = await (inf ?? (gen !== g ? last : (clr(), inf = (async (): Promise<Ref> =>
+          auth.kind === 'bearer' ? { ok: !!(t = (await auth.getAccessToken(true)).trim()), t } : { ok: (await auth.refreshSession?.()) === true }
+        )().catch((e: unknown): Ref => br ? {} : { e }).then((v) => (gen++, clr(), inf = undefined, last = v)))));
+        if (s?.aborted || 'e' in rf) { cxl(r.body); throw s?.aborted ? abErr() : rf.e; }
+        if (!rf.ok) return (note(), r);
+        cxl(r.body);
+        r = await raw(u, i, own, rf.t);
+        return (r.status === 401 && note(), r);
+      }),
+    fx = async (p: string, i?: RequestInit): Promise<Response> => {
+      let s = i?.signal, mu = !/^(GET|HEAD)$/.test(mOf(i));
+      chk(s);
+      if (mu) { mi++; clr(); }
+      try { return await go(p, s, (u, own, g, t) => send(u, own, g, t, i)); }
+      finally { if (mu) { mi--; clr(); } }
+    };
+
+  return Object.freeze({
+    baseUrl: base, instanceId: (o.instanceId ?? '').trim(), authKind: auth.kind, resolveUrl: url, fetch: fx,
+    isPluginAssetUrl(u: string): boolean {
+      let t = '';
+      for (let q of hs ? [base, bp] : [base]) if (isS(u) && u.startsWith(q += '/plugin-assets/')) t = u.slice(q.length).split(/[?#]/)[0]!;
+      return !!t && !/^\/|\/$|\\|\/\/|%2[ef]|%5c|(^|\/)\.\.?(\/|$)/i.test(t);
+    },
+    async json<T>(p: string, i?: RequestInit): Promise<T> {
+      let s = i?.signal, ca = i?.cache ?? 'default', m = mOf(i), h = (chk(s), new Headers(i?.headers)), fb = `${m} ${p}`;
+      if (!h.has('accept')) h.set('accept', 'application/json');
+      return m !== 'GET' || i?.body != null || /^(no-store|reload)$/.test(ca)
+        ? (await jRes(await fx(p, { ...i, headers: h }), fb)) as T
+        : go(p, s, (u, own, g, t) => {
+            let a: AbortController, m0 = mg,
+              k = JSON.stringify([u, ca, i?.credentials ?? dc, t, i?.mode, i?.redirect, i?.referrer, i?.referrerPolicy, i?.integrity, ...h]),
+              e = sf.get(k) ?? (a = new AbortController(), {
+                a, n: 0,
+                p: send(u, own, g, t, { ...i, headers: h, signal: a.signal }).then((r) => jRes(r, fb)).finally(() => sf.get(k) === e && sf.delete(k)),
+              });
+            if (!e.n++ && !mi && m0 === mg) sf.set(k, e);
+            return new Promise<T>((res, rej) => {
+              let d = 0, fin = (): number => d ? 0 : (offAb(s, ab), d = 1),
+                ab = (): void => { if (fin() && (rej(abErr()), !--e.n)) { sf.get(k) === e && sf.delete(k); e.a.abort(); } };
+              e.p.then((v) => fin() && res((--e.n ? structuredClone(v) : v) as T), (er) => fin() && (e.n--, rej(er)));
+              s?.aborted ? ab() : onAb(s, ab);
+            });
+          });
+    },
+    openSse(p: string, so?: SseOpenOptions): EventSourceLike {
+      let s = so?.signal, u = url(p), es: EventSourceLike, ab: () => void;
+      return !s?.aborted && !br && !so?.lastEventId && (o.createEventSource || ((!hs || G.location?.origin === bo) && G.EventSource))
+        ? (es = o.createEventSource ? o.createEventSource(u) : new EventSource(u, { withCredentials: true }),
+          s ? (onAb(s, ab = () => es.close()), {
+            get onopen() { return es.onopen; }, set onopen(f) { es.onopen = f; },
+            get onerror() { return es.onerror; }, set onerror(f) { es.onerror = f; },
+            addEventListener: (t, f) => es.addEventListener(t, f),
+            close() { offAb(s, ab); es.close(); },
+          }) : es)
+        : createFetchEventSource((i) => fx(p, i), {
+            ...so, ...(o.sseRetryMs != null && { retryMs: o.sseRetryMs }), ...(o.sseMaxRetryMs != null && { maxRetryMs: o.sseMaxRetryMs }),
+          });
+    },
+    async fetchBlobObjectUrl(b: string, s?: AbortSignal): Promise<string> {
+      if (!(b = b.trim())) throw new Error('blobId is required');
+      let p = `/api/blobs/${encodeURIComponent(b)}`, r = await fx(p, s && { signal: s });
+      return (!r.ok && await jRes(r, `GET ${p}`), r.blob().then((v) => (chk(s), URL.createObjectURL(v))));
+    },
+  });
+}
+
+let def: ImpClient | null = null;
+/** Returns the lazily constructed same-origin cookie `ImpClient` used when none is injected. */
+export const getDefaultImpClient = (): ImpClient => def ??= createImpClient();

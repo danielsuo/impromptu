@@ -5170,15 +5170,18 @@ async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_sc
         .filter_map(Value::as_str)
         .collect();
     for ev in [
+        impromptu_tasks::EVENT_TASK_REVIEWED,
         EVENT_TASK_APPROVED,
         EVENT_REVIEW_DEFECT_RECORDED,
         EVENT_REVIEW_SHIFT_LEFT,
-        EVENT_WAIT_OPENED,
-        EVENT_WAIT_RESOLVED,
         "message",
     ] {
         assert!(lifecycle.contains(&ev), "missing {ev} in tasks lifecycle_emits");
         assert!(emit_allow.contains(&ev), "missing {ev} in tasks capabilities.emit_allow");
+    }
+    for swarm_owned in [EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED] {
+        assert!(!lifecycle.contains(&swarm_owned), "tasks must not declare {swarm_owned}");
+        assert!(!emit_allow.contains(&swarm_owned), "tasks must not emit {swarm_owned}");
     }
 
     // 2. Production `TaskEngine::new` auto-registers `TasksSchemaProvider` idempotently and
@@ -5194,9 +5197,12 @@ async fn tasks_review_single_owner_parity_approved_event_waiting_defer_strict_sc
         .install_hook_plugin(&impromptu_tasks::TaskDag::default())
         .unwrap();
     store
-        .install_hook_plugin(&ReviewGate {
-            default_required_approvals: 2,
-            ..ReviewGate::default()
+        .install_hook_plugin(&Swarm {
+            review_gate: ReviewGate {
+                default_required_approvals: 2,
+                ..ReviewGate::default()
+            },
+            ..Swarm::default()
         })
         .unwrap();
     // Register a human actor so bare "alice" resolves to `human:alice`.

@@ -111,7 +111,7 @@
     }
     :scope:is([data-bucket='blocked'], [data-bucket='needs_decision']) .swarm-prov-dot { border-radius: 1px; }
     :scope[data-bucket='needs_decision'] .swarm-prov-dot { rotate: 45deg; }
-    :scope[data-pulse='true'] .swarm-prov-dot { animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite; }
+    :scope[data-pulse='true'] .swarm-prov-dot { animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) 3; }
 
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-prov-dot { animation: none; }
     @media (prefers-reduced-motion: reduce) {

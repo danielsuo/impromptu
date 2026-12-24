@@ -1,5 +1,5 @@
 # Impromptu UI
-> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 30 headless core modules (ui/core/), 55 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
+> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 31 headless core modules (ui/core/), 55 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
 
 ## Authoring Rules
 - DAG: `theme -> core -> components -> plugins/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).
@@ -14,8 +14,7 @@
 - Data-Viz (13): --imp-chart-1, --imp-chart-2, --imp-chart-3, --imp-chart-4, --imp-chart-5, --imp-chart-6, --imp-chart-7, --imp-chart-8, --imp-chart-seq-low, --imp-chart-seq-mid, --imp-chart-seq-high, --imp-chart-div-neg, --imp-chart-div-pos
 - Type, Shape, Depth & Motion (12): --imp-font-sans, --imp-font-mono, --imp-measure, --imp-border-width, --imp-radius-sm, --imp-radius-md, --imp-radius-lg, --imp-shadow-1, --imp-shadow-2, --imp-shadow-3, --imp-ease-standard, --imp-ease-spring
 
-## Core Primitives (30 modules in ui/core/)
-- `ui/core/client.js`: createFetchEventSource, createImpClient (+2)
+## Core Primitives (31 modules in ui/core/)
 - `ui/core/dispatch.js`: createDispatcher, defaultDispatcher (+8)
 - `ui/core/doors.js`: DoorError, can (+18)
 - `ui/core/drivable.js`: actOnDrivable, attachDrivable (+4)
@@ -23,12 +22,17 @@
 - `ui/core/focus.js`: announce, attachRovingFocus (+25)
 - `ui/core/format.js`: formatBytes, formatCount (+10)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
-- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+11)
+- `ui/core/host/client.js`: createFetchEventSource, createImpClient (+2)
+- `ui/core/host/platform.js`: createPlatformAdapter, getPlatformAdapter (+1)
+- `ui/core/host/sse_worker.js`: buildEventsUrl, createSseMuxHub (+3)
+- `ui/core/host/store.js`: createStoreTransport, isValidClientOpId (+1)
+- `ui/core/host/sw.js`: 
+- `ui/core/host/webmcp_server.js`: attachServerWebMcp, constantTimeEqual (+1)
+- `ui/core/idb.js`: createIdbStorage, createLeaderLock (+13)
 - `ui/core/key.js`: canonicalizeChord, compileWhen (+12)
 - `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets (+24)
 - `ui/core/motion.js`: getMotionScale, glide (+11)
 - `ui/core/mount.js`: MountError, checkCapabilities (+20)
-- `ui/core/platform.js`: createPlatformAdapter, getPlatformAdapter (+1)
 - `ui/core/plot_math.js`: computeContinuousDomain, computeSeriesStats (+23)
 - `ui/core/press.js`: attachPress
 - `ui/core/queue.js`: createIngestor, createQueue
@@ -38,12 +42,9 @@
 - `ui/core/sw.js`: createSwController, instanceCachePrefix (+3)
 - `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+4)
 - `ui/core/transports/memory.js`: createMemoryTransport
-- `ui/core/transports/sse_worker.js`: buildEventsUrl, createSseMuxHub (+3)
-- `ui/core/transports/store.js`: createStoreTransport, isValidClientOpId (+1)
 - `ui/core/virtual.js`: createVirtualizer
 - `ui/core/webmcp/browser.js`: attachBrowserWebMcp
 - `ui/core/webmcp/registry.js`: WebMcpError, createWebMcpRegistry (+4)
-- `ui/core/webmcp/server.js`: attachServerWebMcp, constantTimeEqual (+1)
 - `ui/core/widgets.js`: WidgetError, createWidgetRegistry (+2)
 
 ## Components (55 Light-DOM custom elements; paired .js + .css; full types in /custom-elements.json)
@@ -78,7 +79,7 @@
 - `<imp-meter>` (`ui/components/meter.js`)|attrs:value,min,max,warn-at,danger-at,label,format,unit,tone,disabled,aria-invalid|props:status
 - `<imp-nav-stack>` (`ui/components/nav_stack.js`)|attrs:edge-width,keep-alive,history|props:activeId,canPop,onPop,stack|events:imp-pop|slots:default|cmds:nav_stack.pop
 - `<imp-omnibox>` (`ui/components/omnibox.js`)|attrs:value,placeholder,mode,loading|props:inputElement,popupOpen,providers,target|events:imp-action,imp-close,imp-input,imp-open-change,imp-select|cmds:omnibox.clear,omnibox.focus,omnibox.run_command,omnibox.set_value,omnibox.submit
-- `<imp-pane>` (`ui/components/pane.js`)|attrs:widget,label,pin,anchor,offset,width,height,minimized,chrome|props:appliedOffset,isAnchoredFloat,isFreeFloat|events:imp-action,imp-change|slots:default|cmds:pane.move,pane.set_pin,pane.toggle_minimize
+- `<imp-pane>` (`ui/components/pane.js`)|attrs:widget,label,pin,anchor,offset,width,height,minimized,chrome,hidden,data-pane-inactive,data-detail-hidden|props:appliedOffset,isAnchoredFloat,isFreeFloat|events:imp-action,imp-change|slots:default|cmds:pane.move,pane.set_pin,pane.toggle_minimize
 - `<imp-plot>` (`ui/components/plot.js`)|attrs:tz,legend,title,completeness,sync-key,brush,disabled,loading,aria-busy|props:color,lastDrawMs,marks,streamLocked,x,y,zoom|events:imp-export-csv,imp-select,imp-series-toggle|cmds:plot.export_csv,plot.reset_zoom,plot.toggle_series,plot.zoom
 - `<imp-popover>` (`ui/components/popover.js`)|attrs:open,anchor,placement,trigger,modal,arrow,disabled|props:chordSource|events:imp-close,imp-open-change|slots:default,actions,body,footer,header|cmds:popover.close,popover.open,popover.toggle
 - `<imp-progress>` (`ui/components/progress.js`)|attrs:value,max,label,tone,disabled,aria-invalid|props:indeterminate

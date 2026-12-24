@@ -10,6 +10,7 @@
       min-inline-size: 0;
       min-block-size: 0;
       background: var(--imp-surface-2);
+      contain: layout style;
     }
 
     .swarm-feed-bar {
@@ -148,6 +149,7 @@
       min-inline-size: 0;
       padding: var(--imp-space-1) var(--imp-space-4);
       border-radius: var(--imp-radius-md);
+      contain: layout style;
     }
 
     :scope:hover {

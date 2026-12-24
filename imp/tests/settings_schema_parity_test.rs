@@ -5,7 +5,11 @@
 //! `SettingsCatalog` matches the actual Rust `Default` / `serde` default of the owning config
 //! struct, so sparse default omission in `patch_user_config_toml()` is always exact.
 
+use impromptu_acp::AcpRuntimeConfig;
+use impromptu_agents::AgentsCoordinatorConfig;
+use impromptu_claude::ClaudeRuntimeConfig;
 use impromptu_codemode::CodeModeConfig;
+use impromptu_codex::CodexRuntimeConfig;
 use impromptu_compaction::CompactionConfig;
 use impromptu_core::config::try_load_config_section;
 use impromptu_core::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
@@ -16,7 +20,7 @@ use impromptu_fs::{FsWatchConfig, SafeFs};
 use impromptu_github::GithubPluginConfig;
 use impromptu_knowledge::KnowledgeConfig;
 use impromptu_mcp::{McpConfig, McpReconnectConfig};
-use impromptu_models::gemini::{GeminiConfig, GeminiGroupConfig};
+use impromptu_gemini::{GeminiConfig, GeminiGroupConfig};
 use impromptu_models::QuotaGuard;
 use impromptu_net::{NetPluginConfig, SafeNet};
 use impromptu_services::auto_update::UpgradeConfig;
@@ -24,8 +28,9 @@ use impromptu_services::elevations::ElevationsConfig;
 use impromptu_services::policy::{AutoModeConfig, ToolPolicyConfig};
 use impromptu_services::rbac::RbacConfig;
 use impromptu_services::settings::{
-    build_config_provenance, is_secret_setting_key, ProvenanceLayerKind, ReloadMode,
-    SettingControlKind, SettingDoor, SettingsCatalog, SettingsLayerInput,
+    build_config_provenance, build_settings_snapshot, is_secret_setting_key, ProvenanceLayerKind,
+    ReloadMode, SettingControlKind, SettingDoor, SettingsCatalog, SettingsLayerInput,
+    SnapshotBuildParams,
 };
 use impromptu_services::settings_patch::{
     patch_user_config_toml, sha256_hex, PatchOptions, SettingsPatchOp, SettingsPatchRequest,
@@ -56,13 +61,18 @@ use std::fs;
 use std::path::PathBuf;
 
 const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
+    "acp",
+    "agents",
+    "claude",
     "codemode",
+    "codex",
     "compaction",
     "cron",
     "diff",
     "feedback",
     "flywheel",
     "fs",
+    "gemini",
     "git",
     "github",
     "knowledge",
@@ -80,6 +90,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "tasks",
     "telemetry",
     "turn",
+    "views",
     "workbench",
     "workspace",
 ];
@@ -362,6 +373,70 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         &["detector", "updater", "autoreload"],
     );
     check_struct_defaults(&mut errs, &catalog, "dev", &DevConfig::default(), &[]);
+
+    // ── 0. `agents` coordinator + `{acp, claude, codex}` `[contracts] agent_runtime = 1` ──
+    check_default(&mut errs, &catalog, "plugins.agents.enabled", json!(true));
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.agents",
+        &AgentsCoordinatorConfig::default(),
+        &[],
+    );
+    let default_prov = build_config_provenance(vec![SettingsLayerInput::new(
+        ProvenanceLayerKind::Default,
+        catalog.default_values_object(),
+    )]);
+    let empty_user = json!({});
+    let catalog_view = build_settings_snapshot(SnapshotBuildParams {
+        user_config_path: std::path::Path::new("config.toml"),
+        exists: false,
+        writable: true,
+        base_hash: EMPTY_CONFIG_SHA256.to_string(),
+        raw_user_config: &empty_user,
+        allow_restart: true,
+        catalog: &catalog,
+        provenance: &default_prov,
+        boot: None,
+    });
+    let view_sec = |id: &str| {
+        catalog_view
+            .sections
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("missing {id} section view"))
+    };
+    assert_eq!(
+        view_sec("plugins.agents").contract_group.as_deref(),
+        None,
+        "plugins.agents is the coordinator, not an agent_runtime provider"
+    );
+    for rt_plugin in ["acp", "claude", "codex"] {
+        let sec_id = format!("plugins.{rt_plugin}");
+        check_default(&mut errs, &catalog, &format!("{sec_id}.enabled"), json!(false));
+        let sec = view_sec(&sec_id);
+        assert_eq!(
+            sec.contract_group.as_deref(),
+            Some("agent_runtimes"),
+            "{sec_id} must auto-group under Agent Runtimes via [contracts] agent_runtime = 1"
+        );
+        assert_eq!(sec.contract_group_title.as_deref(), Some("Agent Runtimes"));
+    }
+    check_struct_defaults(&mut errs, &catalog, "plugins.acp", &AcpRuntimeConfig::default(), &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.claude",
+        &ClaudeRuntimeConfig::default(),
+        &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.codex",
+        &CodexRuntimeConfig::default(),
+        &[],
+    );
 
     // ── 1. `codemode` ──
     check_struct_defaults(&mut errs, &catalog, "plugins.codemode", &CodeModeConfig::default(), &[]);
@@ -756,6 +831,43 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_struct_defaults(&mut errs, &catalog, "plugins.turn", &TurnConfig::default(), &[]);
     check_struct_defaults(&mut errs, &catalog, "plugins.turn_retry", &TurnRetry::default(), &[]);
 
+    // ── 18b. `plugins.views` + `views_lifecycle` (`distribution = "external-only"`) ──
+    check_default(&mut errs, &catalog, "plugins.views.enabled", json!(true));
+    check_default(&mut errs, &catalog, "plugins.views_lifecycle.enabled", json!(true));
+    check_default(&mut errs, &catalog, "plugins.views.store_id", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.views.ui_dir", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.views.trash_ttl_ms", json!(604_800_000));
+    check_default(&mut errs, &catalog, "plugins.views.soft_close_ttl_ms", json!(30_000));
+    check_default(&mut errs, &catalog, "plugins.views.mirror_user_specs", json!(true));
+    let views_sec = catalog.section("plugins.views").expect("plugins.views section");
+    let views_keys: BTreeSet<&str> = views_sec.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(
+        views_keys,
+        BTreeSet::from([
+            "mirror_user_specs",
+            "soft_close_ttl_ms",
+            "store_id",
+            "trash_ttl_ms",
+            "ui_dir",
+        ]),
+        "plugins.views field set must stay in exact parity with ViewsConfig"
+    );
+    for field in &views_sec.fields {
+        assert_eq!(
+            field.reload,
+            ReloadMode::Hot,
+            "plugins.views.{} must stay hot-reloadable (matches on_config_reload)",
+            field.key
+        );
+    }
+    let views_lifecycle_sec =
+        catalog.section("plugins.views_lifecycle").expect("plugins.views_lifecycle section");
+    assert!(
+        views_lifecycle_sec.fields.is_empty(),
+        "plugins.views_lifecycle declares only an enabled toggle, got {:?}",
+        views_lifecycle_sec.fields.iter().map(|f| f.key.as_str()).collect::<Vec<_>>()
+    );
+
     // ── 19. `workbench` ──
     let wb_def: WorkbenchConfig = serde_json::from_str("{}").unwrap();
     check_default(&mut errs, &catalog, "plugins.workbench.enabled", json!(true));
@@ -900,7 +1012,7 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
     assert_eq!(serde_json::to_value(&sc.backend).unwrap(), json!("spanner_custom"));
 
     // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.diff`, `plugins.tool_policy`,
-    //    `plugins.rbac`) must reject unknown sub-keys in `patch_user_config_toml`.
+    //    `plugins.rbac`, `plugins.views`) must reject unknown sub-keys in `patch_user_config_toml`.
     let raw = fs::read_to_string(&cfg).unwrap();
     let base = sha256_hex(raw.as_bytes());
     for bogus in [
@@ -908,6 +1020,7 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
         "plugins.diff.bogus_field",
         "plugins.tool_policy.bogus_field",
         "plugins.rbac.bogus_field",
+        "plugins.views.bogus_field",
     ] {
         let err = patch_user_config_toml(
             &cfg,
@@ -972,8 +1085,92 @@ fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
 
     let recipe = include_str!("../recipes/store_swarm.toml");
     let _parsed: toml::Value = toml::from_str(recipe).expect("valid store_swarm.toml");
+    let agents_cfg = impromptu_agents::AgentsConfigSet::from_toml_str(recipe)
+        .expect("store_swarm.toml native [agents.*] entries must parse cleanly");
+    assert!(
+        agents_cfg.agents.is_empty(),
+        "store_swarm.toml declares only native swarm agents, got {:?}",
+        agents_cfg.agents.keys().collect::<Vec<_>>()
+    );
     assert!(
         !recipe.contains("final-response"),
         "eval-only final-response prose must stay in eval/, not imp/recipes/store_swarm.toml"
     );
+}
+
+#[test]
+fn all_harness_provider_plugins_are_default_off_with_fresh_complete_onboarding() {
+    use impromptu_core::plugin::{SetupAuthDecl, SetupBinaryDecl};
+    use impromptu_services::inbox::INBOX_NODE_KIND;
+    use impromptu_services::plugin_setup::{
+        audit_provider_onboarding, is_harness_provider, manifest_default_enabled,
+        run_doctor_setup_checks, sync_plugin_setup_inbox, AuthProbeOutcome, BinaryProbeOutcome,
+        SetupProbe, ONBOARDING_FRESHNESS_MAX_AGE_DAYS,
+    };
+    use impromptu_services::secrets::SecretStore;
+    use impromptu_store::{epoch_now_ms, in_memory_store, Caller, NodeQuery};
+
+    struct OfflineMissingProbe;
+    impl SetupProbe for OfflineMissingProbe {
+        fn has_binary(&self, _: &str) -> bool { false }
+        fn probe_binary(&self, _: &SetupBinaryDecl, _: Option<&str>) -> BinaryProbeOutcome {
+            BinaryProbeOutcome::Missing
+        }
+        fn probe_auth(&self, _: &str, _: &SetupAuthDecl) -> AuthProbeOutcome {
+            AuthProbeOutcome::Unauthenticated { detail: None }
+        }
+    }
+
+    let specs = load_all_builtin_specs();
+    let now_ms = epoch_now_ms();
+    let mut providers = BTreeSet::new();
+    let mut audit_errs = Vec::new();
+    let mut default_entries = Vec::new();
+    for spec in &specs {
+        if is_harness_provider(spec) {
+            providers.insert(spec.name.clone());
+            assert_eq!(spec.default_enabled, Some(false), "{} must be default-OFF", spec.name);
+            assert!(!manifest_default_enabled(spec), "{} effective default must be OFF", spec.name);
+            audit_errs.extend(audit_provider_onboarding(spec, now_ms));
+            let future_ms = now_ms + (ONBOARDING_FRESHNESS_MAX_AGE_DAYS + 2) * 86_400_000;
+            assert!(
+                audit_provider_onboarding(spec, future_ms).iter().any(|e| e.contains("stale")),
+                "{} must be flagged stale past {}d",
+                spec.name,
+                ONBOARDING_FRESHNESS_MAX_AGE_DAYS
+            );
+        }
+        default_entries.push((spec.clone(), manifest_default_enabled(spec)));
+    }
+    assert_eq!(
+        providers,
+        BTreeSet::from(["acp".into(), "claude".into(), "codex".into(), "gemini".into()]),
+        "unexpected OSS harness provider plugin set"
+    );
+    assert!(audit_errs.is_empty(), "provider onboarding audit failures:\n{}", audit_errs.join("\n"));
+
+    // L1 coordinators remain distinct from harness providers and enabled by default.
+    for coord in ["agents", "models"] {
+        let s = specs.iter().find(|s| s.name == coord).unwrap_or_else(|| panic!("missing {coord}"));
+        assert!(!is_harness_provider(s), "coordinator {coord} must not be classified as provider");
+        assert!(manifest_default_enabled(s), "coordinator {coord} must remain default-ON");
+    }
+
+    // Fresh default-config start: zero doctor issues and zero setup_required Inbox cards.
+    let tmp = tempfile::tempdir().unwrap();
+    let secrets = SecretStore::vault_only(tmp.path().join("state")).with_env_fallback(false);
+    let doc = run_doctor_setup_checks(&default_entries, &secrets, &OfflineMissingProbe);
+    assert!(
+        doc.ok && doc.issues.is_empty() && doc.unready_enabled.is_empty(),
+        "default config must produce zero setup issues: {doc:?}"
+    );
+    let store = in_memory_store();
+    let caller = Caller::new("parity");
+    for rep in &doc.plugins {
+        sync_plugin_setup_inbox(&store, rep, &caller).unwrap();
+    }
+    let cards = store
+        .node_query(NodeQuery { tags: vec![INBOX_NODE_KIND.into()], ..Default::default() })
+        .unwrap();
+    assert!(cards.is_empty(), "default config must emit zero Inbox cards: {cards:?}");
 }

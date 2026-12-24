@@ -1122,10 +1122,20 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
   if [[ "${CHECK_ONLY}" == "1" ]]; then
     echo "  [audit] Running cargo check ${CARGO_ARGS[*]}"
     (cd "${ROOT}" && cargo check "${CARGO_ARGS[@]}")
+    if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+      MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
+      echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}")
+    fi
   else
     if [[ "${SKIP_CLIPPY}" == "0" ]] && cargo clippy --version >/dev/null 2>&1; then
       echo "  [audit] Running cargo clippy ${CARGO_ARGS[*]} --all-targets -- -D warnings"
       (cd "${ROOT}" && cargo clippy "${CARGO_ARGS[@]}" --all-targets -- -D warnings)
+      if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+        MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
+        echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --all-targets -- -D warnings)
+      fi
     fi
     if [[ -f "${ROOT}/plugins/store/Cargo.toml" ]]; then
       echo "  [audit] Building impromptu-store (sqlite) + impromptu-swarm (store) + impromptu-rbac and running cargo test ${CARGO_ARGS[*]}"
@@ -1146,6 +1156,28 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
     else
       echo "  [audit] Running cargo test ${CARGO_ARGS[*]}"
       (cd "${ROOT}" && cargo test "${CARGO_ARGS[@]}")
+    fi
+    if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
+      MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
+      MOBILE_AUDIT_TMP="$(mktemp -d "${AUDIT_TMP_BASE}/imp-audit-mobile-rust.XXXXXX")"
+      echo "  [audit] Running mobile/rust cargo test + imp-mobile-demo seed/verify-store"
+      if (
+        cd "${ROOT}" \
+          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+               --bin imp-mobile-demo -- seed \
+               --output "${MOBILE_AUDIT_TMP}/demo.sqlite" \
+               --manifest-out "${MOBILE_AUDIT_TMP}/demo.manifest.json" \
+               --ui-version audit-verify >/dev/null \
+          && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+               --bin imp-mobile-demo -- verify-store \
+               --db "${MOBILE_AUDIT_TMP}/demo.sqlite" >/dev/null
+      ); then
+        rm -rf "${MOBILE_AUDIT_TMP}"
+      else
+        rm -rf "${MOBILE_AUDIT_TMP}"
+        exit 1
+      fi
     fi
   fi
   echo "  ✓ Cargo workspace check passed"

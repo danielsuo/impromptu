@@ -5,22 +5,18 @@ use crate::{
     CatalogModelEntry, Model, ModelMeta,
 };
 use crate::quota_io::{get_quota_profile, ingest_catalog_quota as ingest_quota};
-use impromptu_turn::{
+use crate::wire::{
     snapshots_from_profile, QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaSnapshot,
     SharingScope, DEFAULT_QUOTA_STALE_AFTER_MS,
+};
+pub use crate::wire::{
+    CATALOG_DELTA_EVENT, MODELS_REFRESH_EVENT, QUOTA_EVENT_TARGET, QUOTA_REFRESH_FAILED_EVENT,
+    QUOTA_REFRESH_STARTED_EVENT, QUOTA_UPDATED_EVENT, USAGE_META_KEY,
 };
 use impromptu_turn::plugin::{ModelErrorKind, ModelRpcError};
 use impromptu_store::{epoch_now_ms, Caller, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
-
-pub const MODELS_REFRESH_EVENT: &str = "models.refresh";
-pub const CATALOG_DELTA_EVENT: &str = "catalog.delta";
-pub const QUOTA_UPDATED_EVENT: &str = "quota.updated";
-pub const QUOTA_REFRESH_STARTED_EVENT: &str = "quota.refresh.started";
-pub const QUOTA_REFRESH_FAILED_EVENT: &str = "quota.refresh.failed";
-pub const QUOTA_EVENT_TARGET: &str = "quota";
-pub const USAGE_META_KEY: &str = "_plugin_usage";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -345,7 +341,8 @@ fn apply_health_event(
                     incoming.errors_429_tracked = true;
                 }
             }
-            let merged = merge_profile_preserving_meta(existing.as_ref(), incoming).normalized()?;
+            let merged = merge_profile_preserving_meta(existing.as_ref(), incoming)
+                .normalized()?;
             let bk = merged.bucket_key.clone();
             let bid = (!merged.bucket_id.is_empty()).then(|| merged.bucket_id.clone());
             let mut snaps =
@@ -695,7 +692,8 @@ pub fn apply_catalog_delta(
         for p in &delta.quota_profiles {
             let normalized = normalize_delta_profile(prov, p, now_ms)?;
             let existing = get_quota_profile(store, &normalized.bucket_key)?;
-            let merged = merge_profile_preserving_meta(existing.as_ref(), normalized).normalized()?;
+            let merged = merge_profile_preserving_meta(existing.as_ref(), normalized)
+                .normalized()?;
             if delta.quota_snapshots.is_empty() {
                 snapshots.extend(snapshots_from_profile(&merged));
             }
@@ -937,12 +935,13 @@ mod tests {
     use super::*;
     use crate::list_active_models;
     use impromptu_store::open_store_path;
+    use crate::wire::{QuotaConstraint, QuotaPoolKind, QuotaProfile};
     use impromptu_telemetry::{
         get_quota_profile, query_quota_profiles, query_quota_snapshots, telemetry_store,
-        QuotaConstraint, QuotaPoolKind, QuotaProfile, QuotaProfileRecord,
+        QuotaProfileRecord,
     };
 
-    fn list_quota_profiles_helper(store: &Store) -> Vec<QuotaProfile> {
+    fn list_quota_profiles_helper(store: &Store) -> Vec<impromptu_telemetry::QuotaProfile> {
         query_quota_profiles(store).unwrap()
     }
 

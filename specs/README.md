@@ -110,6 +110,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-22 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-23 |
+| [`instant-local-ui.md`](instant-local-ui.md) | End-to-end architecture, principles, hard budgets, Rex transfer matrix, M0–M3 roadmap, and permanent four-tier anti-regression/anti-drift ratchets for a zero-wait, local-feeling Impromptu UI across desktop, remote Tailscale, and mobile. | 2026-12-24 |
 | [`mobile-native.md`](mobile-native.md) | Public iOS and Android companion apps for self-hosted instances. | 2026-12-23 |
 | [`model-usage-quota.md`](model-usage-quota.md) | Canonical capability-based usage events, compositional quota constraints, and materialized rollups. | 2026-12-22 |
 | [`offline.md`](offline.md) | Read-through UI cache and durable causal offline write queue. | 2026-12-21 |
@@ -128,13 +129,13 @@ Backlog items inside roadmap specs use the following priority markers:
 
 | Spec | Summary | Updated |
 |---|---|---|
-| [`app-host-contract.md`](app-host-contract.md) | Typed boundaries for external hosts composing Impromptu cleanly. | 2026-12-22 |
+| [`app-host-contract.md`](app-host-contract.md) | Typed boundaries for external hosts composing Impromptu cleanly. | 2026-12-23 |
 | [`code-style.md`](code-style.md) | Rust/TS standards, architecture boundaries, and review rubric. | 2026-12-22 |
 | [`concentric-trust-rings.md`](concentric-trust-rings.md) | Four inward-only trust rings and single composition root contract. | 2026-12-22 |
 | [`self-hosting-tiers.md`](self-hosting-tiers.md) | Three-tier self-hosting lifecycle and anti-brick promotion invariants. | 2026-12-22 |
 | [`store.md`](store.md) | Typed nodes, typed edges, O(1) schema registry, and edge backfill. | 2026-12-22 |
 | [`tool-access.md`](tool-access.md) | Default agent toolsets, DoorClass risk tiers, and safe escalation. | 2026-12-22 |
-| [`visual-style.md`](visual-style.md) | Calm operational workbench tokens, component rules, and UI rubric. | 2026-12-22 |
+| [`visual-style.md`](visual-style.md) | Calm operational workbench tokens, component rules, and UI rubric. | 2026-12-24 |
 | [`workbench.md`](workbench.md) | Three-plugin Workbench shell, omnibox, settings, quota, and chat. | 2026-12-23 |
 | [`workflows.md`](workflows.md) | Composing multi-step workflows externally over imp spawn and Context. | 2026-12-22 |
 

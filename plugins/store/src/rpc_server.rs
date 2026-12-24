@@ -40,6 +40,7 @@ use crate::rpc::{
 use crate::scratch::simulate_scratch_commit;
 #[cfg(feature = "sqlite")]
 use crate::sqlite::SqliteBackend;
+use crate::sqlite_util::{classify_sqlite_path, SqlitePathKind};
 use crate::tools::{StoreRouter, StoreSlot};
 use crate::{MemoryBackend, NoopBackend, Store};
 use impromptu_core::child::{arm_parent_death_signal, spawn_signal_shutdown};
@@ -221,6 +222,25 @@ pub trait StoreServerOpener: Send + Sync + 'static {
     fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
         Ok(None)
     }
+
+    /// Returns a shared [`StoreHooks`] instance for a cached sibling backend so concurrent
+    /// `store/open_sibling` clients reuse one hook engine instead of spawning one per connection.
+    fn sibling_hooks(
+        &self,
+        _backend: &Arc<dyn StoreBackend>,
+        _policy: &crate::policy::ProtectedWrites,
+    ) -> Result<Option<Arc<StoreHooks>>, RpcError> {
+        Ok(None)
+    }
+}
+
+fn is_read_only_sqlite_target(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || (t.contains("://") && !t.starts_with("sqlite://")) {
+        return false;
+    }
+    let path_str = t.strip_prefix("sqlite://").unwrap_or(t);
+    matches!(classify_sqlite_path(Some(Path::new(path_str))), SqlitePathKind::ReadOnlyUri { .. })
 }
 
 #[cfg(feature = "sqlite")]
@@ -249,12 +269,37 @@ impl StoreServerOpener for SqliteStoreOpener {
             ));
         }
         let path_str = raw.strip_prefix("sqlite://").unwrap_or(raw);
-        let backend = SqliteBackend::open(Path::new(path_str))
-            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        let classified = classify_sqlite_path(Some(Path::new(path_str)));
+        let (backend, reported_path) = match classified {
+            SqlitePathKind::Memory => {
+                let b = SqliteBackend::open_in_memory()
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                (b, None)
+            }
+            SqlitePathKind::MemoryUri(_) => {
+                let b = SqliteBackend::open(Path::new(path_str))
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                (b, None)
+            }
+            SqlitePathKind::ReadOnlyUri { .. } => {
+                let b = SqliteBackend::open_read_only(Path::new(path_str))
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                (b, Some(path_str.to_string()))
+            }
+            SqlitePathKind::File(_) | SqlitePathKind::ReadWriteUri { .. } => {
+                let b = if params.read_only {
+                    SqliteBackend::open_read_only(Path::new(path_str))
+                } else {
+                    SqliteBackend::open(Path::new(path_str))
+                }
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+                (b, Some(path_str.to_string()))
+            }
+        };
         Ok(OpenedStore {
             backend: Arc::new(backend),
             backend_name: "sqlite".into(),
-            path: Some(path_str.to_string()),
+            path: reported_path,
             shared_hooks: None,
         })
     }
@@ -271,7 +316,15 @@ impl StoreServerOpener for SqliteStoreOpener {
                     .and_then(|p| read_store_path_from_config(Path::new(&p)))
             });
         let Some(target) = target else { return Ok(None) };
-        let opened = self.open(&StoreOpenParams { target, ..Default::default() })?;
+        let read_only = is_read_only_sqlite_target(&target);
+        let is_colon_memory = {
+            let t = target.trim();
+            t.strip_prefix("sqlite://").unwrap_or(t) == ":memory:"
+        };
+        let mut opened = self.open(&StoreOpenParams { target, read_only, ..Default::default() })?;
+        if is_colon_memory && opened.path.is_none() {
+            opened.path = Some(":memory:".into());
+        }
         Ok(Some(("default".into(), opened)))
     }
 }
@@ -320,15 +373,26 @@ fn normalize_store_cache_key(path_str: &str) -> PathBuf {
     }
 }
 
-type SharedStoreCache =
-    Mutex<HashMap<PathBuf, (Weak<dyn StoreBackend>, Weak<StoreHooks>, String)>>;
+struct CachedSharedStore {
+    backend: Weak<dyn StoreBackend>,
+    hooks: Weak<StoreHooks>,
+    backend_name: String,
+    read_only: bool,
+}
+
+type SharedStoreCache = Mutex<HashMap<PathBuf, CachedSharedStore>>;
+type SharedSiblingHooksCache =
+    Mutex<HashMap<usize, (std::sync::Weak<dyn StoreBackend>, std::sync::Weak<StoreHooks>)>>;
 
 /// Wraps a [`StoreServerOpener`] to share one [`StoreBackend`] + one [`StoreHooks`] (commit gate,
-/// single-flight `.after` queue, and [`PublishHub`]) per canonical file path across concurrent
-/// `store/open` and `default_store` RPC clients.
+/// single-flight `.after` queue, WAL reader pool, and [`PublishHub`]) per canonical file path
+/// (or shared `":memory:"` target) across concurrent `store/open` and `default_store` RPC clients.
+/// Ephemeral `"memory"`, `"memory://"`, in-memory `file:` URIs, and `immutable=1` URIs stay
+/// isolated per open.
 pub struct SharedStoreOpener<T> {
     inner: T,
     cache: SharedStoreCache,
+    sibling_hooks: SharedSiblingHooksCache,
     default_file: Mutex<Option<(String, PathBuf, String)>>,
 }
 
@@ -337,7 +401,53 @@ impl<T> SharedStoreOpener<T> {
         Self {
             inner,
             cache: Mutex::new(HashMap::new()),
+            sibling_hooks: Mutex::new(HashMap::new()),
             default_file: Mutex::new(None),
+        }
+    }
+}
+
+fn resolve_shared_cache_key(
+    raw: &str,
+    req_read_only: bool,
+) -> Option<(Option<String>, PathBuf, bool)> {
+    if raw.is_empty()
+        || raw == "memory"
+        || raw == "memory://"
+        || (raw.contains("://") && !raw.starts_with("sqlite://"))
+    {
+        return None;
+    }
+    let path_str = raw.strip_prefix("sqlite://").unwrap_or(raw);
+    match classify_sqlite_path(Some(Path::new(path_str))) {
+        SqlitePathKind::Memory => {
+            if path_str.is_empty() {
+                return None;
+            }
+            // Preserve the shared `":memory:"` contract (e.g. armed servers anchored via
+            // `with_primary_target(":memory:")`) while keeping `"memory"` / `"memory://"` isolated
+            // per open. In-memory backends stay writable internally (read-only is enforced per RPC
+            // session entry), so a read-only open followed by a writable open shares one instance.
+            Some((None, PathBuf::from(":memory:"), false))
+        }
+        SqlitePathKind::MemoryUri(_) => None,
+        SqlitePathKind::File(_) => Some((
+            Some(path_str.to_string()),
+            normalize_store_cache_key(path_str),
+            req_read_only,
+        )),
+        SqlitePathKind::ReadOnlyUri { db_path, immutable, .. } => {
+            if immutable {
+                return None;
+            }
+            let p = db_path?;
+            let key = normalize_store_cache_key(&p.to_string_lossy());
+            Some((Some(path_str.to_string()), key, true))
+        }
+        SqlitePathKind::ReadWriteUri { db_path, .. } => {
+            let p = db_path?;
+            let key = normalize_store_cache_key(&p.to_string_lossy());
+            Some((Some(path_str.to_string()), key, req_read_only))
         }
     }
 }
@@ -345,31 +455,27 @@ impl<T> SharedStoreOpener<T> {
 impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
     fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
         let raw = params.target.trim();
-        let file_key = if raw.is_empty()
-            || raw == "memory"
-            || raw == "memory://"
-            || (raw.contains("://") && !raw.starts_with("sqlite://"))
+        if let Some((reported_path, key, eff_read_only)) =
+            resolve_shared_cache_key(raw, params.read_only)
         {
-            None
-        } else {
-            let path_str = raw.strip_prefix("sqlite://").unwrap_or(raw);
-            Some((path_str.to_string(), normalize_store_cache_key(path_str)))
-        };
-        if let Some((path_str, ref key)) = file_key {
             let mut guard = self
                 .cache
                 .lock()
                 .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "store cache poisoned"))?;
-            guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-            if let Some((existing, shared_hooks, backend_name)) =
-                guard.get(key).and_then(|(w, hw, name)| {
-                    w.upgrade().map(|b| (b, hw.upgrade(), name.clone()))
+            guard.retain(|_, e| e.backend.strong_count() > 0);
+            // Read-only clients can share either a writable or read-only cached backend; writable
+            // clients require a writable backend and promote a read-only cache entry if needed.
+            if let Some((existing, shared_hooks, backend_name)) = guard
+                .get(&key)
+                .filter(|e| eff_read_only || !e.read_only)
+                .and_then(|e| {
+                    e.backend.upgrade().map(|b| (b, e.hooks.upgrade(), e.backend_name.clone()))
                 })
             {
                 return Ok(OpenedStore {
                     backend: existing,
                     backend_name,
-                    path: Some(path_str),
+                    path: reported_path,
                     shared_hooks,
                 });
             }
@@ -388,12 +494,13 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
                 }
             };
             guard.insert(
-                key.clone(),
-                (
-                    Arc::downgrade(&opened.backend),
-                    Arc::downgrade(&hooks),
-                    opened.backend_name.clone(),
-                ),
+                key,
+                CachedSharedStore {
+                    backend: Arc::downgrade(&opened.backend),
+                    hooks: Arc::downgrade(&hooks),
+                    backend_name: opened.backend_name.clone(),
+                    read_only: eff_read_only,
+                },
             );
             return Ok(opened);
         }
@@ -406,14 +513,17 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
             .lock()
             .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "default store lock poisoned"))?;
         if let Some((ref id, ref key, ref raw_path)) = *def_guard {
+            let default_ro = is_read_only_sqlite_target(raw_path);
             let mut guard = self
                 .cache
                 .lock()
                 .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "store cache poisoned"))?;
-            guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-            if let Some((existing, Some(shared_hooks), backend_name)) =
-                guard.get(key).and_then(|(w, hw, name)| {
-                    w.upgrade().map(|b| (b, hw.upgrade(), name.clone()))
+            guard.retain(|_, e| e.backend.strong_count() > 0);
+            if let Some((existing, Some(shared_hooks), backend_name)) = guard
+                .get(key)
+                .filter(|e| default_ro || !e.read_only)
+                .and_then(|e| {
+                    e.backend.upgrade().map(|b| (b, e.hooks.upgrade(), e.backend_name.clone()))
                 })
             {
                 return Ok(Some((
@@ -431,15 +541,30 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
             return Ok(None);
         };
         if let Some(ref p) = opened.path {
-            let key = normalize_store_cache_key(p);
+            let default_ro = is_read_only_sqlite_target(p);
+            let key = match classify_sqlite_path(Some(Path::new(p))) {
+                SqlitePathKind::Memory if !p.is_empty() => PathBuf::from(":memory:"),
+                SqlitePathKind::ReadOnlyUri { immutable: true, .. }
+                | SqlitePathKind::ReadOnlyUri { db_path: None, .. }
+                | SqlitePathKind::ReadWriteUri { db_path: None, .. }
+                | SqlitePathKind::Memory
+                | SqlitePathKind::MemoryUri(_) => return Ok(Some((id, opened))),
+                SqlitePathKind::ReadOnlyUri { db_path: Some(dp), .. }
+                | SqlitePathKind::ReadWriteUri { db_path: Some(dp), .. } => {
+                    normalize_store_cache_key(&dp.to_string_lossy())
+                }
+                SqlitePathKind::File(_) => normalize_store_cache_key(p),
+            };
             let mut guard = self
                 .cache
                 .lock()
                 .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "store cache poisoned"))?;
-            guard.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-            if let Some((existing, Some(shared_hooks), backend_name)) =
-                guard.get(&key).and_then(|(w, hw, name)| {
-                    w.upgrade().map(|b| (b, hw.upgrade(), name.clone()))
+            guard.retain(|_, e| e.backend.strong_count() > 0);
+            if let Some((existing, Some(shared_hooks), backend_name)) = guard
+                .get(&key)
+                .filter(|e| default_ro || !e.read_only)
+                .and_then(|e| {
+                    e.backend.upgrade().map(|b| (b, e.hooks.upgrade(), e.backend_name.clone()))
                 })
             {
                 *def_guard = Some((id.clone(), key, p.clone()));
@@ -468,15 +593,45 @@ impl<T: StoreServerOpener> StoreServerOpener for SharedStoreOpener<T> {
             };
             guard.insert(
                 key.clone(),
-                (
-                    Arc::downgrade(&opened.backend),
-                    Arc::downgrade(&hooks),
-                    opened.backend_name.clone(),
-                ),
+                CachedSharedStore {
+                    backend: Arc::downgrade(&opened.backend),
+                    hooks: Arc::downgrade(&hooks),
+                    backend_name: opened.backend_name.clone(),
+                    read_only: default_ro,
+                },
             );
             *def_guard = Some((id.clone(), key, p.clone()));
         }
         Ok(Some((id, opened)))
+    }
+
+    fn sibling_hooks(
+        &self,
+        backend: &Arc<dyn StoreBackend>,
+        policy: &crate::policy::ProtectedWrites,
+    ) -> Result<Option<Arc<StoreHooks>>, RpcError> {
+        let key = Arc::as_ptr(backend) as *const () as usize;
+        let mut guard = self
+            .sibling_hooks
+            .lock()
+            .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "sibling hook cache poisoned"))?;
+        guard.retain(|_, (be, hk)| be.strong_count() > 0 && hk.strong_count() > 0);
+        if let Some((be, hk)) = guard.get(&key) {
+            if be.upgrade().is_some_and(|live| Arc::ptr_eq(&live, backend)) {
+                if let Some(shared) = hk.upgrade() {
+                    return Ok(Some(shared));
+                }
+            }
+        }
+        let store_id = backend
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sibling".to_string());
+        let shared =
+            StoreHooks::with_default_policy(store_id, Arc::clone(backend), policy.shared_clone())
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        guard.insert(key, (Arc::downgrade(backend), Arc::downgrade(&shared)));
+        Ok(Some(shared))
     }
 }
 
@@ -631,13 +786,15 @@ impl StoreTable {
         let store_key = opened.path.clone().unwrap_or_else(|| id.clone());
         let backend = Arc::clone(&opened.backend);
         let shared_hooks = opened.shared_hooks.clone();
+        let default_ro = opened.path.as_deref().is_some_and(is_read_only_sqlite_target)
+            || self.default_auth.primary_target().is_some_and(is_read_only_sqlite_target);
         match build_authoritative_store(
             store_key,
             backend,
             shared_hooks,
             &self.default_auth,
             None,
-            false,
+            default_ro,
         )
         .await
         {
@@ -646,7 +803,7 @@ impl StoreTable {
                     .write()
                     .await
                     .entry(id)
-                    .or_insert(StoreEntry { store, read_only: false });
+                    .or_insert(StoreEntry { store, read_only: default_ro });
                 Ok(())
             }
             Err(e) => {
@@ -742,10 +899,11 @@ impl StoreTable {
             current.sort_by(|a, b| a.0.cmp(&b.0));
             return Ok(current);
         }
+        let read_only = read_only || is_read_only_sqlite_target(&target);
         let o = opener.clone();
         let target_key = target.clone();
         let opened = run_blocking(move || {
-            o.open(&StoreOpenParams { target, ..Default::default() })
+            o.open(&StoreOpenParams { target, read_only, ..Default::default() })
         })
         .await?;
         let store_key = opened.path.clone().unwrap_or(target_key);
@@ -798,27 +956,49 @@ async fn drain_watch_events(
     sink: &RpcChunkSink<crate::backend::StoreEvent>,
 ) -> Result<bool, RpcError> {
     let mut vis_cache = HashMap::new();
+    let handles_owned: Option<Vec<Handle>> = handles.map(<[Handle]>::to_vec);
     loop {
         let since = *last_seq;
         let b = backend.clone();
-        let events = run_blocking(move || match b.read(StoreRead::EventsSince { since_seq: since, limit: Some(256) }) {
-            Ok(StoreReadResult::Events(evs)) => Ok(evs),
-            Ok(_) => Err(RpcError::new(RpcErrorCode::InternalError, "unexpected EventsSince variant")),
-            Err(e) => Err(RpcError::new(RpcErrorCode::InternalError, e)),
+        let pol = policy.clone();
+        let hs = handles_owned.clone();
+        let cache_in = std::mem::take(&mut vis_cache);
+        let (visible, new_last, count, cache_out) = run_blocking(move || {
+            let events = match b.read(StoreRead::EventsSince { since_seq: since, limit: Some(256) })
+            {
+                Ok(StoreReadResult::Events(evs)) => evs,
+                Ok(_) => {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InternalError,
+                        "unexpected EventsSince variant",
+                    ));
+                }
+                Err(e) => return Err(RpcError::new(RpcErrorCode::InternalError, e)),
+            };
+            let count = events.len();
+            let mut max_seq = since;
+            let mut cache = cache_in;
+            let isolated = b.isolated_edge_kinds();
+            let mut out = Vec::with_capacity(count);
+            for ev in events {
+                max_seq = max_seq.max(ev.seq);
+                let matched = hs
+                    .as_deref()
+                    .is_none_or(|h| event_matches_handles_isolated(&ev, h, &isolated));
+                if !matched {
+                    continue;
+                }
+                if !pol.is_event_visible(b.as_ref(), &ev, &mut cache)? {
+                    continue;
+                }
+                out.push(ev);
+            }
+            Ok((out, max_seq, count, cache))
         })
         .await?;
-        let count = events.len();
-        let isolated = backend.isolated_edge_kinds();
-        for ev in events {
-            *last_seq = (*last_seq).max(ev.seq);
-            let matched =
-                handles.is_none_or(|hs| event_matches_handles_isolated(&ev, hs, &isolated));
-            if !matched {
-                continue;
-            }
-            if !policy.is_event_visible(backend.as_ref(), &ev, &mut vis_cache)? {
-                continue;
-            }
+        vis_cache = cache_out;
+        *last_seq = (*last_seq).max(new_last);
+        for ev in visible {
             if sink.send(ev).await.is_err() {
                 return Ok(false);
             }
@@ -1186,7 +1366,7 @@ fn register_open_close(
                 reject_unauthenticated_file_creation(&p.target)?;
             }
             authorize_open_target_for_session(&t, &session, &p.target).await?;
-            let read_only = p.read_only || unauth;
+            let read_only = p.read_only || unauth || is_read_only_sqlite_target(&p.target);
             let open_cfg = p.config_path.clone();
             let mut open_params = p;
             open_params.read_only = read_only;
@@ -1229,9 +1409,9 @@ fn register_open_close(
         }
     })?;
 
-    let (t_sib, s_sib) = (table.clone(), session.clone());
+    let (t_sib, o_sib, s_sib) = (table.clone(), opener.clone(), session.clone());
     reg.register_rpc(METHOD_STORE_OPEN_SIBLING, move |p: StoreOpenSiblingParams| {
-        let (t, s) = (t_sib.clone(), s_sib.clone());
+        let (t, o, s) = (t_sib.clone(), o_sib.clone(), s_sib.clone());
         async move {
             let (primary_store, primary_ro) = t.get_store_with_ro(&p.store_id).await?;
             let primary_base = primary_store
@@ -1280,8 +1460,13 @@ fn register_open_close(
             let Some((sib_backend, head_seq, path, backend_name)) = sib else {
                 return Ok(StoreOpenSiblingResult { opened: None });
             };
-            let sib_store = Store::from_backend(sib_backend)
-                .with_protected_writes(primary_store.clone_live_protected_writes());
+            let live_pw = primary_store.clone_live_protected_writes();
+            let sib_store = match o.sibling_hooks(&sib_backend, &live_pw)? {
+                Some(shared) => Store::from_backend_unhooked(sib_backend)
+                    .with_protected_writes(live_pw)
+                    .with_hooks(shared),
+                None => Store::from_backend(sib_backend).with_protected_writes(live_pw),
+            };
             let isolated_edge_kinds = sib_store.backend().isolated_edge_kinds();
             let read_only = primary_ro || unauth;
             let store_id = t.insert(None, sib_store, read_only).await;

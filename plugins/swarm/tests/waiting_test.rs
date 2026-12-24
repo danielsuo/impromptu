@@ -2064,9 +2064,7 @@ async fn pulse_collect_waiting_hook_and_manifest_contract_cleanliness() {
                 let p = ent.path();
                 if p.is_dir() {
                     dirs.push(p);
-                } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
-                    && !p.ends_with("plugins/tasks/src/review.rs")
-                {
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     let body = std::fs::read_to_string(&p).unwrap();
                     if contains_waiting_tag_literal(&body) {
                         leaks.push(p.display().to_string());
@@ -4016,4 +4014,122 @@ fn diff_mode_chat_wake_isolation_origin_and_wait_target_reconciliation() {
     };
     let applied = apply_diff_wait_event(&st, &human("alice"), &ok_ev).unwrap().unwrap();
     assert_eq!(applied.waiting_on, vec!["role:worker"]);
+}
+
+#[test]
+fn task_reviewed_spoof_fails_closed_and_standalone_tasks_emits_no_wait_mutations() {
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "rev1", &["reviewer"]);
+    register_human(&st, "alice");
+
+    let created = create_task_in_store(
+        &st,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Spoof-guarded review".into(),
+            owner: Some("agent:worker1".into()),
+            status: Some(TaskStatus::InReview),
+            required_approvals: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id;
+    set_waiting_on(
+        &st,
+        &agent("worker1"),
+        SetWaitingOnReq {
+            node_id: tid.clone(),
+            add: vec!["agent:rev1".into(), "human:alice".into(), "role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Non-privileged agent cannot mutate waits via spoofed `task.reviewed` without a verdict edge.
+    let before = st.head_seq().unwrap();
+    for payload in [
+        json!({ "task_id": tid, "reviewer": "human:alice", "verdict": "approve", "quorum_met": true }),
+        json!({ "task_id": tid, "verdict": "changes" }),
+        json!({ "task_id": tid }),
+    ] {
+        st.emit_event(&agent("rev1"), impromptu_tasks::EVENT_TASK_REVIEWED, &tid, Some(payload))
+            .unwrap();
+    }
+    let untouched = st.node_get(&tid).unwrap().unwrap();
+    assert!(untouched.has_tag("waiting:agent:rev1"));
+    assert!(untouched.has_tag("waiting:human:alice"));
+    assert!(untouched.has_tag("waiting:role:reviewer"));
+    assert!(!untouched.has_tag("waiting:agent:worker1"));
+    let evs = st.events_since(before, None).unwrap();
+    assert!(events_of(&evs, EVENT_WAIT_RESOLVED).is_empty());
+    assert!(events_of(&evs, EVENT_WAIT_OPENED).is_empty());
+
+    // After a real 1/2 approve edge, `rev1` still cannot spoof `quorum_met: true` while `in_review`
+    // or impersonate `human:alice` to clear remaining group/human waits.
+    let r1 = task_review(
+        &st,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("1/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.task.status, TaskStatus::InReview);
+    assert!(!r1.node.has_tag("waiting:agent:rev1"));
+    st.emit_event(
+        &agent("rev1"),
+        impromptu_tasks::EVENT_TASK_REVIEWED,
+        &tid,
+        Some(json!({ "task_id": tid, "reviewer": "human:alice", "verdict": "approve", "quorum_met": true })),
+    )
+    .unwrap();
+    let still_open = st.node_get(&tid).unwrap().unwrap();
+    assert!(still_open.has_tag("waiting:role:reviewer"));
+    assert!(still_open.has_tag("waiting:human:alice"));
+
+    // Standalone `plugins/tasks` (no `Swarm` hooks) emits `task.reviewed` and leaves `waiting:*`
+    // untouched with zero `wait.{opened,resolved}` events.
+    let raw = in_memory_store();
+    impromptu_tasks::configure_tasks_store(&raw).unwrap();
+    let solo = create_task_in_store(
+        &raw,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Standalone review".into(),
+            owner: Some("agent:worker1".into()),
+            status: Some(TaskStatus::InReview),
+            tags: vec!["waiting:agent:rev1".into(), "waiting:role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw_before = raw.head_seq().unwrap();
+    let solo_rev = task_review(
+        &raw,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: solo.task.id.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("needs fix".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(solo_rev.task.status, TaskStatus::InProgress);
+    assert!(solo_rev.node.has_tag("waiting:agent:rev1"));
+    assert!(solo_rev.node.has_tag("waiting:role:reviewer"));
+    assert!(!solo_rev.node.has_tag("waiting:agent:worker1"));
+    let raw_evs = raw.events_since(raw_before, None).unwrap();
+    assert_eq!(events_of(&raw_evs, impromptu_tasks::EVENT_TASK_REVIEWED).len(), 1);
+    assert!(events_of(&raw_evs, EVENT_WAIT_RESOLVED).is_empty());
+    assert!(events_of(&raw_evs, EVENT_WAIT_OPENED).is_empty());
 }

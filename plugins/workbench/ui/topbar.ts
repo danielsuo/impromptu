@@ -49,11 +49,13 @@ export interface ChromeIndicator {
 }
 
 export interface ChromeSlotContribution {
-  readonly id: 'tasks' | 'flywheel' | 'quota' | 'agents' | 'back' | 'chat' | 'feedback' | 'settings' | `${string}.${string}`;
+  readonly id: string;
   readonly plugin: string;
   readonly region: ChromeRegion;
   readonly order: number;
   readonly icon: string;
+  /** Optional concise single-line label shown in the expanded vertical navigation rail (defaults to `ariaLabel`). */
+  readonly label?: string;
   readonly ariaLabel: string;
   readonly disabled?: ReadonlySignal<boolean>;
   readonly action:
@@ -61,18 +63,13 @@ export interface ChromeSlotContribution {
     | { readonly kind: 'command'; readonly commandId: string };
   readonly indicator?: ReadonlySignal<ChromeIndicator | null>;
   readonly renderPopover?: (root: HTMLElement, ctx: { readonly close: () => void; readonly signal: AbortSignal }) => void;
-  /** Optional v2 widget mount for self-contained icon-only chrome slots (e.g. `models.quota_pill`, `swarm.agents_pet`). */
+  /** Optional v2 widget mount for self-contained icon-only chrome slots. */
   readonly mountWidget?: (host: HTMLElement, signal: AbortSignal) => void | (() => void);
 }
 
 export const MAX_TOP_STATUS_SLOTS = 2;
 
 const VIEW_TITLES: Readonly<Record<string, string>> = Object.freeze({
-  chat: 'Chat',
-  tasks: 'Tasks',
-  flywheel: 'Flywheel',
-  quota: 'Quota',
-  agents: 'Agents',
   settings: 'Settings',
 });
 
@@ -231,6 +228,7 @@ export interface WorkbenchTopbarSyncOptions {
 
 export interface WorkbenchTopbarOptions {
   readonly view: ReadonlySignal<string>;
+  readonly getViewTitle?: (viewId: string) => string | undefined;
   readonly breadcrumbs?: ReadonlySignal<readonly BreadcrumbSegment[]>;
   readonly viewActions?: ReadonlySignal<readonly TopbarViewAction[]>;
   readonly viewTabs?: ReadonlySignal<TopbarViewTabs | null>;
@@ -1234,12 +1232,18 @@ export function attachBarRoving(
   signal: AbortSignal,
 ): () => void {
   const syncTabStops = (preferred?: HTMLButtonElement): void => {
-    const enabled = getButtons().filter((b) => !b.disabled && !b.hidden && !b.inert);
+    const buttons = getButtons();
+    const enabled = buttons.filter((b) => !b.disabled && !b.hidden && !b.inert);
     const active = preferred && enabled.includes(preferred)
       ? preferred
-      : enabled.find((b) => b.tabIndex === 0) ?? enabled[0] ?? null;
-    for (const btn of getButtons()) {
-      btn.tabIndex = btn === active ? 0 : -1;
+      : enabled.find((b) => b.getAttribute('tabindex') === '0')
+        ?? enabled.find((b) => b.getAttribute('tabindex') === null && b.tabIndex === 0)
+        ?? enabled[0]
+        ?? null;
+    for (const btn of buttons) {
+      const next = btn === active ? 0 : -1;
+      const nextAttr = next === 0 ? '0' : '-1';
+      if (btn.getAttribute('tabindex') !== nextAttr) btn.tabIndex = next;
     }
   };
 
@@ -2322,7 +2326,21 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     : null;
   tabsRo?.observe(tabsEl);
 
+  let tabsMeasureRaf: number | null = null;
+  let pendingTabsResetScroll = false;
+  let pendingTabsRevealBtn: HTMLButtonElement | null = null;
+  const cancelTabsMeasure = (): void => {
+    if (tabsMeasureRaf !== null) {
+      doc.defaultView?.cancelAnimationFrame?.(tabsMeasureRaf);
+      tabsMeasureRaf = null;
+    }
+    pendingTabsResetScroll = false;
+    pendingTabsRevealBtn = null;
+  };
+  opts.signal.addEventListener('abort', cancelTabsMeasure, { once: true });
+
   const clearMountedTabs = (): void => {
+    cancelTabsMeasure();
     currentViewTabs = null;
     lastTabsViewId = '';
     lastSelectedTabKey = '';
@@ -2405,7 +2423,10 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     if (bar.dataset['hasTabs'] !== 'true') bar.dataset['hasTabs'] = 'true';
     const focusInside = nextEntries.some((e) => e.btn === doc.activeElement);
     if (!focusInside && selectedBtn) {
-      for (const e of nextEntries) e.btn.tabIndex = e.btn === selectedBtn ? 0 : -1;
+      for (const e of nextEntries) {
+        const next = e.btn === selectedBtn ? 0 : -1;
+        if (e.btn.getAttribute('tabindex') !== (next === 0 ? '0' : '-1')) e.btn.tabIndex = next;
+      }
     } else {
       syncTabsRoving();
     }
@@ -2414,17 +2435,36 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
     const selectionChanged = selectedKey !== lastSelectedTabKey;
     lastTabsViewId = viewId;
     lastSelectedTabKey = selectedKey;
-    if (viewChanged && tabsEl.scrollLeft) tabsEl.scrollLeft = 0;
-    if ((viewChanged || selectionChanged) && selectedBtn) {
-      revealTab(selectedBtn);
+    const raf = doc.defaultView?.requestAnimationFrame;
+    if (typeof raf === 'function') {
+      if (viewChanged) pendingTabsResetScroll = true;
+      if ((viewChanged || selectionChanged) && selectedBtn) pendingTabsRevealBtn = selectedBtn;
+      if (tabsMeasureRaf === null) {
+        tabsMeasureRaf = raf.call(doc.defaultView, () => {
+          tabsMeasureRaf = null;
+          const resetScroll = pendingTabsResetScroll;
+          const targetBtn = pendingTabsRevealBtn;
+          pendingTabsResetScroll = false;
+          pendingTabsRevealBtn = null;
+          if (opts.signal.aborted || tabsEl.parentNode !== bar) return;
+          if (resetScroll && tabsEl.scrollLeft) tabsEl.scrollLeft = 0;
+          if (targetBtn && targetBtn.parentNode === tabsEl) revealTab(targetBtn);
+          else syncTabsFade();
+        });
+      }
     } else {
-      syncTabsFade();
+      if (viewChanged && tabsEl.scrollLeft) tabsEl.scrollLeft = 0;
+      if ((viewChanged || selectionChanged) && selectedBtn) {
+        revealTab(selectedBtn);
+      } else {
+        syncTabsFade();
+      }
     }
   };
 
   const stopTitle = effect(() => {
     const v = opts.view.value;
-    const fallback = VIEW_TITLES[v] ?? 'Impromptu';
+    const fallback = opts.getViewTitle?.(v) ?? VIEW_TITLES[v] ?? 'Impromptu';
     const rawSegments = opts.breadcrumbs?.value ?? [];
     renderBreadcrumbs(rawSegments, fallback);
   });
@@ -2500,7 +2540,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       })
     : null;
 
-  // Quiet shell-owned offline/sync status chip + Sync & Queue popover (specs/offline.md §§4.3, 5.4).
+  // Quiet shell-owned offline/sync status chip + Sync & Queue popover (specs/offline.md).
   // Kept outside [data-part="top-status"] so MAX_TOP_STATUS_SLOTS stays reserved for plugins, and
   // detached when healthy so #pane-topbar keeps zero extra chrome or DOM children.
   const syncOpts = opts.sync;

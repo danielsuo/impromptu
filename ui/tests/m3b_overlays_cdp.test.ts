@@ -627,6 +627,291 @@ describe('M3b overlays headless Chrome CDP verification', () => {
     }
   });
 
+  it('1c. <imp-select>: 20x300 closed options stay O(controls) DOM/listeners, lazy-mount on open, prune on exit & preserve parity', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    await cdp.send('Performance.enable');
+    const readMetrics = async (): Promise<{ nodes: number; listeners: number }> => {
+      await cdp!.send('HeapProfiler.collectGarbage');
+      const res = await cdp!.send('Performance.getMetrics') as { metrics: Array<{ name: string; value: number }> };
+      const map = new Map(res.metrics.map((m) => [m.name, m.value]));
+      return { nodes: map.get('Nodes') ?? 0, listeners: map.get('JSEventListeners') ?? 0 };
+    };
+
+    await cdp.eval(`await window.__resetStage(); await window.__raf(2);`);
+    const base = await readMetrics();
+
+    const closed = await cdp.eval<Record<string, unknown>>(`
+      const stage = document.getElementById('stage');
+      const form = document.createElement('form');
+      const mkOpts = (n) => [
+        {
+          label: 'Alpha',
+          options: Array.from({ length: Math.floor(n / 2) }, (_, i) => ({
+            value: 'a-' + i,
+            label: i === 0 ? 'A' : i === 1 ? 'Extra-wide   model\u00a0label for zero-jitter sizing ' + i : 'Alpha model ' + String(i).padStart(3, '0'),
+            disabled: i === 2,
+          })),
+        },
+        {
+          label: 'Beta',
+          options: Array.from({ length: n - Math.floor(n / 2) }, (_, i) => ({
+            value: 'b-' + i,
+            label: i === 0 ? 'Zebra final pick' : i === 1 ? 'WWWWWWWWWWWWWWWWWWWWWWWWWWWW' : 'Beta model ' + String(i).padStart(3, '0'),
+          })),
+        },
+      ];
+      const opts = mkOpts(300);
+      const t0 = performance.now();
+      const sels = [];
+      for (let i = 0; i < 20; i++) {
+        const sel = document.createElement('imp-select');
+        sel.name = 'm' + i;
+        sel.placeholder = 'Pick model';
+        sel.setAttribute('aria-label', 'Model ' + i);
+        sel.options = opts;
+        sel.value = i % 2 === 0 ? 'a-10' : 'b-0';
+        form.append(sel);
+        sels.push(sel);
+      }
+      stage.append(form);
+      await window.__raf(2);
+      const mountMs = performance.now() - t0;
+
+      // Programmatic .value & .options updates while closed never mount option DOM and keep 0px width jitter.
+      const s0 = sels[0];
+      const wInit = Math.round(s0.getBoundingClientRect().width * 100) / 100;
+      const lblInit = s0.querySelector('.imp-select-value').textContent;
+      s0.value = 'a-0';
+      const wShort = Math.round(s0.getBoundingClientRect().width * 100) / 100;
+      s0.value = 'a-1';
+      const wLong = Math.round(s0.getBoundingClientRect().width * 100) / 100;
+      s0.value = 'b-1';
+      const wWide = Math.round(s0.getBoundingClientRect().width * 100) / 100;
+      s0.value = '';
+      const wEmpty = Math.round(s0.getBoundingClientRect().width * 100) / 100;
+      const hasPlaceholder = s0.triggerElement.hasAttribute('data-placeholder');
+
+      // Closed typeahead works without mounting options.
+      const changes = [];
+      s0.addEventListener('imp-change', (e) => changes.push(e.detail.value));
+      s0.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', bubbles: true, cancelable: true }));
+      const afterTypeahead = s0.value;
+      const lblTypeahead = s0.querySelector('.imp-select-value').textContent;
+
+      // Updating .options while closed updates selected label & avoids JSON.stringify.
+      const origStringify = JSON.stringify;
+      let stringifyCalls = 0;
+      JSON.stringify = (...args) => { stringifyCalls++; return origStringify(...args); };
+      try {
+        s0.options = mkOpts(300); // identical
+        const nextOpts = mkOpts(300);
+        nextOpts[1].options[0] = { value: 'b-0', label: 'Zebra renamed' };
+        s0.options = nextOpts;
+      } finally {
+        JSON.stringify = origStringify;
+      }
+      const lblRenamed = s0.querySelector('.imp-select-value').textContent;
+      const formVal = new FormData(form).get('m0');
+      const ariaOk = s0.triggerElement.getAttribute('role') === 'combobox'
+        && s0.triggerElement.getAttribute('aria-haspopup') === 'listbox'
+        && s0.triggerElement.getAttribute('aria-expanded') === 'false'
+        && s0.triggerElement.getAttribute('aria-controls') === s0.popupElement.id
+        && s0.popupElement.getAttribute('role') === 'listbox'
+        && s0.popupElement.hidden === true;
+
+      let totalNodes = 0;
+      const walker = document.createTreeWalker(form, NodeFilter.SHOW_ALL);
+      while (walker.nextNode()) totalNodes++;
+      const optionEls = form.querySelectorAll('[role="option"]').length;
+      const sizerChildren = s0.querySelector('.imp-select-sizer').childNodes.length;
+      const sizerSpans = s0.querySelectorAll('.imp-select-sizer > span').length;
+      return {
+        mountMs, totalNodes, optionEls, sizerChildren, sizerSpans,
+        wInit, wShort, wLong, wWide, wEmpty, hasPlaceholder,
+        lblInit, afterTypeahead, lblTypeahead, lblRenamed, formVal, changes, stringifyCalls, ariaOk,
+      };
+    `);
+    const afterClosed = await readMetrics();
+    const closedDeltaNodes = afterClosed.nodes - base.nodes;
+    const closedDeltaListeners = afterClosed.listeners - base.listeners;
+
+    t.diagnostic(
+      `20x300 closed: domNodes=${closed['totalNodes']} blinkDeltaNodes=${closedDeltaNodes} ` +
+      `blinkDeltaListeners=${closedDeltaListeners} optionEls=${closed['optionEls']} ` +
+      `sizerSpans=${closed['sizerSpans']} mountMs=${Number(closed['mountMs']).toFixed(1)}`,
+    );
+
+    assert.equal(closed['optionEls'], 0, 'closed <imp-select> mounts 0 option elements');
+    assert.equal(closed['sizerSpans'], 0, 'sizer uses 0 per-option <span> elements');
+    assert.ok((closed['sizerChildren'] as number) <= 1, `sizer childNodes=${closed['sizerChildren']}`);
+    // 20 controls * ~13 DOM nodes (~260) and ~20 listeners (~400) — strictly O(controls), far below 20*300=6000.
+    assert.ok((closed['totalNodes'] as number) <= 400, `expected O(controls) DOM nodes <= 400, got ${closed['totalNodes']}`);
+    assert.ok(closedDeltaNodes <= 500, `expected Blink delta Nodes <= 500, got ${closedDeltaNodes}`);
+    assert.ok(closedDeltaListeners <= 600, `expected Blink delta JSEventListeners <= 600, got ${closedDeltaListeners}`);
+    assert.equal(closed['lblInit'], 'Alpha model 010');
+    assert.equal(closed['wInit'], closed['wShort'], '0px jitter init vs short');
+    assert.equal(closed['wShort'], closed['wLong'], '0px jitter short vs long');
+    assert.equal(closed['wLong'], closed['wWide'], '0px jitter long vs wide');
+    assert.equal(closed['wWide'], closed['wEmpty'], '0px jitter wide vs empty');
+    assert.equal(closed['hasPlaceholder'], true);
+    assert.equal(closed['afterTypeahead'], 'b-0');
+    assert.equal(closed['lblTypeahead'], 'Zebra final pick');
+    assert.equal(closed['lblRenamed'], 'Zebra renamed');
+    assert.equal(closed['formVal'], 'b-0');
+    assert.deepEqual(closed['changes'], ['b-0']);
+    assert.equal(closed['stringifyCalls'], 0, 'options equality avoids JSON.stringify');
+    assert.equal(closed['ariaOk'], true);
+
+    // Keyboard open (ArrowDown, ArrowUp, Home, End, Enter, Space) lazily mounts synchronously before focus.
+    const opened = await cdp.eval<Record<string, unknown>>(`
+      const sels = [...document.querySelectorAll('#stage imp-select')];
+      const s0 = sels[0];
+      s0.triggerElement.focus();
+      s0.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      const syncCount = s0.popupElement.querySelectorAll('[role="option"]').length;
+      const syncGroups = s0.popupElement.querySelectorAll('[role="group"][aria-labelledby]').length;
+      const syncFocused = document.activeElement?.getAttribute('data-value');
+      const syncActiveDesc = s0.triggerElement.getAttribute('aria-activedescendant') === document.activeElement?.id;
+      const syncExpanded = s0.triggerElement.getAttribute('aria-expanded');
+      const syncTabZeros = s0.popupElement.querySelectorAll('[role="option"][tabindex="0"]').length;
+      const otherOptions = document.querySelectorAll('#stage [role="option"]').length - syncCount;
+      // Roving ArrowDown moves to b-1; click commits and closes.
+      s0.popupElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      const rovedVal = document.activeElement?.getAttribute('data-value');
+      document.activeElement.click();
+      const committedVal = s0.value;
+      await window.__sleep(240);
+      const afterExitOpts = s0.popupElement.querySelectorAll('[role="option"]').length;
+
+      // ArrowUp on never-opened s1 focuses selected 'b-0'.
+      const s1 = sels[1];
+      s1.triggerElement.focus();
+      s1.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      const upFocused = document.activeElement?.getAttribute('data-value');
+      s1.hide();
+
+      // Home & End on never-opened s2 / s3.
+      const s2 = sels[2], s3 = sels[3];
+      s2.triggerElement.focus();
+      s2.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+      const homeFocused = document.activeElement?.getAttribute('data-value');
+      s2.hide();
+      s3.triggerElement.focus();
+      s3.triggerElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+      const endFocused = document.activeElement?.getAttribute('data-value');
+      s3.hide();
+
+      // Enter & Space (via native button click / key events) on never-opened s4.
+      const s4 = sels[4];
+      s4.triggerElement.focus();
+      s4.triggerElement.click();
+      const clickOpenCount = s4.popupElement.querySelectorAll('[role="option"]').length;
+      const clickFocused = document.activeElement?.getAttribute('data-value');
+      s4.hide();
+
+      await window.__sleep(260);
+      const allPrunedOpts = document.querySelectorAll('#stage [role="option"]').length;
+      return {
+        syncCount, syncGroups, syncFocused, syncActiveDesc, syncExpanded, syncTabZeros, otherOptions,
+        rovedVal, committedVal, afterExitOpts, upFocused, homeFocused, endFocused,
+        clickOpenCount, clickFocused, allPrunedOpts,
+      };
+    `);
+    // Real hardware Enter (s5) & Space (s6) open never-opened selects and focus the selected option.
+    for (const [idx, key, code, vk, text, expected] of [
+      [5, 'Enter', 'Enter', 13, '\r', 'b-0'],
+      [6, ' ', 'Space', 32, ' ', 'a-10'],
+    ] as const) {
+      await cdp.eval(`document.querySelectorAll('#stage imp-select')[${idx}].triggerElement.focus();`);
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text, unmodifiedText: text,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+      });
+      const keyRes = await cdp.eval<{ count: number; focused: string | null; activeDesc: boolean }>(`
+        const s = document.querySelectorAll('#stage imp-select')[${idx}];
+        const out = {
+          count: s.popupElement.querySelectorAll('[role="option"]').length,
+          focused: document.activeElement?.getAttribute('data-value') ?? null,
+          activeDesc: s.triggerElement.getAttribute('aria-activedescendant') === document.activeElement?.id,
+        };
+        s.hide();
+        return out;
+      `);
+      assert.equal(keyRes.count, 300, `${code} lazily mounts 300 options`);
+      assert.equal(keyRes.focused, expected, `${code} focuses selected option`);
+      assert.equal(keyRes.activeDesc, true, `${code} sets aria-activedescendant`);
+    }
+    await cdp.eval(`await window.__sleep(260);`);
+    const afterPruned = await readMetrics();
+    assert.equal(opened['syncCount'], 300);
+    assert.equal(opened['syncGroups'], 2);
+    assert.equal(opened['syncFocused'], 'b-0');
+    assert.equal(opened['syncActiveDesc'], true);
+    assert.equal(opened['syncExpanded'], 'true');
+    assert.equal(opened['syncTabZeros'], 1);
+    assert.equal(opened['otherOptions'], 0, 'opening 1 select does not mount the other 19');
+    assert.equal(opened['rovedVal'], 'b-1');
+    assert.equal(opened['committedVal'], 'b-1');
+    assert.equal(opened['afterExitOpts'], 0, 'grouped 300-option popup prunes after exit');
+    assert.equal(opened['upFocused'], 'b-0');
+    assert.equal(opened['homeFocused'], 'a-0');
+    assert.equal(opened['endFocused'], 'b-149');
+    assert.equal(opened['clickOpenCount'], 300);
+    assert.equal(opened['clickFocused'], 'a-10');
+    assert.equal(opened['allPrunedOpts'], 0, 'all closed 300-option popups pruned');
+    assert.ok(
+      afterPruned.nodes - base.nodes <= 500,
+      `nodes returned to O(controls) after close: ${afterPruned.nodes - base.nodes}`,
+    );
+    assert.ok(
+      afterPruned.listeners - base.listeners <= 600,
+      `listeners returned to O(controls) after close: ${afterPruned.listeners - base.listeners}`,
+    );
+
+    // Small (<= 16) select starts empty, retains inert option DOM briefly/after exit, and re-binds cleanly on reopen.
+    const small = await cdp.eval<Record<string, unknown>>(`
+      await window.__resetStage();
+      const stage = document.getElementById('stage');
+      const sel = document.createElement('imp-select');
+      sel.options = [{ value: 'x', label: 'One' }, { value: 'y', label: 'Two' }];
+      sel.value = 'x';
+      stage.append(sel);
+      const beforeOpen = sel.querySelectorAll('[role="option"]').length;
+      sel.show();
+      await window.__raf(1);
+      sel.hide();
+      await window.__sleep(220);
+      const afterCloseVals = [...sel.querySelectorAll('[role="option"]')].map((o) => o.dataset.value);
+      // Re-open must re-attach press handlers so clicking commits.
+      sel.show();
+      await window.__raf(1);
+      sel.popupElement.querySelector('[data-value="y"]').click();
+      const reopenedVal = sel.value;
+      await window.__sleep(220);
+      // Updating options while closed clears stale retained DOM.
+      sel.options = [{ value: 'z', label: 'Three' }];
+      const afterStaleUpdate = sel.querySelectorAll('[role="option"]').length;
+      // Updating options mid-exit clears stale retained DOM once exit finishes and renders fresh on reopen.
+      sel.show();
+      await window.__raf(1);
+      sel.hide();
+      sel.options = [{ value: 'w', label: 'Four' }];
+      await window.__sleep(220);
+      const afterExitUpdate = sel.querySelectorAll('[role="option"]').length;
+      sel.show();
+      const freshVals = [...sel.querySelectorAll('[role="option"]')].map((o) => o.dataset.value);
+      return { beforeOpen, afterCloseVals, reopenedVal, afterStaleUpdate, afterExitUpdate, freshVals };
+    `);
+    assert.equal(small['beforeOpen'], 0);
+    assert.deepEqual(small['afterCloseVals'], ['x', 'y']);
+    assert.equal(small['reopenedVal'], 'y');
+    assert.equal(small['afterStaleUpdate'], 0);
+    assert.equal(small['afterExitUpdate'], 0);
+    assert.deepEqual(small['freshVals'], ['w']);
+  });
+
   it('2. <imp-menu>: roving/typeahead, checkbox/radio, shortcut hints, nested submenu, context menu & drivable', async (t) => {
     if (!cdp) { t.skip('no Chrome'); return; }
     const r = await cdp.eval<Record<string, unknown>>(`
@@ -2151,6 +2436,89 @@ describe('M3b overlays headless Chrome CDP verification', () => {
       return { drawerLtrOk, drawerRtlOk, drawerVkOk, dialogOk, sheetOk, toastOk };
     `);
     assert.deepEqual(r, { drawerLtrOk: true, drawerRtlOk: true, drawerVkOk: true, dialogOk: true, sheetOk: true, toastOk: true });
+    assert.deepEqual(cdp.consoleErrors, []);
+  });
+
+  it('11. createWorkingToasts morphs in place, guards coalesced duplicates, re-emits only warn/danger after dismiss, and clears on abort', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const r = await cdp.eval<Record<string, unknown>>(`
+      await window.__resetStage();
+      const { toast, clearToasts, createWorkingToasts } = window.__m3b.toast;
+      const live = () => [...document.querySelectorAll('imp-toast')].filter((el) => !el.dismissed);
+      clearToasts();
+
+      // 1. Single working toast morphs in place, clears omitted description, and wires Undo.
+      const ac = new AbortController();
+      const scope = createWorkingToasts(document, ac.signal);
+      const w1 = scope.open('Saving item…', 'Item A');
+      const openSnap = {
+        count: live().length, tone: w1?.tone, dur: w1?.duration,
+        role: w1?.getAttribute('role'), desc: w1?.description,
+      };
+      let undone = 0;
+      scope.settle(w1, { title: 'Saved item', tone: 'ok', durationMs: 4000, undo: () => { undone++; } });
+      const settleSnap = {
+        same: live().length === 1 && live()[0] === w1,
+        tone: w1?.tone, msg: w1?.message, desc: w1?.description,
+        dur: w1?.duration, undo: w1?.undo,
+      };
+      w1.triggerUndo();
+      clearToasts();
+
+      // 2. Coalesced duplicates keep working toast until last owner settles, then replace instead of morphing repeatCount > 1.
+      const c1 = scope.open('Clearing…');
+      const c2 = scope.open('Clearing…');
+      const coalSame = c1 === c2 && c1?.repeatCount === 2;
+      scope.settle(c1, { title: 'First done', tone: 'ok', durationMs: 3000 });
+      const afterFirst = { workingAlive: !c1.dismissed && c1.tone === 'info', msgs: live().map((e) => e.message) };
+      scope.settle(c2, { title: 'Second done', tone: 'neutral', durationMs: 3000 });
+      const afterSecond = { workingDismissed: c1.dismissed, msgs: live().map((e) => e.message) };
+      clearToasts();
+
+      // 3. Pre-existing non-owned toast is never hijacked.
+      const ext = toast({ title: 'Busy…', tone: 'info', durationMs: 0 });
+      const nonOwned = scope.open('Busy…');
+      scope.clear();
+      const extSafe = nonOwned === null && !ext.dismissed;
+      clearToasts();
+
+      // 4. Dismissed working toast suppresses ok/neutral re-emit, re-emits warn/danger.
+      const dOk = scope.open('Op ok…'); dOk.dismiss();
+      scope.settle(dOk, { title: 'Quiet ok', tone: 'ok', durationMs: 2000 });
+      const okReemit = live().length;
+      const dWarn = scope.open('Op warn…'); dWarn.dismiss();
+      scope.settle(dWarn, { title: 'Conflict', tone: 'warn', durationMs: 4000 });
+      const dErr = scope.open('Op err…'); dErr.dismiss();
+      scope.settle(dErr, { title: 'Failed', tone: 'danger', durationMs: 4000 });
+      const loudTones = live().map((e) => e.tone);
+      clearToasts();
+
+      // 5. Abort dismisses persistent working toasts and ignores later emit/settle.
+      const wAbort = scope.open('Pending…');
+      ac.abort();
+      scope.settle(wAbort, { title: 'Late error', tone: 'danger' });
+      const abortOk = wAbort.dismissed && live().length === 0;
+
+      // 6. notify adapter bypasses DOM.
+      const seen = [];
+      const nScope = createWorkingToasts(document, undefined, (o) => seen.push([o.tone, o.title, o.durationMs]));
+      const nw = nScope.open('Working…');
+      nScope.settle(nw, { title: 'Done', tone: 'ok', durationMs: 2000 });
+      clearToasts();
+      return { openSnap, settleSnap, undone, coalSame, afterFirst, afterSecond, extSafe, okReemit, loudTones, abortOk, nwNull: nw === null, seen };
+    `);
+    assert.deepEqual(r['openSnap'], { count: 1, tone: 'info', dur: 0, role: 'status', desc: 'Item A' });
+    assert.deepEqual(r['settleSnap'], { same: true, tone: 'ok', msg: 'Saved item', desc: '', dur: 4000, undo: true });
+    assert.equal(r['undone'], 1);
+    assert.equal(r['coalSame'], true);
+    assert.deepEqual(r['afterFirst'], { workingAlive: true, msgs: ['Clearing…', 'First done'] });
+    assert.deepEqual(r['afterSecond'], { workingDismissed: true, msgs: ['First done', 'Second done'] });
+    assert.equal(r['extSafe'], true);
+    assert.equal(r['okReemit'], 0);
+    assert.deepEqual(r['loudTones'], ['warn', 'danger']);
+    assert.equal(r['abortOk'], true);
+    assert.equal(r['nwNull'], true);
+    assert.deepEqual(r['seen'], [['info', 'Working…', 0], ['ok', 'Done', 2000]]);
     assert.deepEqual(cdp.consoleErrors, []);
   });
 });

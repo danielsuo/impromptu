@@ -1,5 +1,5 @@
 /**
- * Deterministic unit & repo-hygiene suite for `ui/core/client.ts` (`ImpClient`),
+ * Deterministic unit & repo-hygiene suite for `ui/core/host/client.ts` (`ImpClient`),
  * multi-store SSE cursor vector parsing/muxing (`ui/core/transports/{sse_worker,store}.ts`),
  * and the no-bare-`fetch('/api/...')` / `new EventSource('/api/...')` frontend gate (M1.4).
  */
@@ -10,22 +10,22 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import type { EventSourceLike, ImpHttpError } from '../core/client.ts';
+import type { EventSourceLike, ImpHttpError } from '../core/host/client.ts';
 import {
   createFetchEventSource,
   createImpClient,
   getDefaultImpClient,
   normalizeBaseUrl,
-} from '../core/dist/client.js';
-import type { MuxPort, SseClientMsg, SseWorkerMsg } from '../core/transports/sse_worker.ts';
+} from '../core/host/dist/client.js';
+import type { MuxPort, SseClientMsg, SseWorkerMsg } from '../core/host/sse_worker.ts';
 import {
   createSseMuxHub,
   formatCursorVector,
   parseCursorVector,
   parseLastEventId,
-} from '../core/transports/dist/sse_worker.js';
-import type { InboundSyncEvent, SharedWorkerLike } from '../core/transports/store.ts';
-import { createStoreTransport } from '../core/transports/dist/store.js';
+} from '../core/host/dist/sse_worker.js';
+import type { InboundSyncEvent, SharedWorkerLike } from '../core/host/store.ts';
+import { createStoreTransport } from '../core/host/dist/store.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const enc = new TextEncoder();
@@ -153,7 +153,7 @@ function stripComments(src: string): string {
   return out;
 }
 
-describe('ImpClient (ui/core/client.ts)', () => {
+describe('ImpClient (ui/core/host/client.ts)', () => {
   it('normalizes baseUrl across root, subpath, trailing slashes, and remote origins', async () => {
     const cases: ReadonlyArray<readonly [string, string, string]> = [
       ['', '', '/api/foo'],
@@ -513,6 +513,453 @@ describe('ImpClient (ui/core/client.ts)', () => {
     ac.abort();
     await assert.rejects(() => cl.fetchBlobObjectUrl('abc', ac.signal), { name: 'AbortError' });
   });
+
+  it('deduplicates concurrent GET json() calls with isolated results, per-caller abort, and error eviction', async () => {
+    const calls: Array<{ url: string; method: string; signal: AbortSignal; headers: Headers; cache: RequestCache | undefined }> = [];
+    const pending: Array<{ resolve: (r: Response) => void; reject: (e: unknown) => void }> = [];
+    const cl = createImpClient({
+      baseUrl: '/imp',
+      fetch: (input, init) => {
+        const signal = init?.signal as AbortSignal;
+        calls.push({
+          url: String(input),
+          method: init?.method ?? 'GET',
+          signal,
+          headers: new Headers(init?.headers),
+          cache: init?.cache,
+        });
+        return new Promise<Response>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+          pending.push({ resolve, reject });
+        });
+      },
+    });
+
+    // (a) Overlapping identical GETs (incl. normalized path/header case & explicit GET) -> 1 fetch + clone isolation + post-settle eviction.
+    const countCallerListeners = () => {
+      const watched = new WeakSet<AbortSignal>();
+      const listeners = new Map<AbortSignal, Set<EventListenerOrEventListenerObject>>();
+      const origAdd = AbortSignal.prototype.addEventListener;
+      const origRem = AbortSignal.prototype.removeEventListener;
+      AbortSignal.prototype.addEventListener = function (type, listener, opts) {
+        if (type === 'abort' && listener && watched.has(this)) {
+          let set = listeners.get(this);
+          if (!set) listeners.set(this, set = new Set());
+          set.add(listener);
+        }
+        return origAdd.call(this, type, listener, opts);
+      };
+      AbortSignal.prototype.removeEventListener = function (type, listener, opts) {
+        if (type === 'abort' && listener && watched.has(this)) listeners.get(this)?.delete(listener);
+        return origRem.call(this, type, listener, opts);
+      };
+      return {
+        make(): AbortController { const c = new AbortController(); watched.add(c.signal); return c; },
+        active(...cs: AbortController[]): number { return cs.reduce((n, c) => n + (listeners.get(c.signal)?.size ?? 0), 0); },
+        restore() {
+          AbortSignal.prototype.addEventListener = origAdd;
+          AbortSignal.prototype.removeEventListener = origRem;
+        },
+      };
+    };
+
+    const tracker = countCallerListeners();
+    try {
+      const s1 = tracker.make();
+      const s2 = tracker.make();
+      const p1 = cl.json<{ items: number[]; nested: { ok: boolean } }>('/api/tasks', {
+        signal: s1.signal,
+        headers: { 'X-View': 'board', Accept: 'application/json' },
+      });
+      const p2 = cl.json<{ items: number[]; nested: { ok: boolean } }>('api/tasks', {
+        method: 'get',
+        signal: s2.signal,
+        headers: { accept: 'application/json', 'x-view': 'board' },
+      });
+      const p3 = cl.json<{ items: number[]; nested: { ok: boolean } }>('/api/tasks', {
+        headers: { 'x-view': 'board' },
+      });
+      await waitFor(() => calls.length === 1, 'coalesced single GET fetch');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.url, '/imp/api/tasks');
+      assert.equal(tracker.active(s1, s2), 2);
+      pending.shift()!.resolve(new Response(JSON.stringify({ items: [1, 2], nested: { ok: true } }), { status: 200 }));
+      const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+      assert.deepEqual(r1, { items: [1, 2], nested: { ok: true } });
+      assert.deepEqual(r2, { items: [1, 2], nested: { ok: true } });
+      assert.deepEqual(r3, { items: [1, 2], nested: { ok: true } });
+      r1.items.push(99);
+      r1.nested.ok = false;
+      assert.deepEqual(r2, { items: [1, 2], nested: { ok: true } }, 'sibling caller result must stay isolated');
+      assert.deepEqual(r3, { items: [1, 2], nested: { ok: true } });
+      assert.equal(tracker.active(s1, s2), 0, 'all caller abort listeners removed on settle');
+
+      // Sequential GET after settlement issues a fresh fetch (entry evicted).
+      const pNext = cl.json<{ seq: number }>('/api/tasks', { headers: { 'x-view': 'board' } });
+      await waitFor(() => calls.length === 2, 'fresh GET after settle');
+      pending.shift()!.resolve(new Response(JSON.stringify({ seq: 2 }), { status: 200 }));
+      assert.deepEqual(await pNext, { seq: 2 });
+
+      // (b) Already-aborted signal rejects immediately without starting or joining a fetch.
+      const preAborted = tracker.make();
+      preAborted.abort();
+      await assert.rejects(() => cl.json('/api/tasks', { signal: preAborted.signal }), { name: 'AbortError' });
+      assert.equal(calls.length, 2);
+      assert.equal(tracker.active(preAborted), 0);
+
+      // (c) Partial abort: 1 of 2 callers aborts -> only caller A rejects; fetch stays alive for caller B.
+      const partA = tracker.make();
+      const partB = tracker.make();
+      const pa = cl.json<{ v: string }>('/api/partial', { signal: partA.signal });
+      const pb = cl.json<{ v: string }>('/api/partial', { signal: partB.signal });
+      await waitFor(() => calls.length === 3, 'partial abort shared fetch');
+      await assert.rejects(() => cl.json('/api/partial', { signal: preAborted.signal }), { name: 'AbortError' });
+      partA.abort();
+      await assert.rejects(() => pa, { name: 'AbortError' });
+      assert.equal(calls[2]?.signal.aborted, false, 'underlying fetch must stay alive for remaining caller');
+      assert.equal(tracker.active(partA), 0);
+      pending.shift()!.resolve(new Response(JSON.stringify({ v: 'ok' }), { status: 200 }));
+      assert.deepEqual(await pb, { v: 'ok' });
+      assert.equal(tracker.active(partA, partB), 0, 'listeners cleaned after partial abort + resolve');
+
+      // (d) All callers abort -> underlying fetch aborts immediately, entry evicted, listeners cleaned, retry fetches fresh.
+      const allA = tracker.make();
+      const allB = tracker.make();
+      const aa = cl.json('/api/cancel-all', { signal: allA.signal });
+      const ab = cl.json('/api/cancel-all', { signal: allB.signal });
+      await waitFor(() => calls.length === 4, 'all-abort shared fetch');
+      allA.abort();
+      assert.equal(calls[3]?.signal.aborted, false);
+      allB.abort();
+      assert.equal(calls[3]?.signal.aborted, true, 'last caller abort must abort underlying fetch');
+      await assert.rejects(() => aa, { name: 'AbortError' });
+      await assert.rejects(() => ab, { name: 'AbortError' });
+      pending.shift();
+      assert.equal(tracker.active(allA, allB), 0, 'zero listener leak after all callers abort');
+
+      const retryAfterAbort = cl.json<{ fresh: boolean }>('/api/cancel-all');
+      await waitFor(() => calls.length === 5, 'fresh fetch after all-abort');
+      pending.shift()!.resolve(new Response(JSON.stringify({ fresh: true }), { status: 200 }));
+      assert.deepEqual(await retryAfterAbort, { fresh: true });
+
+      // (e) Error non-stickiness (HTTP error and network rejection reject all joiners and evict immediately).
+      const errSig = tracker.make();
+      const e1 = cl.json('/api/flaky', { signal: errSig.signal });
+      const e2 = cl.json('/api/flaky');
+      await waitFor(() => calls.length === 6, 'flaky initial fetch');
+      pending.shift()!.resolve(new Response(JSON.stringify({ error: 'boom', code: 'temp' }), { status: 503 }));
+      await assert.rejects(() => e1, (e: unknown) => (e as ImpHttpError).status === 503 && (e as ImpHttpError).code === 'temp');
+      await assert.rejects(() => e2, (e: unknown) => (e as ImpHttpError).status === 503);
+      assert.equal(tracker.active(errSig), 0);
+
+      const n1 = cl.json('/api/flaky');
+      const n2 = cl.json('/api/flaky');
+      await waitFor(() => calls.length === 7, 'flaky network error retry');
+      pending.shift()!.reject(new TypeError('network down'));
+      await assert.rejects(() => n1, /network down/);
+      await assert.rejects(() => n2, /network down/);
+
+      const recovered = cl.json<{ ok: number }>('/api/flaky');
+      await waitFor(() => calls.length === 8, 'flaky recovery retry');
+      pending.shift()!.resolve(new Response(JSON.stringify({ ok: 1 }), { status: 200 }));
+      assert.deepEqual(await recovered, { ok: 1 });
+    } finally {
+      tracker.restore();
+    }
+  });
+
+  it('fences single-flight GET dedup across no-store/reload, mutations, 401 refresh, headers, store_id, and clients', async () => {
+    let seq = 0;
+    const gates: Array<() => void> = [];
+    const makeFetch = () => async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const id = ++seq;
+      await new Promise<void>((r) => gates.push(r));
+      return new Response(
+        JSON.stringify({ id, url: String(input), method: init?.method ?? 'GET', auth: new Headers(init?.headers).get('authorization') }),
+        { status: 200 },
+      );
+    };
+    const flushAll = async (expected: number): Promise<void> => {
+      await waitFor(() => gates.length === expected, `expected ${expected} in-flight fetches (got ${gates.length})`);
+      while (gates.length) gates.shift()!();
+    };
+
+    const cl = createImpClient({ fetch: makeFetch() });
+
+    // (a) cache: 'no-store' / 'reload' and non-GET / body requests never coalesce.
+    const ns = Promise.all([
+      cl.json<{ id: number }>('/api/live', { cache: 'no-store' }),
+      cl.json<{ id: number }>('/api/live', { cache: 'no-store' }),
+      cl.json<{ id: number }>('/api/live', { cache: 'reload' }),
+      cl.json<{ id: number }>('/api/live', { cache: 'reload' }),
+      cl.json<{ id: number }>('/api/live', { method: 'POST', body: '{}' }),
+      cl.json<{ id: number }>('/api/live', { method: 'POST', body: '{}' }),
+    ]);
+    await flushAll(6);
+    assert.equal(new Set((await ns).map((r) => r.id)).size, 6);
+
+    // (b) Distinct ?store= / ?store_id=, Authorization, conditional/range/custom headers, credentials, and separate clients never coalesce.
+    const cl2 = createImpClient({ fetch: makeFetch() });
+    const scoped = Promise.all([
+      cl.json<{ id: number }>('/api/feed?store=alpha'),
+      cl.json<{ id: number }>('/api/feed?store=beta'),
+      cl.json<{ id: number }>('/api/feed?store_id=alpha'),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { headers: { Authorization: 'Bearer user-a' } }),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { headers: { Authorization: 'Bearer user-b' } }),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { headers: { 'If-None-Match': 'W/"1"' } }),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { headers: { 'If-None-Match': 'W/"2"' } }),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { headers: { Range: 'bytes=0-99' } }),
+      cl.json<{ id: number }>('/api/feed?store=alpha', { credentials: 'include' }),
+      cl2.json<{ id: number }>('/api/feed?store=alpha'),
+    ]);
+    await flushAll(10);
+    assert.equal(new Set((await scoped).map((r) => r.id)).size, 10);
+
+    // (c) Non-GET mutation fences pre-mutation in-flight GET from being joined by post-mutation GET.
+    const preGet = cl.json<{ id: number }>('/api/settings');
+    await waitFor(() => gates.length === 1, 'pre-mutation GET started');
+    const mut = cl.json<{ id: number }>('/api/settings', { method: 'PATCH', body: '{"theme":"dark"}' });
+    await waitFor(() => gates.length === 2, 'PATCH started');
+    const postGet = cl.json<{ id: number }>('/api/settings');
+    await waitFor(() => gates.length === 3, 'post-mutation GET must not join stale pre-mutation GET');
+    const releasePre = gates.shift()!;
+    const releaseMut = gates.shift()!;
+    const releasePost = gates.shift()!;
+    releaseMut();
+    await mut;
+    releasePre();
+    releasePost();
+    const [preRes, postRes] = await Promise.all([preGet, postGet]);
+    assert.notEqual(preRes.id, postRes.id);
+
+    // (d) 401 auth-refresh rotation fences pre-refresh in-flight GET across both cookie and bearer clients.
+    let sessionGen = 1;
+    let releaseSettings1!: () => void;
+    let settingsFetches = 0;
+    const cookieCl = createImpClient({
+      auth: {
+        kind: 'cookie',
+        refreshSession: async () => { sessionGen = 2; return true; },
+      },
+      fetch: async (input) => {
+        const u = String(input);
+        if (u === '/api/other' && sessionGen === 1) return new Response('{}', { status: 401 });
+        if (u === '/api/other') return new Response(JSON.stringify({ gen: sessionGen }), { status: 200 });
+        const myGen = sessionGen;
+        const n = ++settingsFetches;
+        if (n === 1) await new Promise<void>((r) => { releaseSettings1 = r; });
+        return new Response(JSON.stringify({ gen: myGen, n }), { status: 200 });
+      },
+    });
+    const staleGet = cookieCl.json<{ gen: number; n: number }>('/api/settings');
+    await waitFor(() => settingsFetches === 1, 'pre-refresh GET in flight');
+    assert.deepEqual(await cookieCl.json<{ gen: number }>('/api/other'), { gen: 2 });
+    const freshGet = await cookieCl.json<{ gen: number; n: number }>('/api/settings');
+    assert.deepEqual(freshGet, { gen: 2, n: 2 }, 'post-refresh GET must not reuse pre-refresh flight');
+    releaseSettings1();
+    assert.deepEqual(await staleGet, { gen: 1, n: 1 });
+
+    // Coalesced bearer GET hitting 401 refreshes once and serves refreshed payload to both callers, while post-refresh GET fetches fresh.
+    let tok = 'tok-1';
+    let refreshes = 0;
+    let bearerCalls = 0;
+    const bearerCl = createImpClient({
+      baseUrl: 'https://box.example.ts.net',
+      auth: {
+        kind: 'bearer',
+        getAccessToken: async (force) => {
+          if (force) { refreshes += 1; tok = 'tok-2'; }
+          return tok;
+        },
+      },
+      fetch: async (_input, init) => {
+        bearerCalls += 1;
+        const a = new Headers(init?.headers).get('authorization');
+        if (a === 'Bearer tok-1') return new Response('{}', { status: 401 });
+        return new Response(JSON.stringify({ auth: a, call: bearerCalls }), { status: 200 });
+      },
+    });
+    const [b1, b2] = await Promise.all([
+      bearerCl.json<{ auth: string; call: number }>('/api/me'),
+      bearerCl.json<{ auth: string; call: number }>('/api/me'),
+    ]);
+    assert.equal(refreshes, 1);
+    assert.equal(bearerCalls, 2);
+    assert.deepEqual(b1, { auth: 'Bearer tok-2', call: 2 });
+    assert.deepEqual(b2, { auth: 'Bearer tok-2', call: 2 });
+  });
+
+  it('initiates cookie-mode and non-own fetch/json & last-caller abort synchronously while gating bearer/refresh and sync throws', async () => {
+    type Rec = { url: string; method: string; auth: string | null; aborted: boolean; resolve: (r: Response) => void };
+    const reqs: Rec[] = [];
+    let onSyncFetch: (() => void) | null = null;
+    const syncTrackFetch: typeof fetch = (input, init) => new Promise<Response>((resolve) => {
+      const rec: Rec = {
+        url: String(input),
+        method: (init?.method ?? 'GET').toUpperCase(),
+        auth: new Headers(init?.headers).get('authorization'),
+        aborted: Boolean(init?.signal?.aborted),
+        resolve,
+      };
+      init?.signal?.addEventListener('abort', () => { rec.aborted = true; }, { once: true });
+      reqs.push(rec);
+      onSyncFetch?.();
+    });
+
+    // (a) Cookie-mode fetch & json initiate synchronously (0 pre-fetch microtask) and fire abort synchronously.
+    const cl = createImpClient({ fetch: syncTrackFetch });
+    const fAc = new AbortController();
+    const fp = cl.fetch('/api/sync-fx', { signal: fAc.signal });
+    assert.equal(reqs.length, 1, 'cookie client.fetch must invoke fetch synchronously');
+    assert.equal(reqs[0]!.aborted, false);
+    fAc.abort();
+    assert.equal(reqs[0]!.aborted, true, 'cookie client.fetch abort must propagate synchronously');
+    reqs[0]!.resolve(new Response('ok', { status: 200 }));
+    await fp;
+
+    const jAc1 = new AbortController();
+    const jAc2 = new AbortController();
+    const jp1 = cl.json<{ ok: number }>('/api/sync-sf', { signal: jAc1.signal });
+    const jp2 = cl.json<{ ok: number }>('/api/sync-sf', { signal: jAc2.signal });
+    assert.equal(reqs.length, 2, 'cookie single-flight client.json must invoke 1 fetch synchronously');
+    jAc1.abort();
+    assert.equal(reqs[1]!.aborted, false, 'first caller sync abort must not abort shared fetch');
+    jAc2.abort();
+    assert.equal(reqs[1]!.aborted, true, 'last caller sync abort must abort shared fetch synchronously');
+    await assert.rejects(() => jp1, { name: 'AbortError' });
+    await assert.rejects(() => jp2, { name: 'AbortError' });
+
+    // Immediate same-turn retry after sync all-abort dispatches a fresh sync fetch; no-store & POST also start sync.
+    const jpRetry = cl.json<{ ok: number }>('/api/sync-sf');
+    assert.equal(reqs.length, 3, 'all-abort must evict single-flight entry synchronously');
+    const jpNs = cl.json<{ ok: number }>('/api/sync-sf', { cache: 'no-store' });
+    assert.equal(reqs.length, 4, 'cookie no-store client.json must start fetch synchronously');
+    const jpPost = cl.json<{ ok: number }>('/api/sync-sf', { method: 'POST', body: '{}' });
+    assert.equal(reqs.length, 5, 'cookie POST client.json must start fetch synchronously');
+    for (let idx = 2; idx <= 4; idx += 1) reqs[idx]!.resolve(new Response('{"ok":1}', { status: 200 }));
+    assert.deepEqual(await Promise.all([jpRetry, jpNs, jpPost]), [{ ok: 1 }, { ok: 1 }, { ok: 1 }]);
+
+    // Re-entrant caller abort fired synchronously inside o.fetch rejects, aborts underlying signal, and evicts sf.
+    const reAc = new AbortController();
+    onSyncFetch = () => { onSyncFetch = null; reAc.abort(); };
+    const reP = cl.json('/api/reentrant', { signal: reAc.signal });
+    assert.equal(reqs.length, 6);
+    assert.equal(reqs[5]!.aborted, true);
+    await assert.rejects(() => reP, { name: 'AbortError' });
+
+    // (b) Bearer own-origin waits for async token (respects abort during wait & coalesces), while non-own runs synchronously.
+    let releaseTok!: (t: string) => void;
+    const bearer = createImpClient({
+      baseUrl: 'https://box.example.ts.net/imp',
+      auth: { kind: 'bearer', getAccessToken: () => new Promise<string>((r) => { releaseTok = r; }) },
+      fetch: syncTrackFetch,
+    });
+    const extAc1 = new AbortController();
+    const extAc2 = new AbortController();
+    const ext1 = bearer.json('/api/ext', { signal: extAc1.signal });
+    assert.equal(reqs.length, 6, 'own bearer GET must await getAccessToken');
+    const off1 = bearer.json('https://other.example/pub', { signal: extAc2.signal });
+    const off2 = bearer.json('https://other.example/pub', { signal: extAc2.signal });
+    assert.equal(reqs.length, 7, 'non-own GET on bearer client must initiate and coalesce synchronously');
+    assert.equal(reqs[6]!.auth, null);
+    extAc2.abort();
+    assert.equal(reqs[6]!.aborted, true, 'non-own sync abort must propagate synchronously');
+    await assert.rejects(() => off1, { name: 'AbortError' });
+    await assert.rejects(() => off2, { name: 'AbortError' });
+
+    // Abort own bearer caller while awaiting getAccessToken -> 0 own fetches fired.
+    extAc1.abort();
+    releaseTok('tok-a');
+    await assert.rejects(() => ext1, { name: 'AbortError' });
+    assert.equal(reqs.length, 7, 'caller aborted during bearer prep must not invoke fetch');
+
+    // Concurrent own bearer GETs coalesce with matching token.
+    const tokGates: Array<(t: string) => void> = [];
+    const bearer2 = createImpClient({
+      baseUrl: 'https://box.example.ts.net',
+      auth: { kind: 'bearer', getAccessToken: () => new Promise<string>((r) => tokGates.push(r)) },
+      fetch: syncTrackFetch,
+    });
+    const bg1 = bearer2.json<{ v: number }>('/api/b');
+    const bg2 = bearer2.json<{ v: number }>('/api/b');
+    assert.equal(reqs.length, 7);
+    assert.equal(tokGates.length, 2);
+    for (const g of tokGates) g('tok-shared');
+    await waitFor(() => reqs.length === 8, 'coalesced bearer fetch');
+    assert.equal(reqs[7]!.auth, 'Bearer tok-shared');
+    reqs[7]!.resolve(new Response('{"v":7}', { status: 200 }));
+    assert.deepEqual(await Promise.all([bg1, bg2]), [{ v: 7 }, { v: 7 }]);
+
+    // (c) Cookie client with active 401 refresh (`inf`) gates own GETs until refresh settles, then resumes sync fast path.
+    let releaseRefresh!: (ok: boolean) => void;
+    const refreshing = createImpClient({
+      baseUrl: 'https://box.example.ts.net',
+      auth: { kind: 'cookie', refreshSession: () => new Promise<boolean>((r) => { releaseRefresh = r; }) },
+      fetch: syncTrackFetch,
+    });
+    const r401 = refreshing.fetch('/api/trigger');
+    assert.equal(reqs.length, 9, 'pre-refresh cookie fetch is synchronous');
+    reqs[8]!.resolve(new Response('{}', { status: 401 }));
+    await waitFor(() => typeof releaseRefresh === 'function', '401 refresh started');
+
+    const waitAbort = new AbortController();
+    const gatedAbort = refreshing.json('/api/during', { signal: waitAbort.signal });
+    const gated1 = refreshing.json<{ ok: boolean }>('/api/during');
+    const gated2 = refreshing.json<{ ok: boolean }>('/api/during');
+    assert.equal(reqs.length, 9, 'own cookie GETs during active 401 refresh must await inf');
+    const offDuring = refreshing.fetch('https://other.example/ping');
+    assert.equal(reqs.length, 10, 'non-own fetch during active 401 refresh stays synchronous');
+    reqs[9]!.resolve(new Response('pong', { status: 200 }));
+    await offDuring;
+
+    waitAbort.abort();
+    releaseRefresh(true);
+    await assert.rejects(() => gatedAbort, { name: 'AbortError' });
+    await waitFor(() => reqs.length === 12, 'retry + 1 coalesced post-refresh GET');
+    for (const r of reqs.slice(10, 12)) r.resolve(new Response('{"ok":true}', { status: 200 }));
+    assert.equal((await r401).status, 200);
+    assert.deepEqual(await Promise.all([gated1, gated2]), [{ ok: true }, { ok: true }]);
+
+    const postInf = refreshing.json<{ ok: boolean }>('/api/after-inf');
+    assert.equal(reqs.length, 13, 'cookie client resumes synchronous initiation after inf settles');
+    reqs[12]!.resolve(new Response('{"ok":true}', { status: 200 }));
+    assert.deepEqual(await postInf, { ok: true });
+
+    // (d) Already-aborted signal & synchronous throw in o.fetch never throw synchronously and never leak sf or mi.
+    const dead = new AbortController();
+    dead.abort();
+    let throwNext = false;
+    let throwCalls = 0;
+    const throwCl = createImpClient({
+      fetch: () => {
+        throwCalls += 1;
+        if (throwNext) {
+          throwNext = false;
+          throw new Error('sync-fetch-boom');
+        }
+        return Promise.resolve(new Response(JSON.stringify({ n: throwCalls }), { status: 200 }));
+      },
+    });
+    const deadFx = throwCl.fetch('/api/x', { signal: dead.signal });
+    const deadJson = throwCl.json('/api/x', { signal: dead.signal });
+    assert.equal(throwCalls, 0);
+    await assert.rejects(() => deadFx, { name: 'AbortError' });
+    await assert.rejects(() => deadJson, { name: 'AbortError' });
+
+    throwNext = true;
+    const syncFailJson = throwCl.json('/api/throw-sf');
+    const syncRecover1 = throwCl.json<{ n: number }>('/api/throw-sf');
+    const syncRecover2 = throwCl.json<{ n: number }>('/api/throw-sf');
+    await assert.rejects(() => syncFailJson, /sync-fetch-boom/);
+    assert.deepEqual(await Promise.all([syncRecover1, syncRecover2]), [{ n: 2 }, { n: 2 }]);
+
+    throwNext = true;
+    const syncFailMut = throwCl.fetch('/api/throw-mut', { method: 'POST', body: '{}' });
+    const postMut1 = throwCl.json<{ n: number }>('/api/after-mut');
+    const postMut2 = throwCl.json<{ n: number }>('/api/after-mut');
+    await assert.rejects(() => syncFailMut, /sync-fetch-boom/);
+    assert.deepEqual(await Promise.all([postMut1, postMut2]), [{ n: 4 }, { n: 4 }]);
+  });
 });
 
 describe('Multi-store SSE cursor vectors & StoreTransport ImpClient wiring', () => {
@@ -598,7 +1045,7 @@ describe('Multi-store SSE cursor vectors & StoreTransport ImpClient wiring', () 
     trCookie.connect({ storeId: 'default', sinceSeq: 0 }, () => {}, ac1.signal);
     assert.equal(trCookie.mode, 'shared-worker');
     assert.equal(swCalls[0]?.name, 'imp-sse-v2:inst_42');
-    assert.equal(swCalls[0]?.url, '/imp/core/transports/sse_worker.js');
+    assert.equal(swCalls[0]?.url, '/imp/core/host/sse_worker.js');
     assert.deepEqual(swCalls[0]?.msgs[0], { type: 'init', baseUrl: '/imp', instanceId: 'inst_42' });
     ac1.abort();
     trCookie.close();
@@ -661,7 +1108,7 @@ describe('Frontend /api/* hygiene gate (M1.4)', () => {
     const bareFetchRe = /(?<![.\w$])(?:(?:globalThis|window|self)\.)?fetch\s*\(\s*['"`]\/api\//g;
     const bareEsRe = /\bnew\s+(?:(?:globalThis|window|self)\.)?EventSource\s*\(\s*['"`]\/api\//g;
     const anyEsRe = /\bnew\s+(?:(?:globalThis|window|self)\.)?EventSource\s*\(/g;
-    const esAllowlist = new Set(['ui/core/client.ts', 'ui/core/transports/sse_worker.ts']);
+    const esAllowlist = new Set(['ui/core/host/client.ts', 'ui/core/host/sse_worker.ts']);
     const violations: string[] = [];
     const lineOf = (src: string, idx: number): number => src.slice(0, idx).split('\n').length;
 

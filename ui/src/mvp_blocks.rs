@@ -356,7 +356,10 @@ pub(super) fn derive_disk_plugin_ring(
     if is_repo_local_dot_impromptu(plugin_dir) {
         return TrustRing::Ring3b;
     }
-    if raw_toml.is_some_and(manifest_is_external_only) {
+    // A plugin marked `distribution = "external-only"` (not bundled in the default `imp` binary)
+    // stays Ring 2/3a unless this host explicitly compiled it into `embedded_plugin_assets` and
+    // it still passes the `builtin_roots` / `!is_replaced` / `!is_cmd_overridden` checks below.
+    if !has_embedded_pack && raw_toml.is_some_and(manifest_is_external_only) {
         return if is_operator_config_plugin_dir(plugin_dir, ctx.cfg_path, ctx.store_path) {
             TrustRing::Ring3a
         } else {

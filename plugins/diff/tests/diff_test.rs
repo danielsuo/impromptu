@@ -2627,3 +2627,553 @@ async fn non_destructive_review_sync_policy_vetoes_and_idempotent_submit_review(
     }
     let _ = Handle::Node(expected_c1);
 }
+
+#[tokio::test]
+async fn large_patch_blob_cold_reparse_interdiff_no_clobber_and_rev_tag_reanchor() {
+    let store = make_store_with_policy();
+    let owner = human("owner");
+    let cfg = DiffConfig::default();
+
+    // 1. Capture a `patch:blob:<sha256>` whose serialized `file_diffs` JSON exceeds 512 KiB
+    //    (while raw patch stays well under 2 MiB) and confirm a cold `DiffEngine` re-parses it.
+    let line_count = 4_500usize;
+    let mut big_patch = format!(
+        "diff --git a/src/big.lean b/src/big.lean\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.lean\n@@ -0,0 +1,{line_count} @@\n"
+    );
+    for i in 1..=line_count {
+        big_patch.push_str(&format!(
+            "+def helper_lemma_{i:05} (x : Nat) : Nat := x + {i} -- padding_for_large_patch_cache_test\n"
+        ));
+    }
+    assert!(big_patch.len() > 350 * 1024 && big_patch.len() < 1024 * 1024);
+    let sha = sha256_hex(big_patch.as_bytes());
+    let blob_ref = format!("patch:blob:{sha}");
+    let engine = DiffEngine::new(Arc::clone(&store));
+    let cap = engine
+        .capture(
+            &owner,
+            &DiffCaptureReq {
+                store: None,
+                change_ref: blob_ref.clone(),
+                label: Some("r4-delta".into()),
+                include_untracked: None,
+                patch: Some(big_patch),
+                title: Some("Large patch".into()),
+            },
+        )
+        .unwrap();
+    let dsnap = store.node_get(&snapshot_node_id(&cap.change_key)).unwrap().unwrap();
+    assert!(dsnap.body.get("file_diffs").is_none_or(Value::is_null));
+    assert!(dsnap.body.get("file_diffs_blob").is_none_or(Value::is_null));
+
+    let cold = DiffEngine::new(Arc::clone(&store));
+    let cold_snap = cold
+        .snapshot(
+            &owner,
+            &cfg,
+            &DiffSnapshotReq {
+                store: None,
+                change_ref: blob_ref.clone(),
+                rev: None,
+                base: None,
+                scope: None,
+                patch: None,
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold_snap.title, "Large patch");
+    let fd = cold
+        .file(
+            &owner,
+            &cfg,
+            &DiffFileReq {
+                store: None,
+                change_ref: blob_ref,
+                snapshot_hash: Some(cap.rev.snapshot_hash.clone()),
+                path: "src/big.lean".into(),
+                ignore_whitespace: None,
+                cursor: None,
+                limit: None,
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fd.hunks.len(), 1);
+    assert_eq!(fd.hunks[0].lines.len(), line_count);
+
+    // 2. Ingesting an interdiff caches it for `diff/tour` without overwriting latest `dsnap:`.
+    let ext_ref = ChangeRef::parse("review:ext:99").unwrap();
+    let parsed = parse_patch_change(&ext_ref, SAMPLE_MULTI_FILE_PATCH.as_bytes(), Some("Base"), ParseLimits::default()).unwrap();
+    let mut latest = parsed.snapshot.clone();
+    latest.provider = "ext".into();
+    latest.rev.rev_id = "s2".into();
+    latest.rev.ordinal = 2;
+    latest.rev.base_rev = Some("100".into());
+    latest.rev.snapshot_hash = "sha256:latest_s2".into();
+    latest.revisions = vec![latest.rev.clone()];
+    engine
+        .ingest_snapshot(
+            &owner,
+            &DiffIngestSnapshotReq {
+                store: None,
+                snapshot: latest.clone(),
+                file_diffs: BTreeMap::new(),
+                aliases: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let mut idf = latest.clone();
+    idf.rev.snapshot_hash = "sha256:idf_s1_s2".into();
+    idf.interdiff = Some(impromptu_diff::InterdiffMeta {
+        from_rev: "s1".into(),
+        to_rev: "s2".into(),
+        kind: InterdiffKind::Exact,
+        base_moved: false,
+        from_base_rev: Some("100".into()),
+        to_base_rev: Some("100".into()),
+        from_snapshot_hash: None,
+        to_snapshot_hash: Some("sha256:idf_s1_s2".into()),
+        note: None,
+        range_diff: None,
+    });
+    engine
+        .ingest_snapshot(
+            &owner,
+            &DiffIngestSnapshotReq {
+                store: None,
+                snapshot: idf.clone(),
+                file_diffs: BTreeMap::new(),
+                aliases: Vec::new(),
+            },
+        )
+        .unwrap();
+    let idf_tour = engine
+        .tour(
+            &owner,
+            &cfg,
+            &DiffTourReq {
+                store: None,
+                change_ref: ext_ref.as_str().to_string(),
+                snapshot_hash: Some("sha256:idf_s1_s2".into()),
+                base_snapshot_hash: None,
+                candidate: None,
+                force_rebuild: None,
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(idf_tour.coverage.verified);
+    assert_eq!(idf_tour.snapshot_hash, "sha256:idf_s1_s2");
+    let still_latest = cold
+        .snapshot(
+            &owner,
+            &cfg,
+            &DiffSnapshotReq {
+                store: None,
+                change_ref: ext_ref.as_str().to_string(),
+                rev: None,
+                base: None,
+                scope: None,
+                patch: None,
+                repo_root: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_latest.rev.snapshot_hash, "sha256:latest_s2");
+    assert!(still_latest.interdiff.is_none());
+
+    // 3. `snapshot_hash = "rev:<rev_id>"` resolves exact on matching non-interdiff rev when
+    //    `file_diffs` is unloaded, and stays outdated on missing file, stale rev, interdiff,
+    //    or old-side base_rev mismatch.
+    let empty_diffs = BTreeMap::new();
+    let mk_anchor = |path: &str, side: DiffSide, rev: &str, base: Option<&str>| CommentAnchor {
+        target: AnchorTarget::Line { path: path.into(), side, line: 2, hunk_id: None },
+        rev_id: rev.into(),
+        snapshot_hash: format!("rev:{rev}"),
+        base_rev: base.map(str::to_string),
+        slice_id: None,
+        symbol: None,
+        quote: None,
+        quote_sha256: None,
+        context_before: Vec::new(),
+        context_after: Vec::new(),
+    };
+    let ok_new = reanchor_comment(&mk_anchor("src/types.rs", DiffSide::New, "s2", Some("100")), &latest, &empty_diffs, None);
+    assert_eq!(ok_new.status, ReanchorStatus::Exact);
+    assert_eq!(ok_new.start_line, Some(2));
+    let ok_old = reanchor_comment(&mk_anchor("src/types.rs", DiffSide::Old, "s2", Some("100")), &latest, &empty_diffs, None);
+    assert_eq!(ok_old.status, ReanchorStatus::Exact);
+    assert_eq!(
+        reanchor_comment(&mk_anchor("src/types.rs", DiffSide::Old, "s2", Some("99")), &latest, &empty_diffs, None).status,
+        ReanchorStatus::Outdated
+    );
+    assert_eq!(
+        reanchor_comment(&mk_anchor("src/types.rs", DiffSide::New, "s1", Some("100")), &latest, &empty_diffs, None).status,
+        ReanchorStatus::Outdated
+    );
+    assert_eq!(
+        reanchor_comment(&mk_anchor("src/parent_only.rs", DiffSide::New, "s2", Some("100")), &latest, &empty_diffs, None).status,
+        ReanchorStatus::Outdated
+    );
+    assert_eq!(
+        reanchor_comment(&mk_anchor("src/types.rs", DiffSide::New, "s2", Some("100")), &idf, &empty_diffs, None).status,
+        ReanchorStatus::Outdated
+    );
+}
+
+struct CountingBackend {
+    inner: MemoryBackend,
+    reads: std::sync::atomic::AtomicUsize,
+    commits: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingBackend {
+    fn new() -> Self {
+        Self {
+            inner: MemoryBackend::new(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            commits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn reset(&self) {
+        self.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.commits.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn commits(&self) -> usize {
+        self.commits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl StoreBackend for CountingBackend {
+    fn ensure_table(&self, schema: &impromptu_store::TableSchema) -> Result<(), String> {
+        self.inner.ensure_table(schema)
+    }
+    fn commit(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<impromptu_store::CommitResult, CommitError> {
+        self.commits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.commit(preconditions, ops)
+    }
+    fn read(&self, req: impromptu_store::StoreRead) -> Result<impromptu_store::StoreReadResult, String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.read(req)
+    }
+    fn subscribe(&self, handles: &[Handle]) -> impromptu_store::StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+    fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
+        self.inner.subscribe_all()
+    }
+    fn file_action(
+        &self,
+        path: &str,
+        action: StoreFileAction,
+    ) -> Result<impromptu_store::StoreFileResult, String> {
+        self.inner.file_action(path, action)
+    }
+}
+
+#[test]
+fn ingest_snapshot_is_noop_when_unchanged_and_review_batches_over_64_comments() {
+    let counting = Arc::new(CountingBackend::new());
+    let backend: Arc<dyn StoreBackend> = counting.clone();
+    let pw = ProtectedWrites::default().with_rules(ProtectedWritesRules {
+        mutable_tag_prefixes: vec!["diff:".into()],
+        ..Default::default()
+    });
+    let hooks = StoreHooks::with_default_policy("test-diff-perf", Arc::clone(&backend), pw).unwrap();
+    let store = Arc::new(Store::from_backend_unhooked(backend).with_hooks(hooks));
+    store.register_schema_provider(&DiffGraphSchemas).unwrap();
+    for sibling_kind in [TAG_TASK, TAG_TASK_SEQ, TAG_BLOB_REF, "patch", "message"] {
+        store.register_node_schema(NodeSchema::new(NodeKind::new(sibling_kind).unwrap())).unwrap();
+    }
+    store.set_require_non_empty_edge_kinds(true).unwrap();
+    store.set_enforce_registered_schemas(true).unwrap();
+
+    let engine = DiffEngine::new(Arc::clone(&store));
+    let owner = human("owner");
+    let cref = ChangeRef::parse("review:extrev:777").unwrap();
+    let parsed = parse_patch_change(
+        &cref,
+        SAMPLE_MULTI_FILE_PATCH.as_bytes(),
+        Some("Initial title"),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let mut snap = parsed.snapshot.clone();
+    snap.provider = "extrev".into();
+    snap.rev.rev_id = "s1".into();
+    snap.rev.snapshot_hash = "sha256:snap777s1".into();
+    snap.revisions = vec![snap.rev.clone()];
+
+    let req = DiffIngestSnapshotReq {
+        store: None,
+        snapshot: snap.clone(),
+        file_diffs: BTreeMap::new(),
+        aliases: Vec::new(),
+    };
+    let first = engine.ingest_snapshot(&owner, &req).unwrap();
+    let nid = snapshot_node_id(&first.change_key);
+    let v1 = store.node_get(&nid).unwrap().unwrap().version;
+    let seq1 = store.head_seq().unwrap();
+
+    // Re-ingesting an identical snapshot must not commit, bump version, or emit events.
+    counting.reset();
+    let second = engine.ingest_snapshot(&owner, &req).unwrap();
+    assert_eq!(second.snapshot_hash, first.snapshot_hash);
+    assert_eq!(counting.commits(), 0, "unchanged ingest_snapshot must skip Store commit");
+    assert_eq!(store.node_get(&nid).unwrap().unwrap().version, v1);
+    assert_eq!(store.head_seq().unwrap(), seq1);
+
+    // Changing title, state, alias, or file_diffs must still commit.
+    let mut titled = snap.clone();
+    titled.title = "Updated title".into();
+    engine
+        .ingest_snapshot(&owner, &DiffIngestSnapshotReq { snapshot: titled.clone(), ..req.clone() })
+        .unwrap();
+    let v2 = store.node_get(&nid).unwrap().unwrap().version;
+    assert_eq!(v2, v1 + 1);
+
+    let mut landed = titled.clone();
+    landed.state = ChangeState::Landed;
+    engine
+        .ingest_snapshot(&owner, &DiffIngestSnapshotReq { snapshot: landed.clone(), ..req.clone() })
+        .unwrap();
+    let v3 = store.node_get(&nid).unwrap().unwrap().version;
+    assert_eq!(v3, v2 + 1);
+
+    engine
+        .ingest_snapshot(
+            &owner,
+            &DiffIngestSnapshotReq {
+                snapshot: landed.clone(),
+                aliases: vec!["review:extrev:776".into()],
+                ..req.clone()
+            },
+        )
+        .unwrap();
+    let v4 = store.node_get(&nid).unwrap().unwrap().version;
+    assert_eq!(v4, v3 + 1);
+
+    let mut one_diff = BTreeMap::new();
+    let (fk, mut fv) = parsed.file_diffs.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+    fv.snapshot_hash = landed.rev.snapshot_hash.clone();
+    one_diff.insert(fk, fv);
+    engine
+        .ingest_snapshot(
+            &owner,
+            &DiffIngestSnapshotReq {
+                snapshot: landed.clone(),
+                file_diffs: one_diff,
+                aliases: Vec::new(),
+                store: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(store.node_get(&nid).unwrap().unwrap().version, v4 + 1);
+
+    // Ingest 80 comments (> MAX_SNAPSHOT_READS = 64), plus linked tasks and a reply whose
+    // parent_id is stored only on its `replies_to` edge.
+    let anchor = CommentAnchor {
+        target: AnchorTarget::Line {
+            path: "src/types.rs".into(),
+            side: DiffSide::New,
+            line: 2,
+            hunk_id: None,
+        },
+        rev_id: "s1".into(),
+        snapshot_hash: "sha256:snap777s1".into(),
+        base_rev: None,
+        slice_id: None,
+        symbol: None,
+        quote: None,
+        quote_sha256: None,
+        context_before: Vec::new(),
+        context_after: Vec::new(),
+    };
+    let upserts: Vec<ReviewCommentUpsert> = (0..80)
+        .map(|i| ReviewCommentUpsert {
+            external_id: format!("c-{i}"),
+            external_thread_id: format!("t-{i}"),
+            parent_external_id: None,
+            anchor: anchor.clone(),
+            body: format!("comment {i}"),
+            kind: CommentKind::Note,
+            author: CommentAuthor {
+                id: "bob".into(),
+                display_name: "Bob".into(),
+                principal: None,
+                kind: AuthorKind::Human,
+                is_self: false,
+                trusted: false,
+            },
+            finding: None,
+            external_url: None,
+            remote_resolved: Some(i % 2 == 0),
+            remote_etag: Some(format!("e-{i}")),
+            created_at_ms: Some(1_000 + i),
+            updated_at_ms: Some(1_000 + i),
+            publish_state: None,
+            suggested_fix: None,
+            start_column: None,
+            end_column: None,
+            reply_action: None,
+            resolved_reason: None,
+            provider_meta: None,
+            status: None,
+        })
+        .collect();
+    engine
+        .ingest_review(
+            &owner,
+            &DiffIngestReviewReq {
+                store: None,
+                delta: ReviewSyncDelta {
+                    schema_version: 1,
+                    review: ReviewState {
+                        schema_version: 1,
+                        change_ref: cref.as_str().to_string(),
+                        provider: "extrev".into(),
+                        state: ChangeState::Landed,
+                        status: None,
+                        viewer_relation: ViewerRelation::Authored,
+                        latest_rev: "s1".into(),
+                        participants: Vec::new(),
+                        requirements: Vec::new(),
+                        checks: Vec::new(),
+                        attention_set: Vec::new(),
+                        unresolved_count: 40,
+                        external_url: None,
+                        caps: ReviewProviderCaps::default(),
+                        provider_meta: None,
+                    },
+                    upserts,
+                    deleted_ids: Vec::new(),
+                    await_targets: Vec::new(),
+                    await_reason: None,
+                    clear_awaits: false,
+                    attention_truncated: false,
+                    comments_truncated: false,
+                    findings_truncated: false,
+                    next_cursor: None,
+                    etag: None,
+                    has_more: false,
+                    rate_limit: None,
+                },
+            },
+        )
+        .unwrap();
+
+    let c0 = external_comment_node_id("extrev", &first.change_key, "c-0");
+    let c79 = external_comment_node_id("extrev", &first.change_key, "c-79");
+    let reply_id = "dcmt-edge-only-reply";
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-linked-a".into()),
+                    tags: vec![TAG_TASK.into(), "status:todo".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({ "title": "Fix A" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-linked-b".into()),
+                    tags: vec![TAG_TASK.into(), "status:done".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({ "title": "Fix B" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-not-a-task".into()),
+                    tags: vec!["message".into()],
+                    owner: owner.principal.clone(),
+                    body: json!({ "body": "ignore" }),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "task-linked-a".into(),
+                    dst: Handle::Node(c0.clone()),
+                    kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "msg-not-a-task".into(),
+                    dst: Handle::Node(c0.clone()),
+                    kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: "task-linked-b".into(),
+                    dst: Handle::Node(c79.clone()),
+                    kind: Some(EDGE_KIND_DERIVED_FROM.into()),
+                },
+                CommitOp::PutNode {
+                    id: Some(reply_id.into()),
+                    tags: vec![
+                        TAG_DIFF_COMMENT.into(),
+                        "diff:reply".into(),
+                        "diff:kind:note".into(),
+                        "diff:publish:local_only".into(),
+                        "diff:author:human".into(),
+                        "status:open".into(),
+                        format!("change:{}", first.change_key),
+                    ],
+                    owner: owner.principal.clone(),
+                    body: json!({
+                        "change_key": first.change_key,
+                        "change_ref": cref.as_str(),
+                        "anchor": anchor,
+                        "body": "edge-only reply",
+                        "author": { "id": "owner", "display_name": "Owner", "kind": "human" },
+                        "created_at_ms": 2000,
+                        "updated_at_ms": 2000,
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: owner.principal.clone(),
+                    src: reply_id.into(),
+                    dst: Handle::Node(c79.clone()),
+                    kind: Some(EDGE_KIND_REPLIES_TO.into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    counting.reset();
+    let rev = engine
+        .review(
+            &owner,
+            &DiffReviewReq {
+                store: None,
+                change_ref: cref.as_str().to_string(),
+                snapshot_hash: Some("sha256:snap777s1".into()),
+                unresolved_only: None,
+                kind: None,
+                author_kind: None,
+            },
+        )
+        .unwrap();
+    let read_calls = counting.reads();
+    assert_eq!(rev.comments.len(), 81);
+    assert_eq!(rev.unresolved_count, 40);
+    let by_id: BTreeMap<&str, _> = rev.comments.iter().map(|c| (c.id.as_str(), c)).collect();
+    assert_eq!(by_id[c0.as_str()].linked_task_ids, vec!["task-linked-a"]);
+    assert_eq!(by_id[c79.as_str()].linked_task_ids, vec!["task-linked-b"]);
+    assert_eq!(by_id[reply_id].parent_id.as_deref(), Some(c79.as_str()));
+    assert!(
+        read_calls <= 6,
+        "expected batched Store::read_snapshot calls (<= 6) for 81 comments, got {read_calls}"
+    );
+}

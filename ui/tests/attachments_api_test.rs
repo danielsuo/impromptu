@@ -481,14 +481,27 @@ async fn post_blob_as(
     })
 }
 
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
 #[tokio::test]
 async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_support_head_and_8mib() {
     let tmp = tempfile::tempdir().expect("tempdir");
     impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let db = tmp.path().join("store.db");
+    let primary_dir = tmp.path().join("primary");
+    let other_dir = tmp.path().join("other");
+    fs::create_dir_all(&primary_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+    let db = primary_dir.join("store.db");
+    let other_db = other_dir.join("store.db");
     let store = impromptu_store::open_store_path(&db).expect("open store");
+    let _other_store = impromptu_store::open_store_path(&other_db).expect("open other store");
 
-    let mut cfg = ServerConfig::new(&db);
+    let mut cfg = ServerConfig::new(&db).with_store("other", &other_db);
     cfg.port = 0;
     let srv = start_server(cfg).await.expect("start ui server");
     let addr = srv.addr();
@@ -500,12 +513,80 @@ async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_supp
     assert!(root_hdrs.contains("media-src 'self' blob:;"), "headers={}", root.headers);
     assert!(root_hdrs.contains("camera=()"), "headers={}", root.headers);
 
-    // Empty recents returns ok + Cache-Control: no-store.
+    // Empty recents returns ok + private, no-cache + viewer/store-scoped weak ETag + Vary.
     let empty = raw_http(addr, "GET", "/api/attachments/recent", &[], None).await;
     assert_eq!(empty.status, 200);
-    assert!(empty.headers.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert_eq!(header_value(&empty.headers, "cache-control"), Some("private, no-cache"));
+    assert_eq!(
+        header_value(&empty.headers, "vary"),
+        Some("Accept-Encoding, Cookie, Authorization")
+    );
+    let empty_etag = header_value(&empty.headers, "etag").expect("empty etag").to_string();
+    assert!(empty_etag.starts_with("W/\""), "expected weak etag, got {empty_etag}");
     let empty_json: Value = serde_json::from_slice(&empty.bytes).unwrap();
     assert_eq!(empty_json["items"], json!([]));
+
+    // Matching If-None-Match returns 304 on GET and HEAD with Vary + private, no-cache.
+    for method in ["GET", "HEAD"] {
+        let r304 = raw_http(
+            addr,
+            method,
+            "/api/attachments/recent",
+            &[("If-None-Match", empty_etag.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(r304.status, 304, "{method} should return 304");
+        assert!(r304.bytes.is_empty());
+        assert_eq!(header_value(&r304.headers, "etag"), Some(empty_etag.as_str()));
+        assert_eq!(header_value(&r304.headers, "cache-control"), Some("private, no-cache"));
+        assert_eq!(
+            header_value(&r304.headers, "vary"),
+            Some("Accept-Encoding, Cookie, Authorization")
+        );
+    }
+
+    // Distinct principal, Cookie, Authorization, or store never shares a 304 even when both are empty.
+    for (label, path, hdrs) in [
+        (
+            "principal",
+            "/api/attachments/recent",
+            vec![("If-None-Match", empty_etag.as_str()), ("x-impromptu-principal", "human:alice")],
+        ),
+        (
+            "cookie",
+            "/api/attachments/recent",
+            vec![("If-None-Match", empty_etag.as_str()), ("Cookie", "imp_sess=other")],
+        ),
+        (
+            "authorization",
+            "/api/attachments/recent",
+            vec![("If-None-Match", empty_etag.as_str()), ("Authorization", "Bearer other-tok")],
+        ),
+        (
+            "store_id",
+            "/api/attachments/recent?store_id=other",
+            vec![("If-None-Match", empty_etag.as_str())],
+        ),
+        (
+            "store_alias",
+            "/api/attachments/recent?store=other",
+            vec![("If-None-Match", empty_etag.as_str())],
+        ),
+    ] {
+        let r = raw_http(addr, "GET", path, &hdrs, None).await;
+        assert_eq!(r.status, 200, "{label} must not receive 304 from another scope");
+        assert_ne!(header_value(&r.headers, "etag"), Some(empty_etag.as_str()), "{label} etag");
+    }
+    let conflict = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent?store_id=default&store=other",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(conflict.status, 400);
 
     // Invalid limits, reserved principal, and untrusted provenance fail closed.
     for bad in ["0", "-1", "abc"] {
@@ -578,6 +659,7 @@ async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_supp
     )
     .await;
     assert_eq!(alice_r.status, 200);
+    let alice_etag = header_value(&alice_r.headers, "etag").expect("alice etag").to_string();
     let alice_json: Value = serde_json::from_slice(&alice_r.bytes).unwrap();
     let alice_ids: Vec<&str> = alice_json["items"]
         .as_array()
@@ -683,7 +765,61 @@ async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_supp
     assert!(head_hdrs.contains("content-security-policy: sandbox"), "{head_hdrs}");
     assert!(head_hdrs.contains("content-length: 15"), "{head_hdrs}");
 
-    // Deleting the backing file on disk makes HEAD return 404 and omits it from recents.
+    // Alice's ETag still yields 304 after Bob's unrelated commits, while Bob and `other` store stay isolated.
+    let alice_304 = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "human:alice"), ("If-None-Match", alice_etag.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(alice_304.status, 304);
+    assert!(alice_304.bytes.is_empty());
+    let bob_with_alice_etag = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent",
+        &[("x-impromptu-principal", "human:bob"), ("If-None-Match", alice_etag.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(bob_with_alice_etag.status, 200);
+    let other_upload = post_blob_as(
+        addr,
+        "other-only.txt&store_id=other",
+        "text/plain",
+        "alice-other-store",
+        Some("human:alice"),
+        201,
+    )
+    .await;
+    let alice_other = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent?store=other",
+        &[("x-impromptu-principal", "human:alice"), ("If-None-Match", alice_etag.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(alice_other.status, 200);
+    let alice_other_etag = header_value(&alice_other.headers, "etag").expect("other etag").to_string();
+    assert_ne!(alice_other_etag, alice_etag);
+    let alice_other_json: Value = serde_json::from_slice(&alice_other.bytes).unwrap();
+    assert_eq!(alice_other_json["store_id"], "other");
+    assert_eq!(alice_other_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_other_json["items"][0]["blobId"], other_upload["id"]);
+    let alice_other_304 = raw_http(
+        addr,
+        "GET",
+        "/api/attachments/recent?store_id=other",
+        &[("x-impromptu-principal", "human:alice"), ("If-None-Match", alice_other_etag.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(alice_other_304.status, 304);
+
+    // Deleting the backing file on disk makes HEAD return 404, invalidates ETag, and omits it from recents.
     let note_id = a_note["id"].as_str().unwrap();
     let _ = store.file_delete(&format!("blobs/{note_id}")).expect("delete backing blob");
     let head_missing = raw_http(addr, "HEAD", &format!("/api/blobs/{note_id}"), &[], None).await;
@@ -692,10 +828,12 @@ async fn recent_attachments_are_owner_scoped_filter_secrets_verify_disk_and_supp
         addr,
         "GET",
         "/api/attachments/recent",
-        &[("x-impromptu-principal", "human:alice")],
+        &[("x-impromptu-principal", "human:alice"), ("If-None-Match", alice_etag.as_str())],
         None,
     )
     .await;
+    assert_eq!(alice_after.status, 200);
+    assert_ne!(header_value(&alice_after.headers, "etag"), Some(alice_etag.as_str()));
     let alice_after_json: Value = serde_json::from_slice(&alice_after.bytes).unwrap();
     let after_ids: Vec<&str> = alice_after_json["items"]
         .as_array()

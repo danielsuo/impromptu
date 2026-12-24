@@ -387,6 +387,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setSearchQuery('/theme');
     assert.ok(await ev<number>(`document.querySelectorAll('${PS} [role="option"]:not([data-page-item])').length`) >= 1, 'cross-page ? command preserved');
     await setSearchQuery('zzzz-no-such-page-item-999');
+    await waitFor(`document.querySelector('${PS} [data-part="empty"]')?.textContent !== 'Searching…'`, 'unmatched page search settled');
     assert.deepEqual(await ev<{ count: number; empty: string; emptyVis: boolean }>(`
       const box = document.querySelector('${PS}');
       const em = box.querySelector('[data-part="empty"]');
@@ -667,7 +668,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // 4. Chat @ 1440x900: indexes <imp-feed> first & leaves dock omnibox '/' untouched.
     await setVp(1440, 900, 1, false);
     await ev(`window.__impWorkbench.navigateView('chat')`);
-    await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat' && (document.querySelector('#pane-feed imp-feed')?.items?.length ?? 0) > 0`, 'chat ready');
+    await waitFor(`document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat' && (document.querySelector('#pane-chat imp-feed')?.items?.length ?? 0) > 0`, 'chat ready');
     await assertNoSearchButtons('chat-1440');
     await openPageSearch('chat');
     await waitFor(`Boolean(document.querySelector('${PS} [role="option"][data-page-item]'))`, 'chat search open');
@@ -691,7 +692,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     assert.ok(tabFocus.inActions && tabFocus.stillOpen && tabFocus.outlinePx >= 2, `Tab focus-visible inside actions: ${JSON.stringify(tabFocus)}`);
     await ev(`document.querySelector('${PS}').inputElement.focus();`);
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && Boolean(document.querySelector('#pane-feed [data-imp-search-highlight]'))`, 'chat message highlighted');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && Boolean(document.querySelector('#pane-chat [data-imp-search-highlight]'))`, 'chat message highlighted');
 
     // Dock omnibox retains quiet default & global '/' commands.
     const dockOk = await ev<boolean>(`
@@ -746,7 +747,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // 5a. Chat @ 443x862: seed unread message -> open search -> tap Unread -> dismiss -> tab/channel/thread round-trip.
     await setVp(443, 862, 2, true);
-    const rootMsgId = await ev<string>(`document.querySelector('#pane-feed article[data-message-id]')?.dataset.messageId ?? ''`);
+    const rootMsgId = await ev<string>(`document.querySelector('#pane-chat article[data-message-id]')?.dataset.messageId ?? ''`);
     assert.ok(rootMsgId, 'seeded root chat message id');
     await postJson('/api/commit', {
       ops: [{
@@ -774,7 +775,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev('await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));');
     await assertNoDockedFilterBox('chat-tab-return-443');
     assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
-    assert.equal(await ev<number>(`document.querySelector('#pane-feed imp-feed')?.items?.length ?? 0`), 1, 'unread filter stays applied after tab return');
+    assert.equal(await ev<number>(`document.querySelector('#pane-chat imp-feed')?.items?.length ?? 0`), 1, 'unread filter stays applied after tab return');
     await shot('chat_unread_return_443x862.png');
 
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel' })`);
@@ -821,7 +822,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickChip(`${PS} [data-shortcut-id="status:in_progress"]`);
     await waitFor(`!document.querySelector('${PS}') && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'tasks in_progress applied');
     await assertNoDockedFilterBox('tasks-after-shortcut');
-    await clickSel(navBtn('swarm.agents_pet'));
+    await clickSel(navBtn('agents'));
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 'switched to agents');
     await clickSel(navBtn('tasks'));
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="new-task"]')) && new URLSearchParams(location.search).get('status') === 'in_progress'`, 'returned to tasks with persisted status');
@@ -847,7 +848,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`window.__impWorkbench.navigateView('settings', { modified: '1' })`);
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]')) && new URLSearchParams(location.search).get('modified') === '1' && Boolean(document.querySelector('${activePill('settings')}'))`, 'settings modified=1 pill visible');
     await assertNoDockedFilterBox('settings-modified');
-    await clickSel(navBtn('swarm.agents_pet'));
+    await clickSel(navBtn('agents'));
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]')) && new URLSearchParams(location.search).get('q') === 'alpha-sentinel'`, 'returned to agents with persisted q');
     await assertNoDockedFilterBox('agents-tab-return');
     assert.deepEqual(await pillState('agents'), { visible: true, expanded: 'false', controls: null });
@@ -873,7 +874,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // 5d. Cold deep-link /?filter=unread (plus reload) and combined ?filter=unread&q= query-chip removal.
     await cdp.send('Page.navigate', { url: `${baseUrl}/?filter=unread` });
-    await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-feed imp-filter-box')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'cold deep-link /?filter=unread ready');
+    await waitFor(`Boolean(window.__impWorkbench && document.querySelector('#pane-chat imp-filter-box')) && new URLSearchParams(location.search).get('filter') === 'unread'`, 'cold deep-link /?filter=unread ready');
     await waitFor(`Boolean(document.querySelector('${activeEdit('chat')}'))`, 'deep-link active-filter pill visible');
     await assertNoDockedFilterBox('chat-deeplink-unread');
     assert.deepEqual(await pillState('chat'), { visible: true, expanded: 'false', controls: null });
@@ -883,7 +884,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await waitFor(`!new URLSearchParams(location.search).get('thread') && new URLSearchParams(location.search).get('filter') === 'unread' && Boolean(document.querySelector('${activeEdit('chat')}'))`, 'returned from mobile thread');
     await assertNoDockedFilterBox('chat-thread-return');
     await ev(`window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', filter: 'unread', q: 'Zephyr' })`);
-    await waitFor(`document.querySelector('#pane-feed imp-filter-box')?.value === 'Zephyr'`, 'combined filter+q synced');
+    await waitFor(`document.querySelector('#pane-chat imp-filter-box')?.value === 'Zephyr'`, 'combined filter+q synced');
     await assertNoDockedFilterBox('chat-combined-filter-q');
     await clickSel(activeEdit('chat'));
     await waitFor(`document.querySelector('${PS} [data-part="page-filter-query"] .imp-wb-page-search-query-label')?.textContent === 'Zephyr'`, 'chat query chip visible');
@@ -893,8 +894,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await pressKey('Escape', 'Escape', 27);
     await waitFor(`!document.querySelector('${PS}')`, 'chat overlay closed');
     // Filtered empty-state Clear button stays functional after reading the lone unread thread.
-    await waitFor(`Boolean(document.querySelector('#pane-feed imp-state-card:not([hidden]) imp-button:not([hidden])'))`, 'chat filtered empty-state Clear visible');
-    await clickSel('#pane-feed imp-state-card:not([hidden]) imp-button:not([hidden])');
+    await waitFor(`Boolean(document.querySelector('#pane-chat imp-state-card:not([hidden]) imp-button:not([hidden])'))`, 'chat filtered empty-state Clear visible');
+    await clickSel('#pane-chat imp-state-card:not([hidden]) imp-button:not([hidden])');
     await waitFor(`!new URLSearchParams(location.search).get('filter') && !document.querySelector('${activePill('chat')}')`, 'empty-state Clear resets filter & pill');
     await assertNoDockedFilterBox('chat-after-empty-clear');
 
@@ -952,12 +953,12 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setVp(1440, 900, 1, false);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root' })`);
     await waitFor(
-      `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
+      `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]') && !document.querySelector('#pane-chat-detail imp-feed')?.hidden && (document.querySelector('#pane-chat-detail imp-feed')?.items?.length ?? 0) >= 30)`,
       'desktop thread A ready',
     );
     await assertNoSearchButtons('thread-1440');
-    await ev(`document.querySelector('#pane-thread imp-feed').jumpToLatest();`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-a-tail"]'))`, 'desktop thread A scrolled to tail');
+    await ev(`document.querySelector('#pane-chat-detail imp-feed').jumpToLatest();`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail article[data-message-id="msg-th-a-tail"]'))`, 'desktop thread A scrolled to tail');
 
     // Switch to Chat scope chip inside split view -> indexes main feed strictly without thread replies.
     await openPageSearch('thread');
@@ -1032,8 +1033,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Verify target reply is off-screen, then jump via ArrowDown/ArrowUp/ArrowDown + Enter.
     const r01Offscreen = await ev<boolean>(`
-      const el = document.querySelector('#pane-thread article[data-message-id="msg-th-a-r01"]');
-      const hdr = document.querySelector('#pane-thread .swarm-thread-header').getBoundingClientRect();
+      const el = document.querySelector('#pane-chat-detail article[data-message-id="msg-th-a-r01"]');
+      const hdr = document.querySelector('#pane-chat-detail .swarm-thread-header').getBoundingClientRect();
       return !el || el.getBoundingClientRect().bottom < hdr.bottom;
     `);
     assert.equal(r01Offscreen, true, 'msg-th-a-r01 starts off-screen above thread viewport');
@@ -1049,10 +1050,10 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await pressKey('Enter', 'Enter', 13);
     await waitFor(`(() => {
       if (document.querySelector('${PS}')) return false;
-      const el = document.querySelector('#pane-thread article[data-message-id="msg-th-a-r01"][data-imp-search-highlight]');
+      const el = document.querySelector('#pane-chat-detail article[data-message-id="msg-th-a-r01"][data-imp-search-highlight]');
       if (!el) return false;
       const r = el.getBoundingClientRect();
-      const hdr = document.querySelector('#pane-thread .swarm-thread-header').getBoundingClientRect();
+      const hdr = document.querySelector('#pane-chat-detail .swarm-thread-header').getBoundingClientRect();
       const bot = document.querySelector('#pane-bottombar').getBoundingClientRect();
       return r.top >= hdr.bottom - 1 && r.bottom <= bot.top + 1 && el.contains(document.activeElement);
     })()`, 'off-screen reply scrolled with clearance, focused, and highlighted');
@@ -1064,8 +1065,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickSel(`${PS} [role="option"][data-page-item]`);
     await waitFor(`(() => {
       if (document.querySelector('${PS}')) return false;
-      const cl = document.querySelector('#pane-thread .swarm-audit-cluster[aria-expanded="true"]');
-      const row = document.querySelector('#pane-thread [data-message-id="msg-th-a-aud1"][data-imp-search-highlight]');
+      const cl = document.querySelector('#pane-chat-detail .swarm-audit-cluster[aria-expanded="true"]');
+      const row = document.querySelector('#pane-chat-detail [data-message-id="msg-th-a-aud1"][data-imp-search-highlight]');
       return Boolean(cl && row && row.contains(document.activeElement));
     })()`, 'collapsed audit cluster expanded, focused, and highlighted');
 
@@ -1112,7 +1113,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     await openPageSearch('thread');
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-b-root' })`);
-    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-b-r1"]'))`, 'switching thread dismisses page search');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-chat-detail article[data-message-id="msg-th-b-r1"]'))`, 'switching thread dismisses page search');
     assert.equal(await ev<string>(`document.querySelector('${OMNI}').value`), '', 'thread B draft stays empty');
     await openPageSearch('thread');
     await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [data-item-id="thread:msg-th-b-r1"]'))`, 'thread B search indexes thread B');
@@ -1125,15 +1126,15 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await setVp(443, 862, 2, true);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root', filter: 'unread' })`);
     await waitFor(
-      `Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items?.length ?? 0) >= 30)`,
+      `Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]') && !document.querySelector('#pane-chat-detail imp-feed')?.hidden && (document.querySelector('#pane-chat-detail imp-feed')?.items?.length ?? 0) >= 30)`,
       'mobile thread A ready',
     );
     assert.equal(await ev<string>(`document.querySelector('${OMNI}').value`), 'thread-a-draft', 'thread A draft preserved across search & thread switch');
     await assertNoSearchButtons('thread-443');
-    await ev(`document.querySelector('#pane-thread imp-feed').jumpToLatest();`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread article[data-message-id="msg-th-a-live"]'))`, 'mobile thread A scrolled to live reply');
+    await ev(`document.querySelector('#pane-chat-detail imp-feed').jumpToLatest();`);
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail article[data-message-id="msg-th-a-live"]'))`, 'mobile thread A scrolled to live reply');
     const mobChrome = await ev<{ hdrHidden: boolean; actionIds: string[]; tbOv: number }>(`
-      const hdr = document.querySelector('#pane-thread .swarm-thread-header');
+      const hdr = document.querySelector('#pane-chat-detail .swarm-thread-header');
       const tb = document.querySelector('#pane-topbar');
       return {
         hdrHidden: Boolean(hdr?.hidden || hdr?.getBoundingClientRect().height === 0),
@@ -1167,7 +1168,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickSel(`${PS} [role="option"][data-page-item]`);
     await waitFor(`(() => {
       if (document.querySelector('${PS}')) return false;
-      const el = document.querySelector('#pane-thread article[data-message-id="msg-th-a-root"][data-imp-search-highlight]');
+      const el = document.querySelector('#pane-chat-detail article[data-message-id="msg-th-a-root"][data-imp-search-highlight]');
       if (!el) return false;
       const r = el.getBoundingClientRect();
       const tb = document.querySelector('#pane-topbar').getBoundingClientRect();
@@ -1184,7 +1185,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     // 3. Tablet drawer @ 768x1024: zero pane-header search button; omnibox ? opens thread search cleanly with scope chips.
     await setVp(768, 1024, 2, true);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: 'msg-th-a-root', filter: '' })`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread-header:not([hidden])'))`, '768 drawer thread header ready');
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread-header:not([hidden])'))`, '768 drawer thread header ready');
     await assertNoSearchButtons('thread-768');
     await openPageSearch('thread');
     await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, '768 drawer thread search open');
@@ -1263,16 +1264,16 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     await setVp(1440, 900, 1, false);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: '', filter: '', q: '' })`);
-    await waitFor(`(document.querySelector('#pane-feed imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-lit' && (r.message?.replyCount ?? 0) >= 2)`, 'baseline chat msg + replies hydrated');
+    await waitFor(`(document.querySelector('#pane-chat imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-lit' && (r.message?.replyCount ?? 0) >= 2)`, 'baseline chat msg + replies hydrated');
     // Mark baseline channel + thread replies read via the feed's own mark-read action.
     await ev(`
-      const btn = document.querySelector('#pane-feed [data-action="mark-read"]');
+      const btn = document.querySelector('#pane-chat [data-action="mark-read"]');
       if (!btn) throw new Error('missing mark-read button');
       btn.click();
     `);
     await waitFor(`await (async () => {
       const h = await import('@imp/components/omnibox_helpers.js');
-      const it = h.findPageSearch(document.querySelector('#pane-feed'))?.getItems().find((x) => x.id === 'feed:0:msg-tag-lit');
+      const it = h.findPageSearch(document.querySelector('#pane-chat'))?.getItems().find((x) => x.id === 'feed:0:msg-tag-lit');
       return Boolean(it && !(it.tags ?? []).includes('unread'));
     })()`, 'baseline msg-tag-lit marked read');
     await ev(`for (const t of document.querySelectorAll('imp-toast')) t.dismiss?.();`);
@@ -1316,7 +1317,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`window.__impWorkbench.navigateView('chat')`);
     await waitFor(`await (async () => {
       const h = await import('@imp/components/omnibox_helpers.js');
-      const it = h.findPageSearch(document.querySelector('#pane-feed'))?.getItems().find((x) => x.id === 'feed:0:msg-tag-emerald');
+      const it = h.findPageSearch(document.querySelector('#pane-chat'))?.getItems().find((x) => x.id === 'feed:0:msg-tag-emerald');
       return Boolean(it && (it.tags ?? []).includes('unread') && (it.tags ?? []).includes('waiting:me'));
     })()`, 'unread + waiting chat msg hydrated');
 
@@ -1416,22 +1417,22 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // Narrow-to-jump via Enter focuses & highlights matched message.
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-feed [data-key="msg-tag-emerald"] [data-imp-search-highlight], #pane-feed [data-key="msg-tag-emerald"][data-imp-search-highlight]'))`, 'narrow-to-jump highlighted unread msg');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-chat [data-key="msg-tag-emerald"] [data-imp-search-highlight], #pane-chat [data-key="msg-tag-emerald"][data-imp-search-highlight]'))`, 'narrow-to-jump highlighted unread msg');
 
     // Apply `#unread #ui` to Chat via Ctrl+Enter; verify URL, active-filter pill, hidden <imp-filter-box>, live SSE preserveDom, and Clear dismiss.
     await openPageSearch('chat');
     await setSearchQuery('#unread #ui ');
     await pressModEnter();
     await waitFor(`!document.querySelector('${PS}') && document.querySelector('${OMNI}')?.value === '' && new URLSearchParams(location.search).get('q') === '#unread #ui'`, 'chat filter applied to URL');
-    await waitFor(`(document.querySelector('#pane-feed imp-feed')?.items ?? []).length === 1 && document.querySelector('#pane-feed imp-feed').items[0].key === 'msg-tag-emerald'`, 'chat feed filtered to #unread #ui');
+    await waitFor(`(document.querySelector('#pane-chat imp-feed')?.items ?? []).length === 1 && document.querySelector('#pane-chat imp-feed').items[0].key === 'msg-tag-emerald'`, 'chat feed filtered to #unread #ui');
     assert.deepEqual(await ev<{ barHidden: boolean; fbOpen: boolean; ind: boolean }>(`return {
       barHidden: Boolean(document.querySelector('.swarm-feed-bar')?.hidden),
-      fbOpen: Boolean(document.querySelector('#pane-feed imp-filter-box')?.open),
+      fbOpen: Boolean(document.querySelector('#pane-chat imp-filter-box')?.open),
       ind: Boolean(document.querySelector('${activePill('chat')}')),
     };`), { barHidden: true, fbOpen: false, ind: true });
 
     // Live SSE update while filtered appends matching message and preserves existing row DOM.
-    await ev(`window.__psKeepRow = document.querySelector('#pane-feed [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-feed [data-key="msg-tag-emerald"]');`);
+    await ev(`window.__psKeepRow = document.querySelector('#pane-chat [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-chat [data-key="msg-tag-emerald"]');`);
     await postJson('/api/commit', {
       ops: [{
         PutNode: {
@@ -1441,8 +1442,8 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
         },
       }],
     });
-    await waitFor(`(document.querySelector('#pane-feed imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-live')`, 'live SSE matching msg enters filtered feed');
-    assert.equal(await ev<boolean>(`Boolean(window.__psKeepRow && window.__psKeepRow === (document.querySelector('#pane-feed [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-feed [data-key="msg-tag-emerald"]')))`), true, 'existing filtered feed row preserved');
+    await waitFor(`(document.querySelector('#pane-chat imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-live')`, 'live SSE matching msg enters filtered feed');
+    assert.equal(await ev<boolean>(`Boolean(window.__psKeepRow && window.__psKeepRow === (document.querySelector('#pane-chat [data-key="msg-tag-emerald"] :is(article, imp-message)') ?? document.querySelector('#pane-chat [data-key="msg-tag-emerald"]')))`), true, 'existing filtered feed row preserved');
 
     // Reopen Chat search -> Clear dismisses and keeps legacy filter bar hidden.
     await clickSel(activeEdit('chat'));
@@ -1453,7 +1454,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
 
     // 2. Thread view (via docked omnibox ? on desktop & mobile): # autocomplete, jump, apply, active-filter pill, Clear dismiss.
     await ev(`window.__impWorkbench.openThread('msg-tag-lit')`);
-    await waitFor(`Boolean(document.querySelector('#pane-thread .swarm-thread[data-open="true"]') && !document.querySelector('#pane-thread imp-feed')?.hidden && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r1'))`, 'thread replies hydrated');
+    await waitFor(`Boolean(document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"]') && !document.querySelector('#pane-chat-detail imp-feed')?.hidden && (document.querySelector('#pane-chat-detail imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r1'))`, 'thread replies hydrated');
     await openPageSearch('thread');
     await waitFor(`Boolean(document.querySelector('${PS}[data-search-view="thread"] [role="option"][data-page-item]'))`, 'thread search open');
     await setSearchQuery('#');
@@ -1471,13 +1472,13 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await assertApplyGeometry('thread-tags-1440', false);
     await shot('thread_tags_1440x900.png');
     await pressKey('Enter', 'Enter', 13);
-    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-thread [data-message-id="msg-tag-r1"][data-imp-search-highlight]'))`, 'thread narrow-to-jump highlighted r1');
+    await waitFor(`!document.querySelector('${PS}') && Boolean(document.querySelector('#pane-chat-detail [data-message-id="msg-tag-r1"][data-imp-search-highlight]'))`, 'thread narrow-to-jump highlighted r1');
     await openPageSearch('thread');
     await setSearchQuery('#perf #mention ');
     await clickSel(`${PS} [data-part="apply-filter"]`);
-    await waitFor(`!document.querySelector('${PS}') && document.querySelector('#pane-thread .swarm-thread')?.dataset.filterActive === 'true' && Boolean(document.querySelector('${activePill('thread')}'))`, 'thread filter applied');
+    await waitFor(`!document.querySelector('${PS}') && document.querySelector('#pane-chat-detail .swarm-thread')?.dataset.filterActive === 'true' && Boolean(document.querySelector('${activePill('thread')}'))`, 'thread filter applied');
     assert.deepEqual(
-      await ev<string[]>(`(document.querySelector('#pane-thread imp-feed')?.items ?? []).map((r) => r.key)`),
+      await ev<string[]>(`(document.querySelector('#pane-chat-detail imp-feed')?.items ?? []).map((r) => r.key)`),
       ['root:msg-tag-lit', 'divider:msg-tag-lit', 'msg-tag-r1'],
     );
     // Switch to mobile 443x862 to confirm persisted thread filter shows active-filter pill, then Clear & dismiss.
@@ -1486,7 +1487,7 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await clickSel(activeEdit('thread'));
     await waitFor(`Boolean(document.querySelector('${PS} [data-action="clear-page-query"]') && document.querySelector('${PS} [data-action="clear-page-filters"]'))`, 'thread active query + Clear chip shown');
     await clickClearChip();
-    await waitFor(`!document.querySelector('${PS}') && (document.querySelector('#pane-thread imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r2')`, 'thread Clear restored r2 & dismissed');
+    await waitFor(`!document.querySelector('${PS}') && (document.querySelector('#pane-chat-detail imp-feed')?.items ?? []).some((r) => r.key === 'msg-tag-r2')`, 'thread Clear restored r2 & dismissed');
     assert.equal(await ev<boolean>(`!document.querySelector('${activePill('thread')}')`), true, 'mobile thread active-filter pill cleared');
     await ev(`window.__impWorkbench.closeThread()`);
 

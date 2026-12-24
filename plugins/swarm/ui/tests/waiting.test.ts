@@ -798,6 +798,40 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(attempt, 2);
     assert.equal(retried.version, 3);
     assert.equal((await httpApi.clearNode({ nodeId: 'missing', remove: ['human:alice'] })).notFound, true);
+    const conflictApi = waiting.createHttpWaitingApi({
+      fetchFn: (async () => new Response('{}', { status: 409 })) as typeof fetch,
+    });
+    await assert.rejects(
+      () => conflictApi.clearNode({ nodeId: 'm-1', remove: ['human:alice'] }),
+      (e: unknown) => (e as { status?: number }).status === 409,
+    );
+
+    // Persistent 409 rolls back pendingClears and schedules a fresh listActive re-sync.
+    let resyncs = 0;
+    let release409!: () => void;
+    const gate409 = new Promise<void>((r) => { release409 = r; });
+    store.configure({
+      minIntervalMs: 0,
+      api: {
+        async listActive() {
+          resyncs += 1;
+          return { asOfSeq: 5, items: [{ nodeId: 'r-orphan', version: 5, kind: 'message', threadId: 'm-1', linkedMessageIds: [], waitingOn: [wt('human', 'alice')] }] };
+        },
+        async clearNode() {
+          await gate409;
+          throw Object.assign(new Error('conflict'), { status: 409 });
+        },
+      },
+    });
+    const p409 = store.clearSources([{ nodeId: 'r-orphan', waitTarget: 'human:alice' }], { storeId: 'team-a' });
+    assert.equal(store.state.peek().pendingClears.size, 1, 'hidden at 0ms before 409');
+    release409();
+    assert.equal(await p409, false);
+    assert.equal(store.state.peek().pendingClears.size, 0, 'rolled back on 409');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(resyncs, 1, '409 schedules authoritative re-sync');
+    assert.equal(store.state.peek().byNode.get('r-orphan')?.version, 5);
+    store.reset();
   });
 
   it('surfaces pm-shepherded goal + child reply waits on origin_thread_id and clears immediately on wait.resolved SSE', () => {
@@ -855,5 +889,273 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(waiting.hasViewerWait(after.byThread.get('msg-root')), false);
     assert.equal(after.byMessage.has('msg-ask'), false);
     assert.deepEqual(after.byThread.get('msg-root')!.map((w) => w.key), ['external:ci']);
+  });
+
+  it('uses shared subscribeStoreDelta with zero polling and zero heartbeat refetches (incl. waiting: agent tags)', async () => {
+    let waitingFetches = 0;
+    let serverSnap: ActiveWaitsSnapshot = {
+      asOfSeq: 1,
+      items: [{
+        nodeId: 'task-wait-1',
+        version: 1,
+        kind: 'task',
+        linkedMessageIds: [],
+        waitingOn: [wt('human', 'owner', 1_000)],
+      }],
+    };
+    const api: WaitingApiClient = {
+      async listActive() { waitingFetches += 1; return serverSnap; },
+      async clearNode({ nodeId }) { return { nodeId, version: 2, changed: true, waitingOn: [] }; },
+    };
+
+    type SubFn = Parameters<ReturnType<typeof waiting.acquireWaitingStore>['attachStoreDelta']>[0];
+    type DeltaEv = Parameters<Parameters<SubFn>[0]>[0];
+    const listeners = new Set<(ev: DeltaEv) => void>();
+    const subscribeStoreDelta: SubFn = (fn, sig) => {
+      listeners.add(fn);
+      const off = () => { listeners.delete(fn); };
+      sig?.addEventListener('abort', off, { once: true });
+      return off;
+    };
+    const emit = (ev: Record<string, unknown>) => {
+      for (const fn of [...listeners]) fn(ev as unknown as DeltaEv);
+    };
+
+    const ac = new AbortController();
+    const doc = new FakeDoc();
+    const syncSig = signal({ phase: 'live' as const, storeId: 'default', lastSeq: 1 });
+    const emptyQuery = signal({ items: [] as NodeRecord[] });
+    const bus = busMod.acquireSwarmBus(doc as unknown as Document, ac.signal);
+    const store = waiting.acquireWaitingStore(bus);
+    store.configure({ api, fastDebounceMs: 5, seqDebounceMs: 10, minIntervalMs: 10 });
+    store.attachStoreDelta(subscribeStoreDelta, ac.signal);
+    type WatchCtx = Parameters<typeof store.watch>[0]['ctx'];
+    store.watch({
+      doc: doc as unknown as Document,
+      ctx: { signal: ac.signal, owner: undefined, state: { sync: syncSig } } as unknown as WatchCtx,
+      nodeQueries: [emptyQuery],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(waitingFetches, 1, 'exactly 1 initial /api/waiting fetch (no poll timer)');
+    assert.equal(store.state.peek().byNode.has('task-wait-1'), true);
+
+    // 20 irrelevant deltas + advancing sync.lastSeq -> 0 refetches.
+    for (let i = 0; i < 20; i++) {
+      syncSig.value = { phase: 'live', storeId: 'default', lastSeq: 10 + i };
+      emit({
+        kind: 'delta',
+        lastSeq: 10 + i,
+        ops: [
+          {
+            kind: 'put_node',
+            node: { id: `agent:w${i % 4}`, tags: ['actor', 'agent'], body: { heartbeat_ms: 1000 + i }, version: i + 1, created_at: 1, updated_at: i, deleted: false },
+          },
+          {
+            kind: 'put_node',
+            node: { id: `msg-${i}`, tags: ['message', 'channel:general'], body: { text: 'hi' }, version: 1, created_at: 1, updated_at: i, deleted: false },
+          },
+          {
+            kind: 'put_edge',
+            edge: { src: `task-other-${i}`, dst: 'task-other-root', kind: 'blocks', created_at: i },
+          },
+          { kind: 'emit_event', eventKind: 'usage.recorded', target: 'agent:w1' },
+          { kind: 'table_put', table: 'quota_snapshots', pk: `q-${i}`, row: { id: `q-${i}` } },
+        ],
+      });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 1, 'irrelevant heartbeats/messages must trigger zero /api/waiting refetches');
+
+    // `wait.resolved` triggers one coalesced confirmation fetch and clears the wait.
+    serverSnap = { asOfSeq: 50, items: [] };
+    emit({
+      kind: 'delta',
+      lastSeq: 50,
+      ops: [{
+        kind: 'emit_event',
+        eventKind: 'wait.resolved',
+        target: 'node:task-wait-1',
+        payload: { node_id: 'task-wait-1', version: 2, waiting_on: [], removed: ['human:owner'], reason: 'done' },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 2, 'single coalesced /api/waiting confirmation after wait.resolved');
+    assert.equal(store.state.peek().byNode.has('task-wait-1'), false);
+
+    // Canonical `waiting:*` and `attention:*` tags (not `waiting_on:`) trigger refreshes.
+    serverSnap = {
+      asOfSeq: 51,
+      items: [{
+        nodeId: 'msg-ask-2',
+        version: 1,
+        kind: 'message',
+        linkedMessageIds: [],
+        waitingOn: [wt('human', 'owner', 2_000)],
+      }],
+    };
+    emit({
+      kind: 'delta',
+      lastSeq: 51,
+      ops: [{
+        kind: 'put_node',
+        node: { id: 'msg-ask-2', tags: ['message', 'waiting:human:owner'], body: {}, version: 1, created_at: 2, updated_at: 2, deleted: false },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 3);
+    assert.equal(store.state.peek().byNode.has('msg-ask-2'), true);
+
+    emit({
+      kind: 'delta',
+      lastSeq: 52,
+      ops: [{
+        kind: 'set_tags',
+        id: 'msg-attn-1',
+        tags: ['message', 'attention:blocked'],
+        version: 2,
+        updated_at: 3,
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 4, 'attention:* tag triggers /api/waiting refresh');
+
+    // `agent:*` carrying `waiting:*` triggers once on first sight/change, not on repeated heartbeats.
+    emit({
+      kind: 'delta',
+      lastSeq: 53,
+      ops: [{
+        kind: 'put_node',
+        node: { id: 'agent:w-wait', tags: ['actor', 'agent', 'waiting:agent:pm-1'], body: { heartbeat_ms: 1 }, version: 1, created_at: 1, updated_at: 1, deleted: false },
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 5);
+    for (let i = 2; i <= 10; i++) {
+      emit({
+        kind: 'delta',
+        lastSeq: 53 + i,
+        ops: [{
+          kind: 'put_node',
+          node: { id: 'agent:w-wait', tags: ['actor', 'agent', 'waiting:agent:pm-1'], body: { heartbeat_ms: i }, version: i, created_at: 1, updated_at: i, deleted: false },
+        }],
+      });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 5, 'unchanged waiting:* tags on agent:* heartbeat must not refetch');
+
+    emit({ kind: 'resync', reason: 'reconnect' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(waitingFetches, 6, 'resync revalidates /api/waiting once');
+
+    ac.abort();
+    assert.equal(listeners.size, 0, 'abort cleans up subscribeStoreDelta listener');
+  });
+
+  it('task-342: seeds frame-0 peekPage SWR, coalesces concurrent /api/waiting GETs with abort safety, honors ETag/304, and wipes on 401/auth/store switch/unmount', async () => {
+    const { createImpClient } = await import('../../../../ui/core/host/client.ts');
+    const pages = new Map<string, { payload: unknown; stale?: boolean; asOfSeq?: number }>();
+    const partition = { instanceId: 'inst-w', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:inst-w:ph-alice:default' };
+    let authWipes = 0;
+    const cache = {
+      partition,
+      peekPage: <T,>(k: string, o?: { instanceId?: string; principalHash?: string; storeId?: string }) => {
+        if ((o?.instanceId && o.instanceId !== partition.instanceId)
+          || (o?.principalHash && o.principalHash !== partition.principalHash)
+          || (o?.storeId && o.storeId !== partition.storeId)) return null;
+        return (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number } | undefined) ?? null;
+      },
+      getPage: async <T,>(k: string) => (pages.get(k) as { payload: T; stale?: boolean; asOfSeq?: number } | undefined) ?? null,
+      putPage: async (inp: { key: string; payload: unknown; asOfSeq?: number }) => {
+        pages.set(inp.key, { payload: inp.payload, ...(inp.asOfSeq !== undefined ? { asOfSeq: inp.asOfSeq } : {}) });
+        return true;
+      },
+      acquireBlobUrl: async () => { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); },
+      clearMemory: () => { pages.clear(); },
+      handleAuthRequired: async () => { authWipes += 1; pages.clear(); },
+    };
+
+    // 1. Concurrent listActive across two API wrappers sharing one ImpClient fires 1 GET; aborting caller 1 keeps caller 2 alive.
+    let getCount = 0;
+    let upstreamAborted = false;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    const seenInm: Array<string | null> = [];
+    let mode: 'ok' | '304' | '401' = 'ok';
+    const wire = {
+      as_of_seq: 7,
+      items: [{ node_id: 'm-1', version: 1, kind: 'message', linked_message_ids: [], waiting_on: [wt('human', 'alice', 500)] }],
+    };
+    const client = createImpClient({
+      fetch: (async (_url, init) => {
+        getCount += 1;
+        const h = new Headers(init?.headers);
+        seenInm.push(h.get('if-none-match'));
+        init?.signal?.addEventListener('abort', () => { upstreamAborted = true; }, { once: true });
+        if (getCount === 1) await firstGate;
+        if (mode === '401') return new Response('unauthorized', { status: 401 });
+        if (mode === '304' && h.get('if-none-match') === 'W/"w-7"') {
+          return new Response(null, { status: 304, headers: { etag: 'W/"w-7"' } });
+        }
+        return new Response(JSON.stringify(wire), { status: 200, headers: { etag: 'W/"w-7"', 'content-type': 'application/json' } });
+      }) as typeof fetch,
+    });
+    const apiA = waiting.createHttpWaitingApi({ client, cache });
+    const apiB = waiting.createHttpWaitingApi({ client, cache });
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = apiA.listActive({ signal: ac1.signal });
+    const p2 = apiB.listActive({ signal: ac2.signal });
+    ac1.abort();
+    await assert.rejects(p1, (e: Error) => e.name === 'AbortError');
+    assert.equal(upstreamAborted, false, 'aborting one caller must not abort shared sibling GET');
+    releaseFirst();
+    const snap = await p2;
+    assert.equal(getCount, 1, 'concurrent /api/waiting GETs must coalesce to 1');
+    assert.equal(snap?.asOfSeq, 7);
+    assert.equal(apiA.peekActive?.('default')?.asOfSeq, 7);
+    assert.equal(apiA.peekActive?.('other-store'), null, 'cross-store peek must fail closed');
+
+    // 2. Frame-0 peekPage seeding + two simultaneous watchers fire exactly 1 background ETag/304 GET (no rerun storm).
+    mode = '304';
+    const store = waiting.createWaitingStore({ api: apiA, fastDebounceMs: 5, seqDebounceMs: 10 });
+    const doc = new FakeDoc();
+    const syncSig = signal(mkSync({ storeId: 'default', phase: 'live', lastSeq: 7 }));
+    const emptyQ = signal({ items: [] as NodeRecord[] });
+    const wAc1 = new AbortController();
+    const wAc2 = new AbortController();
+    store.watch({ doc: doc as unknown as Document, ctx: { state: { sync: syncSig }, signal: wAc1.signal } as never, nodeQueries: [emptyQ] });
+    assert.equal(store.state.peek().snapshotLoaded, true, 'frame-0 sync peekPage seeds waiting snapshot');
+    assert.equal(store.state.peek().byNode.has('m-1'), true);
+    store.watch({ doc: doc as unknown as Document, ctx: { state: { sync: syncSig }, signal: wAc2.signal } as never, nodeQueries: [emptyQ] });
+    const beforeReval = getCount;
+    await Promise.all([store.refresh('default'), store.refresh('default')]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(getCount - beforeReval, 1, 'dual watchers + concurrent refresh coalesce to 1 GET without duplicate rerun');
+    assert.equal(seenInm.at(-1), 'W/"w-7"', 'revalidation sends If-None-Match');
+    assert.equal(store.state.peek().byNode.has('m-1'), true, '304 preserves cached waiting snapshot');
+
+    // 3. authRequired and store switch wipe synchronously; unmount of last watcher clears store state.
+    syncSig.value = mkSync({ storeId: 'other-store', phase: 'live', lastSeq: 7 });
+    assert.equal(store.state.peek().snapshotLoaded, false, 'store switch clears waiting state synchronously');
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 7 });
+    assert.equal(store.state.peek().byNode.has('m-1'), true);
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 7, authRequired: true });
+    assert.equal(store.state.peek().snapshotLoaded, false, 'authRequired wipes waiting state synchronously');
+    syncSig.value = mkSync({ storeId: 'default', phase: 'live', lastSeq: 7, authRequired: false });
+    assert.equal(store.state.peek().byNode.has('m-1'), true);
+
+    // 4. HTTP 401 wipes both store state and host cache synchronously.
+    mode = '401';
+    assert.equal(await store.refresh('default'), false);
+    assert.equal(store.state.peek().snapshotLoaded, false);
+    assert.equal(pages.size, 0);
+    assert.equal(authWipes, 1);
+
+    // 5. Last watcher unmount wipes in-memory state.
+    store.applySnapshot({ asOfSeq: 9, items: [{ nodeId: 'm-9', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alice')] }] });
+    wAc1.abort();
+    assert.equal(store.state.peek().snapshotLoaded, true);
+    wAc2.abort();
+    assert.equal(store.state.peek().snapshotLoaded, false);
   });
 });

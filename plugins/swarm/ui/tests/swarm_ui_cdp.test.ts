@@ -92,11 +92,19 @@ const SWARM_HASH = (() => {
 const FRAME_RS = readFileSync(join(UI_DIR, 'src', 'frame.rs'), 'utf8');
 const BOOT_MATCH = /fn render_bootstrap_js[\s\S]*?r#"([\s\S]*?)"#/.exec(FRAME_RS);
 const PP_MATCH = /const PERMISSIONS_POLICY: &str = "([^"]+)";/.exec(FRAME_RS);
-const OMIT_MATCH = /const OMITTED_CORE_IMPORTS: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
-assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && OMIT_MATCH?.[1], 'failed to extract ui/src/frame.rs constants');
+const HOST_PFX_MATCH = /const HOST_CORE_PREFIX: &str = "([^"]+)";/.exec(FRAME_RS);
+const SW_ENTRY_MATCH = /const SW_CORE_ENTRY: &str = "([^"]+)";/.exec(FRAME_RS);
+const EXCL_SFX_MATCH = /const FRAME_EXCLUDED_CORE_SUFFIXES: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
+assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && HOST_PFX_MATCH?.[1] && SW_ENTRY_MATCH?.[1] && EXCL_SFX_MATCH?.[1], 'failed to extract ui/src/frame.rs constants');
 const BOOT_TEMPLATE = BOOT_MATCH[1];
 const PERMISSIONS_POLICY = PP_MATCH[1];
-const OMITTED_CORE = new Set(Array.from(OMIT_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!));
+const HOST_CORE_PREFIX = HOST_PFX_MATCH[1];
+const SW_CORE_ENTRY = SW_ENTRY_MATCH[1];
+const FRAME_EXCLUDED_SUFFIXES = Array.from(EXCL_SFX_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!);
+const isFrameExcludedCore = (key: string): boolean => {
+  const stem = key.replace(/\.m?js$/, '');
+  return key.startsWith(HOST_CORE_PREFIX) || key === SW_CORE_ENTRY || FRAME_EXCLUDED_SUFFIXES.some((s) => stem.endsWith(s));
+};
 
 function renderBootstrapJs(origin: string, initNonce: string, proto: 'imp' | 'mcp-apps'): string {
   return BOOT_TEMPLATE.replaceAll('{{', '{').replaceAll('}}', '}')
@@ -126,7 +134,7 @@ function buildImportMap(origin: string, includeHostCore: boolean): string {
   }
   for (const key of Object.keys(MANIFEST.assets)) {
     if (key.startsWith('ui/core/') && key.endsWith('.js')) {
-      if (!includeHostCore && OMITTED_CORE.has(key)) continue;
+      if (!includeHostCore && isFrameExcludedCore(key)) continue;
       const rel = key.slice('ui/core/'.length);
       const url = `${base}/core/${rel}`;
       imports[`@imp/core/${rel}`] = url;
@@ -508,7 +516,8 @@ ${swCss}
               return true;
             });
             const completeness = loading ? 'loading' : (offline ? 'stale-offline' : 'complete');
-            return { items, completeness, totalKnown: items.length, totalExact: items.length, hasMore: false, asOfSeq: nextServerSeq - 1 };
+            const hasMore = Boolean(seed.hasMore && anyTags.includes('message'));
+            return { items, completeness, totalKnown: items.length, totalExact: items.length, hasMore, nextCursor: null, asOfSeq: nextServerSeq - 1 };
           });
         },
         mutate: (tx) => enqueueImpl(tx.ops, tx.clientOpId, tx.door),
@@ -597,6 +606,7 @@ ${swCss}
       swarm.registerSwarmWidgets(registry, {
         getEdges: () => state.edgesSig.value,
         ...(seed.onRestoreDraft ? { onRestoreDraft: seed.onRestoreDraft } : {}),
+        ...(seed.client ? { client: seed.client } : {}),
         ...(seed.agentsApi ? { agentsApi: seed.agentsApi } : {}),
         ...(seed.loadCatalog !== undefined ? { loadCatalog: seed.loadCatalog } : {}),
         ...(seed.now ? { now: seed.now } : {}),
@@ -709,6 +719,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
   let profileDir = '';
   let origin = '';
   let probeHits = 0;
+  let framePostHits = 0;
   let lastServedFrameCsp = '';
   const caps = new Map<string, PendingCap>();
   const pageExceptions: string[] = [];
@@ -741,6 +752,12 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         }
         if (path === '/favicon.ico') { res.writeHead(204); res.end(); return; }
         if (path === '/probe') { probeHits++; res.writeHead(200, { 'content-type': 'text/plain' }); res.end('probe'); return; }
+        if (path.startsWith('/api/blobs/s5e-') && req.method === 'GET') {
+          const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc4220AAAAASUVORK5CYII=', 'base64');
+          res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+          res.end(png1x1);
+          return;
+        }
         if (path === '/theme/themes/warm-paper.css' || path === '/theme/themes/terminal.css' || path === '/theme/themes/terminal-one-dark.css') {
           res.writeHead(200, { 'content-type': MIME['.css'], 'access-control-allow-origin': '*' });
           res.end(readFileSync(join(UI_DIR, path.slice(1))));
@@ -960,6 +977,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         if (path === '/api/frame' && req.method === 'POST') {
           const site = String(req.headers['sec-fetch-site'] ?? '');
           if (site && site !== 'same-origin') { res.writeHead(403); res.end('forbidden'); return; }
+          framePostHits++;
           const body = JSON.parse(await readBody(req)) as {
             title?: string; protocol?: 'imp' | 'mcp-apps'; srcHtml?: string; srcModule?: string;
           };
@@ -9023,5 +9041,1834 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       })()`).catch(() => undefined);
       await setViewport(session, 1280, 800, false);
     }
+  });
+
+  it('task-6744: caps live chat <imp-frame>s at <=8 across 24+ split feed+thread embeds, preserves height/focus/hover/aux dialog & reloads 0 iframes across optimistic send -> ACK -> SSE reply -> read echo', async () => {
+    const session = cdp!;
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    await setViewport(session, 1440, 900, false);
+
+    try {
+      // Phase 1: 22 feed rows with <html-inline>/<html-widget> (incl. multi-embed row) + 4 split-thread embed replies.
+      const posts0 = framePostHits;
+      const p1 = await session.eval<{
+        liveFrames: number;
+        liveIframes: number;
+        placeholders: number;
+        peakChatFrames: number;
+        peakChatIframes: number;
+        docOverflow: number;
+        multiLive: number;
+        multiDeferred: number;
+        neighborLive: number;
+        keptTitles: string[];
+      }>(`(async () => {
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        const petSlot = document.getElementById('pet-slot');
+        stage.replaceChildren();
+        petSlot.replaceChildren();
+        window.__w4Errors.length = 0;
+        const root = document.documentElement;
+        root.dataset.theme = 'default';
+        root.dataset.scheme = 'light';
+        root.style.colorScheme = 'light';
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const waitFramesReady = async (scope, expected) => {
+          const dl = Date.now() + 8000;
+          while (Date.now() < dl) {
+            const fs = Array.from(scope.querySelectorAll('.swarm-embed-slot > imp-frame'));
+            if (fs.length === expected && fs.every((f) => f.status === 'ready')) return fs;
+            await wait(25);
+          }
+          const fs = Array.from(scope.querySelectorAll('.swarm-embed-slot > imp-frame'));
+          throw new Error('waitFramesReady timeout: got ' + fs.length + '/' + expected + ' [' + fs.map((f) => f.title + ':' + f.status).join(',') + ']');
+        };
+
+        const t0 = Date.now() - 120_000;
+        const nodes = [
+          {
+            id: 'kn-html-6744', version: 1, updated_at: t0, owner: 'agent:worker1', deleted: false,
+            tags: ['knowledge', 'report'],
+            body: {
+              kind: 'report', format: 'html', title: 'Foreground HTML Artifact',
+              summary: 'Exempt aux:// reader preview.',
+              body: '<div style="padding:12px;background:var(--sd-card);color:var(--sd-fg)">Aux reader live</div>',
+              author: 'worker1', version: 1,
+            },
+          },
+        ];
+        const edges = [];
+        // 22 root messages with embeds (eb-00..eb-21), where eb-20 is a 6-embed multi-card post
+        // and eb-21 is a single-embed post + aux://kn-html-6744 citation right below it at the tail.
+        for (let i = 0; i < 22; i++) {
+          const id = 'eb-' + String(i).padStart(2, '0');
+          const h = 110 + (i % 4) * 30;
+          const tag = i % 3 === 0 ? 'html-widget' : 'html-inline';
+          let body;
+          if (i === 20) {
+            body = [0, 1, 2, 3, 4, 5].map((k) =>
+              '<html-inline title="Multi-20-' + k + '"><div style="box-sizing:border-box;block-size:76px;padding:8px;background:var(--sd-card);color:var(--sd-fg)">Multi card ' + k + '</div></html-inline>'
+            ).join('\\n');
+          } else if (i === 21) {
+            body = 'See aux://kn-html-6744\\n<html-widget title="Card-21"><div style="box-sizing:border-box;block-size:120px;padding:8px;background:var(--sd-card);color:var(--sd-fg)">Tail widget 21</div></html-widget>';
+          } else {
+            body = '<' + tag + ' title="Card-' + i + '"><div style="box-sizing:border-box;block-size:' + h + 'px;padding:8px;background:var(--sd-card);color:var(--sd-fg)">Embed #' + i + '</div></' + tag + '>';
+          }
+          nodes.push({
+            id, version: 1, updated_at: t0 + (i + 1) * 1000, owner: 'agent:worker' + ((i % 3) + 1),
+            deleted: false, tags: ['post', 'message', 'channel:general'],
+            body: { seq: i + 1, author: 'agent:worker' + ((i % 3) + 1), channel: 'general', body, created_at: t0 + (i + 1) * 1000 },
+          });
+        }
+        edges.push({ src: 'eb-21', kind: 'cites', dst: 'node:kn-html-6744', created_at: t0 + 22_000, created_by: 'agent:worker1', meta: null });
+        // 4 thread replies on eb-21 with <html-inline>/<html-widget>.
+        for (let r = 0; r < 4; r++) {
+          const rid = 'eb-rep-' + r;
+          const tag = r === 1 ? 'html-widget' : 'html-inline';
+          nodes.push({
+            id: rid, version: 1, updated_at: t0 + 40_000 + r * 1000, owner: 'agent:reviewer',
+            deleted: false, tags: ['post', 'message', 'channel:general'],
+            body: {
+              seq: 30 + r, author: 'agent:reviewer', channel: 'general', reply_to: 'eb-21',
+              created_at: t0 + 40_000 + r * 1000,
+              body: '<' + tag + ' title="Reply-' + r + '"><div style="box-sizing:border-box;block-size:96px;padding:8px;background:var(--sd-soft);color:var(--sd-fg)">Reply embed ' + r + '</div></' + tag + '>',
+            },
+          });
+          edges.push({ src: rid, kind: 'replies_to', dst: 'node:eb-21', created_at: t0 + 40_000 + r * 1000, created_by: 'agent:reviewer', meta: null });
+        }
+
+        const feedHost = document.createElement('div');
+        feedHost.style.cssText = 'flex:1 1 0;min-inline-size:0;block-size:100%;display:flex;';
+        const threadHost = document.createElement('div');
+        threadHost.style.cssText = 'flex:0 0 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(feedHost, threadHost);
+
+        let peakChatFrames = 0;
+        let peakChatIframes = 0;
+        const samplePeak = () => {
+          const cf = stage.querySelectorAll('.swarm-embed-slot > imp-frame').length;
+          const ci = stage.querySelectorAll('.swarm-embed-slot > imp-frame iframe').length;
+          if (cf > peakChatFrames) peakChatFrames = cf;
+          if (ci > peakChatIframes) peakChatIframes = ci;
+        };
+        const peakMo = new MutationObserver(samplePeak);
+        peakMo.observe(stage, { childList: true, subtree: true });
+
+        const baseStats = window.__w4Stats();
+        const h = createHarness({ nodes, edges });
+        const mFeed = await h.mountWidget('swarm.feed', feedHost, { view: 'chat', channel: 'general', q: '', focus: '', thread: '' });
+        const mThread = await h.mountWidget('swarm.thread', threadHost, { view: 'chat', channel: 'general', thread: '' });
+        await waitFramesReady(stage, 8);
+        await wait(260);
+        samplePeak();
+
+        const multiRow = feedHost.querySelector('[data-message-id="eb-20"]');
+        const tailRow = feedHost.querySelector('[data-message-id="eb-21"]');
+        const liveList = Array.from(stage.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        const srcBySlot = new Map(liveList.map((f) => [f.parentElement, f.querySelector('iframe')?.getAttribute('src') || '']));
+        const heightByMsg = new Map();
+        for (const f of liveList) {
+          const mid = f.closest('[data-message-id]')?.dataset.messageId;
+          const slotIdx = Array.from(f.closest('.swarm-msg-body')?.querySelectorAll('.swarm-embed-slot') || []).indexOf(f.parentElement);
+          heightByMsg.set(mid + ':' + slotIdx, Math.round(f.getBoundingClientRect().height));
+        }
+
+        window.__t6744 = {
+          stage, feedHost, threadHost, h, mFeed, mThread, peakMo, samplePeak, wait, waitFramesReady,
+          getPeak: () => ({ peakChatFrames, peakChatIframes }),
+          srcBySlot, heightByMsg, baseStats,
+        };
+        return {
+          liveFrames: liveList.length,
+          liveIframes: stage.querySelectorAll('.swarm-embed-slot > imp-frame iframe').length,
+          placeholders: stage.querySelectorAll('[data-part="embed-placeholder"]').length,
+          peakChatFrames,
+          peakChatIframes,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          multiLive: multiRow ? multiRow.querySelectorAll('.swarm-embed-slot > imp-frame').length : 0,
+          multiDeferred: multiRow ? multiRow.querySelectorAll('[data-part="embed-placeholder"]').length : 0,
+          neighborLive: tailRow ? tailRow.querySelectorAll('.swarm-embed-slot > imp-frame').length : 0,
+          keptTitles: liveList.map((f) => f.title),
+        };
+      })()`);
+
+      const initialPosts = framePostHits - posts0;
+      assert.equal(p1.liveFrames, 8, 'initial feed capped at 8 live <imp-frame>s');
+      assert.equal(p1.liveIframes, 8, 'initial feed capped at 8 live <iframe>s');
+      assert.ok(p1.peakChatFrames <= 8 && p1.peakChatIframes <= 8, `peak exceeded 8: ${JSON.stringify(p1)}`);
+      assert.equal(initialPosts, 8, `expected <=8 POST /api/frame calls (0 for deferred placeholders), got ${initialPosts}`);
+      assert.ok(p1.placeholders >= 3, `expected deferred placeholders in DOM, got ${p1.placeholders}`);
+      assert.equal(p1.neighborLive, 1, '6-embed post must not starve adjacent visible single-embed post');
+      assert.ok(p1.multiLive >= 1, 'multi-embed post mounts in-budget frames');
+      assert.ok(p1.docOverflow <= 0, `expected 0px horizontal overflow, got ${p1.docOverflow}`);
+
+      // Phase 2: Open split thread (`eb-21`, 1 root embed + 4 reply embeds = 5 in thread) + verify <=8 total,
+      // 0 reloads on surviving feed frames, height-preserving placeholder on evicted feed frame, focus/hover
+      // protection across click + keyboard activation, exempt foreground aux:// dialog, scroll eviction/restore, & close.
+      const postsBeforeThread = framePostHits;
+      const p2 = await session.eval<{
+        splitTotal: number;
+        splitThread: number;
+        splitFeed: number;
+        survivingFeedUnreloaded: number;
+        evictedHeightDelta: number;
+        afterClickTotal: number;
+        clickedReady: boolean;
+        focusedPreserved: boolean;
+        hoveredPreserved: boolean;
+        afterKeyTotal: number;
+        keyActivatedReady: boolean;
+        dialogFrameReady: boolean;
+        chatDuringDialog: number;
+        chatUnreloadedDuringDialog: number;
+        chatAfterDialog: number;
+        afterCloseThread: number;
+        afterCloseFeed: number;
+        scrolledTopTotal: number;
+        scrolledTopTitles: string[];
+        scrolledBackTotal: number;
+        scrolledBackHasTail: boolean;
+        darkOverflow: number;
+        peakChatFrames: number;
+        peakChatIframes: number;
+      }>(`(async () => {
+        const S = window.__t6744;
+        const { stage, feedHost, threadHost, h, wait, waitFramesReady } = S;
+
+        // Open split thread on eb-21 (root has 1 embed + 4 reply embeds = 5 thread embeds).
+        S.mThread.paramsSig.set({ view: 'chat', channel: 'general', thread: 'eb-21' });
+        S.mFeed.paramsSig.set({ view: 'chat', channel: 'general', q: '', focus: '', thread: 'eb-21' });
+        {
+          const dlT = Date.now() + 6000;
+          while (Date.now() < dlT && threadHost.querySelectorAll('.swarm-embed-slot > imp-frame').length < 4) await wait(20);
+        }
+        await waitFramesReady(stage, 8);
+        await wait(220);
+        S.samplePeak();
+
+        const splitThreadFrames = Array.from(threadHost.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        const splitFeedFrames = Array.from(feedHost.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        let survivingFeedUnreloaded = 0;
+        for (const f of splitFeedFrames) {
+          const prevSrc = S.srcBySlot.get(f.parentElement);
+          const curSrc = f.querySelector('iframe')?.getAttribute('src') || '';
+          if (prevSrc && prevSrc === curSrc) survivingFeedUnreloaded++;
+        }
+
+        // Check evicted feed slot preserved its measured height within <= 2px.
+        let evictedHeightDelta = 999;
+        for (const ph of feedHost.querySelectorAll('[data-part="embed-placeholder"]')) {
+          const slot = ph.parentElement;
+          const mid = slot.closest('[data-message-id]')?.dataset.messageId;
+          const idx = Array.from(slot.closest('.swarm-msg-body')?.querySelectorAll('.swarm-embed-slot') || []).indexOf(slot);
+          const prevH = S.heightByMsg.get(mid + ':' + idx);
+          if (typeof prevH === 'number') {
+            evictedHeightDelta = Math.abs(Math.round(ph.getBoundingClientRect().height) - prevH);
+            break;
+          }
+        }
+
+        // Focus one live iframe & hover a second live slot; click a deferred feed placeholder -> neither evicts.
+        const allLive = Array.from(stage.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        const focusFrame = allLive[allLive.length - 1];
+        const focusSrc = focusFrame.querySelector('iframe').getAttribute('src');
+        focusFrame.querySelector('iframe').focus({ preventScroll: true });
+        const hoverFrame = allLive[allLive.length - 2];
+        const hoverSrc = hoverFrame.querySelector('iframe').getAttribute('src');
+        hoverFrame.parentElement.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true }));
+
+        const clickPh = Array.from(feedHost.querySelectorAll('[data-part="embed-placeholder"]'))[0];
+        const clickSlot = clickPh.parentElement;
+        clickPh.click();
+        await waitFramesReady(stage, 8);
+        const clickedFrame = clickSlot.querySelector('imp-frame');
+        const clickedReady = Boolean(clickedFrame && clickedFrame.status === 'ready');
+        const afterClickTotal = stage.querySelectorAll('.swarm-embed-slot > imp-frame').length;
+        const focusedPreserved = focusFrame.isConnected && focusFrame.querySelector('iframe')?.getAttribute('src') === focusSrc;
+        const hoveredPreserved = hoverFrame.isConnected && hoverFrame.querySelector('iframe')?.getAttribute('src') === hoverSrc;
+
+        // Keyboard Enter on another deferred placeholder also mounts cleanly within <= 8.
+        const keyPh = Array.from(feedHost.querySelectorAll('[data-part="embed-placeholder"]'))[0];
+        const keySlot = keyPh.parentElement;
+        keyPh.focus({ preventScroll: true });
+        keyPh.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        keyPh.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true, cancelable: true }));
+        await waitFramesReady(stage, 8);
+        const afterKeyTotal = stage.querySelectorAll('.swarm-embed-slot > imp-frame').length;
+        const keyActivatedReady = Boolean(keySlot.querySelector('imp-frame')?.status === 'ready');
+
+        // Release hover/focus & open foreground aux://kn-html-6744 reader dialog: exempt (9th frame in dialog), 0 chat evictions/reloads.
+        hoverFrame.parentElement.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
+        document.activeElement?.blur?.();
+        await wait(60);
+        await waitFramesReady(stage, 8);
+        const preDialogSrcs = Array.from(stage.querySelectorAll('.swarm-embed-slot > imp-frame'), (f) => f.querySelector('iframe')?.getAttribute('src'));
+        const auxChip = feedHost.querySelector('[data-aux-id="kn-html-6744"]');
+        auxChip.click();
+        const dl = Date.now() + 6000;
+        let dlgFrame = null;
+        while (Date.now() < dl) {
+          dlgFrame = document.querySelector('imp-dialog[open] imp-frame');
+          if (dlgFrame && dlgFrame.status === 'ready') break;
+          await wait(25);
+        }
+        const dialogFrameReady = Boolean(dlgFrame && dlgFrame.status === 'ready');
+        const duringSrcs = Array.from(stage.querySelectorAll('.swarm-embed-slot > imp-frame'), (f) => f.querySelector('iframe')?.getAttribute('src'));
+        const chatDuringDialog = duringSrcs.length;
+        const chatUnreloadedDuringDialog = duringSrcs.filter((s, i) => s === preDialogSrcs[i]).length;
+        const dlg = document.querySelector('imp-dialog[open]');
+        dlg.close();
+        await wait(60);
+        const chatAfterDialog = stage.querySelectorAll('.swarm-embed-slot > imp-frame').length;
+
+        // Close split thread -> thread frames drop to 0, feed frames restore to 8.
+        S.mThread.paramsSig.set({ view: 'chat', channel: 'general', thread: '' });
+        S.mFeed.paramsSig.set({ view: 'chat', channel: 'general', q: '', focus: '', thread: '' });
+        {
+          const dlC = Date.now() + 6000;
+          while (Date.now() < dlC && threadHost.querySelectorAll('imp-frame').length > 0) await wait(20);
+        }
+        await waitFramesReady(stage, 8);
+        const afterCloseThread = threadHost.querySelectorAll('imp-frame').length;
+        const afterCloseFeed = feedHost.querySelectorAll('.swarm-embed-slot > imp-frame').length;
+
+        // Scroll feed to top -> evicts bottom frames and mounts top Card-0..Card-7 within <= 8.
+        const scroller = feedHost.querySelector('imp-scroll');
+        scroller.scrollTop = 0;
+        scroller.dispatchEvent(new Event('scroll'));
+        await wait(120);
+        await waitFramesReady(stage, 8);
+        const scrolledTopFrames = Array.from(feedHost.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        const scrolledTopTotal = scrolledTopFrames.length;
+        const scrolledTopTitles = scrolledTopFrames.map((f) => f.title);
+
+        // Scroll back to bottom -> restores tail frames cleanly within <= 8, and verify dark-mode 0px overflow.
+        scroller.scrollTop = scroller.scrollHeight;
+        scroller.dispatchEvent(new Event('scroll'));
+        await wait(120);
+        await waitFramesReady(stage, 8);
+        const scrolledBackFrames = Array.from(feedHost.querySelectorAll('.swarm-embed-slot > imp-frame'));
+        const scrolledBackTotal = scrolledBackFrames.length;
+        const scrolledBackHasTail = scrolledBackFrames.some((f) => f.title === 'Card-21');
+
+        document.documentElement.dataset.scheme = 'dark';
+        document.documentElement.style.colorScheme = 'dark';
+        await wait(40);
+        const darkOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        document.documentElement.dataset.scheme = 'light';
+        document.documentElement.style.colorScheme = 'light';
+
+        const pk = S.getPeak();
+        return {
+          splitTotal: splitThreadFrames.length + splitFeedFrames.length,
+          splitThread: splitThreadFrames.length,
+          splitFeed: splitFeedFrames.length,
+          survivingFeedUnreloaded,
+          evictedHeightDelta,
+          afterClickTotal,
+          clickedReady,
+          focusedPreserved,
+          hoveredPreserved,
+          afterKeyTotal,
+          keyActivatedReady,
+          dialogFrameReady,
+          chatDuringDialog,
+          chatUnreloadedDuringDialog,
+          chatAfterDialog,
+          afterCloseThread,
+          afterCloseFeed,
+          scrolledTopTotal,
+          scrolledTopTitles,
+          scrolledBackTotal,
+          scrolledBackHasTail,
+          darkOverflow,
+          peakChatFrames: pk.peakChatFrames,
+          peakChatIframes: pk.peakChatIframes,
+        };
+      })()`);
+
+      assert.equal(p2.splitTotal, 8, 'split feed + thread capped at 8');
+      assert.ok(p2.splitThread >= 4, `expected split thread replies live, got ${p2.splitThread}`);
+      assert.equal(p2.survivingFeedUnreloaded, p2.splitFeed, 'surviving feed frames must not reload on thread open');
+      assert.ok(p2.evictedHeightDelta <= 2, `evicted placeholder must preserve frame height within <=2px, got delta=${p2.evictedHeightDelta}`);
+      assert.equal(p2.afterClickTotal, 8);
+      assert.equal(p2.clickedReady, true, 'clicked deferred placeholder mounts to ready');
+      assert.equal(p2.focusedPreserved, true, 'focused <imp-frame> never evicted');
+      assert.equal(p2.hoveredPreserved, true, 'hovered <imp-frame> never evicted');
+      assert.equal(p2.afterKeyTotal, 8);
+      assert.equal(p2.keyActivatedReady, true, 'keyboard Enter activates deferred placeholder');
+      assert.equal(p2.dialogFrameReady, true, 'foreground aux:// reader <imp-frame> stays exempt and ready');
+      assert.equal(p2.chatDuringDialog, 8, 'foreground aux:// dialog does not evict chat pool');
+      assert.equal(p2.chatUnreloadedDuringDialog, 8, '0 chat iframe reloads while aux:// dialog opens');
+      assert.equal(p2.chatAfterDialog, 8);
+      assert.equal(p2.afterCloseThread, 0, 'closed thread releases all thread <imp-frame>s');
+      assert.equal(p2.afterCloseFeed, 8, 'closing thread restores feed <imp-frame>s to 8');
+      assert.equal(p2.scrolledTopTotal, 8);
+      assert.ok(p2.scrolledTopTitles.includes('Card-0'), `scrolling to top mounts Card-0, got ${p2.scrolledTopTitles.join(',')}`);
+      assert.equal(p2.scrolledBackTotal, 8);
+      assert.equal(p2.scrolledBackHasTail, true, 'scrolling back to bottom restores Card-21');
+      assert.ok(p2.darkOverflow <= 0, `dark mode overflow ${p2.darkOverflow}`);
+      assert.ok(p2.peakChatFrames <= 8 && p2.peakChatIframes <= 8, `peak exceeded 8: ${p2.peakChatFrames}/${p2.peakChatIframes}`);
+      assert.ok(framePostHits > postsBeforeThread, 'newly visible frames minted on demand');
+
+      // Clean teardown of Phase 1/2: 0 orphan iframes, 0 leaked global listeners or intervals.
+      const clean1 = await session.eval<{ iframes: number; listenerDelta: number; intervalDelta: number }>(`(() => {
+        const S = window.__t6744;
+        S.peakMo.disconnect();
+        S.mThread.unmount();
+        S.mFeed.unmount();
+        S.h.destroy();
+        S.stage.replaceChildren();
+        const after = window.__w4Stats();
+        const out = {
+          iframes: after.iframes,
+          listenerDelta: after.globalListeners - S.baseStats.globalListeners,
+          intervalDelta: after.intervals - S.baseStats.intervals,
+        };
+        delete window.__t6744;
+        return out;
+      })()`);
+      assert.equal(clean1.iframes, 0, '0 orphan iframes after unmount');
+      assert.equal(clean1.listenerDelta, 0, `0 leaked global listeners (got ${clean1.listenerDelta})`);
+      assert.equal(clean1.intervalDelta, 0, `0 leaked intervals (got ${clean1.intervalDelta})`);
+
+      // Phase 3: Real createState + createMemoryTransport optimistic send -> ACK (shifted server created_at)
+      // -> SSE reply -> read echo with 0 iframe reloads & 0 extra POST /api/frame, plus failed-send recovery UI.
+      const postsBeforeAck = framePostHits;
+      const p3 = await session.eval<{
+        optPending: boolean;
+        optNoActions: boolean;
+        ackSameArticle: boolean;
+        ackSameFrame: boolean;
+        ackSameSrc: boolean;
+        ackPendingCleared: boolean;
+        ackOutboxRemoved: boolean;
+        ackTimestampUpdated: boolean;
+        ackHasReplyStarter: boolean;
+        replySameFrame: boolean;
+        replySameSrc: boolean;
+        replyHasBar: boolean;
+        replyMarkedUnread: boolean;
+        readSameFrame: boolean;
+        readSameSrc: boolean;
+        readClearedUnread: boolean;
+        pageErrors: string[];
+      }>(`(async () => {
+        const [{ createState }, { createMemoryTransport }, { createDispatcher }, { createWidgetRegistry }, reactive, theme] = await Promise.all([
+          import('@imp/core/state.js'),
+          import('@imp/core/transports/memory.js'),
+          import('@imp/core/dispatch.js'),
+          import('@imp/core/widgets.js'),
+          import('@imp/core/reactive.js'),
+          import('@imp/theme/index.js'),
+        ]);
+        const { swarm } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.__w4Errors.length = 0;
+
+        const t0 = Date.now() - 30_000;
+        const base = createMemoryTransport();
+        let releaseAck = null;
+        let failNext = false;
+        const serverShiftMs = 150;
+        const heldOps = new Map();
+        const transport = {
+          ...base,
+          async commit(tx, sig) {
+            if (heldOps.has(tx.clientOpId)) {
+              const gate = heldOps.get(tx.clientOpId);
+              heldOps.delete(tx.clientOpId);
+              await gate();
+              const ops = tx.ops.map((o) => {
+                if (!o.PutNode) return o;
+                const b = o.PutNode.body ?? {};
+                return { PutNode: { ...o.PutNode, body: { ...b, created_at: Number(b.created_at ?? Date.now()) + serverShiftMs } } };
+              });
+              return base.commit({ ...tx, ops }, sig);
+            }
+            if (tx.clientOpId === 'ack-embed-1' && !releaseAck) {
+              await new Promise((r) => { releaseAck = r; });
+              const ops = tx.ops.map((o) => {
+                if (!o.PutNode) return o;
+                const b = o.PutNode.body ?? {};
+                return { PutNode: { ...o.PutNode, body: { ...b, created_at: Number(b.created_at ?? Date.now()) + serverShiftMs } } };
+              });
+              return base.commit({ ...tx, ops }, sig);
+            }
+            if (failNext) {
+              failNext = false;
+              return { ok: false, kind: 'validation', message: 'Simulated permanent failure', sent: false };
+            }
+            return base.commit(tx, sig);
+          },
+        };
+
+        const ac = new AbortController();
+        await base.commit({
+          storeId: 'default',
+          clientOpId: 'seed-ack-1',
+          preconditions: [],
+          ops: [{
+            PutNode: {
+              id: 'seed-1',
+              tags: ['post', 'message', 'channel:general'],
+              body: { seq: 1, author: 'agent:lead', channel: 'general', body: 'Ready.', created_at: t0 },
+            },
+          }],
+        }, ac.signal);
+        const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 10 });
+        await state.ready;
+        await wait(20);
+
+        const dispatcher = createDispatcher();
+        const restored = [];
+        dispatcher.registerCommand(document.documentElement, {
+          id: 'workbench.draft.restore',
+          title: 'Restore draft',
+          description: 'Restores failed message draft.',
+          category: 'Workbench',
+          door: 'two-way',
+          capabilities: [],
+          expose: { omnibox: false, webmcp: 'none' },
+          run: (args) => { restored.push(String(args.text ?? '')); return { restored: true }; },
+        }, ac.signal);
+
+        const registry = createWidgetRegistry({ state, theme: reactive.signal(theme.resolveTheme()), dispatcher, allowFirstParty: true });
+        swarm.registerSwarmWidgets(registry);
+
+        const feedHost = document.createElement('div');
+        feedHost.style.cssText = 'flex:1;min-inline-size:0;block-size:100%;display:flex;';
+        stage.appendChild(feedHost);
+        const mFeed = await registry.mount({
+          kind: 'swarm.feed', paneId: 'ack-feed', root: feedHost, signal: ac.signal,
+          params: { view: 'chat', channel: 'general', lastReadSeq: 1, selfId: 'user' },
+        });
+        await wait(40);
+
+        // 1. Optimistic send with live <html-widget> (held in-flight before server ACK).
+        const widgetMsg = 'Scorecard:\\n<html-widget title="Optimistic Widget"><div id="ow" style="padding:10px;background:var(--sd-card);color:var(--sd-fg)">v1 live</div></html-widget>';
+        const sendPromise = dispatcher.dispatch('swarm.message.send', {
+          text: widgetMsg, clientOpId: 'ack-embed-1',
+        }, { target: feedHost });
+
+        const dl1 = Date.now() + 6000;
+        let optFrame = null;
+        while (Date.now() < dl1) {
+          optFrame = feedHost.querySelector('.swarm-embed-slot > imp-frame');
+          if (optFrame && optFrame.status === 'ready' && releaseAck) break;
+          await wait(20);
+        }
+        if (!optFrame || optFrame.status !== 'ready') throw new Error('optimistic frame failed to reach ready');
+        const optArticle = optFrame.closest('article.swarm-entry');
+        const msgId = optArticle.dataset.messageId;
+        const optIm = optArticle.querySelector('imp-message');
+        const optTs = optIm.timestamp;
+        const optSrc = optFrame.querySelector('iframe').getAttribute('src');
+        const optPending = optArticle.dataset.pending === 'true' && optIm.pending === true;
+        const optNoActions = !optArticle.querySelector('.swarm-entry-actions');
+
+        // 2. Release server ACK (with +150ms server created_at) -> in-place patch, 0 iframe reloads.
+        releaseAck();
+        await sendPromise;
+        await wait(80);
+
+        const ackArticle = feedHost.querySelector('[data-message-id="' + msgId + '"]');
+        const ackFrame = ackArticle.querySelector('.swarm-embed-slot > imp-frame');
+        const ackIm = ackArticle.querySelector('imp-message');
+        const ackSrc = ackFrame?.querySelector('iframe')?.getAttribute('src') || '';
+        const ackSameArticle = ackArticle === optArticle;
+        const ackSameFrame = ackFrame === optFrame;
+        const ackSameSrc = ackSrc === optSrc;
+        const ackPendingCleared = ackArticle.dataset.pending === undefined && ackIm.pending === false && ackArticle.dataset.status === 'sent';
+        const ackOutboxRemoved = !ackArticle.querySelector('[data-part="outbox-bar"]');
+        const ackTimestampUpdated = ackIm.timestamp === optTs + serverShiftMs;
+        const ackHasReplyStarter = Boolean(ackArticle.querySelector('.swarm-entry-actions .swarm-reply-action'));
+
+        // 3. Commit an SSE reply from agent:lead -> reply bar appears + unread state, 0 iframe reloads.
+        const repTs = Date.now();
+        await base.commit({
+          storeId: 'default',
+          clientOpId: 'sse-reply-1',
+          preconditions: [],
+          ops: [
+            {
+              PutNode: {
+                id: 'reply-to-ack',
+                tags: ['post', 'message', 'channel:general'],
+                body: { seq: 3, author: 'agent:lead', channel: 'general', reply_to: msgId, body: 'LGTM @user', created_at: repTs },
+              },
+            },
+            { PutEdge: { src: 'reply-to-ack', kind: 'replies_to', dst: 'node:' + msgId, meta: null } },
+          ],
+        }, ac.signal);
+        await wait(80);
+
+        const repFrame = ackArticle.querySelector('.swarm-embed-slot > imp-frame');
+        const replySameFrame = repFrame === optFrame;
+        const replySameSrc = (repFrame?.querySelector('iframe')?.getAttribute('src') || '') === optSrc;
+        const replyHasBar = Boolean(ackArticle.querySelector('.swarm-reply-bar'));
+        const replyMarkedUnread = ackArticle.dataset.hasUnread === 'true';
+
+        // 4. Mark-all-read echo clears unread badge with 0 iframe reloads.
+        document.dispatchEvent(new CustomEvent('imp-workbench-mark-read', { detail: { view: 'chat' } }));
+        await wait(60);
+        const readFrame = ackArticle.querySelector('.swarm-embed-slot > imp-frame');
+        const readSameFrame = readFrame === optFrame;
+        const readSameSrc = (readFrame?.querySelector('iframe')?.getAttribute('src') || '') === optSrc;
+        const readClearedUnread = ackArticle.dataset.hasUnread === undefined;
+
+        window.__t6744Ack = {
+          base, state, ac, mFeed, dispatcher, feedHost, restored,
+          msgId, optSrc, ackTs: ackIm.timestamp,
+          holdClientOp: (id, fn) => heldOps.set(id, fn),
+          setFailNext: () => { failNext = true; },
+          wait,
+        };
+        return {
+          optPending, optNoActions,
+          ackSameArticle, ackSameFrame, ackSameSrc, ackPendingCleared, ackOutboxRemoved, ackTimestampUpdated, ackHasReplyStarter,
+          replySameFrame, replySameSrc, replyHasBar, replyMarkedUnread,
+          readSameFrame, readSameSrc, readClearedUnread,
+          pageErrors: [...window.__w4Errors],
+        };
+      })()`);
+
+      const ackLifecyclePosts = framePostHits - postsBeforeAck;
+      assert.equal(ackLifecyclePosts, 1, `optimistic send -> ACK -> SSE reply -> read echo must mint exactly 1 POST /api/frame (0 reloads), got ${ackLifecyclePosts}`);
+      assert.equal(p3.optPending, true);
+      assert.equal(p3.optNoActions, true);
+      assert.equal(p3.ackSameArticle, true, 'article preserved across optimistic -> ACK');
+      assert.equal(p3.ackSameFrame, true, '<imp-frame> preserved across optimistic -> ACK');
+      assert.equal(p3.ackSameSrc, true, 'iframe capability URL never reloaded across optimistic -> ACK');
+      assert.equal(p3.ackPendingCleared, true);
+      assert.equal(p3.ackOutboxRemoved, true);
+      assert.equal(p3.ackTimestampUpdated, true, 'server created_at patched in place');
+      assert.equal(p3.ackHasReplyStarter, true, 'reply starter action mounted after ACK');
+      assert.equal(p3.replySameFrame, true, '<imp-frame> preserved across SSE reply');
+      assert.equal(p3.replySameSrc, true, '0 iframe reloads on SSE reply');
+      assert.equal(p3.replyHasBar, true);
+      assert.equal(p3.replyMarkedUnread, true);
+      assert.equal(p3.readSameFrame, true, '<imp-frame> preserved across read echo');
+      assert.equal(p3.readSameSrc, true, '0 iframe reloads on read echo');
+      assert.equal(p3.readClearedUnread, true);
+      assert.deepEqual(p3.pageErrors, []);
+
+      // 5. Verify compact optimistic->ACK (0 DOM remount) and embed body edit (exactly 1 new POST /api/frame).
+      const postsBeforeExtra = framePostHits;
+      const p3Extra = await session.eval<{
+        compactWasCompact: boolean;
+        compactSameArticle: boolean;
+        compactBadgeCleared: boolean;
+        compactActionsMounted: boolean;
+        editReplacedSrc: boolean;
+      }>(`(async () => {
+        const A = window.__t6744Ack;
+        // 5a. Compact consecutive-agent optimistic row -> held -> ACK (shifted created_at) patches in place.
+        await A.wait(200);
+        await A.base.commit({
+          storeId: 'default', clientOpId: 'ack-lead-in', preconditions: [],
+          ops: [{ PutNode: { id: 'c-lead-in', tags: ['post', 'message', 'channel:general'], body: { seq: 11, author: 'agent:lead', channel: 'general', body: 'Agent lead-in', created_at: Date.now() } } }],
+        }, A.ac.signal);
+        await A.wait(40);
+        let releaseCompact = null;
+        A.holdClientOp('ack-compact-2', () => new Promise((r) => { releaseCompact = r; }));
+        const cSend = A.state.mutate({
+          clientOpId: 'ack-compact-2',
+          ops: [{ PutNode: { id: 'c-ack-2', tags: ['post', 'message', 'channel:general'], body: { author: 'agent:lead', channel: 'general', body: 'Compact follow-up', created_at: Date.now() } } }],
+        });
+        const dlC = Date.now() + 6000;
+        let cArt = null;
+        while (Date.now() < dlC) {
+          cArt = A.feedHost.querySelector('[data-message-id="c-ack-2"]');
+          if (cArt && releaseCompact) break;
+          await A.wait(20);
+        }
+        if (!cArt) throw new Error('compact optimistic row not mounted');
+        const compactWasCompact = cArt.dataset.compact === 'true' && Boolean(cArt.querySelector('[data-part="pending-badge"]'));
+        releaseCompact();
+        await cSend;
+        await A.wait(80);
+        const cArt2 = A.feedHost.querySelector('[data-message-id="c-ack-2"]');
+        const compactSameArticle = cArt2 === cArt;
+        const compactBadgeCleared = !cArt2.querySelector('[data-part="pending-badge"]') && cArt2.dataset.pending === undefined;
+        const compactActionsMounted = Boolean(cArt2.querySelector('.swarm-entry-actions .swarm-reply-action'));
+
+        // 5b. Editing the confirmed embed message's <html-widget> HTML replaces the frame (never stuck on stale HTML).
+        await A.base.commit({
+          storeId: 'default',
+          clientOpId: 'edit-ack-1',
+          preconditions: [],
+          ops: [{
+            PutNode: {
+              id: A.msgId,
+              tags: ['post', 'message', 'channel:general'],
+              body: {
+                seq: 2, author: 'user', channel: 'general', created_at: A.ackTs,
+                body: 'Scorecard:\\n<html-widget title="Edited Widget"><div style="padding:10px">v2 live</div></html-widget>',
+              },
+            },
+          }],
+        }, A.ac.signal);
+        const dlE = Date.now() + 6000;
+        let eFrame = null;
+        while (Date.now() < dlE) {
+          eFrame = A.feedHost.querySelector('[data-message-id="' + A.msgId + '"] .swarm-embed-slot > imp-frame');
+          if (eFrame && eFrame.title === 'Edited Widget' && eFrame.status === 'ready') break;
+          await A.wait(20);
+        }
+        const editReplacedSrc = Boolean(
+          eFrame && eFrame.status === 'ready' && eFrame.querySelector('iframe')?.getAttribute('src') !== A.optSrc,
+        );
+        return {
+          compactWasCompact, compactSameArticle, compactBadgeCleared, compactActionsMounted,
+          editReplacedSrc,
+        };
+      })()`);
+      assert.equal(p3Extra.compactWasCompact, true, 'consecutive agent send mounted as compact pending row');
+      assert.equal(p3Extra.compactSameArticle, true, 'compact optimistic -> ACK patched in place');
+      assert.equal(p3Extra.compactBadgeCleared, true);
+      assert.equal(p3Extra.compactActionsMounted, true);
+      assert.equal(p3Extra.editReplacedSrc, true, 'editing embed HTML mounts updated frame');
+      assert.equal(framePostHits - postsBeforeExtra, 1, 'compact ACK (0) + embed edit (1) = 1 POST /api/frame');
+
+      // 5c. Failed send still rebuilds with .swarm-fail-bar (Retry + Restore draft).
+      const postsBeforeFail = framePostHits;
+      const p3Fail = await session.eval<{
+        failBarRendered: boolean;
+        failHasRetry: boolean;
+        failRestoreWorked: boolean;
+        pageErrors: string[];
+      }>(`(async () => {
+        const A = window.__t6744Ack;
+        A.setFailNext();
+        const failText = 'Broken:\\n<html-inline title="Fail Card"><div>err</div></html-inline>';
+        await A.dispatcher.dispatch('swarm.message.send', { text: failText, clientOpId: 'fail-embed-1' }, { target: A.feedHost });
+        const dlF = Date.now() + 6000;
+        let failBar = null;
+        while (Date.now() < dlF) {
+          failBar = A.feedHost.querySelector('[data-part="fail-bar"]');
+          const ff = failBar?.closest('article.swarm-entry')?.querySelector('.swarm-embed-slot > imp-frame');
+          if (failBar && ff && ff.status === 'ready') break;
+          await A.wait(20);
+        }
+        const failBarRendered = Boolean(failBar);
+        const failHasRetry = Boolean(failBar && /retry/i.test(failBar.textContent || ''));
+        const restoreBtn = failBar ? Array.from(failBar.querySelectorAll('imp-button, button')).find((b) => /restore|edit/i.test(b.textContent || '')) : null;
+        if (restoreBtn) restoreBtn.click();
+        await A.wait(40);
+        const failRestoreWorked = A.restored.includes(failText) && !A.feedHost.querySelector('[data-part="fail-bar"]');
+        A.mFeed.unmount();
+        A.ac.abort();
+        A.state.dispose?.();
+        document.getElementById('stage').replaceChildren();
+        delete window.__t6744Ack;
+        return {
+          failBarRendered, failHasRetry, failRestoreWorked,
+          pageErrors: [...window.__w4Errors],
+        };
+      })()`);
+      const failPosts = framePostHits - postsBeforeFail;
+      // Failed send rebuilds the row to mount .swarm-fail-bar: 1 POST if commit rejects before rAF, 2 if optimistic rAF fired first.
+      assert.ok(failPosts === 1 || failPosts === 2, `expected 1 or 2 POST /api/frame for failed-send rebuild, got ${failPosts}`);
+      assert.equal(p3Fail.failBarRendered, true, 'failed send still renders .swarm-fail-bar');
+      assert.equal(p3Fail.failHasRetry, true, 'failed send keeps Retry control');
+      assert.equal(p3Fail.failRestoreWorked, true, 'failed send Restore draft works end-to-end');
+      assert.deepEqual(p3Fail.pageErrors, []);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.eval(`(() => {
+        const S = window.__t6744;
+        if (S) {
+          try { S.peakMo.disconnect(); } catch {}
+          try { S.mThread.unmount(); } catch {}
+          try { S.mFeed.unmount(); } catch {}
+          try { S.h.destroy(); } catch {}
+          delete window.__t6744;
+        }
+        const A = window.__t6744Ack;
+        if (A) {
+          try { A.mFeed.unmount(); } catch {}
+          try { A.ac.abort(); } catch {}
+          try { A.state.dispose?.(); } catch {}
+          delete window.__t6744Ack;
+        }
+        document.documentElement.dataset.theme = 'default';
+        document.documentElement.dataset.scheme = 'light';
+        document.documentElement.style.colorScheme = 'light';
+        document.getElementById('stage')?.replaceChildren();
+      })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-342 S4c: zero-flash frame-0 peekPage SWR, 0-120ms quiet, filtered-only Clear filter, 8-item LRU wipe, 0 dup GETs & CLS <= 0.01 (1440/443/375)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+
+    interface VpReceipt {
+      threadOpenCls: number; threadReopenCls: number; threadSwapCls: number;
+      agentOpenCls: number; agentReopenCls: number; warmFlashes: number; clearFilterLeaks: number;
+      frame0FeedRows: number; frame0FwRows: number; frame0ThreadRows: number; frame0ReopenRows: number;
+      frame0AgentRows: number; frame0PanePreview: string; frame0AgentDetail: string;
+      maxConcurrentSameGet: number; notModifiedCount: number; overflow: number; reopenMs: number;
+      clsSources: string[];
+    }
+    const receipts: Record<string, VpReceipt> = {};
+
+    try {
+      const viewports = [
+        { w: 1440, h: 900, mobile: false },
+        { w: 443, h: 862, mobile: true },
+        { w: 375, h: 812, mobile: true },
+      ] as const;
+
+      for (const vp of viewports) {
+        await setViewport(session, vp.w, vp.h, vp.mobile);
+        await session.eval('window.dispatchEvent(new Event("resize"))');
+        const label = `${vp.w}x${vp.h}`;
+        const rec = await session.eval<VpReceipt & {
+          coldQuiet0: boolean; coldQuiet60: boolean; coldSkel180: boolean;
+          unfilteredClearBtns: number; filteredClearBtns: number; clearedClearBtns: number;
+          agentUnfilteredClearBtns: number; agentFilteredClearBtns: number;
+          storeWiped: boolean; authWiped: boolean; outboxKept: boolean; draftKept: boolean;
+          deltaArrived: boolean; scrollDrift: number; splitMode: string; escClosed: boolean;
+          errors: string[];
+        }>(`(async () => {
+          const { createHarness, swarm } = window.__w4;
+          const { createImpClient } = await import('@imp/core/host/client.js');
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+          const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const stage = document.getElementById('stage');
+          stage.replaceChildren();
+          window.history.replaceState({}, '', '/');
+
+          const sym = Symbol.for('imp.offlineCache.v1');
+          const prevCache = globalThis[sym];
+          const pages = new Map();
+          const drafts = new Map([['thread:th-a', 'unsent thread draft'], ['channel:main', 'unsent main draft']]);
+          const partition = { instanceId: 's4c-${label}', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:s4c-${label}:ph-alice:default' };
+          const cache = {
+            partition,
+            peekPage(k, o) {
+              if ((o?.instanceId && o.instanceId !== partition.instanceId)
+                || (o?.principalHash && o.principalHash !== partition.principalHash)
+                || (o?.storeId && o.storeId !== partition.storeId)) return null;
+              return pages.get(k) ?? null;
+            },
+            async getPage(k) { return pages.get(k) ?? null; },
+            async putPage(inp) { pages.set(inp.key, { payload: inp.payload, stale: inp.stale, asOfSeq: inp.asOfSeq }); return true; },
+            async acquireBlobUrl() { throw Object.assign(new Error('offline'), { code: 'E_OFFLINE_UNCACHED' }); },
+            clearMemory() { pages.clear(); },
+            async handleAuthRequired() { pages.clear(); },
+            async getDraft(k) { return drafts.get(k) ?? null; },
+            async putDraft(k, v) { drafts.set(k, v); },
+            async deleteDraft(k) { drafts.delete(k); },
+            async clearDraftsAndStagedBlobs() { drafts.clear(); },
+          };
+          globalThis[sym] = cache;
+
+          const now = Date.UTC(2026, 11, 24, 6, 0, 0);
+          const mkPost = (id, text, ts, ch = 'main', author = 'lead') => ({
+            id, tags: ['message', 'channel:' + ch], owner: 'agent:' + author,
+            body: { author, author_kind: 'agent', text, channel: ch, seq: ts, created_at: now + ts * 1000 },
+            version: 1, updated_at: now + ts * 1000,
+          });
+          const fwChNode = {
+            id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel'], owner: 'system', version: 1, updated_at: now,
+            body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true, visible: true },
+          };
+          const mainPosts = Array.from({ length: 12 }, (_, i) => mkPost('m-' + (i + 1), 'Main stream message #' + (i + 1) + ' with steady layout height.', i + 1, 'main'));
+          const fwPosts = Array.from({ length: 6 }, (_, i) => mkPost('fw-' + (i + 1), 'Flywheel update #' + (i + 1), 100 + i, 'imp::flywheel'));
+          const mkThreadPayload = (rid, n, extra = 0) => {
+            const replies = Array.from({ length: n + extra }, (_, i) => ({
+              ...mkPost(rid + '-r' + (i + 1), 'Reply #' + (i + 1) + ' in ' + rid + ' checking zero-CLS thread hydration and scroll anchor stability.', 200 + i, 'main', i % 2 ? 'worker1' : 'lead'),
+            }));
+            return {
+              channel: 'main', thread_root_id: rid,
+              root: mkPost(rid, 'Root topic for ' + rid, 10, 'main', 'lead'),
+              replies,
+              edges: replies.map((r, i) => ({ src: r.id, kind: 'replies_to', dst: 'node:' + rid, created_at: now + (200 + i) * 1000 })),
+              derived_goals: { [rid]: [{ id: 'task-' + rid, kind: 'task', title: 'Ship ' + rid, status: 'in_progress', updated_at: now }] },
+              has_more: false, next_cursor: null,
+            };
+          };
+          const actorNodes = [
+            { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead', 'model:m-alpha'], owner: 'system', version: 1, updated_at: now, body: { spec: { role: 'lead', model: 'm-alpha', cwd: '/repo' }, meta: { status: 'working', active_form: 'Coordinating S4c', heartbeat_ms: now } } },
+            { id: 'agent:worker1', tags: ['actor', 'agent', 'role:worker', 'model:m-beta'], owner: 'system', version: 1, updated_at: now, body: { spec: { role: 'worker', model: 'm-beta', cwd: '/repo' }, meta: { status: 'idle', heartbeat_ms: now } } },
+          ];
+          const taskNode = {
+            id: 'task-lead-1', tags: ['task', 'status:in_progress'], owner: 'agent:lead', version: 1, updated_at: now,
+            body: { title: 'Verify zero-flash loads', status: 'in_progress', owner: 'agent:lead', priority: 1 },
+          };
+          const poolsPayload = { enabled: false, pools: [], paused: false, paused_by_external_override: false, config_writable: true };
+          const catPayload = { models: [{ id: 'm-alpha', label: 'Alpha', source_plugin: 'p' }, { id: 'm-beta', label: 'Beta', source_plugin: 'p' }], default_model: 'm-alpha', source_plugins: ['p'] };
+          const waitPayload = { as_of_seq: 5, items: [] };
+
+          // Track concurrent in-flight GETs per URL and ETag/304 hits.
+          const activeGets = new Map();
+          let maxConcurrentSameGet = 0;
+          let notModifiedCount = 0;
+          let thAExtra = 0;
+          let thAGate = null;
+          const client = createImpClient({
+            async fetch(input, init) {
+              const url = String(input);
+              const method = (init?.method || 'GET').toUpperCase();
+              const inm = new Headers(init?.headers).get('if-none-match');
+              const reqSig = init?.signal;
+              const abortErr = () => Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+              if (reqSig?.aborted) throw abortErr();
+              let released = false;
+              const release = () => {
+                if (released || method !== 'GET') return;
+                released = true;
+                activeGets.set(url, Math.max(0, (activeGets.get(url) || 1) - 1));
+              };
+              if (method === 'GET') {
+                const cur = (activeGets.get(url) || 0) + 1;
+                activeGets.set(url, cur);
+                if (cur > maxConcurrentSameGet) maxConcurrentSameGet = cur;
+              }
+              try {
+                await new Promise((resolve, reject) => {
+                  const onAbort = () => { clearTimeout(t); release(); reject(abortErr()); };
+                  const t = setTimeout(() => { reqSig?.removeEventListener('abort', onAbort); resolve(); }, 35);
+                  reqSig?.addEventListener('abort', onAbort, { once: true });
+                });
+                const u = new URL(url, location.origin);
+                const reply = (etag, body) => {
+                  if (inm && inm === etag) { notModifiedCount++; return new Response(null, { status: 304, headers: { etag } }); }
+                  return new Response(JSON.stringify(body), { status: 200, headers: { etag, 'content-type': 'application/json' } });
+                };
+                if (u.pathname === '/api/feed') {
+                  if (u.searchParams.get('store_id') === 'other-store') {
+                    if (u.searchParams.get('thread_root_id')) return new Response('not found', { status: 404 });
+                    return reply('W/"other-0"', { channel: u.searchParams.get('channel') || 'main', posts: [], edges: [], has_more: false, next_cursor: null });
+                  }
+                  const tr = u.searchParams.get('thread_root_id');
+                  if (tr === 'th-a') {
+                    if (thAGate) await thAGate;
+                    return reply('W/"tha-' + thAExtra + '"', mkThreadPayload('th-a', 20, thAExtra));
+                  }
+                  if (tr === 'th-b') return reply('W/"thb-0"', mkThreadPayload('th-b', 8));
+                  const ch = u.searchParams.get('channel');
+                  if (ch === 'imp::flywheel') return reply('W/"fw-1"', { channel: 'imp::flywheel', posts: fwPosts, edges: [], has_more: false, next_cursor: null });
+                  return reply('W/"main-1"', { channel: 'main', posts: mainPosts, edges: [], has_more: false, next_cursor: null });
+                }
+                if (u.pathname === '/api/roles/pools') return reply('W/"rp-1"', poolsPayload);
+                if (u.pathname === '/api/models/catalog') return reply('W/"mc-1"', catPayload);
+                if (u.pathname === '/api/waiting') return reply('W/"w-1"', waitPayload);
+                if (u.pathname === '/api/agents') return reply('W/"ag-1"', { agent_types: [{ id: 'worker', label: 'Worker' }] });
+                if (u.pathname.startsWith('/api/channels/')) return reply('W/"ch-1"', { channel: { id: 'ops', label: 'ops', description: '', version: 1 } });
+                return new Response('not found', { status: 404 });
+              } finally {
+                release();
+              }
+            },
+          });
+
+          const isVis = (el) => {
+            if (!el) return false;
+            const cs = getComputedStyle(el);
+            if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const ovOf = (els) => {
+            let max = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+            for (const el of els) if (el && el.clientWidth > 0) max = Math.max(max, el.scrollWidth - el.clientWidth);
+            return max;
+          };
+          const clsSources = [];
+          const measureCls = async (tag, fn) => {
+            let sum = 0;
+            const po = new PerformanceObserver((list) => {
+              for (const e of list.getEntries()) {
+                if (e.hadRecentInput) continue;
+                sum += e.value;
+                if (e.value > 0.0005) {
+                  const srcs = (e.sources || []).map((s) => s.node ? (s.node.tagName + '.' + (s.node.className || '').toString().split(' ')[0]) : '?').join(',');
+                  clsSources.push(tag + ':' + e.value.toFixed(5) + '[' + srcs + ']');
+                }
+              }
+            });
+            po.observe({ type: 'layout-shift', buffered: false });
+            try {
+              const out = await fn();
+              await raf2();
+              for (const e of po.takeRecords()) {
+                if (!e.hadRecentInput) sum += e.value;
+              }
+              return { cls: Number(sum.toFixed(5)), out };
+            } finally {
+              po.disconnect();
+            }
+          };
+
+          const hasClearBtn = (root) => root.querySelectorAll('[data-action="reset-filter"], [data-action="clear-filters"], [data-action="clear-thread-filter"]').length;
+          let overflow = 0;
+
+          try {
+            // 1. Cold uncached 0-120ms quiet -> delayed skeleton, plus unfiltered vs filtered Clear filter (Chat + Agents).
+            const coldHost = document.createElement('div');
+            coldHost.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+            stage.appendChild(coldHost);
+            const hCold = createHarness({ nodes: [], loading: true, client, now: () => now, tickMs: 0 });
+            const coldFeed = await hCold.mountWidget('swarm.feed', coldHost, { view: 'chat', selfId: 'alice' });
+            const cfWrap = coldHost.querySelector('.swarm-feed');
+            const coldQuiet0 = cfWrap.dataset.loadState === 'quiet' && coldHost.querySelectorAll('imp-skeleton').length === 0 && hasClearBtn(coldHost) === 0;
+            await wait(60);
+            const coldQuiet60 = cfWrap.dataset.loadState === 'quiet' && coldHost.querySelectorAll('imp-skeleton').length === 0 && hasClearBtn(coldHost) === 0;
+            await wait(120);
+            await raf2();
+            const coldSkels = [...coldHost.querySelectorAll('imp-skeleton')];
+            const coldSkel180 = cfWrap.dataset.loadState === 'loading' && coldSkels.length === 4 && coldSkels.every((s) => isVis(s)) && coldHost.querySelector('.swarm-feed-state').hidden === true;
+            hCold.state.setLoading(false);
+            await raf2();
+            const unfilteredClearBtns = hasClearBtn(coldHost);
+            coldFeed.paramsSig.set({ view: 'chat', selfId: 'alice', q: 'no-such-term' });
+            await raf2();
+            const filteredClearBtns = hasClearBtn(coldHost);
+            coldFeed.paramsSig.set({ view: 'chat', selfId: 'alice', q: '' });
+            await raf2();
+            const clearedClearBtns = hasClearBtn(coldHost);
+            coldFeed.unmount();
+
+            const coldAg = await hCold.mountWidget('swarm.agents', coldHost, { view: 'agents', selfId: 'alice' });
+            await wait(80);
+            await raf2();
+            const agentUnfilteredClearBtns = hasClearBtn(coldHost);
+            coldAg.paramsSig.set({ view: 'agents', selfId: 'alice', q: 'missing-bot' });
+            await raf2();
+            const agentFilteredClearBtns = hasClearBtn(coldHost);
+            coldAg.unmount();
+            hCold.destroy();
+            stage.replaceChildren();
+
+            // 2. Seed offline cache L1 + ETags via concurrent single-flight GETs across all Swarm endpoints.
+            const sAc = new AbortController();
+            const hApi = swarm.createHttpHistoryApi({ client, cache });
+            const aApi = swarm.createHttpAgentsApi({ client, cache });
+            const wApi = swarm.createHttpWaitingApi({ client, cache });
+            const cApi = swarm.createChannelsApiClient({ client });
+            await Promise.all([
+              hApi.fetchPage({ scope: { kind: 'channel', channel: 'main' }, cursor: null, limit: 75, signal: sAc.signal }),
+              hApi.fetchPage({ scope: { kind: 'channel', channel: 'main' }, cursor: null, limit: 75, signal: sAc.signal }),
+              hApi.fetchPage({ scope: { kind: 'channel', channel: 'imp::flywheel' }, cursor: null, limit: 75, signal: sAc.signal }),
+              hApi.fetchPage({ scope: { kind: 'thread', threadRootId: 'th-a' }, cursor: null, limit: 75, signal: sAc.signal }),
+              hApi.fetchPage({ scope: { kind: 'thread', threadRootId: 'th-a' }, cursor: null, limit: 75, signal: sAc.signal }),
+              hApi.fetchPage({ scope: { kind: 'thread', threadRootId: 'th-b' }, cursor: null, limit: 75, signal: sAc.signal }),
+              aApi.getAgentTypes(sAc.signal), aApi.getAgentTypes(sAc.signal),
+              aApi.getRolePools(sAc.signal), aApi.getRolePools(sAc.signal),
+              aApi.getModelCatalog(sAc.signal), aApi.getModelCatalog(sAc.signal),
+              wApi.listActive({ signal: sAc.signal }), wApi.listActive({ signal: sAc.signal }),
+              cApi.getChannel('ops', sAc.signal), cApi.getChannel('ops', sAc.signal),
+            ]);
+            sAc.abort();
+
+            // 3. Warm Chat + channel switch + Thread open/swap/reopen (with reserved split/stack shell geometry).
+            const shell = document.createElement('div');
+            shell.dataset.widget = 'workbench.shell';
+            shell.style.cssText = 'display:flex;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;overflow:hidden;';
+            const feedSlot = document.createElement('div');
+            const threadSlot = document.createElement('div');
+            if (${vp.mobile}) {
+              feedSlot.style.cssText = 'flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+              threadSlot.style.cssText = 'flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;display:none;';
+            } else {
+              feedSlot.style.cssText = 'flex:1 1 0;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+              threadSlot.style.cssText = 'flex:0 0 360px;inline-size:360px;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+            }
+            shell.append(feedSlot, threadSlot);
+            stage.appendChild(shell);
+            await raf2();
+
+            let warmFlashes = 0;
+            let clearFilterLeaks = 0;
+            const checkFlashes = () => {
+              if (shell.querySelectorAll('imp-skeleton').length > 0) warmFlashes++;
+              for (const sc of shell.querySelectorAll('imp-state-card')) if (isVis(sc)) warmFlashes++;
+              if (hasClearBtn(shell) > 0) clearFilterLeaks++;
+            };
+            const mo = new MutationObserver(checkFlashes);
+            mo.observe(shell, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+
+            const pendingReply = {
+              clientOpId: 'op-local-1', status: 'queued', attempts: 0, dependsOn: [], createdAt: now + 999000,
+              ops: [
+                { PutNode: { id: 'msg-local-1', tags: ['message', 'channel:main'], owner: 'human:alice', body: { author: 'alice', author_kind: 'human', text: 'Pending local reply', thread_id: 'th-a', seq: 999, created_at: now + 999000 } } },
+                { PutEdge: { src: 'msg-local-1', dst: 'node:th-a', kind: 'replies_to' } },
+              ],
+            };
+            const hWarm = createHarness({ nodes: [fwChNode], outbox: [pendingReply], loading: true, hasMore: true, client, now: () => now, tickMs: 0 });
+            const fm = await hWarm.mountWidget('swarm.feed', feedSlot, { view: 'chat', channel: 'main', selfId: 'alice' });
+            const frame0FeedRows = feedSlot.querySelectorAll('article.swarm-entry').length;
+            checkFlashes();
+            overflow = Math.max(overflow, ovOf([shell, feedSlot.querySelector('.swarm-feed')]));
+            hWarm.state.setLoading(false);
+            await wait(80);
+
+            // Channel switch main -> imp::flywheel -> main (frame-0 warm).
+            fm.paramsSig.set({ view: 'chat', channel: 'imp::flywheel', selfId: 'alice' });
+            const frame0FwRows = feedSlot.querySelectorAll('article[data-message-id^="fw-"]').length;
+            checkFlashes();
+            await wait(80);
+            fm.paramsSig.set({ view: 'chat', channel: 'main', selfId: 'alice' });
+            checkFlashes();
+            await wait(80);
+            await raf2();
+
+            // Thread open (20 replies + pending outbox reply), swap th-a -> th-b, revisit th-a, and remount reopen.
+            if (${vp.mobile}) { feedSlot.style.display = 'none'; threadSlot.style.display = 'flex'; await raf2(); }
+            let tm;
+            let frame0ThreadRows = 0;
+            const tOpen = await measureCls('thOpen', async () => {
+              tm = await hWarm.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 'th-a', selfId: 'alice' });
+              frame0ThreadRows = threadSlot.querySelectorAll('article.swarm-entry').length;
+              checkFlashes();
+              await wait(120);
+            });
+            const tf = threadSlot.querySelector('imp-feed');
+            const outboxInItems = (tf?.items || []).some((it) => it.message?.id === 'msg-local-1')
+              && threadSlot.querySelector('.swarm-thread-count')?.textContent === '21 replies';
+            tf?.jumpToLatest?.();
+            await raf2();
+            const outboxEl = threadSlot.querySelector('article[data-message-id="msg-local-1"]');
+            const outboxKept = outboxInItems && Boolean(outboxEl) && outboxEl.dataset.pending === 'true';
+            overflow = Math.max(overflow, ovOf([shell, threadSlot.querySelector('.swarm-thread'), threadSlot.querySelector('.swarm-thread-header')]));
+
+            const tSwap = await measureCls('thSwap', async () => {
+              tm.paramsSig.set({ view: 'chat', thread: 'th-b', selfId: 'alice' });
+              checkFlashes();
+              await wait(100);
+            });
+
+            // Scroll-anchor preservation across background SWR delta on th-a + warm reopen timing/CLS.
+            tm.unmount();
+            await raf2();
+            let frame0ReopenRows = 0;
+            let reopenMs = 0;
+            const tReopen = await measureCls('thReopen', async () => {
+              const t0 = performance.now();
+              tm = await hWarm.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 'th-a', selfId: 'alice' });
+              reopenMs = Number((performance.now() - t0).toFixed(2));
+              frame0ReopenRows = threadSlot.querySelectorAll('article.swarm-entry').length;
+              checkFlashes();
+              await wait(120);
+            });
+
+            // Switch to th-b then back to th-a with a new reply while scrolled away from bottom.
+            tm.paramsSig.set({ view: 'chat', thread: 'th-b', selfId: 'alice' });
+            await wait(60);
+            let releaseThA;
+            thAGate = new Promise((r) => { releaseThA = r; });
+            thAExtra = 1;
+            tm.paramsSig.set({ view: 'chat', thread: 'th-a', selfId: 'alice' });
+            await raf2();
+            const sc = threadSlot.querySelector('imp-feed')?.scrollerElement;
+            if (sc && sc.scrollHeight > sc.clientHeight + 100) {
+              sc.scrollTop = 40;
+              sc.dispatchEvent(new Event('scroll'));
+            }
+            await raf2();
+            const topBefore = sc ? sc.scrollTop : 0;
+            const beforeDelta = (threadSlot.querySelector('imp-feed')?.items || []).some((it) => it.message?.id === 'th-a-r21');
+            releaseThA();
+            thAGate = null;
+            await wait(120);
+            await raf2();
+            const scrollDrift = sc ? Math.abs(sc.scrollTop - topBefore) : 0;
+            const deltaArrived = !beforeDelta && (threadSlot.querySelector('imp-feed')?.items || []).some((it) => it.message?.id === 'th-a-r21');
+
+            // Escape closes thread (task-334 contract).
+            const navBefore = hWarm.navLog.length;
+            threadSlot.querySelector('.swarm-thread').focus();
+            threadSlot.querySelector('.swarm-thread').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+            await wait(20);
+            const escClosed = hWarm.navLog.slice(navBefore).some((n) => n.thread === '');
+
+            // Stop warm-flash observer before intentional store-switch/auth wipe checks.
+            mo.disconnect();
+            hWarm.state.setStoreId('other-store');
+            const storeWipedSync = threadSlot.querySelectorAll('article[data-message-id^="th-a"]').length === 0
+              && feedSlot.querySelectorAll('article[data-message-id^="m-"]').length === 0
+              && !(threadSlot.querySelector('imp-feed')?.items || []).some((it) => String(it.message?.id || '').startsWith('th-a'))
+              && !(feedSlot.querySelector('imp-feed')?.items || []).some((it) => String(it.message?.id || '').startsWith('m-'));
+            await wait(80);
+            const storeWiped = storeWipedSync
+              && !(threadSlot.querySelector('imp-feed')?.items || []).some((it) => String(it.message?.id || '').startsWith('th-a'))
+              && !(feedSlot.querySelector('imp-feed')?.items || []).some((it) => String(it.message?.id || '').startsWith('m-'));
+            tm.unmount();
+            fm.unmount();
+            hWarm.destroy();
+
+            // 4. Agents + swarm.agent_detail: warm snap:swarm_agents, standalone pane preview, docked split, CLS & auth wipe.
+            shell.replaceChildren();
+            const agSlot = document.createElement('div');
+            const detSlot = document.createElement('div');
+            detSlot.dataset.widgetSlot = 'swarm.agent_detail';
+            if (${vp.mobile}) {
+              agSlot.style.cssText = 'flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+              detSlot.style.cssText = 'flex:1 1 auto;inline-size:100%;block-size:100%;min-inline-size:0;min-block-size:0;display:none;';
+            } else {
+              agSlot.style.cssText = 'flex:1 1 0;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+              detSlot.style.cssText = 'flex:0 0 360px;inline-size:360px;block-size:100%;min-inline-size:0;min-block-size:0;display:flex;';
+            }
+            shell.append(agSlot, detSlot);
+
+            // Prime snap:swarm_agents from a hydrated Agents session.
+            window.history.replaceState({}, '', '/?view=agents&agent=lead');
+            const hAgSeed = createHarness({ nodes: [...actorNodes, taskNode], client, now: () => now, tickMs: 0 });
+            const agSeed = await hAgSeed.mountWidget('swarm.agents', agSlot, { view: 'agents', agent: 'lead', selfId: 'alice' });
+            await wait(80);
+            agSeed.paramsSig.set({ view: 'agents', agent: 'worker1', selfId: 'alice' });
+            await raf2();
+            agSeed.unmount();
+            hAgSeed.destroy();
+            await raf2();
+
+            // Warm reload of Agents + swarm.agent_detail while Store queries are still loading & empty.
+            mo.observe(shell, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+            const hAg = createHarness({ nodes: [], loading: true, client, now: () => now, tickMs: 0 });
+            let frame0AgentRows = 0;
+            if (${vp.mobile}) {
+              window.history.replaceState({}, '', '/?view=agents');
+              const amMob = await hAg.mountWidget('swarm.agents', agSlot, { view: 'agents', agent: '', selfId: 'alice' });
+              frame0AgentRows = agSlot.querySelectorAll('.swarm-agent-row').length;
+              checkFlashes();
+              overflow = Math.max(overflow, ovOf([shell, agSlot.querySelector('.swarm-agents')]));
+              amMob.unmount();
+              window.history.replaceState({}, '', '/?view=agents&agent=lead');
+              agSlot.style.display = 'none';
+              detSlot.style.display = 'flex';
+              await raf2();
+            }
+            let dm, am;
+            let frame0PanePreview = '';
+            let frame0AgentDetail = '';
+            const aOpen = await measureCls('agOpen', async () => {
+              dm = await hAg.mountWidget('swarm.agent_detail', detSlot, { view: 'agents', agent: 'lead', selfId: 'alice' });
+              frame0PanePreview = (detSlot.querySelector('.swarm-agent-detail')?.textContent || '').includes('Verify zero-flash loads') ? 'lead-warm' : 'miss';
+              am = await hAg.mountWidget('swarm.agents', agSlot, { view: 'agents', agent: 'lead', selfId: 'alice' });
+              if (!${vp.mobile}) frame0AgentRows = agSlot.querySelectorAll('.swarm-agent-row').length;
+              frame0AgentDetail = (detSlot.querySelector('.swarm-agent-detail')?.textContent || '').includes('Verify zero-flash loads') ? 'lead-warm' : 'miss';
+              checkFlashes();
+              hAg.state.setNodes([...actorNodes, taskNode]);
+              hAg.state.setLoading(false);
+              await wait(120);
+            });
+            const splitMode = agSlot.querySelector('.swarm-agents')?.dataset.mode || '';
+            overflow = Math.max(overflow, ovOf([shell, agSlot.querySelector('.swarm-agents'), detSlot.querySelector('.swarm-agent-pane'), detSlot.querySelector('.swarm-agent-detail')]));
+
+            const aReopen = await measureCls('agReopen', async () => {
+              am.paramsSig.set({ view: 'agents', agent: 'worker1', selfId: 'alice' });
+              dm.paramsSig.set({ view: 'agents', agent: 'worker1', selfId: 'alice' });
+              checkFlashes();
+              await raf2();
+              am.paramsSig.set({ view: 'agents', agent: 'lead', selfId: 'alice' });
+              dm.paramsSig.set({ view: 'agents', agent: 'lead', selfId: 'alice' });
+              checkFlashes();
+              await wait(80);
+            });
+            mo.disconnect();
+
+            // Auth-required wipes cached L1 synchronously (with empty loading store -> 0 stale rows/detail).
+            hAg.state.setNodes([]);
+            hAg.state.setLoading(true);
+            hAg.state.setAuthRequired(true);
+            const authWiped = pages.size === 0
+              && !(detSlot.querySelector('.swarm-agent-detail')?.textContent || '').includes('Verify zero-flash loads')
+              && agSlot.querySelectorAll('.swarm-agent-row').length === 0;
+            const draftKept = drafts.get('thread:th-a') === 'unsent thread draft'
+              && drafts.get('channel:main') === 'unsent main draft';
+
+            dm.unmount();
+            am.unmount();
+            hAg.destroy();
+            stage.replaceChildren();
+
+            return {
+              threadOpenCls: tOpen.cls, threadReopenCls: tReopen.cls, threadSwapCls: tSwap.cls,
+              agentOpenCls: aOpen.cls, agentReopenCls: aReopen.cls, warmFlashes, clearFilterLeaks,
+              frame0FeedRows, frame0FwRows, frame0ThreadRows, frame0ReopenRows, frame0AgentRows,
+              frame0PanePreview, frame0AgentDetail, maxConcurrentSameGet, notModifiedCount,
+              overflow, reopenMs, clsSources, coldQuiet0, coldQuiet60, coldSkel180,
+              unfilteredClearBtns, filteredClearBtns, clearedClearBtns, agentUnfilteredClearBtns,
+              agentFilteredClearBtns, storeWiped, authWiped, outboxKept, draftKept, deltaArrived,
+              scrollDrift, splitMode, escClosed, errors: [...window.__w4Errors],
+            };
+          } finally {
+            if (prevCache === undefined) delete globalThis[sym];
+            else globalThis[sym] = prevCache;
+            window.history.replaceState({}, '', '/');
+          }
+        })()`);
+
+        const {
+          threadOpenCls, threadReopenCls, threadSwapCls, agentOpenCls, agentReopenCls,
+          warmFlashes, clearFilterLeaks, frame0FeedRows, frame0FwRows, frame0ThreadRows,
+          frame0ReopenRows, frame0AgentRows, frame0PanePreview, frame0AgentDetail,
+          maxConcurrentSameGet, notModifiedCount, overflow, reopenMs, clsSources,
+        } = rec;
+        receipts[label] = {
+          threadOpenCls, threadReopenCls, threadSwapCls, agentOpenCls, agentReopenCls,
+          warmFlashes, clearFilterLeaks, frame0FeedRows, frame0FwRows, frame0ThreadRows,
+          frame0ReopenRows, frame0AgentRows, frame0PanePreview, frame0AgentDetail,
+          maxConcurrentSameGet, notModifiedCount, overflow, reopenMs, clsSources,
+        };
+        assert.deepEqual(rec.errors, [], `${label}: zero page errors`);
+        assert.equal(rec.coldQuiet0, true, `${label}: cold frame 0 quiet`);
+        assert.equal(rec.coldQuiet60, true, `${label}: cold 60ms quiet`);
+        assert.equal(rec.coldSkel180, true, `${label}: cold 180ms shows delayed skeleton`);
+        assert.equal(rec.unfilteredClearBtns, 0, `${label}: unfiltered empty feed has 0 Clear filter`);
+        assert.equal(rec.filteredClearBtns, 1, `${label}: filtered empty feed has 1 Clear filter`);
+        assert.equal(rec.clearedClearBtns, 0, `${label}: cleared feed detaches Clear filter`);
+        assert.equal(rec.agentUnfilteredClearBtns, 0, `${label}: unfiltered empty agents has 0 Clear filter`);
+        assert.equal(rec.agentFilteredClearBtns, 1, `${label}: filtered empty agents has 1 Clear filter`);
+        assert.ok(rec.frame0FeedRows > 0, `${label}: warm feed paints on frame 0 (${rec.frame0FeedRows})`);
+        assert.ok(rec.frame0FwRows > 0, `${label}: warm imp::flywheel switch paints on frame 0 (${rec.frame0FwRows})`);
+        assert.ok(rec.frame0ThreadRows > 0, `${label}: warm thread open paints on frame 0 (${rec.frame0ThreadRows})`);
+        assert.ok(rec.frame0ReopenRows > 0, `${label}: warm thread reopen paints on frame 0 (${rec.frame0ReopenRows})`);
+        assert.ok(rec.frame0AgentRows >= 2, `${label}: warm agents paints on frame 0 (${rec.frame0AgentRows})`);
+        assert.equal(rec.frame0PanePreview, 'lead-warm', `${label}: standalone swarm.agent_detail peeks warm detail on frame 0`);
+        assert.equal(rec.frame0AgentDetail, 'lead-warm', `${label}: docked swarm.agent_detail paints warm detail on frame 0`);
+        assert.equal(rec.warmFlashes, 0, `${label}: 0 warm skeleton/empty flashes`);
+        assert.equal(rec.clearFilterLeaks, 0, `${label}: 0 false Clear filter flashes`);
+        assert.equal(rec.maxConcurrentSameGet, 1, `${label}: 0 duplicate concurrent GETs`);
+        assert.ok(rec.notModifiedCount >= 4, `${label}: background SWR revalidates with ETag/304 (${rec.notModifiedCount})`);
+        assert.equal(rec.outboxKept, true, `${label}: pending outbox reply preserved over warm L1`);
+        assert.equal(rec.draftKept, true, `${label}: thread/channel drafts untouched across SWR and auth wipe`);
+        assert.equal(rec.deltaArrived, true, `${label}: background SWR delta reply merged into thread`);
+        assert.ok(rec.scrollDrift <= 1, `${label}: non-bottom scroll anchor preserved (drift=${rec.scrollDrift})`);
+        assert.equal(rec.splitMode, vp.mobile ? 'detail' : 'split', `${label}: preserves task-334 split/detail mode`);
+        assert.equal(rec.escClosed, true, `${label}: Escape closes thread`);
+        assert.equal(rec.storeWiped, true, `${label}: store switch wipes cached feed/thread synchronously`);
+        assert.equal(rec.authWiped, true, `${label}: authRequired wipes cached agents/detail synchronously`);
+        assert.equal(rec.overflow, 0, `${label}: 0px horizontal overflow`);
+        assert.ok(rec.threadOpenCls <= 0.01, `${label}: threadOpenCls=${rec.threadOpenCls} sources=${JSON.stringify(rec.clsSources)}`);
+        assert.ok(rec.threadReopenCls <= 0.01, `${label}: threadReopenCls=${rec.threadReopenCls} sources=${JSON.stringify(rec.clsSources)}`);
+        assert.ok(rec.threadSwapCls <= 0.01, `${label}: threadSwapCls=${rec.threadSwapCls} sources=${JSON.stringify(rec.clsSources)}`);
+        assert.ok(rec.agentOpenCls <= 0.01, `${label}: agentOpenCls=${rec.agentOpenCls} sources=${JSON.stringify(rec.clsSources)}`);
+        assert.ok(rec.agentReopenCls <= 0.01, `${label}: agentReopenCls=${rec.agentReopenCls} sources=${JSON.stringify(rec.clsSources)}`);
+      }
+      console.log(`S4C_CDP_RECEIPTS ${JSON.stringify(receipts)}`);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-355 S5e: inline raster thumbnails (320/640, 0 CLS, offscreen defer, 422/offline fallback, full-res zoom) & bounded 2-way intent/P2 idle prefetch', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    try {
+      await setViewport(session, 1440, 900, false);
+      await session.eval('window.dispatchEvent(new Event("resize"))');
+      const desk = await session.eval<Record<string, unknown>>(`(async () => {
+        const { createHarness } = window.__w4;
+        const { createImpClient } = await import('@imp/core/host/client.js');
+        const msgBody = await import('@plugin/swarm/message_body.js');
+        const graph = await import('@plugin/swarm/graph.js');
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/');
+
+        const mkPngUrl = async (w, h, color) => {
+          const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+          const g = cv.getContext('2d'); g.fillStyle = color; g.fillRect(0, 0, w, h);
+          const blob = await new Promise((r) => cv.toBlob(r, 'image/png'));
+          return URL.createObjectURL(blob);
+        };
+        const thumbUrl = await mkPngUrl(640, 400, '#369');
+        const fullUrl = await mkPngUrl(1440, 900, '#284');
+        const sym = Symbol.for('imp.offlineCache.v1');
+        const prevCache = globalThis[sym];
+        const prevConnDesc = Object.getOwnPropertyDescriptor(navigator, 'connection');
+        const pages = new Map();
+        const blobCalls = [];
+        const hex = (c) => c.repeat(64);
+        const wideId = hex('1'), midId = hex('2'), smId = hex('3'), svgId = hex('4'), fb422 = hex('5'), fbOff = hex('6'), offId = hex('7');
+        let releaseWide = null;
+        const wideGate = new Promise((r) => { releaseWide = r; });
+        const partition = { instanceId: 's5e-cdp', principalHash: 'ph-alice', storeId: 'default', dbName: 'imp-ui-v2:s5e-cdp:ph-alice:default' };
+        const cache = {
+          partition,
+          peekPage(k, o) {
+            if ((o?.instanceId && o.instanceId !== partition.instanceId) || (o?.principalHash && o.principalHash !== partition.principalHash) || (o?.storeId && o.storeId !== partition.storeId)) return null;
+            return pages.get(k) ?? null;
+          },
+          async getPage(k) { return pages.get(k) ?? null; },
+          async putPage(inp) { pages.set(inp.key, { payload: inp.payload, stale: inp.stale, asOfSeq: inp.asOfSeq, fetchedAt: Date.now() }); return true; },
+          async acquireBlobUrl(id, opts = {}) {
+            blobCalls.push({ id, tw: opts.thumbWidth ?? null, hasTarget: opts.target?.tagName === 'IMG', sameEl: opts.target === opts.element });
+            if (id === wideId && opts.thumbWidth) await wideGate;
+            if (id === svgId) return { url: fullUrl, safeInline: false, release() {} };
+            if (id === fb422 && opts.thumbWidth) throw Object.assign(new Error('422'), { status: 422 });
+            if (id === fbOff && opts.thumbWidth) throw Object.assign(new Error('off'), { code: 'E_OFFLINE_UNCACHED' });
+            return { url: opts.thumbWidth ? thumbUrl : fullUrl, safeInline: true, release() {} };
+          },
+          clearMemory() { pages.clear(); },
+          async handleAuthRequired() { pages.clear(); },
+        };
+        globalThis[sym] = cache;
+
+        try {
+          // 1. Off-screen IntersectionObserver deferral, 0 CLS on delayed wide thumb decode, 422/offline fallback, SVG skip & full-res zoom.
+          const attAc = new AbortController();
+          const sc = document.createElement('div');
+          sc.style.cssText = 'inline-size:680px;block-size:360px;overflow-y:auto;';
+          const art = document.createElement('article'); art.className = 'swarm-entry';
+          const ov = msgBody.createAuxOverlayController(stage, attAc.signal, { onFrameChord() {} });
+          const topAtts = graph.parseMessageAttachments([
+            { blobId: wideId, name: 'wide.png', mime: 'image/png', width: 1440, height: 900 },
+            { blobId: midId, name: 'mid.jpg', mime: 'image/jpeg', width: 500, height: 300 },
+            { blobId: smId, name: 'sm.png', mime: 'image/png', width: 320, height: 200 },
+            { blobId: svgId, name: 'v.svg', mime: 'image/svg+xml', width: 1200, height: 800, thumb_url: '/api/blobs/' + svgId + '?w=640' },
+            { blobId: fb422, name: 'b.png', mime: 'image/png', width: 1200, height: 800 },
+            { blobId: fbOff, name: 'o.png', mime: 'image/png', width: 1200, height: 800 },
+            { blobId: 's5e-pdf', name: 'd.pdf', mime: 'application/pdf', width: 1200, height: 800 },
+          ]);
+          const mkBody = (attachments) => msgBody.renderRichBody(document, {
+            id: 'm-a', body: '', status: 'sent', cites: [], about: [], mentions: [], tags: [], attachments,
+          }, { getKnowledge: () => new Map(), onZoomImage: (a, el) => ov.zoomImage(a, el), signal: attAc.signal });
+          const topEl = mkBody(topAtts);
+          const spacer = document.createElement('div'); spacer.style.blockSize = '1400px';
+          const offEl = mkBody(graph.parseMessageAttachments([{ blobId: offId, name: 'off.png', mime: 'image/png', width: 1600, height: 900 }]));
+          art.append(topEl, spacer, offEl); sc.appendChild(art); stage.appendChild(sc);
+          await raf2(); await wait(60);
+
+          const wideBtn = topEl.querySelector('.swarm-att-thumb');
+          const wideImg = wideBtn.querySelector('img');
+          const rectBefore = wideBtn.getBoundingClientRect();
+          const offBefore = blobCalls.filter((c) => c.id === offId).length;
+          let thumbCls = 0;
+          const po = new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) thumbCls += e.value; });
+          po.observe({ type: 'layout-shift', buffered: false });
+          releaseWide();
+          await wait(80); await raf2();
+          for (const e of po.takeRecords()) if (!e.hadRecentInput) thumbCls += e.value;
+          po.disconnect();
+          const rectAfter = wideBtn.getBoundingClientRect();
+
+          // Scroll through top grid rows and then down to off-screen attachment.
+          const fb422Img = topEl.querySelectorAll('.swarm-att-thumb img')[4];
+          const fbOffImg = topEl.querySelectorAll('.swarm-att-thumb img')[5];
+          const svgBtn = topEl.querySelectorAll('.swarm-att-thumb')[3];
+          const pdfBadges = topEl.querySelectorAll('imp-badge').length;
+          for (const b of topEl.querySelectorAll('.swarm-att-thumb')) {
+            b.scrollIntoView({ block: 'center' });
+            await raf2();
+          }
+          await wait(80);
+          sc.scrollTop = sc.scrollHeight; await raf2(); await wait(80);
+          const offAfter = blobCalls.filter((c) => c.id === offId).map((c) => c.tw);
+
+          // Zoom opens full-res.
+          wideBtn.click();
+          await wait(60);
+          const zoomSrc = stage.querySelector('.swarm-aux-image')?.src || '';
+          const zoomIsFull = zoomSrc === fullUrl;
+          ov.close();
+
+          // Cookie-mode (non-sha256 s5e-wide) requests ?w=640 inline and full-res /api/blobs/s5e-wide on zoom.
+          const ckAtts = graph.parseMessageAttachments([{ blobId: 's5e-wide', name: 'ck.png', mime: 'image/png', width: 1200, height: 800 }]);
+          const ckArt = document.createElement('article'); ckArt.className = 'swarm-entry';
+          const ckEl = mkBody(ckAtts);
+          ckArt.appendChild(ckEl); stage.appendChild(ckArt);
+          await raf2(); await wait(60);
+          const ckInlineSrc = ckEl.querySelector('img')?.getAttribute('src') || '';
+          ckEl.querySelector('.swarm-att-thumb').click();
+          await wait(40);
+          const ckZoomSrc = stage.querySelector('.swarm-aux-image')?.getAttribute('src') || '';
+          ov.close();
+          attAc.abort();
+          stage.replaceChildren();
+
+          const twOf = (id) => blobCalls.filter((c) => c.id === id).map((c) => c.tw);
+          const allTargetsOk = blobCalls.length > 0 && blobCalls.every((c) => c.hasTarget && c.sameEl);
+
+          // 2. Real swarm.feed + swarm.thread: 10-pill sweep, 80ms dwell, j/k dwell, 0ms pointerdown dedup, P2 top-5 unread, gates & wipe.
+          const now = Date.UTC(2026, 11, 24, 8, 0, 0);
+          const mkPost = (id, text, seq, author = 'alice') => ({
+            id, tags: ['message', 'channel:main'], owner: (author === 'alice' ? 'human:' : 'agent:') + author,
+            body: { author, author_kind: author === 'alice' ? 'human' : 'agent', text, channel: 'main', seq, created_at: now + seq * 1000 },
+            version: 1, updated_at: now + seq * 1000,
+          });
+          const roots = Array.from({ length: 10 }, (_, i) => mkPost('rt-' + (i + 1), 'Topic ' + (i + 1), i + 1, 'alice'));
+          const selfReplies = roots.map((r, i) => mkPost(r.id + '-s1', 'Self note', 20 + i, 'alice'));
+          const baseEdges = roots.map((r, i) => ({ src: r.id + '-s1', dst: 'node:' + r.id, kind: 'replies_to', created_at: now + (20 + i) * 1000 }));
+          const threadGets = [];
+          const threadCounts = new Map();
+          const threadAborts = new Set();
+          const gates = new Map();
+          let activeLow = 0, maxActiveLow = 0;
+          const poolsPayload = { enabled: false, pools: [], paused: false, paused_by_external_override: false, config_writable: true };
+          const catPayload = { models: [{ id: 'm-a', label: 'A', source_plugin: 'p' }], default_model: 'm-a', source_plugins: ['p'] };
+          const client = createImpClient({
+            async fetch(input, init) {
+              const u = new URL(String(input), location.origin);
+              const sig = init?.signal;
+              const abErr = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+              if (sig?.aborted) throw abErr();
+              if (u.pathname === '/api/feed') {
+                const tr = u.searchParams.get('thread_root_id');
+                if (tr) {
+                  const low = init?.priority === 'low';
+                  threadGets.push({ tr, priority: init?.priority || '', store: u.searchParams.get('store_id') || 'default' });
+                  threadCounts.set(tr, (threadCounts.get(tr) || 0) + 1);
+                  if (low) { activeLow++; if (activeLow > maxActiveLow) maxActiveLow = activeLow; }
+                  let dec = false;
+                  const done = () => { if (!dec && low) { dec = true; activeLow--; } };
+                  try {
+                    const g = gates.get(tr);
+                    await new Promise((res, rej) => {
+                      const onAb = () => { threadAborts.add(tr); done(); rej(abErr()); };
+                      sig?.addEventListener('abort', onAb, { once: true });
+                      const fin = () => { sig?.removeEventListener('abort', onAb); res(); };
+                      if (g) g.then(fin); else setTimeout(fin, 40);
+                    });
+                    return new Response(JSON.stringify({
+                      channel: 'main', thread_root_id: tr,
+                      root: mkPost(tr, 'Topic ' + tr, 1, 'alice'),
+                      replies: [mkPost(tr + '-h1', 'Hydrated reply for ' + tr, 50, 'lead')],
+                      edges: [{ src: tr + '-h1', dst: 'node:' + tr, kind: 'replies_to', created_at: now + 50000 }],
+                      has_more: false, next_cursor: null,
+                    }), { status: 200, headers: { etag: 'W/"' + tr + '"', 'content-type': 'application/json' } });
+                  } finally { done(); }
+                }
+                return new Response(JSON.stringify({ channel: 'main', posts: [], edges: [], has_more: false, next_cursor: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+              }
+              if (u.pathname === '/api/roles/pools') return new Response(JSON.stringify(poolsPayload), { status: 200 });
+              if (u.pathname === '/api/models/catalog') return new Response(JSON.stringify(catPayload), { status: 200 });
+              if (u.pathname === '/api/waiting') return new Response(JSON.stringify({ as_of_seq: 1, items: [] }), { status: 200 });
+              return new Response('not found', { status: 404 });
+            },
+          });
+
+          const shell = document.createElement('div');
+          shell.dataset.widget = 'workbench.shell';
+          shell.style.cssText = 'display:flex;inline-size:100%;block-size:100%;overflow:hidden;';
+          const feedSlot = document.createElement('div'); feedSlot.style.cssText = 'flex:1 1 0;block-size:100%;display:flex;';
+          const thSlot = document.createElement('div'); thSlot.style.cssText = 'flex:0 0 360px;block-size:100%;display:flex;';
+          shell.append(feedSlot, thSlot); stage.appendChild(shell);
+          const h = createHarness({ nodes: [...roots, ...selfReplies], edges: baseEdges, hasMore: true, client, now: () => now, tickMs: 0 });
+          const fm = await h.mountWidget('swarm.feed', feedSlot, { view: 'chat', channel: 'main', selfId: 'alice' });
+          const tm = await h.mountWidget('swarm.thread', thSlot, { view: 'chat', thread: '', selfId: 'alice' });
+          await wait(120); await raf2();
+
+          const pills = [...feedSlot.querySelectorAll('.swarm-reply-bar')];
+          for (const p of pills) {
+            p.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+            await wait(10);
+            p.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse', relatedTarget: null }));
+          }
+          await wait(120);
+          const sweepGets = threadGets.length;
+
+          // Hover dwell >= 80ms on rt-10 -> warms L1 + pages -> click-through paints warm with 0 dup GET.
+          const pillOf = (id) => feedSlot.querySelector('article[data-message-id="' + id + '"] .swarm-reply-bar');
+          pillOf('rt-10').dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+          await wait(180);
+          const rt10Priority = threadGets.find((g) => g.tr === 'rt-10')?.priority || '';
+          fm.paramsSig.set({ view: 'chat', channel: 'main', thread: 'rt-10', selfId: 'alice' });
+          tm.paramsSig.set({ view: 'chat', thread: 'rt-10', selfId: 'alice' });
+          const rt10WarmFrame0 = (thSlot.textContent || '').includes('Hydrated reply for rt-10');
+          await wait(60);
+          const rt10Count = threadCounts.get('rt-10') || 0;
+
+          // 0ms pointerdown on rt-9 (gated) + mid-flight open -> coalesces to 1 GET.
+          let rel9 = null;
+          gates.set('rt-9', new Promise((r) => { rel9 = r; }));
+          pillOf('rt-9').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
+          await wait(15);
+          const rt9Immediate = threadCounts.get('rt-9') || 0;
+          fm.paramsSig.set({ view: 'chat', channel: 'main', thread: 'rt-9', selfId: 'alice' });
+          tm.paramsSig.set({ view: 'chat', thread: 'rt-9', selfId: 'alice' });
+          await wait(25);
+          rel9();
+          await wait(80);
+          const rt9Count = threadCounts.get('rt-9') || 0;
+          const rt9Loaded = (thSlot.textContent || '').includes('Hydrated reply for rt-9');
+
+          // Keyboard k dwell on imp-feed focuses rt-8 after scrolling/focusing rt-9.
+          await wait(180);
+          const feedEl = feedSlot.querySelector('imp-feed');
+          feedEl.scrollToItem('rt-9', { align: 'nearest', focus: true });
+          feedEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true }));
+          await wait(180);
+          const rt8Count = threadCounts.get('rt-8') || 0;
+
+          // Offline & saveData suppress pointerdown; store switch aborts in-flight synchronously.
+          h.state.setOffline(true);
+          pillOf('rt-7').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+          await wait(30);
+          const rt7Offline = threadCounts.get('rt-7') || 0;
+          h.state.setOffline(false);
+          Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: true, effectiveType: '4g' } });
+          pillOf('rt-7').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+          Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: false, effectiveType: '2g' } });
+          pillOf('rt-7').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+          await wait(30);
+          const rt7Saver = threadCounts.get('rt-7') || 0;
+          Object.defineProperty(navigator, 'connection', { configurable: true, value: { saveData: false, effectiveType: '4g' } });
+
+          // P2 idle top-5 unread (7 new unread threads rt-1..rt-7, rt-1 mentions @alice -> rt-1, rt-7, rt-6, rt-5, rt-4).
+          const beforeIdle = threadGets.length;
+          const uReplies = Array.from({ length: 7 }, (_, i) => mkPost('rt-' + (i + 1) + '-u1', i === 0 ? 'Ping @alice' : 'Update', 100 + i, 'lead'));
+          const uEdges = Array.from({ length: 7 }, (_, i) => ({ src: 'rt-' + (i + 1) + '-u1', dst: 'node:rt-' + (i + 1), kind: 'replies_to', created_at: now + (100 + i) * 1000 }));
+          h.state.setEdges([...baseEdges, ...uEdges]);
+          h.state.setNodes([...roots, ...selfReplies, ...uReplies]);
+          const idleDeadline = Date.now() + 8000;
+          while (threadGets.length - beforeIdle < 5 && Date.now() < idleDeadline) await wait(50);
+          await wait(250);
+          const idleTrs = threadGets.slice(beforeIdle).map((g) => g.tr);
+
+          // Store switch aborts in-flight prefetch synchronously.
+          gates.set('rt-2', new Promise(() => {}));
+          pillOf('rt-2').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+          await wait(15);
+          h.state.setStoreId('other-store');
+          const rt2AbortedSync = threadAborts.has('rt-2');
+          tm.unmount(); fm.unmount(); h.destroy();
+
+          // 3. Real swarm.agents roster hover dwell & 0ms pointerdown warm snap:swarm_agents.
+          pages.clear();
+          shell.replaceChildren();
+          const agSlot = document.createElement('div'); agSlot.style.cssText = 'flex:1 1 auto;block-size:100%;display:flex;';
+          shell.appendChild(agSlot);
+          window.history.replaceState({}, '', '/?view=agents');
+          const actors = [
+            { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead', 'model:m-a'], owner: 'system', version: 1, updated_at: now, body: { spec: { role: 'lead', model: 'm-a' }, meta: { status: 'working', heartbeat_ms: now } } },
+            { id: 'agent:worker1', tags: ['actor', 'agent', 'role:worker', 'model:m-a'], owner: 'system', version: 1, updated_at: now, body: { spec: { role: 'worker', model: 'm-a' }, meta: { status: 'idle', heartbeat_ms: now } } },
+          ];
+          const task = { id: 'task-s5e', tags: ['task', 'status:in_progress'], owner: 'agent:lead', version: 1, updated_at: now, body: { title: 'Warm agent detail', status: 'in_progress', owner: 'agent:lead' } };
+          const hAg = createHarness({ nodes: [...actors, task], client, now: () => now, tickMs: 0 });
+          const am = await hAg.mountWidget('swarm.agents', agSlot, { view: 'agents', agent: '', selfId: 'alice' });
+          await wait(80); await raf2();
+          const snapKeys = () => (pages.get('snap:swarm_agents')?.payload?.details || []).map(([k]) => k);
+          const leadRow = agSlot.querySelector('.swarm-agent-row[data-agent-id="lead"]');
+          const w1Row = agSlot.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
+          leadRow.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+          await wait(15);
+          leadRow.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse', relatedTarget: null }));
+          await wait(110);
+          const agAfterSweep = snapKeys();
+          leadRow.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+          await wait(120);
+          const agAfterHover = snapKeys();
+          const leadHasTask = JSON.stringify(pages.get('snap:swarm_agents')?.payload?.details || []).includes('Warm agent detail');
+          w1Row.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }));
+          await wait(15);
+          const agAfterDown = snapKeys();
+          am.unmount(); hAg.destroy();
+          stage.replaceChildren();
+
+          return {
+            wideTw: twOf(wideId), midTw: twOf(midId), smTw: twOf(smId), svgTw: twOf(svgId),
+            fb422Tw: twOf(fb422), fbOffTw: twOf(fbOff), offBefore, offAfter, allTargetsOk,
+            thumbCls: Number(thumbCls.toFixed(5)),
+            rectDelta: Math.abs(rectAfter.width - rectBefore.width) + Math.abs(rectAfter.height - rectBefore.height),
+            wideNat: wideImg.naturalWidth, fb422Nat: fb422Img.naturalWidth, fbOffNat: fbOffImg.naturalWidth,
+            svgOffline: svgBtn.dataset.offline, pdfBadges, zoomIsFull, ckInlineSrc, ckZoomSrc,
+            pillCount: pills.length, sweepGets, rt10Priority, rt10WarmFrame0, rt10Count,
+            rt9Immediate, rt9Count, rt9Loaded, rt8Count, rt7Offline, rt7Saver,
+            idleTrs, maxActiveLow, rt2AbortedSync,
+            agAfterSweep, agAfterHover, leadHasTask, agAfterDown,
+            errors: [...(window.__w4Errors || [])],
+          };
+        } finally {
+          if (prevCache === undefined) delete globalThis[sym]; else globalThis[sym] = prevCache;
+          if (prevConnDesc) Object.defineProperty(navigator, 'connection', prevConnDesc); else delete navigator.connection;
+          URL.revokeObjectURL(thumbUrl); URL.revokeObjectURL(fullUrl);
+          window.history.replaceState({}, '', '/');
+        }
+      })()`);
+
+      const deskJson = JSON.stringify(desk);
+      assert.deepEqual(desk['errors'], [], deskJson);
+      assert.deepEqual(desk['wideTw'], [640, null], `desktop wide inline=640, zoom=full: ${deskJson}`);
+      assert.deepEqual(desk['midTw'], [null]);
+      assert.deepEqual(desk['smTw'], [null]);
+      assert.deepEqual(desk['svgTw'], [null]);
+      assert.deepEqual(desk['fb422Tw'], [640, null]);
+      assert.deepEqual(desk['fbOffTw'], [640, null]);
+      assert.equal(desk['offBefore'], 0, 'off-screen attachment deferred before scroll');
+      assert.deepEqual(desk['offAfter'], [640], 'off-screen attachment loads after scroll');
+      assert.equal(desk['allTargetsOk'], true, 'target & element equal <img>');
+      assert.equal(desk['thumbCls'], 0, '0 CLS on delayed thumbnail decode');
+      assert.ok(Number(desk['rectDelta']) <= 0.5, `rectDelta=${String(desk['rectDelta'])}`);
+      assert.equal(desk['wideNat'], 640);
+      assert.equal(desk['fb422Nat'], 1440);
+      assert.equal(desk['fbOffNat'], 1440);
+      assert.equal(desk['svgOffline'], '1');
+      assert.equal(desk['pdfBadges'], 1);
+      assert.equal(desk['zoomIsFull'], true);
+      assert.equal(desk['ckInlineSrc'], '/api/blobs/s5e-wide?w=640');
+      assert.equal(desk['ckZoomSrc'], '/api/blobs/s5e-wide');
+      assert.equal(desk['pillCount'], 10);
+      assert.equal(desk['sweepGets'], 0, '10-pill <80ms sweep fires 0 prefetches');
+      assert.equal(desk['rt10Priority'], 'low');
+      assert.equal(desk['rt10WarmFrame0'], true);
+      assert.equal(desk['rt10Count'], 1);
+      assert.equal(desk['rt9Immediate'], 1);
+      assert.equal(desk['rt9Count'], 1);
+      assert.equal(desk['rt9Loaded'], true);
+      assert.equal(desk['rt8Count'], 1, 'keyboard k dwell prefetches rt-8');
+      assert.equal(desk['rt7Offline'], 0);
+      assert.equal(desk['rt7Saver'], 0);
+      assert.deepEqual(desk['idleTrs'], ['rt-1', 'rt-7', 'rt-6', 'rt-5', 'rt-4'], deskJson);
+      assert.ok(Number(desk['maxActiveLow']) <= 2, `maxActiveLow=${String(desk['maxActiveLow'])}`);
+      assert.equal(desk['rt2AbortedSync'], true);
+      assert.deepEqual(desk['agAfterSweep'], []);
+      assert.deepEqual(desk['agAfterHover'], ['agent:lead']);
+      assert.equal(desk['leadHasTask'], true);
+      assert.deepEqual(desk['agAfterDown'], ['agent:lead', 'agent:worker1']);
+
+      // Compact mobile (443x862): wide & 500px use ?w=320, 320px stays full-res, zoom opens full-res.
+      await setViewport(session, 443, 862, true);
+      await session.eval('window.dispatchEvent(new Event("resize"))');
+      const mob = await session.eval<{ srcs: string[]; zoomSrc: string }>(`(async () => {
+        const msgBody = await import('@plugin/swarm/message_body.js');
+        const graph = await import('@plugin/swarm/graph.js');
+        const stage = document.getElementById('stage'); stage.replaceChildren();
+        const ac = new AbortController();
+        const ov = msgBody.createAuxOverlayController(stage, ac.signal, { onFrameChord() {} });
+        const atts = graph.parseMessageAttachments([
+          { blobId: 's5e-wide', name: 'w.png', mime: 'image/png', width: 1440, height: 900 },
+          { blobId: 's5e-mid', name: 'm.jpg', mime: 'image/jpeg', width: 500, height: 300 },
+          { blobId: 's5e-sm', name: 's.png', mime: 'image/png', width: 320, height: 200 },
+        ]);
+        const mArt = document.createElement('article'); mArt.className = 'swarm-entry';
+        const el = msgBody.renderRichBody(document, {
+          id: 'm-mob', body: '', status: 'sent', cites: [], about: [], mentions: [], tags: [], attachments: atts,
+        }, { getKnowledge: () => new Map(), onZoomImage: (a, b) => ov.zoomImage(a, b), signal: ac.signal });
+        mArt.appendChild(el); stage.appendChild(mArt);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => setTimeout(r, 60));
+        const srcs = [...el.querySelectorAll('img')].map((i) => i.getAttribute('src') || '');
+        el.querySelector('.swarm-att-thumb').click();
+        await new Promise((r) => setTimeout(r, 30));
+        const zoomSrc = stage.querySelector('.swarm-aux-image')?.getAttribute('src') || '';
+        ov.close(); ac.abort(); stage.replaceChildren();
+        return { srcs, zoomSrc };
+      })()`);
+      assert.deepEqual(mob.srcs, ['/api/blobs/s5e-wide?w=320', '/api/blobs/s5e-mid?w=320', '/api/blobs/s5e-sm']);
+      assert.equal(mob.zoomSrc, '/api/blobs/s5e-wide');
+
+      console.log(`S5E_CDP_RECEIPTS ${JSON.stringify({ thumbCls: desk['thumbCls'], offBefore: desk['offBefore'], offAfter: desk['offAfter'], sweepGets: desk['sweepGets'], rt10Count: desk['rt10Count'], rt9Count: desk['rt9Count'], rt8Count: desk['rt8Count'], idleTrs: desk['idleTrs'], maxActiveLow: desk['maxActiveLow'], rt2AbortedSync: desk['rt2AbortedSync'], mobSrcs: mob.srcs })}`);
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-353: morphs working <imp-toast> at 0ms for waiting clear, inline model switch (SSE-safe rollback), and agent lifecycle', async () => {
+    assert.ok(cdp && server);
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    const res = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const { clearToasts } = await import('@imp/components/toast.js');
+      const { defineSelect } = await import('@imp/components/select.js');
+      const { signal } = await import('@imp/core/reactive.js');
+      const waiting = await import('@plugin/swarm/waiting.js');
+      const crud = await import('@plugin/swarm/agent_crud.js');
+      const lc = await import('@plugin/swarm/agent_lifecycle.js');
+      defineSelect();
+      clearToasts();
+      const live = () => [...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed);
+      const tick = () => new Promise((r) => setTimeout(r, 20));
+      const ac = new AbortController();
+
+      // 1. waiting.clearSources: 0ms pendingClear + working toast -> ok morph, then 409 warn + re-sync.
+      let relW, failW = false, resyncs = 0;
+      const ws = waiting.createWaitingStore({
+        autoSync: false,
+        api: {
+          async listActive() { resyncs++; return { asOfSeq: 2, items: [] }; },
+          async clearNode({ nodeId }) {
+            await new Promise((r) => { relW = r; });
+            if (failW) throw Object.assign(new Error('cas'), { status: 409 });
+            return { nodeId, version: 2, changed: true, waitingOn: [] };
+          },
+        },
+      });
+      ws.watch({ doc: document, ctx: { signal: ac.signal, state: { sync: signal({ phase: 'live', storeId: 'default', lastSeq: 1 }) } }, nodeQueries: [] });
+      await tick();
+      const wp1 = ws.clearSources([{ nodeId: 'm1', waitTarget: 'human:alice' }], { doc: document });
+      const wt1 = live().at(-1);
+      const w0 = { pending: ws.state.peek().pendingClears.size, tone: wt1?.tone, dur: wt1?.duration };
+      relW(); await wp1;
+      const w1 = { same: live().at(-1) === wt1, tone: wt1?.tone, msg: wt1?.message };
+      failW = true;
+      const wp2 = ws.clearSources([{ nodeId: 'm2', waitTarget: 'human:alice' }], { doc: document });
+      const wt2 = live().at(-1);
+      relW(); await wp2; await tick();
+      const w2 = { same: live().at(-1) === wt2, tone: wt2?.tone, pending: ws.state.peek().pendingClears.size, resyncs };
+      clearToasts();
+
+      // 2. commitInlineModelChange: 0ms value + info toast -> SSE updates base to m-sse -> 409 restores m-sse + warn; 200 -> ok.
+      const sel = document.createElement('imp-select');
+      const cat = { models: [{ id: 'm-a', label: 'A' }, { id: 'm-b', label: 'B' }, { id: 'm-sse', label: 'S' }], defaultModel: 'm-a' };
+      let relM, mCalls = 0;
+      const api = { setAgentModel: () => { mCalls++; return new Promise((r) => { relM = r; }); } };
+      const row = { id: 'alpha', role: 'worker', model: 'm-a', isPool: false };
+      crud.syncInlineModelSelect(sel, row, cat, api, false);
+      crud.commitInlineModelChange(sel, new CustomEvent('imp-change', { detail: { value: 'm-b' } }), ac.signal, row, api, 'm-a', false, () => {});
+      crud.commitInlineModelChange(sel, new CustomEvent('imp-change', { detail: { value: 'm-sse' } }), ac.signal, row, api, 'm-a', false, () => {});
+      const mt1 = live().at(-1);
+      crud.syncInlineModelSelect(sel, { ...row, model: 'm-sse' }, cat, api, false);
+      const m0 = { val: sel.value, calls: mCalls, tone: mt1?.tone, dur: mt1?.duration };
+      relM({ ok: false, status: 409, error: 'conflict' });
+      await tick();
+      const m1 = { val: sel.value, tone: mt1?.tone, same: live().at(-1) === mt1 };
+      crud.commitInlineModelChange(sel, new CustomEvent('imp-change', { detail: { value: 'm-b' } }), ac.signal, { ...row, model: 'm-sse' }, api, 'm-sse', false, (_d, s) => s({ tone: 'ok', message: 'Updated model for @alpha' }));
+      const mt2 = live().at(-1);
+      relM({ ok: true, status: 200, data: { agent: { id: 'alpha' } } });
+      await tick();
+      const m2 = { val: sel.value, tone: mt2?.tone, msg: mt2?.message, same: live().at(-1) === mt2 };
+      clearToasts();
+
+      // 3. createAgentLifecycleController: 0ms info toast -> 500 danger, 409 warn, 200 ok.
+      let relL;
+      const ctrl = lc.createAgentLifecycleController(document, ac.signal, {
+        api: { stopAgent: () => new Promise((r) => { relL = r; }) },
+      });
+      const lp1 = ctrl.execute('alpha', 'stop');
+      const lt1 = live().at(-1);
+      const l0 = { tone: lt1?.tone, dur: lt1?.duration };
+      relL({ ok: false, status: 500, error: 'boom' }); await lp1;
+      const lp2 = ctrl.execute('alpha', 'stop');
+      const lt2 = live().at(-1);
+      relL({ ok: false, status: 409, error: 'busy' }); await lp2;
+      const lp3 = ctrl.execute('alpha', 'stop');
+      const lt3 = live().at(-1);
+      relL({ ok: true, status: 200, data: { principal: 'agent:alpha', action: 'stop' } }); await lp3;
+      const lTones = [lt1?.tone, lt2?.tone, lt3?.tone];
+      ac.abort(); clearToasts();
+      return { w0, w1, w2, m0, m1, m2, l0, lTones };
+    })()`);
+    assert.deepEqual(res['w0'], { pending: 1, tone: 'info', dur: 0 });
+    assert.deepEqual(res['w1'], { same: true, tone: 'neutral', msg: 'Wait cleared' });
+    assert.deepEqual(res['w2'], { same: true, tone: 'warn', pending: 0, resyncs: 1 });
+    assert.deepEqual(res['m0'], { val: 'm-b', calls: 1, tone: 'info', dur: 0 });
+    assert.deepEqual(res['m1'], { val: 'm-sse', tone: 'warn', same: true });
+    assert.deepEqual(res['m2'], { val: 'm-b', tone: 'ok', msg: 'Updated model for @alpha', same: true });
+    assert.deepEqual(res['l0'], { tone: 'info', dur: 0 });
+    assert.deepEqual(res['lTones'], ['danger', 'warn', 'ok']);
+    assert.deepEqual(pageExceptions.slice(excBefore), []);
+    assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
   });
 });

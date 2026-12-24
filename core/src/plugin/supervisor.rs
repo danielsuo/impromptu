@@ -205,6 +205,11 @@ pub fn build_plugin_command<T>(
     }
     scrub_std_child_env(&mut c, &[]);
     c.envs(&spec.env);
+    if !spec.scoped_secrets.is_empty() {
+        let dec = spec.setup.as_ref().map(|s| s.declared_env_vars());
+        let d = dec.as_deref().unwrap_or(&[]);
+        crate::child::inject_scoped_std_child_env(&mut c, d, &spec.scoped_secrets)?;
+    }
     c.env("IMP_DIE_WITH_PARENT", "1");
     c.env("IMP_PLUGIN_NAME", &spec.name);
     if !spec.root_dir.as_os_str().is_empty() {
@@ -747,12 +752,18 @@ pub struct PluginChildHandle {
     supports_config_reload: AtomicBool,
 }
 
-fn push_stderr_line(tail: &Mutex<VecDeque<String>>, line: &str) {
+fn push_stderr_line(pname: &str, tail: &Mutex<VecDeque<String>>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    let clean = crate::redact::redact_secrets(t);
+    eprintln!("[plugin:{pname}] {clean}");
     let mut g = lock_or_recover(tail);
     if g.len() >= STDERR_TAIL_LINES {
         g.pop_front();
     }
-    g.push_back(line.to_string());
+    g.push_back(clean);
 }
 
 pub fn prepare_inproc_spec<T: Clone>(spec: &PluginSpec<T>, agent_id: &str) -> PluginSpec<T> {
@@ -808,7 +819,9 @@ impl PluginChildHandle {
         }
         let mut cmd = build_plugin_command(&spec.cmd, spec, agent_id)?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut group = ChildProcessGroup::spawn(cmd, true)
+        let mut group = tokio::task::spawn_blocking(move || ChildProcessGroup::spawn(cmd, true))
+            .await
+            .map_err(|e| format!("plugin '{}' spawn task failed: {e}", spec.name))?
             .map_err(|e| format!("plugin '{}' spawn failed: {e}", spec.name))?;
         let pid_val = group.id();
         let (stdin, stdout, stderr) = group
@@ -824,11 +837,7 @@ impl PluginChildHandle {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        eprintln!("[plugin:{pname}] {t}");
-                        push_stderr_line(&tail, t);
-                    }
+                    push_stderr_line(&pname, &tail, &line);
                 }
             })
         });
@@ -861,7 +870,12 @@ impl PluginChildHandle {
     where
         F: FnOnce(&PluginSpec, ActiveStateSlot) -> Result<RpcRegistry, String>,
     {
-        let launch_spec = prepare_inproc_spec(spec, agent_id);
+        let mut launch_spec = prepare_inproc_spec(spec, agent_id);
+        let scoped = std::mem::take(&mut launch_spec.scoped_secrets);
+        if !scoped.is_empty() {
+            let dec = launch_spec.setup.as_ref().map(|s| s.declared_env_vars());
+            crate::child::apply_scoped_secrets(dec.as_deref().unwrap_or(&[]), &scoped, |_, _| {})?;
+        }
         let state_slot = ActiveStateSlot::default();
         let host_reg = build_reg(&launch_spec, state_slot.clone())?;
         let (host_io, plugin_io) = tokio::io::duplex(INPROC_DUPLEX_BUFFER_BYTES);
@@ -870,15 +884,13 @@ impl PluginChildHandle {
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let tail = stderr_tail.clone();
         let pname = launch_spec.name.clone();
-        let launch = InprocLaunch { spec: launch_spec.clone(), agent_id: agent_id.to_string() };
+        let mut spec = launch_spec.clone();
+        spec.scoped_secrets = scoped;
+        let launch = InprocLaunch { spec, agent_id: agent_id.to_string() };
         let factory = entry.factory;
         let inproc_task = tokio::spawn(async move {
             if let Err(e) = factory(launch, pr, pw).await {
-                let t = e.trim();
-                if !t.is_empty() {
-                    eprintln!("[plugin:{pname}] {t}");
-                    push_stderr_line(&tail, t);
-                }
+                push_stderr_line(&pname, &tail, &e);
             }
         });
         let peer = RpcPeer::spawn(BufReader::new(hr), hw, host_reg);

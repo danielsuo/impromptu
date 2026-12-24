@@ -243,7 +243,7 @@ function resolveServedFile(urlPath: string): string | null {
   if (clean.includes('..')) return null;
   const distCandidate = clean
     .replace(/^ui\/(core|components|theme)\/([^/]+\.js)$/, 'ui/$1/dist/$2')
-    .replace(/^ui\/core\/(webmcp)\/([^/]+\.js)$/, 'ui/core/$1/dist/$2')
+    .replace(/^ui\/core\/(host|webmcp)\/([^/]+\.js)$/, 'ui/core/$1/dist/$2')
     .replace(/^plugins\/models\/ui\/([^/]+\.js)$/, 'plugins/models/ui/dist/$1');
   for (const rel of [distCandidate, clean]) {
     const abs = join(ROOT, rel);
@@ -1535,7 +1535,7 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       const constrainedShowsModelCount = Boolean(flashRow) && Number(view.querySelector('[data-part="ep-group-count"]')?.textContent?.trim() ?? '0') >= 1;
 
       // 3. P1-3: Transient error on set_default surfaces danger toast and NEVER latches view.readOnly;
-      // and when models.set_default is unregistered (E_NOT_FOUND), falls back to workbench.model.set { model }.
+      // models.set_default is exclusively owned by plugins/models (no legacy workbench.model.set fallback).
       failNext = true;
       view.inspectPool('gemini:api:pro');
       await new Promise((r) => setTimeout(r, 25));
@@ -1549,9 +1549,9 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
       dispatcher.registerCommand(
         null,
         {
-          id: 'workbench.model.set',
+          id: 'models.set_default',
           title: 'Set model',
-          description: 'Workbench default model command',
+          description: 'Models plugin default model command',
           door: 'two-way',
           capabilities: ['plugin.action:models'],
           argsSchema: { type: 'object', additionalProperties: false, required: ['model'], properties: { model: { type: 'string' } } },
@@ -4837,6 +4837,834 @@ describe('plugins/models/ui headless Chrome CDP suite', { skip: !chromeBin }, ()
         globalThis.__ctx6418?.shell.remove();
         delete globalThis.__ctx6418;
       `);
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
+  });
+
+  it('task-6760: skips slot DOM rebuilds on age ticks/identical snapshots, avoids JSON.stringify, and defers while hidden/detached', async () => {
+    const res = await cdp.eval<{
+      initAge: string;
+      tickCreates: number;
+      tickStringifies: number;
+      samePanelOnTick: boolean;
+      sameTabsOnTick: boolean;
+      sameCardOnTick: boolean;
+      tickedAge: string;
+      tickedAgeTitle: string;
+      metricStringifies: number;
+      rebuiltOnMetric: boolean;
+      hasOvlAfterMetric: boolean;
+      hiddenCreates: number;
+      hiddenStringifies: number;
+      samePanelWhileHidden: boolean;
+      titleWhileHidden: string;
+      titleAfterReveal: string;
+      detachedCreates: number;
+      titleAfterReconnect: string;
+      staleTitleUpdated: boolean;
+    }>(`
+      const { modelsUi } = globalThis.__test;
+      const BASE = 1_798_000_000_000;
+      const UPDATED = BASE - 120_000;
+      const mkSnap = (nowMs, opts = {}) => modelsUi.evaluateQuotaRisk({
+        profiles: [
+          {
+            bucket_key: 'slot:s1',
+            bucket_id: 's1',
+            display_name: opts.name ?? 'slot-alpha',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: opts.updatedMs ?? UPDATED,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              metrics5m: opts.noMetrics ? [] : [
+                {
+                  id: 'qps', label: 'QPS',
+                  usage: opts.usage ?? 0, level: 8, unit: 'req/s',
+                  shareLimit: 0.25, shareUsage: (opts.usage ?? 0) / 32, pool: 32,
+                  tsMs: UPDATED,
+                },
+              ],
+              guardrail: { slotId: 's1', endpointOverloaded: Boolean(opts.ovl), updatedMs: opts.updatedMs ?? UPDATED, dims: {} },
+            },
+          },
+          {
+            bucket_key: 'slot:s2',
+            bucket_id: 's2',
+            display_name: 'slot-beta',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: UPDATED,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              metrics5m: [
+                { id: 'qps', label: 'QPS', usage: 1, level: 10, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.025, pool: 40, tsMs: UPDATED },
+              ],
+              guardrail: { slotId: 's2', endpointOverloaded: false, updatedMs: UPDATED, dims: {} },
+            },
+          },
+        ],
+      }, { nowMs, window: '5m' });
+
+      const pane = document.createElement('div');
+      const view = document.createElement('imp-models-quota-view');
+      pane.append(view);
+      document.body.append(pane);
+      view.scope = 'shared-slot';
+      view.snapshot = mkSnap(BASE);
+      await new Promise((r) => requestAnimationFrame(r));
+
+      const panel0 = view.querySelector('[data-part="slot-guardrails-panel"]');
+      const tabs0 = view.querySelector('[data-part="slot-window-tabs"]');
+      const card0 = view.querySelector('[data-part="slot-card"][data-bucket-key="slot:s1"]');
+      const age0 = card0.querySelector('[data-part="slot-compact-age"]');
+      const initAge = age0?.textContent ?? '';
+
+      const origCreate = document.createElement;
+      const origStr = JSON.stringify;
+      let creates = 0;
+      let stringifies = 0;
+      let spy = false;
+      document.createElement = function (...a) { if (spy) creates++; return origCreate.apply(this, a); };
+      JSON.stringify = function (...a) { if (spy) stringifies++; return origStr.apply(this, a); };
+      try {
+        // 1. Identical fresh snapshot + 5 one-second age ticks: 0 createElement, 0 JSON.stringify, age patched in place.
+        const tickSnaps = [0, 1000, 2000, 3000, 4000, 5000].map((dt) => mkSnap(BASE + dt));
+        creates = 0; stringifies = 0; spy = true;
+        for (const s of tickSnaps) view.snapshot = s;
+        spy = false;
+        const tickCreates = creates;
+        const tickStringifies = stringifies;
+        const samePanelOnTick = view.querySelector('[data-part="slot-guardrails-panel"]') === panel0;
+        const sameTabsOnTick = view.querySelector('[data-part="slot-window-tabs"]') === tabs0;
+        const sameCardOnTick = view.querySelector('[data-part="slot-card"][data-bucket-key="slot:s1"]') === card0;
+        const tickedAge = age0?.textContent ?? '';
+        const tickedAgeTitle = age0?.title ?? '';
+
+        // 2. Real metric/overload change rebuilds panel with 0 JSON.stringify.
+        const metricSnap = mkSnap(BASE + 6000, { usage: 4, ovl: true });
+        creates = 0; stringifies = 0; spy = true;
+        view.snapshot = metricSnap;
+        spy = false;
+        const metricStringifies = stringifies;
+        const panel1 = view.querySelector('[data-part="slot-guardrails-panel"]');
+        const rebuiltOnMetric = panel1 !== panel0;
+        const hasOvlAfterMetric = Boolean(
+          [...view.querySelectorAll('[data-bucket-key="slot:s1"] imp-badge')].some((b) => b.textContent?.trim() === 'Ovl'),
+        );
+
+        // 3. Hidden ancestor pane defers DOM rebuilds completely and flushes on reveal.
+        pane.hidden = true;
+        const hiddenSnaps = [1, 2, 3, 4, 5].map((i) => mkSnap(BASE + 6000 + i * 1000, { usage: i, name: 'slot-hidden-' + i }));
+        creates = 0; stringifies = 0; spy = true;
+        for (const s of hiddenSnaps) view.snapshot = s;
+        spy = false;
+        const hiddenCreates = creates;
+        const hiddenStringifies = stringifies;
+        const samePanelWhileHidden = view.querySelector('[data-part="slot-guardrails-panel"]') === panel1;
+        const titleWhileHidden = view.querySelector('[data-bucket-key="slot:s1"] [data-part="slot-title-btn"]')?.textContent ?? '';
+
+        pane.hidden = false;
+        await new Promise((r) => requestAnimationFrame(r));
+        const titleAfterReveal = view.querySelector('[data-bucket-key="slot:s1"] [data-part="slot-title-btn"]')?.textContent ?? '';
+
+        // 4. Stale slot without peak metric still updates its Stale badge title when freshnessText changes.
+        const stale1 = mkSnap(BASE, { updatedMs: BASE - 3_600_000, noMetrics: true });
+        const stale2 = mkSnap(BASE + 120_000, { updatedMs: BASE - 3_600_000, noMetrics: true });
+        view.snapshot = stale1;
+        const sb1 = [...view.querySelectorAll('[data-bucket-key="slot:s1"] imp-badge')].find((b) => b.textContent?.trim() === 'Stale')?.title ?? '';
+        view.snapshot = stale2;
+        const sb2 = [...view.querySelectorAll('[data-bucket-key="slot:s1"] imp-badge')].find((b) => b.textContent?.trim() === 'Stale')?.title ?? '';
+        const staleTitleUpdated = sb1.length > 0 && sb2.length > 0 && sb1 !== sb2;
+
+        // 5. Detached snapshot does 0 createElement and flushes on reconnect.
+        view.remove();
+        const detSnap = mkSnap(BASE + 20_000, { name: 'slot-reconnected' });
+        creates = 0; spy = true;
+        view.snapshot = detSnap;
+        spy = false;
+        const detachedCreates = creates;
+        pane.append(view);
+        await new Promise((r) => requestAnimationFrame(r));
+        const titleAfterReconnect = view.querySelector('[data-bucket-key="slot:s1"] [data-part="slot-title-btn"]')?.textContent ?? '';
+
+        pane.remove();
+        return {
+          initAge, tickCreates, tickStringifies, samePanelOnTick, sameTabsOnTick, sameCardOnTick,
+          tickedAge, tickedAgeTitle, metricStringifies, rebuiltOnMetric, hasOvlAfterMetric,
+          hiddenCreates, hiddenStringifies, samePanelWhileHidden, titleWhileHidden, titleAfterReveal,
+          detachedCreates, titleAfterReconnect, staleTitleUpdated,
+        };
+      } finally {
+        document.createElement = origCreate;
+        JSON.stringify = origStr;
+        pane.remove();
+      }
+    `);
+    assert.equal(res.initAge, '2m ago');
+    assert.equal(res.tickCreates, 0, 'age-only ticks must allocate zero DOM elements');
+    assert.equal(res.tickStringifies, 0, 'age-only ticks must invoke zero JSON.stringify');
+    assert.equal(res.samePanelOnTick, true, 'slot panel identity preserved across age ticks');
+    assert.equal(res.sameTabsOnTick, true, 'slot-window-tabs identity preserved across age ticks');
+    assert.equal(res.sameCardOnTick, true, 'slot card identity preserved across age ticks');
+    assert.equal(res.tickedAge, '2m 5s ago');
+    assert.equal(res.tickedAgeTitle, 'Updated 2m 5s ago');
+    assert.equal(res.metricStringifies, 0, 'slot rebuild must not invoke slotNodeSig JSON.stringify');
+    assert.equal(res.rebuiltOnMetric, true, 'real metric/overload change must rebuild panel');
+    assert.equal(res.hasOvlAfterMetric, true, 'overload badge rendered after rebuild');
+    assert.equal(res.hiddenCreates, 0, 'hidden quota view must defer DOM creation');
+    assert.equal(res.hiddenStringifies, 0, 'hidden quota view must not stringify');
+    assert.equal(res.samePanelWhileHidden, true);
+    assert.equal(res.titleWhileHidden, 'slot-alpha');
+    assert.equal(res.titleAfterReveal, 'slot-hidden-5', 'deferred snapshot must flush on reveal');
+    assert.equal(res.staleTitleUpdated, true, 'stale-only badge title must refresh when freshnessText changes');
+    assert.equal(res.detachedCreates, 0, 'detached quota view must not create DOM');
+    assert.equal(res.titleAfterReconnect, 'slot-reconnected', 'detached snapshot must flush on reconnect');
+    assert.deepEqual(cdp.consoleErrors, []);
+    assert.deepEqual(cdp.pageErrors, []);
+  });
+
+  it('task-343 (S5c): HTTP zero usage_events, single-flight pill+page, frame-0 peekPage SWR, 4-way 120ms quiet loading, gated Clear filters, scoped DOM wipe & CLS <= 0.01', async () => {
+    cdp.consoleErrors.length = 0;
+    cdp.pageErrors.length = 0;
+    const shotDir = process.env['QUOTA_SCREENSHOT_DIR'];
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    try {
+      // 1. 4-way empty/loading state (incl. reduced-motion 0-120ms quiet gate), gated Clear filters, & pre-seeded q.
+      await cdp.setViewport(1440, 900, false);
+      const states = await cdp.eval<{
+        t0State: string;
+        t0LoadingHidden: boolean;
+        t0LoadingShown: boolean;
+        t0StateCardHidden: boolean;
+        t0ContentHidden: boolean;
+        t0HasClear: boolean;
+        t60LoadingHidden: boolean;
+        t180LoadingHidden: boolean;
+        t180LoadingShown: boolean;
+        t180SkelOpacity: string;
+        emptyState: string;
+        emptyHasClear: boolean;
+        emptyTabHidden: boolean;
+        allExclLabel: string;
+        allExclHasClear: boolean;
+        filteredVisible: boolean;
+        filteredLabel: string;
+        afterClearRows: number;
+        afterClearHidden: boolean;
+        afterClearHasClear: boolean;
+        seededSearchVal: string;
+        seededRows: number;
+      }>(`
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const raf = () => new Promise((r) => requestAnimationFrame(r));
+        const prevMotion = document.documentElement.getAttribute('data-motion');
+        document.documentElement.setAttribute('data-motion', 'reduced');
+        const host = document.createElement('div');
+        document.body.append(host);
+        try {
+          const v = document.createElement('imp-models-quota-view');
+          v.loading = true;
+          host.append(v);
+          const loadingEl = v.querySelector('[data-part="loading"]');
+          const stateCard = v.querySelector(':scope > imp-state-card');
+          const content = v.querySelector('[data-part="content"]');
+          const tabEmpty = v.querySelector('[data-part="tab-empty"]');
+          const t0State = v.dataset.state || '';
+          const t0LoadingHidden = loadingEl.hidden;
+          const t0LoadingShown = v.hasAttribute('data-loading-shown');
+          const t0StateCardHidden = stateCard.hidden;
+          const t0ContentHidden = content.hidden;
+          const t0HasClear = /Clear filter/i.test(v.textContent || '');
+          await sleep(60);
+          const t60LoadingHidden = loadingEl.hidden;
+          await sleep(120);
+          await raf();
+          const t180LoadingHidden = loadingEl.hidden;
+          const t180LoadingShown = v.hasAttribute('data-loading-shown');
+          const t180SkelOpacity = getComputedStyle(loadingEl.querySelector('imp-skeleton')).opacity;
+
+          const NOW = 1_800_000_000_000;
+          v.setData({ profiles: [], models: [] }, { nowMs: NOW });
+          const emptyState = v.dataset.state || '';
+          const emptyHasClear = /Clear filter/i.test(v.textContent || '');
+          const emptyTabHidden = tabEmpty.hidden;
+
+          v.scope = 'models';
+          v.setData({
+            profiles: [],
+            models: [{ id: 'alpha:old', display_name: 'Alpha Old', provider: 'alpha', available: false, status: 'deprecated' }],
+          }, { nowMs: NOW });
+          const allExclLabel = v.querySelector('[data-part="tab-empty-label"]').textContent || '';
+          const allExclHasClear = /Clear filter/i.test(v.textContent || '');
+
+          v.setData({
+            profiles: [],
+            models: [
+              { id: 'alpha:one', display_name: 'Alpha One', provider: 'alpha', available: true, status: 'live' },
+              { id: 'alpha:two', display_name: 'Alpha Two', provider: 'alpha', available: true, status: 'live' },
+            ],
+          }, { nowMs: NOW });
+          v.query = 'no-such-model';
+          const filteredVisible = !tabEmpty.hidden && !v.querySelector('[data-part="tab-empty-action"]').hidden;
+          const filteredLabel = v.querySelector('[data-part="tab-empty-label"]').textContent || '';
+          v.querySelector('[data-part="tab-empty-action"]').click();
+          await raf();
+          const afterClearRows = v.querySelectorAll('[data-part="ep-row"]').length;
+          const afterClearHidden = tabEmpty.hidden;
+          const afterClearHasClear = /Clear filter/i.test(v.textContent || '');
+
+          const v2 = document.createElement('imp-models-quota-view');
+          v2.scope = 'models';
+          v2.query = 'Alpha Two';
+          v2.setData({
+            profiles: [],
+            models: [
+              { id: 'alpha:one', display_name: 'Alpha One', provider: 'alpha', available: true, status: 'live' },
+              { id: 'alpha:two', display_name: 'Alpha Two', provider: 'alpha', available: true, status: 'live' },
+            ],
+          }, { nowMs: NOW });
+          host.replaceChildren(v2);
+          const seededSearchVal = v2.querySelector('[data-part="search"]').value;
+          const seededRows = v2.querySelectorAll('[data-part="ep-row"]').length;
+
+          return {
+            t0State, t0LoadingHidden, t0LoadingShown, t0StateCardHidden, t0ContentHidden, t0HasClear,
+            t60LoadingHidden, t180LoadingHidden, t180LoadingShown, t180SkelOpacity,
+            emptyState, emptyHasClear, emptyTabHidden,
+            allExclLabel, allExclHasClear,
+            filteredVisible, filteredLabel, afterClearRows, afterClearHidden, afterClearHasClear,
+            seededSearchVal, seededRows,
+          };
+        } finally {
+          host.remove();
+          if (prevMotion === null) document.documentElement.removeAttribute('data-motion');
+          else document.documentElement.setAttribute('data-motion', prevMotion);
+        }
+      `);
+      assert.equal(states.t0State, 'loading');
+      assert.equal(states.t0LoadingHidden, true, 'cold loading must stay quiet at 0ms');
+      assert.equal(states.t0LoadingShown, false);
+      assert.equal(states.t0StateCardHidden, true, 'cold loading must never flash empty card');
+      assert.equal(states.t0ContentHidden, true);
+      assert.equal(states.t0HasClear, false);
+      assert.equal(states.t60LoadingHidden, true, 'cold loading must stay quiet at 60ms (<120ms)');
+      assert.equal(states.t180LoadingHidden, false, 'cold loading must reveal skeleton past 120ms');
+      assert.equal(states.t180LoadingShown, true);
+      assert.equal(states.t180SkelOpacity, '1');
+      assert.equal(states.emptyState, 'empty');
+      assert.equal(states.emptyHasClear, false);
+      assert.equal(states.emptyTabHidden, true);
+      assert.equal(states.allExclLabel, 'Show all (1)');
+      assert.equal(states.allExclHasClear, false);
+      assert.equal(states.filteredVisible, true);
+      assert.equal(states.filteredLabel, 'Clear filters');
+      assert.equal(states.afterClearRows, 2);
+      assert.equal(states.afterClearHidden, true);
+      assert.equal(states.afterClearHasClear, false);
+      assert.equal(states.seededSearchVal, 'Alpha Two');
+      assert.equal(states.seededRows, 1);
+
+      // 2. Per-viewport HTTP-mode zero usage_events, single-flight, peekPage SWR, CLS <= 0.01, 0px overflow & auth DOM wipe.
+      const receipts: Record<string, Record<string, unknown>> = {};
+      for (const [w, h] of [[1440, 900], [443, 862], [375, 812]] as const) {
+        await cdp.setViewport(w, h, w < 768);
+        const r = await cdp.eval<{
+          usageReads: number;
+          bootSummary: number;
+          bootCatalog: number;
+          reconnSummary: number;
+          reconnCatalog: number;
+          inspectSeries: number;
+          maxInFlight: { summary: number; catalog: number; series: number };
+          coldCls: number;
+          standCls: number;
+          warmCls: number;
+          warmFrame0State: string;
+          warmFrame0Cards: number;
+          warmFlashes: number;
+          warmSummary: number;
+          warmCatalog: number;
+          warmMountMs: number;
+          switchMountMs: number;
+          switchGets: number;
+          ovSlots: number;
+          ovModels: number;
+          wipedLeak: boolean;
+          wipedState: string;
+        }>(`
+          const { rawModelsUi, createWidgetRegistry, createDispatcher, signal } = globalThis.__test;
+          const { createImpClient } = await import('@imp/core/host/client.js');
+          const NOW = 1_800_000_000_000;
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const mkSlot = (i, mine) => ({
+            bucket_key: 'slot:s' + i, bucket_id: 's' + i, display_name: 'SecretSlot ' + i,
+            provider: 'router', surface: 'slot', pool_kind: 'slot', sharing_scope: 'shared_pool',
+            updated_ms: NOW - 15_000, assigned_agents: 3, active_agents: 2, working_agents: 1,
+            errors_429_tracked: true, health_signals: { errors_429_tracked: true, user_quota_429_count_1h: 0 },
+            constraints: [{
+              kind: 'shared_pool_guardrail', id: 'guardrail', pool_id: 's' + i, window_ms: 300_000,
+              require_overload: true, endpoint_overloaded: false, volume_floor_met: true, would_trigger: false,
+              sample_ts_ms: NOW - 15_000,
+              axes: [
+                { axis: 'qps', limit_share: 0.25, min_floor: 1, account_mine: { origin: 'reported', value: mine }, pool_total: { origin: 'reported', value: 20 }, share: { origin: 'reported', value: mine / 20 } },
+                { axis: 'input_tps', limit_share: 0.25, min_floor: 5000, account_mine: { origin: 'reported', value: mine * 10000 }, pool_total: { origin: 'reported', value: 200000 }, share: { origin: 'reported', value: mine / 20 } },
+                { axis: 'output_tps', limit_share: 0.25, min_floor: 500, account_mine: { origin: 'reported', value: mine * 800 }, pool_total: { origin: 'reported', value: 20000 }, share: { origin: 'reported', value: mine * 800 / 20000 } },
+              ],
+            }],
+            meta: { slotId: 's' + i },
+          });
+          const profiles = [mkSlot(1, 1.2), mkSlot(2, 2.4), mkSlot(3, 0.6), mkSlot(4, 3.1)];
+          const profilesV2 = [mkSlot(1, 1.8), mkSlot(2, 2.9), mkSlot(3, 0.9), mkSlot(4, 3.4)];
+          const models = Array.from({ length: 290 }, (_, i) => ({
+            id: 'privprov' + (i % 4) + ':model-' + i, provider: 'privprov' + (i % 4), display_name: 'Model ' + i,
+            bucket_keys: ['slot:s' + ((i % 4) + 1)], available: true, status: 'live', in_config: i < 12, is_default: i === 0,
+          }));
+          const overlay = document.createElement('div');
+          overlay.style.cssText = 'position:fixed;inset:0;z-index:999;display:flex;flex-direction:column;background:var(--imp-bg);';
+          const top = document.createElement('div');
+          top.style.cssText = 'display:flex;align-items:center;justify-content:flex-end;block-size:40px;flex:0 0 40px;padding-inline:8px;';
+          const pane = document.createElement('div');
+          pane.style.cssText = 'flex:1 1 auto;min-block-size:0;min-inline-size:0;overflow:hidden;';
+          overlay.append(top, pane);
+          document.body.append(overlay);
+          const mkEnv = (warm, delayMs, inShell) => {
+            if (inShell) overlay.dataset.widget = 'workbench.shell'; else delete overlay.dataset.widget;
+            top.replaceChildren(); pane.replaceChildren();
+            const tableReads = [];
+            const gets = [];
+            const inf = { summary: 0, catalog: 0, series: 0 };
+            const maxInFlight = { summary: 0, catalog: 0, series: 0 };
+            let curProfiles = profiles;
+            const sync = signal({ storeId: 'default', phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, authRequired: false });
+            const locals = new Map();
+            const state = {
+              sync,
+              queryTable: (spec) => { tableReads.push(spec.table); return signal({ completeness: 'complete', items: [] }); },
+              query: () => signal({ completeness: 'complete', items: [] }),
+              row: () => signal(undefined),
+              mutate: async () => ({}),
+              local: (_s, k, fb) => { if (!locals.has(k)) locals.set(k, signal(fb)); return locals.get(k); },
+            };
+            const client = createImpClient({
+              instanceId: 'inst_cdp',
+              fetch: async (url, init) => {
+                const kind = url.includes('/api/quota/summary') ? 'summary' : url.includes('/api/models/catalog') ? 'catalog' : 'series';
+                gets.push(url);
+                inf[kind]++; maxInFlight[kind] = Math.max(maxInFlight[kind], inf[kind]);
+                try {
+                  await new Promise((res, rej) => {
+                    const tm = setTimeout(res, delayMs);
+                    init?.signal?.addEventListener('abort', () => { clearTimeout(tm); rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })); }, { once: true });
+                  });
+                  const body = kind === 'summary' ? { ok: true, default_model: 'privprov0:model-0', quota_profiles: curProfiles }
+                    : kind === 'catalog' ? { models, default_model: 'privprov0:model-0' }
+                    : { quota_snapshots: [], quota_profiles: [] };
+                  return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+                } finally {
+                  inf[kind]--;
+                }
+              },
+            });
+            const l1 = new Map();
+            if (warm) {
+              l1.set('snap:quota_summary', { payload: { store_id: 'default', window: '5m', quota_profiles: profiles, models, default_model: 'privprov0:model-0' } });
+            }
+            const cache = {
+              partition: { instanceId: 'inst_cdp', principalHash: 'c'.repeat(32), storeId: 'default', dbName: 'imp-ui-v2:inst_cdp:' + 'c'.repeat(32) + ':default' },
+              peekPage: (k) => l1.get(k) ?? null,
+              getPage: async (k) => { await sleep(15); return l1.get(k) ?? null; },
+              putPage: async (inp) => { l1.set(inp['key'], { payload: inp['payload'] }); return true; },
+              handleAuthRequired: async () => { l1.clear(); },
+            };
+            const qVer = signal(0), cVer = signal(0), ac = new AbortController();
+            const theme = signal({ id: 'default', scheme: 'light', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false });
+            const reg = createWidgetRegistry({ state, theme, dispatcher: createDispatcher(), allowFirstParty: true });
+            return { tableReads, gets, maxInFlight, sync, client, cache, qVer, cVer, ac, reg, setProfiles: (p) => { curProfiles = p; } };
+          };
+          const watchCls = () => {
+            let total = 0;
+            const po = new PerformanceObserver((l) => {
+              for (const e of l.getEntries()) {
+                if (e.hadRecentInput) continue;
+                const inOv = !e.sources?.length || e.sources.some((s) => !s.node || overlay.contains(s.node));
+                if (inOv) total += e.value;
+              }
+            });
+            po.observe({ type: 'layout-shift', buffered: false });
+            return () => { po.disconnect(); return +total.toFixed(5); };
+          };
+          const cnt = (arr, s) => arr.filter((u) => u.includes(s)).length;
+
+          // Cold in-shell boot + burst + reconnect + inspect + overflow + auth DOM wipe.
+          const e1 = mkEnv(false, 160, true);
+          const stopCold = watchCls();
+          rawModelsUi.registerModelsWidgets(e1.reg, {
+            now: () => NOW, tickMs: 0, signal: e1.ac.signal, client: e1.client, offlineCache: e1.cache,
+            quotaVersion: e1.qVer, catalogVersion: e1.cVer, getStoreId: () => 'default',
+            reactiveMinIntervalMs: 150,
+          });
+          const mp1 = await e1.reg.mount({ kind: 'models.quota_pill', paneId: 's5c-p1', root: top, signal: e1.ac.signal });
+          const mv1 = await e1.reg.mount({ kind: 'models.quota', paneId: 's5c-v1', root: pane, params: { view: 'quota' }, signal: e1.ac.signal });
+          for (let i = 0; i < 5; i++) {
+            await sleep(20);
+            e1.qVer.value++;
+            if (i % 2 === 0) e1.cVer.value++;
+          }
+          await sleep(520);
+          await raf2();
+          const bootGets = [...e1.gets];
+          e1.gets.length = 0;
+          e1.sync.value = { ...e1.sync.peek(), phase: 'reconnecting' };
+          await sleep(10);
+          e1.sync.value = { ...e1.sync.peek(), phase: 'live' };
+          e1.qVer.value++;
+          e1.cVer.value++;
+          await sleep(420);
+          const reconnGets = [...e1.gets];
+          const coldCls = stopCold();
+          const v1 = pane.querySelector('imp-models-quota-view');
+          const ovSlots = Math.max(overlay.scrollWidth - overlay.clientWidth, v1.scrollWidth - v1.clientWidth);
+          e1.gets.length = 0;
+          mv1.setParams({ view: 'quota', focus: 'slot:s1' });
+          await sleep(220);
+          const inspectSeries = cnt(e1.gets, 'usage/series');
+          mv1.setParams({ view: 'quota', tab: 'models' });
+          await raf2();
+          const ovModels = Math.max(overlay.scrollWidth - overlay.clientWidth, v1.scrollWidth - v1.clientWidth);
+          // Auth wipe clears slot cards, model rows, hidden provider options, and closed drawer DOM (even while hidden).
+          pane.hidden = true;
+          e1.sync.value = { ...e1.sync.peek(), authRequired: true };
+          const hiddenWipedText = (v1.textContent || '') + (v1.drawerElement?.textContent || '');
+          pane.hidden = false;
+          await raf2();
+          const wipedState = v1.dataset.state || '';
+          const wipedText = hiddenWipedText + (v1.textContent || '') + (v1.drawerElement?.textContent || '');
+          const wipedLeak = /SecretSlot|privprov/.test(wipedText);
+          mv1.unmount(); mp1.unmount(); e1.ac.abort();
+
+          // Standalone cold CLS.
+          const e2 = mkEnv(false, 160, false);
+          const stopStand = watchCls();
+          rawModelsUi.registerModelsWidgets(e2.reg, {
+            now: () => NOW, tickMs: 0, signal: e2.ac.signal, client: e2.client, offlineCache: e2.cache, getStoreId: () => 'default',
+          });
+          const mv2 = await e2.reg.mount({ kind: 'models.quota', paneId: 's5c-v2', root: pane, params: { view: 'quota' }, signal: e2.ac.signal });
+          await sleep(280);
+          await raf2();
+          const standCls = stopStand();
+          mv2.unmount(); e2.ac.abort();
+
+          // Warm peekPage open + SWR update + pill-settled revisit switch.
+          const e3 = mkEnv(true, 60, true);
+          e3.setProfiles(profilesV2);
+          const stopWarm = watchCls();
+          const viewStates = [];
+          const mo = new MutationObserver((recs) => {
+            for (const rec of recs) {
+              if (rec.type === 'attributes' && rec.target.tagName === 'IMP-MODELS-QUOTA-VIEW') {
+                viewStates.push(rec.target.getAttribute('data-state'));
+              }
+              if (rec.type === 'childList') {
+                for (const n of rec.addedNodes) {
+                  if (n.tagName === 'IMP-MODELS-QUOTA-VIEW') viewStates.push(n.dataset.state || '');
+                }
+              }
+            }
+          });
+          mo.observe(pane, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-state'] });
+          rawModelsUi.registerModelsWidgets(e3.reg, {
+            now: () => NOW, tickMs: 0, signal: e3.ac.signal, client: e3.client, offlineCache: e3.cache, getStoreId: () => 'default',
+          });
+          const mp3 = await e3.reg.mount({ kind: 'models.quota_pill', paneId: 's5c-p3', root: top, signal: e3.ac.signal });
+          const t0 = performance.now();
+          const mv3 = await e3.reg.mount({ kind: 'models.quota', paneId: 's5c-v3', root: pane, params: { view: 'quota' }, signal: e3.ac.signal });
+          const warmMountMs = +(performance.now() - t0).toFixed(2);
+          const v3 = pane.querySelector('imp-models-quota-view');
+          const warmFrame0State = v3.dataset.state || '';
+          const warmFrame0Cards = v3.querySelectorAll('[data-part="slot-card"]').length;
+          await sleep(160);
+          await raf2();
+          const warmGets = [...e3.gets];
+          const warmCls = stopWarm();
+          mv3.unmount();
+          e3.gets.length = 0;
+          const ts0 = performance.now();
+          const mv4 = await e3.reg.mount({ kind: 'models.quota', paneId: 's5c-v4', root: pane, params: { view: 'quota' }, signal: e3.ac.signal });
+          const switchMountMs = +(performance.now() - ts0).toFixed(2);
+          await raf2();
+          mo.disconnect();
+          const switchGets = e3.gets.length;
+          const warmFlashes = viewStates.filter((s) => s === 'loading' || s === 'empty').length;
+          const usageReads = [...e1.tableReads, ...e2.tableReads, ...e3.tableReads].filter((t) => t === 'usage_events').length;
+          globalThis.__s5cCleanup = () => { mv4.unmount(); mp3.unmount(); e3.ac.abort(); overlay.remove(); delete globalThis.__s5cCleanup; };
+          return {
+            usageReads,
+            bootSummary: cnt(bootGets, 'quota/summary'),
+            bootCatalog: cnt(bootGets, 'models/catalog'),
+            reconnSummary: cnt(reconnGets, 'quota/summary'),
+            reconnCatalog: cnt(reconnGets, 'models/catalog'),
+            inspectSeries,
+            maxInFlight: e1.maxInFlight,
+            coldCls, standCls, warmCls,
+            warmFrame0State, warmFrame0Cards, warmFlashes,
+            warmSummary: cnt(warmGets, 'quota/summary'),
+            warmCatalog: cnt(warmGets, 'models/catalog'),
+            warmMountMs, switchMountMs, switchGets,
+            ovSlots, ovModels, wipedLeak, wipedState,
+          };
+        `);
+        if (shotDir) {
+          const s = (await cdp.send('Page.captureScreenshot', { format: 'png' })) as { data: string };
+          writeFileSync(join(shotDir, `s5c_quota_${w}x${h}.png`), Buffer.from(s.data, 'base64'));
+        }
+        await cdp.eval('globalThis.__s5cCleanup?.();');
+        receipts[`${w}x${h}`] = r;
+        assert.equal(r.usageReads, 0, `${w}x${h} usage_events reads`);
+        assert.equal(r.bootSummary, 2, `${w}x${h} bootSummary (1 initial + 1 debounced burst trailing)`);
+        assert.equal(r.bootCatalog, 2, `${w}x${h} bootCatalog (1 initial + 1 debounced burst trailing)`);
+        assert.equal(r.reconnSummary, 1, `${w}x${h} reconnSummary`);
+        assert.equal(r.reconnCatalog, 1, `${w}x${h} reconnCatalog`);
+        assert.equal(r.inspectSeries, 1, `${w}x${h} inspectSeries`);
+        assert.deepEqual(r.maxInFlight, { summary: 1, catalog: 1, series: 1 }, `${w}x${h} maxInFlight`);
+        assert.ok(r.coldCls <= 0.01, `${w}x${h} coldCls=${r.coldCls}`);
+        assert.ok(r.standCls <= 0.01, `${w}x${h} standCls=${r.standCls}`);
+        assert.ok(r.warmCls <= 0.01, `${w}x${h} warmCls=${r.warmCls}`);
+        assert.equal(r.warmFrame0State, 'ready', `${w}x${h} warmFrame0State`);
+        assert.equal(r.warmFrame0Cards, 4, `${w}x${h} warmFrame0Cards`);
+        assert.equal(r.warmFlashes, 0, `${w}x${h} warmFlashes`);
+        assert.equal(r.warmSummary, 1, `${w}x${h} warmSummary`);
+        assert.equal(r.warmCatalog, 1, `${w}x${h} warmCatalog`);
+        assert.equal(r.switchGets, 0, `${w}x${h} switchGets`);
+        assert.equal(r.ovSlots, 0, `${w}x${h} ovSlots`);
+        assert.equal(r.ovModels, 0, `${w}x${h} ovModels`);
+        assert.equal(r.wipedLeak, false, `${w}x${h} auth wipe leaked prior DOM text`);
+        assert.ok(r.wipedState === 'offline' || r.wipedState === 'error', `${w}x${h} wipedState=${r.wipedState}`);
+      }
+      console.log(`S5C_CDP_RECEIPTS ${JSON.stringify(receipts)}`);
+      assert.deepEqual(cdp.consoleErrors, []);
+      assert.deepEqual(cdp.pageErrors, []);
+    } finally {
+      await cdp.eval('globalThis.__s5cCleanup?.();').catch(() => {});
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
+  });
+
+  it('task-365: 0ms default-model switch & in-place createWorkingToasts morph (ok+Undo, 500, 409 re-sync, E_TAINT_BLOCKED, offline, 401 & unmount)', async () => {
+    cdp.consoleErrors.length = 0;
+    cdp.pageErrors.length = 0;
+    await cdp.setViewport(1440, 900, false);
+    try {
+      const r = await cdp.eval<Record<string, unknown>>(`
+        const { modelsUi, createWidgetRegistry, createDispatcher, signal } = globalThis.__test;
+        const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+        const mkDef = () => {
+          let resolve, reject;
+          const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+          return { promise, resolve, reject };
+        };
+        const liveToasts = () => [...document.querySelectorAll('imp-toast')].filter((t) => !t.dismissed);
+        const clearAllToasts = () => { for (const t of document.querySelectorAll('imp-toast')) { t.dismiss?.(); t.remove(); } };
+
+        const topbar = document.getElementById('topbar');
+        const main = document.getElementById('main');
+        topbar.replaceChildren();
+        main.replaceChildren();
+        clearAllToasts();
+
+        const NOW = 1_800_000_000_000;
+        const themeSig = signal({ id: 'default', scheme: 'light', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: true, forcedColors: false });
+        const syncSig = signal({ storeId: 'default', phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, authRequired: false });
+        const localMap = new Map();
+        const mkPool = (id, name) => ({
+          bucket_key: 'alpha:api:' + id, bucket_id: id, display_name: name, provider: 'alpha',
+          pool_kind: 'model', updated_ms: NOW - 1000,
+          constraints: [{ id: 'rpm', kind: 'rate_ceiling', window_ms: 60000, remaining_fraction: 0.8, as_of_ms: NOW - 1000 }],
+        });
+        let serverDefault = 'alpha:m1';
+        let gets = 0;
+        let hydrates = 0;
+        const client = {
+          baseUrl: '',
+          instanceId: 'inst_t365_cdp',
+          json: async (url) => {
+            gets += 1;
+            if (url.startsWith('/api/quota/summary')) {
+              return { ok: true, default_model: serverDefault, quota_profiles: [mkPool('m1', 'M1'), mkPool('m2', 'M2'), mkPool('m3', 'M3')] };
+            }
+            if (url.startsWith('/api/models/catalog')) {
+              return {
+                default_model: serverDefault,
+                models: [
+                  { id: 'alpha:m1', display_name: 'Alpha One', provider: 'alpha', bucket_id: 'm1', available: true, status: 'live', is_default: serverDefault === 'alpha:m1' },
+                  { id: 'alpha:m2', display_name: 'Alpha Two', provider: 'alpha', bucket_id: 'm2', available: true, status: 'live', is_default: serverDefault === 'alpha:m2' },
+                  { id: 'alpha:m3', display_name: 'Alpha Three', provider: 'alpha', bucket_id: 'm3', available: true, status: 'live', is_default: serverDefault === 'alpha:m3' },
+                ],
+              };
+            }
+            return { quota_snapshots: [], quota_profiles: [] };
+          },
+        };
+        const state = {
+          sync: syncSig,
+          queryTable: () => signal({ completeness: 'complete', items: [] }),
+          query: () => signal({ completeness: 'complete', items: [] }),
+          row: () => signal(undefined),
+          local: (ns, k, init) => { const key = ns + ':' + k; if (!localMap.has(key)) localMap.set(key, signal(init)); return localMap.get(key); },
+          mutate: async () => { throw new Error('unexpected mutate'); },
+        };
+        const persists = [];
+        const ac = new AbortController();
+        const viewAc = new AbortController();
+        const dispatcher = createDispatcher();
+        const reg = createWidgetRegistry({ state, theme: themeSig, dispatcher });
+        modelsUi.registerModelsWidgets(reg, { now: () => NOW, tickMs: 0, signal: ac.signal, client, offlineCache: null, getStoreId: () => 'default' });
+        const disposeWb = modelsUi.registerWorkbenchPlugin({
+          client,
+          document,
+          dispatcher,
+          state: { sync: syncSig },
+          offlineCache: null,
+          getStoreId: () => 'default',
+          navigateView: () => {},
+          hydrateSettings: async () => { hydrates += 1; },
+          persistSetting: (_path, value, pOpts) => {
+            const d = mkDef();
+            persists.push({ value, reset: Boolean(pOpts?.reset), d });
+            return d.promise;
+          },
+          registerPlugin: (c) => {
+            for (const cmd of c.commands) dispatcher.registerCommand(null, cmd, ac.signal);
+            return () => {};
+          },
+        });
+        const mv = await reg.mount({ kind: 'models.quota', paneId: 't365-v', root: main, params: { view: 'quota', tab: 'models' }, signal: viewAc.signal });
+        await sleep(40);
+        const view = main.querySelector('imp-models-quota-view');
+        const btnText = () => view.drawerElement.querySelector('[data-part="set-default"]')?.textContent?.trim() ?? '';
+        const btnDisabled = () => Boolean(view.drawerElement.querySelector('[data-part="set-default"]')?.disabled);
+
+        // 1. Drawer click -> 0ms Active + working toast (info, duration 0) -> ok + Undo (same element) -> Undo works.
+        view.inspectPool('alpha:api:m2');
+        await sleep(20);
+        const beforeText = btnText();
+        view.drawerElement.querySelector('[data-part="set-default"]').click();
+        const wt1 = liveToasts()[0];
+        const t0Ok = { text: btnText(), disabled: btnDisabled(), count: liveToasts().length, tone: wt1?.tone, dur: wt1?.duration, def: view.snapshot.defaultModel };
+        serverDefault = 'alpha:m2';
+        persists[0].d.resolve({ ok: true, prevModified: true, prevValue: 'alpha:m1' });
+        await sleep(30);
+        const settledOk = { same: liveToasts()[0] === wt1, count: liveToasts().length, tone: wt1.tone, msg: wt1.message, undo: wt1.undo, dur: wt1.duration, text: btnText() };
+        wt1.querySelector('button[data-kind="undo"]').click();
+        const undoT0Def = view.snapshot.defaultModel;
+        const wtUndo = liveToasts()[0];
+        serverDefault = 'alpha:m1';
+        persists[1].d.resolve({ ok: true, prevModified: true, prevValue: 'alpha:m2' });
+        await sleep(30);
+        const undoSettled = { tone: wtUndo?.tone, def: view.snapshot.defaultModel, text: btnText(), undo: wtUndo?.undo };
+        clearAllToasts();
+
+        // 2. 500 failure -> rollback + danger morph on same element, readOnly stays false.
+        view.drawerElement.querySelector('[data-part="set-default"]').click();
+        const wt500 = liveToasts()[0];
+        persists[2].d.resolve({ ok: false, status: 500, error: 'settings 500 failure' });
+        await sleep(30);
+        const after500 = { same: liveToasts()[0] === wt500, tone: wt500.tone, msg: wt500.message, text: btnText(), def: view.snapshot.defaultModel, ro: view.readOnly };
+        clearAllToasts();
+
+        // 3. 409 conflict -> rollback + warn morph + hydrateSettings + re-sync to server alpha:m3.
+        const getsBefore409 = gets;
+        view.drawerElement.querySelector('[data-part="set-default"]').click();
+        const wt409 = liveToasts()[0];
+        serverDefault = 'alpha:m3';
+        persists[3].d.resolve({ ok: false, status: 409, code: 'E_CONFIG_CHANGED', error: 'config.toml changed on disk' });
+        await sleep(40);
+        const after409 = { same: liveToasts()[0] === wt409, tone: wt409.tone, msg: wt409.message, def: view.snapshot.defaultModel, hydrates, extraGets: gets - getsBefore409, text: btnText() };
+        clearAllToasts();
+
+        // 4. Direct models.set_default ({ notify: true }) -> 0ms overlay + working toast -> ok + Undo.
+        const cmdP = dispatcher.dispatch('models.set_default', { model: 'alpha:m1', notify: true }, { manifest: modelsUi.MODELS_QUOTA_CAPABILITIES });
+        const wtCmd = liveToasts()[0];
+        const cmdT0 = { def: view.snapshot.defaultModel, tone: wtCmd?.tone, dur: wtCmd?.duration };
+        serverDefault = 'alpha:m1';
+        persists[4].d.resolve({ ok: true, prevModified: true, prevValue: 'alpha:m3' });
+        await cmdP;
+        await sleep(30);
+        const cmdOk = { same: liveToasts()[0] === wtCmd, tone: wtCmd.tone, msg: wtCmd.message, undo: wtCmd.undo, def: view.snapshot.defaultModel };
+        clearAllToasts();
+
+        // 5. Offline gate -> E_OFFLINE_ONE_WAY warn toast, no overlay, no persist call.
+        syncSig.value = { ...syncSig.peek(), phase: 'offline' };
+        const pCountBeforeOff = persists.length;
+        const offRes = await dispatcher.dispatch('models.set_default', { model: 'alpha:m2', notify: true }, { manifest: modelsUi.MODELS_QUOTA_CAPABILITIES });
+        const offToast = liveToasts()[0];
+        const afterOff = { code: offRes.ok ? 'ok' : offRes.code, tone: offToast?.tone, desc: offToast?.description, def: view.snapshot.defaultModel, leaked: persists.length - pCountBeforeOff };
+        syncSig.value = { ...syncSig.peek(), phase: 'live' };
+        clearAllToasts();
+
+        // 6. E_TAINT_BLOCKED -> rollback + danger morph + readOnly clamp.
+        view.dispatchEvent(new CustomEvent('imp-model-set-default', { detail: { modelId: 'alpha:m2', previousModelId: 'alpha:m1' } }));
+        const wtTaint = liveToasts()[0];
+        const taintT0Def = view.snapshot.defaultModel;
+        persists[5].d.resolve({ ok: false, status: 403, code: 'E_TAINT_BLOCKED', error: 'tainted caller blocked' });
+        await sleep(30);
+        const afterTaint = { t0: taintT0Def, same: liveToasts()[0] === wtTaint, tone: wtTaint.tone, desc: wtTaint.description, def: view.snapshot.defaultModel, ro: view.readOnly };
+        clearAllToasts();
+
+        // 7. 401 dismisses persistent working toast & clears overlay.
+        const p401 = dispatcher.dispatch('models.set_default', { model: 'alpha:m2', notify: true }, { manifest: modelsUi.MODELS_QUOTA_CAPABILITIES });
+        const wt401 = liveToasts()[0];
+        const was401Persistent = wt401?.duration === 0;
+        persists[6].d.resolve({ ok: false, status: 401, code: 'auth_required', error: 'expired' });
+        await p401;
+        await sleep(20);
+        const after401 = { was401Persistent, dismissed: wt401?.dismissed, live: liveToasts().length, def: view.snapshot.defaultModel };
+
+        // 8. Unmount/abort dismisses persistent working toast.
+        mv.unmount();
+        viewAc.abort();
+        disposeWb();
+        ac.abort();
+        const uAc = new AbortController();
+        const uDef = mkDef();
+        const uReg = createWidgetRegistry({
+          state: { ...state, sync: signal({ storeId: 'default', phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, authRequired: false }) },
+          theme: themeSig,
+        });
+        modelsUi.registerModelsWidgets(uReg, { now: () => NOW, tickMs: 0, signal: uAc.signal, onSetDefaultModel: () => uDef.promise });
+        const umv = await uReg.mount({ kind: 'models.quota', paneId: 't365-u', root: main, signal: uAc.signal });
+        const uView = main.querySelector('imp-models-quota-view');
+        uView.dispatchEvent(new CustomEvent('imp-model-set-default', { detail: { modelId: 'alpha:m2', previousModelId: 'alpha:m1' } }));
+        const unmountToast = liveToasts()[0];
+        const uPersistent = unmountToast?.duration === 0;
+        umv.unmount();
+        uAc.abort();
+        const uDismissed = unmountToast?.dismissed;
+        uDef.reject(new Error('late 500'));
+        await sleep(20);
+        const afterUnmount = { uPersistent, uDismissed, live: liveToasts().length };
+        clearAllToasts();
+        return { beforeText, t0Ok, settledOk, undoT0Def, undoSettled, after500, after409, cmdT0, cmdOk, afterOff, afterTaint, after401, afterUnmount };
+      `);
+      assert.equal(r['beforeText'], 'Use default');
+      assert.deepEqual(r['t0Ok'], { text: 'Active', disabled: true, count: 1, tone: 'info', dur: 0, def: 'alpha:m2' });
+      assert.deepEqual(r['settledOk'], { same: true, count: 1, tone: 'ok', msg: 'Default model set to alpha:m2', undo: true, dur: 5000, text: 'Active' });
+      assert.equal(r['undoT0Def'], 'alpha:m1');
+      assert.deepEqual(r['undoSettled'], { tone: 'ok', def: 'alpha:m1', text: 'Use default', undo: false });
+      assert.deepEqual(r['after500'], { same: true, tone: 'danger', msg: 'settings 500 failure', text: 'Use default', def: 'alpha:m1', ro: false });
+      assert.deepEqual(r['after409'], { same: true, tone: 'warn', msg: 'config.toml changed on disk', def: 'alpha:m3', hydrates: 1, extraGets: 2, text: 'Use default' });
+      assert.deepEqual(r['cmdT0'], { def: 'alpha:m1', tone: 'info', dur: 0 });
+      assert.deepEqual(r['cmdOk'], { same: true, tone: 'ok', msg: 'Default model: alpha:m1', undo: true, def: 'alpha:m1' });
+      assert.deepEqual(r['afterOff'], { code: 'E_OFFLINE_ONE_WAY', tone: 'warn', desc: 'E_OFFLINE_ONE_WAY', def: 'alpha:m1', leaked: 0 });
+      assert.deepEqual(r['afterTaint'], { t0: 'alpha:m2', same: true, tone: 'danger', desc: 'E_TAINT_BLOCKED', def: 'alpha:m1', ro: true });
+      assert.deepEqual(r['after401'], { was401Persistent: true, dismissed: true, live: 0, def: null });
+      assert.deepEqual(r['afterUnmount'], { uPersistent: true, uDismissed: true, live: 0 });
       assert.deepEqual(cdp.consoleErrors, []);
       assert.deepEqual(cdp.pageErrors, []);
     } finally {

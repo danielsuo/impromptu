@@ -1,7 +1,7 @@
 /* Live agent activity pulse + bottom-of-thread collapsible thought/step preview (100% --imp-* tokens). */
 @layer widgets {
   @keyframes swarm-activity-pulse {
-    0%, 100% { opacity: 0.4; transform: scale(0.88); }
+    0%, to { opacity: .4; transform: scale(.88); }
     50% { opacity: 1; transform: scale(1); }
   }
 
@@ -23,24 +23,28 @@
     .swarm-entry-status:not([hidden])::before {
       content: '';
       display: inline-block;
-      inline-size: 0.375rem;
-      block-size: 0.375rem;
+      inline-size: 6px;
+      block-size: 6px;
       margin-inline-end: var(--imp-space-1);
       border-radius: var(--imp-radius-full);
       background: currentColor;
-      vertical-align: 0.0625rem;
-      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite;
+      vertical-align: 1px;
+      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) 3;
     }
 
-    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-entry-status:not([hidden])::before {
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-entry-status::before {
       animation: none;
     }
 
     @media (prefers-reduced-motion: reduce) {
-      :root:not([data-motion='full']) :scope .swarm-entry-status:not([hidden])::before {
+      :root:not([data-motion='full']) :scope .swarm-entry-status::before {
         animation: none;
       }
     }
+  }
+
+  imp-feed:has(+ .swarm-thread-activity:not([hidden])) {
+    --imp-reserve-bottom: 0px;
   }
 
   @scope (.swarm-thread-activity) to ([data-embed]) {
@@ -59,7 +63,7 @@
       flex: 0 0 auto;
       gap: var(--imp-space-2);
       inline-size: 100%;
-      padding: var(--imp-space-2) var(--imp-space-3);
+      padding: var(--imp-space-2) var(--imp-space-3) calc(var(--imp-space-2) + var(--imp-reserve-bottom, 0px));
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
       background: var(--imp-surface-2);
       color: var(--imp-fg);
@@ -105,12 +109,12 @@
       flex: 0 0 auto;
       border-radius: var(--imp-radius-full);
       background: var(--imp-accent);
-      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite;
+      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) 3;
     }
 
     .swarm-activity-dot {
-      inline-size: 0.4375rem;
-      block-size: 0.4375rem;
+      inline-size: 7px;
+      block-size: 7px;
     }
 
     :scope[data-phase='looking'] .swarm-activity-dot {
@@ -125,9 +129,9 @@
     .swarm-activity-meta,
     .swarm-activity-preview-text {
       min-inline-size: 0;
-      white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .swarm-activity-label {
@@ -137,7 +141,7 @@
 
     .swarm-activity-meta,
     .swarm-activity-preview {
-      padding-inline-start: calc(0.4375rem + var(--imp-space-2));
+      padding-inline-start: calc(7px + var(--imp-space-2));
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-2xs);
     }
@@ -150,7 +154,7 @@
 
     .swarm-activity-meta,
     .swarm-activity-step-name,
-    .swarm-activity-preview[data-kind='tool'] .swarm-activity-preview-text {
+    [data-kind='tool'] .swarm-activity-preview-text {
       font-family: var(--imp-font-mono);
     }
 
@@ -164,6 +168,7 @@
     }
 
     .swarm-activity-elapsed,
+    .swarm-activity-section-head,
     .swarm-activity-step-state {
       color: var(--imp-fg-subtle);
       font-size: var(--imp-fs-2xs);
@@ -197,12 +202,12 @@
       transition: transform var(--imp-duration-fast) var(--imp-ease-standard);
     }
 
-    .swarm-activity-toggle[aria-expanded='true'] .swarm-activity-toggle-icon {
+    [aria-expanded='true'] .swarm-activity-toggle-icon {
       transform: rotate(180deg);
     }
 
     @media (hover: hover) and (pointer: fine) {
-      .swarm-activity-toggle:hover .swarm-activity-toggle-pill {
+      .swarm-activity-toggle:hover > * {
         background: var(--imp-state-hover);
         color: var(--imp-fg);
       }
@@ -215,8 +220,8 @@
 
     @media (any-pointer: coarse), (max-width: 47.99rem) {
       .swarm-activity-toggle {
-        min-block-size: max(2.75rem, var(--imp-touch-min));
-        min-inline-size: max(2.75rem, var(--imp-touch-min));
+        min-block-size: var(--imp-touch-min);
+        min-inline-size: var(--imp-touch-min);
         margin-block: calc(0px - var(--imp-space-1));
       }
 
@@ -249,7 +254,7 @@
       flex: 1 1 auto;
     }
 
-    .swarm-activity-preview[data-kind='thought'] .swarm-activity-preview-text {
+    [data-kind='thought'] .swarm-activity-preview-text {
       font-style: italic;
     }
 
@@ -270,15 +275,13 @@
       gap: var(--imp-space-1);
     }
 
-    .swarm-activity-section:not([hidden]) ~ .swarm-activity-section:not([hidden]) {
+    .swarm-activity-section:not([hidden]) ~ .swarm-activity-section {
       padding-block-start: var(--imp-space-2);
       border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
     .swarm-activity-section-head {
       justify-content: space-between;
-      color: var(--imp-fg-subtle);
-      font-size: var(--imp-fs-2xs);
       line-height: var(--imp-lh-control);
     }
 
@@ -305,7 +308,7 @@
       }
 
       :is(h1, h2, h3, h4, h5, h6) {
-        font-size: var(--imp-fs-xs);
+        font-size: inherit;
         padding-block-end: 0;
         border-block-end: 0;
       }
@@ -367,8 +370,8 @@
     }
 
     .swarm-activity-step-mark {
-      inline-size: 0.375rem;
-      block-size: 0.375rem;
+      inline-size: 6px;
+      block-size: 6px;
       margin-inline: var(--imp-space-1);
     }
 
@@ -376,7 +379,7 @@
       color: var(--imp-ok);
     }
 
-    .swarm-activity-step[data-state='error'] .swarm-activity-step-icon {
+    [data-state='error'] .swarm-activity-step-icon {
       color: var(--imp-danger);
     }
 
@@ -385,7 +388,7 @@
       min-inline-size: 0;
     }
 
-    .swarm-activity-step:is([data-state='running'], [data-state='error']) .swarm-activity-step-state {
+    :is([data-state='running'], [data-state='error']) .swarm-activity-step-state {
       color: inherit;
       font-weight: var(--imp-fw-medium);
     }

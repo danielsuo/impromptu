@@ -44,7 +44,7 @@ registerHooks({
   },
 });
 
-import type { ImpClient } from '../../../../ui/core/client.ts';
+import type { ImpClient } from '../../../../ui/core/host/client.ts';
 import type { EdgeRecord, Handle, NodeRecord } from '../../../../ui/core/state.ts';
 
 const prov = await import('../provenance.ts');

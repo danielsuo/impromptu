@@ -173,7 +173,7 @@ fn retry_and_429_separation_never_collapses_attempts() {
             ..Default::default()
         },
     }
-    .normalized()
+    .normalized_with_id(impromptu_telemetry::events::derive_usage_event_id)
     .unwrap();
     assert_eq!(err_other_ev.dedup_key, None);
 }

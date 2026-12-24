@@ -1,4 +1,4 @@
-// <imp-diff-view> — Lazy, domain-free virtualized unified/split diff view (ui/SPEC.md §7.3 #59).
+// <imp-diff-view> — Lazy, domain-free virtualized unified/split diff view (ui/SPEC.md #59).
 import type { CommandSpec, JsonSchema } from '../core/dispatch';
 import type { Capability } from '../core/doors';
 import type { DrivableSpec, JsonObject } from '../core/drivable';
@@ -173,7 +173,7 @@ type NLine = [DiffViewLine, number | null, number | null];
 type PairRef = [string, string, (IntralinePair | null)?];
 interface Cell {
   k: string; hid: string; hi: number; kind: DiffViewLineKind;
-  ol: number | null; nl: number | null; l: DiffViewLine; ws: boolean; pr?: PairRef;
+  ol: number | null; nl: number | null; l: DiffViewLine; ws: boolean; pr?: PairRef | undefined;
 }
 interface HunkRow { type: 'hunk'; key: string; hid: string; hi: number; rng: string; sym: string | null; ws: boolean; }
 interface LineRow { type: 'unified' | 'split'; key: string; hid: string; hi: number; o: Cell | null; n: Cell | null; }
@@ -402,7 +402,7 @@ const el = <K extends keyof HTMLElementTagNameMap>(d: Document, tag: K, cls: str
   btn = (d: Document, cls: string, ds: Record<string, string>, txt?: string): HTMLButtonElement => {
     const b = el(d, 'button', cls, ds, txt); b.type = 'button'; return b;
   },
-  sa = (n: Element, k: string, v: string): void => n.setAttribute(k, v),
+  sa = (n: Element, k: string, v: string): void => { if (n.getAttribute(k) !== v) n.setAttribute(k, v); },
   ta = (n: Element, k: string, v: boolean): boolean => n.toggleAttribute(k, v),
   inAnn = (e: Element | null | undefined): boolean => !!e?.closest?.(ANN),
   isL = (r: DiffViewRow): r is LineRow => r.type === 'unified' || r.type === 'split',
@@ -436,9 +436,9 @@ export class ImpDiffView extends ImpElement {
   static readonly observedAttributes = ['mode', 'wrap', 'ignore-whitespace', 'show-blame', 'language', 'aria-label'] as const;
 
   declare private _on?: boolean;
-  declare private _vac?: AbortController;
-  declare private _ro?: ResizeObserver;
-  declare private _vt?: Virtualizer;
+  declare private _vac?: AbortController | undefined;
+  declare private _ro?: ResizeObserver | undefined;
+  declare private _vt?: Virtualizer | undefined;
   declare private _sc?: HTMLDivElement;
   declare private _box?: HTMLDivElement;
   declare private _top?: HTMLDivElement;
@@ -449,7 +449,7 @@ export class ImpDiffView extends ImpElement {
   private _bl: readonly DiffViewBlameSpan[] = [];
   private _as: readonly DiffViewAnnotation[] = [];
   private _ra: DiffViewAnnotationRenderer | null = null;
-  private _ah = 0;
+  private _ah = 0; private _st = 0; private _sx = 0;
   private _ca = true; private _cr = DEFAULT_CONTEXT_UNAVAILABLE_REASON;
   private _to: number | null = null; private _tn: number | null = null;
   private _rows: DiffViewRow[] = [];
@@ -513,19 +513,21 @@ export class ImpDiffView extends ImpElement {
     mq?.addEventListener('change', () => {
       if (this._wide !== mq.matches) { this._wide = mq.matches; this.mode === 'split' ? this._inv(true) : this._chrome(); }
     }, opt);
-    this._sc.addEventListener('click', (e) => this._click(e), opt);
-    this._sc.addEventListener('keydown', (e) => this._key(e), opt);
-    this._sc.addEventListener('copy', (e) => this._copyEv(e), opt);
+    const sc = this._sc;
+    sc.addEventListener('click', (e) => this._click(e), opt);
+    sc.addEventListener('keydown', (e) => this._key(e), opt);
+    sc.addEventListener('copy', (e) => this._copyEv(e), opt);
+    sc.addEventListener('scroll', () => { this._st = sc.scrollTop; this._sx = sc.scrollLeft; }, { signal, passive: true });
     this._on = true;
     this._rebuild();
   }
 
   connectedMoveCallback(): void { /* moveBefore() safe */ }
-  protected override teardown(): void { this._on = false; this._dropVt(); }
+  protected override teardown(): void { this._on = false; this._st = this._sx = 0; this._dropVt(); }
 
   override attributeChangedCallback(n: string, o: string | null, v: string | null): void {
     if (o === v || !this._on) return;
-    if (n === 'wrap' || n === 'aria-label') { this._chrome(); this.bumpEpoch(); } else this._inv(true);
+    if (n === 'wrap' || n === 'aria-label') { if (n !== 'wrap') this._chrome(); this.bumpEpoch(); } else this._inv(true);
   }
 
   focusHunk(target: number | string): boolean {
@@ -664,7 +666,7 @@ export class ImpDiffView extends ImpElement {
   }
 
   private _rebuild(): void {
-    const sc = this._sc!, d = this.ownerDocument, pt = sc.scrollTop, pl = sc.scrollLeft,
+    const sc = this._sc!, d = this.ownerDocument, pt = this._st, pl = this._sx,
       ae = d.activeElement as HTMLElement | null, keep = inAnn(ae) && this.contains(ae);
     for (const ch of [...this.children]) {
       const id = ch.getAttribute('data-anchor-id');
@@ -698,8 +700,8 @@ export class ImpDiffView extends ImpElement {
       this._chrome();
       this._paint();
     }
-    if (sc.scrollTop !== pt) sc.scrollTop = pt;
-    if (sc.scrollLeft !== pl) sc.scrollLeft = pl;
+    if (pt) sc.scrollTop = pt;
+    if (pl) sc.scrollLeft = pl;
     if (keep && ae && d.activeElement !== ae && ae.isConnected) ae.focus({ preventScroll: true });
     this.bumpEpoch();
   }
@@ -824,7 +826,7 @@ export class ImpDiffView extends ImpElement {
       spans = c.kind === 'context' ? null : l.spans?.length ? l.spans
         : c.pr ? (c.pr[2] === undefined ? (c.pr[2] = computeIntralineSpans(c.pr[0], c.pr[1], this.ignoreWhitespace)) : c.pr[2])?.[c.kind === 'del' ? 'oldSpans' : 'newSpans'] : null,
       tag = c.kind === 'add' ? 'ins' : 'del';
-    sa(ab, 'aria-label', `Comment on ${pr.side} line ${pr.line}`); ab.append(renderIconSvg(d, 'plus', 'sm'));
+    sa(ab, 'aria-label', `Comment on ${pr.side} line ${pr.line}`);
     sa(mk, 'role', 'img'); sa(mk, 'aria-label', `${kLbl} line`); sa(code, 'translate', 'no');
     for (const run of mergeTokensAndSpans(tr.text, tokenizeLine(tr.text, this.language), spans)) {
       const dst = run.changed ? el(d, tag, `imp-dv-${tag}`) : code;
@@ -869,8 +871,8 @@ export class ImpDiffView extends ImpElement {
         ta(h, 'data-selected', (ss ? [ss] : SIDES).some((sd) => inSel(sel, hid, sd, lnOf(sd))));
         for (const ch of h.children as unknown as HTMLElement[]) {
           const a = ch.dataset.action, sd = ch.dataset.side as DiffViewSide;
-          if (a === 'select-line') { sa(ch, 'aria-pressed', `${inSel(sel, hid, sd, +ch.dataset.line!)}`); ch.tabIndex = isA && act?.side === sd ? 0 : -1; }
-          else if (a === 'comment-line') ch.tabIndex = isA ? 0 : -1;
+          if (a === 'select-line') { sa(ch, 'aria-pressed', `${inSel(sel, hid, sd, +ch.dataset.line!)}`); sa(ch, 'tabindex', isA && act?.side === sd ? '0' : '-1'); }
+          else if (a === 'comment-line') sa(ch, 'tabindex', isA ? '0' : '-1');
         }
       };
     for (const r of this._box.children as unknown as HTMLElement[]) {

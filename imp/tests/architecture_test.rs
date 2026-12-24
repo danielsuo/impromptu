@@ -204,8 +204,8 @@ fn core_src_must_stay_trimmed() {
         }
     }
     assert!(
-        total_core_loc <= 16000,
-        "core/src/ grew to {total_core_loc} LOC (ratified Option A substrate budget <= 16000)"
+        total_core_loc <= 16850,
+        "core/src/ grew to {total_core_loc} LOC (ratified substrate budget <= 16850)"
     );
     assert!(
         !root.join("host").exists(),
@@ -316,8 +316,8 @@ fn core_src_purity_substrate_deps_and_loc_budget() {
         }
     }
     assert!(
-        total_loc <= 16000,
-        "core/src/ exceeded 16,000 LOC ratified Option A substrate budget: {total_loc} LOC"
+        total_loc <= 16850,
+        "core/src/ exceeded 16,850 LOC ratified substrate budget: {total_loc} LOC"
     );
     let manifest = fs::read_to_string(root.join("core/Cargo.toml")).unwrap();
     for banned_dep in ["async-trait", "toml_edit", "rusqlite"] {

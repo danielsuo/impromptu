@@ -8,7 +8,7 @@ use impromptu_services::blocks::{
     filter_blocks_stage_a, is_paradigm_allowed, parse_ui_blocks_toml, plugin_block_prefix,
     validate_block_decls, AffordanceAsyncMode, AffordanceFallback, BlockCardinality,
     BlockKindDecl, BrowserTrust, CapabilityManifest, DisplayMode, InterruptClass,
-    MethodOfflineMode, MethodVisibility, OfflineMode, StageAFilter, TrustRing,
+    MethodOfflineMode, MethodVisibility, OfflineMode, SizeSlot, StageAFilter, TrustRing,
     LEGACY_WIDGET_TRUST, PARADIGM_A2UI_V1, PARADIGM_DOC_V1, PARADIGM_FRAME_V1,
     PARADIGM_MARKDOWN_V1, PARADIGM_MCP_APP, PARADIGM_MODULE_V1, PARADIGM_STREAM_BYTES_V1,
     PARADIGM_STREAM_PTY_V1, PARADIGM_VIEW_V1,
@@ -700,12 +700,18 @@ fn all_six_first_party_ui_manifests_parse_cleanly_and_preserve_sibling_tables() 
             ],
         ),
         ("flywheel", &["flywheel.dashboard"]),
-        ("models", &["models.quota_pill", "models.quota"]),
+        ("models", &["models.quota_pill", "models.quota", "models.quota_detail"]),
         ("speech2text", &["speech2text.mic"]),
         ("tasks", &["tasks.board", "tasks.detail"]),
         (
             "swarm",
-            &["swarm.feed", "swarm.thread", "swarm.agents_pet", "swarm.agents"],
+            &[
+                "swarm.feed",
+                "swarm.thread",
+                "swarm.agents_pet",
+                "swarm.agents",
+                "swarm.agent_detail",
+            ],
         ),
     ];
 
@@ -726,10 +732,22 @@ fn all_six_first_party_ui_manifests_parse_cleanly_and_preserve_sibling_tables() 
 
         for b in &blocks {
             assert!(all_kinds.insert(b.kind.clone()), "duplicate kind {}", b.kind);
-            assert_eq!(b.representations.len(), 1);
             let rep = &b.representations[0];
             assert_eq!(rep.paradigm, PARADIGM_MODULE_V1);
             assert!(rep.entry.is_some(), "{} missing entry", b.kind);
+            if b.kind == "flywheel.dashboard" {
+                assert_eq!(b.representations.len(), 2);
+                assert_eq!(rep.offline, OfflineMode::Interactive);
+                let glance = &b.representations[1];
+                assert_eq!(glance.paradigm, PARADIGM_VIEW_V1);
+                assert_eq!(glance.display_modes, vec![DisplayMode::Inline, DisplayMode::Glance]);
+                assert_eq!(glance.size_slots, vec![SizeSlot::Sm, SizeSlot::Md]);
+                assert_eq!(glance.offline, OfflineMode::Snapshot);
+                assert_eq!(glance.optional_features, vec!["redact_locked".to_string()]);
+                assert_eq!(glance.spec_ref.as_deref(), Some("ui/glance.view.json"));
+            } else {
+                assert_eq!(b.representations.len(), 1);
+            }
             if matches!(b.kind.as_str(), "swarm.agents_pet" | "models.quota_pill") {
                 assert!(
                     rep.display_modes.contains(&DisplayMode::Chrome),

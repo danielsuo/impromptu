@@ -114,16 +114,80 @@ else
 fi
 
 "${PYTHON_BIN}" - "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" <<'PY'
+import os
+import sys
+
+# doctor.sh is a strictly read-only single-pass audit; install repo-scoped
+# os.scandir memoization before importing glob/pathlib so repeated gate passes
+# reuse cached DirEntry records across Python 3.13+ without touching private
+# stdlib internals.
+_root_str = os.path.realpath(sys.argv[1])
+_root_prefix = _root_str if _root_str.endswith(os.sep) else _root_str + os.sep
+_orig_os_scandir = getattr(os, "_doctor_orig_scandir", os.scandir)
+os._doctor_orig_scandir = _orig_os_scandir
+_SCANDIR_CACHE: dict[str, tuple[os.DirEntry, ...] | tuple[type[OSError], int | None, str | None]] = {}
+_DIRENTRY_CACHE: dict[str, os.DirEntry] = {}
+
+
+class _CachedScandirIter:
+    __slots__ = ("_it",)
+
+    def __init__(self, entries: tuple[os.DirEntry, ...]) -> None:
+        self._it = iter(entries)
+
+    def __iter__(self):
+        return self._it
+
+    def __next__(self) -> os.DirEntry:
+        return next(self._it)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        return False
+
+    def close(self) -> None:
+        pass
+
+
+def _cached_scandir(path="."):
+    if path is None or isinstance(path, int):
+        return _orig_os_scandir(path)
+    p = os.fspath(path)
+    if not isinstance(p, str) or not p:
+        return _orig_os_scandir(path)
+    norm = p.rstrip(os.sep) or os.sep
+    if norm != _root_str and not norm.startswith(_root_prefix):
+        return _orig_os_scandir(path)
+    hit = _SCANDIR_CACHE.get(norm)
+    if hit is not None:
+        if hit and isinstance(hit[0], type):
+            raise hit[0](hit[1], hit[2], p)
+        return _CachedScandirIter(hit)
+    try:
+        with _orig_os_scandir(norm) as it:
+            entries = tuple(it)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        _SCANDIR_CACHE[norm] = (type(exc), exc.errno, exc.strerror)
+        raise
+    for ent in entries:
+        _DIRENTRY_CACHE.setdefault(ent.path, ent)
+    _SCANDIR_CACHE[norm] = entries
+    return _CachedScandirIter(entries)
+
+
+os.scandir = _cached_scandir
+
 import datetime
+import functools
 import glob as pyglob
 import gzip
 import json
-import os
 import re
 import shlex
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -137,6 +201,172 @@ verbose = sys.argv[2] == "1"
 strict_arch = sys.argv[3] == "1"
 ui_only = len(sys.argv) > 5 and sys.argv[5] == "1"
 skip_build_fe = len(sys.argv) > 6 and sys.argv[6] == "1"
+
+# Also memoize Path stat/type/read calls in-process so repeated gate passes
+# avoid redundant filesystem opens and lstat calls.
+_MAX_CACHED_FILE_BYTES = 8 * 1024 * 1024
+_root_str = os.fspath(root)
+_root_prefix = _root_str if _root_str.endswith(os.sep) else _root_str + os.sep
+_orig_path_stat = getattr(Path, "_doctor_orig_stat", Path.stat)
+_orig_path_is_file = getattr(Path, "_doctor_orig_is_file", Path.is_file)
+_orig_path_is_dir = getattr(Path, "_doctor_orig_is_dir", Path.is_dir)
+_orig_path_is_symlink = getattr(Path, "_doctor_orig_is_symlink", Path.is_symlink)
+_orig_path_read_bytes = getattr(Path, "_doctor_orig_read_bytes", Path.read_bytes)
+_orig_path_read_text = getattr(Path, "_doctor_orig_read_text", Path.read_text)
+Path._doctor_orig_stat = _orig_path_stat
+Path._doctor_orig_is_file = _orig_path_is_file
+Path._doctor_orig_is_dir = _orig_path_is_dir
+Path._doctor_orig_is_symlink = _orig_path_is_symlink
+Path._doctor_orig_read_bytes = _orig_path_read_bytes
+Path._doctor_orig_read_text = _orig_path_read_text
+_STAT_CACHE: dict[tuple[str, bool], os.stat_result | tuple[type[OSError], int | None, str | None]] = {}
+_BYTES_CACHE: dict[str, bytes] = {}
+_TEXT_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _known_absent_in_scandir(p: str) -> bool:
+    if not p.startswith(_root_prefix):
+        return False
+    parent, name = os.path.split(p)
+    if not name or name in (".", ".."):
+        return False
+    hit = _SCANDIR_CACHE.get(parent)
+    return (
+        hit is not None
+        and not (hit and isinstance(hit[0], type))
+        and os.path.join(parent, name) == p
+        and p not in _DIRENTRY_CACHE
+    )
+
+
+def _cached_path_is_symlink(self: Path) -> bool:
+    p = os.fspath(self)
+    ent = _DIRENTRY_CACHE.get(p)
+    if ent is not None:
+        try:
+            return ent.is_symlink()
+        except OSError:
+            return _orig_path_is_symlink(self)
+    if _known_absent_in_scandir(p):
+        return False
+    return _orig_path_is_symlink(self)
+
+
+def _cached_path_is_file(self: Path, *, follow_symlinks: bool = True) -> bool:
+    p = os.fspath(self)
+    ent = _DIRENTRY_CACHE.get(p)
+    if ent is not None:
+        try:
+            return ent.is_file(follow_symlinks=follow_symlinks)
+        except OSError:
+            pass
+    elif _known_absent_in_scandir(p):
+        return False
+    return _orig_path_is_file(self) if follow_symlinks else _orig_path_is_file(self, follow_symlinks=False)
+
+
+def _cached_path_is_dir(self: Path, *, follow_symlinks: bool = True) -> bool:
+    p = os.fspath(self)
+    ent = _DIRENTRY_CACHE.get(p)
+    if ent is not None:
+        try:
+            return ent.is_dir(follow_symlinks=follow_symlinks)
+        except OSError:
+            pass
+    elif _known_absent_in_scandir(p):
+        return False
+    return _orig_path_is_dir(self) if follow_symlinks else _orig_path_is_dir(self, follow_symlinks=False)
+
+
+def _prefetch_bytes(paths) -> None:
+    missing = list(dict.fromkeys(os.fspath(p) for p in paths if os.fspath(p) not in _BYTES_CACHE))
+    if len(missing) < 16:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = min(8, (len(missing) + 7) // 8)
+
+    def _load_chunk(chunk: list[str]) -> None:
+        for sp in chunk:
+            if sp in _BYTES_CACHE:
+                continue
+            try:
+                with open(sp, "rb") as fh:
+                    data = fh.read(_MAX_CACHED_FILE_BYTES + 1)
+            except OSError:
+                continue
+            if len(data) <= _MAX_CACHED_FILE_BYTES:
+                _BYTES_CACHE[sp] = data
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_load_chunk, (missing[i::workers] for i in range(workers))))
+
+
+def _cached_path_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    key = (os.fspath(self), follow_symlinks)
+    hit = _STAT_CACHE.get(key)
+    if hit is not None:
+        if not isinstance(hit, os.stat_result):
+            raise hit[0](hit[1], hit[2], key[0])
+        return hit
+    try:
+        res = _orig_path_stat(self, follow_symlinks=follow_symlinks)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        _STAT_CACHE[key] = (type(exc), exc.errno, exc.strerror)
+        raise
+    _STAT_CACHE[key] = res
+    return res
+
+
+def _cached_path_read_bytes(self: Path) -> bytes:
+    key = os.fspath(self)
+    hit = _BYTES_CACHE.get(key)
+    if hit is not None:
+        return hit
+    data = _orig_path_read_bytes(self)
+    if len(data) <= _MAX_CACHED_FILE_BYTES:
+        _BYTES_CACHE[key] = data
+    return data
+
+
+def _cached_path_read_text(self: Path, encoding=None, errors=None, **kwargs) -> str:
+    if kwargs or encoding not in ("utf-8", "utf8"):
+        return _orig_path_read_text(self, encoding=encoding, errors=errors, **kwargs)
+    err_mode = "strict" if errors is None else errors
+    key = os.fspath(self)
+    tkey = (key, err_mode)
+    hit = _TEXT_CACHE.get(tkey)
+    if hit is not None:
+        return hit
+    raw = _cached_path_read_bytes(self)
+    if err_mode in ("strict", "ignore"):
+        try:
+            txt = raw.decode("utf-8", "strict")
+            strict_ok = True
+        except UnicodeDecodeError:
+            if err_mode == "strict":
+                raise
+            txt = raw.decode("utf-8", "ignore")
+            strict_ok = False
+    else:
+        txt = raw.decode("utf-8", err_mode)
+        strict_ok = False
+    if "\r" in txt:
+        txt = txt.replace("\r\n", "\n").replace("\r", "\n")
+    if len(raw) <= _MAX_CACHED_FILE_BYTES:
+        _TEXT_CACHE[tkey] = txt
+        if strict_ok:
+            _TEXT_CACHE[(key, "strict")] = txt
+            _TEXT_CACHE[(key, "ignore")] = txt
+    return txt
+
+
+Path.stat = _cached_path_stat
+Path.is_file = _cached_path_is_file
+Path.is_dir = _cached_path_is_dir
+Path.is_symlink = _cached_path_is_symlink
+Path.read_bytes = _cached_path_read_bytes
+Path.read_text = _cached_path_read_text
 
 core_dir = root / "core"
 imp_dir = root / "imp"
@@ -185,14 +415,32 @@ def strip_line_comment(line: str) -> str:
     return line
 
 
-def parse_cargo_deps(cargo_path: Path) -> set[str]:
+def parse_cargo_deps(cargo_path: Path, *, include_dev: bool = False) -> set[str]:
     if not cargo_path.is_file():
         return set()
     raw = cargo_path.read_text(encoding="utf-8")
+    sections = ("dependencies", "build-dependencies") + (("dev-dependencies",) if include_dev else ())
     if tomllib is not None:
         data = tomllib.loads(raw)
-        deps = data.get("dependencies", {})
-        return set(deps.keys()) if isinstance(deps, dict) else set()
+        out: set[str] = set()
+
+        def _add_tbl(tbl: object) -> None:
+            if not isinstance(tbl, dict):
+                return
+            for k, v in tbl.items():
+                out.add(str(k))
+                if isinstance(v, dict) and isinstance(v.get("package"), str):
+                    out.add(v["package"])
+
+        for sec in sections:
+            _add_tbl(data.get(sec))
+        targets = data.get("target")
+        if isinstance(targets, dict):
+            for tcfg in targets.values():
+                if isinstance(tcfg, dict):
+                    for sec in sections:
+                        _add_tbl(tcfg.get(sec))
+        return out
     deps: set[str] = set()
     in_deps = False
     for line in raw.splitlines():
@@ -200,7 +448,7 @@ def parse_cargo_deps(cargo_path: Path) -> set[str]:
         if not s:
             continue
         if s.startswith("["):
-            in_deps = s == "[dependencies]"
+            in_deps = s in {f"[{sec}]" for sec in sections}
             continue
         if in_deps and "=" in s:
             deps.add(s.split("=", 1)[0].strip())
@@ -216,7 +464,9 @@ def _blank_preserving_nl(seg: str) -> str:
     return "\n".join(" " * len(part) for part in seg.split("\n")) if "\n" in seg else " " * len(seg)
 
 
-def _strip_rust_views(text: str, *, need_no_comments: bool = False) -> tuple[str, str]:
+def _strip_rust_views(
+    text: str, *, need_no_comments: bool = False, keep_chars: bool = False
+) -> tuple[str, str]:
     """Return (no_comments, clean) masking comments/literals while preserving exact offsets."""
     cl_out: list[str] = []
     nc_out: list[str] = []
@@ -307,13 +557,13 @@ def _strip_rust_views(text: str, *, need_no_comments: bool = False) -> tuple[str
                     b = " " * (end - s + 1)
                     cl_out.append(b)
                     if need_no_comments:
-                        nc_out.append(b)
+                        nc_out.append(text[s : end + 1] if keep_chars else b)
                     i = end + 1
                     continue
             elif s + 2 < n and text[s + 2] == "'" and text[s + 1] != "\n":
                 cl_out.append("   ")
                 if need_no_comments:
-                    nc_out.append("   ")
+                    nc_out.append(text[s : s + 3] if keep_chars else "   ")
                 i = s + 3
                 continue
             cl_out.append("'")
@@ -328,11 +578,15 @@ def strip_rust_literals_and_comments(text: str) -> str:
     return _strip_rust_views(text)[1]
 
 
+_CFG_TEST_RE = re.compile(r"#\[\s*cfg\([^)]*\btest\b[^)]*\)\s*\]")
+
+
 def cfg_test_line_mask(clean_lines: list[str]) -> list[bool]:
     mask = [False] * len(clean_lines)
     i = 0
     while i < len(clean_lines):
-        if re.search(r"#\[\s*cfg\([^)]*\btest\b[^)]*\)\s*\]", clean_lines[i]):
+        line = clean_lines[i]
+        if "cfg(" in line and "test" in line and "#[" in line and _CFG_TEST_RE.search(line):
             brace = 0
             seen_open = False
             j = i
@@ -368,6 +622,8 @@ def walk_files(tops: tuple[Path, ...], exts: tuple[str, ...]):
             dp = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if d not in skip)
             for fname in sorted(filenames):
+                if not fname.endswith(exts):
+                    continue
                 p = dp / fname
                 if p.suffix in exts:
                     yield p, p.relative_to(root).as_posix()
@@ -647,8 +903,19 @@ if _has_ui_router and _probe_vcs_specs:
         if not ui_only and _ps == "imp/src":
             continue
         _vcs_spec_list.append(_ps)
+from concurrent.futures import ThreadPoolExecutor as _DoctorPool
+
 _vcs_specs = tuple(_vcs_spec_list)
-_pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases = _collect_vcs_changed(_vcs_specs)
+# Overlap read-only external VCS and gen_cem.ts subprocesses with Python scans.
+_bg_pool = _DoctorPool(max_workers=2)
+_vcs_future = _bg_pool.submit(_collect_vcs_changed, _vcs_specs)
+_vcs_resolved = False
+_pending_vcs_kind: str | None = None
+_pending_vcs_changed: set[str] = set()
+_pending_vcs_err: str | None = None
+_pending_vcs_bases: list[_VcsBase] = []
+_cem_future = None
+_cem_finding_idx = 0
 
 
 def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
@@ -663,31 +930,41 @@ def _collect_pending_ui_invariant_changes() -> tuple[list[str], str | None]:
     return sorted(rel for rel in candidates if UI_INVARIANT_FILE_RE.match(rel)), _pending_vcs_err
 
 
-_changed_ui_invariants, _ui_inv_vcs_err = _collect_pending_ui_invariant_changes()
-_inv_opt_in = os.environ.get(UI_INVARIANT_CHANGE_ENV, "").strip() == "1"
-_inv_reason = os.environ.get(UI_INVARIANT_REASON_ENV, "").strip()
-if _ui_inv_vcs_err and not (_inv_opt_in and _inv_reason):
-    add_finding("ui-invariant-protected", "ui/tests", f"failed to inspect pending VCS changes: {_ui_inv_vcs_err}")
-if _changed_ui_invariants:
-    if _inv_opt_in and _inv_reason:
-        print(
-            f"  ⚠ UI invariant write-protection unlocked via {UI_INVARIANT_CHANGE_ENV}=1 "
-            f"({', '.join(_changed_ui_invariants)}): {_inv_reason}"
-        )
-    else:
-        _missing = (
-            f"{UI_INVARIANT_REASON_ENV}=\"<justification>\""
-            if _inv_opt_in
-            else f"{UI_INVARIANT_CHANGE_ENV}=1 and {UI_INVARIANT_REASON_ENV}=\"<justification>\""
-        )
-        for _rel in _changed_ui_invariants:
-            add_finding(
-                "ui-invariant-protected",
-                _rel,
-                f"write-protected UI invariant test modified/added/deleted; modify only when explicitly "
-                f"changing the feature or adding a new invariant without weakening existing ones, and set "
-                f"{_missing} (always requires 1/1 review)",
+def _resolve_pending_vcs() -> None:
+    global _vcs_resolved, _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases, _cem_finding_idx
+    if _vcs_resolved:
+        return
+    _vcs_resolved = True
+    _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err, _pending_vcs_bases = _vcs_future.result()
+    _changed_ui_invariants, _ui_inv_vcs_err = _collect_pending_ui_invariant_changes()
+    _inv_opt_in = os.environ.get(UI_INVARIANT_CHANGE_ENV, "").strip() == "1"
+    _inv_reason = os.environ.get(UI_INVARIANT_REASON_ENV, "").strip()
+    _inv_findings: list[tuple[str, str, str]] = []
+    if _ui_inv_vcs_err and not (_inv_opt_in and _inv_reason):
+        _inv_findings.append(("ui-invariant-protected", "ui/tests", f"failed to inspect pending VCS changes: {_ui_inv_vcs_err}"))
+    if _changed_ui_invariants:
+        if _inv_opt_in and _inv_reason:
+            print(
+                f"  ⚠ UI invariant write-protection unlocked via {UI_INVARIANT_CHANGE_ENV}=1 "
+                f"({', '.join(_changed_ui_invariants)}): {_inv_reason}"
             )
+        else:
+            _missing = (
+                f"{UI_INVARIANT_REASON_ENV}=\"<justification>\""
+                if _inv_opt_in
+                else f"{UI_INVARIANT_CHANGE_ENV}=1 and {UI_INVARIANT_REASON_ENV}=\"<justification>\""
+            )
+            for _rel in _changed_ui_invariants:
+                _inv_findings.append((
+                    "ui-invariant-protected",
+                    _rel,
+                    f"write-protected UI invariant test modified/added/deleted; modify only when explicitly "
+                    f"changing the feature or adding a new invariant without weakening existing ones, and set "
+                    f"{_missing} (always requires 1/1 review)",
+                ))
+    if _inv_findings:
+        arch_findings[0:0] = _inv_findings
+        _cem_finding_idx += len(_inv_findings)
 
 if not ui_only:
     # 1. Retired paths & banned *Plugin suffix
@@ -755,9 +1032,10 @@ if not ui_only:
                     check_line = line
                 if forbidden_core_imports.search(check_line) or forbidden_core_syms.search(check_line):
                     errors.append(f"{rel}:{lineno}: core coupling violation: {line.strip()}")
-        # Ratified Option A substrate budget (15,990 LOC at host/ dissolution).
-        if core_loc > 16000:
-            errors.append(f"core/src/ has {core_loc} LOC (substrate budget <= 16000)")
+        # Ratified Option A substrate budget (15,990 LOC at host/ dissolution + M1.2 plugin.toml
+        # [setup] parse-boundary schema/validator, scoped child-env injection & literal redaction).
+        if core_loc > 16850:
+            errors.append(f"core/src/ has {core_loc} LOC (substrate budget <= 16850)")
     else:
         errors.append("Missing core/src/")
 
@@ -873,6 +1151,7 @@ if not ui_only:
     PROTECTED_ROOTS = _PROTECTED_ROOTS
     OWNER_APPROVAL_ENV = "IMPROMPTU_OWNER_APPROVED_CORE"
 
+    _resolve_pending_vcs()
     vcs_kind, changed_files, vcs_err = _pending_vcs_kind, _pending_vcs_changed, _pending_vcs_err
     if vcs_err:
         if os.environ.get(OWNER_APPROVAL_ENV) == "1":
@@ -1068,7 +1347,7 @@ if not ui_only:
     # `impromptu_turn` is the Layer-1 turn/tool contract leaf (DoorClass, FuncToolExt, ContextTurnExt,
     # ExecPlugins) replacing `impromptu_host` for `plugins/store`'s tool/hook registration surface.
     STORE_FORBIDDEN = frozenset({
-        "impromptu", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
+        "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
         "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_cron",
         "impromptu_mcp", "impromptu_net", "impromptu_services", "impromptu_swarm", "impromptu_tape",
         "impromptu_telemetry", "impromptu_workbench", "impromptu_workspace",
@@ -1143,7 +1422,7 @@ if not ui_only:
                     if re.match(r"^\s*impromptu_store\s*[.=]", line) and "sqlite" in line:
                         add_finding("boundary-imp-plugins", imp_manifest_rel, "imp/BUILD must keep `impromptu_store` on `default = []`; isolate SQLite to `impromptu_store_sqlite` for `imp/src/builtins.rs`")
     imp_builtins_only_crates = (
-        "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_github",
+        "impromptu_agents", "impromptu_codemode", "impromptu_compaction", "impromptu_cron", "impromptu_feedback", "impromptu_flywheel", "impromptu_fs", "impromptu_gemini", "impromptu_github",
         "impromptu_tasks", "impromptu_knowledge", "impromptu_mcp",
         "impromptu_net", "impromptu_shell", "impromptu_skills", "impromptu_speech2text", "impromptu_store_sqlite",
         "SqliteStoreOpener", "SqliteBackend", "DefaultStoreOpener", "open_sqlite_store",
@@ -1193,22 +1472,88 @@ if not ui_only:
     if ui_inspect_rs.is_file() and re.search(r"\bsimulate_scratch_commit\b", ui_inspect_rs.read_text(encoding="utf-8", errors="ignore")):
         add_finding("boundary-imp-plugins", "ui/src/api_inspect.rs", "ui/src/api_inspect.rs must call Store::simulate_scratch* RPC instead of direct simulate_scratch_commit")
 
-    # Acyclic crate DAG gate (Kahn topological sort) across all OSS + Google crates,
-    # replacing the legacy blanket `cross-plugin-import` ban (CL-5 / ruling #3).
+    # Strict two-tier (`core/` + `plugins/`) + L1 substrate DAG & layer gate (`L1_SUBSTRATE_CRATES`),
+    # plus Kahn topological cycle detection across all OSS + downstream workspace crates.
+    L1_SUBSTRATE_CRATES = frozenset({
+        "impromptu_turn",
+        "impromptu_store",
+        "impromptu_workspace",
+        "impromptu_models",
+        "impromptu_agents",
+    })
+    # Ratcheted legacy OSS L2->L2 edges (matches `verifiers/arch_ratchet.toml` = 5); no new
+    # L2/L3 -> L2/L3 plugin-to-plugin dependency edges are permitted.
+    LEGACY_L2_SIBLING_ALLOWLIST = frozenset({
+        ("codemode", "impromptu_shell"),
+        ("fs", "impromptu_shell"),
+        ("services", "impromptu_shell"),
+        ("skills", "impromptu_shell"),
+        ("swarm", "impromptu_knowledge"),
+    })
+    if (root / "contracts").exists():
+        add_finding(
+            "boundary-no-contracts-dir",
+            "contracts",
+            "top-level `contracts/` directory is forbidden; keep two tiers (`core/` + `plugins/`) with wire schemas in L1 substrate (e.g. `plugins/models::wire`)",
+        )
+    models_cargo = root / "plugins/models/Cargo.toml"
+    if models_cargo.is_file():
+        models_deps = parse_cargo_deps(models_cargo)
+        if "reqwest" in models_deps:
+            add_finding(
+                "boundary-models-l1-deps",
+                "plugins/models/Cargo.toml",
+                "L1 substrate `impromptu_models` must have zero normal `reqwest` dependency (provider HTTP transports live in peer plugins such as `plugins/gemini/`)",
+            )
+        if "impromptu_telemetry" in models_deps:
+            add_finding(
+                "boundary-models-l1-deps",
+                "plugins/models/Cargo.toml",
+                "L1 substrate `impromptu_models` must have zero normal `impromptu_telemetry` dependency",
+            )
     for pdir in self_plugins:
         if pdir.name == "agent":
             continue
         pdeps = parse_cargo_deps(pdir / "Cargo.toml")
-        forbidden_high = ("impromptu", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models")
+        forbidden_high = (
+            "impromptu",
+            "impromptu_host",
+            "impromptu_ui",
+            "impromptu_ui_assets",
+            "impromptu_eval",
+            "impromptu_flywheel",
+        )
         for high in forbidden_high:
+            if high == f"impromptu_{pdir.name}":
+                continue
             if high in pdeps:
                 add_finding("boundary-plugin-coupling", f"plugins/{pdir.name}/Cargo.toml", f"lower-layer plugin depends on higher-layer `{high}`")
+        if pdir.name in ("turn", "store", "workspace") and "impromptu_models" in pdeps:
+            add_finding(
+                "boundary-plugin-coupling",
+                f"plugins/{pdir.name}/Cargo.toml",
+                f"lower L1 substrate `plugins/{pdir.name}` must not depend on `impromptu_models`",
+            )
+    models_internal_re = re.compile(
+        r"\bimpromptu_models::(?:policy|advisor|router|virtual_model|auto_mode_judge|quota_io|oop_bin|QuotaGuard|Advisor|AdvisorTool|AdvisorConfig|AdvisorLedger|ModelAdvisor|ModelRouter|VirtualModelResolver|ToollessJudgeHandles)\b"
+    )
+    for pdir in plugins_dir.iterdir() if plugins_dir.is_dir() else ():
+        if not pdir.is_dir() or pdir.name == "models" or not (pdir / "src").is_dir():
+            continue
+        for rs in sorted((pdir / "src").rglob("*.rs")):
+            clean_rs = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8", errors="ignore"))
+            if "impromptu_models" in clean_rs and (mb := models_internal_re.search(clean_rs)):
+                add_finding(
+                    "boundary-models-wire-only",
+                    rs.relative_to(root).as_posix(),
+                    f"leaf plugin imports coordinator-internal `{mb.group(0)}` instead of `impromptu_models::wire` / public model contract",
+                )
 
     def _collect_workspace_crate_graph(ws_root: Path) -> dict[str, tuple[Path, set[str]]]:
         manifests = [
             cpath
             for cpath in sorted(ws_root.rglob("Cargo.toml"))
-            if not any(part in ("target", "node_modules", ".git") for part in cpath.parts)
+            if not any(part in ("target", "node_modules", ".git", ".jj") for part in cpath.parts)
         ]
         pkgs: dict[str, tuple[Path, set[str]]] = {}
         for mp in manifests:
@@ -1235,6 +1580,112 @@ if not ui_only:
         turn_ws_deps = sorted((crate_graph["impromptu_turn"][1] & crate_names) - {"impromptu_core"})
         if turn_ws_deps:
             add_finding("boundary-turn-leaf", "plugins/turn/Cargo.toml", f"impromptu_turn may only depend on impromptu_core among workspace crates, got {turn_ws_deps}")
+    if "impromptu_store" in crate_graph:
+        store_ws_deps = sorted((crate_graph["impromptu_store"][1] & crate_names) - {"impromptu_core", "impromptu_turn"})
+        if store_ws_deps:
+            add_finding("boundary-store", "plugins/store/Cargo.toml", f"impromptu_store may only depend on impromptu_core/impromptu_turn among workspace crates, got {store_ws_deps}")
+    if "impromptu_models" in crate_graph:
+        models_ws_deps = sorted(
+            (crate_graph["impromptu_models"][1] & crate_names)
+            - {"impromptu_core", "impromptu_turn", "impromptu_store"}
+        )
+        if models_ws_deps:
+            add_finding(
+                "boundary-models-l1-deps",
+                "plugins/models/Cargo.toml",
+                f"L1 substrate `impromptu_models` may only depend on core/turn/store among workspace crates, got {models_ws_deps}",
+            )
+    if "impromptu_agents" in crate_graph:
+        agents_deps = crate_graph["impromptu_agents"][1]
+        agents_allowed_ws = {"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}
+        agents_ws_deps = sorted((agents_deps & crate_names) - agents_allowed_ws)
+        if agents_ws_deps:
+            add_finding("boundary-agents-l1", "plugins/agents/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
+        agents_bad_ext = sorted(agents_deps & {"reqwest", "rusqlite", "hyper", "curl"})
+        if agents_bad_ext:
+            add_finding("boundary-agents-l1", "plugins/agents/Cargo.toml", f"impromptu_agents (L1 substrate) must stay reqwest/rusqlite-free, got {agents_bad_ext}")
+    if "impromptu_ui_assets" in crate_graph:
+        ui_asset_deps = sorted(crate_graph["impromptu_ui_assets"][1])
+        if ui_asset_deps:
+            add_finding("ui-assets-leaf-isolation", "ui/embedded_assets/Cargo.toml", f"impromptu_ui_assets must remain a 0-dependency leaf crate, got {ui_asset_deps}")
+    if "impromptu_ui" in crate_graph:
+        bad_ui_deps = sorted(crate_graph["impromptu_ui"][1] & {"impromptu", "impromptu_host", "impromptu_eval"})
+        if bad_ui_deps:
+            add_finding("boundary-plugin-coupling", "ui/Cargo.toml", f"impromptu_ui must not depend on higher-layer crates {bad_ui_deps}")
+    if "impromptu_eval" in crate_graph:
+        bad_eval_deps = sorted(crate_graph["impromptu_eval"][1] & {"impromptu", "impromptu_host", "impromptu_ui", "impromptu_ui_assets"})
+        if bad_eval_deps:
+            add_finding("boundary-plugin-coupling", "eval/Cargo.toml", f"impromptu_eval must not depend on higher-layer crates {bad_eval_deps}")
+    plugin_pkg_names = {
+        name
+        for name, (mp, _) in crate_graph.items()
+        if mp.parent.parent == plugins_dir
+    }
+    for name, (mp, deps) in sorted(crate_graph.items()):
+        if mp.parent.parent != plugins_dir or name in L1_SUBSTRATE_CRATES:
+            continue
+        pdir_name = mp.parent.name
+        for dep in sorted(deps & plugin_pkg_names):
+            if dep == name or dep in L1_SUBSTRATE_CRATES:
+                continue
+            if (pdir_name, dep) not in LEGACY_L2_SIBLING_ALLOWLIST:
+                add_finding(
+                    "boundary-l2-sibling-edge",
+                    mp.relative_to(root).as_posix(),
+                    f"disallowed L2/L3 sibling dependency `{name}` -> `{dep}` (only core + L1_SUBSTRATE_CRATES {sorted(L1_SUBSTRATE_CRATES)} allowed)",
+                )
+
+    # Vendor-neutral OSS -> downstream stack isolation across Cargo.toml, BUILD, and Rust sources.
+    _stack_names = [sd.name for sd in _discover_stack_dirs(root)]
+    if _stack_names:
+        _stack_pkgs = {
+            name
+            for name, (mp, _) in crate_graph.items()
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in _stack_names
+        }
+        _stack_alt = "|".join(re.escape(sn) for sn in _stack_names)
+        _stack_ident_alt = "|".join(re.escape(sn.replace("-", "_")) for sn in _stack_names)
+        _stack_path_re = re.compile(rf"""path\s*=\s*["'](?:\.\./)*(?:{_stack_alt})(?:/|["'])""")
+        _stack_build_re = re.compile(rf"""impromptu/(?:{_stack_alt})[:/]|["'](?:\.\./)+(?:{_stack_alt})/""")
+        _stack_rs_re = re.compile(
+            rf"""\b(?:use|extern\s+crate)\s+impromptu_(?:{_stack_ident_alt})\w*\b"""
+            rf"""|\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:{_stack_alt})/"""
+            rf"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:{_stack_alt})/"""
+        )
+        _root_ct = root / "Cargo.toml"
+        _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
+            mp for _, (mp, _) in sorted(crate_graph.items())
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "plugins", "ui", "eval", "mobile")
+        ]
+        for _omp in _oss_manifests:
+            _orel = _omp.relative_to(root).as_posix()
+            _otxt = _omp.read_text(encoding="utf-8", errors="ignore")
+            _odeps = parse_cargo_deps(_omp, include_dev=True)
+            _bad_sdeps = sorted(
+                d for d in _odeps
+                if d in _stack_pkgs or any(d == f"impromptu_{sn.replace('-', '_')}" or d.startswith(f"impromptu_{sn.replace('-', '_')}_") for sn in _stack_names)
+            )
+            if _bad_sdeps:
+                add_finding("boundary-oss-downstream", _orel, f"OSS crate must not depend on downstream stack crate(s) {_bad_sdeps}")
+            if _stack_path_re.search(_otxt):
+                add_finding("boundary-oss-downstream", _orel, "OSS Cargo.toml must not reference a downstream stack path")
+        for _otop in (core_dir, imp_dir, plugins_dir, ui_dir, eval_dir, mobile_dir):
+            if not _otop.is_dir():
+                continue
+            for _obf in sorted(_otop.rglob("BUILD")):
+                if any(part in ("target", "node_modules", ".git", ".jj") for part in _obf.parts):
+                    continue
+                _obtxt = _obf.read_text(encoding="utf-8", errors="ignore")
+                if any(sn in _obtxt for sn in _stack_names) and _stack_build_re.search(_obtxt):
+                    add_finding("boundary-oss-downstream", _obf.relative_to(root).as_posix(), "OSS BUILD must not depend on a downstream stack target")
+        for _orp, _orrel in walk_files((core_dir, imp_dir, plugins_dir, ui_dir, eval_dir), (".rs",)):
+            _ortxt = _orp.read_text(encoding="utf-8", errors="ignore")
+            if not any(sn in _ortxt or sn.replace("-", "_") in _ortxt for sn in _stack_names):
+                continue
+            _ornc, _ = _strip_rust_views(_ortxt, need_no_comments=True)
+            for _om in _stack_rs_re.finditer(_ornc):
+                _oln = _ortxt.count("\n", 0, _om.start()) + 1
+                add_finding("boundary-oss-downstream", f"{_orrel}:{_oln}", f"OSS Rust source must not import downstream stack (`{_om.group(0).strip()}`)")
     indegree: dict[str, int] = {name: 0 for name in crate_names}
     adj: dict[str, set[str]] = {name: set() for name in crate_names}
     for name, (_, deps) in crate_graph.items():
@@ -1291,29 +1742,81 @@ if not ui_only:
                 add_finding("agent-composition", f"{rel_rs}:{lineno}", f"inline Context hook `.{m.group(1)}(` in {rel_rs}")
 
 # 10. Frontend TypeScript-only, @imp/* SDK DAG, supply-chain & feature-map sync (#10a-#10g)
+# Start read-only gen_cem.ts --check early so Node overlaps #10-#14 Python scans;
+# #10h still owns invalid-NODE_BIN findings, missing-node warnings, and finding order.
+_early_cem_future = None
+_early_cem_node: str | None = None
+_early_cem_script = ui_dir / "scripts" / "gen_cem.ts"
+if (
+    (ui_dir / "theme" / "tokens.css").is_file()
+    and (ui_dir / "components").is_dir()
+    and any((ui_dir / "components").glob("*.css"))
+    and _early_cem_script.is_file()
+):
+    _exp_node = os.environ.get("NODE_BIN")
+    if _exp_node is not None and _exp_node != "":
+        _exp_node_p = Path(_exp_node)
+        if _exp_node_p.is_file() and os.access(_exp_node_p, os.X_OK):
+            _early_cem_node = _exp_node
+    else:
+        _early_cem_node = shutil.which("node")
+    if _early_cem_node:
+        _early_cem_future = _bg_pool.submit(
+            subprocess.run,
+            [
+                _early_cem_node,
+                "--experimental-strip-types",
+                "--no-warnings",
+                str(_early_cem_script),
+                "--check",
+                "--root",
+                str(root),
+            ],
+            capture_output=True,
+            text=True,
+        )
+
 fe_roots = [ui_dir] + (sorted(plugins_dir.glob("*/ui")) if plugins_dir.is_dir() else [])
+_fe_js_entries: list[tuple[Path, str]] = []
 for fe_root in fe_roots:
     if not fe_root.is_dir():
         continue
-    for js_file in sorted(p for p in fe_root.rglob("*") if p.is_file() and p.suffix in (".js", ".mjs", ".cjs", ".jsx")):
+    for js_file in sorted(p for p in fe_root.rglob("*") if p.suffix in (".js", ".mjs", ".cjs", ".jsx") and p.is_file()):
         rel = js_file.relative_to(root).as_posix()
         if any(seg in rel.split("/") for seg in ("node_modules", "target")):
             continue
         if rel == "ui/tools/build_ui.mjs":
             continue
-        if js_file.suffix == ".js" and "/dist/" in f"/{rel}":
-            hdr = (js_file.read_text(encoding="utf-8", errors="ignore").splitlines()[:1] or [""])[0]
-            if rel == "ui/dist/boot.js":
-                if hdr != "// Code generated by tsc from ui/theme/index.ts (packed by build_frontend.sh). DO NOT EDIT.":
-                    add_finding("frontend-esm", rel, "ui/dist/boot.js missing build_frontend.sh generated header")
-                continue
-            m_gen = re.match(r"^// Code generated by tsc from ([^\s]+\.ts)\. DO NOT EDIT\.$", hdr)
-            if not m_gen:
-                add_finding("frontend-esm", rel, "dist/ JS artifact missing tsc generated header")
-            elif not (root / m_gen.group(1)).is_file():
-                add_finding("frontend-esm", rel, f"orphaned dist/ JS artifact; missing `{m_gen.group(1)}`")
+        _fe_js_entries.append((js_file, rel))
+_mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
+_mobile_guard_fe_files = [
+    (_mp, _mrel)
+    for _mp, _mrel in walk_files(_mobile_guard_tops, (".ts", ".tsx", ".js", ".mjs", ".cjs", ".css"))
+    if "/dist/" not in f"/{_mrel}"
+]
+_ui_src_rs_files = sorted((ui_dir / "src").glob("*.rs"))
+_prefetch_bytes(
+    [p for p, rel in _fe_js_entries if p.suffix == ".js" and "/dist/" in f"/{rel}"]
+    + [_mp for _mp, _ in _mobile_guard_fe_files]
+    + _ui_src_rs_files
+)
+_TSC_GEN_HDR_RE = re.compile(r"^// Code generated by tsc from ([^\s]+\.ts)\. DO NOT EDIT\.$")
+for js_file, rel in _fe_js_entries:
+    if js_file.suffix == ".js" and "/dist/" in f"/{rel}":
+        _js_txt = js_file.read_text(encoding="utf-8", errors="ignore")
+        _nl = _js_txt.find("\n")
+        hdr = ((_js_txt if _nl < 0 else _js_txt[:_nl]).splitlines()[:1] or [""])[0]
+        if rel == "ui/dist/boot.js":
+            if hdr != "// Code generated by tsc from ui/theme/index.ts (packed by build_frontend.sh). DO NOT EDIT.":
+                add_finding("frontend-esm", rel, "ui/dist/boot.js missing build_frontend.sh generated header")
             continue
-        add_finding("frontend-esm", rel, "hand-authored frontend JS/JSX is forbidden; use TypeScript (.ts/.tsx)")
+        m_gen = _TSC_GEN_HDR_RE.match(hdr)
+        if not m_gen:
+            add_finding("frontend-esm", rel, "dist/ JS artifact missing tsc generated header")
+        elif not (root / m_gen.group(1)).is_file():
+            add_finding("frontend-esm", rel, f"orphaned dist/ JS artifact; missing `{m_gen.group(1)}`")
+        continue
+    add_finding("frontend-esm", rel, "hand-authored frontend JS/JSX is forbidden; use TypeScript (.ts/.tsx)")
 
 build_fe = root / "ui" / "scripts" / "build_frontend.sh"
 if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_fe:
@@ -1325,69 +1828,119 @@ if build_fe.is_file() and (root / "tsconfig.json").is_file() and not skip_build_
 
 # 10a: zero `: any`, zero `window.__IMP_` or `window.IMP_*`/`window.TMUX_*` in pure core/components/theme and plugins/*/ui
 plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if plugins_dir.is_dir() else []
+_fe_ts_by_rel: dict[str, list[Path]] = {
+    sub: sorted((root / sub).rglob("*.ts"))
+    for sub in ("ui/core", "ui/components", "ui/theme", "mobile/src")
+    if (root / sub).is_dir()
+}
+_plugin_ui_ts_all: list[tuple[Path, str]] = [
+    (p, p.relative_to(root).as_posix())
+    for pui in plugin_ui_dirs
+    for p in sorted(pui.rglob("*.ts"))
+]
+_plugin_ui_ts_prod = [
+    (p, rel) for p, rel in _plugin_ui_ts_all if "/dist/" not in f"/{rel}" and "/tests/" not in f"/{rel}"
+]
+_TS_ANY_RE = re.compile(r":\s*any\b|\bas\s+any\b")
+_TS_ANY_WORD_RE = re.compile(r"any\b")
+_WIN_CORE_LEGACY_RE = re.compile(r"window\.(?:IMP_|TMUX_)")
+_WIN_PLUGIN_LEGACY_RE = re.compile(r"window\.(?:__IMP_|IMP_|TMUX_)")
+
+
+def _has_ts_any_candidate(txt: str) -> bool:
+    if "any" not in txt:
+        return False
+    for m in _TS_ANY_WORD_RE.finditer(txt):
+        j = m.start() - 1
+        while j >= 0 and txt[j].isspace():
+            j -= 1
+        if j >= 0 and (txt[j] == ":" or (txt[j] == "s" and j >= 1 and txt[j - 1] == "a")):
+            return True
+    return False
+
+
 for ts_root_rel in ("ui/core", "ui/components", "ui/theme", "mobile/src"):
-    ts_root = root / ts_root_rel
-    if not ts_root.is_dir():
-        continue
-    for ts_file in sorted(ts_root.rglob("*.ts")):
-        rel = ts_file.relative_to(root).as_posix()
+    for ts_file in _fe_ts_by_rel.get(ts_root_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-        for lineno, line in enumerate(txt.splitlines(), 1):
-            code = strip_line_comment(line)
-            if re.search(r":\s*any\b|\bas\s+any\b", code):
-                add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `: any` / `as any` escape in frontend TypeScript")
-            if ts_root_rel == "ui/core" and re.search(r"window\.__IMP_", code):
-                add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `window.__IMP_` global in ESM core slice")
-            if ts_root_rel == "ui/core" and re.search(r"window\.(?:IMP_|TMUX_)", code):
-                add_finding("frontend-esm", f"{rel}:{lineno}", "pure core layer must not touch `window.IMP_*` or `window.TMUX_*`")
-for pui in plugin_ui_dirs:
-    for ts_file in sorted(pui.rglob("*.ts")):
-        rel = ts_file.relative_to(root).as_posix()
-        if "/dist/" in f"/{rel}" or "/tests/" in f"/{rel}":
+        has_any = _has_ts_any_candidate(txt)
+        check_win = ts_root_rel == "ui/core" and (
+            "window.__IMP_" in txt or "window.IMP_" in txt or "window.TMUX_" in txt
+        )
+        if not has_any and not check_win:
             continue
-        txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+        rel = ts_file.relative_to(root).as_posix()
         for lineno, line in enumerate(txt.splitlines(), 1):
+            line_any = has_any and "any" in line
+            line_win = check_win and "window." in line
+            if not line_any and not line_win:
+                continue
             code = strip_line_comment(line)
-            if re.search(r":\s*any\b|\bas\s+any\b", code):
-                add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `: any` / `as any` escape in plugin UI TypeScript")
-            if re.search(r"window\.(?:__IMP_|IMP_|TMUX_)", code):
-                add_finding("frontend-esm", f"{rel}:{lineno}", "plugin UI must not touch legacy `window.__IMP_` / `window.IMP_*` / `window.TMUX_*`")
+            if line_any and _TS_ANY_RE.search(code):
+                add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `: any` / `as any` escape in frontend TypeScript")
+            if line_win and "window.__IMP_" in code:
+                add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `window.__IMP_` global in ESM core slice")
+            if line_win and _WIN_CORE_LEGACY_RE.search(code):
+                add_finding("frontend-esm", f"{rel}:{lineno}", "pure core layer must not touch `window.IMP_*` or `window.TMUX_*`")
+for ts_file, rel in _plugin_ui_ts_prod:
+    txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+    has_any = _has_ts_any_candidate(txt)
+    check_win = "window.__IMP_" in txt or "window.IMP_" in txt or "window.TMUX_" in txt
+    if not has_any and not check_win:
+        continue
+    for lineno, line in enumerate(txt.splitlines(), 1):
+        line_any = has_any and "any" in line
+        line_win = check_win and "window." in line
+        if not line_any and not line_win:
+            continue
+        code = strip_line_comment(line)
+        if line_any and _TS_ANY_RE.search(code):
+            add_finding("frontend-esm", f"{rel}:{lineno}", "forbidden `: any` / `as any` escape in plugin UI TypeScript")
+        if line_win and _WIN_PLUGIN_LEGACY_RE.search(code):
+            add_finding("frontend-esm", f"{rel}:{lineno}", "plugin UI must not touch legacy `window.__IMP_` / `window.IMP_*` / `window.TMUX_*`")
 
 # 10b: Layer DAG & pure core/components isolation + zero cross-plugin imports in plugins/*/ui
-for sdk_or_comp in (ui_dir / "components", ui_dir / "core", ui_dir / "theme"):
-    if not sdk_or_comp.is_dir():
-        continue
-    is_core_layer = sdk_or_comp.name == "core"
-    for ts_file in sorted(sdk_or_comp.rglob("*.ts")):
-        rel = ts_file.relative_to(root).as_posix()
+_DAG_FROM_RE = re.compile(r"""from\s+['"]([^'"]+)['"]""")
+for sdk_rel in ("ui/components", "ui/core", "ui/theme"):
+    is_core_layer = sdk_rel == "ui/core"
+    for ts_file in _fe_ts_by_rel.get(sdk_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+        has_from = "from" in txt and (
+            "plugins/" in txt or "widgets/" in txt or "assets/" in txt or "sdk/" in txt
+        )
+        has_non_core = not is_core_layer and (
+            "window.__IMP_" in txt or "window.IMP" in txt or ("fetch(" in txt and "/api/" in txt)
+        )
+        if not has_from and not has_non_core:
+            continue
+        rel = ts_file.relative_to(root).as_posix()
         for lineno, line in enumerate(txt.splitlines(), 1):
+            if "from" not in line and (is_core_layer or ("window." not in line and "fetch(" not in line)):
+                continue
             code = strip_line_comment(line)
             if not is_core_layer:
-                if re.search(r"window\.__IMP_", code):
+                if "window.__IMP_" in code:
                     add_finding("frontend-dag", f"{rel}:{lineno}", "pure component/theme layer must not read `window.__IMP_`")
-                if re.search(r"window\.IMP\b", code):
+                if "window.IMP" in code and re.search(r"window\.IMP\b", code):
                     add_finding("frontend-dag", f"{rel}:{lineno}", "pure component/theme layer must not read `window.IMP`")
-                if re.search(r"""fetch\(\s*['"]/api/""", code):
+                if "fetch(" in code and re.search(r"""fetch\(\s*['"]/api/""", code):
                     add_finding("frontend-dag", f"{rel}:{lineno}", "pure component/theme layer must not call `/api/` directly")
-            m_imp = re.search(r"""from\s+['"]([^'"]+)['"]""", code)
-            if m_imp:
+            if "from" in code and (m_imp := _DAG_FROM_RE.search(code)):
                 spec = m_imp.group(1)
                 if "plugins/" in spec or "widgets/" in spec or "assets/" in spec or "sdk/" in spec:
                     add_finding("frontend-dag", f"{rel}:{lineno}", f"Layer 2/3 pure core/component/theme must not import `{spec}`")
-for pui in plugin_ui_dirs:
-    for ts_file in sorted(pui.rglob("*.ts")):
-        rel = ts_file.relative_to(root).as_posix()
-        if "/dist/" in f"/{rel}" or "/tests/" in f"/{rel}":
+for ts_file, rel in _plugin_ui_ts_prod:
+    txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+    if "from" not in txt or ("plugins/" not in txt and not (".." in txt and "/ui/" in txt)):
+        continue
+    for lineno, line in enumerate(txt.splitlines(), 1):
+        if "from" not in line:
             continue
-        txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-        for lineno, line in enumerate(txt.splitlines(), 1):
-            code = strip_line_comment(line)
-            m_imp = re.search(r"""from\s+['"]([^'"]+)['"]""", code)
-            if m_imp:
-                spec = m_imp.group(1)
-                if "plugins/" in spec or (spec.startswith("..") and "/ui/" in spec):
-                    add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
+        code = strip_line_comment(line)
+        m_imp = _DAG_FROM_RE.search(code)
+        if m_imp:
+            spec = m_imp.group(1)
+            if "plugins/" in spec or (spec.startswith("..") and "/ui/" in spec):
+                add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
 
 # 10b-mobile: mobile/ sits outside the Cargo workspace; core/, imp/, plugins/, and ui/ must never import from it.
 _MOBILE_JS_IMPORT_RE = re.compile(
@@ -1403,14 +1956,13 @@ _MOBILE_TOML_DEP_RE = re.compile(
     r"""\bimpromptu_mobile\b|path\s*=\s*["'](?:\.\./)*mobile(?:/|["'])"""
 )
 _MOBILE_BUILD_DEP_RE = re.compile(r"""impromptu/mobile[:/]|["'](?:\.\./)+mobile/""")
-_mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
-for _mp, _mrel in walk_files(_mobile_guard_tops, (".ts", ".tsx", ".js", ".mjs", ".cjs", ".css")):
-    if "/dist/" in f"/{_mrel}":
-        continue
+for _mp, _mrel in _mobile_guard_fe_files:
     _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
     if "mobile" not in _mtxt and "@capacitor/" not in _mtxt:
         continue
     for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
+        if "mobile" not in _mline and "@capacitor/" not in _mline:
+            continue
         _mcode = strip_line_comment(_mline)
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
@@ -1453,34 +2005,120 @@ _RAW_SELECT_TS_RE = re.compile(
     re.I,
 )
 _RAW_SELECT_HTML_RE = re.compile(r"<(?:select|option|optgroup)(?=[\s/>])", re.I)
+_RAW_SELECT_STRIP_RE = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""",
+    re.S,
+)
+_RAW_SELECT_TAGS = ("select", "option", "optgroup")
+_RAW_SELECT_NEW_OPT_RE = re.compile(r"new\s+option\s*\(")
+_RAW_SELECT_OPT_RAW_RE = re.compile(r"option\s*[(/]")
+_RAW_SELECT_CLOSE_RE = re.compile(r"\*/")
+_TABLIST_ROLE_RE = re.compile(r"""role\s*[:=]\s*['"]tablist['"]""")
+_RAW_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+
+
+_RAW_SELECT_CALLERS = ("createelement", "makeel", "el", "mk", "h")
+
+
+def _has_raw_select_candidate(fold: str, *, allow_comment_slash: bool) -> bool:
+    n = len(fold)
+    for tag in _RAW_SELECT_TAGS:
+        if tag not in fold:
+            continue
+        tlen = len(tag) + 1
+        for q in ("'", '"', "`"):
+            needle = q + tag
+            pos = fold.find(needle)
+            while pos != -1:
+                end = pos + tlen
+                if end < n and fold[end] in "'\"`":
+                    if allow_comment_slash:
+                        return True
+                    j = pos - 1
+                    while j >= 0 and fold[j].isspace():
+                        j -= 1
+                    if j >= 0 and fold[j] in "(,":
+                        if fold[j] == "," and "createelementns" in fold:
+                            return True
+                        lp = j if fold[j] == "(" else fold.rfind("(", 0, j)
+                        if lp > 0:
+                            k = lp - 1
+                            while k >= 0 and fold[k].isspace():
+                                k -= 1
+                            if k >= 0:
+                                for fn in _RAW_SELECT_CALLERS:
+                                    if fold.endswith(fn, 0, k + 1):
+                                        bi = k - len(fn)
+                                        if (
+                                            bi < 0
+                                            or not fold[bi].isascii()
+                                            or not (fold[bi].isalnum() or fold[bi] == "_")
+                                        ):
+                                            return True
+                pos = fold.find(needle, pos + 1)
+        lt_needle = "<" + tag
+        pos = fold.find(lt_needle)
+        while pos != -1:
+            end = pos + tlen
+            if end < n and (fold[end].isspace() or fold[end] in "/>"):
+                return True
+            pos = fold.find(lt_needle, pos + 1)
+    if "option" in fold and "new" in fold:
+        if allow_comment_slash:
+            for m in _RAW_SELECT_OPT_RAW_RE.finditer(fold):
+                ms = m.start()
+                if ms > 0 and (fold[ms - 1].isspace() or fold[ms - 1] == "/"):
+                    return True
+        elif _RAW_SELECT_NEW_OPT_RE.search(fold):
+            return True
+    return False
+
+
+_plugin_ui_ts_posix_prod = [
+    p for p, _ in _plugin_ui_ts_all if "/dist/" not in p.as_posix() and "/tests/" not in p.as_posix()
+]
 for ts_file in sorted(
-    [p for sub in ("ui/core", "ui/components", "mobile/src") if (root / sub).is_dir() for p in (root / sub).rglob("*.ts")]
-    + [p for pui in plugin_ui_dirs for p in pui.rglob("*.ts") if "/dist/" not in p.as_posix() and "/tests/" not in p.as_posix()]
+    [p for sub in ("ui/core", "ui/components", "mobile/src") for p in _fe_ts_by_rel.get(sub, ())]
+    + _plugin_ui_ts_posix_prod
 ):
     rel = ts_file.relative_to(root).as_posix()
     txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-    for lineno, line in enumerate(txt.splitlines(), 1):
-        code = strip_line_comment(line)
-        if rel not in TABLIST_ALLOW_FILES and re.search(r"""role\s*[:=]\s*['"]tablist['"]""", code):
-            add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "rogue `role=\"tablist\"` outside ui/components/tabs.ts")
-        if "!important" in code:
-            add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "forbidden `!important` in ESM UI source")
-        if re.search(r"#[0-9a-fA-F]{3,8}\b", code):
-            add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "raw `#hex` color forbidden in ESM UI source; use `--imp-*` tokens")
+    has_tab = rel not in TABLIST_ALLOW_FILES and "tablist" in txt
+    has_imp = "!important" in txt
+    has_hex = "#" in txt and _RAW_HEX_COLOR_RE.search(txt) is not None
+    if has_tab or has_imp or has_hex:
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            if "tablist" not in line and "!important" not in line and "#" not in line:
+                continue
+            code = strip_line_comment(line)
+            if has_tab and "tablist" in code and _TABLIST_ROLE_RE.search(code):
+                add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "rogue `role=\"tablist\"` outside ui/components/tabs.ts")
+            if has_imp and "!important" in code:
+                add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "forbidden `!important` in ESM UI source")
+            if has_hex and "#" in code and _RAW_HEX_COLOR_RE.search(code):
+                add_finding("token-and-primitive-purity", f"{rel}:{lineno}", "raw `#hex` color forbidden in ESM UI source; use `--imp-*` tokens")
     if rel not in SELECT_ALLOW_FILES and "/dist/" not in f"/{rel}" and "/tests/" not in f"/{rel}":
-        txt_nc = re.sub(
-            r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""",
+        may_glue = "*/" in txt and any(
+            m.end() < len(txt) and (txt[m.end()].isalnum() or txt[m.end()] in "'\"`")
+            for m in _RAW_SELECT_CLOSE_RE.finditer(txt)
+        )
+        if not may_glue:
+            txt_fold = txt.lower() if txt.isascii() else txt.casefold()
+            if not _has_raw_select_candidate(txt_fold, allow_comment_slash=True):
+                continue
+        txt_nc = _RAW_SELECT_STRIP_RE.sub(
             lambda m: ("\n" * m.group(0).count("\n")) if m.group(0).startswith("/") else m.group(0),
             txt,
-            flags=re.S,
         )
-        for ms in _RAW_SELECT_TS_RE.finditer(txt_nc):
-            lineno = txt_nc.count("\n", 0, ms.start()) + 1
-            add_finding(
-                "token-and-primitive-purity",
-                f"{rel}:{lineno}",
-                "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
-            )
+        txt_nc_fold = txt_nc.lower() if txt_nc.isascii() else txt_nc.casefold()
+        if _has_raw_select_candidate(txt_nc_fold, allow_comment_slash=False):
+            for ms in _RAW_SELECT_TS_RE.finditer(txt_nc):
+                lineno = txt_nc.count("\n", 0, ms.start()) + 1
+                add_finding(
+                    "token-and-primitive-purity",
+                    f"{rel}:{lineno}",
+                    "raw native `<select>`/`<option>`/`<optgroup>` forbidden outside ui/components/select.ts; use `<imp-select>`",
+                )
 for html_file in sorted(
     [p for sub in ("ui/core", "ui/components") if (root / sub).is_dir() for p in (root / sub).rglob("*.html")]
     + [p for pui in plugin_ui_dirs for p in pui.rglob("*.html")]
@@ -1599,34 +2237,54 @@ for css_path in _v2_motion_css:
                         f"{rel_css}:{lineno}",
                         f"`@keyframes {kf_name}` animates non-composited property `{kp}` (only transform/opacity/clip-path/filter permitted)",
                     )
-    for ms in re.finditer(r"(?<![-\w])steps\s*\(", css_nc):
-        lineno = css_nc.count("\n", 0, ms.start()) + 1
-        add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "quantized `steps()` timing function prohibited in 120Hz v2 CSS")
-    for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:\s*(?!none\b)", css_nc):
-        lineno = css_nc.count("\n", 0, mb.start()) + 1
-        add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "`backdrop-filter` prohibited in 120Hz v2 CSS (mobile 4x-CPU frame-drop hazard)")
-    for mw in re.finditer(r"([^{}]+)\{[^{}]*(?<![-\w])will-change\s*:\s*([^;{}]+)", css_nc):
-        w_sel, w_val = mw.group(1).strip(), mw.group(2).strip().lower()
-        if w_val not in ("auto", "initial", "unset", "revert", "revert-layer") and not re.search(
-            r"data-(?:animating|dragging|swiping)|data-nav-state=['\"]exiting['\"]", w_sel
-        ):
-            lineno = css_nc.count("\n", 0, mw.start()) + 1
-            add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", f"permanent unscoped `will-change: {w_val}` wastes GPU memory; scope strictly to transient animation/drag state")
-    for msc in re.finditer(r"@scope\s*\([^)]*\)(?:\s*to\s*\([^)]*\))?\s*\{", css_nc):
-        si, sd = msc.end(), 1
-        while si < len(css_nc) and sd > 0:
-            sd += (css_nc[si] == "{") - (css_nc[si] == "}")
-            si += 1
-        sc_body, sc_base = css_nc[msc.end():si - 1], css_nc.count("\n", 0, msc.end()) + 1
-        for mrs in re.finditer(r"([^{};]+)\{", sc_body):
-            sg = mrs.group(1).strip()
-            if sg.startswith("@"):
+    if "steps" in css_nc:
+        for ms in re.finditer(r"(?<![-\w])steps\s*\(", css_nc):
+            lineno = css_nc.count("\n", 0, ms.start()) + 1
+            add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "quantized `steps()` timing function prohibited in 120Hz v2 CSS")
+    if "backdrop-filter" in css_nc:
+        for mb in re.finditer(r"(?<![-\w])(?:-webkit-)?backdrop-filter\s*:\s*(?!none\b)", css_nc):
+            lineno = css_nc.count("\n", 0, mb.start()) + 1
+            add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", "`backdrop-filter` prohibited in 120Hz v2 CSS (mobile 4x-CPU frame-drop hazard)")
+    if "will-change" in css_nc:
+        # Locate each will-change declaration directly and slice its enclosing
+        # selector to avoid O(selector * body) backtracking on large CSS blocks.
+        for mw in re.finditer(r"(?<![-\w])will-change\s*:\s*([^;{}]+)", css_nc):
+            w_brace = css_nc.rfind("{", 0, mw.start())
+            if w_brace == -1 or css_nc.rfind("}", 0, mw.start()) > w_brace:
                 continue
-            for sel in _split_css_commas(sg):
-                s = sel.strip()
-                if re.search(r"(?:^|[\s>+~])(?::root|html)(?![-\w])", s) and ":scope" not in s and "&" not in s:
-                    lineno = sc_base + sc_body.count("\n", 0, mrs.start())
-                    add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", f"dead `@scope` ancestor selector `{s}` (missing `:scope` or `&`; implicitly becomes `:where(:scope) :root...`)")
+            w_sel_start = max(
+                css_nc.rfind("{", 0, w_brace),
+                css_nc.rfind("}", 0, w_brace),
+                css_nc.rfind(";", 0, w_brace),
+            ) + 1
+            if w_sel_start == w_brace:
+                continue
+            w_sel, w_val = css_nc[w_sel_start:w_brace].strip(), mw.group(1).strip().lower()
+            if w_val not in ("auto", "initial", "unset", "revert", "revert-layer") and not re.search(
+                r"data-(?:animating|dragging|swiping)|data-nav-state=['\"]exiting['\"]", w_sel
+            ):
+                lineno = css_nc.count("\n", 0, mw.start()) + 1
+                add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", f"permanent unscoped `will-change: {w_val}` wastes GPU memory; scope strictly to transient animation/drag state")
+    if "@scope" in css_nc:
+        for msc in re.finditer(r"@scope\s*\([^)]*\)(?:\s*to\s*\([^)]*\))?\s*\{", css_nc):
+            si, sd = len(css_nc), 1
+            for mbr in re.finditer(r"[{}]", css_nc[msc.end():]):
+                sd += 1 if mbr.group(0) == "{" else -1
+                if sd == 0:
+                    si = msc.end() + mbr.end()
+                    break
+            sc_body, sc_base = css_nc[msc.end():si - 1], css_nc.count("\n", 0, msc.end()) + 1
+            if ":root" not in sc_body and "html" not in sc_body:
+                continue
+            for mrs in re.finditer(r"(?:^|(?<=[{};]))([^{};]+)\{", sc_body):
+                sg = mrs.group(1).strip()
+                if sg.startswith("@") or (":root" not in sg and "html" not in sg):
+                    continue
+                for sel in _split_css_commas(sg):
+                    s = sel.strip()
+                    if re.search(r"(?:^|[\s>+~])(?::root|html)(?![-\w])", s) and ":scope" not in s and "&" not in s:
+                        lineno = sc_base + sc_body.count("\n", 0, mrs.start())
+                        add_finding("token-and-primitive-purity", f"{rel_css}:{lineno}", f"dead `@scope` ancestor selector `{s}` (missing `:scope` or `&`; implicitly becomes `:where(:scope) :root...`)")
 
 # 10e: api-and-door-parity (DoorClass/sealConfirmHandler contract + zero raw fetch('/api/') in components/theme + client<->server route parity)
 doors_ts = ui_dir / "core" / "doors.ts"
@@ -1641,36 +2299,45 @@ for esm_sub in ("ui/components", "ui/theme"):
     if not p_sub.is_dir():
         continue
     for ts_file in sorted(p_sub.rglob("*.ts")):
+        txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+        if "/api/" not in txt:
+            continue
         rel = ts_file.relative_to(root).as_posix()
-        for lineno, line in enumerate(ts_file.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            if "/api/" not in line:
+                continue
             code = strip_line_comment(line)
             if re.search(r"""\bfetch\s*\(\s*['"`]/api/""", code):
                 add_finding("api-and-door-parity", f"{rel}:{lineno}", "direct `fetch('/api/...')` forbidden in components/theme; route via `@imp/core/state`")
 
 server_api_routes = set()
-for rs_file in sorted((ui_dir / "src").glob("*.rs")):
-    server_api_routes.update(re.findall(r'\.route\(\s*"(/api/[^"]+)"', rs_file.read_text(encoding="utf-8", errors="ignore")))
+for rs_file in _ui_src_rs_files:
+    _rs_txt = rs_file.read_text(encoding="utf-8", errors="ignore")
+    if ".route(" in _rs_txt and "/api/" in _rs_txt:
+        server_api_routes.update(re.findall(r'\.route\(\s*"(/api/[^"]+)"', _rs_txt))
 if server_api_routes:
+    _client_api_re = re.compile(r"""['"`](/api/[a-zA-Z0-9_/-]+)""")
+    _server_param_bases = {sr.split("{")[0].rstrip("/") for sr in server_api_routes if "{" in sr}
+    _server_param_prefixes = tuple(b + "/" for b in _server_param_bases)
     for ts_file in sorted(
-        [p for ts_sub in ("ui/core", "ui/components", "ui/theme") if (root / ts_sub).is_dir() for p in (root / ts_sub).rglob("*.ts")]
-        + [p for pui in plugin_ui_dirs for p in pui.rglob("*.ts") if "/dist/" not in p.as_posix() and "/tests/" not in p.as_posix()]
+        [p for ts_sub in ("ui/core", "ui/components", "ui/theme") for p in _fe_ts_by_rel.get(ts_sub, ())]
+        + _plugin_ui_ts_posix_prod
     ):
+        txt = ts_file.read_text(encoding="utf-8", errors="ignore")
+        if "/api/" not in txt:
+            continue
         rel = ts_file.relative_to(root).as_posix()
-        for lineno, line in enumerate(ts_file.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        for lineno, line in enumerate(txt.splitlines(), 1):
+            if "/api/" not in line:
+                continue
             code = strip_line_comment(line)
-            for m_api in re.finditer(r"""['"`](/api/[a-zA-Z0-9_/-]+)""", code):
+            for m_api in _client_api_re.finditer(code):
                 c_route = m_api.group(1)
-                matched = any(
-                    c_route == sr
-                    or (
-                        "{" in sr
-                        and (
-                            c_route == sr.split("{")[0].rstrip("/")
-                            or c_route.startswith(sr.split("{")[0].rstrip("/") + "/")
-                        )
-                    )
-                    or (c_route.endswith("/") and sr.startswith(c_route))
-                    for sr in server_api_routes
+                matched = (
+                    c_route in server_api_routes
+                    or c_route in _server_param_bases
+                    or c_route.startswith(_server_param_prefixes)
+                    or (c_route.endswith("/") and any(sr.startswith(c_route) for sr in server_api_routes))
                 )
                 if not matched:
                     add_finding("api-and-door-parity", f"{rel}:{lineno}", f"client references unknown server route `{c_route}`")
@@ -1703,7 +2370,7 @@ else:
         if not (root / cited).exists():
             add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
 
-# 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed WIDGET_FRAME_CSP; bundle size budget; zero npm deps)
+# 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed <imp-frame> CSP; retired /widget_frame guard; bundle size budget; zero npm deps)
 FORBIDDEN_NPM_FILES = frozenset({
     "package.json",
     "package-lock.json",
@@ -1741,11 +2408,11 @@ for sub_dir in [ui_dir / "theme", ui_dir / "components", ui_dir / "core", ui_dir
     if not sub_dir.is_dir():
         continue
     for fpath in sorted(sub_dir.rglob("*")):
-        if not fpath.is_file() or fpath.suffix not in (".ts", ".css", ".html") or "/dist/" in fpath.as_posix() or "/tests/" in fpath.as_posix():
+        if fpath.suffix not in (".ts", ".css", ".html") or "/dist/" in fpath.as_posix() or "/tests/" in fpath.as_posix() or not fpath.is_file():
             continue
         rel = fpath.relative_to(root).as_posix()
         txt = fpath.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"""(?:<script[^>]+src=|<link[^>]+href=|@import\s+(?:url\(\s*)?|from\s+|import\s*\(\s*)['"]https?://""", txt):
+        if ("http://" in txt or "https://" in txt) and re.search(r"""(?:<script[^>]+src=|<link[^>]+href=|@import\s+(?:url\(\s*)?|from\s+|import\s*\(\s*)['"]https?://""", txt):
             add_finding("bundle-and-supply-chain", rel, "forbidden external http(s) script/stylesheet/module import")
 
 sys.dont_write_bytecode = True
@@ -1792,7 +2459,7 @@ if core_src_dir.is_dir():
 # Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
 #   - per-module ui/core/dist/**/*.js <= 12 KiB (12 * 1024 B) stripped-gz
-#   - cumulative 27-module @imp/core  <= 114 KiB (114 * 1024 B) joint stripped-gz (incl. lazy modules)
+#   - cumulative 28-module @imp/core  <= 114 KiB (114 * 1024 B) joint stripped-gz (incl. lazy modules)
 CORE_MODULE_BUDGET_GZ = 12 * 1024
 CORE_TOTAL_BUDGET_GZ = 114 * 1024
 v2_core_stripped: list[bytes] = []
@@ -1964,11 +2631,16 @@ if plugins_dir.is_dir():
     )
 
     def _extract_rel_esm_specs(src: str) -> list[str]:
-        toks = [
-            t
-            for t in _js_lex_re.findall(src)
-            if not (t.startswith("//") or t.startswith("/*"))
-        ]
+        last_rel = max(src.rfind("'./"), src.rfind('"./'), src.rfind("'../"), src.rfind('"../'))
+        if last_rel < 0 or ("import" not in src and "export" not in src):
+            return []
+        toks: list[str] = []
+        for m in _js_lex_re.finditer(src):
+            if m.start() > last_rel:
+                break
+            t = m.group(0)
+            if not (t.startswith("//") or t.startswith("/*")):
+                toks.append(t)
         specs: list[str] = []
         n = len(toks)
         i = 0
@@ -2086,12 +2758,653 @@ if plugins_dir.is_dir():
                         f"embedded JS `{key}` imports `{spec}` (`{resolved}`), which is missing from EMBEDDED_UI_ASSETS",
                     )
 
-sse_rs = ui_dir / "src" / "sse.rs"
-if sse_rs.is_file():
-    stxt = sse_rs.read_text(encoding="utf-8", errors="ignore")
-    m_csp = re.search(r'const\s+WIDGET_FRAME_CSP[^=]*=\s*"([^"]+)"', stxt)
-    if not m_csp or "default-src 'none'" not in m_csp.group(1) or "connect-src 'none'" not in m_csp.group(1):
-        add_finding("bundle-and-supply-chain", "ui/src/sse.rs", "WIDGET_FRAME_CSP must enforce `default-src 'none'` and `connect-src 'none'`")
+frame_rs = ui_dir / "src" / "frame.rs"
+if frame_rs.is_file():
+    ftxt = frame_rs.read_text(encoding="utf-8", errors="ignore")
+    m_csp = re.search(
+        r'fn\s+build_frame_csp_with_base_path\b.*?Ok\(format!\(\s*"([^"]+)"',
+        ftxt,
+        flags=re.DOTALL,
+    )
+    csp_tpl = m_csp.group(1) if m_csp else ""
+    if (
+        "default-src 'none'" not in csp_tpl
+        or "connect-src 'none'" not in csp_tpl
+        or "sandbox allow-scripts" not in csp_tpl
+        or "blob:" in csp_tpl
+    ):
+        add_finding(
+            "bundle-and-supply-chain",
+            "ui/src/frame.rs",
+            "build_frame_csp_with_base_path must enforce `default-src 'none'`, `connect-src 'none'`, `sandbox allow-scripts`, and omit `blob:`",
+        )
+
+# Retired `/widget_frame` route & legacy `window.IMP_WIDGET` guard (specs/blocks.md §9.1(2)-(3)).
+# Scans `ui/src/` and `plugins/` only: fail-closed deny-lists in `ui/core/sw.ts` and `mobile/`
+# stay intact for older servers, and protected `imp/` awaits its separate owner-approved §9.1(5) change.
+_RETIRED_WIDGET_FRAME_RE = re.compile(
+    r"/widget_frame(?![A-Za-z0-9_])"
+    r"|\b(?:handle_widget_frame|build_widget_frame_csp|WIDGET_FRAME_HTML|WIDGET_FRAME_CSP(?:_TEMPLATE)?)\b"
+    r"|\bwindow\.IMP_WIDGET\b"
+)
+_RETIRED_WIDGET_FRAME_EXTS = frozenset({
+    ".rs", ".ts", ".tsx", ".mts", ".js", ".mjs", ".html", ".css", ".toml", ".json", ".md", ".sh", ".py",
+})
+_RETIRED_WIDGET_FRAME_SKIP_DIRS = frozenset({".git", ".jj", "target", "node_modules", "__pycache__"})
+_RETIRED_WIDGET_FRAME_ALLOW: dict[str, frozenset[str]] = {
+    # Fail-closed iOS offline shell-warmer rejection test (specs/blocks.md §9.1(3)).
+    "plugins/workbench/ui/tests/ios_shell_warm.test.ts": frozenset({"/widget_frame"}),
+    # Negative rejection fixture proving surface_verify blocks legacy bridge calls.
+    "ui/src/surface_verify_test.rs": frozenset({"window.IMP_WIDGET"}),
+}
+_wf_candidates: list[tuple[str, str]] = []
+for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "plugins")):
+    if not _wf_root.is_dir():
+        continue
+    _wf_stack = [(str(_wf_root), _wf_prefix)]
+    while _wf_stack:
+        _wf_dp, _wf_drel = _wf_stack.pop()
+        with os.scandir(_wf_dp) as _wf_it:
+            for _wf_ent in _wf_it:
+                _wf_nm = _wf_ent.name
+                if _wf_ent.is_dir(follow_symlinks=False):
+                    if _wf_nm not in _RETIRED_WIDGET_FRAME_SKIP_DIRS:
+                        _wf_stack.append((_wf_ent.path, f"{_wf_drel}/{_wf_nm}"))
+                elif _wf_ent.is_file(follow_symlinks=False):
+                    _wf_ext = os.path.splitext(_wf_nm)[1]
+                    if _wf_ext in _RETIRED_WIDGET_FRAME_EXTS:
+                        _wf_candidates.append((f"{_wf_drel}/{_wf_nm}", _wf_ent.path))
+_wf_candidates.sort()
+def _scan_retired_widget_frame(item: tuple[str, str]) -> list[tuple[str, str]]:
+    _rel, _path = item
+    _raw = Path(_path).read_bytes()
+    if b"widget_frame" not in _raw and b"WIDGET_FRAME" not in _raw and b"IMP_WIDGET" not in _raw:
+        return []
+    _txt = _raw.decode("utf-8", errors="ignore")
+    _allowed = _RETIRED_WIDGET_FRAME_ALLOW.get(_rel, frozenset())
+    _hits: list[tuple[str, str]] = []
+    for _ln, _line in enumerate(_txt.splitlines(), 1):
+        for _m in _RETIRED_WIDGET_FRAME_RE.finditer(_line):
+            _tok = _m.group(0)
+            if _tok not in _allowed:
+                _hits.append((f"{_rel}:{_ln}", _tok))
+    return _hits
+
+if len(_wf_candidates) >= 32:
+    from concurrent.futures import ThreadPoolExecutor as _WfPool
+    _wf_workers = min(12, (len(_wf_candidates) + 15) // 16)
+    _wf_step = (len(_wf_candidates) + _wf_workers - 1) // _wf_workers
+    with _WfPool(max_workers=_wf_workers) as _wf_ex:
+        _wf_results = [
+            _hits
+            for _batch in _wf_ex.map(
+                lambda _ch: [_scan_retired_widget_frame(_it) for _it in _ch],
+                (_wf_candidates[_i : _i + _wf_step] for _i in range(0, len(_wf_candidates), _wf_step)),
+            )
+            for _hits in _batch
+        ]
+else:
+    _wf_results = [_scan_retired_widget_frame(_it) for _it in _wf_candidates]
+for _wf_file_hits in _wf_results:
+    for _wf_loc, _wf_tok in _wf_file_hits:
+        add_finding(
+            "retired-widget-frame",
+            _wf_loc,
+            f"retired `{_wf_tok}` is forbidden; use `<imp-frame>` (`POST /api/frame` -> `/api/frame/{{cap}}`) and `window.impFrame` (specs/blocks.md §9.1)",
+        )
+
+# 10g-bis: workbench-page-isolation (plugin-owned [[ui.pages]] manifests & zero sibling coupling in plugins/workbench).
+_WB_PAGE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_WB_ICON_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_WB_PARAM_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_WB_WIDGET_RE = re.compile(r"([a-z][a-z0-9_-]{0,62})\.([a-z][a-z0-9_-]{0,62})")
+_WB_FRAME_SEG_RE = re.compile(r"[A-Za-z0-9._-]+")
+_WB_RESERVED_PAGE_IDS = frozenset({
+    "settings", "default", "omnibox", "feedback", "back", "thread", "empty",
+})
+_WB_RESERVED_SLASH = frozenset({
+    "back", "settings", "feedback", "theme", "focus", "contrast", "density",
+    "motion", "layout", "swap", "float", "refresh", "reload",
+})
+_WB_RESERVED_PARAMS = frozenset({"view", "layout", "token"})
+_WB_VALID_PAGE_KEYS = frozenset({
+    "id", "title", "description", "icon", "aria_label", "nav", "nav_order",
+    "nav_widget", "default_priority", "mode", "layout", "widget",
+    "detail_widget", "frame_entry", "detail_frame_entry", "detail_title",
+    "detail_param", "split", "params", "param_defaults", "scope_param",
+    "filter_params", "keep_inactive_filters", "unwind_params", "aliases",
+    "slash", "slash_arg_param", "omnibox", "focus", "search", "offline",
+})
+_WB_VALID_ALIAS_KEYS = frozenset({
+    "id", "params", "title", "description", "icon", "slash", "slash_arg_param",
+    "omnibox",
+})
+_WB_SIBLING_PREFIXES = frozenset({"swarm", "tasks", "flywheel", "models"})
+_WB_SIBLING_VIEWS_BASE = frozenset({
+    "chat", "tasks", "flywheel", "agents", "quota", "guardrails", "slots",
+    "models", "diff",
+})
+_WB_ALLOWED_SIBLING_LITS: dict[str, frozenset[str]] = {
+    "plugins/workbench/ui/offline_cache.ts": frozenset({
+        "swarm.read.v1",
+        "swarm.feed.activeChannel",
+        "swarm.activeChannel",
+        "swarm.feed.lastReadSeq",
+    }),
+    "plugins/workbench/ui/shell.ts": frozenset({"models.refresh"}),
+}
+_WB_VIEW_IDS_RE = re.compile(r"\bWORKBENCH_VIEW_IDS\b")
+_WB_ENUM_VIEW_RE = re.compile(r"\benum\s+WorkbenchView\b")
+_WB_VIEW_BRANCH_RE = re.compile(
+    r"""(?:\b(?:view|viewId|nextView|targetView|activeView|prevView)\s*[!=]==?\s*['"`]([a-z][a-z0-9_-]{0,31})['"`]"""
+    r"""|['"`]([a-z][a-z0-9_-]{0,31})['"`]\s*[!=]==?\s*\b(?:view|viewId|nextView|targetView|activeView|prevView)\b)"""
+)
+_WB_DOTTED_TOK_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]*")
+
+
+def _wb_has_ctrl(val: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in val)
+
+
+def _wb_valid_frame_entry(raw: object) -> bool:
+    if not isinstance(raw, str) or any(c in raw for c in ("\\", ":", "?", "#")):
+        return False
+    if not raw.startswith("ui/dist/") or raw.endswith("/"):
+        return False
+    tail = raw[len("ui/dist/"):]
+    if not (tail.endswith(".js") or tail.endswith(".mjs")):
+        return False
+    for seg in tail.split("/"):
+        if not seg or seg.startswith(".") or not _WB_FRAME_SEG_RE.fullmatch(seg):
+            return False
+    fname = tail.rsplit("/", 1)[-1]
+    stem = fname[:-4] if fname.endswith(".mjs") else fname[:-3]
+    return bool(stem)
+
+
+def _wb_owned_widget_ok(plugin: str, raw: object) -> bool:
+    if not isinstance(raw, str):
+        return False
+    m = _WB_WIDGET_RE.fullmatch(raw)
+    if not m:
+        return False
+    return m.group(1) in (plugin, plugin.replace("-", "_"))
+
+
+def _wb_scan_layout_node(rel: str, node: object) -> None:
+    if not isinstance(node, dict):
+        return
+    props = node.get("props")
+    if isinstance(props, dict):
+        w = props.get("widget")
+        if isinstance(w, str) and not w.startswith("workbench."):
+            add_finding(
+                "workbench-page-isolation",
+                rel,
+                f"shell layout mounts non-workbench widget `{w}`; declare plugin pages via [[ui.pages]]",
+            )
+    children = node.get("children")
+    if isinstance(children, list):
+        if node.get("id") == "views":
+            for child in children:
+                cid = child.get("id") if isinstance(child, dict) else None
+                if cid != "settings":
+                    add_finding(
+                        "workbench-page-isolation",
+                        rel,
+                        f"hardcodes sibling page node `{cid or '<unnamed>'}` inside `views` deck; keep only `settings`",
+                    )
+        for child in children:
+            _wb_scan_layout_node(rel, child)
+
+
+def _wb_check_pages_and_isolation() -> None:
+    plugin_roots: list[Path] = []
+    if plugins_dir.is_dir():
+        plugin_roots.append(plugins_dir)
+    for sdir in _discover_stack_dirs(root):
+        sp = sdir / "plugins"
+        if sp.is_dir() and not sp.is_symlink():
+            plugin_roots.append(sp)
+
+    sibling_widgets: set[str] = set()
+    sibling_views: set[str] = set(_WB_SIBLING_VIEWS_BASE)
+    primary_pages: list[tuple[str, str, str | None]] = []
+    alias_pages: list[tuple[str, str, str, str | None]] = []
+    chrome_entries: list[tuple[str, str, str | None, bool]] = []
+
+    def fail(loc: str, msg: str) -> None:
+        add_finding("workbench-page-isolation", loc, msg)
+
+    for proot in plugin_roots:
+        for pdir in sorted(proot.iterdir(), key=lambda p: p.name):
+            if pdir.is_symlink() or not pdir.is_dir():
+                continue
+            mfile = pdir / "plugin.toml"
+            if not mfile.is_file():
+                continue
+            mrel = mfile.relative_to(root).as_posix()
+            raw = mfile.read_text(encoding="utf-8", errors="ignore")
+            if "[ui" not in raw and "ui." not in raw and "ui =" not in raw and "ui=" not in raw:
+                continue
+            if tomllib is None:
+                fail(mrel, "Python >= 3.11 (tomllib) required to validate [ui] / [[ui.pages]]")
+                continue
+            try:
+                data = tomllib.loads(raw)
+            except Exception as exc:
+                fail(mrel, f"invalid plugin.toml TOML: {exc}")
+                continue
+            if "ui" not in data:
+                continue
+            ui_tbl = data["ui"]
+            if not isinstance(ui_tbl, dict):
+                fail(mrel, "[ui] must be a TOML table")
+                continue
+            pname = data.get("name") if isinstance(data.get("name"), str) and data.get("name") else pdir.name
+            for legacy in ("stylesheets", "omnibox_providers", "route", "widgets"):
+                if legacy in ui_tbl:
+                    fail(mrel, f"[ui] uses legacy key `{legacy}`; migrate to canonical `[ui].styles`, `[[ui.blocks]]`, and `[[ui.pages]]`")
+            own_blocks: set[str] = set()
+            raw_blocks = ui_tbl.get("blocks")
+            if isinstance(raw_blocks, list):
+                for blk in raw_blocks:
+                    if isinstance(blk, dict) and isinstance(blk.get("kind"), str):
+                        own_blocks.add(blk["kind"])
+                        if pname != "workbench":
+                            sibling_widgets.add(blk["kind"])
+            raw_layouts = ui_tbl.get("layouts")
+            if isinstance(raw_layouts, list):
+                for lay in raw_layouts:
+                    if not isinstance(lay, dict):
+                        continue
+                    req = lay.get("requires_plugin")
+                    if isinstance(req, str) and req not in (pdir.name, pname):
+                        lid = lay.get("id") if isinstance(lay.get("id"), str) else "layout"
+                        fail(mrel, f'[[ui.layouts]] `{lid}` hardcodes sibling `requires_plugin = "{req}"`; move into the owning plugin')
+            raw_chrome = ui_tbl.get("chrome")
+            if isinstance(raw_chrome, list):
+                for ch in raw_chrome:
+                    if isinstance(ch, dict):
+                        cid = ch.get("id") if isinstance(ch.get("id"), str) else "chrome"
+                        cmd = ch.get("command") if isinstance(ch.get("command"), str) else None
+                        chrome_entries.append((mrel, cid, cmd, "view" in ch))
+            if "pages" not in ui_tbl:
+                continue
+            raw_pages = ui_tbl["pages"]
+            if not isinstance(raw_pages, list):
+                fail(mrel, "[[ui.pages]] must be an array of tables")
+                continue
+            if len(raw_pages) > 8:
+                fail(mrel, f"plugin `{pname}` declares {len(raw_pages)} [[ui.pages]] entries (max 8)")
+            ui_entry = ui_tbl.get("entry")
+            for idx, pg in enumerate(raw_pages):
+                if not isinstance(pg, dict):
+                    fail(mrel, f"[[ui.pages]][{idx}] must be a TOML table")
+                    continue
+                pid = pg.get("id")
+                pid_label = pid if isinstance(pid, str) and pid else f"#{idx}"
+                if "requires_plugin" in pg:
+                    fail(mrel, f'[[ui.pages]] `{pid_label}` declares forbidden `requires_plugin = "{pg["requires_plugin"]}"`; each plugin owns its own page')
+                unknown = sorted(set(pg) - _WB_VALID_PAGE_KEYS - {"requires_plugin"})
+                if unknown:
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` contains unknown field(s): {', '.join(unknown)}")
+                pid_ok = isinstance(pid, str) and bool(_WB_PAGE_ID_RE.fullmatch(pid))
+                if not pid_ok:
+                    fail(mrel, f"[[ui.pages]][{idx}] invalid or missing `id` ({pid!r}); must match ^[a-z][a-z0-9_-]{{0,31}}$")
+                elif pid in _WB_RESERVED_PAGE_IDS and not (pname == "workbench" and pid == "settings"):
+                    fail(mrel, f"[[ui.pages]] id `{pid}` is reserved by the Workbench shell")
+                elif pname == "workbench" and pid != "settings":
+                    fail(mrel, f"[[ui.pages]] `{pid}`: workbench may only own `settings`")
+                title = pg.get("title")
+                if not isinstance(title, str) or _wb_has_ctrl(title) or not (1 <= len(title.strip()) <= 48):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` requires single-line `title` (1..=48 chars)")
+                icon = pg.get("icon")
+                if not isinstance(icon, str) or not _WB_ICON_RE.fullmatch(icon):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` requires valid `icon` slug (^[a-z][a-z0-9-]{{0,31}}$)")
+                nav = pg.get("nav", "primary")
+                if nav not in ("primary", "actions", "none"):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` invalid `nav` {nav!r}")
+                nav_order = pg.get("nav_order", 50)
+                if isinstance(nav_order, bool) or not isinstance(nav_order, int) or not (0 <= nav_order <= 999):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `nav_order` must be an integer in 0..=999")
+                prio = pg.get("default_priority", 500 if nav == "primary" else 900)
+                if isinstance(prio, bool) or not isinstance(prio, int) or not (0 <= prio <= 1000):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `default_priority` must be an integer in 0..=1000")
+                elif prio == 1000 and not (pname == "workbench" and pid == "settings"):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `default_priority = 1000` is reserved for workbench settings")
+                mode = pg.get("mode", "module")
+                layout = pg.get("layout", "pane")
+                if mode not in ("module", "frame"):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` invalid `mode` {mode!r}")
+                if layout not in ("pane", "split"):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` invalid `layout` {layout!r}")
+                if "nav_widget" in pg:
+                    if mode != "module":
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `nav_widget` requires mode = \"module\"")
+                    elif not _wb_owned_widget_ok(pname, pg["nav_widget"]):
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `nav_widget` {pg['nav_widget']!r} must use owning plugin prefix `{pname}.` or `{pname.replace('-', '_')}.`")
+                    elif pg["nav_widget"] not in own_blocks:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `nav_widget` `{pg['nav_widget']}` is not declared in [[ui.blocks]]")
+                if mode == "module":
+                    if "frame_entry" in pg or "detail_frame_entry" in pg:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` frame_entry/detail_frame_entry require mode = \"frame\"")
+                    if ui_entry != "ui/dist/index.js":
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` mode = \"module\" requires `[ui].entry = \"ui/dist/index.js\"`")
+                    elif not (pdir / "ui/dist/index.js").is_file():
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` requires missing `ui/dist/index.js`")
+                    w = pg.get("widget")
+                    if not _wb_owned_widget_ok(pname, w):
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `widget` {w!r} must use owning plugin prefix `{pname}.` or `{pname.replace('-', '_')}.`")
+                    elif w not in own_blocks:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `widget` `{w}` is not declared in [[ui.blocks]]")
+                    if layout == "split":
+                        dw = pg.get("detail_widget")
+                        if not _wb_owned_widget_ok(pname, dw):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_widget` {dw!r} must use owning plugin prefix `{pname}.` or `{pname.replace('-', '_')}.`")
+                        elif dw not in own_blocks:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_widget` `{dw}` is not declared in [[ui.blocks]]")
+                    elif "detail_widget" in pg:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_widget` requires layout = \"split\"")
+                elif mode == "frame":
+                    if "widget" in pg or "detail_widget" in pg:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` widget/detail_widget require mode = \"module\"")
+                    fe = pg.get("frame_entry")
+                    if not _wb_valid_frame_entry(fe):
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `frame_entry` {fe!r} must be a confined relative `ui/dist/<rel>.{{js,mjs}}` path")
+                    elif not (pdir / fe).is_file():
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `frame_entry` `{fe}` is missing on disk")
+                    if layout == "split":
+                        dfe = pg.get("detail_frame_entry")
+                        if not _wb_valid_frame_entry(dfe):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_frame_entry` {dfe!r} must be a confined relative `ui/dist/<rel>.{{js,mjs}}` path")
+                        elif not (pdir / dfe).is_file():
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_frame_entry` `{dfe}` is missing on disk")
+                    elif "detail_frame_entry" in pg:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `detail_frame_entry` requires layout = \"split\"")
+                params = pg.get("params", [])
+                param_set: set[str] = set()
+                if not isinstance(params, list) or len(params) > 16:
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `params` must be a list of <= 16 keys")
+                else:
+                    for pk in params:
+                        if not isinstance(pk, str) or not _WB_PARAM_RE.fullmatch(pk) or pk in _WB_RESERVED_PARAMS:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` param {pk!r} is invalid or reserved")
+                        elif pk in param_set:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` duplicates param `{pk}`")
+                        else:
+                            param_set.add(pk)
+                if layout == "split":
+                    dp = pg.get("detail_param")
+                    if not isinstance(dp, str) or dp not in param_set:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` layout = \"split\" requires `detail_param` listed in `params`")
+                elif "detail_param" in pg or "split" in pg or "detail_title" in pg:
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` detail_param/detail_title/split require layout = \"split\"")
+                for sf in ("scope_param", "slash_arg_param"):
+                    if sf in pg and (not isinstance(pg[sf], str) or pg[sf] not in param_set):
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `{sf}` must be listed in `params`")
+                for lf in ("filter_params", "unwind_params"):
+                    if lf in pg:
+                        lv = pg[lf]
+                        if not isinstance(lv, list) or any(not isinstance(k, str) or k not in param_set for k in lv):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` `{lf}` entries must be listed in `params`")
+                if "param_defaults" in pg:
+                    pd = pg["param_defaults"]
+                    if not isinstance(pd, dict) or any(k not in param_set for k in pd):
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `param_defaults` keys must be listed in `params`")
+                raw_slash = pg.get("slash", pid if pid_ok else "")
+                eff_slash: str | None = None
+                if raw_slash == "":
+                    if "slash_arg_param" in pg:
+                        fail(mrel, f"[[ui.pages]] `{pid_label}` `slash_arg_param` requires a non-empty `slash`")
+                elif not isinstance(raw_slash, str) or not _WB_PAGE_ID_RE.fullmatch(raw_slash):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` invalid `slash` {raw_slash!r}")
+                elif raw_slash in _WB_RESERVED_SLASH and not (pname == "workbench" and raw_slash == "settings"):
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` slash `/{raw_slash}` is reserved by the Workbench shell")
+                else:
+                    eff_slash = raw_slash
+                if pid_ok:
+                    primary_pages.append((mrel, pid, eff_slash))
+                    if pname != "workbench":
+                        sibling_views.add(pid)
+                aliases = pg.get("aliases", [])
+                if not isinstance(aliases, list) or len(aliases) > 8:
+                    fail(mrel, f"[[ui.pages]] `{pid_label}` `aliases` must be a list of <= 8 tables")
+                else:
+                    for al in aliases:
+                        if not isinstance(al, dict):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` alias must be a TOML table")
+                            continue
+                        aunk = sorted(set(al) - _WB_VALID_ALIAS_KEYS)
+                        if aunk:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` alias has unknown field(s): {', '.join(aunk)}")
+                        aid = al.get("id")
+                        aid_ok = isinstance(aid, str) and bool(_WB_PAGE_ID_RE.fullmatch(aid))
+                        if not aid_ok:
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` invalid alias `id` {aid!r}")
+                        elif aid in _WB_RESERVED_PAGE_IDS and not (pname == "workbench" and aid == "settings"):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` alias id `{aid}` is reserved by the Workbench shell")
+                        ap = al.get("params", {})
+                        if not isinstance(ap, dict) or any(k not in param_set for k in ap):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` alias `{aid}` `params` keys must be listed in page `params`")
+                        asl_raw = al.get("slash", "")
+                        asl: str | None = None
+                        if asl_raw != "":
+                            if not isinstance(asl_raw, str) or not _WB_PAGE_ID_RE.fullmatch(asl_raw):
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` alias `{aid}` invalid `slash` {asl_raw!r}")
+                            elif asl_raw in _WB_RESERVED_SLASH and not (pname == "workbench" and asl_raw == "settings"):
+                                fail(mrel, f"[[ui.pages]] `{pid_label}` alias `{aid}` slash `/{asl_raw}` is reserved by the Workbench shell")
+                            else:
+                                asl = asl_raw
+                        if "slash_arg_param" in al and (asl is None or al["slash_arg_param"] not in param_set):
+                            fail(mrel, f"[[ui.pages]] `{pid_label}` alias `{aid}` `slash_arg_param` requires non-empty `slash` and membership in `params`")
+                        if aid_ok:
+                            alias_pages.append((mrel, pid_label, aid, asl))
+                            if pname != "workbench":
+                                sibling_views.add(aid)
+
+    id_owners: dict[str, str] = {}
+    for mrel, pid, _ in primary_pages:
+        if pid in id_owners:
+            fail(mrel, f"duplicate [[ui.pages]] id `{pid}` (also declared in {id_owners[pid]})")
+        else:
+            id_owners[pid] = mrel
+    for mrel, pid_label, aid, _ in alias_pages:
+        if aid in id_owners:
+            fail(mrel, f"duplicate [[ui.pages]] alias id `{aid}` on page `{pid_label}` (collides with {id_owners[aid]})")
+        else:
+            id_owners[aid] = mrel
+    slash_owners: dict[str, str] = {}
+    for mrel, pid, sl in primary_pages:
+        if sl is not None:
+            if sl in slash_owners:
+                fail(mrel, f"duplicate [[ui.pages]] slash `/{sl}` on page `{pid}` (also declared in {slash_owners[sl]})")
+            else:
+                slash_owners[sl] = mrel
+    for mrel, _, aid, sl in alias_pages:
+        if sl is not None:
+            if sl in slash_owners:
+                fail(mrel, f"duplicate [[ui.pages]] slash `/{sl}` on alias `{aid}` (also declared in {slash_owners[sl]})")
+            else:
+                slash_owners[sl] = mrel
+    for mrel, cid, cmd, has_view in chrome_entries:
+        if has_view or (cmd is not None and cmd.startswith("workbench.view.")) or cid in id_owners:
+            fail(mrel, f"[[ui.chrome]] `{cid}` duplicates a page view entry; [[ui.pages]] owns nav slots and routes")
+
+    wb_dir = plugins_dir / "workbench"
+    if not wb_dir.is_dir():
+        return
+    wb_targets: list[tuple[Path, str]] = []
+    if (wb_dir / "plugin.toml").is_file():
+        wb_targets.append((wb_dir / "plugin.toml", "toml"))
+    if (wb_dir / "src" / "lib.rs").is_file():
+        wb_targets.append((wb_dir / "src" / "lib.rs", "rs"))
+    wb_layouts = wb_dir / "ui" / "layouts"
+    if wb_layouts.is_dir():
+        for jp in sorted(wb_layouts.glob("*.json")):
+            if jp.is_file():
+                wb_targets.append((jp, "json"))
+    wb_ui = wb_dir / "ui"
+    if wb_ui.is_dir():
+        wb_ts: list[Path] = []
+        for dp, dnames, fnames in os.walk(wb_ui):
+            dnames[:] = sorted(d for d in dnames if d not in ("tests", "dist", "node_modules"))
+            dp_p = Path(dp)
+            for fn in fnames:
+                if fn.endswith((".ts", ".tsx", ".mts")):
+                    tp = dp_p / fn
+                    if tp.is_file():
+                        wb_ts.append(tp)
+        for tp in sorted(wb_ts):
+            wb_targets.append((tp, "ts"))
+    if not wb_targets:
+        return
+
+    _mask_ts_fn = None
+    _wb_sdir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else (root / "verifiers")
+    _wb_pg_dir = _wb_sdir if (_wb_sdir / "_path_guards.py").is_file() else (root / "verifiers")
+    if (_wb_pg_dir / "_path_guards.py").is_file():
+        if str(_wb_pg_dir) not in sys.path:
+            sys.path.insert(0, str(_wb_pg_dir))
+        import _path_guards as _wb_pg_mod  # noqa: E402
+        if not getattr(_wb_pg_mod.mask_ts, "_doctor_cached", False):
+            _raw_mask_ts = _wb_pg_mod.mask_ts
+            _mask_ts_lru = functools.lru_cache(maxsize=512)(_raw_mask_ts)
+
+            def _cached_mask_ts(text: str, *args, **kwargs):
+                if args or kwargs:
+                    return _raw_mask_ts(text, *args, **kwargs)
+                return _mask_ts_lru(text)
+
+            _cached_mask_ts._doctor_cached = True
+            _wb_pg_mod.mask_ts = _cached_mask_ts
+        _mask_ts_fn = _wb_pg_mod.mask_ts
+
+    _toml_str_re = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'[^\'\n]*\'')
+    _dq_str_re = re.compile(r'"(?:\\.|[^"\\])*"')
+    _lit_needles = (
+        ("workbench.view.",)
+        + tuple(f"{p}." for p in sorted(_WB_SIBLING_PREFIXES))
+        + tuple(sorted(w for w in sibling_widgets if "." in w))
+    )
+    _view_needles = tuple(sorted(sibling_views))
+
+    for fpath, lang in wb_targets:
+        rel = fpath.relative_to(root).as_posix()
+        raw = fpath.read_text(encoding="utf-8", errors="ignore")
+        if lang == "json":
+            try:
+                doc = json.loads(raw)
+            except Exception as exc:
+                fail(rel, f"invalid layout JSON: {exc}")
+            else:
+                if isinstance(doc, dict) and isinstance(doc.get("document"), dict):
+                    ddoc = doc["document"]
+                    dparams = ddoc.get("params")
+                    if isinstance(dparams, dict) and isinstance(dparams.get("view"), dict):
+                        dv = dparams["view"].get("default")
+                        if isinstance(dv, str) and dv not in ("", "settings"):
+                            fail(rel, f'hardcodes default view `{dv}` (expected "" or "settings")')
+                    _wb_scan_layout_node(rel, ddoc.get("root"))
+            clean = raw
+            str_spans = [(raw.count("\n", 0, m.start()) + 1, m.group(0)[1:-1]) for m in _dq_str_re.finditer(raw)]
+        elif lang == "ts":
+            has_lit = any(n in raw for n in _lit_needles)
+            has_id = "WORKBENCH_VIEW_IDS" in raw or "WorkbenchView" in raw
+            has_branch = (
+                ("view" in raw or "View" in raw)
+                and ("==" in raw or "!=" in raw)
+                and any(v in raw for v in _view_needles)
+            )
+            if not (has_lit or has_id or has_branch):
+                continue
+            if _mask_ts_fn is not None:
+                clean, no_str = _mask_ts_fn(raw)
+                # Extract exact string-literal runs where mask_ts blanked string interiors.
+                str_spans = []
+                if has_lit:
+                    for ln_no, (cl, nsl) in enumerate(zip(clean.splitlines(), no_str.splitlines()), 1):
+                        if cl == nsl or "." not in cl or not any(n in cl for n in _lit_needles):
+                            continue
+                        buf: list[str] = []
+                        in_run = False
+                        for cc, sc in zip(cl, nsl):
+                            if cc != sc:
+                                buf.append(cc)
+                                in_run = True
+                            elif in_run:
+                                if cc == " ":
+                                    buf.append(" ")
+                                else:
+                                    str_spans.append((ln_no, "".join(buf)))
+                                    buf.clear()
+                                    in_run = False
+                        if buf:
+                            str_spans.append((ln_no, "".join(buf)))
+            else:
+                clean = raw
+                str_spans = [(ln_no, ln) for ln_no, ln in enumerate(raw.splitlines(), 1)] if has_lit else []
+        elif lang == "rs":
+            clean, _ = _strip_rust_views(raw, need_no_comments=True)
+            str_spans = [(clean.count("\n", 0, m.start()) + 1, m.group(0)[1:-1]) for m in _dq_str_re.finditer(clean)]
+        else:
+            clean_lines = []
+            for ln in raw.splitlines():
+                in_q: str | None = None
+                cut = len(ln)
+                ci = 0
+                while ci < len(ln):
+                    ch = ln[ci]
+                    if in_q is not None:
+                        if in_q == '"' and ch == "\\":
+                            ci += 2
+                            continue
+                        if ch == in_q:
+                            in_q = None
+                    elif ch in ('"', "'"):
+                        in_q = ch
+                    elif ch == "#":
+                        cut = ci
+                        break
+                    ci += 1
+                clean_lines.append(ln[:cut])
+            clean = "\n".join(clean_lines)
+            str_spans = [(clean.count("\n", 0, m.start()) + 1, m.group(0)) for m in _toml_str_re.finditer(clean)]
+
+        for ln_no, ln in enumerate(clean.splitlines(), 1):
+            if "WORKBENCH_VIEW_IDS" in ln and _WB_VIEW_IDS_RE.search(ln):
+                fail(f"{rel}:{ln_no}", "reintroduces hardcoded `WORKBENCH_VIEW_IDS`; resolve pages dynamically from [[ui.pages]]")
+            if "WorkbenchView" in ln and _WB_ENUM_VIEW_RE.search(ln):
+                fail(f"{rel}:{ln_no}", "reintroduces closed `enum WorkbenchView`; use open validated page ID string")
+            if lang == "ts" and ("view" in ln or "View" in ln) and ("==" in ln or "!=" in ln):
+                for bm in _WB_VIEW_BRANCH_RE.finditer(ln):
+                    vid = bm.group(1) or bm.group(2)
+                    if vid in sibling_views:
+                        fail(f"{rel}:{ln_no}", f"hardcodes sibling view branch on `{vid}`; delegate via [[ui.pages]] and pageHooks")
+
+        allowed = _WB_ALLOWED_SIBLING_LITS.get(rel, frozenset())
+        seen_lits: set[tuple[int, str]] = set()
+        for ln_no, lit in str_spans:
+            for tm in _WB_DOTTED_TOK_RE.finditer(lit):
+                tok = tm.group(0).rstrip(".")
+                if "." not in tok:
+                    continue
+                if tok.startswith("workbench.view."):
+                    vid = tok[len("workbench.view."):]
+                    if vid and vid != "settings" and vid[0].islower() and (ln_no, tok) not in seen_lits:
+                        seen_lits.add((ln_no, tok))
+                        fail(f"{rel}:{ln_no}", f"hardcodes sibling view command `{tok}`; derive peer view commands from [[ui.pages]]")
+                    continue
+                prefix, rest = tok.split(".", 1)
+                if not rest or not (rest[0].isalnum() or rest[0] == "_"):
+                    continue
+                if (prefix in _WB_SIBLING_PREFIXES or tok in sibling_widgets) and tok not in allowed:
+                    if (ln_no, tok) not in seen_lits:
+                        seen_lits.add((ln_no, tok))
+                        fail(f"{rel}:{ln_no}", f"hardcodes sibling plugin widget/command literal `{tok}`; move ownership into the declaring plugin")
+
+
+_wb_check_pages_and_isolation()
 
 # Keep embedded `ui/dist/**` isolated in the zero-dep `impromptu_ui_assets` leaf crate so
 # frontend rebuilds get a 100% cache hit on `impromptu_ui` compilation.
@@ -2117,17 +3430,26 @@ if ui_cargo_toml.is_file():
                 "`impromptu_ui` [dependencies] may only declare `impromptu_ui_assets` with `optional = true` (required-features on bin); keep library builds asset-free",
             )
 
-for script_dir in (root / "ui" / "scripts", root / "verifiers"):
-    if not script_dir.is_dir():
+_script_sh_files = [
+    sh
+    for script_dir in (root / "ui" / "scripts", root / "verifiers")
+    if script_dir.is_dir()
+    for sh in sorted(script_dir.glob("*.sh"))
+]
+_prefetch_bytes(_script_sh_files)
+for sh in _script_sh_files:
+    _sh_txt = sh.read_text(encoding="utf-8", errors="ignore")
+    if "install" not in _sh_txt and "curl" not in _sh_txt:
         continue
-    for sh in sorted(script_dir.glob("*.sh")):
-        rel = sh.relative_to(root).as_posix()
-        for lineno, line in enumerate(sh.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            s = line.split("#", 1)[0]
-            if re.search(r"\b(?:npm\s+install|pip3?\s+install|cargo\s+install)\b|curl\s+[^|\n]*\|\s*(?:ba)?sh\b", s):
-                # Ignore string patterns inside quoted echo/regex definitions
-                if not re.search(r'^\s*(?:echo|printf)\b', s) and "re.search(" not in s:
-                    add_finding("bundle-and-supply-chain", f"{rel}:{lineno}", "networked package install forbidden in build/verifier scripts")
+    rel = sh.relative_to(root).as_posix()
+    for lineno, line in enumerate(_sh_txt.splitlines(), 1):
+        if "install" not in line and "curl" not in line:
+            continue
+        s = line.split("#", 1)[0]
+        if re.search(r"\b(?:npm\s+install|pip3?\s+install|cargo\s+install)\b|curl\s+[^|\n]*\|\s*(?:ba)?sh\b", s):
+            # Ignore string patterns inside quoted echo/regex definitions
+            if not re.search(r'^\s*(?:echo|printf)\b', s) and "re.search(" not in s:
+                add_finding("bundle-and-supply-chain", f"{rel}:{lineno}", "networked package install forbidden in build/verifier scripts")
 
 # Shift-left v2 component CSS hygiene & per-module <= 12 KiB stripped-gz budget (ui/SPEC.md §§1.2, 2.2, 5.1, 7.1, 8.4):
 # every v2 `ui/components/*.css` must (a) reference only `--imp-*` tokens defined in `ui/theme/`
@@ -2232,6 +3554,12 @@ if v2_theme_dir.is_dir() and v2_comp_dir.is_dir():
 
 # 10h: ui-cdp-coverage-and-guard (v2 core submodules & plugin UIs declare headless Chrome CDP suites + fail-closed IMP_REQUIRE_CDP=1 guard; runtime execution verified in verifiers/test.sh)
 CORE_SUB_CDP_TESTS = {
+    "host": [
+        "m2a_sync_cdp.test.ts",
+        "m2b_core_cdp.test.ts",
+        "m4d_frame_annotator_cdp.test.ts",
+        "offline_m3_cdp.test.ts",
+    ],
     "transports": ["m2a_sync_cdp.test.ts"],
     "webmcp": ["m2b_core_cdp.test.ts"],
 }
@@ -2265,15 +3593,18 @@ for helper_rel, req_toks in (
                 add_finding("ui-cdp-coverage-and-guard", helper_rel, f"fail-closed CDP helper missing `{tok}`")
 
 if ui_tests_dir.is_dir():
-    for rs in sorted(ui_tests_dir.glob("*_test.rs")):
+    _ui_test_rs = sorted(ui_tests_dir.glob("*_test.rs"))
+    _prefetch_bytes(_ui_test_rs)
+    for rs in _ui_test_rs:
         rel_t = rs.relative_to(root).as_posix()
         ttxt = rs.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r'Path::new\("/usr/bin/google-chrome"\)\.exists\(\)', ttxt):
+        if 'Path::new("/usr/bin/google-chrome").exists()' in ttxt:
             add_finding("ui-cdp-coverage-and-guard", rel_t, "raw `/usr/bin/google-chrome` exists() bypasses IMP_REQUIRE_CDP; use require_chrome_or_skip() / cdp_chrome_bin()")
-        if re.search(r"if\s+not\s+chrome\s*:\s*(?:\n\s*print\([^\n]*\)\s*)?\n\s*sys\.exit\(0\)", ttxt):
-            add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing chrome bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
-        if re.search(r"except\s+(?:ImportError|Exception)[^\n]*:\s*\n\s*sys\.exit\(0\)", ttxt):
-            add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing websockets bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
+        if "sys.exit(0)" in ttxt:
+            if re.search(r"if\s+not\s+chrome\s*:\s*(?:\n\s*print\([^\n]*\)\s*)?\n\s*sys\.exit\(0\)", ttxt):
+                add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing chrome bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
+            if re.search(r"except\s+(?:ImportError|Exception)[^\n]*:\s*\n\s*sys\.exit\(0\)", ttxt):
+                add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing websockets bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
 
 # 10h (v2 CEM 2.1.0, /llms.txt, dev fixture parity, 0 prod gallery leaks & <= 30 KiB gz critical boot; ui/SPEC.md §§1.2, 8.4):
 v2_css_stems = sorted(p.stem for p in (ui_dir / "components").glob("*.css")) if (ui_dir / "components").is_dir() else []
@@ -2318,26 +3649,25 @@ if has_v2_theme and v2_css_stems:
                 file=sys.stderr,
             )
     if node_bin and gen_cem_script.is_file():
-        cem_res = subprocess.run(
-            [
-                node_bin,
-                "--experimental-strip-types",
-                "--no-warnings",
-                str(gen_cem_script),
-                "--check",
-                "--root",
-                str(root),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if cem_res.returncode != 0:
-            err_lines = (cem_res.stderr or cem_res.stdout or "gen_cem.ts --check failed").strip().splitlines()
-            add_finding(
-                "cem-llms-and-fixture-parity",
-                "ui/dist/custom-elements.json",
-                err_lines[-1].strip() if err_lines else "gen_cem.ts --check failed",
+        _cem_finding_idx = len(arch_findings)
+        _cem_future = (
+            _early_cem_future
+            if _early_cem_future is not None and _early_cem_node == node_bin
+            else _bg_pool.submit(
+                subprocess.run,
+                [
+                    node_bin,
+                    "--experimental-strip-types",
+                    "--no-warnings",
+                    str(gen_cem_script),
+                    "--check",
+                    "--root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
             )
+        )
 
     # Cryptographic SHA-256 drift check against asset_manifest.json (catches 1-byte mutations even without node in PATH)
     # and strict zero gallery/fixture leak verification across asset_manifest.json + embedded_assets.in.
@@ -2848,68 +4178,72 @@ if ui_dir.is_dir():
         return out
 
     for rel_ts, txt_ts in ui_ts_sources:
-        lines_ts = txt_ts.splitlines()
-        for lineno, line in enumerate(lines_ts, 1):
-            code = strip_line_comment(line)
-            for m_dom in dom_class_re.finditer(code):
-                raw_val = m_dom.group(2)
-                toks = [t.strip() for t in raw_val.split() if t.strip()]
-                for t in toks:
-                    if not t.startswith("imp-") or "$" in t or "{" in t or t.endswith("-"):
-                        continue
-                    if t not in defined_imp_single:
-                        add_finding(
-                            "ui-imp-class-coverage",
-                            f"{rel_ts}:{lineno}",
-                            f"DOM class `.{t}` has no CSS rule in ui/**/*.css or inline widget styles",
-                        )
-                for ti, t in enumerate(toks):
-                    if t in VARIANT_BASES and ti + 1 < len(toks):
-                        nxt = toks[ti + 1]
-                        if (
-                            re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", nxt)
-                            and not nxt.startswith("imp-")
-                            and (t, nxt) not in defined_imp_compound
-                        ):
+        if "imp-" in txt_ts and "class" in txt_ts:
+            for lineno, line in enumerate(txt_ts.splitlines(), 1):
+                if "imp-" not in line or "class" not in line:
+                    continue
+                code = strip_line_comment(line)
+                for m_dom in dom_class_re.finditer(code):
+                    raw_val = m_dom.group(2)
+                    toks = [t.strip() for t in raw_val.split() if t.strip()]
+                    for t in toks:
+                        if not t.startswith("imp-") or "$" in t or "{" in t or t.endswith("-"):
+                            continue
+                        if t not in defined_imp_single:
                             add_finding(
                                 "ui-imp-class-coverage",
                                 f"{rel_ts}:{lineno}",
-                                f"state/variant class `.{t}.{nxt}` has no CSS rule in ui/**/*.css or inline widget styles",
+                                f"DOM class `.{t}` has no CSS rule in ui/**/*.css or inline widget styles",
                             )
-            for m_cl in classlist_multi_re.finditer(code):
-                base_c, var_c = m_cl.group(2), m_cl.group(4)
-                if (base_c, var_c) not in defined_imp_compound:
-                    add_finding(
-                        "ui-imp-class-coverage",
-                        f"{rel_ts}:{lineno}",
-                        f"state/variant class `.{base_c}.{var_c}` has no CSS rule in ui/**/*.css or inline widget styles",
-                    )
+                    for ti, t in enumerate(toks):
+                        if t in VARIANT_BASES and ti + 1 < len(toks):
+                            nxt = toks[ti + 1]
+                            if (
+                                re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", nxt)
+                                and not nxt.startswith("imp-")
+                                and (t, nxt) not in defined_imp_compound
+                            ):
+                                add_finding(
+                                    "ui-imp-class-coverage",
+                                    f"{rel_ts}:{lineno}",
+                                    f"state/variant class `.{t}.{nxt}` has no CSS rule in ui/**/*.css or inline widget styles",
+                                )
+                for m_cl in classlist_multi_re.finditer(code):
+                    base_c, var_c = m_cl.group(2), m_cl.group(4)
+                    if (base_c, var_c) not in defined_imp_compound:
+                        add_finding(
+                            "ui-imp-class-coverage",
+                            f"{rel_ts}:{lineno}",
+                            f"state/variant class `.{base_c}.{var_c}` has no CSS rule in ui/**/*.css or inline widget styles",
+                        )
 
-        for m_b in create_badge_re.finditer(txt_ts):
-            body = m_b.group(1)
-            if not re.search(r"""variant\s*:\s*['"]state['"]""", body):
-                continue
-            m_st = re.search(r"state\s*:\s*([^,}]+)", body)
-            if not m_st:
-                continue
-            ln = txt_ts.count("\n", 0, m_b.start()) + 1
-            for st in _extract_returned_string_literals(m_st.group(1)):
-                if ("imp-state-pill", st) not in defined_imp_compound:
-                    add_finding(
-                        "ui-imp-class-coverage",
-                        f"{rel_ts}:{ln}",
-                        f"state badge `.imp-state-pill.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
-                    )
+        if "createBadge" in txt_ts:
+            for m_b in create_badge_re.finditer(txt_ts):
+                body = m_b.group(1)
+                if not re.search(r"""variant\s*:\s*['"]state['"]""", body):
+                    continue
+                m_st = re.search(r"state\s*:\s*([^,}]+)", body)
+                if not m_st:
+                    continue
+                ln = txt_ts.count("\n", 0, m_b.start()) + 1
+                for st in _extract_returned_string_literals(m_st.group(1)):
+                    if ("imp-state-pill", st) not in defined_imp_compound:
+                        add_finding(
+                            "ui-imp-class-coverage",
+                            f"{rel_ts}:{ln}",
+                            f"state badge `.imp-state-pill.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
+                        )
 
-        for m_d in create_dot_re.finditer(txt_ts):
-            ln = txt_ts.count("\n", 0, m_d.start()) + 1
-            for st in _extract_returned_string_literals(m_d.group(1)):
-                if ("imp-dot", st) not in defined_imp_compound:
-                    add_finding(
-                        "ui-imp-class-coverage",
-                        f"{rel_ts}:{ln}",
-                        f"status dot `.imp-dot.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
-                    )
+        if "createStatusDot" in txt_ts:
+            for m_d in create_dot_re.finditer(txt_ts):
+                ln = txt_ts.count("\n", 0, m_d.start()) + 1
+                for st in _extract_returned_string_literals(m_d.group(1)):
+                    if ("imp-dot", st) not in defined_imp_compound:
+                        add_finding(
+                            "ui-imp-class-coverage",
+                            f"{rel_ts}:{ln}",
+                            f"status dot `.imp-dot.{st}` has no CSS rule in ui/**/*.css or inline widget styles",
+                        )
 
 if not ui_only:
     # 11. Harness structural invariants (#11a-#11k)
@@ -3058,6 +4392,123 @@ if not ui_only:
         rtxt = root_cargo.read_text(encoding="utf-8", errors="ignore")
         if '"plugins/*"' not in rtxt:
             add_finding("plugin-manifest-sync", "Cargo.toml", "workspace members must use `\"plugins/*\"` glob so new plugins do not collide on Cargo.toml")
+
+    # 11d1: provider-onboarding (every harness provider plugin declaring [contracts]
+    #       agent_runtime or model_provider must be default_enabled = false, carry complete
+    #       declarative [setup] onboarding with strict https:// URLs and fresh last_verified
+    #       <= 90d, and have zero hardcoded duplicate console URLs/copy in prod code).
+    import datetime as _ob_dt
+    _PROVIDER_CONTRACTS = ("agent_runtime", "model_provider")
+    _OB_MAX_AGE_DAYS = 90
+    _OB_FUTURE_SKEW_DAYS = 1
+    _OB_STEP_KINDS = frozenset({"detect", "install", "auth", "secret", "verify"})
+    _OB_TODAY = _ob_dt.datetime.now(_ob_dt.timezone.utc).date()
+    _ob_console_urls: set[str] = {"https://console.anthropic.com/settings/keys"}
+    _ob_copy_snippets: list[tuple[str, str]] = []
+    def _ob_is_https(val: object) -> bool:
+        return isinstance(val, str) and val.startswith("https://") and len(val) > len("https://") and not any(ch.isspace() for ch in val)
+    for pt in (sorted(plugins_dir.glob("*/plugin.toml")) if plugins_dir.is_dir() else []):
+        pdir = pt.parent
+        if pdir.name.startswith(".") or not pt.is_file():
+            continue
+        mdata = _parse_manifest_toml(pt)
+        if not isinstance(mdata, dict):
+            continue
+        contracts = mdata.get("contracts")
+        if not (isinstance(contracts, dict) and any(k in contracts for k in _PROVIDER_CONTRACTS)):
+            continue
+        rel_pt = f"plugins/{pdir.name}/plugin.toml"
+        if mdata.get("default_enabled") is not False:
+            add_finding("provider-onboarding", rel_pt, "harness provider must explicitly declare top-level `default_enabled = false`")
+        for g in (mdata.get("groups") or []):
+            if isinstance(g, dict) and g.get("default_enabled") is not False:
+                add_finding("provider-onboarding", rel_pt, f"group '{g.get('name', '?')}' must explicitly declare `default_enabled = false`")
+        setup = mdata.get("setup")
+        if not isinstance(setup, dict) or not setup:
+            add_finding("provider-onboarding", rel_pt, "harness provider is missing `[setup]` onboarding section")
+            continue
+        if not _ob_is_https(setup.get("docs_url")):
+            add_finding("provider-onboarding", rel_pt, "`[setup].docs_url` must be a valid https:// URL")
+        upd = setup.get("update_instructions")
+        if not (isinstance(upd, str) and upd.strip()):
+            add_finding("provider-onboarding", rel_pt, "`[setup].update_instructions` must be non-empty")
+        else:
+            _ob_copy_snippets.append((rel_pt, upd.strip()))
+        lv = setup.get("last_verified")
+        if not (isinstance(lv, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", lv)):
+            add_finding("provider-onboarding", rel_pt, f"`[setup].last_verified` must be YYYY-MM-DD (got {lv!r})")
+        else:
+            try:
+                lv_date = _ob_dt.date.fromisoformat(lv)
+            except ValueError:
+                add_finding("provider-onboarding", rel_pt, f"`[setup].last_verified` is not a valid calendar date: {lv!r}")
+            else:
+                age_days = (_OB_TODAY - lv_date).days
+                if age_days > _OB_MAX_AGE_DAYS:
+                    add_finding("provider-onboarding", rel_pt, f"`[setup].last_verified` '{lv}' is stale ({age_days}d old > {_OB_MAX_AGE_DAYS}d max)")
+                elif age_days < -_OB_FUTURE_SKEW_DAYS:
+                    add_finding("provider-onboarding", rel_pt, f"`[setup].last_verified` '{lv}' is in the future ({age_days}d)")
+        secrets = [s for s in (setup.get("secrets") or []) if isinstance(s, dict)]
+        sec_keys = {str(s.get("key", "")) for s in secrets}
+        for s in secrets:
+            sk = str(s.get("key", "?"))
+            hu = s.get("help_url")
+            if not _ob_is_https(hu):
+                add_finding("provider-onboarding", rel_pt, f"secret '{sk}' missing valid https:// `help_url`")
+            else:
+                _ob_console_urls.add(hu)
+            for fld in ("key_prefix", "format_hint", "find_instructions", "update_instructions"):
+                fv = s.get(fld)
+                if not (isinstance(fv, str) and fv.strip()):
+                    add_finding("provider-onboarding", rel_pt, f"secret '{sk}' missing non-empty `{fld}`")
+                elif fld in ("find_instructions", "update_instructions"):
+                    _ob_copy_snippets.append((rel_pt, fv.strip()))
+            vspec = s.get("validate")
+            if not isinstance(vspec, dict) or vspec.get("kind") not in ("http_get", "rpc", "auth_probe"):
+                add_finding("provider-onboarding", rel_pt, f"secret '{sk}' missing valid `validate` probe spec")
+            elif vspec.get("kind") == "http_get" and not _ob_is_https(vspec.get("url")):
+                add_finding("provider-onboarding", rel_pt, f"secret '{sk}' validate.url must be https://")
+        steps = [st for st in (setup.get("steps") or []) if isinstance(st, dict)]
+        if not steps:
+            add_finding("provider-onboarding", rel_pt, "missing `[[setup.steps]]` onboarding flow")
+        else:
+            if steps[0].get("kind") != "detect":
+                add_finding("provider-onboarding", rel_pt, "first `[[setup.steps]]` entry must be `kind = \"detect\"`")
+            kinds = {st.get("kind") for st in steps}
+            if setup.get("requires_binaries") and "install" not in kinds:
+                add_finding("provider-onboarding", rel_pt, "`[[setup.steps]]` missing `kind = \"install\"`")
+            if setup.get("auth") and "auth" not in kinds:
+                add_finding("provider-onboarding", rel_pt, "`[[setup.steps]]` missing `kind = \"auth\"`")
+            if secrets and "secret" not in kinds:
+                add_finding("provider-onboarding", rel_pt, "`[[setup.steps]]` missing `kind = \"secret\"`")
+            if "verify" not in kinds:
+                add_finding("provider-onboarding", rel_pt, "`[[setup.steps]]` missing `kind = \"verify\"`")
+            for st in steps:
+                sid = str(st.get("id", "?"))
+                if st.get("kind") not in _OB_STEP_KINDS:
+                    add_finding("provider-onboarding", rel_pt, f"step '{sid}' has invalid kind {st.get('kind')!r}")
+                if st.get("url") is not None and not _ob_is_https(st.get("url")):
+                    add_finding("provider-onboarding", rel_pt, f"step '{sid}' url must be https://")
+                if st.get("secret_key") is not None and st.get("secret_key") not in sec_keys:
+                    add_finding("provider-onboarding", rel_pt, f"step '{sid}' references undeclared secret_key {st.get('secret_key')!r}")
+                body = st.get("body")
+                if isinstance(body, str) and len(body.strip()) >= 40:
+                    _ob_copy_snippets.append((rel_pt, body.strip()))
+    if _ob_copy_snippets or _ob_console_urls:
+        for p, rel in walk_files(oss_tops, (".rs", ".ts", ".tsx", ".js", ".mjs", ".html")):
+            parts = rel.split("/")
+            if any(seg in ("tests", "test", "dist", "node_modules", "target") for seg in parts):
+                continue
+            if rel.endswith(("_test.rs", ".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.js")):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for url in sorted(_ob_console_urls):
+                if url in txt:
+                    add_finding("provider-onboarding", rel, f"hardcoded provider API-key console URL `{url}` outside plugin.toml (read from GET /api/plugins/setup)")
+            for src_pt, snippet in _ob_copy_snippets:
+                if snippet in txt:
+                    add_finding("provider-onboarding", rel, f"duplicated verbatim onboarding copy from {src_pt} outside plugin.toml")
+                    break
 
     # 11d2: plugin-contract-graph (strict cross-plugin contract check across Agent + Store scopes:
     #       duplicate owners, missing requires/<scheme>://, dangling on, orphan domain emits, and
@@ -3330,7 +4781,7 @@ if not ui_only:
         rel_md = smd.relative_to(root).as_posix()
         for lineno, line in enumerate(smd.read_text(encoding="utf-8").splitlines(), 1):
             for dead in dead_skill_refs:
-                if dead in line:
+                if re.search(rf"{re.escape(dead)}(?![A-Za-z0-9_])", line):
                     add_finding("docs-skill-paths", f"{rel_md}:{lineno}", f"dead legacy reference `{dead}`")
             if "[planned" in line.lower():
                 continue
@@ -4140,16 +5591,20 @@ if not ui_only:
                         add_finding("docs-dead-paths", f"{_rel}:{_ln}", f"cited in-repo path `{_tok}` does not exist on disk")
 
     # 11p (D5): lean Cargo.toml external-crate ceiling & audit check (workspace + member manifests).
-    MAX_WORKSPACE_EXTERNAL_CRATES = 42
+    # +4 audited RustCrypto/zeroize crates for M1.2 0600 ChaCha20-Poly1305/HKDF-SHA256 secret vault
+    # & HMAC-SHA256 bucket fingerprinting (chacha20poly1305, hkdf, hmac, zeroize).
+    # +1 audited pure-Rust image crate (png/jpeg/gif/webp, zero C FFI) for bounded blob thumbnails.
+    MAX_WORKSPACE_EXTERNAL_CRATES = 47
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
-        "arc-swap", "async-trait", "axum", "base64", "boa_engine", "chrono",
-        "clap", "dirs", "flate2", "globset", "grep-matcher", "grep-regex",
-        "grep-searcher", "hex", "ignore", "infer", "json5", "nix", "notify",
-        "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "rustls",
+        "arc-swap", "async-trait", "axum", "base64", "boa_engine",
+        "chacha20poly1305", "chrono", "clap", "dirs", "flate2", "globset",
+        "grep-matcher", "grep-regex", "grep-searcher", "hex", "hkdf", "hmac",
+        "ignore", "image", "infer", "json5", "nix", "notify", "process-wrap",
+        "pulldown-cmark", "reqwest", "rusqlite", "rustls",
         "rustls-platform-verifier", "schemars", "serde", "serde_json",
         "serde_yaml", "sha2", "shellexpand", "shlex", "subtle", "tempfile",
         "tokio", "tokio-postgres", "tokio-postgres-rustls", "tokio-stream",
-        "tokio-util", "toml", "toml_edit", "walkdir",
+        "tokio-util", "toml", "toml_edit", "walkdir", "zeroize",
     })
     MAX_MEMBER_DIRECT_PROD_CRATES = 2
     AUDITED_MEMBER_DIRECT_PROD_CRATES = frozenset({"strsim", "url"})
@@ -4892,19 +6347,26 @@ if not ui_only:
 #   (b) two-phase expand-contract across pending .git/.jj diffs: a single change or mutable
 #       stack may not drop a route/method that was both mounted and probed in the base rev,
 #       because the already-installed promoter binary still probes the candidate on it.
+_DELIM_PAIR_RES = {
+    ("(", ")"): re.compile(r"[()]"),
+    ("[", "]"): re.compile(r"[\[\]]"),
+    ("{", "}"): re.compile(r"[{}]"),
+    ("<", ">"): re.compile(r"[<>]"),
+}
+
+
 def _find_matching_delim(clean: str, start: int, open_ch: str, close_ch: str) -> int:
+    rx = _DELIM_PAIR_RES.get((open_ch, close_ch))
+    if rx is None:
+        rx = re.compile(f"[{re.escape(open_ch)}{re.escape(close_ch)}]")
     depth = 1
-    pos = start
-    n = len(clean)
-    while pos < n:
-        ch = clean[pos]
-        if ch == open_ch:
+    for m in rx.finditer(clean, start):
+        if m.group(0) == open_ch:
             depth += 1
-        elif ch == close_ch:
+        else:
             depth -= 1
             if depth == 0:
-                return pos
-        pos += 1
+                return m.start()
     return -1
 
 
@@ -5391,28 +6853,32 @@ if _has_ui_router and _probe_vcs_specs:
     _cur_routes: dict[str, set[str]] = {}
     _cur_has_fb = False
     for _ui_rel, _ui_path in _iter_nontest_rs(_ui_src_dir, "ui/src", allow_file_symlinks=True):
-        with open(_ui_path, encoding="utf-8", errors="ignore") as _fh:
-            _f_routes, _f_fb = _extract_ui_routes(_fh.read())
+        _f_routes, _f_fb = _extract_ui_routes(Path(_ui_path).read_text(encoding="utf-8", errors="ignore"))
         for _rp, _ms in _f_routes.items():
             _cur_routes.setdefault(_rp, set()).update(_ms)
         _cur_has_fb = _cur_has_fb or _f_fb
 
     # (a) Static parity: every current probe call must match a mounted ui/src/ route.
-    for _pdir_rel in _probe_src_dirs:
-        for _prel, _ppath in _iter_nontest_rs(root / _pdir_rel, _pdir_rel, allow_file_symlinks=False):
-            with open(_ppath, encoding="utf-8", errors="ignore") as _fh:
-                _p_calls = _extract_probe_calls(_fh.read())
-            for _meth, _path, _ln in _p_calls:
-                if not _route_matches(_cur_routes, _cur_has_fb, _meth, _path):
-                    _label = f"{_meth} {_path}" if _meth else _path
-                    add_finding(
-                        "probe-route-compat",
-                        f"{_prel}:{_ln}",
-                        f"probe targets `{_label}`, which is not mounted in ui/src/ (add the route/method or update the probe)",
-                    )
+    _probe_rs_files = [
+        item
+        for _pdir_rel in _probe_src_dirs
+        for item in _iter_nontest_rs(root / _pdir_rel, _pdir_rel, allow_file_symlinks=False)
+    ]
+    _prefetch_bytes(_ppath for _, _ppath in _probe_rs_files)
+    for _prel, _ppath in _probe_rs_files:
+        _p_calls = _extract_probe_calls(Path(_ppath).read_text(encoding="utf-8", errors="ignore"))
+        for _meth, _path, _ln in _p_calls:
+            if not _route_matches(_cur_routes, _cur_has_fb, _meth, _path):
+                _label = f"{_meth} {_path}" if _meth else _path
+                add_finding(
+                    "probe-route-compat",
+                    f"{_prel}:{_ln}",
+                    f"probe targets `{_label}`, which is not mounted in ui/src/ (add the route/method or update the probe)",
+                )
 
     # (b) Two-phase expand-contract across pending .git/.jj changes (0 extra VCS calls
     #     unless both ui/src/ and a probe source dir have modified/deleted/renamed files).
+    _resolve_pending_vcs()
     if _pending_vcs_err:
         add_finding(
             "probe-route-compat",
@@ -6967,6 +8433,8 @@ else:
     from _path_guards import (  # noqa: E402
         mask_ts,
         scan_commit_before_hooks,
+        scan_core_zone_contracts,
+        scan_execution_zone_boundaries,
         scan_path_encoded_files,
         scan_role_prompt_budgets,
         scan_ts_canonical_edge_kind_parity,
@@ -6974,9 +8442,9 @@ else:
     )
 
     _pg_tops = (
-        [ui_dir] + plugin_ui_dirs
+        [ui_dir, mobile_dir] + plugin_ui_dirs
         if ui_only
-        else [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"]
+        else [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, root / "eval"]
     )
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
@@ -6985,6 +8453,25 @@ else:
         include_ts=True,
     ):
         add_finding(_pg_cat, _pg_loc, _pg_msg)
+
+    # 12b (R4): Path-encoded execution-zone & import-boundary guards across
+    # ui/{theme,core,components,shell,gallery}/, plugins/*/ui/, and mobile/.
+    _zone_tops = [
+        ui_dir / "theme",
+        ui_dir / "core",
+        ui_dir / "components",
+        ui_dir / "shell",
+        ui_dir / "gallery",
+        mobile_dir / "src",
+        mobile_dir / "zone-a",
+    ] + plugin_ui_dirs
+    _zone_findings, _zone_count = scan_execution_zone_boundaries(root, _zone_tops)
+    if (root / "tsconfig.json").is_file() and (ui_dir / "core").is_dir() and _zone_count == 0:
+        add_finding("execution-zone", "ui/core", "execution-zone scanner discovered 0 TypeScript files (fail-closed)")
+    for _z_cat, _z_loc, _z_msg in _zone_findings:
+        add_finding(_z_cat, _z_loc, _z_msg)
+    for _z_cat, _z_loc, _z_msg in scan_core_zone_contracts(root):
+        add_finding(_z_cat, _z_loc, _z_msg)
 
     # 13: Coordination axiom regression gates (Axioms 1, 2 & 5):
     #   - 13a `[commit-before-ratchet]`: subtraction-only `<=` cap + frozen
@@ -7821,8 +9308,7 @@ else:
                         _ts_pred_files.append((f"{_drel}/{_nm}", _ent.path))
     _ts_pred_files.sort()
     for _trel, _tpath in _ts_pred_files:
-        with open(_tpath, encoding="utf-8", errors="ignore") as _fh:
-            _scan_ts_predicate_mutations(_trel, _fh.read())
+        _scan_ts_predicate_mutations(_trel, Path(_tpath).read_text(encoding="utf-8", errors="ignore"))
 
 # 14b: cursor-parse-fail-open (shift-left guard for defect:correctness).
 # Runs in full mode and hard-fails under STRICT_ARCH=0. Rejects non-test Rust
@@ -8030,15 +9516,1210 @@ if not ui_only:
                         if not is_test_rs_file(_rel):
                             _stack_rs_files.append((_rel, _ent.path))
     _stack_rs_files.sort()
-    for _srel, _spath in _stack_rs_files:
-        with open(_spath, encoding="utf-8", errors="ignore") as _fh:
-            _sraw = _fh.read()
+    _stack_rs_texts: list[tuple[str, str]] = [
+        (_srel, Path(_spath).read_text(encoding="utf-8", errors="ignore"))
+        for _srel, _spath in _stack_rs_files
+    ]
+    for _srel, _sraw in _stack_rs_texts:
         if "cursor" not in _sraw or "parse" not in _sraw or "unwrap_or" not in _sraw:
             continue
         _scl = strip_rust_literals_and_comments(_sraw).splitlines()
         _stm = cfg_test_line_mask(_scl)
         _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
         _scan_rs_cursor_parse(_srel, _snt)
+
+    # 15a: unbounded-image-decode & 15b: view-safety-parity
+    # (shift-left guards for defect:safety; full mode, hard-fail under STRICT_ARCH=0).
+    _RS_FN_HDR_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*([<(])")
+    _RS_PUB_FN_PREFIX_RE = re.compile(r"\bpub(?!\s*\()\s+(?:(?:const|async|unsafe)\s+)*$")
+    _RS_HDR_TOK_RE = re.compile(r"[()\[\]{};]")
+    _RS_CALL_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+    def _rs_nontest_pair(
+        raw: str, *, tmask: list[bool] | None = None, keep_chars: bool = False
+    ) -> tuple[str, str]:
+        nc, cl = _strip_rust_views(raw, need_no_comments=True, keep_chars=keep_chars)
+        if tmask is not None and not any(tmask):
+            return nc, cl
+        if tmask is None and ("cfg" not in cl or "test" not in cl):
+            return nc, cl
+        cl_lines = cl.split("\n")
+        nc_lines = nc.split("\n")
+        mask = tmask if (tmask is not None and len(tmask) == len(cl_lines)) else cfg_test_line_mask(cl_lines)
+        for idx, is_t in enumerate(mask):
+            if is_t:
+                blank = " " * len(cl_lines[idx])
+                cl_lines[idx] = blank
+                nc_lines[idx] = blank
+        return "\n".join(nc_lines), "\n".join(cl_lines)
+
+    def _rs_find_hdr_brace(clean: str, pos: int, end: int, *, stop_arrow: bool = False) -> int:
+        depth = 0
+        for m in _RS_HDR_TOK_RE.finditer(clean, pos, end):
+            ch = m.group(0)
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            elif ch == "{" and depth == 0:
+                if stop_arrow and _rs_find_top_op(clean, pos, m.start(), "=>") != -1:
+                    return -1
+                return m.start()
+            elif ch == ";" and depth == 0:
+                return -1
+        return -1
+
+    def _rs_find_top_op(clean: str, start: int, end: int, op: str) -> int:
+        depth = 0
+        pos = start
+        oplen = len(op)
+        while pos < end:
+            ch = clean[pos]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    return -1
+                depth -= 1
+            elif depth == 0 and clean[pos : pos + oplen] == op:
+                return pos
+            pos += 1
+        return -1
+
+    def _rs_split_top_op(clean: str, op: str) -> list[str]:
+        parts: list[str] = []
+        pos = 0
+        n = len(clean)
+        while True:
+            hit = _rs_find_top_op(clean, pos, n, op)
+            if hit == -1:
+                parts.append(clean[pos:])
+                return parts
+            parts.append(clean[pos:hit])
+            pos = hit + len(op)
+
+    def _rs_nonempty_args(clean: str, start: int, end: int) -> list[tuple[int, int]]:
+        spans = _split_top_level_args(clean, start, end)
+        if spans and not clean[spans[-1][0] : spans[-1][1]].strip():
+            spans.pop()
+        return spans
+
+    def _rs_extract_fns(clean: str) -> list[tuple[str, str, int, int, int, bool]]:
+        fns: list[tuple[str, str, int, int, int, bool]] = []
+        n = len(clean)
+        for m in _RS_FN_HDR_RE.finditer(clean):
+            name = m.group(1)
+            if m.group(2) == "<":
+                after = _skip_angles(clean, m.end() - 1, n)
+                if after == -1:
+                    continue
+                p_open = _skip_ws(clean, after, n)
+                if p_open >= n or clean[p_open] != "(":
+                    continue
+                p_start = p_open + 1
+            else:
+                p_start = m.end()
+            p_end = _find_matching_delim(clean, p_start, "(", ")")
+            if p_end == -1:
+                continue
+            b_open = _rs_find_hdr_brace(clean, p_end + 1, n)
+            if b_open == -1:
+                continue
+            b_close = _find_matching_delim(clean, b_open + 1, "{", "}")
+            if b_close == -1:
+                continue
+            is_pub = bool(_RS_PUB_FN_PREFIX_RE.search(clean[max(0, m.start() - 48) : m.start()]))
+            fns.append((name, clean[p_start:p_end], m.start(), b_open + 1, b_close, is_pub))
+        return fns
+
+    def _rs_iter_match_arms(clean: str, start: int, end: int) -> list[tuple[str, int, int]]:
+        arms: list[tuple[str, int, int]] = []
+        pos = start
+        while pos < end:
+            while pos < end and (clean[pos].isspace() or clean[pos] == ","):
+                pos += 1
+            if pos >= end:
+                break
+            arr = _rs_find_top_op(clean, pos, end, "=>")
+            if arr == -1:
+                break
+            pat = clean[pos:arr].strip()
+            ap = _skip_ws(clean, arr + 2, end)
+            if ap >= end:
+                break
+            if clean[ap] == "{":
+                bc = _find_matching_delim(clean, ap + 1, "{", "}")
+                if bc == -1 or bc > end:
+                    break
+                arms.append((pat, ap + 1, bc))
+                pos = bc + 1
+            else:
+                comma = _rs_find_top_op(clean, ap, end, ",")
+                a_end = end if comma == -1 else comma
+                arms.append((pat, ap, a_end))
+                pos = a_end + 1
+        return arms
+
+    def _rs_strip_pat_guard(pat: str) -> str:
+        depth = 0
+        for i, ch in enumerate(pat):
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif (
+                depth == 0
+                and pat[i : i + 2] == "if"
+                and (i == 0 or not (pat[i - 1].isalnum() or pat[i - 1] == "_"))
+                and (i + 2 == len(pat) or not (pat[i + 2].isalnum() or pat[i + 2] == "_"))
+            ):
+                return pat[:i].strip()
+        return pat.strip()
+
+    def _rs_brace_dominates(text: str, start: int, end: int) -> bool:
+        rel = 0
+        for ch in text[start:end]:
+            if ch == "{":
+                rel += 1
+            elif ch == "}":
+                rel -= 1
+                if rel < 0:
+                    return False
+        return True
+
+    # 15a: unbounded-image-decode — image 0.25's PngDecoder::new delegates to
+    # Limits::no_limits(), and WebPDecoder leaves image-webp's memory_limit at
+    # usize::MAX so orientation/exif_metadata/icc_profile/xmp_metadata allocate
+    # from unvalidated 32-bit VP8X chunk headers before read_exact (OOM abort).
+    _IMG_PREFILTER = (
+        "WebPDecoder", "PngDecoder", "ImageReader", "ImageDecoder",
+        "image_webp", "no_limits", "set_memory_limit",
+    )
+    _IMG_CTX_RE = re.compile(
+        r"\b(?:image|image_webp)\s*::|\b(?:WebPDecoder|PngDecoder|ImageReader|ImageDecoder|ImageFormat)\b"
+    )
+    _IMG_META_METHODS = frozenset({"orientation", "exif_metadata", "icc_profile", "xmp_metadata"})
+    _IMG_META_ALT = "orientation|exif_metadata|icc_profile|xmp_metadata"
+    _IMG_META_CALL_RE = re.compile(rf"\.\s*({_IMG_META_ALT})\s*\(\s*\)")
+    _IMG_PNG_NEW_RE = re.compile(r"\bPngDecoder\s*::\s*new\s*\(")
+    _IMG_NO_LIMITS_RE = re.compile(r"(?:\bLimits\s*::|\.)\s*no_limits\s*\(\s*\)")
+    _IMG_SET_MEM_RE = re.compile(r"\.\s*set_memory_limit\s*\(")
+    _IMG_UNBOUNDED_MAX_RE = re.compile(r"\b(?:usize|u32|u64|u128|isize|i64)\s*::\s*MAX\b")
+    _IMG_FMT_ALT_RE = re.compile(r"^(?:image\s*::\s*)?ImageFormat\s*::\s*([A-Za-z_][A-Za-z0-9_]*)$")
+    _IMG_WEBP_FMT_RE = re.compile(r"\bImageFormat\s*::\s*WebP\b")
+    _IMG_SCRUT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+    _IMG_WITH_FMT_RE = re.compile(r"\bImageReader\s*::\s*with_format\s*\(")
+    _IMG_INTO_DEC_RE = re.compile(r"\.\s*into_decoder\s*\(")
+    _IMG_LET_RE = re.compile(
+        r"\blet\s+(?:(?:Ok|Some)\s*\(\s*)?(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\)?"
+    )
+    _IMG_ASSIGN_RE = re.compile(r"(?:^|[{;])\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=>])")
+    _IMG_RECV_RE = re.compile(r"(?<![.\w:])([A-Za-z_][A-Za-z0-9_]*)\s*$")
+    _IMG_MATCHES_RE = re.compile(r"^matches!\s*\(")
+    _IMG_DYN_DEC_RE = re.compile(r"\b(?:dyn|impl)\s+(?:image\s*::\s*)?ImageDecoder\b")
+
+    def _img_fmt_variants(pat: str) -> list[str] | None:
+        base = _rs_strip_pat_guard(pat)
+        alts = [a.strip() for a in _rs_split_top_op(base, "|") if a.strip()]
+        if not alts:
+            return None
+        out: list[str] = []
+        for alt in alts:
+            m = _IMG_FMT_ALT_RE.match(alt)
+            if m is None:
+                return None
+            out.append(m.group(1))
+        return out
+
+    def _img_is_safe_non_webp_pat(pat: str) -> bool:
+        vs = _img_fmt_variants(pat)
+        return vs is not None and "WebP" not in vs
+
+    def _img_is_only_webp_pat(pat: str) -> bool:
+        vs = _img_fmt_variants(pat)
+        return vs is not None and all(v == "WebP" for v in vs)
+
+    def _img_norm_scrut(raw: str) -> str | None:
+        s = re.sub(r"\s+", "", raw).lstrip("&*")
+        return s if _IMG_SCRUT_RE.match(s) else None
+
+    def _img_is_safe_reader_expr(expr: str, safe_readers: set[str]) -> bool:
+        if "with_guessed_format" in expr or "set_format" in expr:
+            return False
+        mw = _IMG_WITH_FMT_RE.search(expr)
+        if mw is not None:
+            close = _find_matching_delim(expr, mw.end(), "(", ")")
+            if close != -1:
+                args = _rs_nonempty_args(expr, mw.end(), close)
+                if len(args) >= 2 and _img_is_safe_non_webp_pat(expr[args[1][0] : args[1][1]]):
+                    return True
+        s = expr.strip()
+        head = s.split(".", 1)[0].strip()
+        return head in safe_readers
+
+    def _img_expr_has_webp(expr: str, webp_new_re: re.Pattern[str], safe_readers: set[str]) -> bool:
+        if webp_new_re.search(expr):
+            return True
+        for mi in _IMG_INTO_DEC_RE.finditer(expr):
+            if not _img_is_safe_reader_expr(expr[: mi.start()], safe_readers):
+                return True
+        return False
+
+    def _img_expr_prefix(body: str, pos: int) -> str:
+        depth = 0
+        i = pos - 1
+        while i >= 0:
+            ch = body[i]
+            if ch in ")]}":
+                depth += 1
+            elif ch in "([{":
+                if depth == 0:
+                    return body[i + 1 : pos]
+                depth -= 1
+            elif depth == 0 and (ch in ";,=" or (ch == ">" and i > 0 and body[i - 1] == "=")):
+                return body[i + 1 : pos]
+            i -= 1
+        return body[:pos]
+
+    def _img_cond_narrows_non_webp(cond: str, scrut: str) -> bool:
+        if _rs_find_top_op(cond, 0, len(cond), "||") != -1:
+            return False
+        for part in _rs_split_top_op(cond, "&&"):
+            c = part.strip()
+            while c.startswith("(") and _find_matching_delim(c, 1, "(", ")") == len(c) - 1:
+                c = c[1:-1].strip()
+            mm = _IMG_MATCHES_RE.match(c)
+            if mm is not None and _find_matching_delim(c, mm.end(), "(", ")") == len(c) - 1:
+                args = _rs_nonempty_args(c, mm.end(), len(c) - 1)
+                if (
+                    len(args) == 2
+                    and _img_norm_scrut(c[args[0][0] : args[0][1]]) == scrut
+                    and _img_is_safe_non_webp_pat(c[args[1][0] : args[1][1]])
+                ):
+                    return True
+            eq = _rs_find_top_op(c, 0, len(c), "==")
+            if eq != -1:
+                lhs, rhs = c[:eq].strip(), c[eq + 2 :].strip()
+                if (
+                    (_img_norm_scrut(lhs) == scrut and _img_is_safe_non_webp_pat(rhs))
+                    or (_img_norm_scrut(rhs) == scrut and _img_is_safe_non_webp_pat(lhs))
+                ):
+                    return True
+        return False
+
+    def _img_call_narrowed(
+        body: str,
+        scrut: str,
+        bind_end: int,
+        call_pos: int,
+        matches: list[tuple[str | None, list[tuple[str, int, int]]]],
+        ifs: list[tuple[str, int, int]],
+    ) -> bool:
+        seg = body[bind_end:call_pos]
+        targets = {scrut, scrut.split(".", 1)[0]}
+        esc = "|".join(sorted(re.escape(t) for t in targets))
+        if re.search(
+            rf"(?<![.\w])(?:{esc})\s*(?<![=!<>])=(?![=>])|\blet\s+(?:mut\s+)?(?:{esc})\b|&\s*mut\s+(?:{esc})\b",
+            seg,
+        ):
+            return False
+        for m_scrut, arms in matches:
+            if m_scrut != scrut:
+                continue
+            for pat, a_s, a_e in arms:
+                if a_s <= call_pos < a_e and _img_is_safe_non_webp_pat(pat):
+                    return True
+        for cond, t_s, t_e in ifs:
+            if t_s <= call_pos < t_e and _img_cond_narrows_non_webp(cond, scrut):
+                return True
+        return False
+
+    def _scan_rs_unbounded_image(rel: str, clean: str) -> None:
+        if not any(tok in clean for tok in _IMG_PREFILTER) or not _IMG_CTX_RE.search(clean):
+            return
+        seen: set[tuple[int, str]] = set()
+
+        def _emit(pos: int, key: str, msg: str) -> None:
+            ln = clean.count("\n", 0, pos) + 1
+            if (ln, key) not in seen:
+                seen.add((ln, key))
+                add_finding("unbounded-image-decode", f"{rel}:{ln}", msg)
+
+        for m in _IMG_PNG_NEW_RE.finditer(clean):
+            _emit(
+                m.start(),
+                "png_new",
+                "`PngDecoder::new()` uses `Limits::no_limits()` (use `PngDecoder::with_limits(...)` with a bounded `max_alloc`)",
+            )
+        for m in _IMG_NO_LIMITS_RE.finditer(clean):
+            _emit(
+                m.start(),
+                "no_limits",
+                "unbounded image `no_limits()` disables decode/allocation caps (configure explicit `Limits`)",
+            )
+        for m in _IMG_SET_MEM_RE.finditer(clean):
+            close = _find_matching_delim(clean, m.end(), "(", ")")
+            if close != -1 and _IMG_UNBOUNDED_MAX_RE.search(clean[m.end() : close]):
+                _emit(
+                    m.start(),
+                    "mem_max",
+                    "`set_memory_limit(...)` uses an unbounded `::MAX` cap (pass a finite auxiliary byte limit)",
+                )
+
+        if not any(meth in clean for meth in _IMG_META_METHODS):
+            return
+        webp_names = {"WebPDecoder"}
+        for ma in re.finditer(r"\bWebPDecoder\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b", clean):
+            webp_names.add(ma.group(1))
+        webp_alt = "|".join(sorted(re.escape(n) for n in webp_names))
+        webp_ty_re = re.compile(rf"\b(?:{webp_alt})\b")
+        webp_new_re = re.compile(rf"\b(?:{webp_alt})\s*::\s*new\s*\(")
+        ufcs_re = re.compile(rf"\b({webp_alt}|ImageDecoder)\s*::\s*({_IMG_META_ALT})\s*\(")
+        has_raw_webp = bool(re.search(r"\bimage_webp\s*::", clean))
+
+        for _fname, params, _fs, bs, be, _is_pub in _rs_extract_fns(clean):
+            body = clean[bs:be]
+            if not any(meth in body for meth in _IMG_META_METHODS):
+                continue
+
+            # Collect match and if blocks once per function.
+            matches: list[tuple[str | None, list[tuple[str, int, int]]]] = []
+            for mm in re.finditer(r"\bmatch\b", body):
+                bo = _rs_find_hdr_brace(body, mm.end(), len(body))
+                if bo == -1:
+                    continue
+                bc = _find_matching_delim(body, bo + 1, "{", "}")
+                if bc == -1:
+                    continue
+                matches.append((_img_norm_scrut(body[mm.end() : bo]), _rs_iter_match_arms(body, bo + 1, bc)))
+            ifs: list[tuple[str, int, int]] = []
+            for im in re.finditer(r"\bif\b", body):
+                bo = _rs_find_hdr_brace(body, im.end(), len(body), stop_arrow=True)
+                if bo == -1:
+                    continue
+                bc = _find_matching_delim(body, bo + 1, "{", "}")
+                if bc == -1:
+                    continue
+                ifs.append((body[im.end() : bo], bo + 1, bc))
+
+            # (pos, end, scope_end, is_webp, scrut, is_raw, is_reassign)
+            bindings: dict[str, list[tuple[int, int, int, bool, str | None, bool, bool]]] = {}
+            safe_readers: set[str] = set()
+            for ps, pe in _rs_nonempty_args(params, 0, len(params)):
+                p = params[ps:pe]
+                if ":" not in p:
+                    continue
+                pat, ty = p.split(":", 1)
+                pm = re.match(r"^\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*$", pat)
+                if pm and (webp_ty_re.search(ty) or _IMG_DYN_DEC_RE.search(ty)):
+                    raw_ok = has_raw_webp and "image::codecs::webp" not in ty
+                    bindings.setdefault(pm.group(1), []).append((0, 0, len(body), True, None, raw_ok, False))
+
+            def _classify_init(init: str) -> tuple[bool, str | None, bool]:
+                s = init.strip()
+                if not _img_expr_has_webp(s, webp_new_re, safe_readers):
+                    return (False, None, False)
+                raw_ok = has_raw_webp and "image::codecs::webp" not in s and "into_decoder" not in s
+                scrut: str | None = None
+                if re.match(r"^match\b", s):
+                    bo = _rs_find_hdr_brace(s, 5, len(s))
+                    bc = _find_matching_delim(s, bo + 1, "{", "}") if bo != -1 else -1
+                    if bo != -1 and bc != -1 and not _img_expr_has_webp(s[bc + 1 :], webp_new_re, safe_readers):
+                        cand = _img_norm_scrut(s[5:bo])
+                        arms = _rs_iter_match_arms(s, bo + 1, bc)
+                        if cand and all(
+                            _img_is_only_webp_pat(pat)
+                            for pat, a_s, a_e in arms
+                            if _img_expr_has_webp(s[a_s:a_e], webp_new_re, safe_readers)
+                        ):
+                            scrut = cand
+                return (True, scrut, raw_ok)
+
+            def _active_binding(var: str, pos: int) -> tuple[int, int, str | None, bool] | None:
+                best: tuple[int, int, bool, str | None, bool] | None = None
+                for bp, bend, send, is_w, scrut, is_raw, is_re in bindings.get(var, ()):
+                    if bend > pos or pos >= send:
+                        continue
+                    if not is_re and not _rs_brace_dominates(body, bp, pos):
+                        continue
+                    if is_re and not is_w:
+                        continue
+                    if best is None or bp >= best[0]:
+                        best = (bp, bend, is_w, scrut, is_raw)
+                if best is None or not best[2]:
+                    return None
+                return (best[0], best[1], best[3], best[4])
+
+            for lm in _IMG_LET_RE.finditer(body):
+                var = lm.group(1)
+                p = _skip_ws(body, lm.end())
+                if p < len(body) and body[p] == ":":
+                    p += 1
+                    depth = 0
+                    while p < len(body):
+                        ch = body[p]
+                        if ch in "([{":
+                            depth += 1
+                        elif ch in ")]}":
+                            depth -= 1
+                        elif depth == 0 and ch == "<":
+                            nxt = _skip_angles(body, p, len(body))
+                            if nxt == -1:
+                                break
+                            p = nxt
+                            continue
+                        elif depth == 0 and (ch == ";" or (ch == "=" and body[p : p + 2] not in ("==", "=>"))):
+                            break
+                        p += 1
+                if p >= len(body) or body[p] != "=" or body[p : p + 2] in ("==", "=>"):
+                    continue
+                is_cond_let = bool(re.search(r"(?:\b(?:if|while)|&&)\s+$", body[max(0, lm.start() - 16) : lm.start()]))
+                if is_cond_let:
+                    bo = _rs_find_hdr_brace(body, p + 1, len(body), stop_arrow=True)
+                    bc = _find_matching_delim(body, bo + 1, "{", "}") if bo != -1 else -1
+                    if bo == -1 or bc == -1:
+                        continue
+                    init_end = bo
+                    amp = _rs_find_top_op(body, p + 1, bo, "&&")
+                    init = body[p + 1 : amp if amp != -1 else bo]
+                    bpos, bend, send = bo + 1, bo + 1, bc
+                else:
+                    semi = _rs_find_top_op(body, p + 1, len(body), ";")
+                    if semi == -1:
+                        continue
+                    init_end = semi
+                    init = body[p + 1 : init_end]
+                    bpos, bend, send = lm.start(), semi + 1, len(body)
+                if (
+                    "into_decoder" not in init
+                    and _img_is_safe_reader_expr(init, safe_readers)
+                    and not re.search(rf"\b{re.escape(var)}\s*\.\s*set_format\s*\(", body)
+                ):
+                    safe_readers.add(var)
+                is_w, scrut, is_raw = _classify_init(init)
+                if not is_w:
+                    alias = re.sub(r"\s+", "", init).lstrip("&")
+                    if alias.startswith("mut") and re.match(r"^\s*&\s*mut\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", init):
+                        alias = re.match(r"^\s*&\s*mut\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", init).group(1)
+                    prev = _active_binding(alias, lm.start()) if _RS_IDENT_RE.fullmatch(alias) else None
+                    if prev is not None:
+                        is_w, scrut, is_raw = True, prev[2], prev[3]
+                if is_w or var in bindings:
+                    bindings.setdefault(var, []).append((bpos, bend, send, is_w, scrut, is_raw, False))
+
+            for am in _IMG_ASSIGN_RE.finditer(body):
+                var = am.group(1)
+                semi = _rs_find_top_op(body, am.end(), len(body), ";")
+                if semi == -1:
+                    continue
+                is_w, _scrut, is_raw = _classify_init(body[am.end() : semi])
+                if is_w:
+                    safe_readers.discard(var)
+                    bindings.setdefault(var, []).append((am.start(1), semi + 1, len(body), True, None, is_raw, True))
+            for blist in bindings.values():
+                blist.sort(key=lambda t: t[0])
+
+            # Statement-level bounded set_memory_limit calls: var -> [pos].
+            mem_limits: dict[str, list[int]] = {}
+            if has_raw_webp:
+                for sm in _IMG_SET_MEM_RE.finditer(body):
+                    close = _find_matching_delim(body, sm.end(), "(", ")")
+                    if close == -1:
+                        continue
+                    arg = body[sm.end() : close].strip()
+                    if not arg or _IMG_UNBOUNDED_MAX_RE.search(arg):
+                        continue
+                    rm = _IMG_RECV_RE.search(body[: sm.start()])
+                    if rm is None:
+                        continue
+                    pre = body[: rm.start(1)].rstrip()
+                    if pre and pre[-1] not in "{;":
+                        continue
+                    mem_limits.setdefault(rm.group(1), []).append(rm.start(1))
+
+            def _is_mem_bounded(var: str, bind_pos: int, call_pos: int, is_raw: bool) -> bool:
+                if not is_raw:
+                    return False
+                return any(
+                    bind_pos <= lp < call_pos and _rs_brace_dominates(body, lp, call_pos)
+                    for lp in mem_limits.get(var, ())
+                )
+
+            def _emit_meta(rel_pos: int, meth: str, what: str) -> None:
+                _emit(
+                    bs + rel_pos,
+                    f"meta:{meth}",
+                    f"`{what}.{meth}()` is reachable on an unbounded WebP decoder "
+                    f"(narrow to a non-WebP `ImageFormat`, parse a bounds-checked slice via "
+                    f"`Orientation::from_exif_chunk`, or call `image_webp` `set_memory_limit`)",
+                )
+
+            # Direct chained calls on WebPDecoder::new(...) and unsafe .into_decoder().
+            def _check_meta_chain(open_end: int, label: str) -> None:
+                close = _find_matching_delim(body, open_end, "(", ")")
+                if close == -1:
+                    return
+                p = _skip_ws(body, close + 1)
+                if body[p : p + 1] == "?":
+                    p += 1
+                while (step := _rs_next_chain_step(body, p)) is not None:
+                    meth, arg, _ht, np = step
+                    if meth in _IMG_META_METHODS and arg is not None and not arg.strip():
+                        _emit_meta(p, meth, label)
+                        break
+                    p = np
+
+            for cm in webp_new_re.finditer(body):
+                _check_meta_chain(cm.end(), "WebPDecoder::new(...)")
+            for cm in _IMG_INTO_DEC_RE.finditer(body):
+                if not _img_is_safe_reader_expr(_img_expr_prefix(body, cm.start()), safe_readers):
+                    _check_meta_chain(cm.end(), "into_decoder(...)")
+
+            # UFCS calls: WebPDecoder::meth(d) or ImageDecoder::meth(d).
+            for um in ufcs_re.finditer(body):
+                ty, meth = um.group(1), um.group(2)
+                close = _find_matching_delim(body, um.end(), "(", ")")
+                args = _rs_nonempty_args(body, um.end(), close) if close != -1 else []
+                recv = ""
+                if args:
+                    a0 = re.sub(r"^\s*&\s*(?:mut\s+)?", "", body[args[0][0] : args[0][1]]).strip()
+                    if _RS_IDENT_RE.fullmatch(a0):
+                        recv = a0
+                if ty in webp_names:
+                    ab = _active_binding(recv, um.start()) if recv else None
+                    if recv and ab and _is_mem_bounded(recv, ab[0], um.start(), ab[3]):
+                        continue
+                    _emit_meta(um.start(), meth, ty)
+                elif recv:
+                    ab = _active_binding(recv, um.start())
+                    if ab and not _is_mem_bounded(recv, ab[0], um.start(), ab[3]):
+                        if not (ab[2] and _img_call_narrowed(body, ab[2], ab[1], um.start(), matches, ifs)):
+                            _emit_meta(um.start(), meth, recv)
+
+            # Method calls on tracked bindings (or inside an explicit ImageFormat::WebP arm).
+            for mc in _IMG_META_CALL_RE.finditer(body):
+                meth = mc.group(1)
+                rm = _IMG_RECV_RE.search(body[: mc.start()])
+                if rm is not None:
+                    recv = rm.group(1)
+                    ab = _active_binding(recv, mc.start())
+                    if ab is not None:
+                        bp, bend, scrut, is_raw = ab
+                        if _is_mem_bounded(recv, bp, mc.start(), is_raw):
+                            continue
+                        if scrut and _img_call_narrowed(body, scrut, bend, mc.start(), matches, ifs):
+                            continue
+                        _emit_meta(mc.start(), meth, recv)
+                        continue
+                if webp_ty_re.search(clean) and any(
+                    a_s <= mc.start() < a_e and _IMG_WEBP_FMT_RE.search(_rs_strip_pat_guard(pat))
+                    for _ms, arms in matches
+                    for pat, a_s, a_e in arms
+                ):
+                    _emit_meta(mc.start(), meth, "decoder")
+
+    # 15b: view-safety-parity — guards sandboxed: bool threading, capability-scope
+    # separator-split prototype/.. checks, validate_view.py <-> plugins/views
+    # security constant & predicate parity, UiDocument array commands/nodes +
+    # fail-closed door parsing, and ViewClassBody/lkg_version promotion gates.
+    _VS_SELF_RE = re.compile(r"^(?:&\s*(?:'[A-Za-z_]\w*\s*)?(?:mut\s+)?|mut\s+)?self\b")
+    _VS_SANDBOX_PARAM_RE = re.compile(r"^(?:mut\s+)?_?sandboxed\s*:\s*bool$")
+    _VS_SCOPE_FN_RE = re.compile(r"^is_valid_[A-Za-z0-9_]*scope[A-Za-z0-9_]*$")
+    _VS_SPLIT_RE = re.compile(r"\.\s*split\s*\(")
+    _VS_SEP_CHAR_RE = re.compile(r"b?'([./:])'")
+    _VS_SEP_ANY_RE = re.compile(r"b?['\"]([./:])['\"]")
+    _VS_DOTDOT_RE = re.compile(r'\bcontains\s*\(\s*"\.\."\s*\)')
+    _VS_FOR_SPLIT_RE = re.compile(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+")
+    _VS_CONST_SLICE_RE = re.compile(
+        r"\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&?(?:'[A-Za-z_]\w*\s*)?\[\s*&(?:'[A-Za-z_]\w*\s*)?str(?:\s*;[^]]+)?\s*\]\s*=\s*&?\s*\["
+    )
+    _VS_STR_LIT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+    _VS_GET_RE = re.compile(r"\.\s*(get(?:_mut)?)\s*\(")
+    _VS_AS_OBJ_ARG_RE = re.compile(r"\bas_object(?:_mut)?\b")
+    _VS_SECURITY_CONSTS = (
+        "PROTO_SEGMENTS",
+        "DENIED_CAP_PREFIXES",
+        "UI_BARE_CAPS",
+        "FORBIDDEN_SANDBOX_CAPS",
+        "DISALLOWED_CMD_CAPS",
+        "SHELL_RESERVED_PAGES",
+        "PROTECTED_DOMAIN_KINDS",
+        "DISALLOWED_PROP_KEYS",
+    )
+
+    def _vs_crate_prefix(rel: str) -> str:
+        idx = rel.find("/src/")
+        return rel[: idx + 1] if idx != -1 else rel.rsplit("/", 1)[0] + "/"
+
+    def _vs_collect_sandbox_fns(
+        rel: str, clean: str, out: dict[str, list[tuple[int, int, bool, str | None]]]
+    ) -> None:
+        if "sandboxed" not in clean:
+            return
+        crate_pfx = _vs_crate_prefix(rel)
+        for fname, params, _fs, _bs, _be, is_pub in _rs_extract_fns(clean):
+            if "sandboxed" not in params:
+                continue
+            plist = [params[s:e].strip() for s, e in _rs_nonempty_args(params, 0, len(params))]
+            has_self = bool(plist and _VS_SELF_RE.match(plist[0]))
+            body_params = plist[1:] if has_self else plist
+            for idx, p in enumerate(body_params):
+                if _VS_SANDBOX_PARAM_RE.match(p):
+                    sig = (len(body_params), idx, has_self, None if is_pub else crate_pfx)
+                    sigs = out.setdefault(fname, [])
+                    if sig not in sigs:
+                        sigs.append(sig)
+
+    def _vs_scan_sandbox_calls(
+        rel: str,
+        clean: str,
+        sandbox_fns: dict[str, list[tuple[int, int, bool, str | None]]],
+        call_re: re.Pattern[str],
+    ) -> None:
+        for m in call_re.finditer(clean):
+            if re.search(r"\bfn\s+$", clean[max(0, m.start() - 16) : m.start()]):
+                continue
+            name = m.group(1)
+            p_open = _rs_skip_turbofish(clean, m.end())
+            if p_open == -1 or p_open >= len(clean) or clean[p_open] != "(":
+                continue
+            close = _find_matching_delim(clean, p_open + 1, "(", ")")
+            if close == -1:
+                continue
+            args = _rs_nonempty_args(clean, p_open + 1, close)
+            pi = m.start() - 1
+            while pi >= 0 and clean[pi].isspace():
+                pi -= 1
+            is_method = pi >= 0 and clean[pi] == "." and not (pi > 0 and clean[pi - 1] == ".")
+            for arity, idx, has_self, scope_pfx in sandbox_fns[name]:
+                if scope_pfx is not None and not rel.startswith(scope_pfx):
+                    continue
+                target_idx: int | None = None
+                if is_method == has_self and len(args) == arity:
+                    target_idx = idx
+                elif not is_method and has_self and len(args) == arity + 1:
+                    target_idx = idx + 1
+                if target_idx is not None and clean[args[target_idx][0] : args[target_idx][1]].strip() == "false":
+                    ln = clean.count("\n", 0, m.start()) + 1
+                    add_finding(
+                        "view-safety-parity",
+                        f"{rel}:{ln}",
+                        f"`{name}(...)` passes literal `false` for `sandboxed: bool` "
+                        f"(thread sandbox state from the trust ring, e.g. `!ring.is_first_party()`)",
+                    )
+                    break
+
+    def _vs_scan_scope_validators(rel: str, raw: str, tmask: list[bool] | None = None) -> None:
+        nc_plain, cl = _rs_nontest_pair(raw, tmask=tmask)
+        if "is_proto_segment" not in cl or "is_valid_" not in cl:
+            return
+        nc_chars, _ = _rs_nontest_pair(raw, tmask=tmask, keep_chars=True)
+        for fname, _params, fs, bs, be, _pub in _rs_extract_fns(cl):
+            if not _VS_SCOPE_FN_RE.match(fname):
+                continue
+            fcl, fnc, fnc_plain = cl[bs:be], nc_chars[bs:be], nc_plain[bs:be]
+            if "is_proto_segment" not in fcl:
+                continue
+            skip_spans: list[tuple[int, int]] = []
+            proto_split_seps: set[str] = set()
+            empty_split_seps: set[str] = set()
+            for sm in _VS_SPLIT_RE.finditer(fcl):
+                close = _find_matching_delim(fcl, sm.end(), "(", ")")
+                if close == -1:
+                    continue
+                seps = set(_VS_SEP_ANY_RE.findall(fnc[sm.end() : close]))
+                skip_spans.append((sm.end(), close))
+                if not seps:
+                    continue
+                p = _skip_ws(fcl, close + 1)
+                while (step := _rs_next_chain_step(fcl, p)) is not None:
+                    meth, arg, _ht, p = step
+                    if meth in ("any", "all", "filter", "find") and arg is not None:
+                        if "is_proto_segment" in arg:
+                            proto_split_seps |= seps
+                        if "is_empty" in arg:
+                            empty_split_seps |= seps
+                # Also support `for seg in scope.split(...) { ... }`.
+                line_pre = fcl[max(0, sm.start() - 120) : sm.start()]
+                fm = None
+                for cand in _VS_FOR_SPLIT_RE.finditer(line_pre):
+                    fm = cand
+                if fm is not None and ";" not in line_pre[fm.end() :] and "{" not in line_pre[fm.end() :]:
+                    bo = _rs_find_hdr_brace(fcl, close + 1, len(fcl))
+                    bc = _find_matching_delim(fcl, bo + 1, "{", "}") if bo != -1 else -1
+                    if bo != -1 and bc != -1:
+                        lbody = fcl[bo + 1 : bc]
+                        lvar = re.escape(fm.group(1))
+                        if re.search(rf"\bis_proto_segment\s*\(\s*&?{lvar}\s*\)", lbody):
+                            proto_split_seps |= seps
+                        if re.search(rf"\b{lvar}\s*\.\s*is_empty\s*\(\s*\)", lbody):
+                            empty_split_seps |= seps
+            for cm in re.finditer(r"\.\s*contains\s*\(", fcl):
+                cc = _find_matching_delim(fcl, cm.end(), "(", ")")
+                if cc != -1:
+                    skip_spans.append((cm.end(), cc))
+            allowed_seps: set[str] = set()
+            for cm in _VS_SEP_CHAR_RE.finditer(fnc):
+                cs, ce = cm.start(), cm.end()
+                # Real char literals differ between keep_chars=True and keep_chars=False
+                # (excludes char-like text inside string literals and comments).
+                if fnc_plain[ce - 3 : ce] != "   ":
+                    continue
+                if any(ss <= cs < se for ss, se in skip_spans):
+                    continue
+                if fcl[max(0, cs - 8) : cs].rstrip().endswith("!="):
+                    continue
+                allowed_seps.add(cm.group(1))
+            if not allowed_seps:
+                continue
+            missing_seps = sorted(allowed_seps - proto_split_seps)
+            missing_dotdot = (
+                "." in allowed_seps
+                and not _VS_DOTDOT_RE.search(fnc)
+                and "." not in empty_split_seps
+            )
+            if missing_seps or missing_dotdot:
+                reasons: list[str] = []
+                if missing_seps:
+                    reasons.append(f"does not `.split()` and check `is_proto_segment` on {missing_seps}")
+                if missing_dotdot:
+                    reasons.append('does not reject `".."` (via `contains("..")` or empty-segment check on `.`)')
+                ln = cl.count("\n", 0, fs) + 1
+                add_finding("view-safety-parity", f"{rel}:{ln}", f"`{fname}` " + " and ".join(reasons))
+
+    def _vs_extract_rs_const_sets(nc: str, cl: str) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for m in _VS_CONST_SLICE_RE.finditer(cl):
+            close = _find_matching_delim(cl, m.end(), "[", "]")
+            if close == -1:
+                continue
+            if cl[m.end() : close].replace(",", "").strip():
+                continue
+            out[m.group(1)] = set(_VS_STR_LIT_RE.findall(nc[m.end() : close]))
+        return out
+
+    # Single fast pass over OSS rust_cache (joined once for C-level substring checks)
+    # and shared _stack_rs_texts for #15a + #15b.
+    _sandbox_fns: dict[str, list[tuple[int, int, bool, str | None]]] = {}
+    _oss_sym_cache: dict[str, bool] = {}
+    _oss_joined: list[tuple[str, list[str], list[bool], str]] = []
+    _views_raw_entries: list[tuple[str, list[str], list[bool]]] = []
+    _surf_cache_entry: tuple[list[str], list[bool]] | None = None
+
+    def _oss_is_symlink(rel: str) -> bool:
+        hit = _oss_sym_cache.get(rel)
+        if hit is None:
+            hit = (root / rel).is_symlink()
+            _oss_sym_cache[rel] = hit
+        return hit
+
+    def _oss_nontest_clean(cl_lines: list[str], tmask: list[bool], joined: str) -> str:
+        if not any(tmask):
+            return joined
+        return "\n".join("" if tmask[i] else cl_lines[i] for i in range(len(cl_lines)))
+
+    for _rrel, _rraw, _rclean, _rtmask, _ris_test in rust_cache:
+        if _ris_test:
+            continue
+        if _rrel.startswith("plugins/views/src/"):
+            _views_raw_entries.append((_rrel, _rraw, _rtmask))
+        elif _rrel == "ui/src/surface_verify.rs":
+            _surf_cache_entry = (_rraw, _rtmask)
+        _rtxt = "\n".join(_rclean)
+        _oss_joined.append((_rrel, _rclean, _rtmask, _rtxt))
+        _want_img = (
+            "Decoder" in _rtxt or "ImageReader" in _rtxt or "image_webp" in _rtxt
+            or "no_limits" in _rtxt or "set_memory_limit" in _rtxt
+        )
+        _want_sb = "sandboxed" in _rtxt
+        _want_scope = "is_proto_segment" in _rtxt and "is_valid_" in _rtxt and "scope" in _rtxt
+        if not (_want_img or _want_sb or _want_scope):
+            continue
+        if _oss_is_symlink(_rrel):
+            continue
+        if _want_img or _want_sb:
+            _nt_cl = _oss_nontest_clean(_rclean, _rtmask, _rtxt)
+            if _want_img:
+                _scan_rs_unbounded_image(_rrel, _nt_cl)
+            if _want_sb:
+                _vs_collect_sandbox_fns(_rrel, _nt_cl, _sandbox_fns)
+        if _want_scope:
+            _vs_scan_scope_validators(_rrel, "\n".join(_rraw), _rtmask)
+
+    for _srel, _sraw in _stack_rs_texts:
+        _want_img = any(_tok in _sraw for _tok in _IMG_PREFILTER)
+        _want_sb = "sandboxed" in _sraw
+        _want_scope = "is_proto_segment" in _sraw and "is_valid_" in _sraw and "scope" in _sraw
+        if not (_want_img or _want_sb or _want_scope):
+            continue
+        if _want_img or _want_sb:
+            _scl = strip_rust_literals_and_comments(_sraw).splitlines()
+            _stm = cfg_test_line_mask(_scl)
+            _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
+            if _want_img:
+                _scan_rs_unbounded_image(_srel, _snt)
+            if _want_sb:
+                _vs_collect_sandbox_fns(_srel, _snt, _sandbox_fns)
+        if _want_scope:
+            _vs_scan_scope_validators(_srel, _sraw)
+
+    if _sandbox_fns:
+        _sb_names = tuple(sorted(_sandbox_fns))
+        _sb_call_re = re.compile(r"\b(" + "|".join(re.escape(_n) for _n in _sb_names) + r")\b")
+        for _rrel, _rclean, _rtmask, _rtxt in _oss_joined:
+            if not any(_n in _rtxt for _n in _sb_names) or "false" not in _rtxt:
+                continue
+            if _oss_is_symlink(_rrel):
+                continue
+            _vs_scan_sandbox_calls(
+                _rrel, _oss_nontest_clean(_rclean, _rtmask, _rtxt), _sandbox_fns, _sb_call_re
+            )
+        for _srel, _sraw in _stack_rs_texts:
+            if not any(_n in _sraw for _n in _sb_names) or "false" not in _sraw:
+                continue
+            _scl = strip_rust_literals_and_comments(_sraw).splitlines()
+            _stm = cfg_test_line_mask(_scl)
+            _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
+            _vs_scan_sandbox_calls(_srel, _snt, _sandbox_fns, _sb_call_re)
+
+    # plugins/views/src/ & ui/skills/views/scripts/validate_view.py parity and safety gates.
+    _views_src_dir = plugins_dir / "views" / "src"
+    _views_files: list[tuple[str, str, str]] = []
+    if _views_raw_entries and _views_src_dir.is_dir() and not _views_src_dir.is_symlink():
+        for _rrel, _rraw, _rtmask in _views_raw_entries:
+            if _oss_is_symlink(_rrel):
+                continue
+            _vnc, _vcl = _rs_nontest_pair("\n".join(_rraw), tmask=_rtmask)
+            _views_files.append((_rrel, _vnc, _vcl))
+
+    _val_py = ui_dir / "skills" / "views" / "scripts" / "validate_view.py"
+    _has_views_val = any(
+        _rel == "plugins/views/src/validate.rs" or _rel.startswith("plugins/views/src/validate/")
+        for _rel, _, _ in _views_files
+    )
+    _has_surf_rs = _surf_cache_entry is not None and not _oss_is_symlink("ui/src/surface_verify.rs")
+    if (_has_views_val or _has_surf_rs) and _val_py.is_file() and not _val_py.is_symlink():
+        import ast as _ast
+
+        _py_text = _val_py.read_text(encoding="utf-8", errors="ignore")
+        _py_assign_re = re.compile(
+            r"(?m)^(?:" + "|".join(_VS_SECURITY_CONSTS) + r")\s*(?:[:=]|[+|&^-]=)"
+        )
+        _py_cut = re.search(r"(?m)^(?:def|class)\s+", _py_text)
+        _py_tree = None
+        _py_consts: dict[str, set[str]] | None = {}
+        if (
+            _py_cut is not None
+            and all(_c in _py_text[: _py_cut.start()] for _c in _VS_SECURITY_CONSTS)
+            and not _py_assign_re.search(_py_text, _py_cut.start())
+        ):
+            try:
+                _py_tree = _ast.parse(_py_text[: _py_cut.start()])
+            except SyntaxError:
+                _py_tree = None
+        if _py_tree is None:
+            try:
+                _py_tree = _ast.parse(_py_text)
+            except SyntaxError as _exc:
+                _py_consts = None
+                add_finding(
+                    "view-safety-parity",
+                    "ui/skills/views/scripts/validate_view.py",
+                    f"failed to parse validate_view.py for security constant parity: {_exc}",
+                )
+        if _py_consts is not None:
+            for _node in _py_tree.body:
+                _tname: str | None = None
+                _val = None
+                if isinstance(_node, _ast.Assign) and len(_node.targets) == 1 and isinstance(_node.targets[0], _ast.Name):
+                    _tname, _val = _node.targets[0].id, _node.value
+                elif isinstance(_node, _ast.AnnAssign) and isinstance(_node.target, _ast.Name):
+                    _tname, _val = _node.target.id, _node.value
+                if _tname not in _VS_SECURITY_CONSTS or _val is None:
+                    continue
+                if (
+                    isinstance(_val, _ast.Call)
+                    and isinstance(_val.func, _ast.Name)
+                    and _val.func.id in ("frozenset", "set", "tuple")
+                    and len(_val.args) == 1
+                ):
+                    _val = _val.args[0]
+                if isinstance(_val, (_ast.Set, _ast.Tuple, _ast.List)) and all(
+                    isinstance(_e, _ast.Constant) and isinstance(_e.value, str) for _e in _val.elts
+                ):
+                    _py_consts[_tname] = {_e.value for _e in _val.elts}
+
+            if _has_views_val:
+                _rs_consts: dict[str, set[str]] = {}
+                for _rel, _vnc, _vcl in _views_files:
+                    if _rel == "plugins/views/src/validate.rs" or _rel.startswith("plugins/views/src/validate/"):
+                        _rs_consts.update(_vs_extract_rs_const_sets(_vnc, _vcl))
+                for _cname in _VS_SECURITY_CONSTS:
+                    _pset = _py_consts.get(_cname)
+                    _rset = _rs_consts.get(_cname)
+                    if _pset is None:
+                        add_finding(
+                            "view-safety-parity",
+                            "ui/skills/views/scripts/validate_view.py",
+                            f"missing security constant `{_cname}` required for parity with plugins/views",
+                        )
+                    elif _rset is None:
+                        add_finding(
+                            "view-safety-parity",
+                            "plugins/views/src/validate.rs",
+                            f"missing security constant `{_cname}` (must match ui/skills/views/scripts/validate_view.py)",
+                        )
+                    elif _rset != _pset:
+                        add_finding(
+                            "view-safety-parity",
+                            "plugins/views/src/validate.rs",
+                            f"`{_cname}` drifted from validate_view.py "
+                            f"(missing_in_rust={sorted(_pset - _rset)}, extra_in_rust={sorted(_rset - _pset)})",
+                        )
+
+            if _has_surf_rs and _surf_cache_entry is not None and "DENIED_CAP_PREFIXES" in _py_consts:
+                _snc, _scl_txt = _rs_nontest_pair("\n".join(_surf_cache_entry[0]), tmask=_surf_cache_entry[1])
+                _sconsts = _vs_extract_rs_const_sets(_snc, _scl_txt)
+                for _sname in ("DENIED_PREFIXES", "DENIED_CAP_PREFIXES"):
+                    if _sname in _sconsts and _sconsts[_sname] != _py_consts["DENIED_CAP_PREFIXES"]:
+                        _pset = _py_consts["DENIED_CAP_PREFIXES"]
+                        _sset = _sconsts[_sname]
+                        add_finding(
+                            "view-safety-parity",
+                            "ui/src/surface_verify.rs",
+                            f"`{_sname}` drifted from validate_view.py `DENIED_CAP_PREFIXES` "
+                            f"(missing_in_rust={sorted(_pset - _sset)}, extra_in_rust={sorted(_sset - _pset)})",
+                        )
+
+    if _views_files:
+        # (rel, ln, params, fnc, fcl, is_pub, callees)
+        _v_fns: dict[str, list[tuple[str, int, list[str], str, str, bool, set[str]]]] = {}
+        for _rel, _vnc, _vcl in _views_files:
+            for _fn, _params, _fs, _bs, _be, _pub in _rs_extract_fns(_vcl):
+                _pnames: list[str] = []
+                for _ps, _pe in _rs_nonempty_args(_params, 0, len(_params)):
+                    _pt = _params[_ps:_pe].strip()
+                    if _VS_SELF_RE.match(_pt):
+                        continue
+                    _pm = re.match(r"^(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:", _pt)
+                    _pnames.append(_pm.group(1) if _pm else "")
+                _fcl = _vcl[_bs:_be]
+                _fnc = _vnc[_bs:_be]
+                _callees = set(_RS_CALL_IDENT_RE.findall(_fcl))
+                _ln = _vcl.count("\n", 0, _fs) + 1
+                _v_fns.setdefault(_fn, []).append((_rel, _ln, _pnames, _fnc, _fcl, _pub, _callees))
+
+        def _v_closure(start_name: str, exclude: frozenset[str] = frozenset()) -> tuple[set[str], str, str]:
+            visited: set[str] = set()
+            queue: list[tuple[str, int]] = [(start_name, 0)]
+            nc_parts: list[str] = []
+            cl_parts: list[str] = []
+            while queue:
+                cur, depth = queue.pop(0)
+                if cur in visited or cur in exclude or depth > 6:
+                    continue
+                visited.add(cur)
+                for _r, _l, _pn, fnc, fcl, _p, callees in _v_fns.get(cur, ()):
+                    nc_parts.append(fnc)
+                    cl_parts.append(fcl)
+                    for cal in sorted(callees):
+                        if cal in _v_fns and cal not in visited:
+                            queue.append((cal, depth + 1))
+                        elif cal not in exclude:
+                            visited.add(cal)
+            return visited, "\n".join(nc_parts), "\n".join(cl_parts)
+
+        # Capability-predicate guard-token parity with validate_view.py.
+        _pred_reqs: tuple[tuple[str, tuple[str, ...], frozenset[str]], ...] = (
+            ("is_denied_surface_capability", ('"plugin.action"', '":*"', '"tools.call:"'), frozenset()),
+            ("is_taint_safe_ui_capability", ('":*"',), frozenset()),
+            ("is_read_only_view_capability", ('":*"',), frozenset({"is_taint_safe_ui_capability"})),
+        )
+        for _pname, _tokens, _excl in _pred_reqs:
+            if _pname not in _v_fns:
+                continue
+            _vis, _cnc, _ccl = _v_closure(_pname, _excl)
+            _missing = [_t for _t in _tokens if _t not in _cnc]
+            if _pname == "is_denied_surface_capability" and "DENIED_CAP_PREFIXES" not in _ccl:
+                _missing.append("DENIED_CAP_PREFIXES")
+            if _missing:
+                _rel, _ln = _v_fns[_pname][0][0], _v_fns[_pname][0][1]
+                add_finding(
+                    "view-safety-parity",
+                    f"{_rel}:{_ln}",
+                    f"`{_pname}` is missing required capability guard(s) {_missing} "
+                    f"(must stay aligned with validate_view.py)",
+                )
+
+        # UiDocument commands/nodes must be handled as arrays; missing door must not default to "read".
+        for _rel, _vnc, _vcl in _views_files:
+            for _gm in _VS_GET_RE.finditer(_vcl):
+                _gclose = _find_matching_delim(_vcl, _gm.end(), "(", ")")
+                if _gclose == -1:
+                    continue
+                _key = _vnc[_gm.end() : _gclose].strip()
+                _ln = _vcl.count("\n", 0, _gm.start()) + 1
+                if _key == '"door"':
+                    _p = _skip_ws(_vcl, _gclose + 1)
+                    while (_step := _rs_next_chain_step(_vcl, _p)) is not None:
+                        _meth, _arg, _ht, _np = _step
+                        if _meth in ("unwrap_or", "unwrap_or_else") and _arg is not None:
+                            _seg_nc = _vnc[_p:_np]
+                            if re.search(r'\bunwrap_or(?:_else)?\s*\(\s*(?:\|\s*\|\s*)?"read"\s*\)', _seg_nc):
+                                add_finding(
+                                    "view-safety-parity",
+                                    f"{_rel}:{_ln}",
+                                    '`.get("door")` defaults missing door via `unwrap_or("read")` '
+                                    '(fail closed with `== Some("read")` or `unwrap_or("")`)',
+                                )
+                            break
+                        _p = _np
+                elif _key in ('"commands"', '"nodes"'):
+                    _field = _key.strip('"')
+                    _step = _rs_next_chain_step(_vcl, _gclose + 1)
+                    if _step is not None and _step[0] in ("and_then", "map", "filter_map") and _step[1] is not None:
+                        if _VS_AS_OBJ_ARG_RE.search(_step[1]):
+                            add_finding(
+                                "view-safety-parity",
+                                f"{_rel}:{_ln}",
+                                f'UiDocument `{_field}` decoded as JSON object via `as_object*` '
+                                f"(must be treated as an array)",
+                            )
+                            continue
+                    _pre = _vcl[max(0, _gm.start() - 160) : _gm.start()]
+                    _bm = re.search(
+                        r"\blet\s+Some\s*\(\s*(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=\s*[^;{}]*$",
+                        _pre,
+                    )
+                    if _bm is not None:
+                        _bvar = _bm.group(1)
+                        _bo = _rs_find_hdr_brace(_vcl, _gclose + 1, len(_vcl), stop_arrow=True)
+                        _bc = _find_matching_delim(_vcl, _bo + 1, "{", "}") if _bo != -1 else -1
+                        if _bo != -1 and _bc != -1:
+                            _scope = _vcl[_bo + 1 : _bc]
+                            _bad_obj = bool(
+                                re.search(rf"\b{re.escape(_bvar)}\s*\.\s*as_object(?:_mut)?\s*\(", _scope)
+                            )
+                            if not _bad_obj:
+                                for _cm in _RS_CALL_IDENT_RE.finditer(_scope):
+                                    _hname = _cm.group(1)
+                                    if _hname not in _v_fns:
+                                        continue
+                                    _hc = _find_matching_delim(_scope, _cm.end(), "(", ")")
+                                    if _hc == -1:
+                                        continue
+                                    _hargs = [
+                                        _scope[_a:_b].strip()
+                                        for _a, _b in _rs_nonempty_args(_scope, _cm.end(), _hc)
+                                    ]
+                                    for _ai, _av in enumerate(_hargs):
+                                        if _av != _bvar:
+                                            continue
+                                        for _hr, _hl, _hp, _hnc, _hcl, _hpub, _hcal in _v_fns[_hname]:
+                                            if _ai < len(_hp) and _hp[_ai] and re.search(
+                                                rf"\b{re.escape(_hp[_ai])}\s*\.\s*as_object(?:_mut)?\s*\(",
+                                                _hcl,
+                                            ):
+                                                _bad_obj = True
+                            if _bad_obj:
+                                add_finding(
+                                    "view-safety-parity",
+                                    f"{_rel}:{_ln}",
+                                    f"UiDocument `{_field}` bound to `{_bvar}` is decoded as JSON object "
+                                    f"via `as_object*` (must be treated as an array)",
+                                )
+
+        # compute_widened_capabilities must cover frame/two_way/one_way including on new classes.
+        if "compute_widened_capabilities" in _v_fns:
+            _rel, _ln = _v_fns["compute_widened_capabilities"][0][:2]
+            _vis, _cnc, _ccl = _v_closure("compute_widened_capabilities")
+            _miss_w = [
+                _tok
+                for _tok in ('"paradigm:imp.frame@1"', '"door:two_way"', '"door:one_way"')
+                if _tok not in _cnc
+            ]
+            if _miss_w:
+                add_finding(
+                    "view-safety-parity",
+                    f"{_rel}:{_ln}",
+                    f"`compute_widened_capabilities` missing widening marker(s) {_miss_w}",
+                )
+            if re.search(r"\bprev_paradigm\s*\.\s*is_some\s*\(\s*\)", _ccl):
+                add_finding(
+                    "view-safety-parity",
+                    f"{_rel}:{_ln}",
+                    "`compute_widened_capabilities` gates widening on `prev_paradigm.is_some()` "
+                    "(new classes must also require approval for `imp.frame@1` and mutating doors)",
+                )
+
+        # Every ViewClassBody construction or .lkg_version = assignment must validate & check widening.
+        def _v_promo_gaps(fn_name: str) -> list[str]:
+            vis, _cnc, _ccl = _v_closure(fn_name)
+            gaps: list[str] = []
+            has_val = "validate_class_payload" in vis or {
+                "validate_spec_for_paradigm",
+                "validate_data_ownership",
+                "validate_capability_manifest",
+            }.issubset(vis)
+            if not has_val:
+                gaps.append("payload validation (`validate_class_payload`)")
+            if "compute_widened_capabilities" not in vis:
+                gaps.append("`compute_widened_capabilities`")
+            return gaps
+
+        _v_callers: dict[str, set[str]] = {}
+        for _fn, _entries in _v_fns.items():
+            for _r, _l, _pn, _fnc, _fcl, _pub, _callees in _entries:
+                for _cal in _callees:
+                    if _cal in _v_fns and _cal != _fn:
+                        _v_callers.setdefault(_cal, set()).add(_fn)
+
+        def _v_callers_gated(fn_name: str, seen: frozenset[str] = frozenset()) -> bool:
+            if not _v_promo_gaps(fn_name):
+                return True
+            if fn_name in seen or any(e[5] for e in _v_fns.get(fn_name, ())):
+                return False
+            cs = _v_callers.get(fn_name, set())
+            return bool(cs) and all(_v_callers_gated(c, seen | {fn_name}) for c in cs)
+
+        _v_lkg_re = re.compile(r"\.\s*lkg_version\s*=(?![=>])")
+        _v_body_re = re.compile(r"\bViewClassBody\s*\{")
+        for _fn, _entries in sorted(_v_fns.items()):
+            for _rel, _ln, _pn, _fnc, _fcl, _pub, _callees in _entries:
+                _promotes = bool(_v_lkg_re.search(_fcl))
+                if not _promotes:
+                    for _bm in _v_body_re.finditer(_fcl):
+                        _bc = _find_matching_delim(_fcl, _bm.end(), "{", "}")
+                        if _bc != -1 and "lkg_version" in _fcl[_bm.end() : _bc]:
+                            _promotes = True
+                            break
+                if not _promotes:
+                    continue
+                _gaps = _v_promo_gaps(_fn)
+                if _gaps and not _pub and _v_callers_gated(_fn):
+                    _gaps = []
+                if _gaps:
+                    add_finding(
+                        "view-safety-parity",
+                        f"{_rel}:{_ln}",
+                        f"`{_fn}` promotes `ViewClassBody`/`lkg_version` without "
+                        + " and ".join(_gaps),
+                    )
+
+_resolve_pending_vcs()
+if _cem_future is not None:
+    cem_res = _cem_future.result()
+    if cem_res.returncode != 0:
+        err_lines = (cem_res.stderr or cem_res.stdout or "gen_cem.ts --check failed").strip().splitlines()
+        arch_findings.insert(
+            _cem_finding_idx,
+            (
+                "cem-llms-and-fixture-parity",
+                "ui/dist/custom-elements.json",
+                err_lines[-1].strip() if err_lines else "gen_cem.ts --check failed",
+            ),
+        )
+_bg_pool.shutdown(wait=True)
 
 if arch_warnings:
     by_warn: dict[str, list[tuple[str, str]]] = {}
@@ -8051,12 +10732,19 @@ if arch_warnings:
 
 _HARD_FAIL_CATEGORIES = frozenset({
     "probe-route-compat",
+    "retired-widget-frame",
+    "workbench-page-isolation",
     "review-gate-quorum-compat",
     "commit-before-ratchet",
     "typed-edge-writes",
     "role-prompt-budget",
     "ts-predicate-mutation",
     "cursor-parse-fail-open",
+    "unbounded-image-decode",
+    "view-safety-parity",
+    "execution-zone",
+    "boundary-oss-downstream",
+    "provider-onboarding",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")
@@ -8077,6 +10765,9 @@ PY
 
 if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/imp/Cargo.toml" ]]; then
   echo "=== [arch-ratchet] Checking architecture health gates (G1-G11) ==="
+  _arch_script_root="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
+  _arch_target_root="$(cd "${ROOT}" && pwd -P)"
+  _arch_caller_target_dir="${CARGO_TARGET_DIR:-}"
   if [[ -f "${SCRIPT_DIR}/_cargo_env.sh" ]]; then
     # shellcheck source=/dev/null
     source "${SCRIPT_DIR}/_cargo_env.sh"
@@ -8088,8 +10779,7 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
     "${bin}" inspect arch --help >/dev/null 2>&1 || return 1
     local src
     for src in \
-      "${ROOT}/plugins/services/src/contracts/arch.rs" \
-      "${ROOT}/plugins/services/src/contracts/arch_gates.rs" \
+      "${ROOT}"/plugins/services/src/contracts/arch*.rs \
       "${ROOT}/imp/src/cli/inspect.rs" \
       "${ROOT}/plugins/services/Cargo.toml"; do
       if [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then
@@ -8109,7 +10799,7 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
         break
       fi
     done
-    if [[ -z "${ARCH_IMP_BIN}" ]] && command -v imp >/dev/null 2>&1; then
+    if [[ -z "${ARCH_IMP_BIN}" && "${IMP_ARCH_SKIP_PATH:-0}" != "1" ]] && command -v imp >/dev/null 2>&1; then
       _path_imp="$(command -v imp)"
       if _arch_is_fresh "${_path_imp}"; then
         ARCH_IMP_BIN="${_path_imp}"
@@ -8121,8 +10811,13 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
       echo "  ⚠ WARN [arch-ratchet]: no up-to-date imp binary found and STRICT_ARCH=0; skipping cold cargo build"
     else
       if [[ -f "${SCRIPT_DIR}/_cargo_env.sh" ]]; then
-        unset CARGO_TARGET_DIR || true
-        scope_cargo_target_dir "${ROOT}"
+        # Preserve an explicit caller CARGO_TARGET_DIR when building this repo's
+        # own root (avoiding a duplicate ws-<hash> rebuild); re-scope only when
+        # --root points at a different checkout or CARGO_TARGET_DIR was unset.
+        if [[ -z "${_arch_caller_target_dir}" || "${_arch_target_root}" != "${_arch_script_root}" ]]; then
+          unset CARGO_TARGET_DIR || true
+          scope_cargo_target_dir "${ROOT}"
+        fi
       fi
       cargo build -q --manifest-path "${ROOT}/Cargo.toml" -p impromptu --bin imp
       _repo_target="${CARGO_TARGET_DIR:-${ROOT}/target}"
@@ -8142,3 +10837,4 @@ if [[ "${UI_ONLY}" == "0" && -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${R
   fi
 fi
 
+if [[ -f "${SCRIPT_DIR}/perf_ratchet.sh" || -f "${ROOT}/verifiers/perf_ratchet.toml" || ( -f "${ROOT}/verifiers/arch_ratchet.toml" && -f "${ROOT}/ui/Cargo.toml" ) ]]; then PERF_RATCHET_VERBOSE="${VERBOSE}" bash "${SCRIPT_DIR}/perf_ratchet.sh" --root "${ROOT}" --from-doctor; fi

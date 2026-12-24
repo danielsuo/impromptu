@@ -56,22 +56,31 @@ Pair with `ARCHITECTURE.md`, [`app-host-contract.md`](./app-host-contract.md),
     today). Never expose `window.Capacitor` or refresh tokens to server origins:
     `InstanceView` receives a 15-minute `HttpOnly` session cookie via
     `POST /api/auth/session` and a tiny, main-frame-only, exact-origin-bound
-    `window.ImpHost` bridge. `/widget_frame` and `/api/frame/{cap}` keep their
-    strict CSP untouched.
+    `window.ImpHost` bridge. `/api/frame/{cap}` keeps its strict CSP untouched
+    (and retired `/widget_frame` stays on client fail-closed deny-lists for
+    older servers).
 4.  **Stateless open-source E2EE push relay (APNs + FCM):** Because APNs/FCM
     signing keys bind to the public app ID, run a tiny standalone Rust relay
     using AEAD-sealed routing tokens (zero user database) and default RFC 9180
     HPKE end-to-end encryption (decrypted in an iOS Notification Service
     Extension or Android `FirebaseMessagingService`), plus a zero-content `wake`
     fallback and direct VAPID Web Push coexistence for PWAs.
-5.  **Day-1 store readiness, deployment & minimal `imp/` touch:** Reuse
-    `MemoryTransport` for a one-tap offline App Review / Play Review demo
-    instance, enforce HTTPS by default with clean LAN/Tailscale rules, keep an
-    always-reachable native switcher/disconnect/report escape hatch, ship via an
-    automated push- and tag-driven TestFlight / Play Internal -> Production
-    pipeline (§7), and roll
-    out in small single-change M1 -> M2 -> M3 slices (`core/` untouched; `imp/`
-    gets only thin `imp pair` CLI wiring).
+5.  **Unified Real-UI demo, live UI hot-reload, store readiness & minimal `imp/`
+    touch:** Retire any separate mock demo UI — ship the exact Impromptu Web UI
+    (`ui/` + `plugins/*/ui/dist/`) backed in Demo Mode by a real,
+    deterministically seeded `impromptu_store` SQLite database (`demo.sqlite`,
+    copied to writable `Application Support` on first launch/update with one-tap
+    **Reset Demo Store** and served 100% offline by the embedded in-process Rust
+    `store` + `impromptu_ui` runtime, §2.6), pair it with a fail-closed
+    content-hashed `ui-bundle-manifest.json` hot-reload bundle loader (SHA-256 +
+    optional Ed25519 verification, atomic directory swap, state-preserving
+    zero-flash
+    reload, and `5 s` boot-handshake auto-rollback to last-known-good or
+    app-bundled UI, §2.6), enforce HTTPS by default with clean LAN/Tailscale
+    rules, keep an always-reachable native switcher/disconnect/report escape
+    hatch, ship via an automated push- and tag-driven TestFlight / Play Internal
+    -> Production pipeline (§7), and roll out in small single-change M1 -> M2 ->
+    M3 slices (`core/` untouched; `imp/` gets only thin `imp pair` CLI wiring).
 
 --------------------------------------------------------------------------------
 
@@ -90,12 +99,12 @@ the Workbench TypeScript chrome.
 
 | Area | What Exists Today (Verified) | Concrete Gap for Public Mobile Apps |
 |---|---|---|
-| **HTTP server & routes (`ui/src/server.rs`, `ui/src/api.rs`)** | Axum router serving `GET /healthz` and `GET /readyz` (`{ ok, store_ok, boot_id, ui_version }`), `GET /api/version`, `GET /api/auth/status`, `POST /api/auth/{login,logout}`, `GET /api/events`, `GET /api/agents/{id}/trajectory`, `GET /api/mvp/plugins`, `POST /api/{read,commit,reply,steer,event}`, `GET /api/ops/{client_op_id}`, `GET /api/feed`, `GET\|POST /api/channels`, `GET\|PATCH /api/settings`, `GET /api/settings/raw`, `POST /api/blobs`, `GET /api/blobs/{id}`, `/api/attachments/sources*`, `/api/artifacts*`, `/api/inbox*`, `/api/presence`, `GET\|POST /api/feedback` (12 MiB cap), `POST /api/transcribe`, `/api/agents*`, `/api/roles/pools*`, `/api/models*`, `/api/plugins*`, `/api/ui/*`, `POST /api/{restart,upgrade}`, `/widget_frame`, `/api/frame`, `/api/frame/{cap}`, `/assets/{*rest}`, `/plugin-assets/{*rest}`. | No `/.well-known/impromptu` or `/api/hello` handshake (`GET /api/version` sits behind `auth_middleware`). No general CORS layer on `/api/*`. No `[ui].base_path` subpath support. No push/VAPID routes. `imp/src/cli/mod.rs` has `Run`, `Emit`, `Serve`, `Repl`, `Ui`, `Plugin`, `Inspect`, `Upgrade` (no `Pair`). |
+| **HTTP server & routes (`ui/src/server.rs`, `ui/src/api.rs`)** | Axum router serving `GET /healthz` and `GET /readyz` (`{ ok, store_ok, boot_id, ui_version }`), `GET /api/version`, `GET /api/auth/status`, `POST /api/auth/{login,logout}`, `GET /api/events`, `GET /api/agents/{id}/trajectory`, `GET /api/mvp/plugins`, `POST /api/{read,commit,reply,steer,event}`, `GET /api/ops/{client_op_id}`, `GET /api/feed`, `GET\|POST /api/channels`, `GET\|PATCH /api/settings`, `GET /api/settings/raw`, `POST /api/blobs`, `GET /api/blobs/{id}`, `/api/attachments/sources*`, `/api/artifacts*`, `/api/inbox*`, `/api/presence`, `GET\|POST /api/feedback` (12 MiB cap), `POST /api/transcribe`, `/api/agents*`, `/api/roles/pools*`, `/api/models*`, `/api/plugins*`, `/api/ui/*`, `POST /api/{restart,upgrade}`, `/api/frame`, `/api/frame/{cap}`, `/assets/{*rest}`, `/plugin-assets/{*rest}` (plus cap-scoped `/plugin-assets/<plugin>/<sha16>/<cap>/*` and `/user-assets/<sha16>/<cap>/*`; legacy `/widget_frame` is retired). | No `/.well-known/impromptu` or `/api/hello` handshake (`GET /api/version` sits behind `auth_middleware`). No general CORS layer on `/api/*`. No `[ui].base_path` subpath support. No push/VAPID routes. `imp/src/cli/mod.rs` has `Run`, `Emit`, `Serve`, `Repl`, `Ui`, `Plugin`, `Inspect`, `Upgrade` (no `Pair`). |
 | **Auth, session & CSRF (`ui/src/auth.rs`, `ui/src/server.rs`)** | `validate_bind_and_auth` requires `auth_token` (`--auth-token`, `IMP_UI_TOKEN` / `IMP_UI_AUTH_TOKEN`, `[ui].auth_token`) for `--allow-remote` or non-loopback unless `--no-auth` / `[ui].allow_unauthenticated`. Single static secret checked via `ct_eq` in `Authorization: Bearer` or `imp_ui_auth` cookie (`HttpOnly; SameSite=Lax; Path=/`, `; Secure` only when `X-Forwarded-Proto: https`, matching `ui/SPEC.md`). `GET /?token=` sets the cookie and `303`-redirects. `csrf_origin_middleware` runs outside `auth_middleware` on `POST`/`PUT`/`PATCH`/`DELETE`, allowing only `http(s)` origins where `is_loopback_host(oh)` or `(allow_remote && host_matches)`. `resolve_http_caller` defaults to `human_caller()` and accepts `x-impromptu-principal` (blocking `"store"`); `extract_request_human_user` reads standard `x-forwarded-*` / `x-auth-request-*` / `remote-user` headers. | Single shared, non-expiring, non-revocable token stored raw in the cookie; no per-device tokens, refresh, or scopes. `csrf_origin_middleware` rejects `capacitor://localhost` and `https://appassets.androidplatform.net` even for Bearer calls, has no `OPTIONS` preflight, and allows `Origin: https://localhost` even on remote cookie-authed requests. `X-Forwarded-Host` is only honored when `allow_remote = true` (breaks loopback-behind-proxy without a `trusted_proxies` list) and lacks proxy-trust pinning. `/?token=` leaks tokens to logs if used on mobile. |
 | **Shell SSR & asset embedding (`ui/src/asset_pack.rs`, `ui/embedded_assets/`, `ui/scripts/build_frontend.sh`)** | `build_frontend.sh` runs parallel `tsc` across root (including `ui/core/sw.ts`), `ui/theme`, `ui/gallery`, and the 4 plugin UIs (`models`, `speech2text`, `swarm`, `workbench`), rewrites `.js` specifiers, enforces gzip budgets (`theme.css <= 4 KiB`, `boot.css <= 8 KiB`, critical boot `<= 30 KiB`), and writes `ui/dist/{theme.css,boot.css,boot.js,asset_manifest.json,embedded_assets.in,custom-elements.json,llms.txt}`. Zero-dep `ui/embedded_assets` embeds them via `include_bytes!`/`include_str!`; `plugins/workbench/src/lib.rs` embeds `EMBEDDED_UI_ASSETS`. `render_shell_html` builds `/` per request with a 128-bit `CspNonce`, `build_v2_shell_csp` (`default-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`), `Cache-Control: no-store, no-cache, must-revalidate`, root-relative `/assets/{hash}/ui/*` importmap, `<meta name="imp-{asset-manifest,ui-build-id,user-name,disabled-plugins}">`, inline `#imp-mvp-plugins` JSON, and `Permissions-Policy` (`microphone=(self)` only when `speech2text` is enabled). | No standalone static `index.html` / `shell.html` artifact is emitted for Capacitor packaging or offline precaching. Importmap, CSS links, icon links, and `modulepreload`s are root-relative (no `base_path`). `ui/dist/theme.css` uses `light-dark()`, `oklch()`, and `color-mix()`, setting the WebView floor at iOS 17.5+ / Chromium WebView 123+. |
 | **Static & plugin assets, blobs (`ui/src/asset_pack.rs`, `ui/src/api_blobs.rs`)** | `/assets/<sha16>/ui/*` is mounted outside `auth_middleware` (`public, max-age=31536000, immutable`, `Access-Control-Allow-Origin: *`). `/plugin-assets/<plugin>/<sha16>/*` is authenticated (`private, max-age=31536000, immutable`, `Cross-Origin-Resource-Policy: same-origin`, `CSP: default-src 'none'; sandbox`, no wildcard CORS). `POST /api/blobs` caps payloads at `DEFAULT_MAX_BLOB_BYTES` (2 MiB; `MAX_BLOB_BODY_LIMIT` 4 MiB) and returns root-relative `"/api/blobs/{id}"`. `GET /api/blobs/{id}` serves safe inline images or sandboxed `application/octet-stream` attachments. | `GET /api/blobs/{id}` sits behind `auth_middleware` yet emits `Cache-Control: public, max-age=31536000, immutable` (risks shared-proxy caching; should be `private`). Cross-origin `<img src>` and `<script type="module">` cannot attach `Authorization: Bearer` headers without either a same-origin session cookie or `fetch` -> `blob:` URLs. |
-| **SSE & sandboxed frames (`ui/src/sse.rs`, `ui/src/frame.rs`)** | `GET /api/events` sends 15s `keepalive`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and named events (`hello`, `ready`, `store_event`, `ui_construct`, `resync`, `store_changed`, `frontend_reload`, `update_available`, `plugin_status`, `trace_delta`, `trace_reset`, `ui_drive_req`). `parse_sse_cursors_and_since` parses `?cursors=<store_id>.<store_uid>.<seq>[@<schema_version>],...`, `?since=`/`?since_seq=`, and `Last-Event-ID` (scalar or vector). `DEFAULT_SSE_RESYNC_MAX_GAP = 2_000`, `SSE_REPLAY_BATCH_CAP = 256`. Two frame sandboxes: `GET /widget_frame` (auth-exempt, `default-src 'none'`, `connect-src 'none'`, `frame-ancestors 'self'`, locks `URL.createObjectURL`) and `POST /api/frame` + `GET /api/frame/{cap}` (60s TTL, 256 KiB cap, blob-free, `sandbox allow-scripts`, `frame-ancestors <origin>`, `OMITTED_CORE_IMPORTS` withholds `client.js`, `sw.js`, `sse_worker.js`, `store.js`, `webmcp/server.js`, enforces `Origin == resolved_origin`). | `drain_store_cursor` emits scalar `id: <ev.seq>` (not a dotted cursor vector), so raw `Last-Event-ID` only merges cleanly on single-store streams. `frame-ancestors 'none'` on `/`, `'self'` on `/widget_frame`, and `<origin>` on `/api/frame/{cap}` mean instance UIs **must** be top-level documents in their own WebView, never `<iframe>`d inside `capacitor://localhost`. |
-| **Transports & ad-hoc callers (`ui/core/client.ts`, `ui/core/transports/*`, plugin UIs)** | `ui/core/client.ts` now provides the shared `ImpClient` wrapper (see M1 status; gap column below retains the pre-M1 audit baseline). `store.ts` (`createStoreTransport`) accepts `baseUrl`, `fetch`, `createEventSource`, reads `x-imp-store-{uid,schema-version,floor-seq,seq}`, and force-reopens SSE after `>= 10s` hidden. `sse_worker.ts` multiplexes `/api/events` via `SharedWorker` (`imp-sse-v2`) with `direct` fallback. `frame.ts` (`FrameTransport`) provides `imp-frame-v1` over private `MessageChannel` (64 KiB, 60/s, burst 120). `memory.ts` provides deterministic `createMemoryTransport` with `op_dedupe` and `probeOp`. `plugins/models/ui/` makes zero direct `fetch`/storage calls (only `target="_blank"` in `quota_drawer.ts`). | `store.ts` and `probeAuthStatus` hardcode `credentials: 'same-origin'`; `sse_worker.ts` defaults to `new EventSource(u, { withCredentials: true })` (no `Authorization` header) and ignores `baseUrl` in `SharedWorker` `onconnect`. `plugins/workbench/ui/shell.ts` omits `baseUrl`, makes root-relative `fetch('/api/...')` calls (settings, restart, reply, blobs, attachments, feedback, read, feed, `mvp/plugins`, `models/refresh`, `version`, `auth/status`), opens a **second** bare `new EventSource('/api/events')`, and checks `startsWith('/plugin-assets/')`. `plugins/swarm/ui/{agent_crud,channel_crud,history,graph,message_body,emoji_catalog}.ts`, `plugins/speech2text/ui/dictation.ts` (`/api/transcribe*`), and `ui/components/frame.ts` (`/api/frame`) also assume root-relative paths. |
+| **SSE & sandboxed frames (`ui/src/sse.rs`, `ui/src/frame.rs`)** | `GET /api/events` sends 15s `keepalive`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and named events (`hello`, `ready`, `store_event`, `ui_construct`, `resync`, `store_changed`, `frontend_reload`, `update_available`, `plugin_status`, `trace_delta`, `trace_reset`, `ui_drive_req`). `parse_sse_cursors_and_since` parses `?cursors=<store_id>.<store_uid>.<seq>[@<schema_version>],...`, `?since=`/`?since_seq=`, and `Last-Event-ID` (scalar or vector). `DEFAULT_SSE_RESYNC_MAX_GAP = 2_000`, `SSE_REPLAY_BATCH_CAP = 256`. Single frame sandbox: `POST /api/frame` + single-use `GET /api/frame/{cap}` (60s TTL, 256 KiB cap, blob-free, `default-src 'none'`, `connect-src 'none'`, `sandbox allow-scripts`, `frame-ancestors <origin>`, `is_frame_excluded_core_asset` withholds `ui/core/host/*`, `ui/core/sw.js`, and `*.{host,sw,worker}.{js,mjs}`, enforces `Origin == resolved_origin`; legacy `GET /widget_frame` is retired to `404` / `401` before auth, while client deny-lists retain it for older servers). | `drain_store_cursor` emits scalar `id: <ev.seq>` (not a dotted cursor vector), so raw `Last-Event-ID` only merges cleanly on single-store streams. `frame-ancestors 'none'` on `/` and `<origin>` on `/api/frame/{cap}` mean instance UIs **must** be top-level documents in their own WebView, never `<iframe>`d inside `capacitor://localhost`. |
+| **Transports & ad-hoc callers (`ui/core/host/client.ts`, `ui/core/host/{store,sse_worker}.ts`, `ui/core/transports/*`, plugin UIs)** | `ui/core/host/client.ts` now provides the shared `ImpClient` wrapper (see M1 status; gap column below retains the pre-M1 audit baseline). `store.ts` (`createStoreTransport`) accepts `baseUrl`, `fetch`, `createEventSource`, reads `x-imp-store-{uid,schema-version,floor-seq,seq}`, and force-reopens SSE after `>= 10s` hidden. `sse_worker.ts` multiplexes `/api/events` via `SharedWorker` (`imp-sse-v2`) with `direct` fallback. `frame.ts` (`FrameTransport`) provides `imp-frame-v1` over private `MessageChannel` (64 KiB, 60/s, burst 120). `memory.ts` provides deterministic `createMemoryTransport` with `op_dedupe` and `probeOp`. `plugins/models/ui/` makes zero direct `fetch`/storage calls (only `target="_blank"` in `quota_drawer.ts`). | `store.ts` and `probeAuthStatus` hardcode `credentials: 'same-origin'`; `sse_worker.ts` defaults to `new EventSource(u, { withCredentials: true })` (no `Authorization` header) and ignores `baseUrl` in `SharedWorker` `onconnect`. `plugins/workbench/ui/shell.ts` omits `baseUrl`, makes root-relative `fetch('/api/...')` calls (settings, restart, reply, blobs, attachments, feedback, read, feed, `mvp/plugins`, `models/refresh`, `version`, `auth/status`), opens a **second** bare `new EventSource('/api/events')`, and checks `startsWith('/plugin-assets/')`. `plugins/swarm/ui/{agent_crud,channel_crud,history,graph,message_body,emoji_catalog}.ts`, `plugins/speech2text/ui/dictation.ts` (`/api/transcribe*`), and `ui/components/frame.ts` (`/api/frame`) also assume root-relative paths. |
 | **PWA, SW, layout & storage (`ui/static/`, `ui/core/{sw,idb}.ts`, `plugins/workbench/ui/`)** | `manifest.webmanifest` (`display: "standalone"`, `start_url: "/"`, `scope: "/"`, 4 icons) is themed per request by `render_themed_manifest`; icons are rendered by `logo.rs`. `sw.ts` (`imp-sw-v1:`, `Service-Worker-Allowed: /`) implements atomic `ui_version` precache and `<= 100ms` `PURGE_AUTH`. `render_shell_html` sets `viewport-fit=cover, interactive-widget=resizes-content`; `ui/theme/tokens.css` defines `--imp-inset-{top,right,bottom,left,kb}`. `parseWorkbenchParams` already parses `?view=`, `?channel=`, and `?thread=`. | `registerServiceWorker` has **zero** production callers (`shell.ts` only observes passively). `sw.ts` `okRes()` rejects `no-store` and `private`, so neither `/` nor `/plugin-assets/*` can be precached today. No `push` event listener. Storage lacks `instance_id`: `idb.ts` uses `imp-ui-v1:<principalHash>:<storeId>` and `purgeAll()` wipes all `imp-ui-v1:*` + all `sessionStorage`; `omnibox.ts` uses flat `impromptu-workbench-v1` (drafts + outbox) and `BroadcastChannel('impromptu.workbench.drafts')`; `shell.ts` uses `imp.wb.local.v1`, `imp.wb.layout.v1`, `imp.ui.lastAutoReloadBuildId`; `theme.ts` uses `imp:theme`. `default.layout.json` omits `channel` from `document.params`. |
 | **Store & idempotency (`plugins/store/src/*`, `ui/src/api_{ops,presence,feedback}.rs`)** | `StoreSyncMeta` (`store_uid`, `schema_version`, `head_seq`, `events_floor_seq`) reads from one SQLite WAL snapshot. `op_dedupe` (`PRIMARY KEY (caller, client_op_id)`, 7-day `OP_DEDUPE_TTL_MS`, 50k rows, 64 KiB outcome) supports 2-phase `reserve_op`/`complete_op`/`fail_op_unknown`/`op_status` with `boot_id`. `ProtectedWrites` guards `human_only_tables`. | `rpc_server.rs` `METHOD_STORE_READ` and `METHOD_STORE_TRY_READ_TABLE` do **not** enforce `StoreSessionAuth` or per-caller filtering, `METHOD_STORE_OPEN_SIBLING` opens sibling `.db` files in `store.db`'s parent directory, and `METHOD_STORE_FILE_ACTION` (`store/file_action`, `Read`/`Exists`) reads any non-dot-prefixed subdirectory file under `store.db`'s parent directory (`sqlite.rs`) without `StoreSessionAuth`—so device auth secrets cannot live in `Store` or anywhere under its parent directory tree. `POST /api/reply` calls `record_send_dedupe` *after* `reply_in_store` (non-atomic on crash). `POST /api/feedback` does not consume the `idempotency-key` header sent by `shell.ts`. |
 
@@ -144,16 +153,24 @@ the Workbench TypeScript chrome.
 
 **Store-policy notes:** Under Apple App Review Guideline 2.5.2 and Google Play's
 Device and Network Abuse policy, the app must **never** download native/DEX/JAR
-code or use remote JS to change the app's primary purpose or bypass review. To
+code or use remote JS to change the app's primary purpose or bypass review.
+Content-hashed UI bundle hot-reloads (§2.6) strictly update interpreted web
+assets (`HTML`/`JS`/`CSS`/`SVG`/images/fonts/JSON/static asset metadata) inside
+isolated `WKWebView` / `WebView` instances (never Zone A's native-credential
+shell or native binaries), remain fail-closed with SHA-256 (and optional
+Ed25519) verification plus a one-tap **Pin to App-Bundled UI** / **Reset to
+Bundled UI** control, and preserve the exact companion workspace purpose. To
 satisfy Apple Guideline 4.2 (Minimum Functionality—not a bare repackaged web
 page), `mobile/` ships genuine native capabilities: QR/device-code pairing,
 multi-instance management, Keychain/Keystore + optional biometric lock, E2EE
 APNs/FCM notifications with an iOS Notification Service Extension, OS Share
-Sheet / `ACTION_SEND` ingestion, haptics, and an offline built-in demo mode. Do
+Sheet / `ACTION_SEND` ingestion, haptics, and a 100% offline embedded real-UI +
+seeded SQLite demo runtime (§2.6). Do
 not bundle a central third-party mini-app or plugin storefront in `mobile/`
 (keeping plugin installation on the operator's own server and avoiding Apple
 Guideline 4.7 storefront obligations). Store releases happen only when changing
-native plugins, permissions, icons, or OS target SDKs.
+native code, Rust `store`/`ui` bridge contracts, permissions, icons, or OS
+target SDKs.
 
 ### 2.3 Two-Zone WebView Topology (`mobile/`)
 
@@ -177,8 +194,9 @@ app connecting to arbitrary user-supplied servers, that is unacceptable.
 |  allowNavigation: []                   Android: WebView Profile(id)   |
 |  Has: window.Capacitor (local only)  Has: NO window.Capacitor         |
 |  Owns: picker, QR/code pairing,      Has: frozen window.ImpHost       |
-|    demo mode (MemoryTransport),        (main-frame + exact origin)    |
-|    settings, offline/skew fallback   Contains: /widget_frame &        |
+|    demo launcher, hot-reload pin,      (main-frame + exact origin)    |
+|    settings, offline/skew fallback   Demo: in-proc 127.0.0.1 + SQLite |
+|                                      Contains: <imp-frame>            |
 |                                        /api/frame/{cap} (NO ImpHost)  |
 +-----------------------------------------------------------------------+
 ```
@@ -190,10 +208,9 @@ app connecting to arbitrary user-supplied servers, that is unacceptable.
     non-loopback origin.
 -   **Why top-level `InstanceView` instead of an `<iframe>`:** Loading
     `https://<host><base_path>/` as the top-level document preserves
-    `frame-ancestors 'none'` on `/`, `frame-ancestors 'self'` on
-    `/widget_frame`, `frame-ancestors <origin>` on `/api/frame/{cap}`, and
-    `Cross-Origin-Resource-Policy: same-origin` on `/plugin-assets/*` with zero
-    CSP relaxation.
+    `frame-ancestors 'none'` on `/`, `frame-ancestors <origin>` on
+    `/api/frame/{cap}`, and `Cross-Origin-Resource-Policy: same-origin` on
+    `/plugin-assets/*` with zero CSP relaxation.
 -   **Small, stable native surface:** `mobile/` uses only secure storage, push
     notifications, QR/barcode scan, share in/out, haptics, app lifecycle +
     keyboard/insets + optional biometrics, and one custom `InstanceView` plugin
@@ -266,10 +283,15 @@ server-list metadata comes from the device-only `InstanceRegistry` (§3.5).
         a bare `100.64.0.0/10` or unreachable LAN address surfaces a concise
         `tailscale serve --bg 7700` + `imp pair` hint.
     -   *One-tap offline `Try Demo`:* visible on first launch (and in the
-        switcher footer). Boots the bundled static Workbench over seeded
-        `createMemoryTransport` with a persistent "Demo" badge, "Reset Demo",
-        and "Exit to Servers" (no network, no `InstanceRegistry` entry, no
-        credentials; satisfies §6 store review).
+        switcher footer). Launches the **exact full Impromptu Web UI** (`ui/` +
+        `plugins/*/ui/dist/`, zero bespoke mock screens) in an isolated Demo
+        `InstanceView` backed by a real in-process Rust `impromptu_store` +
+        `impromptu_ui` loopback server over a writable copy of the bundled
+        `demo.sqlite` sample Store (`Application Support/ui-bundles/` +
+        `Application Support/demo/store.db`, §2.6), with one-tap **Reset Demo
+        Store** and **Exit Demo** via the native escape hatch (100% offline, no
+        `InstanceRegistry` entry, no pairing credentials; satisfies §6 store
+        review).
 -   **Saved server list & fast switcher:**
     -   *Entry points:* `PlatformAdapter.openInstanceSwitcher()` from Workbench
         chrome, the always-reachable non-spoofable native escape hatch (edge
@@ -393,17 +415,142 @@ builds (§3.4).
     non-spoofable native escape hatch (§4.4) still returns to Zone A so the user
     is never trapped. Pre-auth discovery (`/.well-known/impromptu`, §3.1) never
     exposes stack or plugin inventory.
--   **App Store & Google Play compliance:** Consistent with §2.2 and §6, stacks
-    satisfy **Apple App Review Guideline 2.5.2** and **Google Play's Device and
-    Network Abuse policy** because the app never downloads or executes native
-    binaries, DEX/JAR code, Capacitor plugins, or self-updating Zone A bundles,
-    and never alters its binary, permissions, or declared companion purpose.
-    Like Home Assistant or Grafana, it connects to a user-operated server whose
-    web UIs and automations the user configures server-side, rendered in an
-    isolated WebView without `window.Capacitor`. To stay outside **Apple
-    Guideline 4.7** storefront obligations, `mobile/` includes no central
-    third-party stack or plugin catalog; mounting shared stack repositories and
-    installing plugins remain server-side operator actions.
+-   **App Store & Google Play compliance:** Consistent with §2.2, §2.6, and §6,
+    stacks satisfy **Apple App Review Guideline 2.5.2** and **Google Play's
+    Device and Network Abuse policy** because the app never downloads or
+    executes native binaries, DEX/JAR code, Capacitor plugins, or self-updating
+    Zone A bundles, and never alters its binary, permissions, or declared
+    companion purpose. Like Home Assistant or Grafana, it connects to a
+    user-operated server whose web UIs and automations the user configures
+    server-side, rendered in an isolated WebView without `window.Capacitor`. To
+    stay outside **Apple Guideline 4.7** storefront obligations, `mobile/`
+    includes no central third-party stack or plugin catalog; mounting shared
+    stack repositories and installing plugins remain server-side operator
+    actions.
+
+### 2.6 Unified Real-UI Demo, Seeded Sample SQLite Store & Atomic UI Hot-Reload
+
+The bespoke Zone A mock demo UI is retired completely: Demo Mode and Connected
+Mode ship and render the **exact same Impromptu Web UI** (`ui/` + built-in
+`plugins/*/ui/dist/`), backed in Demo Mode by a real `impromptu_store` SQLite
+database (`demo.sqlite`) and `impromptu_ui` HTTP/SSE API surface running
+in-process. Every Workbench navigation, channel/thread reply, task transition,
+agent view, flywheel view, diff/artifact preview, declarative view, search, and
+theme toggle executes against the canonical application stack with zero
+hand-maintained duplicate UI and zero network dependency.
+
+1.  **Deterministic UI bundle + `demo.sqlite` build sync
+    (`mobile/scripts/sync_bundle.sh`):**
+    -   A single idempotent command builds `ui/` and `plugins/*/ui/` via
+        `ui/scripts/build_frontend.sh`, compiles Zone A
+        (`mobile/scripts/build.sh`), stages `mobile/www/`, stages the confined
+        `mobile/bundle/ui-bundle/` overlay tree (`ui/**` plus each plugin's
+        `plugin.toml`, `ui/*.css`, `ui/layouts/*.json`, and `ui/dist/**` in
+        exact `impromptu_ui` layout plus `ui-bundle-manifest.json`), and invokes
+        the standalone Rust `imp-mobile-demo seed` binary (`mobile/rust/`) to
+        generate `mobile/bundle/demo.sqlite` and
+        `mobile/bundle/demo.manifest.json` straight from the canonical
+        `impromptu_store` schema.
+    -   The sample fixture stays intentionally compact and cohesive (~160 KiB
+        `#sudoku` game development workspace: 2 concise threads / 6 messages, 5
+        Sudoku tasks with dependency/review state, 2 agents + 1 human owner, 1
+        compact unified diff and design-note knowledge doc, 1 live declarative
+        progress view, and 1 light Flywheel verification snapshot), and every
+        node and edge is validated against the strict first-party
+        `GraphSchemaRegistry` at seed time so schema drift fails fast at build
+        time.
+    -   `mobile/rust/` lives outside the root Cargo workspace (`core/`, `imp/`,
+        `plugins/`, and `ui/` never depend on it) and builds both the host
+        `imp-mobile-demo` CLI and `libimpromptu_mobile.a` (`aarch64-apple-ios`
+        and iOS Simulator via `mobile/ios/scripts/build_rust_phase.sh`) exposing
+        a narrow, panic-safe C ABI (`mobile/rust/include/impromptu_mobile.h`).
+2.  **Writable `Application Support/demo/store.db` & one-tap reset:**
+    -   On Demo Mode launch, `EmbeddedDemoController` / `EmbeddedDemoServer`
+        copies the read-only bundled `demo.sqlite` atomically into
+        `Application Support/demo/store.db` whenever absent or whenever the app
+        version or bundled `demo.sqlite` SHA-256 has advanced (clearing stale
+        `-wal`/`-shm` sidecars via `demo/store.meta.json`), preserving
+        interactive user edits across relaunches of the same build while
+        auto-refreshing on every app update.
+    -   Tapping **Reset Demo Store** (native escape hatch or `impZoneA`
+        `demo.reset`) stops the store handle cleanly, removes `store.db` and
+        `-wal`/`-shm` sidecars, atomically re-copies the read-only bundled
+        `demo.sqlite`, and reloads `/?channel=sudoku` cleanly without mutating
+        the app bundle.
+    -   The embedded `impromptu_ui` server binds strictly to loopback
+        `127.0.0.1:0` with `allow_remote = false`, `allow_unauthenticated =
+        false`, and a per-boot 256-bit random `auth_token` injected as an
+        `HttpOnly; SameSite=Strict` `imp_ui_auth` cookie into an isolated
+        `WKWebsiteDataStore.nonPersistent()` Demo `WKWebView` (zero exposure to
+        other local processes, zero outbound network navigation, and zero writes
+        to Tier 1 Keychain, Tier 2 `InstanceRegistry`, or any paired server's
+        Tier 3 partition).
+3.  **Fail-closed content-hashed Live UI Hot-Reload Bundle Loader
+    (`UIBundleManager`, `mobile/src/ui_bundle.ts`):**
+    -   `ui-bundle-manifest.json` (`schema_version: 1`) enumerates `ui_version`,
+        `asset_manifest_hash`, `min_app_version`, `plugins`, sorted confined
+        relative `files` (`{ bytes, sha256 }`), and optional `signature` +
+        `key_id` (Ed25519 over the canonical unsigned manifest payload).
+    -   Update sources: (a) a paired Impromptu host (when discovery `ui_version`
+        advances and the host exposes `<base>/ui-bundle/ui-bundle-manifest.json`
+        over HTTPS) or (b) the single-origin HTTPS OTA release channel published
+        by `.github/workflows/ui-bundle.yml` and
+        `mobile/scripts/publish_ota_bundle.sh` to GitHub Pages
+        (`https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json`,
+        overridable via `Info.plist` `IMPUIBundleManifestURL`, using the GitHub
+        Pages custom domain directly so all relative `ui/**` and `plugins/**`
+        assets serve on the same HTTPS origin with zero cross-origin `301`/`302`
+        redirects or `http://` downgrades; `danielsuo.github.io` `301`-redirects
+        to `http://www.danielsuo.com`, and `ui-bundle.yml` verifies direct HTTP
+        `200` post-deploy with `--max-redirs 0`). Unattended launch/foreground
+        release-feed checks (`>= 300 s` cooldown, online-only) activate strictly
+        when `Info.plist` `IMPUIBundlePublicKeyHex` pins a valid 64-hex Ed25519
+        verifying key (injected in CI from `vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX`
+        and paired with `secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY`); unpinned
+        builds never fetch an unsigned public release feed.
+        `mobile/scripts/release_meta.py` classifies UI-only commits
+        (`ios_delivery: "ui-only"`, preserving `ota_min_app_version` at the most
+        recent native iOS release so installed TestFlight apps update without an
+        IPA rebuild) separately from native, `mobile/rust`, `store`, and
+        `ui/src` commits (`ios_delivery: "native-ios"`, triggering both
+        `.github/workflows/ios.yml` TestFlight upload with fresh `ui-bundle/` +
+        `demo.sqlite` and an OTA publish with bumped `min_app_version`).
+        Updates are skipped while **Pin to App-Bundled UI** is enabled or when
+        `ui_version` is quarantined.
+    -   **Guideline 2.5.2 allowlist & strict boundary checks:** Every manifest
+        entry must be a normalized relative path under `ui/` or `plugins/`, free
+        of `..`, backslashes, control bytes, encoded traversal, or symlinks,
+        within bounded per-file and total-bundle byte caps, and carrying an
+        allowlisted interpreted asset extension (`.html`, `.js`, `.mjs`, `.css`,
+        `.json`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.ico`, `.woff2`,
+        `.woff`, `.webmanifest`, `.txt`, plus static `plugins/<id>/plugin.toml`
+        metadata). Native/executable code (`.dylib`, `.so`, `.a`, `.wasm`,
+        `.sh`, `.py`, Mach-O/ELF binaries) is unconditionally rejected.
+    -   **Atomic stage, verify, swap & instant rollback:** Files download into
+        `Application Support/ui-bundles/.staging-<uuid>/`; every file's byte
+        count and SHA-256 digest (plus `ui/dist/asset_manifest.json` presence,
+        zero unlisted files, and zero symlinks) are verified before atomically
+        renaming the staging directory to
+        `Application Support/ui-bundles/<ui_version>/` and atomically swapping
+        the `Application Support/ui-bundles/current` pointer (temp symlink +
+        POSIX `rename(2)`), preserving the previous verified version for instant
+        rollback and marking `pendingBootVersion = <ui_version>` in
+        `state.json`. The embedded `impromptu_ui` `UiAssetOverlay` serves the
+        new bundle immediately on the next request.
+    -   **State-preserving reload & `5 s` boot handshake:** The Demo (or
+        connected) `WKWebView` snapshots the current viewport and route
+        (`pathname + search + hash`), reloads to the preserved route with zero
+        flash, and starts a `5 s` boot-ready watchdog monitoring Workbench shell
+        mount, navigation errors, WebContent crashes, and CSP
+        `securitypolicyviolation` events. On boot-ready confirmation,
+        `pendingBootVersion` clears and older unreferenced bundles are pruned.
+        On any digest/signature mismatch, corrupt bundle, CSP or navigation
+        failure, `5 s` boot timeout, or cold-launch detection of an unconfirmed
+        `pendingBootVersion`, `UIBundleManager` atomically restores the previous
+        verified bundle or the app-bundled `www/ui-bundle/`, quarantines the
+        failing `ui_version` to prevent retry loops, and reloads cleanly. Users
+        can toggle **Pin to App-Bundled UI** or tap **Reset to Bundled UI** at
+        any time in Zone A Settings or the native escape hatch.
 
 --------------------------------------------------------------------------------
 
@@ -471,7 +618,7 @@ response exposes **no** secrets, user handles, store data, or plugin inventory:
     (`Service-Worker-Allowed`, `IMM_RE`, `DENY_RE`), `Set-Cookie` `Path=`,
     `api_blobs.rs`, and `/api/mvp/plugins`.
 
-### 3.2 Unified `baseUrl` HTTP/SSE Client (`ui/core/client.ts`)
+### 3.2 Unified `baseUrl` HTTP/SSE Client (`ui/core/host/client.ts`)
 
 Replace all ad-hoc root-relative `fetch('/api/...')` calls and the duplicate
 `new EventSource('/api/events')` in `plugins/workbench/ui/shell.ts` with one
@@ -508,7 +655,7 @@ export interface ImpClient {
     `Authorization` or a custom `Last-Event-ID` header. When
     `auth.kind === 'bearer'`, `openSse` uses `fetch` + `ReadableStream` to parse
     SSE frames into the existing `EventSourceLike` interface
-    (`ui/core/transports/sse_worker.ts`), attaching
+    (`ui/core/host/sse_worker.ts`), attaching
     `Authorization: Bearer <access_token>` and `Last-Event-ID` (cursor vector).
     In `cookie` mode, it uses `credentials: 'same-origin'` (and `EventSource` or
     `fetch`-SSE). On `401`, `ImpClient` invokes `getAccessToken(true)` (or
@@ -580,10 +727,14 @@ Extend `ui/scripts/build_frontend.sh` to emit a self-contained static
     strictly inside `imp-sw-v2:<instanceId>:ver:<uiVersion>` (wiped by
     `PURGE_AUTH`), and wire guarded `registerServiceWorker` in `shell.ts`
     (browsers/PWAs and Android `WebView`).
--   **Capacitor reuse:** `mobile/` copies `ui/dist/shell.html`,
-    `assets/<sha16>/ui/*`, and the built-in `workbench`/`swarm`/`models` plugin
-    `dist/` assets into `mobile/www/` for Zone A (picker, offline fallback, and
-    `MemoryTransport` demo mode).
+-   **Capacitor & embedded real-UI reuse:** `mobile/scripts/sync_bundle.sh` (and
+    `mobile/scripts/sync_web.sh`) deterministically stages `ui/dist/shell.html`,
+    `assets/<sha16>/ui/*`, and every built-in `plugins/*/ui/dist/` pack into
+    `mobile/www/` for Zone A, alongside the confined content-hashed
+    `mobile/bundle/ui-bundle/` pack (`ui-bundle-manifest.json`, including
+    `plugins/*/ui/{*.css,layouts/*.json,dist/**}`) and the seeded
+    `mobile/bundle/demo.sqlite` sample Store for the embedded Real-UI Demo
+    (§2.6).
 
 #### Native iOS `WKWebView` Asset Warming & Cold Offline Boot
 
@@ -665,12 +816,40 @@ warmer & header rules in [`offline.md`](./offline.md) §4.1):
     A. Post-`ready` misses on lazy chunks, secondary overlay panes, or icons
     keep Zone B alive (inline offline card; icons fail silently) and send
     `status: 'needs_rewarm'` to set `offline_shell.needs_rewarm = true`.
--   **Online launch, reconnect & auth expiry:** Online launch verifies the
-    handshake, refreshes `imp_ui_session`, loads `<base_url>/` with
-    `.useProtocolCachePolicy`, and warms when `ui_version` changed,
-    `needs_rewarm` is `true`, or `>= 24 h` elapsed. On reconnect from an
-    offline-booted `InstanceView` (`NWPathMonitor` -> `.satisfied` or resume),
-    native re-verifies the handshake (failing closed to Zone A on `instance_id`
+-   **Online launch, optimistic parallel warmed boot, reconnect & auth expiry:**
+    Cold, un-stamped, latched, or `Update needed` online launches verify the
+    handshake, refresh `imp_ui_session`, load `<base_url>/` with
+    `.useProtocolCachePolicy`, and warm when `ui_version` changed,
+    `needs_rewarm` is `true`, or `>= 24 h` elapsed. On iOS, when opening a saved
+    unblocked, unlatched pairing whose `offline_shell` carries native-stamped
+    `(instance_id, principal_hash)` matching the paired `SavedInstance` and Tier
+    1 credential (`PairingCoordinator.beginOpen`), native mounts the warmed Zone
+    B shell immediately (`.returnCacheDataDontLoad` on
+    `<base_url>/shell.html?v=<warmed_ui_version>`, or reuses a warm in-memory
+    LRU slot) under a monotonic `bootGeneration` in parallel with
+    `probeServer` + `ensureSession` (`completeOptimisticOpen`), withholding
+    Zone B-initiated `auth.refreshSession` and `offline.reportWarm` until the
+    handshake verifies. On success, native injects any minted `imp_ui_session`
+    cookie into `WKHTTPCookieStore` **before** disarming `offlineBootGuard`,
+    delivering any remaining buffered deep-link route once, and firing
+    `lifecycle.onNetworkChange(true)` (zero full-page reload; if `ui_version` or
+    `asset_manifest_hash` advanced, native sets `offline_shell.needs_rewarm =
+    true` so Zone B stages the new build in the background; if the cached shell
+    failed pre-`ready`, native falls back to loading `<base_url>/` online). On
+    transient offline/DNS/timeout/`5xx`/rate-limit errors, the already-mounted
+    warmed Zone B stays visible in offline mode with zero reload, blanking, or
+    cache/credential wipe. Switching instances mid-probe cancels the prior
+    generation cleanly, and late `offline.reportShellState` calls from a
+    cancelled generation are ignored. On `deviceRevoked` or `identityMismatch`
+    (changed `instance_id` or `principalHash` across discovery, token rotation,
+    session mint, or stamped `offline_shell`), native tears down optimistic Zone
+    B immediately (target `<= 100 ms`), cancels in-flight warm/navigation, wipes
+    the scoped `WKWebsiteDataStore`, and returns to Zone A (deleting Tier 1/2 on
+    revocation; clearing `offline_shell` + `queued_outbox_count` and blocking
+    behind the `Identity changed` interstitial on mismatch with zero
+    cross-identity reuse). On reconnect from an offline-booted `InstanceView`
+    (`NWPathMonitor` -> `.satisfied` or resume), native re-verifies the
+    handshake (failing closed to Zone A on `instance_id` / `principalHash`
     mismatch or protocol skew) and silently refreshes `imp_ui_session` before
     firing `lifecycle.onNetworkChange(true)` / `onResume`; Zone B then reopens
     SSE, probes/drains the outbox (§5.4), and stages any newer `ui_version` in
@@ -680,12 +859,12 @@ warmer & header rules in [`offline.md`](./offline.md) §4.1):
     `auth.refreshSession()` — **never** wipes the cached read view,
     `WKWebsiteDataStore` assets, `offline_shell`, or queued writes. Only a
     confirmed online `401` after `refreshSession()` fails (expired refresh token
-    or SSO proxy session, not revocation) makes native clear
+    or SSO proxy session, not revocation) makes native exit Zone B, clear only
     `[WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]` +
-    `offline_shell` (preserving IndexedDB `outbox`/`drafts`/cached data) and
-    prompt re-auth; explicit sign-out, disconnect, or confirmed remote device
-    revocation executes the full atomic §3.5 wipe ([`offline.md`](./offline.md)
-    §6.3).
+    `offline_shell` (preserving IndexedDB `outbox`/`drafts`/`staged` blobs and
+    cached data), and flag `Re-pair required`; explicit sign-out, disconnect, or
+    confirmed remote device revocation executes the full atomic §3.5 wipe
+    ([`offline.md`](./offline.md) §6.3).
 -   **Per-server size budget & warm throttling (incl. `[[stack]]` overlays):**
     Native reports `isExpensive`, `isConstrained` (iOS Low Data Mode, from
     `NWPath`), and `lowStorage` (`< 250 MiB` via
@@ -722,7 +901,7 @@ additive features use `capabilities` strings.
 | **Pre-M1 legacy server** | `/.well-known/impromptu` and `/api/hello` return `404`; `/readyz` returns `200` | Show "Upgrade this Impromptu server to pair with the mobile app" (offer "Open in browser"); never fall back to `/?token=`. |
 | **Server too old** | `server.protocol_version < APP_MIN_PROTO` | Show upgrade-server prompt; keep cached snapshot readable offline without mutating. |
 | **Server too new** | `server.min_protocol_version > APP_MAX_PROTO` | Show "Update Impromptu app" prompt with store link; do not send tokens or inject `ImpHost`. |
-| **`instance_id` mismatch** | Handshake `instance_id !== paired.instance_id` | **Fail closed.** Do not send tokens or load `InstanceView`; warn that server identity changed and require disconnect + re-pair. |
+| **`instance_id` / `principalHash` mismatch** | Handshake/token `instance_id !== paired.instance_id` or token/session/shell `principalHash` mismatch | **Fail closed.** Do not send tokens or promote `InstanceView`; tear down any optimistic Zone B and wipe the scoped `WKWebsiteDataStore` (`<= 100 ms`), clear `offline_shell`, block behind `Identity changed`, and require disconnect + re-pair. |
 | **Store/schema rotation** | Same `instance_id`; SSE `resync` (`store_changed` / `schema_changed`) | Clear remote cache via `idb.ts` `clearRemoteCache()` and re-snapshot; preserve unsent drafts/outbox for inspection, never silently drop. |
 | **Server unreachable** | Network timeout / DNS / offline | Keep live `InstanceView` if loaded; on cold launch with valid Tier 1 state, boot the full cached UI on the paired origin (iOS: `/shell.html?v=<warmed_ui_version>` via `.returnCacheDataDontLoad` when `offline_shell` is set, §3.3; Android: `/sw.js`). Fall back once (no loop) to Zone A's bundled offline card (status, `queued_outbox_count`, retry, switcher) only if never warmed or evicted/failed. |
 
@@ -733,10 +912,13 @@ additive features use `capabilities` strings.
 ### 3.5 Local Device State, Relationship to `Store` & Per-Instance Isolation
 
 Each paired server's `store.db` remains the **single source of truth** for
-channels, messages, threads, tasks, agents, and knowledge. The mobile app does
-**not** embed a client-side SQLite `store.db` and does **not** introduce a
-parallel cross-instance `Store` sync protocol. Instead, on-device state splits
-into **three non-overlapping tiers** with zero cross-instance leakage:
+channels, messages, threads, tasks, agents, and knowledge. For paired servers,
+the mobile app does **not** maintain a replicated client-side SQLite `store.db`
+and does **not** introduce a parallel cross-instance `Store` sync protocol (the
+only on-device SQLite Store is the strictly isolated, offline-only Demo sandbox
+`Application Support/demo/store.db` copied from bundled `demo.sqlite`, §2.6).
+Paired-server on-device state splits into **three non-overlapping tiers** with
+zero cross-instance leakage:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -746,7 +928,7 @@ into **three non-overlapping tiers** with zero cross-instance leakage:
 |---|---|---|---|
 | **Tier 1 — Native secure credentials** | Per-pairing slot in iOS Keychain (App Group, `ThisDeviceOnly`) / `AndroidKeyStore`, keyed by client-generated `pairing_id` bound to `(origin, base_path, instance_id)` | `device_id`, `access_token`, `refresh_token`, per-pairing P-256 HPKE push decryption keypair + `sender_tag`, `relay_token` + relay `revoke_secret`, optional per-instance SSO proxy headers | **Device-only secrets.** Never stored in WebView storage, `InstanceRegistry`, or any server `store.db` (server keeps only SHA-256 digests in `[ui].auth_dir/devices.db`, §4.1). Never exposed to Zone B JS. |
 | **Tier 2 — Zone A `InstanceRegistry`** | Single tiny typed record in native Preferences (iOS App Group `UserDefaults` / Android `SharedPreferences` or DataStore via Capacitor Preferences; Zone A origin storage fallback on web) | Saved server entries (`pairing_id`, `instance_id`, `base_url`, `display_name`, `alias`, `last_connected_at`, `last_active_at`, cached handshake version/capabilities, non-secret `offline_shell` warm marker, `queued_outbox_count`, push registration metadata, last-known `unread_count`), `active_pairing_id` (resolving `active_instance_id`), and device UI prefs | **Device-only app state, strictly outside `Store`.** Not a `store.db` or replicated `Store` node: it exists before any server is connected, spans mutually untrusting servers (syncing it would leak a user's other servers), and is readable by native code (iOS NSE / Android FCM / escape hatch) without booting a WebView. |
-| **Tier 3 — Per-instance `Store` cache & outbox** | Zone B isolated WebView partition + `instance_id`-namespaced IndexedDB via existing `StoreTransport` (`ui/core/transports/store.ts`) & `ui/core/idb.ts` | Bounded cached replica (`boot_snapshot` `<= 512 KiB`, `pages`, `blobs`), SSE cursor vector, idempotent `client_op_id` offline `outbox` & `drafts` inside `imp-ui-v2` ([`offline.md`](./offline.md) §3, §4.2), per-instance Workbench layout prefs, HTTP/SW asset cache (incl. iOS warmed `/shell.html?v=<ver>`, `/assets/*`, `/plugin-assets/*`, and active `[[stack]]` overlays), and 15m `HttpOnly` `imp_ui_session` cookie | **Untrusted, disposable cache** of one server's authoritative `store.db`. Reconciled via SSE cursors, `resync`, and `GET /api/ops/{client_op_id}` (§5.4); never shared across instances and wiped atomically on disconnect/revoke. |
+| **Tier 3 — Per-instance `Store` cache & outbox** | Zone B isolated WebView partition + `instance_id`-namespaced IndexedDB via existing `StoreTransport` (`ui/core/host/store.ts`) & `ui/core/idb.ts` | Bounded cached replica (`boot_snapshot` `<= 512 KiB`, `pages`, `blobs`), SSE cursor vector, idempotent `client_op_id` offline `outbox` & `drafts` inside `imp-ui-v2` ([`offline.md`](./offline.md) §3, §4.2), per-instance Workbench layout prefs, HTTP/SW asset cache (incl. iOS warmed `/shell.html?v=<ver>`, `/assets/*`, `/plugin-assets/*`, and active `[[stack]]` overlays), and 15m `HttpOnly` `imp_ui_session` cookie | **Untrusted, disposable cache** of one server's authoritative `store.db`. Reconciled via SSE cursors, `resync`, and `GET /api/ops/{client_op_id}` (§5.4); never shared across instances and wiped atomically on disconnect/revoke. |
 
 <!-- mdformat on -->
 
@@ -762,7 +944,9 @@ export interface OfflineShellState {
   readonly warmed_at: number; // epoch ms; re-check after 24h
   readonly asset_count: number; // <= 512
   readonly decoded_bytes: number; // <= 32 MiB
-  readonly needs_rewarm: boolean; // set on post-ready lazy/icon miss
+  readonly needs_rewarm: boolean; // lazy/icon miss or newer ui_version
+  readonly instance_id?: string; // native-stamped iOS optimistic-boot binding
+  readonly principal_hash?: string; // native-stamped 32-hex SHA-256 binding
 }
 
 export interface SavedInstance {
@@ -815,8 +999,14 @@ export interface InstanceRegistry {
     `InstanceRegistry` entry whose Tier 1 slot is absent, Zone A clears
     `offline_shell = null` and `queued_outbox_count = 0`, marks the row
     `Re-pair required`, and never opens `InstanceView` until re-paired.
--   **Demo mode stays ephemeral:** `Try Demo` runs in Zone A over in-memory
-    `createMemoryTransport`, touching zero Tier 1, Tier 2, or Tier 3 records.
+-   **Demo mode & UI hot-reload cache stay isolated from Tiers 1–3:** `Try Demo`
+    serves the writable sandbox `Application Support/demo/store.db` (copied from
+    read-only bundled `demo.sqlite`, resettable in one tap) over per-boot
+    authenticated loopback in an ephemeral `WKWebsiteDataStore.nonPersistent()`
+    view, and `UIBundleManager` stores verified content-hashed UI bundles solely
+    under `Application Support/ui-bundles/<ui_version>/` (§2.6)—touching zero
+    Tier 1 credentials, zero Tier 2 `SavedInstance` rows, and zero paired-server
+    Tier 3 partitions.
 -   **Atomic sign-out / disconnect / revoke teardown:** Triggering **Disconnect
     & Revoke** (or `PlatformAdapter.auth.signOut()` from Zone B after confirming
     unsent `outbox`/`drafts`, or confirmed remote device revocation;
@@ -1006,7 +1196,7 @@ Response (`200 OK`):
 
 ### 4.4 `PlatformAdapter` & Origin-Bound `ImpHost` Bridge
 
-`ui/core/platform.ts` exposes one feature-detected interface with browser
+`ui/core/host/platform.ts` exposes one feature-detected interface with browser
 defaults and an `ImpHost` adapter. Zero `@capacitor/*` imports exist anywhere in
 `ui/` or `plugins/*`.
 
@@ -1074,6 +1264,9 @@ export interface PlatformAdapter {
         readonly thread?: string;
       }) => void,
     ): () => void;
+    // Forwarded from native window.ImpHost.lifecycle.onMemoryWarning (no-op on
+    // web and older native hosts):
+    onMemoryWarning(fn: () => void): () => void;
   };
   readonly insets: {
     get(): SafeInsets;
@@ -1147,16 +1340,55 @@ export interface PlatformAdapter {
     plus Android system back) always returns to Zone A so an unresponsive or
     hostile server UI can never trap the user or hide disconnect/report
     controls.
-5.  **Preserved `/widget_frame` & `/api/frame/{cap}` sandboxing:** Because
-    `ImpHost` is main-frame-only and origin-bound, neither `/widget_frame` nor
-    opaque-origin `/api/frame/{cap}` (`sandbox allow-scripts`) ever receives
-    `window.ImpHost`. Add `ui/core/client.js` and `ui/core/platform.js` to
-    `OMITTED_CORE_IMPORTS` in `ui/src/frame.rs`. Both frame CSPs stay intact
-    (`default-src 'none'`, `connect-src 'none'`). Note: `mode = "module"` plugin
-    UIs execute in the instance's main frame and can therefore call that single
-    instance's `ImpHost` (still never touching tokens or other instances);
-    untrusted third-party plugins must use Tier 1/2 `ViewSpec` or Tier 3
-    `<imp-frame>`.
+5.  **Preserved `/api/frame/{cap}` sandboxing (& legacy `/widget_frame`
+    deny-list):** Because `ImpHost` is main-frame-only and origin-bound,
+    opaque-origin `/api/frame/{cap}` (`sandbox allow-scripts`) never receives
+    `window.ImpHost`, and native client deny-lists (`ServerURL.swift`,
+    `BridgeEnvelope.swift`) intentionally retain retired `/widget_frame`
+    (`/widget_frame/*`) so clients stay fail-closed when paired with older
+    servers (`specs/blocks.md` §9.1(3)). Host-only modules live under
+    `ui/core/host/` (`client.ts`, `platform.ts`, `store.ts`, `sse_worker.ts`,
+    `sw.ts`, `webmcp_server.ts`) and are excluded by path (alongside
+    `ui/core/sw.js` and `*.{host,sw,worker}.{js,mjs}`) via
+    `is_frame_excluded_core_asset` in `ui/src/frame.rs` (replacing the retired
+    `OMITTED_CORE_IMPORTS` denylist), `ui/src/surface_verify.rs`, and
+    `Cross-Origin-Resource-Policy: same-origin` (no
+    `Access-Control-Allow-Origin: *`) in `ui/src/asset_pack.rs`. The
+    `/api/frame/{cap}` CSP stays intact (`default-src 'none'`,
+    `connect-src 'none'`, `sandbox allow-scripts`). Note: first-party
+    `imp.module@1` (`mode = "module"`) plugin UIs execute in the instance's main
+    frame and can therefore call that single instance's `ImpHost` (still never
+    touching tokens or other instances); untrusted third-party plugins must use
+    Tier 1/2 `ViewSpec` or Tier 3 `<imp-frame>`.
+6.  **Path-encoded Zone A / Zone B & execution-zone boundaries:** Enforced
+    deterministically by `verifiers/doctor.sh` (via `verifiers/_path_guards.py`,
+    `[execution-zone]` and `[mobile-boundary]`, mirrored in downstream stack
+    verifiers):
+    -   **Zone A (`mobile/src/` and `mobile/zone-a/`):** Sole TypeScript zone
+        permitted to import `@capacitor/*` or reference `Capacitor` /
+        `impZoneA`. Zone A may import `@imp/theme`, frame-safe `@imp/core/*`,
+        and `@imp/components/*` (excluding `ui/components/frame.ts`), and may
+        never import `ui/core/host/*`, `ui/core/sw.ts`, `*.sw.ts`,
+        `*.worker.ts`, `ui/shell/`, `ui/gallery/`, or `plugins/*/ui/`.
+        Conversely, `core/`, `imp/`, `plugins/`, `ui/`, and downstream stacks
+        may never import from `mobile/` (`mobile/src/` or `mobile/zone-a/`).
+    -   **Zone B host (`ui/core/host/`):** Sole module zone permitted to access
+        `ImpHost` (aside from the pinned zero-import `ui/shell/shell_boot.ts`
+        failure reporter), direct `fetch`/`EventSource`/`SharedWorker`, and
+        `ui/core/sw.ts` (via `ui/core/host/sw.ts`). Frame-safe `ui/core/`,
+        `ui/theme/`, `ui/gallery/`, and sandboxed frame modules
+        (`ui/core/transports/frame.ts`, `*.frame.ts`, `*/ui/frames/**`) may
+        never import `ui/core/host/*` (only host-side `ui/components/frame.ts`
+        imports `ui/core/host/client` to mint `/api/frame` caps).
+    -   **Raw I/O & side effects:** Outside `ui/core/`, bare `fetch(`, raw
+        `localStorage`/`sessionStorage`/`indexedDB` (use
+        `getWebStorage`/`getIdbFactory` from `@imp/core/idb`), raw
+        `new EventSource`, cross-plugin `plugins/<a>/ui -> plugins/<b>/ui`
+        imports, and unguarded top-level DOM/network/timer side effects are
+        forbidden (Zone A keeps `0` bare `fetch(` while allowing injected or
+        bound `fetch` in `mobile/src/{discovery,host_bridge}.ts` for unpaired
+        server probing; see [`offline.md`](offline.md) §6.4 for the two pinned
+        zero-import pre-core bootstrap caps).
 
 --------------------------------------------------------------------------------
 
@@ -1329,6 +1561,19 @@ Exact `POST /v1/send` request (instance -> relay):
     `send_dedupe` atomically inside the same `Store` commit (and honor
     `Idempotency-Key` in `POST /api/feedback`) so retries across mid-flight
     drops never duplicate messages.
+-   **Memory pressure & mobile blob budget:** Mobile environments default
+    `createOfflineCache` to a `32 MiB` remote-blob LRU cap
+    (`MAX_MOBILE_CACHED_BLOBS_BYTES`; desktop stays `64 MiB`), keeping `outbox`,
+    `drafts`, and `staged` blobs exempt. On iOS
+    `UIApplication.didReceiveMemoryWarningNotification` (and
+    `didReceiveMemoryWarning()`), native evicts idle Zone B LRU slots, cancels
+    any in-flight HTML warm, and emits `memoryWarning` to the active Zone B via
+    `window.ImpHost.lifecycle.onMemoryWarning` ->
+    `PlatformAdapter.lifecycle.onMemoryWarning` (`ui/core/host/platform.ts`);
+    `attachNativePlatformBridge` cancels any active asset warm and revokes
+    off-screen/unpinned `blob:` URLs while preserving visible, pinned, and
+    staged blobs and re-acquiring cleanly on scroll-back
+    ([`offline.md`](./offline.md) §4.2).
 -   **Deep-link routing (`instance + channel + thread`):**
     -   *Notification taps:* Carry `{ pairing_id, view, channel, thread }` in
         native `userInfo` / `Intent` extras (never via an untrusted URL string).
@@ -1357,7 +1602,7 @@ Exact `POST /v1/send` request (instance -> relay):
 
 | Requirement | iOS (App Store) | Android (Google Play) | Design |
 |---|---|---|---|
-| **Reviewer demo mode** | Guideline 2.1 (App Completeness) | Play Console App Access | One-tap **"Try Demo"** on the Zone A pairing screen booting the bundled static Workbench over `createMemoryTransport` (`ui/core/transports/memory.ts`) seeded with sample channels, threads, tasks, and agents—100% offline, read/write, zero server flakiness, plus an optional reset button (and optional hosted sandbox URL in reviewer notes). |
+| **Reviewer demo mode** | Guideline 2.1 (App Completeness) | Play Console App Access | One-tap **"Try Demo"** on the Zone A pairing screen launching the **exact full Impromptu Web UI** (`ui/` + `plugins/*/ui/dist/`) backed by a real seeded `impromptu_store` SQLite database (`demo.sqlite` copied to writable `Application Support/demo/store.db`) and served 100% offline by the embedded in-process Rust `store` + `impromptu_ui` runtime (§2.6)—full read/write fidelity, zero separate mock UI, zero server flakiness, plus a one-tap **Reset Demo Store** action (and optional hosted sandbox URL in reviewer notes). |
 | **No-IAP positioning** | Guidelines 3.1.1 / 3.1.3 | Payments policy | Free, open-source companion app for user-operated servers and BYO model keys. Zero central account, zero paid tier, zero in-app checkout or external purchase links. |
 | **Transport security (HTTPS / LAN / Tailscale)** | ATS (`NSAppTransportSecurity`): HTTPS default; `NSAllowsLocalNetworking = true` (`.local`, unqualified names, RFC 1918/loopback) + `NSLocalNetworkUsageDescription`. Do **not** set global `NSAllowsArbitraryLoads`. | Android Network Security Config (`network_security_config.xml`): `<base-config cleartextTrafficPermitted="false">` + `<domain-config cleartextTrafficPermitted="true">` for `localhost`, `127.0.0.1`, `::1`, `10.0.2.2`, and `local` (`includeSubdomains="true"`). Note: Android NSC does **not** support CIDR ranges (see §9). | Require HTTPS for all public and Tailscale hosts (`*.ts.net` via `tailscale serve`; note `100.64.0.0/10` is CGNAT, not RFC 1918). Show an explicit warning badge when pairing over cleartext LAN HTTP. |
 | **Self-signed / private CA TLS** | Trust OS-installed user CA profiles; optional explicit per-instance SPKI pin in `URLSession` / `WKNavigationDelegate` challenge handler. | Include `<certificates src="user"/>` alongside `system` in `network_security_config.xml`. **Never** call `SslErrorHandler.proceed()` unconditionally (flagged by Play automated checks). | Recommend ACME / Caddy / `tailscale serve` or an OS-installed private CA (`mkcert`, `step-ca`). Fail closed on unexpected certificate changes. |
@@ -1482,14 +1727,18 @@ Build the static web shell and sync assets into Capacitor first (introduced in
         user-operated servers; in-app report + disconnect/revoke) and no-IAP
         companion positioning.
     -   Reviewer access instructions: *"Tap **Try Demo** on the first screen"*
-        (runs 100% offline over `createMemoryTransport`; optionally include a
-        hosted sandbox URL as backup).
+        (runs the full Impromptu Web UI 100% offline against the bundled seeded
+        `demo.sqlite` Store with one-tap **Reset Demo Store**, §2.6; optionally
+        include a hosted sandbox URL as backup).
     -   Submit after dogfooding the exact TestFlight / Internal Testing build
         (typical first review: ~24–48 hours on App Store, ~1–3 days on Play).
 3.  **Ongoing update cadence:**
-    -   *Routine UI and plugin changes:* upgrade `imp` on the server as usual —
-        **zero mobile build and zero store release**. Paired phones load the new
-        server-served TypeScript UI immediately.
+    -   *Routine UI and plugin changes:* upgrade `imp` on the server (or publish
+        a content-hashed `ui-bundle-manifest.json` bundle, §2.6) — **zero
+        TestFlight rebuild and zero store release**. Paired phones load the new
+        server-served TypeScript UI immediately, and `UIBundleManager`
+        atomically verifies and hot-reloads the local UI bundle with instant
+        fallback to the app-bundled UI.
     -   *Native shell, Zone A, plugin, permission, icon, `ImpHost`, or OS SDK
         changes:* landing on `main` automatically bumps the patch version and
         kicks off the matching iOS TestFlight and/or Android build workflow (or
@@ -1566,8 +1815,8 @@ follow in parallel.
 | **M1.5** | `ui/core/{idb,sw}.ts`, `plugins/workbench/ui/{omnibox,shell}.ts`, `plugins/workbench/ui/layouts/default.layout.json`, `ui/src/{api,api_presence,api_feedback}.rs` | `instance_id`-scoped IDB/outbox/`BroadcastChannel`/`localStorage`/`sessionStorage`/SW cache/`SharedWorker` name + `purgeInstance`; atomic `send_dedupe` in `POST /api/reply`; honor `Idempotency-Key` in `POST /api/feedback`; add `channel` to `default.layout.json` `params`. *Oracle:* two-instance same-origin isolation + `purgeInstance` test; duplicate reply/feedback crash-retry test. | M1.6, M2.2 |
 | **M1.6** | `ui/scripts/build_frontend.sh`, `ui/src/{asset_pack,server,hot_reload,frame}.rs`, `ui/core/{platform,sw}.ts`, `plugins/workbench/ui/shell.ts` | Aligned with [`offline.md`](./offline.md) `M1.1`–`M1.2`: emit static `ui/dist/shell.html` (hashed CSP, relative importmap), serve `GET /shell.html` (`public, max-age=0, must-revalidate`, `ETag` + `304`, `Vary: Accept-Encoding` only, zero `Set-Cookie`, optional `?v=<ui_version>`), immutable matching `?v=<logo_v>` icons, `no-cache` `/manifest.webmanifest`, shared `GET /api/mvp/plugins` precache manifest, version-coherent `boot.js` (`snap:mvp_plugins:<uiVersion>` + `ImpClient` fallback), auth-purged `/plugin-assets/` SW caching + guarded `registerServiceWorker`, `PlatformAdapter` (web default incl. `offline` no-op), and `client.js` & `platform.js` in `OMITTED_CORE_IMPORTS`. *Oracle:* `build_frontend.sh --check`, `/shell.html` header/`ETag`/`304`/`Vary`/`?v=` tests, static-shell boot + version-mismatch refusal test, `PURGE_AUTH` wipes plugin assets, frame importmap excludes `client.js`/`platform.js`. | M2.1 |
 | **M2.1** | `mobile/`, `verifiers/doctor.sh` | Capacitor iOS 17.5+ / Android API 29+ scaffold (`allowNavigation: []`, Android `appassets.androidplatform.net`), script syncing `ui/dist/shell.html` + assets to `mobile/www/`, ATS + `network_security_config.xml`, `PrivacyInfo.xcprivacy`, `doctor.sh` guard forbidding `core`/`imp`/`plugins`/`ui` -> `mobile/`. *Oracle:* clean iOS simulator + Android debug builds; `doctor.sh --strict`. | M2.2, M2.3 |
-| **M2.2** | `mobile/src/` | Zone A bundled TS shell (`@imp/{theme,core,components}`, §2.4): first-launch onboarding & multi-server switcher (URL probe, QR, 8-char code, origin confirmation, health/version & push/unread badges, rename alias, disconnect/revoke, report), Tier 2 `InstanceRegistry` in native Preferences (incl. `offline_shell` + `queued_outbox_count`, §3.5), Tier 1 Keychain/Keystore keyed by `pairing_id`, `instance_id` mismatch fail-closed guard, §3.4 version-skew & offline fallback card (status, queued count, retry, switcher), and one-tap `MemoryTransport` Demo Mode. *Oracle:* unit + simulator tests covering `InstanceRegistry` persistence + missing-Tier-1 restore (clearing `offline_shell`), spoofed `instance_id`, skew matrix, atomic 3-tier disconnect wipe, and offline demo CRUD. | M2.3 |
-| **M2.3** | `mobile/ios/`, `mobile/android/`, `ui/src/auth.rs` (OIDC, optional) | Native `InstanceView` plugin: `WKWebsiteDataStore(forIdentifier:)` / AndroidX `Profile` (`MULTI_PROFILE` gate), `POST /api/auth/session` cookie injection + silent refresh, origin/main-frame/subpath-bound `ImpHost` (`imp-host-v1`, incl. `offline.shell_warm_v1` handlers), iOS `NWPathMonitor` + `3 s` probe routing and `.returnCacheDataDontLoad` `/shell.html?v=<warmed_ui_version>` cold offline boot, `.atDocumentStart` subresource-error `WKUserScript`, `5 s`/`8 s` watchdog, single-attempt loop-free Zone A fallback, `WKWebsiteDataStore.remove(forIdentifier:)` atomic wipe (after `WKWebView` teardown), navigation guard, bridge-less SSO proxy auth sheet + per-instance proxy headers + OIDC PKCE, native escape hatch. *Oracle:* adversarial two-instance test (A cannot read B's cookie/IDB/token/HTTP cache; `/widget_frame` & `/api/frame/{cap}` see `window.ImpHost === undefined`; `window.Capacitor === undefined`; off-origin redirect blocked); iOS 17.5+ WebKit test confirming `.returnCacheDataDontLoad` hits a warmed `/shell.html?v=<ver>` + `private, immutable` `/plugin-assets/*` after force-quit offline (or hidden JS-disabled `WKWebView` warm fallback), single-attempt Zone A fallback on un-warmed/evicted cache (0 loops), and disconnect wipe removing both HTTP cache and IDB. | M2.4 |
+| **M2.2** | `mobile/src/`, `mobile/rust/`, `mobile/scripts/sync_bundle.sh` | Zone A bundled TS shell (`@imp/{theme,core,components}`, §2.4): first-launch onboarding & multi-server switcher (URL probe, QR, 8-char code, origin confirmation, health/version & push/unread badges, rename alias, disconnect/revoke, report), Tier 2 `InstanceRegistry` in native Preferences (incl. `offline_shell` + `queued_outbox_count`, §3.5), Tier 1 Keychain/Keystore keyed by `pairing_id`, `instance_id` mismatch fail-closed guard, §3.4 version-skew & offline fallback card, unified Real-UI + seeded `demo.sqlite` Demo Mode over embedded Rust `store` + `impromptu_ui` (retiring bespoke mock demo views completely, §2.6), and fail-closed content-hashed `ui-bundle-manifest.json` hot-reload loader (`UIBundleManager`, `5 s` boot-handshake auto-rollback, pin/reset to bundled UI). *Oracle:* Rust + Swift + TS unit tests and mobile viewport CDP tests covering `InstanceRegistry` persistence + missing-Tier-1 restore (clearing `offline_shell`), spoofed `instance_id`, skew matrix, atomic 3-tier disconnect wipe, real-UI demo CRUD + reset against `demo.sqlite`, and atomic UI bundle hot-reload + corrupt/timeout rollback. | M2.3 |
+| **M2.3** | `mobile/ios/`, `mobile/android/`, `ui/src/auth.rs` (OIDC, optional) | Native `InstanceView` plugin: `WKWebsiteDataStore(forIdentifier:)` / AndroidX `Profile` (`MULTI_PROFILE` gate), `POST /api/auth/session` cookie injection + silent refresh, origin/main-frame/subpath-bound `ImpHost` (`imp-host-v1`, incl. `offline.shell_warm_v1` handlers), iOS `NWPathMonitor` + `3 s` probe routing and `.returnCacheDataDontLoad` `/shell.html?v=<warmed_ui_version>` cold offline boot, `.atDocumentStart` subresource-error `WKUserScript`, `5 s`/`8 s` watchdog, single-attempt loop-free Zone A fallback, `WKWebsiteDataStore.remove(forIdentifier:)` atomic wipe (after `WKWebView` teardown), navigation guard, bridge-less SSO proxy auth sheet + per-instance proxy headers + OIDC PKCE, native escape hatch. *Oracle:* adversarial two-instance test (A cannot read B's cookie/IDB/token/HTTP cache; `/api/frame/{cap}` & deny-listed legacy `/widget_frame` see `window.ImpHost === undefined`; `window.Capacitor === undefined`; off-origin redirect blocked); iOS 17.5+ WebKit test confirming `.returnCacheDataDontLoad` hits a warmed `/shell.html?v=<ver>` + `private, immutable` `/plugin-assets/*` after force-quit offline (or hidden JS-disabled `WKWebView` warm fallback), single-attempt Zone A fallback on un-warmed/evicted cache (0 loops), and disconnect wipe removing both HTTP cache and IDB. | M2.4 |
 | **M2.4** | `mobile/`, `ui/core/platform.ts`, `plugins/workbench/ui/` | `ImpHost` `PlatformAdapter` backend: haptics, gesture-gated `openExternal`, share-out, iOS Share Extension + Android `ACTION_SEND` (native upload to `/api/blobs` for chosen instance), keyboard/safe-area insets -> `--imp-inset-*`, iOS in-`WKWebView` atomic `ui_version` warmer (incl. active `[[stack]]` overlays, `<= 512` URLs / `32 MiB` decoded / `16 MiB` transfer caps, `10 s` debounce, `isExpensive`/`isConstrained`/`lowStorage` gating, `reportQueuedCount`, online `clearShellCache`), offline 15m session-expiry preservation, pause/resume/network-change handshake + SSE catch-up + outbox drain + background `ui_version` revalidation, optional biometric lock. *Oracle:* force-quit airplane-mode cold-launch full-UI test (incl. expired `imp_ui_session`, queued write, buffered deep link, and `[[stack]]` overlay), partial `v2` warm retaining `v1` (0 mixed-version imports), `schema_changed` invalidation, Wi-Fi-to-cellular/reconnect drain + `v2` staging (0 lost/dup ops); TestFlight + Play Internal Testing upload. | M3.3 |
 | **M3.1** | `push-relay/` (standalone Rust crate) | Stateless relay (`POST /v1/{register,send,revoke}`, `GET /healthz`), AEAD-sealed `relay_token` with `kid` rotation, APNs HTTP/2 + FCM HTTP v1 clients, in-memory rate limits, bounded TTL revocation tombstone cache, optional App Attest / Play Integrity check, zero-PII metrics. *Oracle:* unit/integration tests against mock APNs/FCM (`202`, `401`, `410`, `413`, `429`, revoke, key rotation, zero payload in logs). | M3.2, M3.3 |
 | **M3.2** | `ui/src/push.rs` (or `plugins/services/`), `ui/core/sw.ts` | `PUT\|GET\|DELETE /api/push/subscriptions/{id}` in `devices.db`, `[ui.push].{enabled,allowed_relays}`, RFC 9180 HPKE `e2ee` + `wake` + VAPID `webpush` senders, `PresenceRegistry` active-SSE suppression, async bounded queue with backoff/circuit breaker/`410` prune, SW `push` listener. *Oracle:* cross-language HPKE test vector, `<= 3,584`-byte envelope cap, relay-down non-blocking commit test, `410` auto-delete, VAPID test. | M3.3 |
@@ -1580,14 +1829,20 @@ follow in parallel.
 
 ### Non-Goals (M1–M3)
 
--   Running the Rust `imp` server or local LLM inference on-device.
--   Custom OTA JS bundle updaters for Zone A (revisit only if a unified
-    cross-instance offline inbox is later needed).
+-   Running local LLM inference or subprocess-spawning agent runtimes on-device
+    (only the self-contained, offline-only Rust `store` + `impromptu_ui` Demo
+    sandbox runs in-process, §2.6).
+-   Self-updating Zone A's privileged pairing/credential shell via remote code
+    (content-hashed `ui-bundle-manifest.json` hot-reloads strictly update the
+    isolated Workbench + plugin UI asset bundle with fail-closed rollback and a
+    bundled-UI pin, §2.6).
 -   Home-screen widgets, Siri/App Intents, Live Activities, or watchOS/Wear OS
     (additive post-M3 using the same `devices.db` + `ImpClient` seam).
--   A client-side SQLite `store.db` or parallel cross-instance `Store` sync
-    protocol (each server's `store.db` remains authoritative; see §3.5).
--   Any modification to `core/` or adding a central Impromptu user account.
+-   A replicated client-side SQLite `store.db` for paired servers or a parallel
+    cross-instance `Store` sync protocol (each paired server's `store.db`
+    remains authoritative; see §3.5).
+-   Any modification to `core/`, a separate hand-maintained mock demo UI, or a
+    central Impromptu user account.
 
 --------------------------------------------------------------------------------
 

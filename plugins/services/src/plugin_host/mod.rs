@@ -67,6 +67,61 @@ struct HostState {
 }
 
 #[derive(Clone)]
+pub struct PluginHostSetup {
+    pub secret_store: Arc<crate::secrets::SecretStore>,
+    pub probe: Arc<dyn crate::plugin_setup::SetupProbe>,
+    pub executor: Arc<dyn crate::plugin_setup::RecipeExecutor>,
+    pub inbox_store: Option<Arc<impromptu_store::Store>>,
+}
+
+impl PluginHostSetup {
+    pub fn system(
+        secret_store: Arc<crate::secrets::SecretStore>,
+        inbox_store: Option<Arc<impromptu_store::Store>>,
+    ) -> Self {
+        Self {
+            secret_store,
+            probe: Arc::new(crate::plugin_setup::HostSetupProbe::default()),
+            executor: Arc::new(crate::plugin_setup::HostRecipeExecutor),
+            inbox_store,
+        }
+    }
+
+    pub(super) fn caller(&self) -> impromptu_store::Caller {
+        impromptu_store::Caller::new("plugin-host")
+    }
+
+    /// Computes a non-secret fingerprint digest over the plugin's declared `[setup.secrets]`
+    /// availability, backend (keychain/vault/env), and `fingerprint_sha256_8` so rotating,
+    /// overriding, revoking, or deleting a secret restarts its live runtime cleanly.
+    pub(super) fn secret_metadata_hash(&self, spec: &PluginSpec) -> u64 {
+        let Some(ref setup) = spec.setup else {
+            return 0;
+        };
+        if setup.secrets.is_empty() {
+            return 0;
+        }
+        self.secret_store.plugin_secret_digest(&spec.name, setup)
+    }
+}
+
+pub type PluginNotifyHandler = Arc<
+    dyn Fn(String, serde_json::Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub type PluginHostRpcHandler = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
 pub struct PluginHost(Arc<PluginHostInner>);
 
 struct PluginHostInner {
@@ -74,6 +129,9 @@ struct PluginHostInner {
     desired: Arc<dyn DesiredPluginSource>,
     emit_sink: Arc<dyn EmitSink>,
     store_bridge: Option<Arc<dyn PluginStoreBridge>>,
+    setup: std::sync::OnceLock<PluginHostSetup>,
+    notify_handlers: Mutex<BTreeMap<String, PluginNotifyHandler>>,
+    host_rpc_handlers: Mutex<BTreeMap<String, PluginHostRpcHandler>>,
     reconcile_gate: AsyncMutex<()>,
     state: Mutex<HostState>,
     wake: Arc<Notify>,
@@ -122,11 +180,86 @@ impl PluginHost {
             desired,
             emit_sink,
             store_bridge,
+            setup: std::sync::OnceLock::new(),
+            notify_handlers: Mutex::new(BTreeMap::new()),
+            host_rpc_handlers: Mutex::new(BTreeMap::new()),
             reconcile_gate: AsyncMutex::new(()),
             state: Mutex::new(HostState::default()),
             wake: Arc::new(Notify::new()),
             status_tx,
         }))
+    }
+
+    /// Attaches platform-wide `[setup]` readiness evaluation, `SecretStore` scoped per-child
+    /// env injection, and 1:1 auto-clearing Store `Inbox` sync to this host.
+    pub fn attach_setup(&self, setup: PluginHostSetup) {
+        let _ = setup.secret_store.warm_redaction_registry();
+        let _ = self.0.setup.set(setup);
+    }
+
+    /// Returns the attached [`PluginHostSetup`] runtime, if configured.
+    pub fn setup_runtime(&self) -> Option<&PluginHostSetup> {
+        self.0.setup.get()
+    }
+
+    /// Registers a reverse JSON-RPC notification handler invoked when a hosted plugin sends
+    /// `method` (without an `id`) to the host.
+    pub fn register_notify_handler(
+        &self,
+        method: impl Into<String>,
+        handler: PluginNotifyHandler,
+    ) {
+        lock_or_recover(&self.0.notify_handlers).insert(method.into(), handler);
+    }
+
+    pub fn register_host_rpc_handler(
+        &self,
+        method: impl Into<String>,
+        handler: PluginHostRpcHandler,
+    ) {
+        lock_or_recover(&self.0.host_rpc_handlers).insert(method.into(), handler);
+    }
+
+    /// Returns all non-removed `(PluginSpec, enabled)` pairs with overlaid host config applied,
+    /// suitable for `GET /api/plugins/setup` and `imp plugin setup` / `imp doctor`.
+    pub fn setup_entries(&self) -> Vec<(PluginSpec, bool)> {
+        let Ok(entries) = self.0.desired.list_desired() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.into_iter().filter(|e| !e.removed) {
+            if let Ok(mut spec) = load_spec_from_path_with_overlay(
+                &entry.path,
+                self.0.config.cfg_path.as_deref(),
+                self.0.config.user_cfg_path.as_deref(),
+                entry.source == "builtin",
+            ) {
+                let manifest_default_enabled = spec.default_enabled;
+                if entry.enabled && spec.groups.is_empty() && spec.default_enabled == Some(false) {
+                    spec.default_enabled = Some(true);
+                }
+                let host_ctx = HostContext {
+                    config_path: self.0.config.cfg_path.clone(),
+                    principal: spec
+                        .host
+                        .principal
+                        .clone()
+                        .or_else(|| self.0.config.principal.clone()),
+                    ..spec.host.clone()
+                };
+                apply_host_config_and_groups_with_overlay(
+                    std::slice::from_mut(&mut spec),
+                    &host_ctx,
+                    self.0.config.user_cfg_path.as_deref(),
+                    &self.0.config.plugin_configs,
+                    &self.0.config.group_configs,
+                );
+                let enabled = entry.enabled && spec.has_any_enabled_group();
+                spec.default_enabled = manifest_default_enabled;
+                out.push((spec, enabled));
+            }
+        }
+        out
     }
 
     pub fn notify_reconcile(&self) {
@@ -487,7 +620,10 @@ impl PluginHost {
                         disabled_names.push(entry.name.clone());
                         continue;
                     }
-                    let hash = compute_spec_hash(&spec, &self.0.config.extra_env);
+                    let mut hash = compute_spec_hash(&spec, &self.0.config.extra_env);
+                    if let Some(setup_rt) = self.0.setup.get() {
+                        hash ^= setup_rt.secret_metadata_hash(&spec);
+                    }
                     desired_enabled.insert(entry.name.clone(), (spec, hash));
                 }
                 Err(err) => {
@@ -519,6 +655,18 @@ impl PluginHost {
             .await;
         self.clear_removed_statuses(&live_names);
         self.publish_disabled_and_errors(&disabled_names, &live_names, &load_errors, false);
+        if let Some(setup_rt) = self.0.setup.get() {
+            if let Some(ref st) = setup_rt.inbox_store {
+                let caller = setup_rt.caller();
+                for name in &disabled_names {
+                    let _ = crate::plugin_setup::resolve_plugin_setup_inbox(
+                        st.as_ref(),
+                        name,
+                        &caller,
+                    );
+                }
+            }
+        }
 
         for (name, (spec, spec_hash)) in desired_enabled {
             if !lock_or_recover(&self.0.state).active.contains_key(&name) {
@@ -820,6 +968,9 @@ impl PluginHost {
                 if let Some(ref u) = user_cfg_p {
                     paths.push(u.clone());
                 }
+                if let Some(setup_rt) = host_stat.0.setup.get() {
+                    paths.push(setup_rt.secret_store.meta_path());
+                }
                 if let Ok(entries) = host_stat.0.desired.list_desired() {
                     for e in entries {
                         let manifest = if e.path.is_dir() {
@@ -836,10 +987,12 @@ impl PluginHost {
         )
         .with_debounce(Duration::from_millis(25))
         .with_on_event(move |ev| {
-            if matches!(ev, WatchEvent::Reloaded(_)) {
+            if matches!(ev, WatchEvent::Reloaded(_) | WatchEvent::Missing) {
                 host_ev.notify_reconcile();
             }
         });
+        // Prime initial baseline synchronously so changes before the first poll tick still fire.
+        let _ = cw.refresh_now();
         let step = poll_interval.max(Duration::from_millis(25));
         tokio::spawn(async move {
             let _keep_host = host;

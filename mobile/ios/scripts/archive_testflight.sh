@@ -10,6 +10,8 @@
 #   ASC_API_KEY_P8            Raw PEM contents of the .p8 key (written to 0600 temp file), OR
 #   ASC_API_KEY_P8_BASE64     Base64-encoded .p8 key (decoded to 0600 temp file)
 #   IMP_BUNDLE_IDENTIFIER     Optional bundle ID override (default: is.suo.impromptu)
+#   IMP_UI_BUNDLE_MANIFEST_URL    Optional single-origin https:// OTA ui-bundle-manifest.json URL
+#   IMP_UI_BUNDLE_PUBLIC_KEY_HEX  Optional 64-hex Ed25519 verifying key pinned in Info.plist
 #   MARKETING_VERSION         Optional CFBundleShortVersionString override (e.g. 0.1.0)
 #   CURRENT_PROJECT_VERSION   Optional CFBundleVersion override (e.g. 42)
 #   OUTPUT_DIR                Optional output directory (default: mobile/ios/build)
@@ -45,7 +47,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       echo
       echo "Usage: mobile/ios/scripts/archive_testflight.sh [--export-only] [--skip-web-sync] [--output-dir <DIR>] [--dry-run]"
       exit 0
@@ -167,6 +169,49 @@ if [[ -n "${CURRENT_PROJECT_VERSION:-}" ]]; then
   BUILD_SETTINGS+=("CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}")
 fi
 
+OTA_MANIFEST_URL=""
+if [[ -n "${IMP_UI_BUNDLE_MANIFEST_URL+x}" && -n "${IMP_UI_BUNDLE_MANIFEST_URL}" ]]; then
+  OTA_MANIFEST_URL="$(python3 - "${IMP_UI_BUNDLE_MANIFEST_URL}" <<'PY'
+import sys, urllib.parse
+raw = sys.argv[1].strip()
+if not raw or any(ch.isspace() for ch in raw):
+    raise SystemExit("error: IMP_UI_BUNDLE_MANIFEST_URL must not be empty or contain whitespace.")
+parsed = urllib.parse.urlsplit(raw)
+if (
+    parsed.scheme != "https"
+    or not parsed.hostname
+    or parsed.username is not None
+    or parsed.password is not None
+    or parsed.fragment
+    or not parsed.path.endswith(".json")
+):
+    raise SystemExit(
+        "error: IMP_UI_BUNDLE_MANIFEST_URL must be an https:// URL ending in .json without credentials or fragment."
+    )
+print(raw)
+PY
+)"
+  OTA_MANIFEST_URL_XCCONFIG="${OTA_MANIFEST_URL/https:\/\//https\$(IMP_URL_SCHEME_SEP)\/}"
+  BUILD_SETTINGS+=("IMP_UI_BUNDLE_MANIFEST_URL=${OTA_MANIFEST_URL_XCCONFIG}")
+fi
+
+OTA_PUBLIC_KEY_HEX=""
+if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX+x}" && -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+  OTA_PUBLIC_KEY_HEX="${IMP_UI_BUNDLE_PUBLIC_KEY_HEX#"${IMP_UI_BUNDLE_PUBLIC_KEY_HEX%%[![:space:]]*}"}"
+  OTA_PUBLIC_KEY_HEX="${OTA_PUBLIC_KEY_HEX%"${OTA_PUBLIC_KEY_HEX##*[![:space:]]}"}"
+  OTA_PUBLIC_KEY_HEX="$(printf '%s' "${OTA_PUBLIC_KEY_HEX}" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "${OTA_PUBLIC_KEY_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX must be exactly 64 hex characters (32-byte Ed25519 public key)." >&2
+    exit 1
+  fi
+  BUILD_SETTINGS+=("IMP_UI_BUNDLE_PUBLIC_KEY_HEX=${OTA_PUBLIC_KEY_HEX}")
+fi
+
+if [[ -n "${OTA_MANIFEST_URL}" && -z "${OTA_PUBLIC_KEY_HEX}" ]]; then
+  echo "error: IMP_UI_BUNDLE_MANIFEST_URL requires IMP_UI_BUNDLE_PUBLIC_KEY_HEX so release-feed OTA verification is Ed25519-pinned." >&2
+  exit 1
+fi
+
 ARCHIVE_PATH="${OUTPUT_DIR}/Impromptu.xcarchive"
 EXPORT_PATH="${OUTPUT_DIR}/export"
 
@@ -178,7 +223,15 @@ fi
 bash "${SCRIPT_DIR}/select_xcode.sh" --check-only
 
 if [[ "${SKIP_WEB_SYNC}" != "1" ]]; then
-  bash "${SCRIPT_DIR}/sync_web_phase.sh" --sync-only
+  IMP_SYNC_DEMO_STORE=1 bash "${SCRIPT_DIR}/sync_web_phase.sh" --sync-only
+fi
+
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+if [[ -s "${REPO_ROOT}/mobile/bundle/demo.sqlite" && -s "${REPO_ROOT}/mobile/bundle/ui-bundle/ui-bundle-manifest.json" ]]; then
+  export IMP_SKIP_BUNDLE_SYNC=1
+  # Pass as a build setting too: Xcode's build service does not forward
+  # arbitrary caller env vars into PhaseScriptExecution run scripts.
+  BUILD_SETTINGS+=("IMP_SKIP_BUNDLE_SYNC=1")
 fi
 
 mkdir -p "${OUTPUT_DIR}"
@@ -197,6 +250,36 @@ xcodebuild archive \
   -authenticationKeyIssuerID "${ISSUER_ID}" \
   IMP_SKIP_WEB_SYNC=1 \
   "${BUILD_SETTINGS[@]}"
+
+ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/Impromptu.app"
+for required_rel in \
+  "www/index.html" \
+  "ui-bundle/ui-bundle-manifest.json" \
+  "ui-bundle/ui/dist/asset_manifest.json" \
+  "demo.sqlite"; do
+  if [[ ! -s "${ARCHIVED_APP}/${required_rel}" || -L "${ARCHIVED_APP}/${required_rel}" ]]; then
+    echo "error: archived app missing required bundled resource '${required_rel}'." >&2
+    exit 1
+  fi
+done
+python3 - "${ARCHIVED_APP}/Info.plist" "${OTA_MANIFEST_URL}" "${OTA_PUBLIC_KEY_HEX}" <<'PY'
+import pathlib, plistlib, sys, urllib.parse
+plist_path, expected_url, expected_pub = sys.argv[1:4]
+info = plistlib.loads(pathlib.Path(plist_path).read_bytes())
+actual_url = str(info.get("IMPUIBundleManifestURL", "")).strip()
+parsed = urllib.parse.urlsplit(actual_url)
+if parsed.scheme != "https" or not parsed.hostname or "$(" in actual_url:
+    raise SystemExit(f"error: archived Info.plist has invalid IMPUIBundleManifestURL: {actual_url!r}")
+if expected_url and actual_url != expected_url:
+    raise SystemExit(
+        f"error: archived Info.plist IMPUIBundleManifestURL mismatch: expected {expected_url!r}, got {actual_url!r}"
+    )
+actual_pub = str(info.get("IMPUIBundlePublicKeyHex", "")).strip()
+if "$(" in actual_pub:
+    raise SystemExit(f"error: archived Info.plist has unexpanded IMPUIBundlePublicKeyHex: {actual_pub!r}")
+if expected_pub and actual_pub != expected_pub:
+    raise SystemExit("error: archived Info.plist IMPUIBundlePublicKeyHex does not match pinned key.")
+PY
 
 echo "[testflight] Exporting archive (destination=${DESTINATION})..."
 xcodebuild -exportArchive \

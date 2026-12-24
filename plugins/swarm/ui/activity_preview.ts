@@ -3,7 +3,6 @@
 
 import type { ImpMarkdown } from '@imp/components/markdown.js';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers.js';
-import { LOADING_DELAY_MS, MOTION_EASING, tierDurationMs } from '@imp/core/motion.js';
 import { type ReadonlySignal, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { GraphMessage } from './graph.js';
@@ -54,7 +53,7 @@ export type TraceProgressKind =
   | 'turn.done'
   | 'turn.preempted';
 
-/** Normalized, allowlisted trace event forwarded from `ui/core/transports/sse_worker.ts`. */
+/** Normalized, allowlisted trace event forwarded from `ui/core/host/sse_worker.ts`. */
 export interface TraceProgressEvent {
   readonly seq: number;
   readonly agentId: string;
@@ -1231,42 +1230,4 @@ export function syncMountedFeedActivity(
   for (const [id, act] of next) syncId(id, act);
   for (const id of prev.keys()) if (!next.has(id)) syncId(id, null);
   return changed;
-}
-
-export interface LoadingPane {
-  readonly el: HTMLDivElement;
-  sync(loading: boolean, target: HTMLElement): void;
-}
-
-export function createLoadingPane(doc: Document, rows = 4, bottom = false): LoadingPane {
-  if (typeof customElements !== 'undefined' && !customElements.get('imp-skeleton')) {
-    void import('@imp/components/skeleton.js').catch(() => undefined);
-  }
-  const el = doc.createElement('div');
-  el.className = 'swarm-loading';
-  el.dataset['part'] = 'loading';
-  if (bottom) el.dataset['align'] = 'end';
-  el.setAttribute('aria-hidden', 'true');
-  el.hidden = true;
-  for (let i = 0; i < rows; i++) {
-    const sk = doc.createElement('imp-skeleton');
-    sk.setAttribute('variant', 'rect');
-    el.appendChild(sk);
-  }
-  let since: number | null = null;
-  return {
-    el,
-    sync(loading, target) {
-      el.hidden = !loading;
-      if (loading) { since ??= performance.now(); return; }
-      const start = since;
-      since = null;
-      if (start !== null && !target.hidden && performance.now() - start >= LOADING_DELAY_MS) {
-        const dur = tierDurationMs('normal', target);
-        if (dur > 0 && typeof target.animate === 'function') {
-          target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: dur, easing: MOTION_EASING.standard });
-        }
-      }
-    },
-  };
 }

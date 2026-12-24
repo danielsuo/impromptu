@@ -1,7 +1,7 @@
 // swarm reactions — Tap-and-hold quick-reaction pill, categorized searchable emoji picker
 // (popover / mobile bottom-sheet), and inline timestamp-adjacent reaction chips (100% OSS-pure).
 
-import type { ImpClient } from '@imp/core/client.js';
+import type { ImpClient } from '@imp/core/host/client.js';
 import { attachFloating } from '@imp/core/floating.js';
 import { formatDate } from '@imp/core/format.js';
 import { type ReadonlySignal, computed, effect, reconcileKeyed } from '@imp/core/reactive.js';

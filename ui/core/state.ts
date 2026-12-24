@@ -90,6 +90,7 @@ export interface SyncTransport {
 export interface PersistedMeta {
   readonly storeId: string; readonly storeUid?: string | null; readonly schemaVersion: number;
   readonly lastSeq: number; readonly lastTxSeq: number; readonly updatedAt: number; readonly lastSyncedAt?: number | null;
+  readonly truncated?: boolean; readonly completeScopes?: readonly string[];
 }
 export interface PersistedCacheDump {
   readonly meta: PersistedMeta | null; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[];
@@ -97,11 +98,11 @@ export interface PersistedCacheDump {
   readonly fromBootSnapshot?: boolean;
 }
 export interface StateStorage {
-  readonly degraded?: boolean;
+  readonly degraded?: boolean; readonly inc?: boolean; readonly dirty?: boolean;
   load(viewId?: string): Promise<PersistedCacheDump>;
   loadOutbox?(): Promise<readonly OutboxEntry[]>;
   getBlob?(id: string): Promise<CachedBlobRecord | null>;
-  saveCheckpoint(cp: { readonly meta: PersistedMeta; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[] }): Promise<void>;
+  saveCheckpoint(cp: { readonly meta: PersistedMeta; readonly nodes: readonly NodeRecord[]; readonly rows: readonly TableRowRecord[]; readonly edges: readonly EdgeRecord[]; readonly incremental?: boolean; readonly deletedKeys?: Iterable<string> }): Promise<void>;
   saveOutbox(entries: readonly OutboxEntry[], opts?: SaveOutboxOptions): Promise<void>;
   saveLocal(key: string, value: JsonValue | undefined): Promise<void>;
   clearRemoteCache(includeBlobs?: boolean): Promise<void>;
@@ -182,7 +183,7 @@ export interface StateOptions {
 export type StateErrorCode = 'E_OFFLINE_ONE_WAY' | 'E_INVALID_OP' | 'E_CYCLE_DEP' | 'E_OUTBOX_FULL' | 'E_AUTH_REQUIRED' | 'E_DISPOSED';
 export class StateError extends Error {
   readonly code!: StateErrorCode;
-  constructor(code: StateErrorCode) { super(code); this.code = code; }
+  constructor(e: StateErrorCode) { super(e); this.code = e; }
 }
 
 type Entity = NodeRecord | TableRowRecord;
@@ -195,704 +196,699 @@ type TabMsg = {
   to?: string | undefined; key?: string; val?: JsonValue | undefined; purge?: true;
 };
 type LiveQuery = {
-  sc: string; sp: QuerySpec; wt?: Set<string> | undefined; it: Entity[];
+  sc: string; qk: string; sp: QuerySpec; wt?: Set<string> | undefined; it: Entity[];
   ld?: boolean; hm?: boolean; cur: string | null; tot: number | null;
-  pb(): void; load(cursor?: string): Promise<void>;
+  ok(v: Entity): boolean; pb(): void; load(cursor?: string): Promise<void>;
 };
 type DeltaEv = Extract<InboundSyncEvent, { kind: 'delta' }>;
 type Timer = ReturnType<typeof setTimeout>;
 
-const { RK, BU, isO, isS, eq, fOf, kOf, sOf, oOf, mkPut, mp, step, stepAt, tOk, badB, buB, mintUuidV7, normalizeTags, sqlLike } = SO,
-  U = undefined, N = null, G = globalThis, O = Object, K = O.keys, H = O.hasOwn, SC = structuredClone, Pr = Promise, mx = Math.max, mn = Math.min,
-  OW = 'one-way' as const, AR = 'auth_required' as const, GE = 'gap_exceeded' as const, SH = 'schema_changed' as const, TC = 'store_changed' as const,
-  PC = 'precondition' as const, RC = 'reconnecting' as const, UK = 'unknown' as const, OF = 'offline' as const, IF = 'inflight' as const, QD = 'queued' as const, LV = 'live' as const,
-  AS = { ok: !1 as false, reason: 'already_sending' as const },
-  safe = <T>(p?: Promise<T> | void) => Pr.resolve(p).catch(() => U),
-  clr = (t?: Timer) => (clearTimeout(t), U),
-  die = (c: StateErrorCode): never => { throw new StateError(c); },
+const { RK, isO, isS, eq, fOf, kOf, sOf, oOf, mkPut, mp, step, stepAt, tOk, badB, buB, mintUuidV7, normalizeTags, sqlLike } = SO,
+  U = undefined, N = null, O = Object, K = O.keys, H = O.hasOwn, SC = structuredClone, mx = Math.max,
+  safe = <T>(e?: Promise<T> | void) => Promise.resolve(e).catch(() => U),
+  clr = (e?: Timer) => (clearTimeout(e), U),
+  die = (e: StateErrorCode): never => { throw new StateError(e); },
   isP = (e: OutboxEntry) => RK[e.status] === 1 || RK[e.status] === 2,
   mkS = (e: OutboxEntry, own?: boolean): Slot => ({ e, rb: 0, na: 0, pa: 0, pw: 0, own, ws: [] });
 export { mintUuidV7, normalizeTags, sqlLike };
 export const applyMergePatch = (t: JsonValue, p: JsonValue): JsonValue => mp(t, p)!;
 
 export function createState(cfg: StateOptions): StateController {
-  let { transport: tr, storeId = 'default', storage: stg, now = Date.now, random: rnd = Math.random } = cfg,
-    url: UrlAdapter | null = cfg.url !== U ? cfg.url : SO.mkUrl(),
-    qu = cfg.queue ?? createQueue(), tab = mintUuidV7(now()), life = new AbortController(), lSig = life.signal,
-    sl: Slot[] = [], qs = new Set<LiveQuery>(),
-    en = new Map<EntityKey, Entity>(), sn = new Map<EntityKey, Entity>(), ed = new Map<string, EdgeRecord>(), dSq = new Map<EntityKey, number>(),
-    al = new Map<string, string>(), lc = new Map<string, [Signal<JsonValue>, JsonValue]>(),
-    cs = new Map<string, { g: string; s: Signal<unknown>; r(): unknown }>(),
-    rBuf: DeltaEv[] = [], hyd = new Map<string, number>(),
-    outbox = signal<readonly OutboxEntry[]>([]), sync = signal<SyncStatus>(N!, { equals: eq }),
-    sc = [cfg.instanceId?.trim() || 'default', cfg.principalHash?.trim() || 'anon', storeId].map(encodeURIComponent).join(':'),
-    cn = 'imp-state-v2:' + sc, lkN = `imp-ui-v2:lock:${sc}:ob`, lk: LockProvider = cfg.locks ?? createLeaderLock({ tabId: tab }),
-    ch = cfg.channelFactory === U ? (G.BroadcastChannel ? new BroadcastChannel(cn) : N) : cfg.channelFactory?.(cn) ?? N,
-    execs = new Map<string, OutboxActionExecutor>(O.entries(cfg.actionExecutors ?? {})), actDone = !!cfg.actionsSettled,
-    ldb: Record<string, JsonValue> = O.create(N), storeUid: string | null = N, uiUp: string | null = N, lastSyncedAt: number | null = N,
-    schemaVersion = cfg.schemaVersion ?? 1, gen = 0, seq = 0, cl = 0, obV = 0,
-    cpD = !1, hy = !1, p2 = !1, drn = !1, drn2 = !1, rem = !1, rFail = !1, sDeg = !1,
-    raw: SyncPhase | 'auth_required' = 'hydrating', phase: SyncPhase = raw,
-    mT: Timer | undefined, rT: Timer | undefined, cT: Timer | undefined, rsy: Promise<void> | undefined, obW: Promise<void> | undefined,
-    cAc: AbortController | undefined, inf: Slot | undefined, dt: Set<string | LiveQuery> | undefined,
+  let { transport: f, storeId: s = 'default', storage: o, now: d = Date.now } = cfg,
+    ec: UrlAdapter | null = cfg.url !== U ? cfg.url : SO.mkUrl(),
+    ep = cfg.queue ?? createQueue(), y = mintUuidV7(d()), ts = new AbortController(), c = ts.signal,
+    e: Slot[] = [], a = new Set<LiveQuery>(),
+    en = SO.mkIdx(), u = en.map, em = new Map<EntityKey, Entity>(), x = new Map<string, EdgeRecord>(), er = new Map<EntityKey, number>(),
+    h = new Map<string, string>(), eb = new Map<string, [Signal<JsonValue>, JsonValue]>(),
+    m = new Map<string, { g: string; s: Signal<unknown>; r(): unknown }>(),
+    ef: DeltaEv[] = [], el = new Map<string, number>(), l = new Set<string>(),
+    ta = signal<readonly OutboxEntry[]>([]), to = signal<SyncStatus>(N!, { equals: eq }),
+    ew = [cfg.instanceId?.trim() || 'default', cfg.principalHash?.trim() || 'anon', s].map(encodeURIComponent).join(':'),
+    ej: LockProvider = cfg.locks ?? createLeaderLock({ tabId: y }),
+    es = cfg.channelFactory === U ? (globalThis.BroadcastChannel ? new BroadcastChannel('imp-state-v2:' + ew) : N) : cfg.channelFactory?.('imp-state-v2:' + ew) ?? N,
+    eg = new Map<string, OutboxActionExecutor>(O.entries(cfg.actionExecutors ?? {})), te = !!cfg.actionsSettled,
+    k: Record<string, JsonValue> = O.create(N), p: string | null = N, ti: string | null = N, ea: number | null = N,
+    z = cfg.schemaVersion ?? 1, n = 0, r = 0, w = -1, t = 0, ev = 0,
+    ed = !1, b = !1, q = !1, tt = !1, eh = 0, tn = !1, ey = !1, ek = !1,
+    i: SyncPhase | 'auth_required' = 'hydrating', tr: SyncPhase = i,
+    g: Timer | undefined, j: Timer | undefined, eu: Timer | undefined, v: Promise<void> | undefined, eo: Promise<void> | undefined,
+    ex: AbortController | undefined, ee: Slot | undefined, et: Set<string | LiveQuery> | undefined,
 
-    on = (t: EventTarget | undefined, ev: string, fn: () => void, once = !1) => t?.addEventListener?.(ev, fn, { once, signal: lSig }),
-    post = (m: TabMsg) => { try { ch?.postMessage(m); } catch {} },
-    okG = (g: number) => !cl && g === gen,
-    rd = (q: TransportReadQuery, s = lSig) => tr.read(storeId, q, s),
-    live = () => !cl && hy && !rsy && raw === LV,
-    can = (id = ''): string => { for (let n = 0; n <= al.size && al.has(id); n++) id = al.get(id)!; return id; },
-    fSl = (id?: string) => id ? sl.find((s) => s.e.clientOpId === can(id)) : U,
-    eSl = (id?: string) => cl ? die('E_DISPOSED') : fSl(id),
-    atSl = (g: number, s: Slot, id: string, r = 2) => okG(g) && s.e.clientOpId === id && RK[s.e.status] === r && sl.includes(s),
-    wSl = (s: Slot, run?: boolean) => new Pr<OutboxEntry>((res, rej) => { s.ws.push([res, rej]); if (run) kick(); }),
-    uns = (s: Slot) => s !== inf && s.e.status === QD && !s.e.attempts && !s.e.needsProbe,
-    fresh = (e: OutboxEntry) => now() - (e.lastAttemptAt ?? e.createdAt) < 5184e5,
-    hasQ = () => sl.some((s) => isP(s.e)),
-    rstNa = () => { for (let s of sl) s.na = s.pa = 0; },
-    resW = (s: Slot, v: OutboxEntry) => { for (let [r] of s.ws.splice(0)) r(v); },
-    mDep = () => { for (let o of sl) if (o.e.dependsOn.length) mOps(o.e.ops); },
-    fL = (fn: (e: OutboxEntry) => boolean) => { for (let i = sl.length - 1; i >= 0; i--) if (fn(sl[i]!.e)) return i; return -1; },
-    bk = (n: number, ra?: number) => now() + (ra != N ? mn(3e5, mx(0, ra)) : Math.trunc(rnd() * mn(3e4, (cfg.retryBaseMs ?? 250) * 2 ** mn(10, n)))),
-    rUrl = (k: string, fb: JsonValue): JsonValue => {
-      let v = url?.read(k);
-      try { return v == N || isS(fb) ? (v ?? fb) : (JSON.parse(v) as JsonValue); } catch { return fb ?? v!; }
+    post = (e: TabMsg) => { try { es?.postMessage(e); } catch {} },
+    live = () => !t && b && !v && i === 'live',
+    can = (e = ''): string => { for (let t = 0; t <= h.size && h.has(e); t++) e = h.get(e)!; return e; },
+    fSl = (t?: string) => t ? e.find((e) => e.e.clientOpId === can(t)) : U,
+    eSl = (e?: string) => t ? die('E_DISPOSED') : fSl(e),
+    atSl = (s: number, r: Slot, a: string, o = 2) => (!t && s === n) && r.e.clientOpId === a && RK[r.e.status] === o && e.includes(r),
+    wSl = (n: Slot, r?: boolean) => new Promise<OutboxEntry>((e, t) => { n.ws.push([e, t]); if (r) kick(); }),
+    uns = (e: Slot) => e !== ee && e.e.status === 'queued' && !e.e.attempts && !e.e.needsProbe,
+    fresh = (e: OutboxEntry) => d() - (e.lastAttemptAt ?? e.createdAt) < 5184e5,
+    fL = (n: (e: OutboxEntry) => boolean) => { for (let t = e.length - 1; t >= 0; t--) if (n(e[t]!.e)) return t; return -1; },
+    bk = (t: number, e?: number) => d() + (e != N ? Math.min(3e5, mx(0, e)) : Math.trunc((cfg.random ?? Math.random)() * Math.min(3e4, (cfg.retryBaseMs ?? 250) * 2 ** Math.min(10, t)))),
+    rUrl = (n: string, t: JsonValue): JsonValue => {
+      let e = ec?.read(n);
+      try { return e == N || isS(t) ? (e ?? t) : (JSON.parse(e) as JsonValue); } catch { return t ?? e!; }
     },
-    pub = (ob?: boolean) => {
-      if (ob) outbox.value = sl.map((s) => s.e);
-      sync.value = { storeId, phase, lastSeq: seq, ...SO.counts(sl), uiUpdateAvailable: uiUp, authRequired: raw === AR, lastSyncedAt, storageDegraded: sDeg || !!stg?.degraded };
+    pub = (t?: boolean) => {
+      if (t) ta.value = e.map((e) => e.e);
+      to.value = { storeId: s, phase: tr, lastSeq: r, ...SO.counts(e), uiUpdateAvailable: ti, authRequired: i === 'auth_required', lastSyncedAt: ea, storageDegraded: ek || !!o?.degraded };
     },
-    flV = (f?: Set<string | LiveQuery> | null) => {
-      if (f !== N) for (let c of cs.values()) if (!f || f.has(c.g)) c.s.value = c.r();
-      for (let q of qs) if (!f || f.has(q)) q.pb();
+    flV = (e?: Set<string | LiveQuery> | null) => {
+      if (e !== N) for (let t of m.values()) if (!e || e.has(t.g)) t.s.value = t.r();
+      for (let t of a) if (!e || e.has(t)) t.pb();
     },
-    setP = (nx: SyncPhase | 'auth_required', sil?: boolean) => {
-      let mk = nx === RC && sil, dl = mk && raw === LV ? (cfg.reconnectMaskMs ?? 2e3) : 0;
-      raw = nx;
-      if (dl > 0) mT = setTimeout(() => { mT = U; if (raw === nx && !cl) setP(nx); }, dl);
-      else if (!mk || !mT) { mT = clr(mT); phase = nx === AR ? OF : nx; }
+    setP = (e: SyncPhase | 'auth_required', s?: boolean) => {
+      let n = e === 'reconnecting' && s, r = n && i === 'live' ? (cfg.reconnectMaskMs ?? 2e3) : 0;
+      i = e; if (e !== 'live') w = -1;
+      if (r > 0) g = setTimeout(() => { g = U; if (i === e && !t) setP(e); }, r);
+      else if (!n || !g) { g = clr(g); tr = e === 'auth_required' ? 'offline' : e; }
       pub(); flV(N);
     },
-    dRk = (ids: readonly string[], self: string, seen = new Set([self])): number => {
-      let hi = 0;
-      for (let id of ids) {
-        if (seen.has(id = can(id))) return 9;
-        let p = fSl(id);
-        if (p) { seen.add(id); hi = mx(hi, RK[p.e.status], dRk(p.e.dependsOn, self, seen)); seen.delete(id); }
+    dRk = (t: readonly string[], a: string, n = new Map([[a, 9]])): number => {
+      let s = 0;
+      for (let e of t) {
+        let t = n.get(e = can(e)), r = t === U && fSl(e);
+        if (r) { n.set(e, 9); n.set(e, t = mx(RK[r.e.status], dRk(r.e.dependsOn, a, n))); }
+        if (t) s = mx(s, t);
       }
-      return hi;
+      return s;
     },
-    ovl = (fn: (at: number, tg: string, p: OpBag, k?: EntityKey) => void, stop?: Slot) => {
-      for (let s of sl) {
-        if (s === stop) break;
-        let e = s.e;
-        if (e.door !== OW && RK[e.status] < 3 && (RK[e.status] > 0 || seq < e.ackSeq!) && dRk(e.dependsOn, e.clientOpId) < 3) {
-          for (let op of e.ops) { let [tg, p, k] = oOf(op); fn(e.createdAt, tg, p, k); }
+    ovl = (a: (at: number, tg: string, p: OpBag, k?: EntityKey) => void, n?: Slot) => {
+      for (let t of e) {
+        if (t === n) break;
+        let e = t.e;
+        if (e.door !== 'one-way' && RK[e.status] < 3 && (RK[e.status] > 0 || r < e.ackSeq!) && dRk(e.dependsOn, e.clientOpId) < 3) {
+          for (let s of e.ops) { let [t, n, r] = oOf(s); a(e.createdAt, t, n, r); }
         }
       }
     },
-    eAt = (key: EntityKey, stop?: Slot): Entity | undefined => {
-      let c = en.get(key);
-      ovl((at, tg, p, k) => { if (k === key) c = stepAt(c, tg, p, at); }, stop);
-      return c;
+    eAt = (t: EntityKey, n?: Slot): Entity | undefined => {
+      let e = u.get(t);
+      ovl((n, r, s, a) => { if (a === t) e = stepAt(e, r, s, n); }, n);
+      return e;
     },
-    mE = (s: string, d: Handle) => { dt?.add('e:' + s).add('e:' + d).add('e:' + d.replace(/^node:/, '')); },
-    pE = (m: Map<string, EdgeRecord>, e: EdgeRecord) => { m.set(SO.ek(e), e); mE(e.src, e.dst); },
-    rmE = (m: Map<string, EdgeRecord>, s: string, d?: Handle, kd?: string) => SO.rmE(m, s, d, kd, mE),
-    mK = (k: string, fs?: string[], sel?: boolean) => {
-      if (!dt) return;
-      dt.add(k);
-      for (let q of qs) if (q.sc === sOf(k)) {
-        if (!fs && rem) q.tot = N;
-        if (!fs || (sel && q.wt ? fs.some((f) => q.wt!.has(f)) : fs.length)) dt.add(q);
+    wHit = (t: LiveQuery) => !t.sp.cursor && l.has(t.qk) && (t.sp.limit == N || (!e.length && t.it.length < t.sp.limit)) && (!q && (t.ld = !0, t.hm = !1, t.cur = t.tot = N), t.pb(), !0),
+    mE = (t: string, e: Handle) => { et?.add('e:' + t).add('e:' + e).add('e:' + e.replace(/^node:/, '')); },
+    pE = (e: EdgeRecord) => { x.set(SO.ek(e), e); mE(e.src, e.dst); },
+    rmE = (e: string, t?: Handle, n?: string) => SO.rmE(x, e, t, n, mE),
+    mK = (t: string, n?: string[], i?: boolean, r?: Entity, s?: Entity) => {
+      if (!et) return;
+      if (m.size) et.add(t);
+      let o = sOf(t);
+      for (let t of a) if (t.sc === o && (e.length || !(r || s) || (r && t.ok(r)) || (s && t.ok(s)))) {
+        if (!n && tn) t.tot = N;
+        if (!n || (i && t.wt ? n.some((e) => t.wt!.has(e)) : n.length)) et.add(t);
       }
     },
-    dE = (k: EntityKey) => { let pv = en.get(k); if (pv) { sn.set(k, pv); en.delete(k); mK(k); } },
-    mOps = (ops: readonly CommitOp[]) => {
-      for (let op of ops) {
-        let [tg, p, k, pt] = oOf(op);
-        if (pt) mK(k!, K(pt), tg === 'TablePatch');
-        else if (p.src != N) mE(p.src, p.dst!);
-        else if (k) {
-          mK(k);
-          if (tg === 'DeleteNode' && p.id) {
-            dt?.add('e:' + p.id);
-            let chk = (e: OpBag) => { if (e.src === p.id || e.dst === 'node:' + p.id) mE(e.src!, e.dst!); };
-            ed.forEach(chk); for (let o of sl) for (let x of o.e.ops) chk(oOf(x)[1]);
+    dE = (e: EntityKey) => { let t = u.get(e); if (t) { em.set(e, t); en.put(e); mK(e, U, U, t); } },
+    mOps = (t: readonly CommitOp[]) => {
+      for (let a of t) {
+        let [r, t, n, s] = oOf(a);
+        if (s) mK(n!, K(s), r === 'TablePatch');
+        else if (t.src != N) mE(t.src, t.dst!);
+        else if (n) {
+          mK(n);
+          if (r === 'DeleteNode' && t.id) {
+            et?.add('e:' + t.id);
+            let n = (e: OpBag) => { if (e.src === t.id || e.dst === 'node:' + t.id) mE(e.src!, e.dst!); };
+            x.forEach(n); for (let t of e) for (let e of t.e.ops) n(oOf(e)[1]);
           }
         }
       }
     },
-    wD = (fn: () => void, r = !1) => {
-      if (dt) return fn();
-      let set = dt = new Set(); rem = r;
-      try { batch(() => { fn(); flV(set); }); } finally { dt = U; rem = !1; }
+    wD = (e: () => void, n = !1) => {
+      if (et) return e();
+      let t = et = new Set(); tn = n;
+      try { batch(() => { e(); flV(t); }); } finally { et = U; tn = !1; }
     },
-    ret = (e?: OutboxEntry | null) => e && !RK[e.status] && (e.door === OW || seq >= e.ackSeq!) ? N : (e ?? N),
-    sOb = (pr?: readonly string[]): Promise<void> => {
-      if (!hy || cl || !stg) return Pr.resolve();
-      let es = sl.map((s) => s.e);
-      return obW = Pr.resolve(pr?.length ? stg.saveOutbox(es, { promoteBlobs: pr }) : stg.saveOutbox(es))
-        .catch((e) => { if (!cl) { sDeg = !0; pub(); } throw e; });
-    },
-    wOb = () => hy ? sOb() : ready.then(() => obW),
-    apSl = (s: Slot, nx: OutboxEntry | null, final = s.e, to?: string, done?: boolean) => {
-      let { ops, clientOpId: id } = s.e; obV++;
+    ret = (e?: OutboxEntry | null) => e && !RK[e.status] && (e.door === 'one-way' || r >= e.ackSeq!) ? N : (e ?? N),
+    lOb = () => !!o?.loadOutbox && !o.degraded,
+    sOb = (touch: readonly string[], n?: readonly string[], r?: readonly [string, string]): Promise<void> =>
+      !b || t || !o ? Promise.resolve() : (eo = Promise.resolve(o.saveOutbox(e.map((e) => e.e), { touch, ...(n?.length && { promoteBlobs: n }), ...(r && { rename: r }) }))
+        .catch((e) => { if (!t) { ek = !0; pub(); } throw e; })),
+    apSl = (t: Slot, r: OutboxEntry | null, a = t.e, s?: string, o?: boolean) => {
+      let { ops, clientOpId: n } = t.e; ev++;
       wD(() => {
-        if (nx) s.e = nx; else { let i = sl.indexOf(s); if (i >= 0) sl.splice(i, 1); s.e = final; }
-        if (to && to !== id) al.set(id, to);
-        pub(!0); mOps(ops); if (nx) mOps(nx.ops); mDep();
+        if (r) t.e = r; else { let n = e.indexOf(t); if (n >= 0) e.splice(n, 1); t.e = a; }
+        if (s && s !== n) {
+          h.set(n, s);
+          for (let t of e) if (t.e.dependsOn.includes(n)) t.e = { ...t.e, dependsOn: t.e.dependsOn.map((e) => e === n ? s : e) };
+        }
+        pub(!0); mOps(ops); if (r) mOps(r.ops); for (let t of e) if (t.e.dependsOn.length) mOps(t.e.ops);
       });
-      if (done) resW(s, nx ?? final);
-      return id;
+      if (o) for (let [e] of t.ws.splice(0)) e(r ?? a);
+      return n;
     },
-    pSl = async (s: Slot, nx: OutboxEntry | null, done?: boolean, final = s.e, to?: string, bc = !0, pr?: readonly string[]) => {
-      let id = apSl(s, nx, final, to, done), p = bc || !stg?.loadOutbox || stg.degraded ? safe(sOb(pr)) : U;
-      await p;
-      if (bc && !cl) post({ tab, id, entry: nx, final, to, ...(nx && s.na > now() && { na: s.na }) });
+    pSl = async (r: Slot, i: OutboxEntry | null, p?: boolean, l = r.e, s?: string, c = !0, m?: readonly string[]) => {
+      let u = n, a = apSl(r, i, l, s, p), o = s && s !== a ? [a, s] as const : U;
+      await (c || !lOb() ? safe(sOb(o ?? [a], m, o)) : U);
+      if (c && o) await recOb(u);
+      if (c && !t && (!o || (e.includes(r) && r.e.clientOpId === s))) post({ tab: y, id: a, entry: i, final: l, to: s, ...(i && r.na > d() && { na: r.na }) });
     },
-    uSl = (s: Slot, pt: Partial<OutboxEntry>, done?: boolean, pr?: readonly string[]) => { let f: OutboxEntry = { ...s.e, ...pt }; return pSl(s, done ? ret(f) : f, done, f, U, !0, pr); },
-    aSl = (s: Slot, ackSeq = s.e.ackSeq ?? seq) => uSl(s, { status: 'acked', ackSeq }, !0, buB(s.e)),
-    xSl = (s: Slot, kind: CommitErrorKind, message: string = kind, conflict?: OutboxEntry['conflict']) =>
-      uSl(s, { status: conflict ? 'conflict' : 'failed', ...(conflict && { conflict }), error: { kind, message } }, !0),
-    qSl = async (s: Slot, pt: Partial<OutboxEntry>, wait?: boolean) => {
-      let { ackSeq: _a, conflict: _c, error: _e, needsProbe: _p, lastAttemptAt: _l, ...rest } = s.e, id = mintUuidV7(now());
-      s.na = s.pa = 0;
-      await pSl(s, { ...rest, status: QD, attempts: 0, ...pt, clientOpId: id }, !1, s.e, id);
-      return wait && isP(s.e) && live() && !dRk(s.e.dependsOn, s.e.clientOpId) ? wSl(s, !0) : s.e;
+    uSl = (t: Slot, r: Partial<OutboxEntry>, n?: boolean, s?: readonly string[]) => { let e: OutboxEntry = { ...t.e, ...r }; return pSl(t, n ? ret(e) : e, n, e, U, !0, s); },
+    aSl = (e: Slot, ackSeq = e.e.ackSeq ?? r) => uSl(e, { status: 'acked', ackSeq }, !0, buB(e.e)),
+    xSl = (n: Slot, t: CommitErrorKind, message: string = t, e?: OutboxEntry['conflict']) =>
+      uSl(n, { status: e ? 'conflict' : 'failed', ...(e && { conflict: e }), error: { kind: t, message } }, !0),
+    qSl = async (t: Slot, r: Partial<OutboxEntry>, s?: boolean) => {
+      let { ackSeq: _a, conflict: _c, error: _e, needsProbe: _p, lastAttemptAt: _l, ...rest } = t.e, n = mintUuidV7(d());
+      t.na = t.pa = 0;
+      await pSl(t, { ...rest, status: 'queued', attempts: 0, ...r, clientOpId: n }, !1, t.e, n);
+      return s && e.includes(t) && isP(t.e) && live() && !dRk(t.e.dependsOn, t.e.clientOpId) ? wSl(t, !0) : t.e;
     },
-    pEnt = (rec: Entity, sel?: boolean, asOf?: number) => {
-      let k = kOf(rec as OpBag)!, pv = en.get(k);
-      if ((asOf && asOf < dSq.get(k)!) || pv?.version! > rec.version!) return;
-      if ((rec as NodeRecord).deleted) return dE(k);
-      let isN = 'body' in rec, val = SC(rec), a = fOf(pv), b = fOf(val)!;
-      if (isN) (val as unknown as { tags: string[] }).tags = normalizeTags((rec as NodeRecord).tags);
-      en.delete(k); en.set(k, val);
-      mK(k, a && (!isN || ((pv as NodeRecord).owner === (val as NodeRecord).owner && eq((pv as NodeRecord).tags, (val as NodeRecord).tags)))
-        ? (sel ? K(b).filter((f) => !eq(a[f], b[f])) : eq(pv, val) ? [] : ['']) : U, sel);
+    pEnt = (r: Entity, o?: boolean, i?: number) => {
+      let n = kOf(r as OpBag)!, e = u.get(n);
+      if ((i && i < er.get(n)!) || e?.version! > r.version!) return;
+      if ((r as NodeRecord).deleted) return dE(n);
+      let c = 'body' in r, t = SO.clE(r), s = fOf(e), a = fOf(t)!;
+      en.put(n, t);
+      mK(n, s && (!c || ((e as NodeRecord).owner === (t as NodeRecord).owner && eq((e as NodeRecord).tags, (t as NodeRecord).tags)))
+        ? (o ? K(a).filter((e) => !eq(s[e], a[e])) : eq(e, t) ? [] : ['']) : U, o, e, t);
     },
-    evict = () => SO.evict(cfg.maxRecords ?? 1e4, sl, en, sn, dSq, cs.values(), qs),
+    evict = () => { if (SO.evict(cfg.maxRecords ?? 1e4, e, en, em, er, m.values(), a)) { w = -1; l.clear(); } },
     flushCheckpoint = async () => {
-      cT = clr(cT);
-      if (!cpD || !stg || !hy || p2 || cl) return;
-      cpD = !1;
-      let nodes: NodeRecord[] = [], rows: TableRowRecord[] = [];
-      for (let v of en.values()) (('body' in v ? nodes : rows) as Entity[]).push(v);
-      await safe(stg.saveCheckpoint({ meta: { storeId, storeUid, schemaVersion, lastSeq: seq, lastTxSeq: ing.lastTxSeq, updatedAt: now(), lastSyncedAt }, nodes, rows, edges: [...ed.values()] }));
-      if (!cl && stg.degraded) pub();
+      eu = clr(eu);
+      if ((!ed && !o?.dirty) || !o || !b || q || t) return;
+      ed = !1;
+      let c = n, e = !1, a: NodeRecord[] = [], i: TableRowRecord[] = [];
+      for (let e of u.values()) (('body' in e ? a : i) as Entity[]).push(e);
+      await safe(Promise.resolve(o.saveCheckpoint({ meta: { storeId: s, storeUid: p, schemaVersion: z, lastSeq: r, lastTxSeq: ei.lastTxSeq, updatedAt: d(), lastSyncedAt: ea, ...(!el.size && l.size && { completeScopes: [...l] }) }, nodes: a, rows: i, edges: [...x.values()] })).then(() => { e = !0; }));
+      if (!t && c === n) { if (!e || o.dirty) ed = !0; pub(); }
     },
     armCp = () => {
-      if (stg && hy && !cl) { cpD = !0; cT ??= setTimeout(() => { cT = U; qu.schedule('P2', flushCheckpoint, { key: 'cp:' + storeId }); }, cfg.checkpointDebounceMs ?? 1e3); }
+      if (o && b && !t) { ed = !0; eu ??= setTimeout(() => { eu = U; ep.schedule('P2', flushCheckpoint, { key: 'cp:' + s }); }, cfg.checkpointDebounceMs ?? 1e3); }
     },
-    retire = (echo?: readonly string[]) => {
-      let any = !1;
-      for (let s of [...sl]) {
-        let r = RK[s.e.status];
-        if ((!r && seq >= s.e.ackSeq!) || (echo?.includes(s.e.clientOpId) && (!r || r === 4 || (r === 2 && s !== inf) || (r === 1 && s.e.needsProbe)))) { any = !0; aSl(s); }
+    retire = (s?: readonly string[]) => {
+      let n = !1;
+      for (let t of [...e]) {
+        let e = RK[t.e.status];
+        if ((!e && r >= t.e.ackSeq!) || (s?.includes(t.e.clientOpId) && (!e || e === 4 || (e === 2 && t !== ee) || (e === 1 && t.e.needsProbe)))) { n = !0; aSl(t); }
       }
-      return any;
+      return n;
     },
-    aRd = (r: TransportReadResult, q?: LiveQuery, pg?: boolean) => {
-      lastSyncedAt = now(); armCp();
-      if ('items' in r) {
-        for (let i of r.items) pEnt(i, !1, r.asOfSeq);
-        if (q) { q.ld = !0; q.hm = r.hasMore; q.cur = r.nextCursor; if (!pg || r.totalExact != N) q.tot = r.totalExact; }
-      } else if ('node' in r) { if (r.node) pEnt(r.node, !1, r.asOfSeq); }
-      else if ('edges' in r) for (let e of r.edges) pE(ed, e);
+    aRd = (e: TransportReadResult, t?: LiveQuery, n?: boolean) => {
+      ea = d(); armCp();
+      if ('items' in e) {
+        for (let t of e.items) pEnt(t, !1, e.asOfSeq);
+        if (t) { t.ld = !0; t.hm = e.hasMore; t.cur = e.nextCursor; if (!n || e.totalExact != N) t.tot = e.totalExact; if (!n && !t.sp.cursor) e.hasMore ? l.delete(t.qk) : l.add(t.qk); }
+      } else if ('node' in e) { if (e.node) pEnt(e.node, !1, e.asOfSeq); }
+      else if ('edges' in e) for (let t of e.edges) pE(t);
     },
-    runH = (hk: string, g: number, fn: () => Promise<unknown>) => {
-      let n = hyd.get(hk); hyd.set(hk, n ? 2 : 1);
-      if (!n) fn().finally(() => { let m = hyd.get(hk)! > 1; hyd.delete(hk); if (m && okG(g)) runH(hk, g, fn); });
+    runH = (e: string, s: number, a: () => Promise<unknown>) => {
+      let r = el.get(e); el.set(e, r ? 2 : 1);
+      if (!r) a().finally(() => { let r = el.get(e)! > 1; el.delete(e); if (r && (!t && s === n)) runH(e, s, a); });
     },
-    fill = (q: TransportReadQuery, g: number) => safe(rd(q)).then((r) => { if (r && okG(g)) wD(() => aRd(r), !0); }),
-    pushD = (d: DeltaEv) => ing.push({ txSeq: d.txSeq, lastSeq: d.lastSeq, payload: d }),
-    ldAll = () => { for (let q of qs) if (!q.ld) q.load(); },
-    ing = qu.createIngestor<DeltaEv>({
+    pushD = (e: DeltaEv) => ei.push({ txSeq: e.txSeq, lastSeq: e.lastSeq, payload: e }),
+    ei = ep.createIngestor<DeltaEv>({
       maxHoldMs: cfg.gapHoldMs ?? 500,
-      onGap: () => { void resync(GE); },
-      onApply: ({ payload: ev }) => !cl && wD(() => {
-        for (let op of ev.ops) {
-          let b = op as OpBag & { node?: NodeRecord; row?: TableRowRecord; edge?: EdgeRecord; updated_at?: number; version?: number },
-            t = b.table, rk = kOf(b), np = +b.pk!,
-            ak = t != N && !en.has(rk!) && '' + np === b.pk && Number.isSafeInteger(np) ? `row:${t}:${np}` as EntityKey : U,
-            k = ak && en.has(ak) ? ak : rk,
-            nx = b.node ?? b.row ?? (k && step(en.get(k), op.kind, k === ak ? { ...b, pk: np } : b, b.updated_at ?? 0, b.version));
-          if (nx) pEnt(nx, op.kind === 'table_patch');
-          else if (b.edge) pE(ed, b.edge);
-          else if (op.kind === 'delete_edge') rmE(ed, b.src!, b.dst, b.edgeKind);
-          else if (k && op.kind.includes('delete')) {
-            for (let x of [k, ak]) if (x) dSq.set(x, mx(dSq.get(x) ?? 0, ev.lastSeq));
-            dE(k); if (b.id) rmE(ed, b.id);
-          } else if (k) {
-            let g = gen, hc = [...cs.values()].some((c) => c.g === k || c.g === ak);
-            if (b.id && (hc || [...qs].some((q) => q.sc === '*' && (!b.tags || tOk(q.sp as NodeQuerySpec, normalizeTags(b.tags)))))) runH(k, g, () => fill({ kind: 'node', id: b.id! }, g));
-            else if (t != N) {
-              let fs = K(b.fields ?? {}), mq = [...qs].filter((q) => q.sc === t && (!q.wt || fs.some((f) => q.wt!.has(f))));
-              if (hc || mq.length) runH('r:' + t, g, () => hc ? fill({ kind: 'table', table: t }, g) : Promise.all(mq.map((q) => q.load())));
+      onGap: () => { void resync('gap_exceeded'); },
+      onApply: ({ payload: b }) => !t && wD(() => {
+        for (let d of b.ops) {
+          let e = d as OpBag & { node?: NodeRecord; row?: TableRowRecord; edge?: EdgeRecord; updated_at?: number; version?: number },
+            o = e.table, g = kOf(e), p = +e.pk!,
+            i = o != N && !u.has(g!) && '' + p === e.pk && Number.isSafeInteger(p) ? `row:${o}:${p}` as EntityKey : U,
+            r = i && u.has(i) ? i : g,
+            v = e.node ?? e.row ?? (r && step(u.get(r), d.kind, r === i ? { ...e, pk: p } : e, e.updated_at ?? 0, e.version));
+          if (v) pEnt(v, d.kind === 'table_patch');
+          else if (e.edge) pE(e.edge);
+          else if (d.kind === 'delete_edge') rmE(e.src!, e.dst, e.edgeKind);
+          else if (r && d.kind.includes('delete')) {
+            for (let e of [r, i]) if (e) er.set(e, mx(er.get(e) ?? 0, b.lastSeq));
+            dE(r); if (e.id) rmE(e.id);
+          } else if (r) {
+            let d = n, u = [...m.values()].some((e) => e.g === r || e.g === i);
+            if (e.id) u || [...a].some((t) => t.sc === '*' && (!e.tags || tOk(t.sp as NodeQuerySpec, normalizeTags(e.tags)))) ? runH(r, d, () => safe(f.read(s, { kind: 'node', id: e.id! }, c)).then((e) => { if (!t && d === n) e ? wD(() => aRd(e), !0) : l.clear(); })) : l.clear();
+            else if (o != N) {
+              let i = K(e.fields ?? {}), r = [...a].filter((e) => e.sc === o && (!e.wt || i.some((t) => e.wt!.has(t))));
+              if (!u) l.clear();
+              if (u || r.length) runH('r:' + o, d, () => u ? safe(f.read(s, { kind: 'table', table: o }, c)).then((e) => { if (!t && d === n) e ? wD(() => aRd(e), !0) : l.clear(); }) : Promise.all(r.map((e) => e.load())));
             }
           }
         }
-        seq = mx(seq, ev.lastSeq); lastSyncedAt = now();
-        retire(ev.echoedOpIds) ? kick() : pub();
-        qu.schedule('P2', evict, { key: 'ev:' + storeId }); armCp();
+        r = mx(r, b.lastSeq); ea = d();
+        retire(b.echoedOpIds) ? kick() : pub();
+        ep.schedule('P2', evict, { key: 'ev:' + s }); armCp();
       }, !0),
     }),
-    rejP = (s: Slot, r: OpProbeResult) => { let [m, cf] = SO.rej(r); return xSl(s, cf ? PC : 'backend', m, cf); },
-    apP = (s: Slot, r: OpProbeResult) => r.committed || r.status === 'committed' ? aSl(s, r.seq ?? r.headSeq) : r.status === 'rejected' ? rejP(s, r) : U,
-    probe = async (s?: Slot, g = gen) => {
-      if (!s) return;
-      let id = s.e.clientOpId, r = atSl(g, s, id, 4) && await safe(tr.probeOp?.(storeId, id, lSig));
-      if (!r || !atSl(g, s, id, 4)) return;
-      let p = apP(s, r);
-      if (p) await p;
-      else if (r.status === 'not_found' && s.e.door !== OW && fresh(s.e)) { s.na = s.pa = 0; await uSl(s, { status: QD, needsProbe: !1 }); kick(); }
+    apP = (n: Slot, e: OpProbeResult) => { if (e.committed || e.status === 'committed') return aSl(n, e.seq ?? e.headSeq); if (e.status !== 'rejected') return; let [r, t] = SO.rej(e); return xSl(n, t ? 'precondition' : 'backend', r, t); },
+    probe = async (e?: Slot, a = n) => {
+      if (!e) return;
+      let t = e.e.clientOpId, n = atSl(a, e, t, 4) && await safe(f.probeOp?.(s, t, c));
+      if (!n || !atSl(a, e, t, 4)) return;
+      let r = apP(e, n);
+      if (r) await r;
+      else if (n.status === 'not_found' && e.e.door !== 'one-way' && fresh(e.e)) { e.na = e.pa = 0; await uSl(e, { status: 'queued', needsProbe: !1 }); kick(); }
     },
-    resume = (g = gen, rst?: boolean) => { if (rst) rstNa(); for (let s of sl) probe(s, g); kick(!!stg?.loadOutbox); },
-    resync = (reason: ResyncReason, nUid?: string, head = 0, tx?: number, fH?: boolean, nSc?: number | null) => {
-      let g = gen;
-      if (reason !== GE) rBuf.length = 0;
-      let run: Promise<void> = (rsy ?? safe()).then(async () => {
-        if (!okG(g)) return;
-        let chg = reason === TC, qL = [...qs], sAdv = nSc != N && nSc !== schemaVersion;
-        if (chg) for (let s of [...sl]) if (RK[s.e.status] < 3) await xSl(s, PC, reason, { serverVersion: 0, serverFields: {}, reason });
-        if (!okG(g)) return;
-        let got = await safe(Pr.all(SO.rsyReqs<TransportReadQuery>(qL, cs.values()).map((r) => rd(r))));
-        if ((chg || reason === SH) && (got || chg) && okG(g)) await safe(stg?.clearRemoteCache(chg));
-        if (!okG(g)) return;
-        if (rFail = !got) { for (let q of qs) { q.ld = !1; q.tot = N; } if (!chg) return flV(N); }
-        let pSeq = seq, pUid = storeUid; p2 = !1;
+    resume = (r = n, t?: boolean) => { if (t) for (let t of e) t.na = t.pa = 0; for (let t of e) probe(t, r); kick(lOb()); },
+    resync = (d: ResyncReason, ed?: string, ee = 0, k?: number, y?: boolean, et?: number | null) => {
+      let b = n;
+      if (d !== 'gap_exceeded') ef.length = 0;
+      let j: Promise<void> = (v ?? safe()).then(async () => {
+        if (!(!t && b === n)) return;
+        let h = d === 'store_changed', es = [...a], ea = et != N && et !== z;
+        if (h) for (let t of [...e]) if (RK[t.e.status] < 3) await xSl(t, 'precondition', d, { serverVersion: 0, serverFields: {}, reason: d });
+        if (!(!t && b === n)) return;
+        let u = await safe(Promise.all(SO.rsyReqs<TransportReadQuery>(es, m.values()).map((e) => f.read(s, e, c))));
+        if ((h || (d === 'schema_changed' && u)) && (!t && b === n)) await safe(o?.clearRemoteCache(h));
+        if (!(!t && b === n)) return;
+        if (ey = !u) { w = -1; l.clear(); for (let e of a) { e.ld = !1; e.tot = N; } if (!h) return flV(N); }
+        let eu = r, ep = p; q = !1; w = -1;
         batch(() => {
-          if (nUid) storeUid = nUid;
-          if (got && sAdv) schemaVersion = nSc!;
-          for (let m of [en, ed, dSq]) m.clear();
-          seq = got ? mx(reason === GE ? seq : 0, head, got.length && mn(...got.map((r, i) => (aRd(r, qL[i]), r.asOfSeq)))) : head;
-          if (fH && raw !== OF && raw !== AR) { mT = clr(mT); raw = phase = LV; }
+          if (ed) p = ed;
+          if (u && ea) z = et!;
+          for (let e of [en, x, er, l]) e.clear();
+          r = u ? mx(d === 'gap_exceeded' ? r : 0, ee, u.length && Math.min(...u.map((e, t) => (aRd(e, es[t]), e.asOfSeq)))) : ee;
+          if (y && i !== 'offline' && i !== 'auth_required') { g = clr(g); i = tr = 'live'; }
           retire(); pub(); flV();
         });
-        let bt = tx ?? seq, same = seq === pSeq && storeUid === pUid,
-          rec = reason === SH ? !fH && got && sAdv : (!fH || !same) && !(reason === 'cursor_ahead' && same && seq > head);
-        ing.reset(bt);
-        if (rsy === run) for (let d of rBuf.splice(0)) if (d.txSeq > bt && (tx != N || d.txSeq === d.lastSeq)) pushD(d);
-        if (tx == N && rec) conn();
+        let eo = k ?? r, ec = r === eu && p === ep,
+          el = d === 'schema_changed' ? !y && u && ea : (!y || !ec) && !(d === 'cursor_ahead' && ec && r > ee);
+        ei.reset(eo);
+        if (v === j) for (let e of ef.splice(0)) if (e.txSeq > eo && (k != N || e.txSeq === e.lastSeq)) pushD(e);
+        if (k == N && el) conn();
         evict(); armCp();
-        if (fH && (tx != N || !rec)) resume(g, !0);
+        if (y && (k != N || !el)) resume(b, !0);
       }).finally(() => {
-        if (rsy === run) { rsy = U; rBuf.splice(0).forEach(pushD); if (live()) { ldAll(); kick(); } }
+        if (v === j) { v = U; ef.splice(0).forEach(pushD); if (live()) { a.forEach((e) => e.ld || e.load()); kick(lOb()); } }
       });
-      return rsy = run;
+      return v = j;
     },
     conn = () => {
-      cAc?.abort();
-      if (cl || raw === AR) return;
-      let ac = cAc = new AbortController(), g = gen;
-      tr.connect({ storeId, storeUid, sinceSeq: seq, schemaVersion }, (ev): void => {
-        if (!okG(g) || ac.signal.aborted) return;
-        if (ev.kind === 'status') { setP(ev.state, ev.silent !== !1); if (ev.state === LV) resume(g); return; }
-        if (ev.storeId && ev.storeId !== storeId) return;
-        if (ev.kind === 'delta') return void (rsy ? rBuf.push(ev) : pushD(ev));
-        const isH = ev.kind === 'hello', head = ev.headSeq ?? 0;
-        if (isH && cfg.currentUiVersion && ev.uiVersion && ev.uiVersion !== cfg.currentUiVersion) uiUp = ev.uiVersion;
-        let rsn = !isH ? ev.reason : storeUid && ev.storeUid && ev.storeUid !== storeUid ? TC
-          : (ev.schemaVersion ?? schemaVersion) !== schemaVersion ? SH
-          : seq > head ? 'cursor_ahead' : seq < (ev.eventsFloorSeq ?? 0) ? GE : N;
-        if (rsn) return void resync(rsn, ev.storeUid, head, ev.lastTxSeq, isH, ev.schemaVersion);
-        let cold = !storeUid && !seq && ![...qs].some((q) => q.ld);
-        if (ev.storeUid) storeUid = ev.storeUid;
-        if (ev.lastTxSeq != N && (cold || seq === head)) { ing.reset(ev.lastTxSeq); if (cold) seq = head; }
-        lastSyncedAt = now();
-        batch(() => { setP(LV); for (let q of qs) q.ld ? q.pb() : q.load(); });
-        armCp(); resume(g, !0);
-      }, ac.signal);
+      ex?.abort();
+      if (t || i === 'auth_required') return;
+      let g = ex = new AbortController(), u = n;
+      f.connect({ storeId: s, storeUid: p, sinceSeq: r, schemaVersion: z }, (e): void => {
+        if (!(!t && u === n) || g.signal.aborted) return;
+        if (e.kind === 'status') { setP(e.state, e.silent !== !1); if (e.state === 'live') resume(u); return; }
+        if (e.storeId && e.storeId !== s) return;
+        if (e.kind === 'delta') return void (v ? ef.push(e) : pushD(e));
+        const i = e.kind === 'hello', o = e.headSeq ?? 0;
+        if (i && cfg.currentUiVersion && e.uiVersion && e.uiVersion !== cfg.currentUiVersion) ti = e.uiVersion;
+        let m = !i ? e.reason : p && e.storeUid && e.storeUid !== p ? 'store_changed'
+          : (e.schemaVersion ?? z) !== z ? 'schema_changed'
+          : r > o ? 'cursor_ahead' : r < (e.eventsFloorSeq ?? 0) ? 'gap_exceeded' : N;
+        if (m) return void resync(m, e.storeUid, o, e.lastTxSeq, i, e.schemaVersion);
+        let c = !p && !r && ![...a].some((e) => e.ld), b = i && !c && !ey && !v && !!l.size && r === o;
+        if (e.storeUid) p = e.storeUid;
+        if (e.lastTxSeq != N && (c || r === o)) { ei.reset(e.lastTxSeq); if (c) r = o; }
+        ea = d();
+        batch(() => { setP('live'); w = b ? o : -1; for (let e of a) e.ld || (b && wHit(e)) || e.load(); });
+        armCp(); resume(u, !0);
+      }, g.signal);
     },
-    prep = (src: readonly CommitOp[], aPre: boolean, exp?: readonly Precondition[], stop?: Slot | true) =>
-      SO.prep(src, aPre, exp, en, sn, (k) => stop === !0 ? en.get(k) : eAt(k, stop), now),
-    tLk = async <T>(fn: () => Promise<T>): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> => {
-      if (lk.tryLock) return lk.tryLock(lkN, 0, fn, lSig);
-      let got = !1;
-      try { return { acquired: !0, value: await lk.withLock(lkN, 0, () => ((got = !0), fn()), lSig) }; }
-      catch (e) { if (!got && (e as Error)?.name === 'TimeoutError') return { acquired: !1 }; throw e; }
+    prep = (e: readonly CommitOp[], n: boolean, r?: readonly Precondition[], t?: Slot | true) =>
+      SO.prep(e, n, r, u, em, (e) => t === !0 ? u.get(e) : eAt(e, t), d),
+    tLk = async <T>(e: () => Promise<T>): Promise<{ readonly acquired: true; readonly value: T } | { readonly acquired: false }> => {
+      if (ej.tryLock) return ej.tryLock(`imp-ui-v2:lock:${ew}:ob`, 0, e, c);
+      let t = !1;
+      try { return { acquired: !0, value: await ej.withLock(`imp-ui-v2:lock:${ew}:ob`, 0, () => ((t = !0), e()), c) }; }
+      catch (e) { if (!t && (e as Error)?.name === 'TimeoutError') return { acquired: !1 }; throw e; }
     },
-    recOb = async (g: number) => {
-      if (!hy || !stg?.loadOutbox || stg.degraded) return;
-      await safe(obW);
-      let v = obV, ds = okG(g) && await safe(stg.loadOutbox());
-      if (!ds || !okG(g) || v !== obV) return;
-      let seen = new Set<string>();
-      for (let e of ds) if (e.storeId === storeId) {
-        let id = can(e.clientOpId), s = fSl(id), nx = ret(e);
-        seen.add(id);
-        if (s ? s !== inf && !s.pw && !eq(s.e, nx) : nx) apSl(s ?? (sl[sl.length] = mkS(nx!)), nx, e, U, !nx || !isP(nx));
+    recOb = async (r: number) => {
+      if (!b || !lOb()) return;
+      await safe(eo);
+      let c = ev, a = (!t && r === n) && await safe(o!.loadOutbox!());
+      if (!a || !(!t && r === n) || c !== ev) return;
+      let i = new Set<string>();
+      for (let r of a) if (r.storeId === s) {
+        let s = can(r.clientOpId), n = fSl(s), t = ret(r);
+        i.add(s).add(r.clientOpId);
+        if (n ? n !== ee && !n.pw && !eq(n.e, t) : t) { if (t) h.delete(t.clientOpId); apSl(n ?? (e[e.length] = mkS(t!)), t, r, U, !t || !isP(t)); }
       }
-      for (let s of [...sl]) if (s !== inf && !s.pw && !seen.has(s.e.clientOpId)) apSl(s, N, s.e, U, !0);
+      for (let t of [...e]) if (t !== ee && !t.pw && !i.has(t.e.clientOpId)) apSl(t, N, t.e, U, !0);
     },
-    armR = (ms: number, fc?: boolean) => { rT = clr(rT); if (ms < Infinity) rT = setTimeout(() => { rT = U; kick(fc); }, ms); },
-    nextS = (t = now()): [Slot | undefined, number] => {
-      let na = Infinity;
-      for (let r of sl) {
-        let e = r.e, ow = e.door === OW, ak = e.action?.kind;
-        if (!r.pw && isP(e) && (!ak || actDone || execs.has(ak))
-          && ((ow && e.status === IF) || ((!ow || (r.own && !e.attempts)) && !dRk(e.dependsOn, e.clientOpId)))) {
-          if (r.na <= t) return [r, 0];
-          na = mn(na, r.na - t);
+    armR = (e: number, t?: boolean) => { j = clr(j); if (e < Infinity) j = setTimeout(() => { j = U; kick(t); }, e); },
+    nextS = (a = d()): [Slot | undefined, number] => {
+      let n = Infinity;
+      for (let t of e) {
+        let e = t.e, r = e.door === 'one-way', s = e.action?.kind;
+        if (!t.pw && isP(e) && (!s || te || eg.has(s))
+          && ((r && e.status === 'inflight') || ((!r || (t.own && !e.attempts)) && !dRk(e.dependsOn, e.clientOpId)))) {
+          if (t.na <= a) return [t, 0];
+          n = Math.min(n, t.na - a);
         }
       }
-      return [U, na];
+      return [U, n];
     },
-    drain = async (g: number) => {
-      if (stg?.loadOutbox && !stg.degraded) await recOb(g);
-      let did = !1;
-      while (live() && g === gen) {
-        let t = now(), [s, dl] = nextS(t);
-        if (!s) { armR(dl); return did; }
-        rT = clr(rT);
-        let e = s.e, id = e.clientOpId, ow = e.door === OW, age = t - e.createdAt, ak = e.action?.kind,
-          hUnk = async (dp = !0) => { await uSl(s, { status: UK }, !0); if (dp) await probe(s, g); };
-        did = !0;
-        if (ow && e.status === IF) { await hUnk(); continue; }
-        if (ow && age > 9e5) { await xSl(s, 'validation', 'stale'); continue; }
-        if (!ow && (e.needsProbe || e.status === IF) && ak !== BU) {
-          if (tr.probeOp) {
-            let rk = RK[e.status], r = await safe(tr.probeOp(storeId, id, lSig));
-            if (!atSl(g, s, id, rk)) continue;
-            if (!r || r.status === 'pending') { s.na = bk(e.attempts + s.pa++); await uSl(s, { status: QD, needsProbe: !0 }); continue; }
-            let p = apP(s, r); if (p) { await p; continue; }
-            if (r.status === UK || !fresh(e)) { await hUnk(!1); continue; }
+    drain = async (i: number) => {
+      await recOb(i);
+      let m = !1;
+      while (live() && i === n) {
+        let k = d(), [e, z] = nextS(k);
+        if (!e) { armR(z); return m; }
+        j = clr(j);
+        let t = e.e, l = t.clientOpId, a = t.door === 'one-way', w = k - t.createdAt, p = t.action?.kind,
+          b = async (t = !0) => { await uSl(e, { status: 'unknown' }, !0); if (t) await probe(e, i); };
+        m = !0;
+        if (a && t.status === 'inflight') { await b(); continue; }
+        if (a && w > 9e5) { await xSl(e, 'validation', 'stale'); continue; }
+        if (!a && (t.needsProbe || t.status === 'inflight') && p !== 'blob.upload') {
+          if (f.probeOp) {
+            let a = RK[t.status], n = await safe(f.probeOp(s, l, c));
+            if (!atSl(i, e, l, a)) continue;
+            if (!n || n.status === 'pending') { e.na = bk(t.attempts + e.pa++); await uSl(e, { status: 'queued', needsProbe: !0 }); continue; }
+            let r = apP(e, n); if (r) { await r; continue; }
+            if (n.status === 'unknown' || !fresh(t)) { await b(!1); continue; }
             if (!live()) continue;
-          } else if (!fresh(e)) { await hUnk(!1); continue; }
+          } else if (!fresh(t)) { await b(!1); continue; }
         }
-        let ex = ak ? execs.get(ak) : U;
-        if (ak && !ex) { if (actDone) await xSl(s, 'validation', 'no executor'); continue; }
-        let pre = !ow && !ak && !e.attempts && !e.preconditions.length && (e.mergePolicy ?? 'cas') === 'cas' && age > 864e5 ? prep(e.ops, !0, U, !0).pre : e.preconditions;
-        inf = s; s.pa = 0;
-        await uSl(s, { preconditions: pre, status: IF, attempts: e.attempts + 1, lastAttemptAt: now(), ...(e.needsProbe && { needsProbe: !1 }) });
-        let res: TransportCommitResult | false = !1;
-        if (atSl(g, s, id)) try {
-          res = await (ex ? ex(s.e, { storeId, signal: lSig, getBlob: (b) => stg?.getBlob?.(b) ?? Pr.resolve(N), resolveId: can })
-            : tr.commit({ storeId, clientOpId: id, preconditions: pre, ops: e.ops }, lSig));
-        } catch (err) { res = { ok: !1, kind: 'network', message: String(err), sent: !0 }; }
-        inf = U;
-        if (!res || !atSl(g, s, id)) continue;
-        if (res.ok) { await aSl(s, res.headSeq); continue; }
-        if (res.kind === PC) {
-          let cr = await SO.cas(e, pre, s.rb, res, en, (r) => wD(() => pEnt(r)), (k) => wD(() => dE(k)),
-            (nid) => safe(rd({ kind: 'node', id: nid })).then((r) => r && 'node' in r ? r : U), () => atSl(g, s, id));
-          if (!cr) return did;
-          await (cr.ack ? aSl(s) : cr.pre ? (s.rb++, qSl(s, { preconditions: cr.pre })) : xSl(s, PC, cr.cf!.reason, cr.cf));
+        let v = p ? eg.get(p) : U;
+        if (p && !v) { if (te) await xSl(e, 'validation', 'no executor'); continue; }
+        let g = !a && !p && !t.attempts && !t.preconditions.length && (t.mergePolicy ?? 'cas') === 'cas' && w > 864e5 ? prep(t.ops, !0, U, !0).pre : t.preconditions;
+        ee = e; e.pa = 0;
+        await uSl(e, { preconditions: g, status: 'inflight', attempts: t.attempts + 1, lastAttemptAt: d(), ...(t.needsProbe && { needsProbe: !1 }) });
+        let n: TransportCommitResult | false = !1;
+        if (atSl(i, e, l)) try {
+          n = await (v ? v(e.e, { storeId: s, signal: c, getBlob: (e) => o?.getBlob?.(e) ?? Promise.resolve(N), resolveId: can })
+            : f.commit({ storeId: s, clientOpId: l, preconditions: g, ops: t.ops }, c));
+        } catch (e) { n = { ok: !1, kind: 'network', message: String(e), sent: !0 }; }
+        ee = U;
+        if (!n || !atSl(i, e, l)) continue;
+        if (n.ok) { await aSl(e, n.headSeq); continue; }
+        if (n.kind === 'precondition') {
+          let r = await SO.cas(t, g, e.rb, n, u, (e) => wD(() => pEnt(e)), (e) => wD(() => dE(e)),
+            (e) => safe(f.read(s, { kind: 'node', id: e }, c)).then((e) => e && 'node' in e ? e : U), () => atSl(i, e, l));
+          if (!r) return m;
+          await (r.ack ? aSl(e) : r.pre ? (e.rb++, qSl(e, { preconditions: r.pre })) : xSl(e, 'precondition', r.cf!.reason, r.cf));
           continue;
         }
-        let k = res.kind, retry = k === 'backend' || k === 'network' || k === UK, sent = res.sent !== !1, unk = ow && (k === UK || sent);
-        if (k === AR) {
-          await (unk ? uSl(s, { status: UK }, !0) : sent ? uSl(s, { status: QD, needsProbe: !0 }) : pSl(s, { ...e, preconditions: pre, status: QD }));
-          setP(k); return did;
+        let r = n.kind, y = r === 'backend' || r === 'network' || r === 'unknown', h = n.sent !== !1, x = a && (r === 'unknown' || h);
+        if (r === 'auth_required') {
+          await (x ? uSl(e, { status: 'unknown' }, !0) : h ? uSl(e, { status: 'queued', needsProbe: !0 }) : pSl(e, { ...t, preconditions: g, status: 'queued' }));
+          setP(r); return m;
         }
-        if (!retry || (ow && !unk)) { await xSl(s, (retry ? 'backend' : k) as CommitErrorKind, res.message); continue; }
-        if (ow || res.code === 'E_OP_UNKNOWN') { await hUnk(k !== 'network'); continue; }
-        s.na = bk(e.attempts, res.retryAfterMs);
-        await uSl(s, { status: QD, ...(sent && { needsProbe: !0 }), error: { kind: 'backend', message: res.message } });
+        if (!y || (a && !x)) { await xSl(e, (y ? 'backend' : r) as CommitErrorKind, n.message); continue; }
+        if (a || n.code === 'E_OP_UNKNOWN') { await b(r !== 'network'); continue; }
+        e.na = bk(t.attempts, n.retryAfterMs);
+        await uSl(e, { status: 'queued', ...(h && { needsProbe: !0 }), error: { kind: 'backend', message: n.message } });
       }
-      return did;
+      return m;
     },
-    kick = (fc?: boolean) => {
+    kick = (t?: boolean) => {
       if (!live()) return;
-      if (drn) { if (fc || hasQ()) drn2 = !0; return; }
-      if (!fc) { let [s, dl] = nextS(); if (!s) return armR(dl); }
-      drn = !0; drn2 = !1;
-      let g = gen, got = !1, did = !1;
-      void safe(tLk(async () => { got = !0; did = await drain(g); })).finally(() => {
-        drn = !1;
-        if (got) { if ((did || !live()) && hasQ()) post({ tab }); if (drn2) kick(); }
-        else if (live() && (hasQ() || fc)) armR(100, fc);
+      if (tt) { eh = mx(eh, t ? 2 : +e.some((e) => isP(e.e))); return; }
+      if (!t) { let [e, t] = nextS(); if (!e) return armR(t); }
+      tt = !0; eh = 0;
+      let a = n, r = !1, s = !1;
+      void safe(tLk(async () => { r = !0; s = await drain(a); })).finally(() => {
+        tt = !1;
+        if (r) { if ((s || !live()) && e.some((e) => isP(e.e))) post({ tab: y }); if (eh) kick(eh > 1); }
+        else if (live() && (e.some((e) => isP(e.e)) || t)) armR(100, t);
       });
     },
-    setL = (k: string, v?: JsonValue, keep?: boolean) => {
-      v === U && !keep ? delete ldb[k] : (ldb[k] = v!);
-      let h = lc.get('p' + k);
-      if (h) h[0].value = v === U ? h[1] : v;
+    setL = (n: string, e?: JsonValue, r?: boolean) => {
+      e === U && !r ? delete k[n] : (k[n] = e!);
+      let t = eb.get('p' + n);
+      if (t) t[0].value = e === U ? t[1] : e;
     },
-    wipe = (purge?: boolean) => {
-      if (purge && !cl) cl = 1;
-      if (ch) { ch.onmessage = N; if (purge) post({ tab, purge }); ch.close(); ch = N; }
-      gen++; obV++; cAc?.abort(); cAc = mT = clr(mT); rT = clr(rT); cT = clr(cT);
-      cpD = p2 = rFail = sDeg = !1; seq = rBuf.length = 0; storeUid = lastSyncedAt = N; ldb = O.create(N);
-      ing.reset(0); for (let m of [en, sn, ed, dSq, al, hyd]) m.clear();
-      for (let q of qs) { q.ld = q.hm = !1; q.cur = q.tot = N; }
-      let err = new StateError('E_DISPOSED');
-      for (let s of sl.splice(0)) for (let w of s.ws) w[1](err);
-      for (let [k, [sig, fb]] of lc) { if (purge && k[0] === 'u') url?.write(k.slice(1), N); if (purge || k[0] !== 'u') sig.value = fb; }
+    wipe = (s?: boolean) => {
+      if (s && !t) t = 1;
+      if (es) { es.onmessage = N; if (s) post({ tab: y, purge: s }); es.close(); es = N; }
+      n++; ev++; ex?.abort(); ex = g = clr(g); j = clr(j); eu = clr(eu);
+      ed = q = ey = ek = !1; w = -1; r = ef.length = 0; p = ea = N; k = O.create(N);
+      ei.reset(0); for (let e of [en, em, x, er, h, el, l]) e.clear();
+      for (let e of a) { e.ld = e.hm = !1; e.cur = e.tot = N; }
+      let o = new StateError('E_DISPOSED');
+      for (let t of e.splice(0)) for (let e of t.ws) e[1](o);
+      for (let [e, [t, n]] of eb) { if (s && e[0] === 'u') ec?.write(e.slice(1), N); if (s || e[0] !== 'u') t.value = n; }
       pub(!0); flV();
     },
     onUp = () => {
-      if (cl || !hy || raw === AR) return;
-      if (raw !== LV) { setP(RC, !0); conn(); }
-      else if (!rsy) rFail ? void resync(GE) : ldAll();
-      rstNa(); kick(!!stg?.loadOutbox);
+      if (t || !b || i === 'auth_required') return;
+      if (i !== 'live') { setP('reconnecting', !0); conn(); }
+      else if (!v) ey ? void resync('gap_exceeded') : a.forEach((e) => e.ld || e.load());
+      for (let t of e) t.na = t.pa = 0; kick(lOb());
     },
-    lQ = <T extends Entity>(sp: QuerySpec, { signal: sig }: { readonly signal: AbortSignal }): ReadonlySignal<QueryResult<T>> => {
-      let { sc, wt, run } = SO.mkQ(sp), lim = sp.limit,
-        load = async (cursor?: string) => {
-          let g = gen, r = qs.has(q) && await safe(rd(cursor ? { ...sp, cursor } : sp, sig));
-          if (r && okG(g) && qs.has(q)) wD(() => {
-            if (cursor && lim != N && 'items' in r) lim += r.items.length;
-            aRd(r, q, !!cursor); q.pb();
+    lQ = <T extends Entity>(l: QuerySpec, { signal: m }: { readonly signal: AbortSignal }): ReadonlySignal<QueryResult<T>> => {
+      let { sc, qk, ok, wt, run } = SO.mkQ(l), d = l.limit,
+        p = async (r?: string) => {
+          let i = n, e = a.has(o) && await safe(f.read(s, r ? { ...l, cursor: r } : l, m));
+          if (e && (!t && i === n) && a.has(o)) wD(() => {
+            if (r && d != N && 'items' in e) d += e.items.length;
+            aRd(e, o, !!r); o.pb();
           });
         },
-        comp = (): QueryResult<T> => {
-          let map = new Map<EntityKey, Entity>(), pend = !1;
-          for (let [k, v] of en) if (sOf(k) === sc) map.set(k, v);
-          ovl((at, tg, p, k) => { if (k && sOf(k) === sc) { let nx = stepAt(map.get(k), tg, p, at); pend = !0; nx ? map.set(k, nx) : map.delete(k); } });
-          let all = run<T>(map.values()), items = (q.it = lim == N ? all : all.slice(0, mx(0, lim | 0))) as T[], n = items.length,
-            hasMore = all.length > n || !!q.hm, done = !!(q.ld && (raw === LV || mT)), has = !!(q.ld || all.length || pend);
+        b = (): QueryResult<T> => {
+          let t: Map<EntityKey, Entity | undefined> | undefined;
+          if (e.length) ovl((n, r, s, e) => { if (e && sOf(e) === sc) { t ??= new Map(); t.set(e, stepAt(t.has(e) ? t.get(e) : u.get(e), r, s, n)); } });
+          let c = !!t, n = run<T>(en, t), l = (o.it = d == N ? n : n.slice(0, mx(0, d | 0))) as T[], s = l.length,
+            a = n.length > s || !!o.hm, m = !!(o.ld && (i === 'live' || g)), b = !!(o.ld || n.length || c);
           return {
-            items, totalKnown: n, hasMore, asOfSeq: seq, nextCursor: hasMore ? q.cur : N,
-            completeness: done ? 'complete' : raw === OF ? 'stale-offline' : !has && raw === 'hydrating' ? 'loading' : 'partial-cache',
-            totalExact: done ? (!pend && q.tot != N ? q.tot : hasMore ? N : n) : N,
-            loadMore: () => q.hm && q.cur ? load(q.cur) : safe(),
+            items: l, totalKnown: s, hasMore: a, asOfSeq: r, nextCursor: a ? o.cur : N,
+            completeness: m ? 'complete' : i === 'offline' ? 'stale-offline' : !b && i === 'hydrating' ? 'loading' : 'partial-cache',
+            totalExact: m ? (!c && o.tot != N ? o.tot : a ? N : s) : N,
+            loadMore: () => o.hm && o.cur ? p(o.cur) : safe(),
           };
         },
-        q: LiveQuery = { sc, sp, wt, it: [], cur: N, tot: N, pb: () => { if (qs.has(q)) out.value = comp(); }, load },
-        out = signal(untrack(comp), { equals: (a, b) => eq({ ...a, asOfSeq: 0, loadMore: 0 }, { ...b, asOfSeq: 0, loadMore: 0 }) });
-      if (!cl && !sig.aborted) { qs.add(q); on(sig, 'abort', () => qs.delete(q), !0); if (raw === LV && !rsy) load(); }
-      return out;
+        o: LiveQuery = { sc, qk, ok, sp: l, wt, it: [], cur: N, tot: N, pb: () => { if (a.has(o)) h.value = b(); }, load: p },
+        h = signal(untrack(b), { equals: (e, t) => eq({ ...e, asOfSeq: 0, loadMore: 0 }, { ...t, asOfSeq: 0, loadMore: 0 }) });
+      if (!t && !m.aborted) { a.add(o); m.addEventListener?.('abort', () => a.delete(o), { once: !0, signal: c }); if (i === 'live' && !v && !(w === r && wHit(o))) p(); }
+      return h;
     },
-    lC = <T>(id: string, g: string, r: () => T): ReadonlySignal<T> => ({
+    lC = <T>(e: string, g: string, r: () => T): ReadonlySignal<T> => ({
       get value() {
         if (!isTracking()) return r();
-        let c = cs.get(id) ?? { g, r, s: signal<unknown>(0, {
+        let t = m.get(e) ?? { g, r, s: signal<unknown>(0, {
           equals: eq,
-          onWatched(init) { cs.set(id, c); init(r()); },
-          onUnwatched() { if (cs.get(id) === c) cs.delete(id); },
-        }) }, v = c.s.value;
-        return cs.get(id) === c ? (v as T) : r();
+          onWatched(n) { m.set(e, t); n(r()); },
+          onUnwatched() { if (m.get(e) === t) m.delete(e); },
+        }) }, n = t.s.value;
+        return m.get(e) === t ? (n as T) : r();
       },
       peek: r,
     }),
-    selE = <T>(k: EntityKey, f?: string): ReadonlySignal<T | undefined> =>
-      lC(f === U ? k : `${k}\0${f}`, k, () => (f === U ? eAt(k) : fOf(eAt(k))?.[f]) as T | undefined),
-    onUrl = () => batch(() => { for (let [k, [sig, fb]] of lc) if (k[0] === 'u') sig.value = rUrl(k.slice(1), fb); }),
-    rmSl = (s: Slot) => pSl(s, N, !0).then(() => kick()),
-    fin = async (s: Slot, nx: OutboxEntry | null, prev: OutboxEntry | null, idx: number, done: boolean, final: OutboxEntry, aid: string | undefined, wait: boolean, noK?: boolean) => {
-      if (aid && aid !== s.e.clientOpId) al.set(aid, s.e.clientOpId);
-      if (wait) { pSl(s, nx, done, final); return done ? s.e : wSl(s, !0); }
-      if (!s.pw++) s.cp = prev;
-      let id = apSl(s, nx, final);
-      try { await wOb(); }
-      catch (err) {
-        if (!cl) sDeg = !0;
-        if (aid && aid !== id) al.delete(aid);
-        if (!--s.pw) {
-          let cp = s.cp ?? N;
-          if (cp && !sl.includes(s)) sl.splice(mn(idx, sl.length), 0, s);
-          apSl(s, cp, cp ?? final);
-          if (!cp) for (let w of s.ws.splice(0)) w[1](err);
+    selE = <T>(e: EntityKey, t?: string): ReadonlySignal<T | undefined> =>
+      lC(t === U ? e : `${e}\0${t}`, e, () => (t === U ? eAt(e) : fOf(eAt(e))?.[t]) as T | undefined),
+    onUrl = () => batch(() => { for (let [e, [t, n]] of eb) if (e[0] === 'u') t.value = rUrl(e.slice(1), n); }),
+    fin = async (n: Slot, r: OutboxEntry | null, c: OutboxEntry | null, l: number, o: boolean, s: OutboxEntry, a: string | undefined, d: boolean, u?: boolean) => {
+      if (a && a !== n.e.clientOpId) h.set(a, n.e.clientOpId);
+      if (d) { pSl(n, r, o, s); return o ? n.e : wSl(n, !0); }
+      if (!n.pw++) n.cp = c;
+      let i = apSl(n, r, s);
+      try { await (b ? sOb([i]) : ez.then(() => eo)); }
+      catch (r) {
+        if (!t) ek = !0;
+        if (a && a !== i) h.delete(a);
+        if (!--n.pw) {
+          let t = n.cp ?? N;
+          if (t && !e.includes(n)) e.splice(Math.min(l, e.length), 0, n);
+          apSl(n, t, t ?? s);
+          if (!t) for (let e of n.ws.splice(0)) e[1](r);
         }
-        throw err;
+        throw r;
       }
-      s.cp = nx; s.pw--;
-      if (cl) die('E_DISPOSED');
-      if (done) resW(s, nx ?? final);
-      post({ tab, id, entry: nx, final });
-      if (!s.pw && !done && !noK) kick();
-      return nx ?? final;
+      n.cp = r; n.pw--;
+      if (t) die('E_DISPOSED');
+      if (o) for (let [e] of n.ws.splice(0)) e(r ?? s);
+      post({ tab: y, id: i, entry: r, final: s });
+      if (!n.pw && !o && !u) kick();
+      return r ?? s;
     },
-    wQ = async <T>(cid: string, fn: (s: Slot) => Promise<T>, ok: (s: Slot) => boolean = uns): Promise<T | typeof AS | { readonly ok: false; readonly reason: 'not_found' }> => {
-      let s0 = eSl(cid), g = gen, run = async () => {
-        if (stg?.loadOutbox && !stg.degraded) await recOb(g);
-        if (!okG(g)) die('E_DISPOSED');
-        let s = eSl(cid); if (s?.pw) { await safe(obW); s = eSl(cid); }
-        return !s ? { ok: !1 as false, reason: 'not_found' as const } : ok(s) && !s.pw ? fn(s) : AS;
-      };
-      if (s0 && !ok(s0)) return AS;
-      if (phase !== LV) return run();
-      let r = await tLk(run);
-      return r.acquired ? (kick(), r.value) : AS;
+    wQ = async <T>(r: string, i: (s: Slot) => Promise<T>, o: (s: Slot) => boolean = uns): Promise<T | { readonly ok: false; readonly reason: 'already_sending' | 'not_found' }> => {
+      let e = eSl(r), s = n;
+      if (e && !o(e)) return { ok: !1 as false, reason: 'already_sending' as const };
+      let a = await tLk(async () => {
+        await recOb(s);
+        if (!(!t && s === n)) die('E_DISPOSED');
+        let e = eSl(r); if (e?.pw) { await safe(eo); e = eSl(r); }
+        return !e ? { ok: !1 as false, reason: 'not_found' as const } : o(e) && !e.pw ? i(e) : { ok: !1 as false, reason: 'already_sending' as const };
+      });
+      return a.acquired ? (kick(), a.value) : { ok: !1 as false, reason: 'already_sending' as const };
     },
-    canAnn = (pv: Slot, ops: readonly CommitOp[]) => SO.canAnn(pv.e, ops, (k) => en.has(k) || !!eAt(k, pv), (id) => sl.some((o) => o.e.dependsOn.some((d) => can(d) === id))),
-    sub = async (tx: MutateInput, wait: boolean): Promise<OutboxEntry> => {
+    canAnn = (t: Slot, n: readonly CommitOp[]) => SO.canAnn(t.e, n, (e) => u.has(e) || !!eAt(e, t), (t) => e.some((e) => e.e.dependsOn.some((e) => can(e) === t))),
+    sub = async (t: MutateInput, l: boolean): Promise<OutboxEntry> => {
       eSl();
-      let cid = tx.clientOpId, ow = tx.door === OW, act = tx.action, ck = tx.coalesceKey, id = cid ?? mintUuidV7(now()), ex = fSl(id), dependsOn = [...new Set(tx.dependsOn)];
-      if ((!tx.ops.length && !act) || (act && (!isS(act.kind) || !act.kind || !isO(act.payload))) || badB(tx.blobRefs) || (cid != N && !SO.okId(cid))) die('E_INVALID_OP');
-      if (ow && raw !== LV) die(raw === AR ? 'E_AUTH_REQUIRED' : 'E_OFFLINE_ONE_WAY');
-      if (ex) { if (wait) return isP(ex.e) ? wSl(ex) : ex.e; if (!hy) await ready; if (ex.pw) await obW; return ex.e; }
-      if (dRk(dependsOn, id) > 8) die('E_CYCLE_DEP');
-      let aP = !tx.preconditions && !ow && !act,
-        mkE = (clientOpId: string, ds: readonly string[], pr: ReturnType<typeof prep>, createdAt: number): OutboxEntry => ({
-          clientOpId, storeId, door: tx.door, dependsOn: ds, preconditions: pr.pre, ops: pr.ops, baseSnapshot: pr.base, status: QD, attempts: 0, createdAt,
-          ...(act && { action: SC(act) }), ...(tx.blobRefs && { blobRefs: [...new Set(tx.blobRefs)] }),
-          ...(tx.mergePolicy && { mergePolicy: tx.mergePolicy }), ...(ck && { coalesceKey: ck }),
-          ...(tx.quiet !== U && { quiet: tx.quiet }), ...(tx.label !== U && { label: tx.label }),
-        }),
-        ann = (pv: Slot, i: number) => fin(pv, N, pv.e, i, !0, { ...pv.e, status: 'acked', ackSeq: seq }, id, wait);
-      if (!ow && ck) {
-        let i = fL((e) => e.coalesceKey === ck), pv = sl[i];
-        if (pv && pv.e.door !== OW && uns(pv)) {
-          let pe = pv.e, pid = pe.clientOpId, ds = [...new Set([...pe.dependsOn, ...dependsOn])].filter((d) => can(d) !== pid);
-          if (dRk(ds, pid) > 8) die('E_CYCLE_DEP');
-          let pr = prep(tx.ops, aP, tx.preconditions, pv);
-          return !act && canAnn(pv, pr.ops) ? ann(pv, i) : fin(pv, mkE(pid, ds, pr, pe.createdAt), pe, i, !1, pe, id, wait);
+      let f = t.clientOpId, g = t.door === 'one-way', a = t.action, u = t.coalesceKey, o = f ?? mintUuidV7(d()), n = fSl(o), p = [...new Set(t.dependsOn?.map(can))];
+      if ((!t.ops.length && !a) || (a && (!isS(a.kind) || !a.kind || !isO(a.payload))) || badB(t.blobRefs) || (f != N && !SO.okId(f))) die('E_INVALID_OP');
+      if (g && i !== 'live') die(i === 'auth_required' ? 'E_AUTH_REQUIRED' : 'E_OFFLINE_ONE_WAY');
+      if (n) { if (l) return isP(n.e) ? wSl(n) : n.e; if (!b) await ez; if (n.pw) await eo; return n.e; }
+      if (dRk(p, o) > 8) die('E_CYCLE_DEP');
+      let v = !t.preconditions && !g && !a,
+        h = (clientOpId: string, n: readonly string[], e: ReturnType<typeof prep>, createdAt: number): OutboxEntry => ({
+          clientOpId, storeId: s, door: t.door, dependsOn: n, preconditions: e.pre, ops: e.ops, baseSnapshot: e.base, status: 'queued', attempts: 0, createdAt,
+          ...(a && { action: SC(a) }), ...(t.blobRefs && { blobRefs: [...new Set(t.blobRefs)] }),
+          ...(t.mergePolicy && { mergePolicy: t.mergePolicy }), ...(u && { coalesceKey: u }),
+          ...(t.quiet !== U && { quiet: t.quiet }), ...(t.label !== U && { label: t.label }),
+        });
+      if (!g && u) {
+        let i = fL((e) => e.coalesceKey === u), n = e[i];
+        if (n && n.e.door !== 'one-way' && uns(n)) {
+          let e = n.e, s = e.clientOpId, c = [...new Set([...e.dependsOn, ...p])].filter((e) => can(e) !== s);
+          if (dRk(c, s) > 8) die('E_CYCLE_DEP');
+          let d = prep(t.ops, v, t.preconditions, n);
+          return !a && canAnn(n, d.ops) ? fin(n, N, n.e, i, !0, { ...n.e, status: 'acked', ackSeq: r }, o, l) : fin(n, h(s, c, d, e.createdAt), e, i, !1, e, o, l);
         }
       }
-      if (sl.length >= 1e4) die('E_OUTBOX_FULL');
-      let pr = prep(tx.ops, aP, tx.preconditions);
-      if (aP && !ck && !dependsOn.length && pr.ops.length === 1) {
-        let k = oOf(pr.ops[0]!)[2], i = k ? fL((e) => e.ops.some((o) => oOf(o)[2] === k)) : -1, pv = sl[i], pe = pv?.e;
-        if (pv && pe && pe.door !== OW && uns(pv) && !pe.action && !pe.coalesceKey && pe.ops.length === 1 && !pe.dependsOn.length) {
-          if (canAnn(pv, pr.ops)) return ann(pv, i);
-          let fd = SO.fold(pe, pr.ops[0]!, pr.base);
-          if (fd) return fin(pv, fd, pe, i, !1, pe, id, wait);
+      if (e.length >= 1e4) die('E_OUTBOX_FULL');
+      let c = prep(t.ops, v, t.preconditions);
+      if (v && !u && !p.length && c.ops.length === 1) {
+        let a = oOf(c.ops[0]!)[2], s = a ? fL((e) => e.ops.some((e) => oOf(e)[2] === a)) : -1, n = e[s], t = n?.e;
+        if (n && t && t.door !== 'one-way' && uns(n) && !t.action && !t.coalesceKey && t.ops.length === 1 && !t.dependsOn.length) {
+          if (canAnn(n, c.ops)) return fin(n, N, n.e, s, !0, { ...n.e, status: 'acked', ackSeq: r }, o, l);
+          let e = SO.fold(t, c.ops[0]!, c.base);
+          if (e) return fin(n, e, t, s, !1, t, o, l);
         }
       }
-      let s = mkS(mkE(id, dependsOn, pr, now()), !0);
-      sl.push(s);
-      return fin(s, s.e, N, sl.length - 1, !1, s.e, U, wait);
+      let m = mkS(h(o, p, c, d()), !0);
+      e.push(m);
+      return fin(m, m.e, N, e.length - 1, !1, m.e, U, l);
     };
 
   pub();
-  url?.subscribe ? on(lSig, 'abort', url.subscribe(onUrl)) : on(url ? G : U, 'popstate', onUrl);
-  if (ch) ch.onmessage = ({ data }: { readonly data: unknown }) => {
-    let m = data as TabMsg;
-    if (cl || !m || m.tab === tab) return;
-    if (m.purge) return void api.purgeAll();
-    if (m.key != N) return setL(m.key, m.val);
-    let s = fSl(m.id) ?? fSl(m.entry?.clientOpId),
-      nx = ret(m.entry || (m.final && !RK[m.final.status] ? m.final : N));
-    if (s ? s !== inf : m.entry && nx) {
-      let t = s ?? (sl[sl.length] = mkS(nx!)), fn = m.entry ?? m.final;
-      if (m.na !== U) t.na = m.na; else if (nx && !nx.attempts) t.na = 0;
-      pSl(t, nx, !m.entry || !isP(m.entry), fn, m.to, !1, fn && !RK[fn.status] ? buB(fn) : U);
-    } else if (m.to && m.id && m.to !== m.id) al.set(m.id, m.to);
-    m.entry?.status === IF ? (live() && armR(100)) : kick(!m.id && !m.entry && !!stg?.loadOutbox);
+  ec?.subscribe ? c.addEventListener('abort', ec.subscribe(onUrl), { signal: c }) : ec && globalThis.addEventListener?.('popstate', onUrl, { signal: c });
+  if (es) es.onmessage = ({ data }: { readonly data: unknown }) => {
+    let n = data as TabMsg;
+    if (t || !n || n.tab === y) return;
+    if (n.purge) return void tc.purgeAll();
+    if (n.key != N) return setL(n.key, n.val);
+    let a = fSl(n.id) ?? fSl(n.entry?.clientOpId),
+      r = ret(n.entry || (n.final && !RK[n.final.status] ? n.final : N));
+    if (a ? a !== ee : n.entry && r) {
+      let s = a ?? (e[e.length] = mkS(r!)), t = n.entry ?? n.final;
+      if (n.na !== U) s.na = n.na; else if (r && !r.attempts) s.na = 0;
+      pSl(s, r, !n.entry || !isP(n.entry), t, n.to, !1, t && !RK[t.status] ? buB(t) : U);
+    } else if (n.to && n.id && n.to !== n.id) h.set(n.id, n.to);
+    n.entry?.status === 'inflight' ? (live() && armR(100)) : kick(!n.id && !n.entry && lOb());
   };
-  for (let [ev, fn] of [['online', onUp], ['offline', () => { if (!cl) setP(OF); }], ['pagehide', flushCheckpoint], ['pageshow', onUp]] as const) on(G, ev, fn);
-  on(G.document, 'visibilitychange', () => G.document?.hidden ? flushCheckpoint() : onUp());
+  for (let [e, n] of [['online', onUp], ['offline', () => { if (!t) setP('offline'); }], ['pagehide', flushCheckpoint], ['pageshow', onUp]] as const) globalThis.addEventListener?.(e, n, { signal: c });
+  globalThis.document?.addEventListener?.('visibilitychange', () => globalThis.document?.hidden ? flushCheckpoint() : onUp(), { signal: c });
 
-  let ready = safe(stg?.load(cfg.viewId)).then(async (d) => {
-      let meta = d?.meta, stale = !!(meta && cfg.schemaVersion != N && meta.schemaVersion !== schemaVersion);
-      if (stale && okG(0)) await safe(stg?.clearRemoteCache());
-      if (!okG(0)) return;
-      let early = sl.splice(0), eIds = new Set(early.map((s) => can(s.e.clientOpId))), dOb = early.length > 0;
+  let ez = safe(o?.load(cfg.viewId)).then(async (c) => {
+      let i = c?.meta, m = !!(i && cfg.schemaVersion != N && i.schemaVersion !== z);
+      if (m && (!t && 0 === n)) await safe(o?.clearRemoteCache());
+      if (!(!t && 0 === n)) return;
+      let f = e.splice(0), g = new Set(f.map((e) => can(e.e.clientOpId))), d = [...g];
       batch(() => {
-        if (d) {
-          for (let k of K(d.localPersisted)) if (!H(ldb, k)) setL(k, d.localPersisted[k]);
-          if (!stale && (!meta || meta.storeId === storeId)) {
-            if (meta) { storeUid = meta.storeUid ?? N; schemaVersion = meta.schemaVersion; seq = meta.lastSeq; lastSyncedAt = meta.lastSyncedAt ?? meta.updatedAt; ing.reset(meta.lastTxSeq); }
-            for (let r of [...d.nodes, ...d.rows]) pEnt(r);
-            for (let e of d.edges) pE(ed, e);
-            p2 = !!d.fromBootSnapshot;
+        if (c) {
+          for (let e of K(c.localPersisted)) if (!H(k, e)) setL(e, c.localPersisted[e]);
+          if (!m && (!i || i.storeId === s)) {
+            if (i) {
+              p = i.storeUid ?? N; z = i.schemaVersion; r = i.lastSeq; ea = i.lastSyncedAt ?? i.updatedAt; ei.reset(i.lastTxSeq);
+              if (!i.truncated) for (let e of i.completeScopes ?? []) l.add(e);
+            }
+            for (let e of c.nodes) pEnt(e);
+            for (let e of c.rows) pEnt(e);
+            for (let e of c.edges) pE(e);
+            q = !!c.fromBootSnapshot;
           }
-          for (let e of d.outbox) if (e.storeId === storeId && !eIds.has(can(e.clientOpId)) && !fSl(e.clientOpId)) {
-            let unk = e.door === OW && e.status === IF;
-            if (unk) dOb = !0;
-            sl.push(mkS(unk ? { ...e, status: UK } : e));
+          for (let t of c.outbox) if (t.storeId === s && !g.has(can(t.clientOpId)) && !fSl(t.clientOpId)) {
+            let n = t.door === 'one-way' && t.status === 'inflight';
+            if (n) d.push(t.clientOpId);
+            e.push(mkS(n ? { ...t, status: 'unknown' } : t));
           }
         }
-        for (let k of K(ldb)) if (ldb[k] === U) delete ldb[k];
-        sl.push(...early); hy = !0; evict();
-        if (retire()) dOb = !0;
+        for (let e of K(k)) if (k[e] === U) delete k[e];
+        e.push(...f); b = !0; evict();
+        retire();
         pub(!0); flV();
       });
-      if (dOb) await safe(sOb());
-      if (p2) qu.schedule('P2', async () => {
-        let u = storeUid, f = await safe(stg!.load());
-        if (!okG(0) || !p2) return;
-        p2 = !1;
-        if (f && storeUid === u) batch(() => {
-          for (let r of [...f.nodes, ...f.rows]) { let k = kOf(r as OpBag)!; en.has(k) || dSq.has(k) || pEnt(r); }
-          for (let e of f.edges) ed.has(SO.ek(e)) || pE(ed, e);
-          evict(); flV();
+      await safe(d.length ? sOb(d) : eo);
+      if (q) ep.schedule('P2', async () => {
+        let i = p, e = await safe(o!.load()), s = e?.meta;
+        if (!(!t && 0 === n) || !q) return;
+        q = !1;
+        if (!e || p !== i || !s || s.truncated || s.lastSeq !== r) { w = -1; l.clear(); }
+        else l = new Set(s.completeScopes);
+        if (e && p === i) batch(() => {
+          for (let t of [...e.nodes, ...e.rows]) { let e = kOf(t as OpBag)!; u.has(e) || er.has(e) || pEnt(t); }
+          for (let t of e.edges) x.has(SO.ek(t)) || pE(t);
+          evict();
+          flV();
+          if (live() && w === r) for (let e of a) e.ld || wHit(e);
         });
-        cpD && armCp();
+        if (live()) a.forEach((e) => e.ld || e.load());
+        ed && armCp();
       });
-      okG(0) && conn();
+      (!t && 0 === n) && conn();
     }),
-    api: StateController = {
-      ready, sync, outbox,
-      node: (id) => selE(`node:${id}`),
-      nodeField: (id, f) => selE(`node:${id}`, f),
+    tc: StateController = {
+      ready: ez, sync: to, outbox: ta,
+      node: (e) => selE(`node:${e}`),
+      nodeField: (e, t) => selE(`node:${e}`, t),
       row: (table, pk) => selE(kOf({ table, pk })!),
-      rowField: (table, pk, f) => selE(kOf({ table, pk })!, f),
-      edges: (id, dir = 'out', kind) => lC(`e:${id}\0${dir}\0${kind == N ? '*' : '=' + kind}`, 'e:' + id, () => SO.edges(id, dir, kind, ed, ovl)),
+      rowField: (table, pk, e) => selE(kOf({ table, pk })!, e),
+      edges: (e, n = 'out', t) => lC(`e:${e}\0${n}\0${t == N ? '*' : '=' + t}`, 'e:' + e, () => SO.edges(e, n, t, x, ovl)),
       query: lQ,
       queryTable: lQ,
-      mutate: (tx) => sub(tx, !0),
-      enqueue: (tx) => sub(tx, !1),
-      editQueued: (cid, pt) => wQ(cid, async (s) => {
-        let e = s.e, action = pt.payload !== U ? (e.action && isO(pt.payload) ? { kind: e.action.kind, payload: SC(pt.payload) } : die('E_INVALID_OP')) : e.action,
-          rOps = pt.ops ? SO.keepIds(pt.ops, e.ops) : e.ops,
-          deps = pt.dependsOn ? [...new Set(pt.dependsOn)] : e.dependsOn;
-        if ((!rOps.length && !action) || badB(pt.blobRefs)) die('E_INVALID_OP');
-        if (pt.dependsOn && dRk(deps, e.clientOpId) > 8) die('E_CYCLE_DEP');
-        let pr = pt.ops ? prep(rOps, !1, pt.preconditions ?? e.preconditions, s) : { ops: e.ops, base: e.baseSnapshot, pre: pt.preconditions ? SC([...pt.preconditions]) : e.preconditions },
-          nx: OutboxEntry = { ...e, ops: pr.ops, baseSnapshot: pr.base, preconditions: pr.pre, dependsOn: deps, ...(action && { action }), ...(pt.blobRefs && { blobRefs: [...new Set(pt.blobRefs)] }), ...(pt.label !== U && { label: pt.label }) };
-        return { ok: !0 as true, entry: await fin(s, nx, e, 0, !1, e, U, !1, !0) };
+      mutate: (e) => sub(e, !0),
+      enqueue: (e) => sub(e, !1),
+      editQueued: (t, e) => wQ(t, async (s) => {
+        let t = s.e, r = e.payload !== U ? (t.action && isO(e.payload) ? { kind: t.action.kind, payload: SC(e.payload) } : die('E_INVALID_OP')) : t.action,
+          a = e.ops ? SO.keepIds(e.ops, t.ops) : t.ops,
+          o = e.dependsOn ? [...new Set(e.dependsOn.map(can))] : t.dependsOn;
+        if ((!a.length && !r) || badB(e.blobRefs)) die('E_INVALID_OP');
+        if (e.dependsOn && dRk(o, t.clientOpId) > 8) die('E_CYCLE_DEP');
+        let n = e.ops && prep(a, !1, e.preconditions ?? t.preconditions, s),
+          i: OutboxEntry = { ...t, ...(n ? { ops: n.ops, baseSnapshot: n.base, preconditions: n.pre } : e.preconditions && { preconditions: SC([...e.preconditions]) }), dependsOn: o, ...(r && { action: r }), ...(e.blobRefs && { blobRefs: [...new Set(e.blobRefs)] }), ...(e.label !== U && { label: e.label }) };
+        return { ok: !0 as true, entry: await fin(s, i, t, 0, !1, t, U, !1, !0) };
       }),
-      cancelQueued: (cid, opts) => {
-        let ok = (o: Slot) => opts?.force ? o !== inf && o.e.status === QD : uns(o);
-        return wQ(cid, async (s) => {
-        let { drop, deps, busy } = SO.planDrop(sl, s.e.clientOpId, can, (o) => ok(o) && !o.pw);
-        if (deps.length && !opts?.cascade) return { ok: !1 as false, reason: 'has_dependents' as const, dependents: deps };
-        if (busy) return AS;
-        let pv = [...sl], rm = sl.filter((o) => drop.has(o.e.clientOpId)),
-          set = (ns: Slot[]) => { obV++; wD(() => { sl = ns; pub(!0); for (let o of rm) mOps(o.e.ops); mDep(); }); };
-        set(sl.filter((o) => !drop.has(o.e.clientOpId)));
-        try { await wOb(); } catch (err) { if (!cl) sDeg = !0; set([...pv, ...sl.filter((o) => !pv.includes(o))]); throw err; }
-        if (cl) die('E_DISPOSED');
-        for (let o of rm) { resW(o, o.e); post({ tab, id: o.e.clientOpId, entry: N, final: o.e }); }
-        return { ok: !0 as true, cancelled: rm.map((o) => o.e) };
-      }, ok);
+      cancelQueued: (n, c) => {
+        let i = (e: Slot) => c?.force ? e !== ee && e.e.status === 'queued' : uns(e);
+        return wQ(n, async (l) => {
+        let { drop: n, deps: s, busy } = SO.planDrop(e, l.e.clientOpId, can, (e) => i(e) && !e.pw);
+        if (s.length && !c?.cascade) return { ok: !1 as false, reason: 'has_dependents' as const, dependents: s };
+        if (busy) return { ok: !1 as false, reason: 'already_sending' as const };
+        let a = [...e], r = e.filter((e) => n.has(e.e.clientOpId)),
+          o = (t: Slot[]) => { ev++; wD(() => { e = t; pub(!0); for (let e of r) mOps(e.e.ops); for (let t of e) if (t.e.dependsOn.length) mOps(t.e.ops); }); };
+        o(e.filter((e) => !n.has(e.e.clientOpId)));
+        try { await (b ? sOb([...n]) : ez.then(() => eo)); } catch (n) { if (!t) ek = !0; o([...a, ...e.filter((e) => !a.includes(e))]); throw n; }
+        if (t) die('E_DISPOSED');
+        for (let e of r) { for (let [t] of e.ws.splice(0)) t(e.e); post({ tab: y, id: e.e.clientOpId, entry: N, final: e.e }); }
+        return { ok: !0 as true, cancelled: r.map((e) => e.e) };
+      }, i);
       },
-      registerActionExecutor(kind, fn, sig) {
-        if (cl || sig?.aborted) return () => {};
-        execs.set(kind, fn); kick();
-        let rm = () => { if (execs.get(kind) === fn) execs.delete(kind); };
-        on(sig, 'abort', rm, !0); return rm;
+      registerActionExecutor(e, r, s) {
+        if (t || s?.aborted) return () => {};
+        eg.set(e, r); kick();
+        let n = () => { if (eg.get(e) === r) eg.delete(e); };
+        s?.addEventListener?.('abort', n, { once: !0, signal: c }); return n;
       },
-      setActionsSettled(v = !0) { actDone = v; if (v) kick(); },
-      retryNow() { if (!cl) { rstNa(); kick(!!stg?.loadOutbox); } },
-      async resolveConflict(cid, choice) {
-        let s = eSl(cid);
-        if (!s || s.e.status !== 'conflict') return;
-        if (choice === 'take-server') return rmSl(s);
-        let cf = s.e.conflict, del = !!cf?.serverFields.__deleted, mg = choice === 'keep-mine' ? U : choice, src = mg ? mg.merged : s.e.ops.map((op) => {
-          let [, p, k, pt] = oOf(op), sp = k ? sn.get(k) : U;
-          return k && pt && (!en.has(k) || del) ? mkPut(p, mp((fOf(sp) ?? s.e.baseSnapshot[k]) ?? {}, pt, !p.patch), (sp as NodeRecord)?.tags) : op;
+      setActionsSettled(e = !0) { te = e; if (e) kick(); },
+      retryNow() { if (!t) { for (let t of e) t.na = t.pa = 0; kick(lOb()); } },
+      async resolveConflict(c, s) {
+        let e = eSl(c);
+        if (!e || e.e.status !== 'conflict') return;
+        if (s === 'take-server') return pSl(e, N, !0).then(() => kick());
+        let r = e.e.conflict, o = !!r?.serverFields.__deleted, t = s === 'keep-mine' ? U : s, a = t ? t.merged : e.e.ops.map((a) => {
+          let [, n, t, r] = oOf(a), s = t ? em.get(t) : U;
+          return t && r && (!u.has(t) || o) ? mkPut(n, mp((fOf(s) ?? e.e.baseSnapshot[t]) ?? {}, r, !n.patch), (s as NodeRecord)?.tags) : a;
         });
-        if (!src.length && !s.e.action) die('E_INVALID_OP');
-        let { ops, base, pre } = prep(src, !s.e.action, U, !0),
-          ap = mg && s.e.action && isO(mg.payload) ? { action: { kind: s.e.action.kind, payload: SC(mg.payload) } } : U;
-        if (cf && pre.length === 1 && s.e.ops.length === 1) { let [, p, k] = oOf(pre[0]!); if (k === oOf(s.e.ops[0]!)[2]) pre = [SO.vPre(p, del ? 0 : mx(p.expected!, cf.serverVersion))]; }
-        s.rb = 0;
-        await qSl(s, { ops, baseSnapshot: base, preconditions: pre, ...ap }, !0);
+        if (!a.length && !e.e.action) die('E_INVALID_OP');
+        let { ops, base, pre: n } = prep(a, !e.e.action, U, !0),
+          i = t && e.e.action && isO(t.payload) ? { action: { kind: e.e.action.kind, payload: SC(t.payload) } } : U;
+        if (r && n.length === 1 && e.e.ops.length === 1) { let [, t, s] = oOf(n[0]!); if (s === oOf(e.e.ops[0]!)[2]) n = [SO.vPre(t, o ? 0 : mx(t.expected!, r.serverVersion))]; }
+        e.rb = 0;
+        await qSl(e, { ops, baseSnapshot: base, preconditions: n, ...i }, !0);
       },
-      dismissOp(cid) { let s = fSl(cid); if (!cl && s && RK[s.e.status] > 2 && RK[s.e.status] < 5) rmSl(s); },
-      checkUnknown: async (cid) => { await probe(fSl(cid)); return fSl(cid)?.e; },
-      async retryUnknown(cid) { let s = eSl(cid); return s?.e.status === UK ? ((s.own = !0), qSl(s, { createdAt: now() }, !0)) : s?.e; },
-      resumeAuth() { if (!cl && raw === AR) { rstNa(); setP(RC); conn(); } },
-      local<T extends JsonValue>(scope: 'transient' | 'persisted' | 'url', key: string, fb: T): Signal<T> {
-        let c = scope[0]!, h = lc.get(c + key);
-        if (!h) { let def = SC(fb); lc.set(c + key, h = [signal(c === 'p' && ldb[key] !== U ? ldb[key]! : c === 'u' ? rUrl(key, def) : def, { equals: eq }), def]); }
-        let [sig, def] = h;
+      dismissOp(n) { let e = fSl(n); if (!t && e && RK[e.e.status] > 2 && RK[e.e.status] < 5) pSl(e, N, !0).then(() => kick()); },
+      checkUnknown: async (e) => { await probe(fSl(e)); return fSl(e)?.e; },
+      async retryUnknown(t) { let e = eSl(t); return e?.e.status === 'unknown' ? ((e.own = !0), qSl(e, { createdAt: d() }, !0)) : e?.e; },
+      resumeAuth() { if (!t && i === 'auth_required') { for (let t of e) t.na = t.pa = 0; setP('reconnecting'); conn(); } },
+      local<T extends JsonValue>(s: 'transient' | 'persisted' | 'url', e: string, c: T): Signal<T> {
+        let r = s[0]!, n = eb.get(r + e);
+        if (!n) { let t = SC(c); eb.set(r + e, n = [signal(r === 'p' && k[e] !== U ? k[e]! : r === 'u' ? rUrl(e, t) : t, { equals: eq }), t]); }
+        let [a, i] = n;
         return {
-          get value() { return sig.value as T; },
-          set value(val: T) {
-            let cp = SC(val), sv = eq(cp, def) ? U : cp;
-            sig.value = cp;
-            if (c === 'p') { setL(key, sv, !hy); if (!cl) { safe(stg?.saveLocal(key, sv)).then(() => { if (!cl && stg?.degraded) pub(); }); post({ tab, key, val: sv }); } }
-            else if (c === 'u' && !cl) url?.write(key, sv === U ? N : isS(def) && isS(sv) ? sv : JSON.stringify(sv));
+          get value() { return a.value as T; },
+          set value(c: T) {
+            let s = SC(c), n = eq(s, i) ? U : s;
+            a.value = s;
+            if (r === 'p') { setL(e, n, !b); if (!t) { safe(o?.saveLocal(e, n)).then(() => { if (!t) pub(); }); post({ tab: y, key: e, val: n }); } }
+            else if (r === 'u' && !t) ec?.write(e, n === U ? N : isS(i) && isS(n) ? n : JSON.stringify(n));
           },
-          peek: () => sig.peek() as T,
+          peek: () => a.peek() as T,
         };
       },
       flushCheckpoint,
       async purgeAll() {
-        batch(() => { wipe(!0); setP(OF); });
-        try { G.sessionStorage?.clear(); } catch {}
-        await safe(stg?.purge()); await safe(cfg.onPurge?.());
+        batch(() => { wipe(!0); setP('offline'); });
+        try { globalThis.sessionStorage?.clear(); } catch {}
+        await safe(o?.purge()); await safe(cfg.onPurge?.());
       },
       dispose() {
-        if (cl > 1) return;
-        cl = 2; life.abort(); qs.clear(); cs.clear(); wipe(); ing.dispose(); stg?.close();
-        if (!cfg.queue) qu.dispose();
+        if (t > 1) return;
+        t = 2; ts.abort(); a.clear(); m.clear(); wipe(); ei.dispose(); o?.close();
+        if (!cfg.queue) ep.dispose();
       },
     };
-  return api;
+  return tc;
 }

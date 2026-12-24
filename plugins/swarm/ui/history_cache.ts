@@ -1,11 +1,11 @@
-// Read-through /api/feed HTTP client, payload parsers, offline helpers & blob image binding (specs/offline.md §4.2-§4.3).
+// Read-through /api/feed HTTP client, payload parsers, offline SWR helpers & blob image binding (specs/offline.md).
 
 import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import type { ImpInput } from '@imp/components/input.js';
-import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/client.js';
+import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import type { JsonObject } from '@imp/core/mount.js';
-import { effect, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
 import type {
   CancelQueuedOptions,
   CancelQueuedResult,
@@ -22,6 +22,22 @@ import type {
   PendingStatus,
   UiState as FullUiState,
 } from '@imp/core/state.js';
+import {
+  type SwarmCachePartition,
+  type SwarmOfflineCacheLike,
+  cacheMatchesStore,
+  canShowWarmChannel,
+  getSharedOfflineCache,
+  getSwarmWipeEpoch,
+  mergeRevalidatedEdges,
+  mergeRevalidatedNodes,
+  peekSwarmPage,
+  recordSwarmEtag,
+  resolveSwarmPartition,
+  singleFlightGet,
+  watchSwarmCacheScope,
+} from './channel_mute.js';
+import type { WidgetContext } from '@imp/core/widgets.js';
 import type { GraphMessage, ReplySummary, ReplySummaryEntry } from './graph.js';
 import {
   type DerivedWorkRef,
@@ -47,6 +63,7 @@ export interface HistoryPageRequest {
   readonly signal: AbortSignal;
   readonly cacheOnly?: boolean;
   readonly bypassCache?: boolean;
+  readonly priority?: RequestPriority;
   readonly onRevalidated?: (page: HistoryPageResult) => void;
 }
 
@@ -65,30 +82,32 @@ export interface HistoryPageResult {
   readonly headTs?: number;
 }
 
+export interface HistoryPeekHit {
+  readonly page: HistoryPageResult;
+  readonly stale: boolean;
+  readonly cacheKey: string;
+  readonly payloadRef: object;
+  readonly fetchedAt?: number;
+}
+
 export interface SwarmHistoryApiClient {
   fetchPage(req: HistoryPageRequest): Promise<HistoryPageResult>;
+  peekPage?(req: {
+    readonly scope: HistoryScope;
+    readonly cursor: FeedCursor | null;
+    readonly limit: number;
+  }): HistoryPeekHit | null;
 }
 
-/** Minimal structural contract for the Workbench-published offline cache (`specs/offline.md` §4.2). */
-export interface SwarmOfflineCacheLike {
-  getPage<T = JsonValue>(key: string): Promise<{ readonly payload: T; readonly stale?: boolean } | null>;
-  putPage(input: {
-    readonly key: string;
-    readonly scopeKey: string;
-    readonly kind: 'feed' | 'thread' | 'tasks' | 'snap';
-    readonly payload: JsonValue;
-    readonly pinned?: 0 | 1;
-    readonly stale?: boolean;
-  }): Promise<boolean>;
-  acquireBlobUrl(
-    blobId: string,
-    opts?: { readonly signal?: AbortSignal; readonly filename?: string },
-  ): Promise<{ readonly url: string; readonly safeInline: boolean; release(): void }>;
-}
+export { type SwarmOfflineCacheLike, getSharedOfflineCache };
+export {
+  type BindClientImageOptions,
+  SWARM_BLOB_IO_ROOT_MARGIN,
+  bindClientImage,
+  markAttachmentOffline,
+} from './mentions.js';
 
 const HANDLE_RE = /^(?:human|agent|role|node):/;
-const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const EMPTY_NODES: readonly NodeRecord[] = Object.freeze([]);
 const EMPTY_EDGES: readonly EdgeRecord[] = Object.freeze([]);
 const EMPTY_REPLY_SUMMARIES: ReadonlyMap<string, ReplySummary> = new Map();
@@ -111,13 +130,154 @@ function offlineUncachedErr(): Error & { code: string } {
   return Object.assign(new Error('Unavailable offline'), { code: 'E_OFFLINE_UNCACHED' });
 }
 
-export function getSharedOfflineCache(): SwarmOfflineCacheLike | null {
-  const raw = (globalThis as Record<symbol, unknown>)[OFFLINE_CACHE_KEY];
-  if (!raw || typeof raw !== 'object') return null;
-  const c = raw as Partial<SwarmOfflineCacheLike>;
-  return typeof c.getPage === 'function' && typeof c.putPage === 'function' && typeof c.acquireBlobUrl === 'function'
-    ? (c as SwarmOfflineCacheLike)
-    : null;
+export { canShowWarmChannel, mergeRevalidatedEdges, mergeRevalidatedNodes };
+
+/** Compares two `ReplySummary` entries structurally. */
+export function sameReplySummary(a: ReplySummary | undefined, b: ReplySummary): boolean {
+  if (!a || a.count !== b.count || a.lastReplyAt !== b.lastReplyAt || a.lastReplyId !== b.lastReplyId
+    || Boolean(a.repliesTruncated) !== Boolean(b.repliesTruncated) || a.authors.length !== b.authors.length) return false;
+  for (let i = 0; i < a.authors.length; i++) if (a.authors[i] !== b.authors[i]) return false;
+  const ar = a.replies, br = b.replies;
+  if (ar === br) return true;
+  if (!ar || !br || ar.length !== br.length) return false;
+  for (let i = 0; i < ar.length; i++) {
+    const x = ar[i]!, y = br[i]!;
+    if (x.id !== y.id || x.seq !== y.seq || x.author !== y.author) return false;
+    const xm = x.mentions, ym = y.mentions;
+    if (xm === ym) continue;
+    if (!xm || !ym || xm.length !== ym.length) return false;
+    for (let j = 0; j < xm.length; j++) if (xm[j] !== ym[j]) return false;
+  }
+  return true;
+}
+
+/** True when a channel `/api/feed` response fell back to a different channel than requested. */
+export function isMismatchedChannelPage(scope: HistoryScope, page: { readonly channel?: string }): boolean {
+  return scope.kind === 'channel'
+    && Boolean(page.channel)
+    && page.channel!.trim().toLowerCase() !== scope.channel.trim().toLowerCase();
+}
+
+/** Cached `HistoryScope` LRU entry paired with its host L1 page fence. */
+export interface HistoryLruEntry<S> {
+  readonly snap: S;
+  readonly cacheKey?: string;
+  readonly payloadRef?: object;
+}
+
+/** Compares two `FeedCursor` values structurally. */
+export function sameFeedCursor(a: FeedCursor | null, b: FeedCursor | null): boolean {
+  return a === b || (Boolean(a && b) && a!.beforeTs === b!.beforeTs && a!.beforeId === b!.beforeId);
+}
+
+/** Builds a frozen snapshot shape from a synchronously peeked `/api/feed` page merged over `base`. */
+export function applyPeekedPage<S extends {
+  readonly scopeKey: string;
+  readonly nodes: readonly NodeRecord[];
+  readonly edges: readonly EdgeRecord[];
+  readonly replySummaries: ReadonlyMap<string, ReplySummary>;
+  readonly cursor: FeedCursor | null;
+  readonly hasMore: boolean | null;
+  readonly fetched: boolean;
+  readonly loading: boolean;
+  readonly error: boolean;
+  readonly notFound: boolean;
+  readonly rootId?: string;
+  readonly channel?: string;
+  readonly derivedGoals?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
+  readonly threadOrigins?: readonly OriginMessageRef[];
+}>(
+  base: S,
+  page: HistoryPageResult,
+  live: readonly NodeRecord[],
+): { readonly snap: S; readonly added: number } {
+  const liveById = new Map<string, NodeRecord>();
+  for (const n of live) liveById.set(n.id, n);
+  const nodeMap = new Map<string, NodeRecord>();
+  for (const n of base.nodes) nodeMap.set(n.id, n);
+  let added = 0, nc = false;
+  const ingest = (n: NodeRecord): void => {
+    const lv = liveById.get(n.id);
+    if (lv?.deleted) return;
+    const prev = nodeMap.get(n.id);
+    if (!prev && !lv) added += 1;
+    const best = lv && lv.version > n.version ? lv : n;
+    if (!prev || best.version > prev.version) { nodeMap.set(n.id, best); nc = true; }
+  };
+  if (page.root) ingest(page.root);
+  for (const n of page.items) ingest(n);
+  const edges = mergeRevalidatedEdges(base.edges, page.edges);
+  let summaries = base.replySummaries;
+  if (page.replySummaries && page.replySummaries.size > 0) {
+    const sm = new Map(base.replySummaries);
+    let sc = false;
+    for (const [id, sum] of page.replySummaries) {
+      if (!sameReplySummary(sm.get(id), sum)) { sm.set(id, sum); sc = true; }
+    }
+    if (sc) summaries = sm;
+  }
+  let derived = base.derivedGoals;
+  if (page.derivedGoals && page.derivedGoals.size > 0) {
+    const dm = new Map(base.derivedGoals ?? []);
+    let dc = false;
+    for (const [mid, list] of page.derivedGoals) {
+      const prev = dm.get(mid);
+      if (prev !== list && JSON.stringify(prev) !== JSON.stringify(list)) { dm.set(mid, list); dc = true; }
+    }
+    if (dc) derived = dm;
+  }
+  const origins = page.threadOrigins !== undefined && JSON.stringify(base.threadOrigins) !== JSON.stringify(page.threadOrigins)
+    ? page.threadOrigins
+    : base.threadOrigins;
+  const rootId = base.rootId || page.rootId || page.root?.id;
+  const channel = base.channel || page.channel;
+  const rawNext = page.hasMore ? page.nextCursor : null;
+  const hasMore = Boolean(rawNext && !sameFeedCursor(base.cursor, rawNext));
+  const nodes = nc ? (nodeMap.size > 0 ? Object.freeze(Array.from(nodeMap.values())) : EMPTY_NODES) : base.nodes;
+  const snap = Object.freeze({
+    scopeKey: base.scopeKey,
+    nodes,
+    edges,
+    replySummaries: summaries,
+    cursor: hasMore ? rawNext : null,
+    hasMore,
+    fetched: true,
+    loading: false,
+    error: false,
+    notFound: false,
+    ...(rootId ? { rootId } : {}),
+    ...(channel ? { channel } : {}),
+    ...(derived && derived.size > 0 ? { derivedGoals: derived } : {}),
+    ...(origins && origins.length > 0 ? { threadOrigins: origins } : {}),
+  }) as S;
+  return { snap, added };
+}
+
+/** Binds a `HistoryPager` to synchronous store/principal/auth/purge/unmount wipes and live SWR revalidation. */
+export function bindHistoryScopeGuard(opts: {
+  readonly history: { wipe(reseed?: boolean): void; revalidate(): void };
+  readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'>;
+  readonly getStoreId: () => string;
+  readonly getViewer?: () => string;
+  readonly onWipe?: () => void;
+}): ReadonlySignal<number> {
+  const rev = signal(0);
+  watchSwarmCacheScope({
+    sync: opts.ctx.state.sync,
+    getStoreId: opts.getStoreId,
+    ...(opts.getViewer ? { getViewer: opts.getViewer } : {}),
+    signal: opts.ctx.signal,
+    owner: opts.ctx.owner,
+    onWipe: (reason) => {
+      batch(() => {
+        if (reason !== 'unmount') opts.onWipe?.();
+        opts.history.wipe(reason === 'scope');
+        if (reason !== 'unmount' && !opts.ctx.signal.aborted) rev.value = rev.peek() + 1;
+      });
+    },
+    onLive: () => opts.history.revalidate(),
+  });
+  return rev;
 }
 
 export function historyScopeKey(scope: HistoryScope | null): string {
@@ -338,9 +498,10 @@ function feedCacheKeys(
   cursor: FeedCursor | null,
   limit: number,
   overrideRootId?: string,
+  cache?: SwarmOfflineCacheLike | null,
+  storeId?: string,
 ): { readonly key: string; readonly scopeKey: string; readonly kind: 'feed' | 'thread' } | null {
-  const sid = scope.storeId?.trim() ?? '';
-  if (sid && sid !== 'default') return null;
+  if (!cacheMatchesStore(cache, storeId ?? scope.storeId)) return null;
   const lim = Math.max(1, Math.min(100, Math.trunc(limit)));
   const cur = cursor ? `${Math.trunc(cursor.beforeTs)}:${encodeURIComponent(cursor.beforeId)}` : 'head';
   if (scope.kind === 'channel') {
@@ -401,30 +562,72 @@ export function createHttpHistoryApi(opts: {
   readonly fetchFn?: typeof fetch;
   readonly cache?: SwarmOfflineCacheLike | null;
   readonly isOnline?: () => boolean;
+  readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
 } = {}): SwarmHistoryApiClient {
   const client = opts.client ?? (opts.fetchFn ? createImpClient({ fetch: opts.fetchFn }) : null);
   const resolveCache = (): SwarmOfflineCacheLike | null =>
     opts.cache !== undefined ? opts.cache : (opts.fetchFn ? null : getSharedOfflineCache());
+  const scopedCache = (scope: HistoryScope): { readonly raw: SwarmOfflineCacheLike | null; readonly cache: SwarmOfflineCacheLike | null; readonly part: SwarmCachePartition } => {
+    const raw = resolveCache();
+    const ov = opts.getPartition?.();
+    const scSid = scope.storeId?.trim();
+    const part = resolveSwarmPartition(raw, scSid || 'default', scSid && ov ? { ...ov, storeId: scSid } : ov);
+    const ok = cacheMatchesStore(raw, part.storeId)
+      && (!raw?.partition || (raw.partition.instanceId === part.instanceId && raw.partition.principalHash === part.principalHash));
+    return { raw, cache: ok ? raw : null, part };
+  };
   const isOnline = (): boolean =>
     opts.isOnline ? opts.isOnline() : globalThis.navigator?.onLine !== false;
+  const peekRaw = (
+    cache: SwarmOfflineCacheLike | null,
+    scope: HistoryScope,
+    cursor: FeedCursor | null,
+    limit: number,
+    sid: string,
+  ): { readonly payload: Record<string, unknown>; readonly stale: boolean; readonly cacheKey: string; readonly fetchedAt?: number } | null => {
+    const ck = feedCacheKeys(scope, cursor, limit, undefined, cache, sid);
+    if (!cache || !ck) return null;
+    let hit = peekSwarmPage<unknown>(cache, ck.key, sid);
+    let cacheKey = ck.key;
+    if (!hit && scope.kind === 'thread') {
+      const alias = peekSwarmPage<unknown>(cache, `alias:th:${encodeURIComponent(scope.threadRootId.trim())}`, sid);
+      const rid = alias && isRec(alias.payload) && typeof alias.payload['rootId'] === 'string'
+        ? alias.payload['rootId'].trim()
+        : '';
+      const ak = rid ? feedCacheKeys(scope, cursor, limit, rid, cache, sid) : null;
+      if (ak) {
+        hit = peekSwarmPage<unknown>(cache, ak.key, sid);
+        cacheKey = ak.key;
+      }
+    }
+    return hit && isRec(hit.payload)
+      ? { payload: hit.payload, stale: hit.stale === true, cacheKey, ...(hit.fetchedAt !== undefined ? { fetchedAt: hit.fetchedAt } : {}) }
+      : null;
+  };
   return {
+    peekPage(req): HistoryPeekHit | null {
+      const sc = scopedCache(req.scope);
+      const raw = peekRaw(sc.cache, req.scope, req.cursor, req.limit, sc.part.storeId);
+      if (!raw) return null;
+      const page = parseFeedPagePayload(req.scope, raw.payload);
+      if (isMismatchedChannelPage(req.scope, page)) return null;
+      return {
+        page, stale: raw.stale, cacheKey: raw.cacheKey, payloadRef: raw.payload,
+        ...(raw.fetchedAt !== undefined ? { fetchedAt: raw.fetchedAt } : {}),
+      };
+    },
     async fetchPage(req: HistoryPageRequest): Promise<HistoryPageResult> {
-      const cache = req.bypassCache ? null : resolveCache();
-      const ck = cache ? feedCacheKeys(req.scope, req.cursor, req.limit) : null;
-      const storePayload = async (data: Record<string, unknown>, parsed: HistoryPageResult): Promise<void> => {
-        if (!cache || !ck) return;
-        if (
-          req.scope.kind === 'channel'
-          && parsed.channel
-          && parsed.channel.trim().toLowerCase() !== req.scope.channel.trim().toLowerCase()
-        ) {
-          return;
-        }
+      const sc = scopedCache(req.scope);
+      const sid = sc.part.storeId;
+      const cache = req.bypassCache ? null : sc.cache;
+      const ck = feedCacheKeys(req.scope, req.cursor, req.limit, undefined, cache, sid);
+      const storePayload = async (data: Record<string, unknown>, parsed: HistoryPageResult): Promise<string> => {
+        if (!cache || !ck || isMismatchedChannelPage(req.scope, parsed)) return '';
         const resolvedRoot = req.scope.kind === 'thread' ? (parsed.rootId ?? req.scope.threadRootId).trim() : '';
         const target = req.scope.kind === 'thread' && resolvedRoot && resolvedRoot !== req.scope.threadRootId.trim()
-          ? (feedCacheKeys(req.scope, req.cursor, req.limit, resolvedRoot) ?? ck)
+          ? (feedCacheKeys(req.scope, req.cursor, req.limit, resolvedRoot, cache, sid) ?? ck)
           : ck;
-        await cache.putPage({
+        const ok = await cache.putPage({
           key: target.key,
           scopeKey: target.scopeKey,
           kind: target.kind,
@@ -438,18 +641,31 @@ export function createHttpHistoryApi(opts: {
             payload: { rootId: resolvedRoot, ...(parsed.channel ? { channel: parsed.channel } : {}) },
           }).catch(() => false);
         }
+        return ok ? target.key : '';
       };
-      const fetchNetwork = async (signal?: AbortSignal): Promise<HistoryPageResult> => {
+      const fetchNetwork = async (
+        signal?: AbortSignal,
+        fallback?: Record<string, unknown>,
+        fallbackKey?: string,
+      ): Promise<{ readonly page: HistoryPageResult; readonly notModified: boolean }> => {
         const activeClient = client ?? (typeof globalThis.fetch === 'function' ? getDefaultImpClient() : null);
         if (!activeClient) throw new Error('fetch unavailable');
-        const fn = activeClient.fetch.bind(activeClient);
-        let res: Response;
+        const part = sc.part;
+        const urlScope = !req.scope.storeId?.trim() && part.storeId !== 'default'
+          ? { ...req.scope, storeId: part.storeId }
+          : req.scope;
+        const url = buildFeedPageUrl(urlScope, req.cursor, req.limit);
+        const myEpoch = getSwarmWipeEpoch();
+        let res;
         try {
-          res = await fn(buildFeedPageUrl(req.scope, req.cursor, req.limit), {
-            method: 'GET',
-            cache: 'no-store',
-            headers: { accept: 'application/json' },
-            ...(signal ? { signal } : {}),
+          res = await singleFlightGet(activeClient, url, {
+            partition: part,
+            signal,
+            bypassCache: req.bypassCache,
+            cache: sc.raw,
+            cacheKey: fallbackKey,
+            ...(req.priority ? { priority: req.priority } : {}),
+            ...(fallback !== undefined ? { fallbackJson: fallback } : {}),
           });
         } catch (err) {
           if (!isAbortError(err) && (!isOnline() || err instanceof TypeError) && cache) {
@@ -458,34 +674,52 @@ export function createHttpHistoryApi(opts: {
           throw err;
         }
         if (res.status === 404 && req.scope.kind === 'thread') {
-          return { root: null, items: EMPTY_NODES, edges: EMPTY_EDGES, hasMore: false, nextCursor: null, notFound: true };
+          return { page: { root: null, items: EMPTY_NODES, edges: EMPTY_EDGES, hasMore: false, nextCursor: null, notFound: true }, notModified: false };
         }
         if (!res.ok) throw new Error(`GET /api/feed failed (${res.status})`);
-        const data: unknown = await res.json();
-        if (!isRec(data)) throw new Error('Invalid /api/feed payload');
-        const parsed = parseFeedPagePayload(req.scope, data);
-        await storePayload(data, parsed);
-        return parsed;
+        if (res.notModified && isRec(res.json)) {
+          return { page: parseFeedPagePayload(req.scope, res.json), notModified: true };
+        }
+        if (!isRec(res.json)) throw new Error('Invalid /api/feed payload');
+        const parsed = parseFeedPagePayload(req.scope, res.json);
+        if (!signal?.aborted && getSwarmWipeEpoch() === myEpoch) {
+          const storedKey = await storePayload(res.json, parsed);
+          if (!signal?.aborted && getSwarmWipeEpoch() === myEpoch) {
+            recordSwarmEtag(activeClient, part, url, storedKey ? res.etag : '', cache, storedKey);
+          }
+        }
+        return { page: parsed, notModified: false };
       };
 
       if (cache && ck) {
-        let hit = await cache.getPage<unknown>(ck.key).catch(() => null);
-        if (!hit && req.scope.kind === 'thread') {
-          const alias = await cache.getPage<unknown>(`alias:th:${encodeURIComponent(req.scope.threadRootId.trim())}`).catch(() => null);
-          const rootId = alias && isRec(alias.payload) && typeof alias.payload['rootId'] === 'string'
-            ? alias.payload['rootId'].trim()
-            : '';
-          if (rootId) {
-            const ak = feedCacheKeys(req.scope, req.cursor, req.limit, rootId);
-            if (ak) hit = await cache.getPage<unknown>(ak.key).catch(() => null);
+        const warm = peekRaw(cache, req.scope, req.cursor, req.limit, sid);
+        let payload = warm?.payload ?? null;
+        let stale = warm?.stale ?? false;
+        let hitKey = warm?.cacheKey ?? ck.key;
+        if (!payload) {
+          let hit = await cache.getPage<unknown>(ck.key).catch(() => null);
+          if (!hit && req.scope.kind === 'thread') {
+            const alias = await cache.getPage<unknown>(`alias:th:${encodeURIComponent(req.scope.threadRootId.trim())}`).catch(() => null);
+            const rootId = alias && isRec(alias.payload) && typeof alias.payload['rootId'] === 'string'
+              ? alias.payload['rootId'].trim()
+              : '';
+            const ak = rootId ? feedCacheKeys(req.scope, req.cursor, req.limit, rootId, cache, sid) : null;
+            if (ak) {
+              hit = await cache.getPage<unknown>(ak.key).catch(() => null);
+              hitKey = ak.key;
+            }
           }
+          if (hit && isRec(hit.payload)) { payload = hit.payload; stale = hit.stale === true; }
         }
-        if (hit && isRec(hit.payload)) {
-          const parsed = parseFeedPagePayload(req.scope, hit.payload);
-          if (!req.cacheOnly && isOnline() && (req.cursor === null || hit.stale === true)) {
-            void fetchNetwork().then((fresh) => {
-              req.onRevalidated?.(fresh);
-            }).catch(() => undefined);
+        if (payload) {
+          const parsed = parseFeedPagePayload(req.scope, payload);
+          if (!req.cacheOnly && isOnline() && (req.cursor === null || stale)) {
+            const reval = fetchNetwork(req.signal, payload, hitKey).then((fresh) => {
+              if (!fresh.notModified) req.onRevalidated?.(fresh.page);
+              return fresh.notModified ? parsed : fresh.page;
+            });
+            if (req.priority === 'low') return reval;
+            void reval.catch(() => undefined);
           }
           return parsed;
         }
@@ -493,74 +727,9 @@ export function createHttpHistoryApi(opts: {
       } else if (req.cacheOnly) {
         throw offlineUncachedErr();
       }
-      return fetchNetwork(req.signal);
+      return (await fetchNetwork(req.signal)).page;
     },
   };
-}
-
-/** Marks an image attachment thumbnail button as unavailable offline (idempotent). */
-export function markAttachmentOffline(
-  doc: Document,
-  btn: HTMLButtonElement,
-  img: HTMLImageElement,
-  name: string,
-): void {
-  if (btn.dataset['offline'] === '1') return;
-  btn.dataset['offline'] = '1';
-  btn.disabled = true;
-  btn.setAttribute('aria-label', `${name} — Unavailable offline`);
-  img.hidden = true;
-  const chip = doc.createElement('span');
-  chip.className = 'swarm-att-offline';
-  chip.textContent = 'Unavailable offline';
-  btn.appendChild(chip);
-}
-
-/** Binds a blob/root-relative image URL via `ImpClient`, revoking object URLs on `sig` abort. */
-export function bindClientImage(
-  img: HTMLImageElement,
-  path: string,
-  client?: ImpClient,
-  sig?: AbortSignal,
-  blobId?: string,
-  onError?: () => void,
-): boolean {
-  const cl = client ?? getDefaultImpClient();
-  const cache = sig ? getSharedOfflineCache() : null;
-  let id = blobId ?? '';
-  if (!id && path.startsWith('/api/blobs/') && (cl.authKind === 'bearer' || cache) && sig) {
-    const raw = path.slice('/api/blobs/'.length);
-    if (raw && !/[/?#]/.test(raw)) {
-      try { id = decodeURIComponent(raw); } catch { return false; }
-      if (!id) return false;
-    }
-  }
-  if (cache && sig && SHA256_HEX_RE.test(id)) {
-    if (!sig.aborted) {
-      void cache.acquireBlobUrl(id, { signal: sig }).then((lease) => {
-        if (sig.aborted || !lease.safeInline) {
-          lease.release();
-          if (!sig.aborted) onError?.();
-          return;
-        }
-        img.src = lease.url;
-      }, () => { if (!sig.aborted) onError?.(); });
-    }
-    return true;
-  }
-  if (cl.authKind === 'bearer' && id && sig) {
-    if (!sig.aborted) {
-      void cl.fetchBlobObjectUrl(id, sig).then((u) => {
-        const rev = (): void => URL.revokeObjectURL(u);
-        if (sig.aborted) rev();
-        else { img.src = u; sig.addEventListener('abort', rev, { once: true }); }
-      }, () => { if (!sig.aborted) onError?.(); });
-    }
-    return true;
-  }
-  const target = path || `/api/blobs/${encodeURIComponent(id)}`;
-  img.src = target.startsWith('/') ? cl.resolveUrl(target) : target;
-  return true;
 }
 
 export const UNAVAILABLE_OFFLINE = 'Unavailable offline' as const;

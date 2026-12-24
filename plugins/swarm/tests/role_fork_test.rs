@@ -2820,3 +2820,239 @@ async fn unwrapped_primary_watcher_skips_self_fork_in_relay() {
     assert_eq!(bridge.role_fork().active_fork_count("lead"), 0);
     handle.shutdown_all().await;
 }
+
+const ROLE_FORK_SCOPED_PROBE_ENV: &str = "IMP_TEST_ROLE_FORK_SCOPED_PROBE";
+
+#[test]
+fn role_fork_scoped_register_spec_probe_entry() {
+    let Ok(raw) = std::env::var(ROLE_FORK_SCOPED_PROBE_ENV) else {
+        return;
+    };
+    let cfg: Value = serde_json::from_str(&raw).unwrap();
+    let principal = cfg["principal"].as_str().unwrap();
+    let store = in_memory_store();
+    configure_swarm_store(&store);
+    if let Some(node) = cfg.get("node").filter(|v| !v.is_null()) {
+        let tags: Vec<String> = serde_json::from_value(node["tags"].clone()).unwrap();
+        store
+            .node_put(
+                &impromptu_store::human_caller(),
+                NodePutReq {
+                    id: Some(format!("agent:{principal}")),
+                    tags,
+                    body: node["body"].clone(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    } else if cfg["deleted"].as_bool().unwrap_or(false) {
+        impromptu_swarm::actor_upsert_host_spawn(
+            &store,
+            &Caller::new(principal),
+            ActorUpsertReq { id: Some(principal.into()), ..Default::default() },
+            &[],
+        )
+        .unwrap();
+        impromptu_swarm::actor_delete(&store, &impromptu_store::human_caller(), principal).unwrap();
+    }
+    let before = store.node_get(&format!("agent:{principal}")).unwrap().map(|n| n.version);
+    let spec = impromptu_swarm::StoreAgentSpec {
+        model: Some("lead/m".into()),
+        command: Some("imp".into()),
+        args: vec!["--principal".into(), principal.into()],
+        cwd: None,
+    };
+    if let Err(err) =
+        impromptu_swarm::register_agent_spec(&store, principal, Some("lead"), &spec, Some("lead/m"))
+    {
+        let after = store.node_get(&format!("agent:{principal}")).unwrap().map(|n| n.version);
+        assert_eq!(after, before, "failed scoped register_agent_spec must not mutate store");
+        eprintln!("{err}");
+        std::process::exit(42);
+    }
+}
+
+fn run_role_fork_scoped_register_spec(
+    store: &Store,
+    principal: &str,
+    deleted: bool,
+) -> Result<(), String> {
+    let node = store
+        .node_get(&format!("agent:{principal}"))
+        .unwrap()
+        .map(|n| json!({ "tags": n.tags, "body": n.body }));
+    let payload = json!({ "principal": principal, "node": node, "deleted": deleted });
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "role_fork_scoped_register_spec_probe_entry", "--nocapture"])
+        .env(ROLE_FORK_SCOPED_PROBE_ENV, payload.to_string())
+        .env(
+            impromptu_store::STORE_AUTH_TOKEN_ENV,
+            format!("agent:{principal}.{}", "c".repeat(64)),
+        )
+        .output()
+        .unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        assert_eq!(out.status.code(), Some(42), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_and_deleted_role_fork_resists_late_resurrection_until_host_respawn() {
+    use impromptu_store::human_caller;
+    use impromptu_swarm::{
+        actor_delete, actor_upsert_host_spawn, is_retired_actor, promote_turn_activity,
+        promote_turn_thinking, record_turn_end, record_turn_start, register_agent_tools,
+        set_working_on, touch_actor_heartbeat, touch_actor_heartbeat_online_if,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = new_store();
+
+    let gate = dir.path().join("gate");
+    let bin = write_gated_fake_imp(&dir.path().join("bin"), &gate);
+    let tape = dir.path().join("state/impromptu/tapes/sess-1.jsonl");
+    write_tape(&tape, "sess-1:turn-1");
+
+    let fork_cfg = RoleForkConfig::default().with_role(
+        "lead",
+        RoleForkPolicy { supports_fork: true, max_forks: 2, ..RoleForkPolicy::default() },
+    );
+    let h = build_harness(store.clone(), "lead", bin, dir.path().join("spawn"), fork_cfg);
+
+    // Register busy trunk `lead` with committed turn 1 and fork a parallel user wake.
+    put_post(&store, "thread-a", "human:alice", "question a");
+    put_post(&store, "thread-b", "human:alice", "question b");
+    seed_trunk(&store, "lead", "lead", Some("sess-1:turn-1"), Some(&tape));
+    set_trunk_busy(&store, "lead", "thread-a");
+
+    let wake = emit_wake(
+        &store,
+        "lead",
+        "human:alice",
+        json!({
+            "from": "human:alice",
+            "kind": "message",
+            "node_id": "thread-b",
+            "thread_id": "thread-b",
+        }),
+    );
+    let dec = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:lead", &wake, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: fork_id, .. } = dec else {
+        panic!("expected busy trunk user wake to spawn a fork, got {dec:?}");
+    };
+    wait_until("fork started", Duration::from_secs(5), || {
+        gate.join(format!("started-{fork_id}")).is_file()
+    })
+    .await;
+
+    // While live, the host-spawned fork passes scoped-child `register_agent_spec`.
+    run_role_fork_scoped_register_spec(&store, &fork_id, false)
+        .expect("live host-spawned fork must pass scoped register_agent_spec");
+
+    // Release the fork so `on_child_exit` -> `retire_fork_actor` retires it.
+    std::fs::write(gate.join(format!("release-{fork_id}")), "0").unwrap();
+    wait_until("fork retired", Duration::from_secs(5), || {
+        actor_get(&store, &fork_id).unwrap().as_ref().is_some_and(is_fork_actor_retired)
+    })
+    .await;
+
+    let retired = actor_get(&store, &fork_id).unwrap().unwrap();
+    assert!(is_fork_actor(&retired) && is_fork_actor_retired(&retired) && is_retired_actor(&retired));
+    assert!(retired.offline);
+    let retired_hb = retired.heartbeat_ms;
+    let retired_ver = retired.version;
+
+    append_tape_turn(&tape, "sess-1", 2, "sess-1:turn-2", "completed");
+    let late_cp = TurnCheckpoint {
+        status: Some("completed".into()),
+        turn: Some(2),
+        session_id: Some("sess-1".into()),
+        tape_path: Some(tape.to_string_lossy().into_owned()),
+        trace_id: Some("imp-1000-1700000000000-2".into()),
+        prefix_path: None,
+    };
+    let exercise_late_writes =
+        |store: Store, fid: String, cp: TurnCheckpoint, deleted: bool| async move {
+            let fc = Caller::new(&fid);
+            touch_actor_heartbeat(&store, &fid);
+            touch_actor_heartbeat_online_if(&store, &fid, || true);
+            assert!(record_turn_start(&store, &fid, &json!({ "node_id": "thread-b" }), Some(3))
+                .unwrap()
+                .is_none());
+            assert!(promote_turn_thinking(&store, &fid).unwrap().is_none());
+            assert!(promote_turn_activity(&store, &fid).unwrap().is_none());
+            assert!(record_turn_end(&store, &fid, Some(4)).unwrap().is_none());
+            assert!(!record_actor_turn_checkpoint(&store, &fid, &cp).unwrap());
+            assert!(set_working_on(&store, &fc, Some("thread-b")).is_err());
+            assert!(actor_upsert(
+                &store,
+                &fc,
+                ActorUpsertReq {
+                    id: Some(fid.clone()),
+                    working_on: Some("thread-b".into()),
+                    meta: Some(json!({ "status": "online" })),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+            let mut ctx = Context::new();
+            let router = impromptu_store::StoreRouter::new(store.clone(), fc);
+            register_agent_tools(&mut ctx, &router);
+            let upsert_fn = ctx.funcs.into_iter().find(|f| f.name == "agent_upsert").unwrap();
+            assert!(upsert_fn
+                .invoke(
+                    impromptu_core::Input::new(
+                        "agent_upsert",
+                        impromptu_core::Event::new("tool.call", json!({ "meta": { "status": "online" } })),
+                        1,
+                    ),
+                    None,
+                )
+                .await
+                .is_err());
+            assert!(run_role_fork_scoped_register_spec(&store, &fid, deleted).is_err());
+        };
+
+    exercise_late_writes(store.clone(), fork_id.clone(), late_cp.clone(), false).await;
+
+    let still_retired = actor_get(&store, &fork_id).unwrap().unwrap();
+    assert!(still_retired.offline && is_fork_actor_retired(&still_retired));
+    assert_eq!(still_retired.heartbeat_ms, retired_hb);
+    assert_eq!(still_retired.version, retired_ver);
+    assert!(!still_retired.is_turn_active() && still_retired.working_on.is_none());
+    assert!(still_retired.meta.get("last_committed_turn_id").is_none());
+
+    // Delete the fork actor -> all late writes fail closed and leave `actor_get == None`.
+    assert!(actor_delete(&store, &human_caller(), &fork_id).unwrap());
+    exercise_late_writes(store.clone(), fork_id.clone(), late_cp.clone(), true).await;
+    assert!(actor_get(&store, &fork_id).unwrap().is_none());
+
+    // Live trunk `lead` remains unaffected, and an explicit host spawn cleanly reactivates.
+    assert!(record_actor_turn_checkpoint(&store, "lead", &late_cp).unwrap());
+    let respawned = actor_upsert_host_spawn(
+        &store,
+        &Caller::new(&fork_id),
+        ActorUpsertReq {
+            id: Some(fork_id.clone()),
+            tags: vec!["ephemeral".into(), fork_of_tag("lead")],
+            handles: vec!["role:lead".into()],
+            meta: Some(json!({ "ephemeral": true, "fork_of": "lead" })),
+            ..Default::default()
+        },
+        &["role:lead".into()],
+    )
+    .unwrap();
+    assert!(!respawned.offline && !is_retired_actor(&respawned));
+    assert!(record_actor_turn_checkpoint(&store, &fork_id, &late_cp).unwrap());
+    run_role_fork_scoped_register_spec(&store, &fork_id, false).unwrap();
+
+    h.spawn.shutdown_all().await;
+}
