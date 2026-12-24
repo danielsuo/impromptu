@@ -1039,3 +1039,223 @@ export function attachVisibleListVirtualizer(
     disconnect,
   };
 }
+
+const STABLE_TOUCH_DEFER_MAX_MS = 4_000;
+
+export interface StableScrollBodyOptions {
+  readonly body: HTMLElement;
+  /** Active scroll container (defaults to `body`; e.g. an enclosing `<imp-drawer>`). */
+  readonly getScroller?: () => HTMLElement | null;
+  /** Safety cap (ms) before flushing a swap deferred during an active touch gesture (default 4000). */
+  readonly deferMaxMs?: number;
+}
+
+export interface StableScrollCommitOptions {
+  /** Identity of the rendered view/tab; changing it applies immediately and resets `scrollTop` to 0. */
+  readonly key: string;
+  /** Optional hidden closure/callback version token appended to the DOM snapshot. */
+  readonly token?: string;
+  /** Bypass active-touch deferral for synchronous user-initiated mutations. */
+  readonly immediate?: boolean;
+}
+
+export interface StableScrollBodyHandle {
+  /** Attaches passive document touch tracking scoped to `signal` (replaces any prior binding). */
+  bind(signal: AbortSignal): void;
+  /**
+   * Builds candidate content into a detached stage (whose post-commit `querySelector*` calls
+   * delegate to the live `body`), skips identical renders, defers same-key updates during active
+   * touch gestures, swaps via insert-before-remove preserving `scrollTop`, and resets `scrollTop`
+   * on key changes. `build` may return an extra closure-revision token.
+   */
+  commit(
+    opts: StableScrollCommitOptions,
+    build: (target: HTMLElement) => string | void,
+  ): 'applied' | 'noop' | 'deferred';
+  /** Clears cached key/snapshot and any deferred swap (optionally resetting `scrollTop` to 0). */
+  reset(resetScroll?: boolean): void;
+}
+
+function pushTok(out: string[], s: string): void {
+  out.push(String(s.length), ':', s);
+}
+
+function snapOptions(list: readonly unknown[], out: string[]): void {
+  out.push('[', String(list.length), ':');
+  for (const item of list) {
+    if (!item || typeof item !== 'object') { pushTok(out, String(item)); continue; }
+    const r = item as Record<string, unknown>;
+    pushTok(out, String(r['value'] ?? ''));
+    pushTok(out, String(r['label'] ?? ''));
+    out.push(r['disabled'] ? '1' : '0');
+    if (Array.isArray(r['options'])) snapOptions(r['options'], out);
+  }
+  out.push(']');
+}
+
+function snapNode(node: Node, out: string[]): void {
+  const nt = node.nodeType;
+  if (nt !== 1) {
+    out.push('N', String(nt), ':');
+    pushTok(out, node.nodeValue ?? '');
+    return;
+  }
+  const el = node as Element;
+  const tag = el.tagName;
+  out.push('E');
+  pushTok(out, tag);
+  const attrs = el.attributes;
+  out.push(String(attrs.length), ':');
+  for (let i = 0; i < attrs.length; i++) {
+    const a = attrs[i]!;
+    pushTok(out, a.name);
+    pushTok(out, a.value);
+  }
+  const rec = el as unknown as Record<string, unknown>;
+  if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag.includes('-')) && typeof rec['value'] === 'string') {
+    out.push('V');
+    pushTok(out, rec['value']);
+  }
+  if (typeof rec['checked'] === 'boolean') out.push(rec['checked'] ? 'C1' : 'C0');
+  if (Array.isArray(rec['options'])) snapOptions(rec['options'], out);
+  const kids = el.childNodes;
+  out.push('(', String(kids.length), ':');
+  for (let i = 0; i < kids.length; i++) snapNode(kids[i]!, out);
+  out.push(')');
+}
+
+/**
+ * Keeps a scrollable detail/sheet body stable across background refreshes without forcing
+ * `*_render.ts` callers to touch `scrollTop` or timers directly.
+ */
+export function createStableScrollBody(opts: StableScrollBodyOptions): StableScrollBodyHandle {
+  const { body, getScroller } = opts;
+  const deferMaxMs = opts.deferMaxMs ?? STABLE_TOUCH_DEFER_MAX_MS;
+  const scroller = (): HTMLElement => getScroller?.() ?? body;
+  let curKey: string | null = null;
+  let curSig = '';
+  let touchActive = false;
+  let bindAc: AbortController | null = null;
+  let gestureAc: AbortController | null = null;
+  let deferTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let pending: { readonly key: string; readonly sig: string; readonly stage: HTMLElement } | null = null;
+
+  const clearPending = (): void => {
+    pending = null;
+    if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+  };
+
+  const containsTarget = (host: HTMLElement, target: EventTarget | null): boolean =>
+    target === host || (target !== null && typeof (target as Node).nodeType === 'number' && typeof host.contains === 'function' && host.contains(target as Node));
+
+  const apply = (key: string, sig: string, stage: HTMLElement, preserve: boolean): void => {
+    clearPending();
+    const sc = scroller();
+    const prevTop = preserve ? sc.scrollTop : 0;
+    const old = Array.from(body.childNodes);
+    const frag = body.ownerDocument.createDocumentFragment();
+    frag.append(...Array.from(stage.childNodes));
+    body.append(frag);
+    for (const n of old) n.remove();
+    curKey = key;
+    curSig = sig;
+    if (preserve) {
+      if (sc.scrollTop !== prevTop) sc.scrollTop = prevTop;
+    } else {
+      if (sc.scrollTop !== 0) sc.scrollTop = 0;
+      if (body !== sc && body.scrollTop !== 0) body.scrollTop = 0;
+    }
+  };
+
+  const clearGesture = (): void => {
+    touchActive = false;
+    if (deferTimer !== null) { clearTimeout(deferTimer); deferTimer = null; }
+    if (gestureAc) { const g = gestureAc; gestureAc = null; g.abort(); }
+  };
+
+  const endTouch = (): void => {
+    clearGesture();
+    if (!pending || flushTimer !== null) return;
+    // Defer one macrotask so a tap's trailing click lands on the original connected control.
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      const next = pending;
+      if (!next || touchActive) return;
+      const ae = body.ownerDocument?.activeElement ?? null;
+      if (
+        (ae && containsTarget(body, ae) && isEditableElement(ae)) ||
+        body.querySelector('[role="combobox"][aria-expanded="true"]') !== null
+      ) {
+        clearPending();
+        return;
+      }
+      apply(next.key, next.sig, next.stage, curKey === next.key);
+    }, 0);
+  };
+
+  return {
+    bind(signal) {
+      bindAc?.abort();
+      bindAc = null;
+      if (signal.aborted) return;
+      const doc = body.ownerDocument;
+      if (!doc || typeof doc.addEventListener !== 'function') return;
+      const win = doc.defaultView;
+      const ac = (bindAc = new AbortController());
+      const stop = (): void => { clearGesture(); clearPending(); if (bindAc === ac) bindAc = null; };
+      ac.signal.addEventListener('abort', stop, { once: true });
+      signal.addEventListener('abort', () => ac.abort(), { once: true, signal: ac.signal });
+      doc.addEventListener('touchstart', (ev: TouchEvent) => {
+        if (!containsTarget(body, ev.target) && !containsTarget(scroller(), ev.target)) return;
+        if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+        clearGesture();
+        touchActive = true;
+        deferTimer = setTimeout(endTouch, deferMaxMs);
+        const gac = (gestureAc = new AbortController());
+        const gopt = { passive: true, capture: true, signal: gac.signal } as const;
+        doc.addEventListener('touchend', (te: TouchEvent) => { if (!te.touches?.length) endTouch(); }, gopt);
+        doc.addEventListener('touchcancel', endTouch, gopt);
+        win?.addEventListener?.('blur', endTouch, { passive: true, signal: gac.signal });
+        doc.addEventListener('visibilitychange', () => { if (doc.hidden) endTouch(); }, { passive: true, signal: gac.signal });
+      }, { passive: true, capture: true, signal: ac.signal });
+    },
+    commit(cOpts, build) {
+      const stage = body.ownerDocument.createElement('div');
+      const origQs = stage.querySelector.bind(stage);
+      const origQsa = stage.querySelectorAll.bind(stage);
+      let built = false;
+      stage.querySelector = ((sel: string) => (built ? body.querySelector(sel) : origQs(sel))) as typeof stage.querySelector;
+      stage.querySelectorAll = ((sel: string) => (built ? body.querySelectorAll(sel) : origQsa(sel))) as typeof stage.querySelectorAll;
+      const extra = build(stage);
+      built = true;
+      const parts: string[] = [];
+      pushTok(parts, cOpts.token ?? '');
+      pushTok(parts, typeof extra === 'string' ? extra : '');
+      const kids = stage.childNodes;
+      parts.push(String(kids.length), ':');
+      for (let i = 0; i < kids.length; i++) snapNode(kids[i]!, parts);
+      const sig = parts.join('');
+      const sameKey = curKey === cOpts.key;
+      if (sameKey && curSig === sig && (body.firstChild !== null || stage.firstChild === null)) {
+        clearPending();
+        return 'noop';
+      }
+      if (sameKey && touchActive && !cOpts.immediate) {
+        pending = { key: cOpts.key, sig, stage };
+        return 'deferred';
+      }
+      apply(cOpts.key, sig, stage, sameKey);
+      return 'applied';
+    },
+    reset(resetScroll = false) {
+      clearPending();
+      curKey = null;
+      curSig = '';
+      if (!resetScroll) return;
+      const sc = scroller();
+      if (sc.scrollTop !== 0) sc.scrollTop = 0;
+      if (body !== sc && body.scrollTop !== 0) body.scrollTop = 0;
+    },
+  };
+}

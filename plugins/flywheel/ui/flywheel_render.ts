@@ -19,20 +19,27 @@ import {
 } from '@imp/components/omnibox_search';
 import { type AxisSpec, type ImpPlot, type PlotMark, definePlot } from '@imp/components/plot';
 import { ImpPopover } from '@imp/components/popover';
+import { type StableScrollBodyHandle, createStableScrollBody } from '@imp/components/scroll_helpers';
 import { ImpSheet } from '@imp/components/sheet';
 import { defineSkeleton } from '@imp/components/skeleton';
 import { defineStateCard } from '@imp/components/state_card';
 import {
   FlywheelHealthRenderer,
+  clampCount as intCount,
+  defaultSuiteDrawerTab,
   describeHealthSuite,
   evaluateHealthFreshness,
   extractTaskRefs,
+  hEl,
   isHealthSuiteActive,
   normalizeTriageCounts,
   parseHealthViolation,
   presentHealthSuite,
   renderInlineDagPreview,
   renderSuiteDrawerContent,
+  setData,
+  setTxt as setText,
+  syncKids as syncChildren,
   type FlywheelHealthData,
   type FlywheelHealthFindingAction,
   type FlywheelHealthGateSummary,
@@ -842,14 +849,17 @@ function el<K extends keyof HTMLElementTagNameMap>(
   className?: string,
   text?: string,
 ): HTMLElementTagNameMap[K] {
-  const n = doc.createElement(tag);
-  if (className) n.className = className;
-  if (text !== undefined) n.textContent = text;
+  const n = hEl(doc, tag, className, text);
+  if (tag === 'button') (n as HTMLButtonElement).type = 'button';
   return n;
 }
 
-function setText(n: Node, text: string): void {
-  if (n.textContent !== text) n.textContent = text;
+function iconEl(doc: Document, name: string, hidden = false): HTMLElement {
+  const ic = doc.createElement('imp-icon');
+  ic.setAttribute('name', name);
+  ic.setAttribute('size', 'sm');
+  if (hidden) ic.setAttribute('aria-hidden', 'true');
+  return ic;
 }
 
 /** Single plain-text or inline-code token produced by {@link splitInlineCodeSpans}. */
@@ -971,42 +981,6 @@ const KPI_CRUMB_LABELS: Readonly<Record<FlywheelKpiExplainId, string>> = Object.
   cycle: 'Cycle Time',
   revision: 'Live Revision',
 });
-
-function setData(n: HTMLElement, key: string, val: string | null): void {
-  if (val === null) {
-    if (key in n.dataset) delete n.dataset[key];
-  } else if (n.dataset[key] !== val) {
-    n.dataset[key] = val;
-  }
-}
-
-function syncChildren(parent: HTMLElement, next: readonly HTMLElement[]): void {
-  const cur = parent.children;
-  if (cur.length === next.length) {
-    let same = true;
-    for (let i = 0; i < next.length; i++) {
-      if (cur[i] !== next[i]) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return;
-  }
-  const keep = new Set<Element>(next);
-  for (let i = cur.length - 1; i >= 0; i--) {
-    const ch = cur[i]!;
-    if (!keep.has(ch)) ch.remove();
-  }
-  for (let i = 0; i < next.length; i++) {
-    const want = next[i]!;
-    const at = parent.children[i] ?? null;
-    if (at !== want) parent.insertBefore(want, at);
-  }
-}
-
-function intCount(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
-}
 
 function formatDur(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '—';
@@ -2142,7 +2116,8 @@ export class ImpFlywheelView extends HTMLElement {
   private _drawerOpener: HTMLElement | null = null;
   private _drawerClosingSync = false;
   private _drawerRenderKey = '';
-  private _suiteTab: FlywheelSuiteDrawerTab = 'findings';
+  private _cbGen = 0;
+  private _suiteTab: FlywheelSuiteDrawerTab | null = null;
   private _suiteBaselineOpen = false;
   private _suiteFindingsPage = 1;
   private _suiteExpandedRunTs: number | null = null;
@@ -2220,8 +2195,8 @@ export class ImpFlywheelView extends HTMLElement {
   private _workspace: HTMLElement | null = null;
   private _drawer: ImpDrawer | null = null;
   private _sheet: ImpSheet | null = null;
-  private _drawerKicker: HTMLElement | null = null;
   private _drawerBody: HTMLElement | null = null;
+  private _drawerStable: StableScrollBodyHandle | null = null;
   private _pop: ImpPopover | null = null;
   private _popBody: HTMLElement | null = null;
   private _popKind:
@@ -2271,25 +2246,28 @@ export class ImpFlywheelView extends HTMLElement {
     this._disposeSearch = null;
     this._lastCrumbSig = '';
     this.closeFilters();
-    if (this._drawer?.open) {
-      this._drawerClosingSync = true;
-      this._drawer.close('programmatic', undefined, { restoreFocus: false });
-      this._drawerClosingSync = false;
-    }
-    if (this._sheet?.open) {
-      this._drawerClosingSync = true;
-      this._sheet.close('programmatic');
+    this._withDrawerSync(() => {
+      if (this._drawer?.open) this._drawer.close('programmatic', undefined, { restoreFocus: false });
+      if (this._sheet?.open) this._sheet.close('programmatic');
+    });
+  }
+
+  private _withDrawerSync(fn: () => void): void {
+    this._drawerClosingSync = true;
+    try {
+      fn();
+    } finally {
       this._drawerClosingSync = false;
     }
   }
 
   private _bindAttentionSwipe(): void {
     this._gestureAc?.abort();
-    this._gestureAc = null;
-    const list = this._attentionList;
-    if (!list) return;
     const ac = new AbortController();
     this._gestureAc = ac;
+    this._drawerStable?.bind(ac.signal);
+    const list = this._attentionList;
+    if (!list) return;
     let active: {
       ref: AttentionRowRefs;
       bindingId: string;
@@ -2777,6 +2755,7 @@ export class ImpFlywheelView extends HTMLElement {
 
   setCallbacks(cb: FlywheelViewCallbacks): void {
     this._cb = cb;
+    this._cbGen += 1;
     if (this._built) this._render();
   }
 
@@ -2929,19 +2908,14 @@ export class ImpFlywheelView extends HTMLElement {
     const changed = this._setDrawerTargetInternal(target, opener ?? null, opts?.emit !== false);
     if (this._built) this._render();
     if (opts?.focusDrawer && (changed || opener)) {
-      if (!this._mobileLayout && this._drawer?.open && this._drawerDocked) {
-        const initial =
-          this._drawer.querySelector<HTMLElement>(
-            '[data-initial-focus], .fw-drawer-tab[aria-selected="true"], .fw-drawer-body button:not([disabled]), .imp-drawer-close',
-          ) ?? null;
-        initial?.focus({ preventScroll: true });
-      } else if (this._mobileLayout && this._sheet?.open) {
-        const initial =
-          this._sheet.querySelector<HTMLElement>(
-            '[data-initial-focus], .fw-drawer-tab[aria-selected="true"], .fw-drawer-body button:not([disabled]), .imp-sheet-close',
-          ) ?? null;
-        initial?.focus({ preventScroll: true });
-      }
+      const host = this._mobileLayout
+        ? (this._sheet?.open ? this._sheet : null)
+        : (this._drawer?.open && this._drawerDocked ? this._drawer : null);
+      host
+        ?.querySelector<HTMLElement>(
+          '[data-initial-focus], .fw-drawer-tab[aria-selected="true"], .fw-drawer-body button:not([disabled]), .imp-drawer-close, .imp-sheet-close',
+        )
+        ?.focus({ preventScroll: true });
     }
   }
 
@@ -2960,11 +2934,7 @@ export class ImpFlywheelView extends HTMLElement {
       this._sheetControlsSig = '';
       this._pendingControlFocusSlot = null;
       this._armedKey = null;
-      if (this._sheet?.open) {
-        this._drawerClosingSync = true;
-        this._sheet.close('programmatic');
-        this._drawerClosingSync = false;
-      }
+      if (this._sheet?.open) this._withDrawerSync(() => this._sheet!.close('programmatic'));
       if (this._built) this._render();
       if (restore) this._ensureRestoredFocus(auxOpener, null);
       return true;
@@ -2982,16 +2952,10 @@ export class ImpFlywheelView extends HTMLElement {
     this._overrideFocusPending = false;
     if (this._armedKey?.startsWith('drawer_')) this._armedKey = null;
     if (this._dagPreview) this._dagPreview = null;
-    if (this._drawer?.open) {
-      this._drawerClosingSync = true;
-      this._drawer.close('programmatic', undefined, { restoreFocus: restore && !wasDocked });
-      this._drawerClosingSync = false;
-    }
-    if (this._sheet?.open) {
-      this._drawerClosingSync = true;
-      this._sheet.close('programmatic');
-      this._drawerClosingSync = false;
-    }
+    this._withDrawerSync(() => {
+      if (this._drawer?.open) this._drawer.close('programmatic', undefined, { restoreFocus: restore && !wasDocked });
+      if (this._sheet?.open) this._sheet.close('programmatic');
+    });
     if (this._built) this._render();
     if (opts?.emit !== false) this._cb.onDrawerChange?.(null);
     if (restore) {
@@ -3079,7 +3043,7 @@ export class ImpFlywheelView extends HTMLElement {
     this._drawerRenderKey = '';
     this._armedKey = null;
     this._dagPreview = null;
-    this._suiteTab = 'findings';
+    this._suiteTab = null;
     this._suiteBaselineOpen = false;
     this._suiteFindingsPage = 1;
     this._suiteExpandedRunTs = null;
@@ -3401,9 +3365,9 @@ export class ImpFlywheelView extends HTMLElement {
     this._healthCard!.hidden = true;
     if (this._popBody) syncChildren(this._popBody, []);
     this._drawerRenderKey = '';
+    this._drawerStable?.reset();
     this._sheetControlsSig = '';
     if (this._drawerBody) syncChildren(this._drawerBody, []);
-    if (this._drawerKicker) setText(this._drawerKicker, '');
     if (this._drawer && this._drawer.title !== '') this._drawer.title = '';
     if (this._sheet && this._sheet.title !== '') this._sheet.title = '';
     if (this._lazyTrends) {
@@ -3446,7 +3410,6 @@ export class ImpFlywheelView extends HTMLElement {
     b0Title.append(dot, headline);
     const b0Meta = el(doc, 'div', 'fw-band0-meta');
     const revBtn = el(doc, 'button', 'fw-rev-pill');
-    revBtn.type = 'button';
     revBtn.dataset['kpiExplain'] = 'revision';
     revBtn.hidden = true;
     revBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id: 'revision' }, revBtn));
@@ -3462,7 +3425,6 @@ export class ImpFlywheelView extends HTMLElement {
     winSeg.setAttribute('aria-label', 'Observation window');
     for (const wid of WINDOWS) {
       const b = el(doc, 'button', 'fw-seg-btn', wid);
-      b.type = 'button';
       b.dataset['window'] = wid;
       b.addEventListener('click', () => {
         if (this._windowId === wid) return;
@@ -3473,7 +3435,6 @@ export class ImpFlywheelView extends HTMLElement {
     }
 
     const searchClearChip = el(doc, 'button', 'fw-filter-pill');
-    searchClearChip.type = 'button';
     searchClearChip.dataset['action'] = 'clear-search-filter';
     searchClearChip.hidden = true;
     searchClearChip.addEventListener('click', () => {
@@ -3483,33 +3444,26 @@ export class ImpFlywheelView extends HTMLElement {
     });
 
     const filterBtn = el(doc, 'button', 'fw-btn', 'Filters');
-    filterBtn.type = 'button';
     filterBtn.dataset['action'] = 'filters';
     filterBtn.setAttribute('aria-haspopup', 'dialog');
     filterBtn.addEventListener('click', () => this._togglePopover({ type: 'filters' }, filterBtn));
 
     const mobileWinBtn = el(doc, 'button', 'fw-btn fw-mobile-win-btn', this._windowId);
-    mobileWinBtn.type = 'button';
     mobileWinBtn.dataset['action'] = 'mobile-window';
     mobileWinBtn.setAttribute('aria-haspopup', 'dialog');
     mobileWinBtn.hidden = true;
     mobileWinBtn.addEventListener('click', () => this._openAuxSheet('window', mobileWinBtn));
 
     const controlsBtn = el(doc, 'button', 'fw-btn', 'Controls');
-    controlsBtn.type = 'button';
     controlsBtn.dataset['action'] = 'controls';
     controlsBtn.setAttribute('aria-haspopup', 'dialog');
     controlsBtn.addEventListener('click', () => this._togglePopover({ type: 'controls' }, controlsBtn));
 
     const refreshBtn = el(doc, 'button', 'fw-icon-btn');
-    refreshBtn.type = 'button';
     refreshBtn.dataset['action'] = 'refresh';
     refreshBtn.setAttribute('aria-label', 'Refresh Flywheel');
     refreshBtn.title = 'Refresh Flywheel';
-    const rIcon = doc.createElement('imp-icon');
-    rIcon.setAttribute('name', 'refresh-cw');
-    rIcon.setAttribute('size', 'sm');
-    refreshBtn.append(rIcon);
+    refreshBtn.append(iconEl(doc, 'refresh-cw'));
     refreshBtn.addEventListener('click', () => this._cb.onRefresh?.());
 
     b0End.append(searchClearChip, winSeg, mobileWinBtn, filterBtn, controlsBtn, refreshBtn);
@@ -3522,17 +3476,12 @@ export class ImpFlywheelView extends HTMLElement {
     statusStrip.hidden = true;
     const statusStripText = el(doc, 'span', 'fw-status-strip-text');
     const statusStripRetry = el(doc, 'button', 'fw-btn', 'Retry');
-    statusStripRetry.type = 'button';
     statusStripRetry.dataset['action'] = 'status-retry';
     statusStripRetry.addEventListener('click', () => this._cb.onRefresh?.());
     const statusStripDismiss = el(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
-    statusStripDismiss.type = 'button';
     statusStripDismiss.dataset['action'] = 'dismiss-status';
     statusStripDismiss.setAttribute('aria-label', 'Dismiss status');
-    const sIcon = doc.createElement('imp-icon');
-    sIcon.setAttribute('name', 'x');
-    sIcon.setAttribute('size', 'sm');
-    statusStripDismiss.append(sIcon);
+    statusStripDismiss.append(iconEl(doc, 'x'));
     statusStripDismiss.addEventListener('click', () => {
       if (!this._lastStatusKind) return;
       this._dismissedStatusKind = this._lastStatusKind;
@@ -3551,13 +3500,9 @@ export class ImpFlywheelView extends HTMLElement {
     noticeBar.hidden = true;
     const noticeText = el(doc, 'span', 'fw-notice-text');
     const noticeDismiss = el(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
-    noticeDismiss.type = 'button';
     noticeDismiss.dataset['action'] = 'dismiss-notice';
     noticeDismiss.setAttribute('aria-label', 'Dismiss notice');
-    const nIcon = doc.createElement('imp-icon');
-    nIcon.setAttribute('name', 'x');
-    nIcon.setAttribute('size', 'sm');
-    noticeDismiss.append(nIcon);
+    noticeDismiss.append(iconEl(doc, 'x'));
     noticeDismiss.addEventListener('click', () => {
       const cur = this._actionError ?? (this._data ? this._error : null);
       if (!cur) return;
@@ -3591,7 +3536,6 @@ export class ImpFlywheelView extends HTMLElement {
     const b1Title = el(doc, 'h2', 'fw-section-title', 'Needs You');
     const b1Acts = el(doc, 'div', 'fw-row-actions');
     const resolvedBtn = el(doc, 'button', 'fw-link-btn');
-    resolvedBtn.type = 'button';
     resolvedBtn.dataset['action'] = 'resolved-triage';
     resolvedBtn.hidden = true;
     resolvedBtn.addEventListener('click', () => {
@@ -3602,7 +3546,6 @@ export class ImpFlywheelView extends HTMLElement {
       this._togglePopover({ type: 'resolved' }, resolvedBtn);
     });
     const unparkAllBtn = el(doc, 'button', 'fw-btn');
-    unparkAllBtn.type = 'button';
     unparkAllBtn.dataset['action'] = 'unpark-all';
     unparkAllBtn.hidden = true;
     unparkAllBtn.addEventListener('click', (ev) => this._handleUnparkAll(ev));
@@ -3611,7 +3554,6 @@ export class ImpFlywheelView extends HTMLElement {
     const attentionList = el(doc, 'div', 'fw-attention-list');
     attentionList.setAttribute('role', 'list');
     const attentionMore = el(doc, 'button', 'fw-disclosure-btn fw-more-btn');
-    attentionMore.type = 'button';
     attentionMore.dataset['action'] = 'toggle-all-attention';
     attentionMore.hidden = true;
     attentionMore.addEventListener('click', () => {
@@ -3636,7 +3578,6 @@ export class ImpFlywheelView extends HTMLElement {
       const tile = el(doc, 'div', 'fw-stage-tile');
       tile.dataset['stage'] = sp.id;
       const btn = el(doc, 'button', 'fw-stage-btn');
-      btn.type = 'button';
       btn.dataset['stageSelect'] = sp.id;
       const label = el(doc, 'span', 'fw-stage-label', sp.label);
       const count = el(doc, 'span', 'fw-stage-count', '0');
@@ -3663,14 +3604,10 @@ export class ImpFlywheelView extends HTMLElement {
         this._render();
       });
       const infoBtn = el(doc, 'button', 'fw-kpi-info-btn');
-      infoBtn.type = 'button';
       infoBtn.dataset['kpiExplain'] = sp.id;
       infoBtn.setAttribute('aria-label', `Explain ${sp.label}`);
       infoBtn.title = `Explain ${sp.label}`;
-      const iIcon = doc.createElement('imp-icon');
-      iIcon.setAttribute('name', 'info');
-      iIcon.setAttribute('size', 'sm');
-      infoBtn.append(iIcon);
+      infoBtn.append(iconEl(doc, 'info'));
       infoBtn.addEventListener('click', () => this._togglePopover({ type: 'kpi', id: sp.id }, infoBtn));
       tile.append(btn, infoBtn);
       this._stageRefs.set(sp.id, { wrap: tile, btn, label, count, sub, infoBtn });
@@ -3686,7 +3623,6 @@ export class ImpFlywheelView extends HTMLElement {
     ];
     for (const ls of laneSpecs) {
       const btn = el(doc, 'button', 'fw-lane-pill');
-      btn.type = 'button';
       btn.dataset['lane'] = ls.id;
       btn.setAttribute('aria-haspopup', 'dialog');
       const lDot = el(doc, 'span', 'fw-lane-dot');
@@ -3706,7 +3642,6 @@ export class ImpFlywheelView extends HTMLElement {
       laneBar.append(btn);
     }
     const cycleBtn = el(doc, 'button', 'fw-lane-pill fw-cycle-pill');
-    cycleBtn.type = 'button';
     cycleBtn.dataset['kpiExplain'] = 'cycle';
     cycleBtn.setAttribute('aria-haspopup', 'dialog');
     const cycleName = el(doc, 'span', 'fw-lane-name', 'Cycle');
@@ -3723,11 +3658,8 @@ export class ImpFlywheelView extends HTMLElement {
     autoFixCard.setAttribute('aria-label', 'Swarm Auto-Fixing');
     autoFixCard.hidden = true;
     const afToggle = el(doc, 'button', 'fw-disclosure-btn fw-autofix-head');
-    afToggle.type = 'button';
     afToggle.dataset['action'] = 'toggle-autofix';
-    const afIcon = doc.createElement('imp-icon');
-    afIcon.setAttribute('name', 'chevron-right');
-    afIcon.setAttribute('size', 'sm');
+    const afIcon = iconEl(doc, 'chevron-right');
     const afLabel = el(doc, 'span', 'fw-disclosure-label', 'Swarm Auto-Fixing');
     afToggle.append(afIcon, afLabel);
     afToggle.addEventListener('click', () => {
@@ -3747,12 +3679,9 @@ export class ImpFlywheelView extends HTMLElement {
     itemsCard.dataset['band'] = 'items';
     itemsCard.setAttribute('aria-label', 'Pipeline Items');
     const itemsToggle = el(doc, 'button', 'fw-fold-toggle');
-    itemsToggle.type = 'button';
     itemsToggle.dataset['action'] = 'toggle-items';
     itemsToggle.setAttribute('aria-expanded', 'false');
-    const itemsIcon = doc.createElement('imp-icon');
-    itemsIcon.setAttribute('name', 'chevron-right');
-    itemsIcon.setAttribute('size', 'sm');
+    const itemsIcon = iconEl(doc, 'chevron-right');
     const itemsTitle = el(doc, 'span', 'fw-fold-title', 'Pipeline Items');
     const itemsSummary = el(doc, 'span', 'fw-fold-meta');
     itemsToggle.append(itemsIcon, itemsTitle, itemsSummary);
@@ -3770,7 +3699,6 @@ export class ImpFlywheelView extends HTMLElement {
     itemsSeg.setAttribute('aria-label', 'Pipeline item category');
     for (const tab of ['action', 'active', 'deps', 'landed'] as const) {
       const b = el(doc, 'button', 'fw-seg-btn');
-      b.type = 'button';
       b.dataset['itemsTab'] = tab;
       b.addEventListener('click', () => {
         this._itemsTab = tab;
@@ -3782,7 +3710,6 @@ export class ImpFlywheelView extends HTMLElement {
       itemsSeg.append(b);
     }
     const stageChip = el(doc, 'button', 'fw-filter-pill');
-    stageChip.type = 'button';
     stageChip.dataset['action'] = 'clear-stage-filter';
     stageChip.hidden = true;
     stageChip.addEventListener('click', () => {
@@ -3820,7 +3747,6 @@ export class ImpFlywheelView extends HTMLElement {
     const itemsEmpty = el(doc, 'div', 'fw-empty-slot');
     itemsEmpty.hidden = true;
     const itemsMore = el(doc, 'button', 'fw-disclosure-btn fw-more-btn');
-    itemsMore.type = 'button';
     itemsMore.dataset['action'] = 'more-items';
     itemsMore.hidden = true;
     itemsMore.addEventListener('click', () => {
@@ -3835,12 +3761,9 @@ export class ImpFlywheelView extends HTMLElement {
     trendsCard.dataset['band'] = 'trends';
     trendsCard.setAttribute('aria-label', 'Trends and Dwell');
     const trendsToggle = el(doc, 'button', 'fw-fold-toggle');
-    trendsToggle.type = 'button';
     trendsToggle.dataset['action'] = 'toggle-trends';
     trendsToggle.setAttribute('aria-expanded', 'false');
-    const trendsIcon = doc.createElement('imp-icon');
-    trendsIcon.setAttribute('name', 'chevron-right');
-    trendsIcon.setAttribute('size', 'sm');
+    const trendsIcon = iconEl(doc, 'chevron-right');
     const trendsTitle = el(doc, 'span', 'fw-fold-title', 'Trends & Dwell');
     const trendsSummary = el(doc, 'span', 'fw-fold-meta');
     trendsToggle.append(trendsIcon, trendsTitle, trendsSummary);
@@ -3878,29 +3801,17 @@ export class ImpFlywheelView extends HTMLElement {
     drawer.pin = this._drawerDocked ? 'docked' : 'none';
     drawer.modal = !this._drawerDocked;
     drawer.hidden = true;
-    const drawerKicker = el(doc, 'div', 'fw-drawer-kicker');
     const drawerBody = el(doc, 'div', 'fw-drawer-body');
-    drawer.append(drawerKicker, drawerBody);
-    drawer.addEventListener(
-      'keydown',
-      (ev) => {
-        if (
-          ev.key === 'Escape' &&
-          !ev.metaKey &&
-          !ev.ctrlKey &&
-          !ev.altKey &&
-          !ev.shiftKey &&
-          this._armedKey !== null
-        ) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          this.disarmPendingConfirm();
-        }
-      },
-      { capture: true },
-    );
-    drawer.addEventListener('imp-close', () => {
-      if (this._drawerClosingSync || this._drawerTarget === null) return;
+    drawer.append(drawerBody);
+    const onDetailEsc = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape' && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && this._armedKey !== null) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        this.disarmPendingConfirm();
+      }
+    };
+    const onDetailClose = (fromSheet: boolean): void => {
+      if (this._drawerTarget === null) return;
       const prevTarget = this._drawerTarget;
       const opener = this._drawerOpener;
       const wasDocked = this._drawerDocked;
@@ -3913,7 +3824,12 @@ export class ImpFlywheelView extends HTMLElement {
       this._dagPreview = null;
       this._render();
       this._cb.onDrawerChange?.(null);
-      if (wasDocked) this._restoreOpenerFocus(opener, prevTarget);
+      if (fromSheet) this._ensureRestoredFocus(opener, prevTarget);
+      else if (wasDocked) this._restoreOpenerFocus(opener, prevTarget);
+    };
+    drawer.addEventListener('keydown', onDetailEsc, { capture: true });
+    drawer.addEventListener('imp-close', () => {
+      if (!this._drawerClosingSync) onDetailClose(false);
     });
 
     // Unified Mobile Bottom Sheet (`specs/flywheel.md`: `< 768 px` replacement for
@@ -3926,24 +3842,7 @@ export class ImpFlywheelView extends HTMLElement {
     sheet.modal = true;
     sheet.dismissible = true;
     sheet.hidden = true;
-    sheet.addEventListener(
-      'keydown',
-      (ev) => {
-        if (
-          ev.key === 'Escape' &&
-          !ev.metaKey &&
-          !ev.ctrlKey &&
-          !ev.altKey &&
-          !ev.shiftKey &&
-          this._armedKey !== null
-        ) {
-          ev.preventDefault();
-          ev.stopImmediatePropagation();
-          this.disarmPendingConfirm();
-        }
-      },
-      { capture: true },
-    );
+    sheet.addEventListener('keydown', onDetailEsc, { capture: true });
     sheet.addEventListener('imp-close', () => {
       if (this._drawerClosingSync) return;
       if (this._mobileAuxSheet !== null && this._drawerTarget === null) {
@@ -3958,27 +3857,15 @@ export class ImpFlywheelView extends HTMLElement {
         this._ensureRestoredFocus(auxOpener, null);
         return;
       }
-      if (this._drawerTarget === null) return;
-      const prevTarget = this._drawerTarget;
-      const opener = this._drawerOpener;
-      this._drawerTarget = null;
-      this._drawerOpener = null;
-      this._drawerRenderKey = '';
-      this._overrideDraftReason = '';
-      this._overrideFocusPending = false;
-      this._armedKey = null;
-      this._dagPreview = null;
-      this._render();
-      this._cb.onDrawerChange?.(null);
-      this._ensureRestoredFocus(opener, prevTarget);
+      onDetailClose(true);
     });
 
     const workspace = el(doc, 'div', 'fw-workspace');
     wrap.append(band0, outboxBanner, stateWrap, mainStack, pop);
-    workspace.append(wrap, drawer);
-    scroll.append(workspace);
+    scroll.append(wrap);
+    workspace.append(scroll, drawer);
     // Keep the fixed mobile sheet outside `.fw-scroll` so scrolled snapshot transforms never clip it.
-    this.replaceChildren(scroll, statusStrip, noticeBar, sheet);
+    this.replaceChildren(workspace, statusStrip, noticeBar, sheet);
 
     this._verdictDot = dot;
     this._verdictHeadline = headline;
@@ -4030,8 +3917,11 @@ export class ImpFlywheelView extends HTMLElement {
     this._workspace = workspace;
     this._drawer = drawer;
     this._sheet = sheet;
-    this._drawerKicker = drawerKicker;
     this._drawerBody = drawerBody;
+    this._drawerStable = createStableScrollBody({
+      body: drawerBody,
+      getScroller: () => (this._mobileLayout ? this._drawerBody : this._drawer),
+    });
     this._pop = pop;
     this._popBody = popBody;
   }
@@ -4269,7 +4159,6 @@ export class ImpFlywheelView extends HTMLElement {
           if (this._stateCardActions?.parentElement === sc) this._stateCardActions.remove();
           if (!retryBtn) {
             retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Retry');
-            retryBtn.type = 'button';
             retryBtn.slot = 'actions';
             retryBtn.dataset['action'] = 'state-retry';
             retryBtn.addEventListener('click', () => this._cb.onRefresh?.());
@@ -4545,7 +4434,6 @@ export class ImpFlywheelView extends HTMLElement {
     const acts = el(doc, 'div');
     acts.dataset['slot'] = 'actions';
     const btn = el(doc, 'button', 'fw-btn', 'Clear filter');
-    btn.type = 'button';
     btn.dataset['action'] = 'clear-filter';
     btn.addEventListener('click', () => this._clearActiveFilters());
     acts.append(btn);
@@ -4859,7 +4747,6 @@ export class ImpFlywheelView extends HTMLElement {
       },
     ): HTMLButtonElement => {
       const b = el(doc, 'button', opts?.primary ? 'fw-btn fw-btn-primary' : 'fw-btn', label);
-      b.type = 'button';
       b.dataset['attentionAction'] = actionTag;
       b.disabled = Boolean(opts?.disabled);
       if (opts?.armed) b.dataset['armed'] = 'true';
@@ -5075,7 +4962,6 @@ export class ImpFlywheelView extends HTMLElement {
     chip.append(label);
     if (entry.status === 'queued' && this._cb.onUndoQueuedTriage) {
       const undoBtn = el(doc, 'button', 'fw-btn fw-queued-undo', 'Undo');
-      undoBtn.type = 'button';
       undoBtn.dataset['attentionAction'] = 'undo-queued';
       undoBtn.dataset['clientOpId'] = entry.clientOpId;
       undoBtn.setAttribute(
@@ -5147,7 +5033,6 @@ export class ImpFlywheelView extends HTMLElement {
       const acts = el(doc, 'div', 'fw-row-actions');
       if (c.currentRevision && this._cb.onResolveTriageConflict) {
         const applyBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-        applyBtn.type = 'button';
         applyBtn.dataset['conflictAction'] = 'apply-latest';
         applyBtn.dataset['clientOpId'] = c.clientOpId;
         applyBtn.addEventListener('click', () => {
@@ -5157,7 +5042,6 @@ export class ImpFlywheelView extends HTMLElement {
       }
       if (this._cb.onResolveTriageConflict) {
         const keepBtn = el(doc, 'button', 'fw-btn', 'Keep server');
-        keepBtn.type = 'button';
         keepBtn.dataset['conflictAction'] = 'take-server';
         keepBtn.dataset['clientOpId'] = c.clientOpId;
         keepBtn.addEventListener('click', () => {
@@ -5182,7 +5066,6 @@ export class ImpFlywheelView extends HTMLElement {
       const acts = el(doc, 'div', 'fw-row-actions');
       if (this._cb.onDismissQueuedTriage) {
         const dismissBtn = el(doc, 'button', 'fw-btn', 'Dismiss');
-        dismissBtn.type = 'button';
         dismissBtn.dataset['outboxAction'] = 'dismiss';
         dismissBtn.dataset['clientOpId'] = u.clientOpId;
         dismissBtn.addEventListener('click', () => {
@@ -5215,6 +5098,49 @@ export class ImpFlywheelView extends HTMLElement {
     return true;
   }
 
+  private _buildConflictNodes(
+    doc: Document,
+    attr: 'attentionAction' | 'triageAction',
+    oc: FlywheelQueuedTriageEntry | null,
+    direct: NonNullable<FlywheelViewStatePatch['triageConflict']> | null,
+    isExt: boolean,
+    prefix = '',
+  ): HTMLElement[] {
+    if (oc) {
+      const revText = oc.currentRevision ? ` (${oc.currentRevision.slice(0, 12)})` : '';
+      const out: HTMLElement[] = [
+        el(doc, 'span', 'fw-conflict-msg', `Needs review · Source updated${revText} — server state kept.`),
+      ];
+      const add = (cls: string, label: string, act: string, res: 'apply-latest' | 'take-server'): void => {
+        const b = el(doc, 'button', cls, label);
+        b.dataset[attr] = act;
+        b.addEventListener('click', () => this._cb.onResolveTriageConflict?.(oc, res));
+        out.push(b);
+      };
+      if (this._cb.onResolveTriageConflict) {
+        if (oc.currentRevision) add('fw-btn fw-btn-primary', 'Confirm latest', 'confirm-conflict', 'apply-latest');
+        add('fw-btn', 'Keep server', 'dismiss-conflict', 'take-server');
+      }
+      return out;
+    }
+    const c = direct!;
+    const msg = el(
+      doc,
+      'span',
+      'fw-conflict-msg',
+      `${prefix}Source updated (${c.currentRevision.slice(0, 12)}) — confirm on latest revision?`,
+    );
+    const canQueueRetry = this._canQueueTriageRetry(c.retry, isExt);
+    const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
+    retryBtn.dataset[attr] = 'confirm-conflict';
+    retryBtn.disabled = !this._cb.onTriage || (this._offline && !canQueueRetry);
+    markOfflineTriageButton(retryBtn, this._offline, canQueueRetry);
+    retryBtn.addEventListener('click', () => {
+      this._cb.onTriage?.({ ...c.retry, expectedRevision: c.currentRevision });
+    });
+    return [msg, retryBtn];
+  }
+
   private _syncAttentionConflict(
     doc: Document,
     ref: AttentionRowRefs,
@@ -5232,60 +5158,16 @@ export class ImpFlywheelView extends HTMLElement {
       return;
     }
     ref.conflictBar.hidden = false;
-    if (direct) {
-      const msg = el(
-        doc,
-        'span',
-        'fw-conflict-msg',
-        `Needs review · Source updated (${direct.currentRevision.slice(0, 12)}) — confirm on latest revision?`,
-      );
-      const isExt =
-        isFlywheelExternalExecutor(it.executor_id) ||
-        Boolean(
-          this._triageDetail?.bindingId === direct.bindingId &&
+    const isExt = Boolean(
+      direct &&
+        (isFlywheelExternalExecutor(it.executor_id) ||
+          (this._triageDetail?.bindingId === direct.bindingId &&
             (this._triageDetail.externalExecutor ||
-              isFlywheelExternalExecutor(this._triageDetail.executorName)),
-        );
-      const canQueueRetry = this._canQueueTriageRetry(direct.retry, isExt);
-      const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-      retryBtn.type = 'button';
-      retryBtn.dataset['attentionAction'] = 'confirm-conflict';
-      retryBtn.disabled = !this._cb.onTriage || (this._offline && !canQueueRetry);
-      markOfflineTriageButton(retryBtn, this._offline, canQueueRetry);
-      retryBtn.addEventListener('click', () => {
-        this._cb.onTriage?.({ ...direct.retry, expectedRevision: direct.currentRevision });
-      });
-      ref.conflictBar.replaceChildren(msg, retryBtn);
-      return;
-    }
-    const oc = outboxC!;
-    const revText = oc.currentRevision ? ` (${oc.currentRevision.slice(0, 12)})` : '';
-    const msg = el(
-      doc,
-      'span',
-      'fw-conflict-msg',
-      `Needs review · Source updated${revText} — server state kept.`,
+              isFlywheelExternalExecutor(this._triageDetail.executorName)))),
     );
-    const children: HTMLElement[] = [msg];
-    if (oc.currentRevision && this._cb.onResolveTriageConflict) {
-      const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-      retryBtn.type = 'button';
-      retryBtn.dataset['attentionAction'] = 'confirm-conflict';
-      retryBtn.addEventListener('click', () => {
-        this._cb.onResolveTriageConflict?.(oc, 'apply-latest');
-      });
-      children.push(retryBtn);
-    }
-    if (this._cb.onResolveTriageConflict) {
-      const keepBtn = el(doc, 'button', 'fw-btn', 'Keep server');
-      keepBtn.type = 'button';
-      keepBtn.dataset['attentionAction'] = 'dismiss-conflict';
-      keepBtn.addEventListener('click', () => {
-        this._cb.onResolveTriageConflict?.(oc, 'take-server');
-      });
-      children.push(keepBtn);
-    }
-    ref.conflictBar.replaceChildren(...children);
+    ref.conflictBar.replaceChildren(
+      ...this._buildConflictNodes(doc, 'attentionAction', outboxC, direct, isExt, 'Needs review · '),
+    );
   }
 
   private _renderBand2(d: FlywheelDashboardData): void {
@@ -5511,7 +5393,6 @@ export class ImpFlywheelView extends HTMLElement {
         const title = el(doc, 'span', 'fw-autofix-title');
         const meta = el(doc, 'span', 'fw-autofix-meta');
         const taskBtn = el(doc, 'button', 'fw-btn', 'View Task');
-        taskBtn.type = 'button';
         const created: AutoFixRowRefs = { row, title, meta, taskBtn, taskId: '' };
         taskBtn.addEventListener('click', () => {
           if (created.taskId) {
@@ -5738,7 +5619,6 @@ export class ImpFlywheelView extends HTMLElement {
         if (isParked && this._cb.onControl) {
           const busy = this._busyKey === `control:unpark_task:${it.id}`;
           const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
-          ub.type = 'button';
           ub.disabled = this._offline || busy;
           markNeedsConnection(ub, this._offline);
           ub.addEventListener('click', () => {
@@ -5760,7 +5640,6 @@ export class ImpFlywheelView extends HTMLElement {
           aBtns.push(db);
         }
         const ob = el(doc, 'button', 'fw-btn', 'Open Task');
-        ob.type = 'button';
         ob.addEventListener('click', () => {
           const target =
             it.url && isSafeUrl(it.url) && it.url.startsWith('/?')
@@ -6102,12 +5981,8 @@ export class ImpFlywheelView extends HTMLElement {
       const h = el(doc, 'div', 'fw-pop-head');
       h.append(el(doc, 'span', 'fw-pop-title', title));
       const close = el(doc, 'button', 'fw-icon-btn');
-      close.type = 'button';
       close.setAttribute('aria-label', 'Close popover');
-      const xi = doc.createElement('imp-icon');
-      xi.setAttribute('name', 'x');
-      xi.setAttribute('size', 'sm');
-      close.append(xi);
+      close.append(iconEl(doc, 'x'));
       close.addEventListener('click', () => {
         this._popKind = null;
         this._popControlsSig = '';
@@ -6126,7 +6001,6 @@ export class ImpFlywheelView extends HTMLElement {
       const foot = el(doc, 'div', 'fw-pop-foot');
       foot.append(el(doc, 'span', 'fw-pop-scope', info.scope));
       const pinBtn = el(doc, 'button', 'fw-btn', 'Open in drawer');
-      pinBtn.type = 'button';
       pinBtn.dataset['kpiAction'] = 'open-drawer';
       pinBtn.addEventListener('click', () => {
         const anchor = this._pop?.anchor instanceof HTMLElement ? this._pop.anchor : null;
@@ -6178,7 +6052,6 @@ export class ImpFlywheelView extends HTMLElement {
       g.append(el(doc, 'span', 'fw-facet-label', label));
       const chips = el(doc, 'div', 'fw-facet-chips');
       const allBtn = el(doc, 'button', 'fw-btn', 'All');
-      allBtn.type = 'button';
       allBtn.dataset['controlSlot'] = `facet:${key}:all`;
       allBtn.setAttribute('aria-pressed', current === 'all' ? 'true' : 'false');
       setData(allBtn, 'active', current === 'all' ? 'true' : null);
@@ -6186,7 +6059,6 @@ export class ImpFlywheelView extends HTMLElement {
       chips.append(allBtn);
       for (const it of items) {
         const b = el(doc, 'button', 'fw-btn', it.label);
-        b.type = 'button';
         b.dataset['controlSlot'] = `facet:${key}:${it.id}`;
         const act = normalizeFlywheelFacet(it.id) === current;
         b.setAttribute('aria-pressed', act ? 'true' : 'false');
@@ -6204,7 +6076,6 @@ export class ImpFlywheelView extends HTMLElement {
     if (this._executor !== 'all' || this._source !== 'all') {
       const foot = el(doc, 'div', 'fw-pop-foot');
       const reset = el(doc, 'button', 'fw-btn', 'Reset filters');
-      reset.type = 'button';
       reset.dataset['action'] = 'reset-filters';
       reset.dataset['controlSlot'] = 'facet:reset';
       reset.addEventListener('click', () => this._cb.onResetFilters?.());
@@ -6333,13 +6204,7 @@ export class ImpFlywheelView extends HTMLElement {
     model: FlywheelControlsModel,
     includeView: boolean,
   ): HTMLElement[] {
-    const mkIcon = (name: string): HTMLElement => {
-      const ic = doc.createElement('imp-icon');
-      ic.setAttribute('name', name);
-      ic.setAttribute('size', 'sm');
-      ic.setAttribute('aria-hidden', 'true');
-      return ic;
-    };
+    const mkIcon = (name: string): HTMLElement => iconEl(doc, name, true);
     const mkActionBtn = (spec: FlywheelControlActionSpec): HTMLButtonElement => {
       const cls =
         spec.variant === 'primary'
@@ -6348,7 +6213,6 @@ export class ImpFlywheelView extends HTMLElement {
             ? 'fw-btn fw-btn-danger'
             : 'fw-btn';
       const b = el(doc, 'button', cls);
-      b.type = 'button';
       b.dataset['controlCmd'] = spec.cmd;
       b.dataset['controlSlot'] = spec.slot;
       b.disabled = spec.disabled;
@@ -6477,7 +6341,6 @@ export class ImpFlywheelView extends HTMLElement {
       const m = el(doc, 'div', 'fw-finding-main');
       const st = el(doc, 'span', 'fw-chip', it.triage_status === 'deferred' ? 'Snoozed' : 'Dismissed');
       const titleBtn = el(doc, 'button', 'fw-suite-title', it.title);
-      titleBtn.type = 'button';
       titleBtn.addEventListener('click', () => {
         const anchor = this._mobileLayout
           ? this._mobileAuxOpener
@@ -6499,7 +6362,6 @@ export class ImpFlywheelView extends HTMLElement {
           'fw-btn',
           busy ? 'Reopening…' : it.triage_status === 'deferred' ? 'Unsnooze' : 'Reopen',
         );
-        btn.type = 'button';
         btn.dataset['triageAction'] = 'reopen';
         btn.disabled = !this._cb.onTriage || (this._offline && !canQueue) || busy;
         markOfflineTriageButton(btn, this._offline, canQueue);
@@ -6524,72 +6386,68 @@ export class ImpFlywheelView extends HTMLElement {
     const doc = this.ownerDocument;
     const d = this._data;
     const prevKey = this._drawerRenderKey;
-    this._drawerRenderKey = `aux:${aux}`;
-    if (aux !== 'controls') {
-      this._sheetControlsSig = '';
-      this._pendingControlFocusSlot = null;
-    }
-    if (aux === 'window') {
-      this._setDrawerHeader('Observation Window', 'Time Window');
-      const winLabels: Readonly<Record<FlywheelWindowId, string>> = {
-        '6h': 'Last 6 hours (6h)',
-        '24h': 'Last 24 hours (24h)',
-        '4d': 'Last 4 days (4d)',
-        '7d': 'Last 7 days (7d)',
-      };
-      const note = el(
-        doc,
-        'p',
-        'fw-drawer-muted',
-        'Scopes Landed, Cycle, Train, and Trends. Live queue counts and Project Health stay current.',
-      );
-      const list = el(doc, 'div', 'fw-menu-list');
-      for (const wid of WINDOWS) {
-        const active = wid === this._windowId;
-        const label = winLabels[wid];
-        const b = el(doc, 'button', 'fw-menu-btn fw-win-option');
-        b.append(el(doc, 'span', 'fw-win-label', label));
-        if (active) {
-          const chk = doc.createElement('imp-icon');
-          chk.setAttribute('name', 'check');
-          chk.setAttribute('size', 'sm');
-          chk.setAttribute('aria-hidden', 'true');
-          b.append(chk);
-        }
-        b.type = 'button';
-        b.dataset['window'] = wid;
-        b.setAttribute('aria-pressed', active ? 'true' : 'false');
-        setData(b, 'active', active ? 'true' : null);
-        b.addEventListener('click', () => {
-          const anchor = this._mobileAuxOpener;
-          this._mobileAuxSheet = null;
-          this._mobileAuxOpener = null;
-          this._syncDrawerChrome();
-          this._cb.onSelectWindow?.(wid);
-          if (anchor?.isConnected) anchor.focus({ preventScroll: true });
-        });
-        list.append(b);
-      }
-      body.replaceChildren(note, list);
-      return;
-    }
-    if (aux === 'filters') {
-      this._setDrawerHeader('Flywheel Scope', 'Filters');
-      body.replaceChildren(...this._buildFiltersNodes(doc, d));
-      return;
-    }
+    const auxKey = `aux:${aux}`;
+    this._drawerRenderKey = auxKey;
     if (aux === 'controls') {
-      this._setDrawerHeader('Flywheel', 'Operator Controls');
+      this._setDrawerHeader('Operator Controls');
       const model = this._controlsModel(d, true);
-      if (prevKey === 'aux:controls' && this._sheetControlsSig === model.sig && body.firstElementChild !== null) {
+      if (prevKey === auxKey && this._sheetControlsSig === model.sig && body.firstElementChild !== null) {
         return;
       }
       this._sheetControlsSig = model.sig;
       this._replaceControlsBody(doc, body, this._buildControlsNodes(doc, d, model, true));
+      this._drawerStable?.reset(prevKey !== auxKey);
       return;
     }
-    this._setDrawerHeader('Triage History', 'Snoozed & Dismissed');
-    body.replaceChildren(...this._buildResolvedNodes(doc));
+    this._sheetControlsSig = '';
+    this._pendingControlFocusSlot = null;
+    if (prevKey === '') this._drawerStable?.reset();
+    this._drawerStable?.commit({ key: auxKey, token: String(this._cbGen) }, (t) => {
+      if (aux === 'window') {
+        this._setDrawerHeader('Time Window');
+        const winLabels: Readonly<Record<FlywheelWindowId, string>> = {
+          '6h': 'Last 6 hours (6h)',
+          '24h': 'Last 24 hours (24h)',
+          '4d': 'Last 4 days (4d)',
+          '7d': 'Last 7 days (7d)',
+        };
+        const note = el(
+          doc,
+          'p',
+          'fw-drawer-muted',
+          'Scopes Landed, Cycle, Train, and Trends. Live queue counts and Project Health stay current.',
+        );
+        const list = el(doc, 'div', 'fw-menu-list');
+        for (const wid of WINDOWS) {
+          const active = wid === this._windowId;
+          const b = el(doc, 'button', 'fw-menu-btn fw-win-option');
+          b.append(el(doc, 'span', 'fw-win-label', winLabels[wid]));
+          if (active) b.append(iconEl(doc, 'check', true));
+          b.dataset['window'] = wid;
+          b.setAttribute('aria-pressed', active ? 'true' : 'false');
+          setData(b, 'active', active ? 'true' : null);
+          b.addEventListener('click', () => {
+            const anchor = this._mobileAuxOpener;
+            this._mobileAuxSheet = null;
+            this._mobileAuxOpener = null;
+            this._syncDrawerChrome();
+            this._cb.onSelectWindow?.(wid);
+            if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+          });
+          list.append(b);
+        }
+        t.replaceChildren(note, list);
+        return;
+      }
+      if (aux === 'filters') {
+        this._setDrawerHeader('Filters');
+        t.replaceChildren(...this._buildFiltersNodes(doc, d));
+        return;
+      }
+      this._setDrawerHeader('Snoozed & Dismissed');
+      t.replaceChildren(...this._buildResolvedNodes(doc));
+      return (this._resolvedTriage ?? []).map((r) => `${r.binding_id}:${r.revision_fingerprint ?? ''}`).join('|');
+    });
   }
 
   private _kvRow(doc: Document, key: string, val: string): HTMLElement {
@@ -6599,9 +6457,6 @@ export class ImpFlywheelView extends HTMLElement {
   }
 
   private _mountDetailHost(host: HTMLElement): void {
-    if (this._drawerKicker && this._drawerKicker.parentElement !== host) {
-      host.append(this._drawerKicker);
-    }
     if (this._drawerBody && this._drawerBody.parentElement !== host) {
       host.append(this._drawerBody);
     }
@@ -6616,48 +6471,31 @@ export class ImpFlywheelView extends HTMLElement {
       setData(this._workspace!, 'drawerOpen', null);
       delete drawer.dataset['drawerKind'];
       delete drawer.dataset['drawerFocus'];
-      if (drawer.open) {
-        this._drawerClosingSync = true;
-        drawer.close('programmatic', undefined, { restoreFocus: false });
-        this._drawerClosingSync = false;
-      }
+      if (drawer.open) this._withDrawerSync(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
       if (!sheet) return;
       this._mountDetailHost(sheet);
       const hasAux = this._mobileAuxSheet !== null;
       const hasDetail = !hasAux && this._drawerTarget !== null && this._data !== null;
-      if (hasAux) {
-        delete sheet.dataset['drawerKind'];
-        delete sheet.dataset['drawerFocus'];
-        sheet.dataset['sheetAux'] = this._mobileAuxSheet!;
+      if (hasAux || hasDetail) {
+        setData(sheet, 'drawerKind', hasDetail ? this._drawerTarget!.kind : null);
+        setData(sheet, 'drawerFocus', hasDetail ? serializeFlywheelDrawerTarget(this._drawerTarget) : null);
+        setData(sheet, 'sheetAux', hasAux ? this._mobileAuxSheet : null);
         if (!sheet.open) {
-          this._drawerClosingSync = true;
-          const detent =
-            this._mobileAuxSheet === 'controls'
-              ? (FLYWHEEL_MOBILE_SHEET_DETENTS[1] ?? FLYWHEEL_MOBILE_SHEET_DETENTS[0]!)
-              : FLYWHEEL_MOBILE_SHEET_DETENTS[0]!;
-          sheet.snapTo(detent);
-          sheet.show();
-          this._drawerClosingSync = false;
-        }
-      } else if (hasDetail) {
-        delete sheet.dataset['sheetAux'];
-        sheet.dataset['drawerKind'] = this._drawerTarget!.kind;
-        sheet.dataset['drawerFocus'] = serializeFlywheelDrawerTarget(this._drawerTarget);
-        if (!sheet.open) {
-          this._drawerClosingSync = true;
-          sheet.snapTo(FLYWHEEL_MOBILE_SHEET_DETENTS[0]!);
-          sheet.show();
-          this._drawerClosingSync = false;
+          this._withDrawerSync(() => {
+            sheet.snapTo(
+              hasAux && this._mobileAuxSheet === 'controls'
+                ? (FLYWHEEL_MOBILE_SHEET_DETENTS[1] ?? FLYWHEEL_MOBILE_SHEET_DETENTS[0]!)
+                : FLYWHEEL_MOBILE_SHEET_DETENTS[0]!,
+            );
+            sheet.show();
+          });
         }
       } else {
         delete sheet.dataset['drawerKind'];
         delete sheet.dataset['drawerFocus'];
         delete sheet.dataset['sheetAux'];
-        if (sheet.open) {
-          this._drawerClosingSync = true;
-          sheet.close('programmatic');
-          this._drawerClosingSync = false;
-        }
+        this._drawerStable?.reset();
+        if (sheet.open) this._withDrawerSync(() => sheet.close('programmatic'));
       }
       this._syncControlsExpanded();
       return;
@@ -6667,11 +6505,7 @@ export class ImpFlywheelView extends HTMLElement {
       delete sheet.dataset['drawerKind'];
       delete sheet.dataset['drawerFocus'];
       delete sheet.dataset['sheetAux'];
-      if (sheet.open) {
-        this._drawerClosingSync = true;
-        sheet.close('programmatic');
-        this._drawerClosingSync = false;
-      }
+      if (sheet.open) this._withDrawerSync(() => sheet.close('programmatic'));
     }
     this._mobileAuxSheet = null;
     this._mobileAuxOpener = null;
@@ -6683,28 +6517,17 @@ export class ImpFlywheelView extends HTMLElement {
     if (drawer.modal !== wantModal) drawer.modal = wantModal;
     const open = this._drawerTarget !== null && this._data !== null;
     setData(this._workspace!, 'drawerOpen', open && this._drawerDocked ? 'true' : null);
+    setData(drawer, 'drawerKind', open ? this._drawerTarget!.kind : null);
+    setData(drawer, 'drawerFocus', open ? serializeFlywheelDrawerTarget(this._drawerTarget) : null);
     if (open) {
-      const focusStr = serializeFlywheelDrawerTarget(this._drawerTarget);
-      drawer.dataset['drawerKind'] = this._drawerTarget!.kind;
-      drawer.dataset['drawerFocus'] = focusStr;
-      if (!drawer.open) {
-        this._drawerClosingSync = true;
-        drawer.show();
-        this._drawerClosingSync = false;
-      }
+      if (!drawer.open) this._withDrawerSync(() => drawer.show());
     } else {
-      delete drawer.dataset['drawerKind'];
-      delete drawer.dataset['drawerFocus'];
-      if (drawer.open) {
-        this._drawerClosingSync = true;
-        drawer.close('programmatic', undefined, { restoreFocus: false });
-        this._drawerClosingSync = false;
-      }
+      this._drawerStable?.reset();
+      if (drawer.open) this._withDrawerSync(() => drawer.close('programmatic', undefined, { restoreFocus: false }));
     }
   }
 
-  private _setDrawerHeader(kicker: string, title: string): void {
-    if (this._drawerKicker) setText(this._drawerKicker, kicker);
+  private _setDrawerHeader(title: string): void {
     if (this._mobileLayout) {
       if (this._sheet && this._sheet.title !== title) this._sheet.title = title;
       return;
@@ -6712,7 +6535,7 @@ export class ImpFlywheelView extends HTMLElement {
     if (this._drawer && this._drawer.title !== title) this._drawer.title = title;
   }
 
-  private _renderDrawer(doc: Document, d: FlywheelDashboardData): void {
+  private _renderDrawer(doc: Document, d: FlywheelDashboardData, immediate = false): void {
     this._syncDrawerChrome();
     if (this._mobileLayout && this._mobileAuxSheet !== null) {
       this._renderAuxSheet();
@@ -6722,39 +6545,53 @@ export class ImpFlywheelView extends HTMLElement {
     const body = this._drawerBody;
     if (!target || !body) return;
 
-    // Preserve active typing inside a drawer/sheet form input across background SSE refreshes.
-    const focusKey = `${this._mobileLayout ? 'm' : 'd'}:${this._offline ? 'off' : 'on'}:${serializeFlywheelDrawerTarget(target)}`;
+    // Preserve active typing or open select inside a drawer/sheet across background SSE refreshes.
+    const ser = serializeFlywheelDrawerTarget(target);
+    const mode = this._mobileLayout ? 'm' : 'd';
+    const focusKey = `${mode}:${this._offline ? 'off' : 'on'}:${ser}`;
     const activeEl = doc.activeElement;
     if (
       this._drawerRenderKey === focusKey &&
-      activeEl instanceof HTMLElement &&
-      body.contains(activeEl) &&
-      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')
+      ((activeEl instanceof HTMLElement &&
+        body.contains(activeEl) &&
+        (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT')) ||
+        body.querySelector('imp-select[open]') !== null)
     ) {
       return;
     }
+    if (this._drawerRenderKey === '') this._drawerStable?.reset();
     this._drawerRenderKey = focusKey;
     this._sheetControlsSig = '';
     if (this._mobileLayout) this._pendingControlFocusSlot = null;
 
-    switch (target.kind) {
-      case 'suite':
-        this._renderSuiteDrawer(doc, d, target.id, body);
-        return;
-      case 'lane':
-        this._renderLaneDrawer(doc, d, target.id, target.batchId ?? null, body);
-        return;
-      case 'task':
-        this._renderTaskDrawer(doc, d, target.id, body);
-        return;
-      case 'triage':
-        this._renderTriageDrawer(doc, d, target.id, body);
-        return;
-      case 'kpi':
-        this._renderKpiDrawer(doc, d, target.id, body);
-        return;
-      default:
-        return;
+    if (target.kind === 'suite' && this._suiteTab === null) {
+      const suite = this._health?.suites.find((s) => s.suite_id === target.id);
+      if (suite) this._suiteTab = defaultSuiteDrawerTab(suite);
+    }
+    const key = `${mode}:${ser}${target.kind === 'suite' ? `:${this._suiteTab}` : ''}`;
+    this._drawerStable?.commit(
+      { key, token: String(this._cbGen), immediate: immediate || this._overrideFocusPending },
+      (t) => {
+        switch (target.kind) {
+          case 'suite':
+            return this._renderSuiteDrawer(doc, d, target.id, t);
+          case 'lane':
+            return this._renderLaneDrawer(doc, d, target.id, target.batchId ?? null, t);
+          case 'task':
+            return this._renderTaskDrawer(doc, d, target.id, t);
+          case 'triage':
+            return this._renderTriageDrawer(doc, d, target.id, t);
+          case 'kpi':
+            return this._renderKpiDrawer(doc, d, target.id, t);
+        }
+      },
+    );
+    if (this._overrideFocusPending) {
+      const inp = body.querySelector<HTMLInputElement>('input[data-lane-input="override-reason"]');
+      if (inp) {
+        this._overrideFocusPending = false;
+        inp.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -6763,10 +6600,10 @@ export class ImpFlywheelView extends HTMLElement {
     d: FlywheelDashboardData,
     suiteId: string,
     body: HTMLElement,
-  ): void {
+  ): string | void {
     const h = this._health;
     if (!h) {
-      this._setDrawerHeader('Project Health Suite', suiteId);
+      this._setDrawerHeader(suiteId);
       body.replaceChildren(
         el(
           doc,
@@ -6781,12 +6618,12 @@ export class ImpFlywheelView extends HTMLElement {
     }
     const suite = h.suites.find((s) => s.suite_id === suiteId);
     if (!suite) {
-      this._setDrawerHeader('Project Health Suite', suiteId);
+      this._setDrawerHeader(suiteId);
       body.replaceChildren(el(doc, 'div', 'fw-empty-line', `Suite "${suiteId}" was not found.`));
       return;
     }
     const desc = describeHealthSuite(suite);
-    this._setDrawerHeader('Project Health Suite', desc.title);
+    this._setDrawerHeader(desc.title);
     const promotedRev =
       h.live_promoted_rev ??
       h.current_promoted_rev ??
@@ -6794,11 +6631,12 @@ export class ImpFlywheelView extends HTMLElement {
       d.lane_health?.promote_lane?.live_promoted_rev ??
       null;
     const archiveKey = `drawer_archive:${suite.suite_id}`;
+    const tab = (this._suiteTab ??= defaultSuiteDrawerTab(suite));
     renderSuiteDrawerContent({
       doc,
       body,
       suite,
-      tab: this._suiteTab,
+      tab,
       baselineOpen: this._suiteBaselineOpen,
       findingsPage: this._suiteFindingsPage,
       expandedRunTs: this._suiteExpandedRunTs,
@@ -6817,23 +6655,30 @@ export class ImpFlywheelView extends HTMLElement {
       onSelectTab: (tab) => {
         if (this._suiteTab === tab) return;
         this._suiteTab = tab;
-        this._renderDrawer(doc, d);
+        this._renderDrawer(doc, this._data ?? d, true);
       },
       onToggleBaseline: () => {
         this._suiteBaselineOpen = !this._suiteBaselineOpen;
-        this._renderDrawer(doc, d);
+        this._renderDrawer(doc, this._data ?? d, true);
       },
       onShowMoreFindings: () => {
         this._suiteFindingsPage += 1;
-        this._renderDrawer(doc, d);
+        this._renderDrawer(doc, this._data ?? d, true);
       },
       onToggleRunError: (tsMs) => {
         this._suiteExpandedRunTs = this._suiteExpandedRunTs === tsMs ? null : tsMs;
-        this._renderDrawer(doc, d);
+        this._renderDrawer(doc, this._data ?? d, true);
       },
       onRunHealth: this._cb.onRunHealth ?? null,
       onLoadFullHealth: this._cb.onLoadFullHealth ?? null,
-      onTriageFinding: this._cb.onTriageFinding ?? null,
+      onTriageFinding: this._cb.onTriageFinding
+        ? (req) =>
+            this._cb.onTriageFinding?.(
+              req.action === 'defer'
+                ? { ...req, untilMs: (this._health?.now_ms ?? this._data?.now_ms ?? d.now_ms) + 7 * DAY_MS }
+                : req,
+            )
+        : null,
       onArchiveSuite: this._cb.onControl
         ? (sid, ev) =>
             this._armOrRun(archiveKey, ev, () => {
@@ -6855,6 +6700,18 @@ export class ImpFlywheelView extends HTMLElement {
       onSelectTriage: (bid, opener) => this.openDrawer({ kind: 'triage', id: bid }, opener),
       onNavigate: this._cb.onNavigate ?? null,
     });
+    const rr = suite.ratchet_resolution;
+    return [
+      suite.snapshot_version ?? '',
+      h.detail_full ? 1 : 0,
+      rr?.binding_id ?? '',
+      rr?.expected_revision ?? '',
+      this._dagPreview?.taskIds.join(',') ?? '',
+      this._suiteTab === 'runs' ? suite.history.map((r) => r.ts_ms).join(',') : '',
+      ...suite.open_violations.map(
+        (v) => `${v.fingerprint}:${v.resolution?.binding_id ?? ''}:${v.resolution?.expected_revision ?? ''}`,
+      ),
+    ].join('|');
   }
 
   private _renderLaneDrawer(
@@ -6865,55 +6722,75 @@ export class ImpFlywheelView extends HTMLElement {
     body: HTMLElement,
   ): void {
     const canCtrl = Boolean(this._cb.onControl) && !this._offline;
+    const mkChip = (text: string, tone?: string): HTMLElement => {
+      const c = el(doc, 'span', 'fw-chip', text);
+      if (tone) c.dataset['tone'] = tone;
+      return c;
+    };
+    const laneBtn = (
+      label: string,
+      action: string,
+      disabled: boolean,
+      onClick: (ev: MouseEvent) => void,
+      primary = false,
+    ): HTMLButtonElement => {
+      const b = el(doc, 'button', primary ? 'fw-btn fw-btn-primary' : 'fw-btn', label);
+      b.dataset['laneAction'] = action;
+      b.disabled = disabled;
+      markNeedsConnection(b, this._offline);
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    const trainActs = (lane: 'submit' | 'promote', label: string, paused: boolean): HTMLElement => {
+      const acts = el(doc, 'div', 'fw-drawer-actions');
+      const act = paused ? 'resume_train' : 'pause_train';
+      acts.append(
+        laneBtn(`Run ${label} Now`, 'kick_train', !canCtrl || paused, () => this._cb.onControl?.({ action: 'kick_train', lane }), true),
+        laneBtn(`${paused ? 'Resume' : 'Pause'} ${label}`, act, !canCtrl, () => this._cb.onControl?.({ action: act, lane })),
+      );
+      return acts;
+    };
+    const taskSec = (
+      title: string,
+      rows: ReadonlyArray<{ readonly id: string; readonly title: string; readonly tag: string; readonly tone?: string }>,
+      action?: string,
+    ): HTMLElement => {
+      const sec = el(doc, 'div', 'fw-drawer-section');
+      const list = el(doc, 'div', 'fw-finding-list');
+      for (const it of rows) {
+        const r = el(doc, 'div', 'fw-finding-row');
+        const b = el(doc, 'button', 'fw-suite-title', `${it.id} · ${it.title}`);
+        if (action) b.dataset['laneAction'] = action;
+        b.addEventListener('click', () => this.openDrawer({ kind: 'task', id: it.id }, b));
+        r.append(b, mkChip(it.tag, it.tone));
+        list.append(r);
+      }
+      sec.append(el(doc, 'h3', 'fw-subhead', `${title} (${rows.length})`), list);
+      return sec;
+    };
 
     if (laneId === 'submit') {
       const sl = d.lane_health?.submit_lane;
       const paused = sl?.paused === true;
       const prep = sl?.active_prep ?? null;
       const activeBatch = batchId ?? prep?.batch_id ?? null;
-      this._setDrawerHeader(
-        batchId ? 'Merge-Train Batch' : 'Lane Control',
-        batchId ? `Batch #${batchId}` : 'Submit Lane',
-      );
+      this._setDrawerHeader(batchId ? `Batch #${batchId}` : 'Submit Lane');
       const strip = el(doc, 'div', 'fw-drawer-strip');
-      const stChip = el(
-        doc,
-        'span',
-        'fw-chip',
-        paused ? 'Paused' : sl?.baseline_red ? 'Baseline red' : sl?.state ?? 'idle',
+      strip.append(
+        mkChip(
+          paused ? 'Paused' : sl?.baseline_red ? 'Baseline red' : sl?.state ?? 'idle',
+          sl?.baseline_red
+            ? 'danger'
+            : paused || sl?.state === 'backoff' || intCount(sl?.consecutive_errors) > 0
+              ? 'warn'
+              : prep || intCount(sl?.queued) > 0
+                ? 'accent'
+                : 'ok',
+        ),
       );
-      stChip.dataset['tone'] = sl?.baseline_red
-        ? 'danger'
-        : paused || sl?.state === 'backoff' || intCount(sl?.consecutive_errors) > 0
-          ? 'warn'
-          : prep || intCount(sl?.queued) > 0
-            ? 'accent'
-            : 'ok';
-      strip.append(stChip);
-      if (activeBatch) {
-        const bChip = el(doc, 'span', 'fw-chip', `#${activeBatch} · ${prep?.phase ?? 'active'}`);
-        bChip.dataset['tone'] = 'accent';
-        strip.append(bChip);
-      }
+      if (activeBatch) strip.append(mkChip(`#${activeBatch} · ${prep?.phase ?? 'active'}`, 'accent'));
 
-      const acts = el(doc, 'div', 'fw-drawer-actions');
-      const toggle = el(doc, 'button', 'fw-btn', paused ? 'Resume Submit' : 'Pause Submit');
-      toggle.type = 'button';
-      toggle.dataset['laneAction'] = paused ? 'resume_train' : 'pause_train';
-      toggle.disabled = !canCtrl;
-      markNeedsConnection(toggle, this._offline);
-      toggle.addEventListener('click', () => {
-        this._cb.onControl?.({ action: paused ? 'resume_train' : 'pause_train', lane: 'submit' });
-      });
-      const kick = el(doc, 'button', 'fw-btn fw-btn-primary', 'Run Submit Now');
-      kick.type = 'button';
-      kick.dataset['laneAction'] = 'kick_train';
-      kick.disabled = !canCtrl || paused;
-      markNeedsConnection(kick, this._offline);
-      kick.addEventListener('click', () => {
-        this._cb.onControl?.({ action: 'kick_train', lane: 'submit' });
-      });
-      acts.append(kick, toggle);
+      const acts = trainActs('submit', 'Submit', paused);
 
       const kv = el(doc, 'div', 'fw-kv-list');
       kv.append(
@@ -6958,36 +6835,20 @@ export class ImpFlywheelView extends HTMLElement {
             )
           : d.items.filter((i) => i.stage === 'approved').slice(0, 8);
       if (candidates.length > 0) {
-        const sec = el(doc, 'div', 'fw-drawer-section');
-        sec.append(
-          el(
-            doc,
-            'h3',
-            'fw-subhead',
-            batchTaskIds.length > 0 ? `Batch Candidates (${candidates.length})` : `Approved Queue (${candidates.length})`,
+        parts.push(
+          taskSec(
+            batchTaskIds.length > 0 ? 'Batch Candidates' : 'Approved Queue',
+            candidates.map((c) => ({ id: c.id, title: c.title, tag: c.change_ref ?? c.stage_label, tone: 'info' })),
+            'inspect-task',
           ),
         );
-        const list = el(doc, 'div', 'fw-finding-list');
-        for (const c of candidates) {
-          const r = el(doc, 'div', 'fw-finding-row');
-          const btn = el(doc, 'button', 'fw-suite-title', `${c.id} · ${c.title}`);
-          btn.type = 'button';
-          btn.dataset['laneAction'] = 'inspect-task';
-          btn.addEventListener('click', () => this.openDrawer({ kind: 'task', id: c.id }, btn));
-          const tag = el(doc, 'span', 'fw-chip', c.change_ref ?? c.stage_label);
-          tag.dataset['tone'] = 'info';
-          r.append(btn, tag);
-          list.append(r);
-        }
-        sec.append(list);
-        parts.push(sec);
       }
       body.replaceChildren(...parts);
       return;
     }
 
     if (laneId === 'promote') {
-      this._setDrawerHeader('Lane Control', 'Promote Lane');
+      this._setDrawerHeader('Promote Lane');
       const pl = d.lane_health?.promote_lane;
       const paused = pl?.paused === true;
       const culprit = pl?.blocked_culprit_rev ?? null;
@@ -6996,38 +6857,15 @@ export class ImpFlywheelView extends HTMLElement {
       const tip = pl?.target_tip ?? d.summary.promoting_target_tip ?? null;
 
       const strip = el(doc, 'div', 'fw-drawer-strip');
-      const stChip = el(
-        doc,
-        'span',
-        'fw-chip',
-        culprit ? `Blocked @${culprit}` : paused ? 'Paused' : pl?.state ?? 'idle',
+      strip.append(
+        mkChip(
+          culprit ? `Blocked @${culprit}` : paused ? 'Paused' : pl?.state ?? 'idle',
+          culprit ? 'danger' : paused ? 'warn' : intCount(pl?.promoting) > 0 ? 'accent' : 'ok',
+        ),
       );
-      stChip.dataset['tone'] = culprit ? 'danger' : paused ? 'warn' : intCount(pl?.promoting) > 0 ? 'accent' : 'ok';
-      strip.append(stChip);
-      if (live) {
-        const lChip = el(doc, 'span', 'fw-chip', `Live @${live}`);
-        lChip.dataset['tone'] = 'ok';
-        strip.append(lChip);
-      }
+      if (live) strip.append(mkChip(`Live @${live}`, 'ok'));
 
-      const acts = el(doc, 'div', 'fw-drawer-actions');
-      const kick = el(doc, 'button', 'fw-btn fw-btn-primary', 'Run Promote Now');
-      kick.type = 'button';
-      kick.dataset['laneAction'] = 'kick_train';
-      kick.disabled = !canCtrl || paused;
-      markNeedsConnection(kick, this._offline);
-      kick.addEventListener('click', () => {
-        this._cb.onControl?.({ action: 'kick_train', lane: 'promote' });
-      });
-      const toggle = el(doc, 'button', 'fw-btn', paused ? 'Resume Promote' : 'Pause Promote');
-      toggle.type = 'button';
-      toggle.dataset['laneAction'] = paused ? 'resume_train' : 'pause_train';
-      toggle.disabled = !canCtrl;
-      markNeedsConnection(toggle, this._offline);
-      toggle.addEventListener('click', () => {
-        this._cb.onControl?.({ action: paused ? 'resume_train' : 'pause_train', lane: 'promote' });
-      });
-      acts.append(kick, toggle);
+      const acts = trainActs('promote', 'Promote', paused);
 
       const kv = el(doc, 'div', 'fw-kv-list');
       kv.append(
@@ -7045,7 +6883,6 @@ export class ImpFlywheelView extends HTMLElement {
         parts.push(el(doc, 'pre', 'fw-run-error', pl.last_error));
       }
 
-      let overrideInput: HTMLInputElement | null = null;
       if (culprit && !paused) {
         const box = el(doc, 'div', 'fw-drawer-section fw-override-box');
         box.append(
@@ -7066,7 +6903,6 @@ export class ImpFlywheelView extends HTMLElement {
         inp.dataset['laneInput'] = 'override-reason';
         inp.setAttribute('aria-label', `Reason for overriding @${culprit}`);
         const submit = el(doc, 'button', 'fw-btn fw-btn-primary', `Override @${culprit}…`);
-        submit.type = 'button';
         submit.dataset['action'] = 'confirm_override_culprit';
         submit.disabled = !canCtrl || this._overrideDraftReason.trim().length === 0;
         markNeedsConnection(submit, this._offline);
@@ -7095,99 +6931,58 @@ export class ImpFlywheelView extends HTMLElement {
         });
         box.append(inp, submit);
         parts.push(box);
-        overrideInput = inp;
       }
 
       const promoting = d.items.filter((i) => i.stage === 'submitted').slice(0, 8);
       if (promoting.length > 0) {
-        const sec = el(doc, 'div', 'fw-drawer-section');
-        sec.append(el(doc, 'h3', 'fw-subhead', `Promoting (${promoting.length})`));
-        const list = el(doc, 'div', 'fw-finding-list');
-        for (const it of promoting) {
-          const r = el(doc, 'div', 'fw-finding-row');
-          const btn = el(doc, 'button', 'fw-suite-title', `${it.id} · ${it.title}`);
-          btn.type = 'button';
-          btn.addEventListener('click', () => this.openDrawer({ kind: 'task', id: it.id }, btn));
-          r.append(btn, el(doc, 'span', 'fw-chip', it.change_ref ?? 'Promoting'));
-          list.append(r);
-        }
-        sec.append(list);
-        parts.push(sec);
+        parts.push(taskSec('Promoting', promoting.map((it) => ({ id: it.id, title: it.title, tag: it.change_ref ?? 'Promoting' }))));
       }
 
       body.replaceChildren(...parts);
-      if (this._overrideFocusPending && overrideInput) {
-        this._overrideFocusPending = false;
-        overrideInput.focus({ preventScroll: true });
-      }
       return;
     }
 
     if (laneId === 'breaker') {
-      this._setDrawerHeader('Lane Control', 'Dispatch & Circuit Breaker');
+      this._setDrawerHeader('Dispatch & Circuit Breaker');
       const cb = d.lane_health?.circuit_breaker;
       const parked = cb?.parked_items ?? [];
       const paused = cb?.external_pause_active === true;
 
       const strip = el(doc, 'div', 'fw-drawer-strip');
-      const stChip = el(
-        doc,
-        'span',
-        'fw-chip',
-        cb?.circuit_open ? 'Circuit open' : paused ? 'Dispatch paused' : cb?.label ?? 'Closed (OK)',
+      strip.append(
+        mkChip(
+          cb?.circuit_open ? 'Circuit open' : paused ? 'Dispatch paused' : cb?.label ?? 'Closed (OK)',
+          cb?.circuit_open ? 'danger' : paused || parked.length > 0 ? 'warn' : 'ok',
+        ),
       );
-      stChip.dataset['tone'] = cb?.circuit_open
-        ? 'danger'
-        : paused || parked.length > 0
-          ? 'warn'
-          : 'ok';
-      strip.append(stChip);
 
       const acts = el(doc, 'div', 'fw-drawer-actions');
-      const dispBtn = el(doc, 'button', 'fw-btn', paused ? 'Resume Dispatch' : 'Pause Dispatch');
-      dispBtn.type = 'button';
-      dispBtn.dataset['laneAction'] = paused ? 'resume_dispatch' : 'pause_dispatch';
-      dispBtn.disabled = !canCtrl;
-      markNeedsConnection(dispBtn, this._offline);
-      dispBtn.addEventListener('click', () => {
-        this._cb.onControl?.({ action: paused ? 'resume_dispatch' : 'pause_dispatch' });
-      });
-      acts.append(dispBtn);
+      const dAct = paused ? 'resume_dispatch' : 'pause_dispatch';
+      acts.append(laneBtn(`${paused ? 'Resume' : 'Pause'} Dispatch`, dAct, !canCtrl, () => this._cb.onControl?.({ action: dAct })));
 
       if (cb?.circuit_open) {
         const busy = this._busyKey === 'control:reset_breaker';
-        const rb = el(
-          doc,
-          'button',
-          'fw-btn fw-btn-primary',
-          busy ? 'Resetting…' : 'Reset Breaker',
+        acts.append(
+          laneBtn(
+            busy ? 'Resetting…' : 'Reset Breaker',
+            'reset_breaker',
+            !canCtrl || busy,
+            (ev) => { if (ev.isTrusted) this._cb.onControl?.({ action: 'reset_breaker', confirmed: true }); },
+            true,
+          ),
         );
-        rb.type = 'button';
-        rb.dataset['laneAction'] = 'reset_breaker';
-        rb.disabled = !canCtrl || busy;
-        markNeedsConnection(rb, this._offline);
-        rb.addEventListener('click', (ev) => {
-          if (!ev.isTrusted) return;
-          this._cb.onControl?.({ action: 'reset_breaker', confirmed: true });
-        });
-        acts.append(rb);
       }
 
       if (parked.length >= 2) {
         const armed =
           parked.length <= FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD && this._armedKey === 'unpark_all';
-        const ua = el(
-          doc,
-          'button',
-          'fw-btn',
-          armed ? `Confirm Unpark All (${parked.length})` : `Unpark All (${parked.length})`,
+        const ua = laneBtn(
+          `${armed ? 'Confirm ' : ''}Unpark All (${parked.length})`,
+          'unpark_all',
+          !canCtrl || this._busyKey === 'control:unpark_all',
+          (ev) => this._handleUnparkAll(ev),
         );
-        ua.type = 'button';
-        ua.dataset['laneAction'] = 'unpark_all';
         if (armed) ua.dataset['armed'] = 'true';
-        ua.disabled = !canCtrl || this._busyKey === 'control:unpark_all';
-        markNeedsConnection(ua, this._offline);
-        ua.addEventListener('click', (ev) => this._handleUnparkAll(ev));
         acts.append(ua);
       }
 
@@ -7207,21 +7002,15 @@ export class ImpFlywheelView extends HTMLElement {
           const r = el(doc, 'div', 'fw-finding-row');
           const m = el(doc, 'div', 'fw-finding-main');
           const tBtn = el(doc, 'button', 'fw-suite-title', `${p.task_id}: ${p.title}`);
-          tBtn.type = 'button';
           tBtn.dataset['laneAction'] = 'inspect-parked';
           tBtn.addEventListener('click', () => this.openDrawer({ kind: 'task', id: p.task_id }, tBtn));
           m.append(tBtn);
           if (p.reason) m.append(el(doc, 'span', 'fw-drawer-muted', p.reason));
           const busy = this._busyKey === `control:unpark_task:${p.task_id}`;
-          const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
-          ub.type = 'button';
-          ub.dataset['laneAction'] = 'unpark_task';
-          ub.disabled = !canCtrl || busy;
-          markNeedsConnection(ub, this._offline);
-          ub.addEventListener('click', () => {
-            this._cb.onControl?.({ action: 'unpark_task', task_id: p.task_id });
-          });
-          r.append(m, ub);
+          r.append(
+            m,
+            laneBtn(busy ? 'Unparking…' : 'Unpark & Retry', 'unpark_task', !canCtrl || busy, () => this._cb.onControl?.({ action: 'unpark_task', task_id: p.task_id }), true),
+          );
           list.append(r);
         }
         sec.append(list);
@@ -7234,7 +7023,7 @@ export class ImpFlywheelView extends HTMLElement {
     // `lane:train`
     const mt = d.lane_health?.merge_train;
     const win = mt?.window ?? d.window;
-    this._setDrawerHeader('Lane Telemetry', `Merge Train (${win})`);
+    this._setDrawerHeader(`Merge Train (${win})`);
     const assembled = intCount(mt?.batches_assembled);
     const submitted = intCount(mt?.batches_submitted);
     const promoted = intCount(mt?.batches_promoted);
@@ -7273,21 +7062,17 @@ export class ImpFlywheelView extends HTMLElement {
     ];
     const recent = d.items.filter((i) => i.stage === 'submitted' || i.stage === 'landed').slice(0, 8);
     if (recent.length > 0) {
-      const sec = el(doc, 'div', 'fw-drawer-section');
-      sec.append(el(doc, 'h3', 'fw-subhead', `Recent Changes (${recent.length})`));
-      const list = el(doc, 'div', 'fw-finding-list');
-      for (const it of recent) {
-        const r = el(doc, 'div', 'fw-finding-row');
-        const btn = el(doc, 'button', 'fw-suite-title', `${it.id} · ${it.title}`);
-        btn.type = 'button';
-        btn.addEventListener('click', () => this.openDrawer({ kind: 'task', id: it.id }, btn));
-        const chip = el(doc, 'span', 'fw-chip', it.change_ref ?? it.stage_label);
-        chip.dataset['tone'] = it.stage === 'landed' ? 'ok' : 'accent';
-        r.append(btn, chip);
-        list.append(r);
-      }
-      sec.append(list);
-      parts.push(sec);
+      parts.push(
+        taskSec(
+          'Recent Changes',
+          recent.map((it) => ({
+            id: it.id,
+            title: it.title,
+            tag: it.change_ref ?? it.stage_label,
+            tone: it.stage === 'landed' ? 'ok' : 'accent',
+          })),
+        ),
+      );
     }
     parts.push(el(doc, 'div', 'fw-pop-scope', `Window: ${win}`));
     body.replaceChildren(...parts);
@@ -7306,7 +7091,7 @@ export class ImpFlywheelView extends HTMLElement {
     const td = this._taskDetail?.taskId === taskId ? this._taskDetail : null;
 
     const title = td?.title ?? qItem?.title ?? parked?.title ?? att?.title ?? taskId;
-    this._setDrawerHeader(`Task · ${taskId}`, title);
+    this._setDrawerHeader(title);
 
     const strip = el(doc, 'div', 'fw-drawer-strip');
     const stageLabel =
@@ -7324,7 +7109,7 @@ export class ImpFlywheelView extends HTMLElement {
         : qItem?.stage === 'landed' || td?.status === 'done'
           ? 'ok'
           : 'info';
-    strip.append(stChip);
+    strip.append(el(doc, 'code', 'fw-code-ref', taskId), stChip);
     const prio = td?.priority ?? qItem?.priority ?? parked?.priority ?? att?.priority ?? null;
     if (prio !== null && prio >= 0 && prio <= 4) {
       strip.append(el(doc, 'span', 'fw-chip', `P${prio}`));
@@ -7353,7 +7138,6 @@ export class ImpFlywheelView extends HTMLElement {
     if (isParked && this._cb.onControl) {
       const busy = this._busyKey === `control:unpark_task:${taskId}`;
       const ub = el(doc, 'button', 'fw-btn fw-btn-primary', busy ? 'Unparking…' : 'Unpark & Retry');
-      ub.type = 'button';
       ub.dataset['taskAction'] = 'unpark_task';
       ub.disabled = this._offline || busy;
       markNeedsConnection(ub, this._offline);
@@ -7368,13 +7152,11 @@ export class ImpFlywheelView extends HTMLElement {
       isParked ? 'fw-btn' : 'fw-btn fw-btn-primary',
       isDecision ? 'Decide in Tasks' : 'Open in Tasks',
     );
-    openBtn.type = 'button';
     openBtn.dataset['taskAction'] = 'open_tasks';
     openBtn.addEventListener('click', () => this._cb.onNavigate?.(tasksUrl));
     acts.append(openBtn);
     if (diffUrl) {
       const dBtn = el(doc, 'button', 'fw-btn', 'Open Diff');
-      dBtn.type = 'button';
       dBtn.dataset['taskAction'] = 'open_diff';
       dBtn.addEventListener('click', () => this._cb.onNavigate?.(diffUrl));
       acts.append(dBtn);
@@ -7477,7 +7259,6 @@ export class ImpFlywheelView extends HTMLElement {
             'fw-link-chip',
             `${e.id}${e.status ? ` (${e.status})` : ''}`,
           );
-          b.type = 'button';
           b.dataset['dagNode'] = e.id;
           b.dataset['terminal'] = e.terminal ? 'true' : 'false';
           b.title = e.title || e.id;
@@ -7506,7 +7287,6 @@ export class ImpFlywheelView extends HTMLElement {
         );
         if (this._cb.onPreviewDagSync) {
           const syncBtn = el(doc, 'button', 'fw-btn', 'Sync DAG Edges');
-          syncBtn.type = 'button';
           syncBtn.dataset['taskAction'] = 'sync_dag_edges';
           syncBtn.disabled = this._offline || this._busyKey === 'control:sync_dag_edges';
           markNeedsConnection(syncBtn, this._offline);
@@ -7593,7 +7373,7 @@ export class ImpFlywheelView extends HTMLElement {
     d: FlywheelDashboardData,
     bindingId: string,
     body: HTMLElement,
-  ): void {
+  ): string {
     const att = (d.attention_items ?? []).find((a) => a.binding_id === bindingId) ?? null;
     const resolved = (this._resolvedTriage ?? []).find((r) => r.binding_id === bindingId) ?? null;
     const td = this._triageDetail?.bindingId === bindingId ? this._triageDetail : null;
@@ -7639,7 +7419,7 @@ export class ImpFlywheelView extends HTMLElement {
 
     const title =
       td?.title ?? att?.title ?? resolved?.title ?? suiteMatch?.summaries[0] ?? bindingId;
-    this._setDrawerHeader('Triage Binding', title);
+    this._setDrawerHeader(title);
 
     const status =
       td?.triageStatus ??
@@ -7690,59 +7470,10 @@ export class ImpFlywheelView extends HTMLElement {
     // Inline 409 revision-conflict confirmation inside drawer (outbox conflict takes precedence).
     const outboxConflict =
       this._queuedTriage.find((e) => e.bindingId === bindingId && e.status === 'conflict') ?? null;
-    const conflict = this._triageConflict;
-    if (outboxConflict) {
+    const conflict = this._triageConflict?.bindingId === bindingId ? this._triageConflict : null;
+    if (outboxConflict || conflict) {
       const cbar = el(doc, 'div', 'fw-conflict-bar');
-      const revText = outboxConflict.currentRevision
-        ? ` (${outboxConflict.currentRevision.slice(0, 12)})`
-        : '';
-      cbar.append(
-        el(
-          doc,
-          'span',
-          'fw-conflict-msg',
-          `Needs review · Source updated${revText} — server state kept.`,
-        ),
-      );
-      if (outboxConflict.currentRevision && this._cb.onResolveTriageConflict) {
-        const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-        retryBtn.type = 'button';
-        retryBtn.dataset['triageAction'] = 'confirm-conflict';
-        retryBtn.addEventListener('click', () => {
-          this._cb.onResolveTriageConflict?.(outboxConflict, 'apply-latest');
-        });
-        cbar.append(retryBtn);
-      }
-      if (this._cb.onResolveTriageConflict) {
-        const keepBtn = el(doc, 'button', 'fw-btn', 'Keep server');
-        keepBtn.type = 'button';
-        keepBtn.dataset['triageAction'] = 'dismiss-conflict';
-        keepBtn.addEventListener('click', () => {
-          this._cb.onResolveTriageConflict?.(outboxConflict, 'take-server');
-        });
-        cbar.append(keepBtn);
-      }
-      parts.push(cbar);
-    } else if (conflict && conflict.bindingId === bindingId) {
-      const cbar = el(doc, 'div', 'fw-conflict-bar');
-      cbar.append(
-        el(
-          doc,
-          'span',
-          'fw-conflict-msg',
-          `Source updated (${conflict.currentRevision.slice(0, 12)}) — confirm on latest revision?`,
-        ),
-      );
-      const canQueueRetry = this._canQueueTriageRetry(conflict.retry, isExternalBinding);
-      const retryBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Confirm latest');
-      retryBtn.type = 'button';
-      retryBtn.dataset['triageAction'] = 'confirm-conflict';
-      retryBtn.disabled = !this._cb.onTriage || (this._offline && !canQueueRetry);
-      markOfflineTriageButton(retryBtn, this._offline, canQueueRetry);
-      retryBtn.addEventListener('click', () => {
-        this._cb.onTriage?.({ ...conflict.retry, expectedRevision: conflict.currentRevision });
-      });
-      cbar.append(retryBtn);
+      cbar.append(...this._buildConflictNodes(doc, 'triageAction', outboxConflict, conflict, isExternalBinding));
       parts.push(cbar);
     }
 
@@ -7758,47 +7489,48 @@ export class ImpFlywheelView extends HTMLElement {
     if (status === 'pending') {
       defineSelect();
       const controls = el(doc, 'div', 'fw-triage-controls');
-      const prioSel = doc.createElement('imp-select') as ImpSelect;
-      prioSel.dataset['triageInput'] = 'priority';
-      prioSel.setAttribute('size', 'sm');
-      prioSel.setAttribute('aria-label', 'Fix task priority');
-      prioSel.options = [0, 1, 2, 3, 4].map((p) => ({ value: String(p), label: `P${p}` }));
-      prioSel.value = String(Math.max(0, Math.min(4, prio)));
-      prioSel.addEventListener('imp-change', () => {
-        const parsed = Number(prioSel.value);
-        if (Number.isInteger(parsed)) this._triageDraftPriority = parsed;
-      });
-      controls.append(prioSel);
-
+      const addSel = (
+        input: string,
+        label: string,
+        options: ImpSelect['options'],
+        value: string,
+        onChange: (v: string) => void,
+      ): void => {
+        const s = doc.createElement('imp-select') as ImpSelect;
+        s.dataset['triageInput'] = input;
+        s.setAttribute('size', 'sm');
+        s.setAttribute('aria-label', label);
+        s.options = options;
+        s.value = value;
+        s.addEventListener('imp-change', () => onChange(s.value));
+        controls.append(s);
+      };
+      addSel(
+        'priority',
+        'Fix task priority',
+        [0, 1, 2, 3, 4].map((p) => ({ value: String(p), label: `P${p}` })),
+        String(Math.max(0, Math.min(4, prio))),
+        (v) => {
+          const parsed = Number(v);
+          if (Number.isInteger(parsed)) this._triageDraftPriority = parsed;
+        },
+      );
       if (d.executors.length > 0) {
-        const execSel = doc.createElement('imp-select') as ImpSelect;
-        execSel.dataset['triageInput'] = 'executor';
-        execSel.setAttribute('size', 'sm');
-        execSel.setAttribute('aria-label', 'Target executor');
-        execSel.options = [
-          { value: '', label: 'Default executor' },
-          ...d.executors.map((ex) => ({ value: ex.id, label: ex.label })),
-        ];
-        execSel.value = defaultExec;
-        execSel.addEventListener('imp-change', () => {
-          this._triageDraftExecutor = execSel.value;
-        });
-        controls.append(execSel);
+        addSel(
+          'executor',
+          'Target executor',
+          [{ value: '', label: 'Default executor' }, ...d.executors.map((ex) => ({ value: ex.id, label: ex.label }))],
+          defaultExec,
+          (v) => { this._triageDraftExecutor = v; },
+        );
       }
-
-      const reasonSel = doc.createElement('imp-select') as ImpSelect;
-      reasonSel.dataset['triageInput'] = 'reason';
-      reasonSel.setAttribute('size', 'sm');
-      reasonSel.setAttribute('aria-label', 'Dismiss reason');
-      reasonSel.options = FLYWHEEL_DISMISS_REASONS.map((rr) => ({
-        value: rr.id,
-        label: rr.label,
-      }));
-      reasonSel.value = this._triageDraftReason;
-      reasonSel.addEventListener('imp-change', () => {
-        if (reasonSel.value) this._triageDraftReason = reasonSel.value;
-      });
-      controls.append(reasonSel);
+      addSel(
+        'reason',
+        'Dismiss reason',
+        FLYWHEEL_DISMISS_REASONS.map((rr) => ({ value: rr.id, label: rr.label })),
+        this._triageDraftReason,
+        (v) => { if (v) this._triageDraftReason = v; },
+      );
       parts.push(controls);
 
       const acts = el(doc, 'div', 'fw-drawer-actions');
@@ -7808,7 +7540,6 @@ export class ImpFlywheelView extends HTMLElement {
         'fw-btn fw-btn-primary',
         busy ? 'Saving…' : 'Create Task',
       );
-      acceptBtn.type = 'button';
       acceptBtn.dataset['triageAction'] = 'accept';
       acceptBtn.disabled = !canAccept;
       markNeedsConnection(acceptBtn, this._offline);
@@ -7828,7 +7559,6 @@ export class ImpFlywheelView extends HTMLElement {
 
       const snoozeMs = this._mobileLayout ? FLYWHEEL_MOBILE_SNOOZE_MS : 7 * DAY_MS;
       const snoozeBtn = el(doc, 'button', 'fw-btn', this._mobileLayout ? 'Snooze 24h' : 'Snooze 7d');
-      snoozeBtn.type = 'button';
       snoozeBtn.dataset['triageAction'] = 'defer';
       snoozeBtn.disabled = !canTwoWay;
       markOfflineTriageButton(snoozeBtn, this._offline, canQueue);
@@ -7844,7 +7574,6 @@ export class ImpFlywheelView extends HTMLElement {
       const canQueueReject = canQueue && !isExternalBinding;
       const canReject = Boolean(this._cb.onTriage) && (!this._offline || canQueueReject) && !busy;
       const dismissBtn = el(doc, 'button', 'fw-btn', 'Dismiss');
-      dismissBtn.type = 'button';
       dismissBtn.dataset['triageAction'] = 'reject';
       dismissBtn.disabled = !canReject;
       markOfflineTriageButton(dismissBtn, this._offline, canQueueReject);
@@ -7866,7 +7595,6 @@ export class ImpFlywheelView extends HTMLElement {
         'fw-btn fw-btn-primary',
         busy ? 'Reopening…' : status === 'deferred' ? 'Unsnooze' : 'Reopen',
       );
-      reopenBtn.type = 'button';
       reopenBtn.dataset['triageAction'] = 'reopen';
       reopenBtn.disabled = !canTwoWay;
       markOfflineTriageButton(reopenBtn, this._offline, canQueue);
@@ -7878,11 +7606,9 @@ export class ImpFlywheelView extends HTMLElement {
     } else if (taskId) {
       const acts = el(doc, 'div', 'fw-drawer-actions');
       const tb = el(doc, 'button', 'fw-btn fw-btn-primary', `Inspect ${taskId}`);
-      tb.type = 'button';
       tb.dataset['triageAction'] = 'inspect-task';
       tb.addEventListener('click', () => this.openDrawer({ kind: 'task', id: taskId }, tb));
       const ob = el(doc, 'button', 'fw-btn', 'Open in Tasks');
-      ob.type = 'button';
       ob.addEventListener('click', () =>
         this._cb.onNavigate?.(`/?view=tasks&task=${encodeURIComponent(taskId)}`),
       );
@@ -7911,7 +7637,6 @@ export class ImpFlywheelView extends HTMLElement {
         }
         for (const tr of taskRefs.slice(0, 8)) {
           const b = el(doc, 'button', 'fw-link-chip', tr);
-          b.type = 'button';
           b.addEventListener('click', () => this.openDrawer({ kind: 'task', id: tr }, b));
           chips.append(b);
         }
@@ -7936,7 +7661,6 @@ export class ImpFlywheelView extends HTMLElement {
       const links = el(doc, 'div', 'fw-drawer-actions');
       if (suiteId) {
         const sb = el(doc, 'button', 'fw-btn', `Open suite (${suiteId})`);
-        sb.type = 'button';
         sb.dataset['triageAction'] = 'open-suite';
         sb.addEventListener('click', () => this.openDrawer({ kind: 'suite', id: suiteId }, sb));
         links.append(sb);
@@ -7958,6 +7682,17 @@ export class ImpFlywheelView extends HTMLElement {
     }
 
     body.replaceChildren(...parts);
+    return [
+      rev ?? '',
+      td?.executorName ?? '',
+      td?.externalExecutor ? 1 : 0,
+      queuedEntry?.clientOpId ?? '',
+      outboxConflict?.clientOpId ?? '',
+      outboxConflict?.currentRevision ?? '',
+      conflict
+        ? `${conflict.currentRevision}:${conflict.retry.action}:${conflict.retry.priority ?? ''}:${conflict.retry.executor ?? ''}:${conflict.retry.reason ?? ''}`
+        : '',
+    ].join('|');
   }
 
   private _renderKpiDrawer(
@@ -7967,14 +7702,13 @@ export class ImpFlywheelView extends HTMLElement {
     body: HTMLElement,
   ): void {
     const info = buildKpiExplainContent(d, kpiId, this._health);
-    this._setDrawerHeader('KPI Reconciliation', info.title);
+    this._setDrawerHeader(info.title);
     const list = el(doc, 'div', 'fw-kv-list');
     for (const r of info.rows) list.append(this._kvRow(doc, r.label, r.value));
 
     const acts = el(doc, 'div', 'fw-drawer-actions');
     if (kpiId !== 'cycle' && kpiId !== 'revision') {
       const filterBtn = el(doc, 'button', 'fw-btn fw-btn-primary', `Filter Pipeline Items`);
-      filterBtn.type = 'button';
       filterBtn.dataset['kpiAction'] = 'filter-items';
       filterBtn.addEventListener('click', () => {
         if (this._mobileLayout) this.closeDrawer({ emit: true, restoreFocus: false });
@@ -7988,7 +7722,6 @@ export class ImpFlywheelView extends HTMLElement {
       acts.append(filterBtn);
     } else if (kpiId === 'revision') {
       const promBtn = el(doc, 'button', 'fw-btn fw-btn-primary', 'Inspect Promote Lane');
-      promBtn.type = 'button';
       promBtn.dataset['kpiAction'] = 'open-promote';
       promBtn.addEventListener('click', () =>
         this.openDrawer({ kind: 'lane', id: 'promote' }, promBtn),
@@ -7996,7 +7729,6 @@ export class ImpFlywheelView extends HTMLElement {
       acts.append(promBtn);
     }
     const trendsBtn = el(doc, 'button', 'fw-btn', 'Open Trends & Dwell');
-    trendsBtn.type = 'button';
     trendsBtn.dataset['kpiAction'] = 'open-trends';
     trendsBtn.addEventListener('click', () => {
       if (this._mobileLayout) this.closeDrawer({ emit: true, restoreFocus: false });

@@ -125,13 +125,13 @@ if [[ "${SKIP_WEB_SYNC}" != "1" ]]; then
     require_script "${BUILD_MOBILE}"
     require_script "${SYNC_WEB}"
     echo "[android-sync] Building frontend and Zone A assets..."
-    (cd "${REPO_ROOT}" && bash "${BUILD_FE}")
-    (cd "${REPO_ROOT}" && bash "${BUILD_MOBILE}")
-    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}")
+    (cd "${REPO_ROOT}" && bash "${BUILD_FE}") || exit $?
+    (cd "${REPO_ROOT}" && bash "${BUILD_MOBILE}") || exit $?
+    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}") || exit $?
   else
     require_script "${SYNC_WEB}"
     echo "[android-sync] Syncing Zone A assets via mobile/scripts/sync_web.sh..."
-    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}")
+    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}") || exit $?
   fi
 fi
 
@@ -287,7 +287,7 @@ fi
 
 echo "[android] Running ./gradlew ${GRADLE_TASKS[*]} (version=${RESOLVED_VERSION_NAME}, code=${RESOLVED_VERSION_CODE}, signed=${SIGNING_ENABLED})..."
 (
-  cd "${ANDROID_DIR}"
+  cd "${ANDROID_DIR}" || exit $?
   unset ANDROID_KEYSTORE_BASE64
   export VERSION_NAME="${RESOLVED_VERSION_NAME}"
   export VERSION_CODE="${RESOLVED_VERSION_CODE}"
@@ -300,7 +300,7 @@ echo "[android] Running ./gradlew ${GRADLE_TASKS[*]} (version=${RESOLVED_VERSION
     export ANDROID_KEY_PASSWORD
   fi
   ./gradlew "${GRADLE_ARGS[@]}"
-)
+) || exit $?
 
 rm -rf "${OUTPUT_DIR}"
 mkdir -p "${OUTPUT_DIR}"

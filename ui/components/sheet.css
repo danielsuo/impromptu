@@ -21,13 +21,23 @@
       background-color: var(--imp-surface-overlay);
       color: var(--imp-fg);
       border: var(--imp-border-width) solid var(--imp-border);
+      box-sizing: border-box;
       box-shadow: var(--imp-shadow-3);
+      overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior: contain;
       -webkit-overflow-scrolling: touch;
       contain: layout style;
       touch-action: pan-y;
       transform: translate3d(var(--_sheet-x, 0px), var(--_sheet-y, 0px), 0);
+    }
+
+    .imp-sheet-handle,
+    .imp-sheet-head,
+    :scope > [data-slot='header'],
+    :scope > [data-slot='actions'],
+    :scope > [data-slot='footer'] {
+      flex-shrink: 0;
     }
 
     :scope:not([side]),
@@ -39,7 +49,8 @@
       padding-block-end: var(--imp-space-4);
       border-start-start-radius: var(--imp-radius-xl);
       border-start-end-radius: var(--imp-radius-xl);
-      border-block-end-width: 0;
+      /* Reserve off-screen resting detent offset outside the scrollport without clobbering caller padding. */
+      border-block-end: var(--_sheet-rest, 0px) solid transparent;
       /* Bleed overlay surface continuously behind Android/iOS bottom gesture chin only when
          anchored directly to the chin (gated to 0px above docked bottombar or virtual keyboard). */
       box-shadow: 0 var(--_sheet-bleed-b, 0px) 0 0 var(--imp-surface-overlay), var(--imp-shadow-3);
@@ -54,7 +65,7 @@
       padding-block-end: var(--imp-space-2);
       border-end-start-radius: var(--imp-radius-xl);
       border-end-end-radius: var(--imp-radius-xl);
-      border-block-start-width: 0;
+      border-block-start: var(--_sheet-rest, 0px) solid transparent;
       box-shadow: 0 calc(-1 * var(--_sheet-bleed-t, 0px)) 0 0 var(--imp-surface-overlay), var(--imp-shadow-3);
     }
 
@@ -65,7 +76,7 @@
       max-inline-size: calc(100vi - var(--_sheet-is, 0px) - var(--_sheet-ie, 0px));
       border-start-end-radius: var(--imp-radius-xl);
       border-end-end-radius: var(--imp-radius-xl);
-      border-inline-start-width: 0;
+      border-inline-start: var(--_sheet-rest, 0px) solid transparent;
     }
 
     :scope[side='end'] {
@@ -75,7 +86,7 @@
       max-inline-size: calc(100vi - var(--_sheet-is, 0px) - var(--_sheet-ie, 0px));
       border-start-start-radius: var(--imp-radius-xl);
       border-end-start-radius: var(--imp-radius-xl);
-      border-inline-end-width: 0;
+      border-inline-end: var(--_sheet-rest, 0px) solid transparent;
     }
 
     :scope[hidden] {
@@ -119,6 +130,7 @@
       block-size: var(--imp-space-1);
       border-radius: var(--imp-radius-full);
       background-color: var(--imp-border-strong);
+      pointer-events: none;
     }
 
     @media (hover: hover) and (pointer: fine) {
@@ -221,6 +233,23 @@
     @media (forced-colors: active) {
       :scope {
         border-color: CanvasText;
+      }
+
+      :scope:not([side]),
+      :scope[side='bottom'] {
+        border-block-end-color: Canvas;
+      }
+
+      :scope[side='top'] {
+        border-block-start-color: Canvas;
+      }
+
+      :scope[side='start'] {
+        border-inline-start-color: Canvas;
+      }
+
+      :scope[side='end'] {
+        border-inline-end-color: Canvas;
       }
 
       .imp-sheet-pill {

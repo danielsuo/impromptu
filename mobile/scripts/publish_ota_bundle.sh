@@ -302,7 +302,8 @@ fi
 "${DEMO_TOOL}" "${VERIFY_FINAL[@]}" >/dev/null
 "${DEMO_TOOL}" "${VERIFY_MIN[@]}" >/dev/null
 
-SUMMARY_JSON="$("${PYTHON_BIN}" - \
+SUMMARY_FILE="${WORK_DIR}/summary.json"
+"${PYTHON_BIN}" - \
   "${STAGE_SITE}" \
   "${SITE_DIR}" \
   "${PACK_DIR}" \
@@ -310,7 +311,7 @@ SUMMARY_JSON="$("${PYTHON_BIN}" - \
   "${HAVE_SIGNING_KEY}" \
   "${DERIVED_PUBLIC_KEY_HEX}" \
   "${SKIP_STORE}" \
-  "${GITHUB_OUTPUT_PATH}" <<'PY'
+  "${GITHUB_OUTPUT_PATH}" > "${SUMMARY_FILE}" <<'PY'
 from __future__ import annotations
 
 import html
@@ -475,6 +476,5 @@ if gh_out:
 
 print(json.dumps(summary, sort_keys=True))
 PY
-)"
 
-printf '%s\n' "${SUMMARY_JSON}"
+cat "${SUMMARY_FILE}"

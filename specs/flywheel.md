@@ -2,7 +2,7 @@
 title: Flywheel Control Plane & Maintenance Loop
 status: active
 summary: Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits.
-updated: 2026-12-23
+updated: 2026-12-24
 ---
 
 # Flywheel Control Plane & Maintenance Loop (`plugins/flywheel`)
@@ -646,11 +646,12 @@ without scrolling when `<= 4` items need attention:
         (`1 needs triage · 1 fixing · 3 passing`, zero false red), segmented
         quick-filter (`All | Needs Triage | Fixing | Passing`), and `Run Due` /
         `Run All` button. Zero multi-line *"How to read"* paragraph.
-    -   *Compact suite rows (`44 px` each; 5 suites = ~220 px total instead of
-        2,200 px):* `[Status icon + badge]` | **Suite title** | `Gate tag`
-        (`Blocks landing` / `Triage` / `Advisory`) | **1-line human summary**
-        (e.g. `7 blocked tasks missing typed DAG edges (5 ready)`, or
-        `All 14 limits OK · 9 toward goal`, or
+    -   *Compact suite rows (`34 px` desktop, `<= 40 px` with docked drawer; 5
+        suites = ~170 px total instead of 2,200 px):* `[Status icon + badge]` |
+        **Suite title** | `Gate tag` (`Blocks landing` / `Triage` / `Advisory`)
+        | **1-line human summary** (e.g.
+        `7 blocked tasks missing typed DAG edges (5 ready)`, or
+        `14 limits OK · 9 toward goal`, or
         `3 latency findings · 1 fixing (task-312)`) | **Truthful freshness**
         (`Current`, `4h ago · next 2h`, or `Stale`) | **Inline actions**
         (`[Triage]` / `[View Task]` / `[Run]`).
@@ -767,17 +768,24 @@ vertical thumb flow — **zero** horizontal scrolling
     -   Single row `Swarm auto-fixing M items`; expands inline to `48 px`
         tappable rows linking straight to `task-<N>`.
 5.  **`Project Health` Compact Suite List:**
-    -   Header (`Project Health` + `Run Due` `44 px` button) + one `52 px`
-        two-line row per non-passing active suite (Line 1: status dot, suite
-        name, status badge; Line 2: 1-line summary + truthful freshness) + a
-        single collapsed `Passing suites (N)` row. Zero inline finding dumps,
-        zero inline progress-bar walls, and zero multi-cell sparklines on the
-        root scroll.
+    -   Compact header (`Project Health` + summary chips beside `Run Due` /
+        `Run All` `44 px` hit-box buttons; quick-filter bar shown only when
+        `> 6` active suites or a filter is active) + one `<= 52 px` two-line row
+        per non-passing active suite (Line 1: suite name + compact status badge,
+        icon-only `✓` on passing rows; Line 2: 1-line summary + concise
+        freshness; one trailing `44x44 px` `Run` icon button) + a single
+        collapsed `Passing suites (N)` row. Zero inline finding dumps, zero
+        inline progress-bar walls, and zero multi-cell sparklines on the root
+        scroll.
     -   Tapping any suite opens a modal `<imp-sheet>` bottom sheet (half-to-full
-        detents, drag-to-dismiss, `Back` / `Escape` unwind) with `44 px`
-        segmented `Findings | Checks | Runs` tabs, per-finding
-        `[Create Task] [Snooze] [Dismiss]` action bar, and sticky bottom
-        `[Re-run Suite]` CTA padded by `env(safe-area-inset-bottom)`.
+        detents, drag-to-dismiss, `Back` / `Escape` unwind, no eyebrow kicker)
+        with status/gate/freshness chips and a deduplicated 1-line metadata
+        subline beside a compact inline `[Re-run]` CTA (plus linked
+        `[View task-N]` actions when present), `44 px` flat underline
+        `Findings | Checks | Runs` tabs (defaulting to `Checks` on clean
+        executed suites with metrics), hairline `Checks` and `Runs` rows, and
+        per-finding `[Create Task] [Snooze] [Dismiss]` actions padded by
+        `env(safe-area-inset-bottom)`.
 6.  **Collapsed `Pipeline Items` & `Trends & Dwell (24h)` Accordions:**
     -   Collapsed single-row disclosures at the bottom of the scroll. Expanding
         `Pipeline Items` renders touch-friendly 2-line task cards segmented by

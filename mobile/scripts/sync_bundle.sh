@@ -144,7 +144,7 @@ APP_VERSION="$("${PYTHON_BIN}" "${SCRIPT_DIR}/release_meta.py" read-version --ro
 [[ -n "${MIN_APP_VERSION}" ]] || MIN_APP_VERSION="${APP_VERSION}"
 
 if [[ "${SKIP_FRONTEND_BUILD}" == "0" && "${CHECK_ONLY}" == "0" ]]; then
-  (cd "${ROOT}" && bash "${ROOT}/ui/scripts/build_frontend.sh")
+  (cd "${ROOT}" && bash "${ROOT}/ui/scripts/build_frontend.sh") || exit $?
 fi
 
 if [[ "${SKIP_ZONE_A}" == "0" ]]; then
@@ -174,9 +174,12 @@ resolve_demo_tool() {
 }
 
 mkdir -p "$(dirname "${OUT_DIR}")"
-WORK_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/imp-mobile-bundle.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK_TMP="$(mktemp -d "${TMP_BASE%/}/imp-mobile-bundle.XXXXXX")"
+WORK_STAGE="${WORK_TMP}/stage"
+UI_VERSION_FILE="${WORK_TMP}/ui_version.txt"
 cleanup() {
-  rm -rf "${WORK_STAGE}"
+  rm -rf "${WORK_TMP}"
 }
 trap cleanup EXIT
 
@@ -185,7 +188,8 @@ mkdir -p "${STAGE_UI}"
 
 # 1. Deterministically assemble ui-bundle/ and ui-bundle-manifest.json (zero symlinks,
 #    strictly interpreted HTML/JS/CSS/JSON/SVG/image/font/TOML assets per Guideline 2.5.2).
-UI_VERSION="$("${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" <<'PY'
+#    Redirect outside $(...) because macOS Bash 3.2 mis-parses quotes in heredocs inside $(...).
+"${PYTHON_BIN}" - "${ROOT}" "${STAGE_UI}" "${UI_VERSION_OVERRIDE}" "${MIN_APP_VERSION}" > "${UI_VERSION_FILE}" <<'PY'
 from __future__ import annotations
 
 import hashlib
@@ -378,7 +382,7 @@ manifest_out.write_bytes((json.dumps(bundle_manifest, indent=2, sort_keys=True) 
 os.chmod(manifest_out, 0o644)
 print(ui_version)
 PY
-)"
+UI_VERSION="$(cat "${UI_VERSION_FILE}")"
 
 # 2. Optional Ed25519 signing + fail-closed Rust bundle verification + deterministic demo.sqlite seed.
 set +x

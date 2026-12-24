@@ -82,13 +82,15 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
     require_script "${BUILD_MOBILE}"
     require_script "${SYNC_WEB}"
     echo "[ios-sync] Building frontend and Zone A assets..."
-    (cd "${REPO_ROOT}" && bash "${BUILD_FE}")
-    (cd "${REPO_ROOT}" && bash "${BUILD_MOBILE}")
-    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}" --skip-build)
+    # Explicit `|| exit $?` is required because macOS Bash 3.2 `set -e` does not
+    # exit when a subshell compound command returns non-zero.
+    (cd "${REPO_ROOT}" && bash "${BUILD_FE}") || exit $?
+    (cd "${REPO_ROOT}" && bash "${BUILD_MOBILE}") || exit $?
+    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}" --skip-build) || exit $?
   else
     require_script "${SYNC_WEB}"
     echo "[ios-sync] Syncing Zone A assets via mobile/scripts/sync_web.sh..."
-    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}")
+    (cd "${REPO_ROOT}" && bash "${SYNC_WEB}") || exit $?
   fi
   if [[ -f "${SYNC_THEME}" ]]; then
     python3 "${SYNC_THEME}" --root "${REPO_ROOT}" --check --check-bundle
@@ -105,10 +107,10 @@ if [[ "${SKIP_SYNC}" != "1" ]]; then
     fi
     if [[ "${IMP_SYNC_DEMO_STORE:-0}" == "1" || -n "${IMP_MOBILE_DEMO_BIN:-}" || "${#BUNDLE_EXTRA_ARGS[@]}" -gt 0 ]]; then
       echo "[ios-sync] Syncing bundled Impromptu Web UI pack & demo.sqlite..."
-      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"})
+      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a ${BUNDLE_EXTRA_ARGS[@]+"${BUNDLE_EXTRA_ARGS[@]}"}) || exit $?
     else
       echo "[ios-sync] Syncing bundled Impromptu Web UI pack..."
-      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store)
+      (cd "${REPO_ROOT}" && bash "${SYNC_BUNDLE}" --root "${REPO_ROOT}" --out "${BUNDLE_DIR}" --skip-frontend-build --skip-zone-a --skip-store) || exit $?
     fi
   fi
 fi

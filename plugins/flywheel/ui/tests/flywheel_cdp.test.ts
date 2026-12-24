@@ -1883,6 +1883,8 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       if (c.name === 'm320') {
         await trustedClick(cdp!, `return document.querySelector('[data-health-action="run-all"]');`);
         await waitFor(cdp!, `document.querySelector('[data-health-action="run-all"]')?.dataset.armed === 'true'`);
+        const armedBorder = await evalJs<string>(cdp!, `return getComputedStyle(document.querySelector('[data-health-action="run-all"]')).borderTopColor;`);
+        assert.equal(armedBorder, 'rgba(0, 0, 0, 0)', 'm320 armed Run All keeps transparent hit-slop border');
       }
 
       const m = await evalJs<{
@@ -2118,11 +2120,13 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
         assert.deepEqual(parked3.btnOv, [], `${c.name}: 3-button parked item labels unclipped`);
         assert.deepEqual(parked3.undersized, [], `${c.name}: 3-button parked item controls >= 44x44px`);
       }
+      if (c.mobile) {
+        const allMobileSuiteH = Object.values(m.suiteHByBtns).flat();
+        assert.deepEqual(Object.keys(m.suiteHByBtns), ['1'], `${c.name}: mobile suite rows expose 1 trailing Run action (whole-row tap opens sheet): ${JSON.stringify(m.suiteHByBtns)}`);
+        assert.ok(Math.max(...allMobileSuiteH) <= 52, `${c.name}: mobile 2-line suite row <= 52px: ${JSON.stringify(allMobileSuiteH)}`);
+      }
       if (c.name === 'm443') {
-        assert.ok(Math.max(...(m.suiteHByBtns['1'] ?? [999])) <= 112, `m443 1-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
-        assert.ok(Math.max(...(m.suiteHByBtns['2'] ?? [999])) <= 120, `m443 2-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
-        assert.ok(Math.max(...(m.suiteHByBtns['3'] ?? [999])) <= 148, `m443 3-btn suite row compact: ${JSON.stringify(m.suiteHByBtns)}`);
-        assert.ok(m.healthHeadH <= 165, `m443 health head compact (5 chips): got ${m.healthHeadH}`);
+        assert.ok(m.healthHeadH <= 90, `m443 health head compact (5 chips, <=6 suites): got ${m.healthHeadH}`);
         assert.ok(m.maxAutofixH <= 68, `m443 autofix row compact: got ${m.maxAutofixH}`);
         assert.ok(m.maxItemH <= 120, `m443 item row compact: got ${m.maxItemH}`);
         assert.ok(m.maxItemChipRatio < 0.5, `m443 item stage chip not stretched: ratio=${m.maxItemChipRatio}`);
@@ -2136,8 +2140,13 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
       }
       if (c.name === 'd1440') {
         const allSuiteH = Object.values(m.suiteHByBtns).flat();
-        assert.ok(Math.max(...allSuiteH) <= 40, `d1440 suite row <= 40px: ${JSON.stringify(allSuiteH)}`);
+        assert.deepEqual(Object.keys(m.suiteHByBtns).sort(), ['1', '2', '3'], `d1440 keeps inline Triage/View Task/Run actions: ${JSON.stringify(m.suiteHByBtns)}`);
+        assert.ok(Math.max(...allSuiteH) <= 36, `d1440 suite row <= 36px: ${JSON.stringify(allSuiteH)}`);
         assert.ok(m.minTitleW >= 190, `d1440 suite title column >= 190px, got ${m.minTitleW}`);
+      }
+      if (c.name === 'd1440_drawer') {
+        const allSuiteH = Object.values(m.suiteHByBtns).flat();
+        assert.ok(Math.max(...allSuiteH) <= 40, `d1440_drawer suite row <= 40px: ${JSON.stringify(allSuiteH)}`);
       }
       summary[c.name] = {
         healthHeadH: m.healthHeadH,
@@ -4560,6 +4569,670 @@ describe('plugins/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Doc
     assert.deepEqual(cdp!.consoleErrors.filter((m) => !(/\/api\/flywheel\/control/.test(m) && /(500|409)/.test(m))), []);
     cdp!.consoleErrors.length = 0;
     resetNet();
+  });
+
+  it('enforces dense Project Health header, suite sheet/drawer budgets, hairline rows, clean-suite tab latch & a11y scaling', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    const baseDash = buildDashboard(sim, '24h', 'all', 'all');
+    const denseHealth = buildHealth(sim) as { suites: Array<Record<string, unknown>> } & Record<string, unknown>;
+    const NOW = Number(denseHealth['now_ms'] ?? Date.now());
+    denseHealth.suites = [
+      {
+        suite_id: 'runtime-efficiency',
+        label: 'Runtime Efficiency (KV-Cache, Landing Time, Quota)',
+        kind: 'static',
+        gate: 'triage',
+        enabled: true,
+        configured: true,
+        last_run_at_ms: NOW - 7_200_000,
+        last_status: 'fail',
+        ratchet_ok: true,
+        last_promoted_rev: 50,
+        last_duration_ms: 48_054,
+        schedule_cron: '0 */6 * * *',
+        display_status: 'needs_triage',
+        freshness: { state: 'stale', label: 'Stale · behind @500', detail: 'Behind @500' },
+        counts: { unhandled_errors: 1, unhandled_warnings: 1, above_goal: 1 },
+        metrics: [
+          {
+            id: 'uncached_tok',
+            label: 'Uncached tokens per landed change',
+            value: 1_694_026.17,
+            unit: 'tok',
+            direction: 'down',
+            target: 850_000,
+          },
+          { id: 'hit', label: 'KV-Cache Hit Rate', value: 88, unit: '%', direction: 'up', target: 95 },
+        ],
+        open_violations: [
+          { fingerprint: 'fp-e1', gate_id: 'EFF-PROV-02', severity: 'warning', summary: 'Retry spike observed', path: 'telemetry.db:usage_events' },
+          { fingerprint: 'fp-e2', gate_id: 'EFF-LAND-01', severity: 'error', summary: 'Landing p90 elevated', path: 'telemetry.db:usage_events' },
+        ],
+        history: [
+          { ts_ms: NOW - 600_000, status: 'fail', ratchet_ok: false, violation_count: 2, duration_ms: 24_700, trigger: 'path_change', promoted_rev: 1000000512 },
+        ],
+      },
+      {
+        suite_id: 'arch-semantic',
+        label: 'Semantic Architecture Rubric (Core)',
+        kind: 'semantic',
+        gate: 'triage',
+        enabled: true,
+        configured: true,
+        last_run_at_ms: NOW - 240_000,
+        last_status: 'pass',
+        ratchet_ok: true,
+        last_promoted_rev: 1000000512,
+        last_duration_ms: 26_932,
+        schedule_cron: '0 9 * * 1',
+        trigger_paths: ['plugins/**'],
+        display_status: 'passing',
+        freshness: { state: 'current', label: 'Current · @1000000512', detail: 'Checked at @1000000512' },
+        counts: { within_limit: 1, at_goal: 1 },
+        metrics: [
+          { id: 'hooks', label: 'Blocking pre-commit hooks', value: 9, unit: 'hooks', direction: 'down', baseline: 9, target: 5 },
+          { id: 'reg', label: 'Regressed architecture metrics', value: 0, unit: 'metrics', direction: 'down', baseline: 0, target: 0 },
+        ],
+        open_violations: [],
+        history: [
+          { ts_ms: NOW - 240_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 26_932, trigger: 'manual', promoted_rev: 1000000512 },
+          { ts_ms: NOW - 660_000, status: 'pass', ratchet_ok: true, violation_count: 0, duration_ms: 24_700, trigger: 'path_change', promoted_rev: 1000000512 },
+        ],
+      },
+    ];
+    denseHealth['triage_counts'] = { pending: 0, fixing: 0, snoozed: 0, dismissed: 0 };
+
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel` });
+    await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view .fw-suite-row'))`);
+
+    // 1. Mobile 2-chip header hides redundant filter bar when <= 6 suites, expands cleanly, and keeps transparent hit-slop borders.
+    const cardAudit = await evalJs<{
+      headH: number;
+      segHidden: boolean;
+      segDisplay: string;
+      passBadgeAria: string;
+      runDueBorderTop: string;
+      runDueH: number;
+      minFontPx: number;
+      rowOverlaps: string[];
+      segShownAt7: boolean;
+      segShownOnActiveFilter: boolean;
+    }>(cdp!, `
+      window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+      document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+      const v = document.querySelector('imp-flywheel-view');
+      const h = ${JSON.stringify(denseHealth)};
+      v.setState({ data: ${JSON.stringify(baseDash)}, health: h });
+      const pt = v.querySelector('[data-health-action="toggle-passing"]');
+      if (pt && pt.getAttribute('aria-expanded') === 'false') pt.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const hc = v.querySelector('.fw-health-card');
+      const seg = hc.querySelector('.fw-seg');
+      const rd = hc.querySelector('[data-health-action="run-due"]');
+      const rds = getComputedStyle(rd);
+      const btns = [...hc.querySelectorAll('button')].filter((b) => b.getBoundingClientRect().width > 0);
+      const rowOverlaps = [];
+      for (let i = 0; i < btns.length; i++) {
+        for (let j = i + 1; j < btns.length; j++) {
+          const a = btns[i].getBoundingClientRect(), b = btns[j].getBoundingClientRect();
+          if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+            rowOverlaps.push(btns[i].className + ' x ' + btns[j].className);
+          }
+        }
+      }
+      let minFontPx = Infinity;
+      for (const el of hc.querySelectorAll('h2, button, span, code')) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0 || !(el.textContent || '').trim()) continue;
+        minFontPx = Math.min(minFontPx, parseFloat(getComputedStyle(el).fontSize));
+      }
+      const snap = {
+        headH: Math.round(hc.querySelector('.fw-health-head').getBoundingClientRect().height),
+        segHidden: seg.hidden,
+        segDisplay: getComputedStyle(seg).display,
+        passBadgeAria: v.querySelector('.fw-suite-row[data-suite-id="arch-semantic"] .fw-suite-badge')?.getAttribute('aria-label') ?? '',
+        runDueBorderTop: rds.borderTopColor,
+        runDueH: Math.round(rd.getBoundingClientRect().height),
+        minFontPx,
+        rowOverlaps,
+      };
+      // > 6 active suites reveals mobile filter bar; active filter keeps it visible after returning to 2 suites.
+      const extra = Array.from({ length: 5 }, (_, i) => ({ ...h.suites[1], suite_id: 'extra-' + i, label: 'Extra ' + i }));
+      v.setState({ health: { ...h, suites: [...h.suites, ...extra] } });
+      const segShownAt7 = !seg.hidden && getComputedStyle(seg).display !== 'none';
+      hc.querySelector('[data-health-filter="passing"]').click();
+      v.setState({ health: h });
+      const segShownOnActiveFilter = !seg.hidden && getComputedStyle(seg).display !== 'none';
+      hc.querySelector('[data-health-filter="all"]').click();
+      return { ...snap, segShownAt7, segShownOnActiveFilter };
+    `);
+    assert.ok(cardAudit.headH <= 56, `m443 2-chip health header <= 56px, got ${cardAudit.headH}`);
+    assert.equal(cardAudit.segHidden, true);
+    assert.equal(cardAudit.segDisplay, 'none', 'mobile .fw-seg[hidden] is actually display:none');
+    assert.equal(cardAudit.passBadgeAria, 'Passing');
+    assert.equal(cardAudit.runDueBorderTop, 'rgba(0, 0, 0, 0)', 'compact mobile button keeps transparent hit-slop border');
+    assert.ok(cardAudit.runDueH >= 44);
+    assert.ok(cardAudit.minFontPx >= 11, `font floor >= 11px, got ${cardAudit.minFontPx}`);
+    assert.deepEqual(cardAudit.rowOverlaps, [], 'zero overlapping button hit boxes in Project Health card');
+    assert.equal(cardAudit.segShownAt7, true, 'mobile filter bar appears when > 6 active suites');
+    assert.equal(cardAudit.segShownOnActiveFilter, true, 'mobile filter bar stays visible while filtered');
+
+    // 2. Async clean-suite open latches to Checks, preserves manual tab switch, drops kicker, hits >= 65% content share & hairline rows.
+    const sheetAudit = await evalJs<{
+      kickerCount: number;
+      activeAfterAsync: string;
+      latchedAfterSse: string;
+      chromeToPanel: number;
+      contentShare: number;
+      sub: string;
+      runInline: boolean;
+      maxCheckH: number;
+      checkTopBorder: string;
+      maxRunH: number;
+      runTopBorder: string;
+      overlaps: string[];
+      undersized: string[];
+      effTab: string;
+      effSub: string;
+      effLocInTop: boolean;
+      effMinMetricNameW: number;
+      effBodyOv320: number;
+      taskIdInStrip: boolean;
+    }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      const h = ${JSON.stringify(denseHealth)};
+      v.setState({ health: null });
+      v.openDrawer({ kind: 'suite', id: 'arch-semantic' }, null, { emit: false });
+      await new Promise((r) => requestAnimationFrame(r));
+      v.setState({ health: h });
+      await new Promise((r) => setTimeout(r, 320));
+      const sh = v.querySelector('imp-sheet[open]');
+      const hr = sh.getBoundingClientRect();
+      const visH = Math.min(hr.bottom, window.innerHeight) - Math.max(hr.top, 0);
+      const pr = sh.querySelector('.fw-drawer-tabpanel').getBoundingClientRect();
+      const sr = sh.querySelector('.fw-drawer-strip').getBoundingClientRect();
+      const rr = sh.querySelector('[data-drawer-action="run-suite"]').getBoundingClientRect();
+      const activeAfterAsync = sh.querySelector('[role="tab"][aria-selected="true"]')?.dataset.suiteTab ?? '';
+      const checks = [...sh.querySelectorAll('.fw-check-row')];
+      const maxCheckH = Math.max(0, ...checks.map((e) => Math.round(e.getBoundingClientRect().height)));
+      const checkTopBorder = checks[0] ? getComputedStyle(checks[0]).borderTopWidth : 'missing';
+      const btns = [...sh.querySelectorAll('button, a[href]')].filter((b) => b.getBoundingClientRect().width > 0);
+      const overlaps = [];
+      const undersized = [];
+      for (let i = 0; i < btns.length; i++) {
+        const a = btns[i].getBoundingClientRect();
+        if (a.width < 43.5 || a.height < 43.5) undersized.push(btns[i].className + ':' + Math.round(a.width) + 'x' + Math.round(a.height));
+        for (let j = i + 1; j < btns.length; j++) {
+          const b = btns[j].getBoundingClientRect();
+          if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+            overlaps.push(btns[i].className + ' x ' + btns[j].className);
+          }
+        }
+      }
+      sh.querySelector('[data-suite-tab="runs"]').click();
+      await new Promise((r) => requestAnimationFrame(r));
+      const runs = [...sh.querySelectorAll('.fw-run-row')];
+      const maxRunH = Math.max(0, ...runs.map((e) => Math.round(e.getBoundingClientRect().height)));
+      const runTopBorder = runs[0] ? getComputedStyle(runs[0]).borderTopWidth : 'missing';
+      sh.querySelector('[data-suite-tab="findings"]').click();
+      v.setState({ health: { ...h, now_ms: ${NOW + 1000} } });
+      const latchedAfterSse = sh.querySelector('[role="tab"][aria-selected="true"]')?.dataset.suiteTab ?? '';
+      const sub = sh.querySelector('.fw-drawer-sub')?.textContent?.trim() ?? '';
+
+      v.openDrawer({ kind: 'suite', id: 'runtime-efficiency' }, null, { emit: false });
+      await new Promise((r) => requestAnimationFrame(r));
+      const effTab = sh.querySelector('[role="tab"][aria-selected="true"]')?.dataset.suiteTab ?? '';
+      const effSub = sh.querySelector('.fw-drawer-sub')?.textContent?.trim() ?? '';
+      const effLocInTop = Boolean(sh.querySelector('.fw-finding-top .fw-code-ref')?.textContent?.includes('telemetry.db:usage_events'));
+      sh.querySelector('[data-suite-tab="checks"]').click();
+      await new Promise((r) => requestAnimationFrame(r));
+      const effMinMetricNameW = Math.min(...[...sh.querySelectorAll('.fw-metric-name')].map((e) => Math.round(e.getBoundingClientRect().width)));
+
+      v.openDrawer({ kind: 'task', id: 'task-6714' }, null, { emit: false });
+      await new Promise((r) => requestAnimationFrame(r));
+      const taskIdInStrip = (sh.querySelector('.fw-drawer-strip')?.textContent ?? '').includes('task-6714');
+      v.openDrawer({ kind: 'suite', id: 'runtime-efficiency' }, null, { emit: false });
+      sh.querySelector('[data-suite-tab="checks"]').click();
+      return {
+        kickerCount: v.querySelectorAll('.fw-drawer-kicker').length,
+        activeAfterAsync,
+        latchedAfterSse,
+        chromeToPanel: Math.round(pr.top - hr.top),
+        contentShare: Number(((visH - (pr.top - hr.top)) / visH).toFixed(2)),
+        sub,
+        runInline: rr.left >= sr.right - 1 && rr.top <= sr.bottom,
+        maxCheckH,
+        checkTopBorder,
+        maxRunH,
+        runTopBorder,
+        overlaps,
+        undersized,
+        effTab,
+        effSub,
+        effLocInTop,
+        effMinMetricNameW,
+        effBodyOv320: 0,
+        taskIdInStrip,
+      };
+    `);
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 2, mobile: true });
+    sheetAudit.effBodyOv320 = await evalJs<number>(cdp!, `
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const b = document.querySelector('imp-sheet[open] .fw-drawer-body');
+      return b ? Math.max(0, b.scrollWidth - b.clientWidth) : 999;
+    `);
+    assert.equal(sheetAudit.kickerCount, 0, 'decorative .fw-drawer-kicker removed');
+    assert.equal(sheetAudit.activeAfterAsync, 'checks', 'clean suite with metrics opens on Checks after async load');
+    assert.equal(sheetAudit.latchedAfterSse, 'findings', 'manual tab choice survives SSE refresh');
+    assert.ok(sheetAudit.chromeToPanel <= 175, `m443 suite sheet chrome <= 175px, got ${sheetAudit.chromeToPanel}`);
+    assert.ok(sheetAudit.contentShare >= 0.65, `m443 suite sheet content share >= 0.65, got ${sheetAudit.contentShare}`);
+    assert.equal(sheetAudit.sub, 'arch-semantic · Every 7d + path changes · 26.9s');
+    assert.equal(sheetAudit.runInline, true, 'single Re-run CTA sits inline beside suite metadata');
+    assert.ok(sheetAudit.maxCheckH <= 48, `check row <= 48px, got ${sheetAudit.maxCheckH}`);
+    assert.equal(sheetAudit.checkTopBorder, '0px', 'check rows use hairline dividers, not nested cards');
+    assert.ok(sheetAudit.maxRunH <= 32, `run row <= 32px, got ${sheetAudit.maxRunH}`);
+    assert.equal(sheetAudit.runTopBorder, '0px', 'run rows use hairline dividers, not nested cards');
+    assert.deepEqual(sheetAudit.overlaps, [], 'zero overlapping hit boxes in mobile suite sheet');
+    assert.deepEqual(sheetAudit.undersized, [], 'all mobile suite sheet controls >= 44x44px');
+    assert.equal(sheetAudit.effTab, 'findings', 'suite with open findings opens on Findings');
+    assert.match(sheetAudit.effSub, /run @50\b/, 'stale suite keeps run @50 when behind @500');
+    assert.equal(sheetAudit.effLocInTop, true, 'non-interactive finding location sits inline in .fw-finding-top');
+    assert.ok(sheetAudit.effMinMetricNameW >= 120, `above_goal metric name stays readable, got ${sheetAudit.effMinMetricNameW}px`);
+    assert.equal(sheetAudit.effBodyOv320, 0, '320px suite checks sheet has 0px horizontal overflow');
+    assert.equal(sheetAudit.taskIdInStrip, true, 'task drawer preserves taskId inline in .fw-drawer-strip');
+
+    // 3. Desktop docked drawer budget + --imp-text-scale: 1.5 / --imp-density: 1.15 proportional scaling without vertical clip.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 1, mobile: true });
+    const scaled = await evalJs<{ rowH: number; docOv: number; vClip: string[] }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      v.closeDrawer?.({ emit: false, restoreFocus: false });
+      document.documentElement.style.setProperty('--imp-text-scale', '1.5');
+      document.documentElement.style.setProperty('--imp-density', '1.15');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const vClip = [];
+      let rowH = 0;
+      for (const r of v.querySelectorAll('.fw-suite-row')) {
+        rowH = Math.max(rowH, Math.round(r.getBoundingClientRect().height));
+        const t = r.querySelector('.fw-suite-title');
+        const s = r.querySelector('.fw-suite-summary');
+        const rg = (el) => { const g = document.createRange(); g.selectNodeContents(el); return g.getBoundingClientRect(); };
+        if (rg(t).bottom > rg(s).top + 1) vClip.push(r.dataset.suiteId + ':overlap');
+      }
+      const docOv = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      document.documentElement.style.removeProperty('--imp-text-scale');
+      document.documentElement.style.removeProperty('--imp-density');
+      return { rowH, docOv, vClip };
+    `);
+    assert.equal(scaled.docOv, 0, '0px overflow at text-scale 1.5 & density 1.15');
+    assert.deepEqual(scaled.vClip, [], 'title and summary never collide at text-scale 1.5');
+    assert.ok(scaled.rowH > 48 && scaled.rowH <= Math.ceil(56 * 1.5 * 1.15), `scaled row height proportional: ${scaled.rowH}`);
+
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const dDrawer = await evalJs<{ chromeToPanel: number; contentShare: number; runIconDisplay: string }>(cdp!, `
+      const v = document.querySelector('imp-flywheel-view');
+      window.dispatchEvent(new Event('resize'));
+      v.openDrawer({ kind: 'suite', id: 'arch-semantic' }, null, { emit: false });
+      await new Promise((r) => setTimeout(r, 120));
+      const dr = v.querySelector('imp-drawer[open]');
+      const hr = dr.getBoundingClientRect();
+      const visH = Math.min(hr.bottom, window.innerHeight) - Math.max(hr.top, 0);
+      const pr = dr.querySelector('.fw-drawer-tabpanel').getBoundingClientRect();
+      const ri = v.querySelector('.fw-suite-run-icon');
+      return {
+        chromeToPanel: Math.round(pr.top - hr.top),
+        contentShare: Number(((visH - (pr.top - hr.top)) / visH).toFixed(2)),
+        runIconDisplay: ri ? getComputedStyle(ri).display : 'missing',
+      };
+    `);
+    assert.ok(dDrawer.chromeToPanel <= 140, `d1440 suite drawer chrome <= 140px, got ${dDrawer.chromeToPanel}`);
+    assert.ok(dDrawer.contentShare >= 0.8, `d1440 suite drawer content share >= 0.8, got ${dDrawer.contentShare}`);
+    assert.equal(dDrawer.runIconDisplay, 'none', 'd1440 keeps text-only Run button without duplicate play icon');
+
+    await evalJs(cdp!, `document.documentElement.removeAttribute('data-theme');`);
+    assert.deepEqual(cdp!.consoleErrors, []);
+    resetNet();
+  });
+
+  it('keeps mobile triage sheet and desktop docked drawer scrollable to the last item, touch-expandable, and stable across SSE refreshes', async () => {
+    const touchDrag = async (x: number, y0: number, y1: number, steps = 10, stepMs = 14): Promise<void> => {
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0, id: 1 }] });
+      for (let i = 1; i <= steps; i++) {
+        const y = Math.round(y0 + ((y1 - y0) * i) / steps);
+        await new Promise((r) => setTimeout(r, stepMs));
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+      }
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await new Promise((r) => setTimeout(r, 80));
+    };
+
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+
+    const mkTallHealth = (rev: string, firstSummary: string) => {
+      const h = buildHealth(sim) as { suites: Array<Record<string, unknown>> } & Record<string, unknown>;
+      h.suites = h.suites.map((s) => {
+        if (s['suite_id'] !== 'arch-oss') return s;
+        return {
+          ...s,
+          label: 'Runtime Efficiency (KV-Cache, Landing Time, Quota)',
+          metrics: Array.from({ length: 16 }, (_, i) => ({
+            id: `eff_m_${i}`,
+            label: `Efficiency metric ${i + 1}`,
+            value: 10 + i,
+            unit: 'ms',
+            direction: 'down',
+            baseline: 50,
+            target: 5,
+          })),
+          open_violations: Array.from({ length: 14 }, (_, i) => ({
+            fingerprint: `fp-eff-${i + 1}`,
+            gate_id: `EFF-PROV-${String(i + 1).padStart(2, '0')}`,
+            severity: 'warning',
+            summary: i === 0 ? firstSummary : `Throttle/retry or TTFT sample ${i + 1} exceeded advisory threshold in window`,
+            location: 'telemetry.db:usage_events',
+            resolution: {
+              binding_id: i === 0 ? 'bind-g10' : `bind-eff-${i + 1}`,
+              triage_status: 'pending',
+              expected_revision: rev,
+            },
+          })),
+        };
+      });
+      return h;
+    };
+
+    const baseDash = buildDashboard(sim, '6h', 'all', 'all') as { items: Array<Record<string, unknown>>; now_ms: number } & Record<string, unknown>;
+    const tallDash = {
+      ...baseDash,
+      items: [
+        ...baseDash.items,
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: `task-landed-${i + 1}`,
+          title: `Landed change ${i + 1} with extended verification summary line`,
+          executor_id: 'impromptu',
+          executor_label: 'Impromptu',
+          source_id: 'store',
+          source_label: 'Store',
+          stage: 'landed',
+          stage_label: 'Landed',
+          is_active: false,
+          raw_status: 'done',
+          priority: 1,
+          stage_age_ms: 60_000 * (i + 1),
+          total_age_ms: 600_000,
+          batch_tier: 'ui',
+          change_ref: `#${600 + i}`,
+          url: `/?view=tasks&task=task-landed-${i + 1}`,
+        })),
+      ],
+    };
+
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    try {
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&window=6h` });
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view .fw-suite-row[data-suite-id="arch-oss"]'))`);
+      await evalJs(cdp!, `
+        window.__fwCdp.themeMod.setUserPrefs({ colorScheme: 'dark' });
+        window.__fwCdp.themeMod.setTheme({ theme: 'terminal-one-dark' }, { persist: false });
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ data: ${JSON.stringify(tallDash)}, health: ${JSON.stringify(mkTallHealth('rv-1', 'Initial finding 1'))} });
+        v.openDrawer({ kind: 'suite', id: 'arch-oss' }, null, { emit: false });
+      `);
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view imp-sheet[open]')?.dataset.state === 'open'`);
+      await evalJs(cdp!, `await new Promise((r) => setTimeout(r, 250));`);
+
+      // 1. Cascade layer & single bounded scroller at 0.55 detent.
+      const cascade = await evalJs<Record<string, unknown>>(cdp!, `
+        const sh = document.querySelector('imp-flywheel-view imp-sheet[open]');
+        const body = sh.querySelector('.fw-drawer-body');
+        const scs = getComputedStyle(sh);
+        const bcs = getComputedStyle(body);
+        const br = body.getBoundingClientRect();
+        return {
+          detent: sh.activeDetent,
+          shOvY: scs.overflowY,
+          shObY: scs.overscrollBehaviorY,
+          shTa: scs.touchAction,
+          bOvX: bcs.overflowX,
+          bOvY: bcs.overflowY,
+          bTa: bcs.touchAction,
+          bTop: Math.round(br.top),
+          bBot: Math.round(br.bottom),
+          ch: body.clientHeight,
+          shH: body.scrollHeight,
+          handleTa: getComputedStyle(sh.querySelector('.imp-sheet-handle')).touchAction,
+        };
+      `);
+      assert.equal(cascade['detent'], 0.55);
+      assert.equal(cascade['shOvY'], 'clip', `sheet must not be a nested scroller: ${JSON.stringify(cascade)}`);
+      assert.equal(cascade['shObY'], 'auto');
+      assert.equal(cascade['shTa'], 'auto');
+      assert.equal(cascade['bOvX'], 'hidden');
+      assert.equal(cascade['bOvY'], 'auto');
+      assert.equal(cascade['bTa'], 'pan-y');
+      assert.equal(cascade['handleTa'], 'none');
+      assert.ok(Number(cascade['bBot']) <= 862, `sheet body bottom must stay <= 862, got ${cascade['bBot']}`);
+
+      // 2. Real touch drags reach the very bottom (Show more CTA) at 0.55 detent.
+      const dragY0 = Math.min(820, Number(cascade['bBot']) - 24);
+      const dragY1 = Math.max(Number(cascade['bTop']) + 20, dragY0 - 260);
+      for (let k = 0; k < 10; k++) {
+        await touchDrag(220, dragY0, dragY1, 8, 10);
+        const atEnd = await evalJs<boolean>(cdp!, `
+          const b = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+          return b.scrollTop >= b.scrollHeight - b.clientHeight - 2;
+        `);
+        if (atEnd) break;
+      }
+      const atBottom = await evalJs<{ st: number; maxSt: number; lastBot: number; moreBot: number }>(cdp!, `
+        const b = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+        const more = b.querySelector('[data-health-action="more-findings"]');
+        return {
+          st: Math.round(b.scrollTop),
+          maxSt: Math.round(b.scrollHeight - b.clientHeight),
+          lastBot: Math.round(b.lastElementChild.getBoundingClientRect().bottom),
+          moreBot: more ? Math.round(more.getBoundingClientRect().bottom) : -1,
+        };
+      `);
+      assert.ok(atBottom.st > 200 && atBottom.st >= atBottom.maxSt - 2, `touch drag reaches maxScrollTop: ${JSON.stringify(atBottom)}`);
+      assert.ok(atBottom.lastBot <= 862 && atBottom.moreBot > 0 && atBottom.moreBot <= 862, `last item & Show more visible at 0.55: ${JSON.stringify(atBottom)}`);
+
+      // Show more preserves scrollTop and lets finding 14 scroll fully into view.
+      const afterMore = await evalJs<{ stAfter: number; rows: number; last14Bot: number }>(cdp!, `
+        const b = document.querySelector('imp-flywheel-view imp-sheet[open] .fw-drawer-body');
+        b.querySelector('[data-health-action="more-findings"]').click();
+        const stAfter = Math.round(b.scrollTop);
+        b.scrollTop = b.scrollHeight;
+        const rows = b.querySelectorAll('.fw-finding-row');
+        return {
+          stAfter,
+          rows: rows.length,
+          last14Bot: Math.round(rows[rows.length - 1].getBoundingClientRect().bottom),
+        };
+      `);
+      assert.equal(afterMore.rows, 14);
+      assert.ok(Math.abs(afterMore.stAfter - atBottom.st) <= 2, `Show more preserves scrollTop (${atBottom.st} -> ${afterMore.stAfter})`);
+      assert.ok(afterMore.last14Bot <= 862, `14th finding visible <= 862, got ${afterMore.last14Bot}`);
+
+      // 3. SSE revalidation is 0 mutations & keeps focused button; hidden rev bump swaps; mid-touch defers; offline keeps scrollTop.
+      const stability = await evalJs<Record<string, unknown>>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const b = v.querySelector('imp-sheet[open] .fw-drawer-body');
+        b.scrollTop = 300;
+        const snooze = b.querySelector('.fw-finding-row button[data-finding-action="defer"]');
+        snooze.focus({ preventScroll: true });
+        let muts = 0;
+        const mo = new MutationObserver((rs) => { muts += rs.length; });
+        mo.observe(b, { childList: true, subtree: true });
+        v.setState({ revalidating: true });
+        v.setState({ revalidating: false, data: ${JSON.stringify({ ...tallDash, now_ms: tallDash.now_ms + 2_000 })} });
+        await Promise.resolve();
+        const idle = { muts, connected: snooze.isConnected, focused: document.activeElement === snooze, st: Math.round(b.scrollTop) };
+
+        // Hidden expected_revision bump swaps with scrollTop preserved.
+        v.setState({ health: ${JSON.stringify(mkTallHealth('rv-2', 'Initial finding 1'))} });
+        await Promise.resolve();
+        const afterRev = { swapped: !snooze.isConnected, st: Math.round(b.scrollTop) };
+
+        // Mid-touch update defers until touchend.
+        const row0 = b.querySelector('.fw-finding-row');
+        row0.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [] }));
+        v.setState({ health: ${JSON.stringify(mkTallHealth('rv-2', 'Updated mid-touch finding 1'))} });
+        const duringTouch = b.textContent.includes('Updated mid-touch finding 1');
+        b.scrollTop = 360;
+        document.dispatchEvent(new TouchEvent('touchend', { bubbles: true, touches: [] }));
+        await new Promise((r) => setTimeout(r, 30));
+        const afterTouch = { updated: b.textContent.includes('Updated mid-touch finding 1'), st: Math.round(b.scrollTop) };
+
+        // Offline toggle preserves scrollTop.
+        v.setState({ offline: true });
+        const offSt = Math.round(b.scrollTop);
+        const offDisabled = b.querySelector('[data-drawer-action="run-suite"]')?.disabled === true;
+        v.setState({ offline: false });
+        const onSt = Math.round(b.scrollTop);
+        mo.disconnect();
+        return { idle, afterRev, duringTouch, afterTouch, offSt, offDisabled, onSt };
+      `);
+      assert.deepEqual(stability['idle'], { muts: 0, connected: true, focused: true, st: 300 });
+      assert.deepEqual(stability['afterRev'], { swapped: true, st: 300 });
+      assert.equal(stability['duringTouch'], false, 'same-key update defers during active touch');
+      assert.deepEqual(stability['afterTouch'], { updated: true, st: 360 });
+      assert.equal(stability['offSt'], 360);
+      assert.equal(stability['offDisabled'], true);
+      assert.equal(stability['onSt'], 360);
+
+      // 4. Tab switch, ArrowRight keyboard focus, target switch, close/reopen scroll reset, and un-trapped .fw-drawer-prose.
+      const resets = await evalJs<Record<string, unknown>>(cdp!, `
+        const v = document.querySelector('imp-flywheel-view');
+        const b = v.querySelector('imp-sheet[open] .fw-drawer-body');
+        b.scrollTop = 400;
+        b.querySelector('button[data-suite-tab="checks"]').click();
+        const checksSt = Math.round(b.scrollTop);
+        const checksScrollable = b.scrollHeight > b.clientHeight;
+        const checksTab = b.querySelector('button[data-suite-tab="checks"]');
+        checksTab.focus({ preventScroll: true });
+        checksTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        const arrowFocused = document.activeElement?.getAttribute('data-suite-tab') ?? '';
+
+        b.querySelector('button[data-suite-tab="findings"]').click();
+        b.scrollTop = 420;
+        v.openDrawer({ kind: 'lane', id: 'train' }, null, { emit: false });
+        const trainSt = Math.round(b.scrollTop);
+        const trainScrollable = b.scrollHeight > b.clientHeight;
+
+        v.openDrawer({ kind: 'suite', id: 'arch-oss' }, null, { emit: false });
+        b.scrollTop = 380;
+        v.closeDrawer({ emit: false, restoreFocus: false });
+        v.openDrawer({ kind: 'suite', id: 'arch-oss' }, null, { emit: false });
+        const reopenSt = Math.round(b.scrollTop);
+
+        // Task prose is not a nested scroll trap inside mobile sheet.
+        v.setState({
+          taskDetail: {
+            taskId: 'task-6710', loading: false, error: null, title: 'Long task',
+            description: 'line of detail '.repeat(40), status: 'in_progress', priority: 1,
+            owner: null, parkedReason: null, blockerSummary: null, blockerCategory: null,
+            waitingOnViewer: false, ready: true, unblocksCount: 0, dependsOn: [], unblocks: [],
+            proseMissingDeps: [], reviewCount: 0, latestVerdict: null, threadId: null,
+            changeRef: null, timeline: [],
+          },
+        });
+        v.openDrawer({ kind: 'task', id: 'task-6710' }, null, { emit: false });
+        const prose = b.querySelector('.fw-drawer-prose');
+        const pcs = prose ? getComputedStyle(prose) : null;
+        const proseSnap = pcs ? { ovY: pcs.overflowY, obY: pcs.overscrollBehaviorY, maxH: pcs.maxBlockSize } : null;
+        v.openDrawer({ kind: 'suite', id: 'arch-oss' }, null, { emit: false });
+        await new Promise((r) => setTimeout(r, 450));
+        const pr = v.querySelector('imp-sheet[open] .imp-sheet-pill').getBoundingClientRect();
+        return {
+          checksSt, checksScrollable, arrowFocused, trainSt, trainScrollable, reopenSt,
+          prose: proseSnap,
+          pillPt: { x: Math.round(pr.left + pr.width / 2), y: Math.round(pr.top + pr.height / 2) },
+        };
+      `);
+      assert.equal(resets['checksScrollable'], true);
+      assert.equal(resets['checksSt'], 0, 'switching Findings -> Checks resets scrollTop');
+      assert.equal(resets['arrowFocused'], 'runs', 'ArrowRight focuses live Runs tab');
+      assert.equal(resets['trainScrollable'], true);
+      assert.equal(resets['trainSt'], 0, 'switching to tall lane:train resets scrollTop');
+      assert.equal(resets['reopenSt'], 0, 'closing and reopening resets scrollTop');
+      assert.deepEqual(resets['prose'], { ovY: 'visible', obY: 'auto', maxH: 'none' });
+
+      // 5. Real touch drag on handle pill expands 0.55 -> 0.92.
+      const pillPt = resets['pillPt'] as { x: number; y: number };
+      await touchDrag(pillPt.x, pillPt.y, pillPt.y - 240, 10, 16);
+      const expanded = await evalJs<{ detent: number; bBot: number; lastBot: number }>(cdp!, `
+        await new Promise((r) => setTimeout(r, 500));
+        const sh = document.querySelector('imp-flywheel-view imp-sheet[open]');
+        const b = sh.querySelector('.fw-drawer-body');
+        b.scrollTop = b.scrollHeight;
+        return {
+          detent: sh.activeDetent,
+          bBot: Math.round(b.getBoundingClientRect().bottom),
+          lastBot: Math.round(b.lastElementChild.getBoundingClientRect().bottom),
+        };
+      `);
+      assert.equal(expanded.detent, 0.92, 'real touch drag expands Flywheel sheet to 0.92');
+      assert.ok(expanded.bBot <= 862 && expanded.lastBot <= expanded.bBot);
+
+      // 6. Desktop 1440x900 docked drawer stays bounded to pane height and clears bottombar; closed .fw-scroll is full-bleed.
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await evalJs(cdp!, `
+        window.dispatchEvent(new Event('resize'));
+        const v = document.querySelector('imp-flywheel-view');
+        v.setState({ section: 'items' });
+        v.setState({ section: 'trends' });
+      `);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view imp-drawer[open][pin="docked"]'))`);
+      const desk = await evalJs<Record<string, unknown>>(cdp!, `
+        await new Promise((r) => setTimeout(r, 350));
+        const pane = document.querySelector('#flywheel') ?? document.querySelector('imp-flywheel-view');
+        const v = document.querySelector('imp-flywheel-view');
+        const dr = v.querySelector('imp-drawer[open][pin="docked"]');
+        const sc = v.querySelector('.fw-scroll');
+        const bb = document.querySelector('#pane-bottombar');
+        dr.scrollTop = dr.scrollHeight;
+        const pr = pane.getBoundingClientRect();
+        const drr = dr.getBoundingClientRect();
+        const last = dr.querySelector('.fw-drawer-body').lastElementChild.getBoundingClientRect();
+        const padB = parseFloat(getComputedStyle(dr).paddingBottom);
+        const openSnap = {
+          pane: [Math.round(pr.top), Math.round(pr.bottom), Math.round(pr.left), Math.round(pr.right)],
+          dr: [Math.round(drr.top), Math.round(drr.bottom)],
+          drCh: dr.clientHeight,
+          drSh: dr.scrollHeight,
+          scTall: sc.scrollHeight > sc.clientHeight,
+          padB,
+          lastBot: Math.round(last.bottom),
+          bbTop: bb ? Math.round(bb.getBoundingClientRect().top) : 900,
+        };
+        v.closeDrawer({ emit: false, restoreFocus: false });
+        await new Promise((r) => setTimeout(r, 500));
+        const sr = sc.getBoundingClientRect();
+        const closedSnap = [Math.round(sr.top), Math.round(sr.bottom), Math.round(sr.left), Math.round(sr.right)];
+        return { openSnap, closedSnap };
+      `);
+      const os = desk['openSnap'] as { pane: number[]; dr: number[]; drCh: number; drSh: number; padB: number; lastBot: number; bbTop: number };
+      assert.ok(os.dr[0]! >= os.pane[0]! - 1 && os.dr[1]! <= os.pane[1]! + 1 && os.dr[1]! <= 900, `docked drawer bounded to pane: ${JSON.stringify(os)}`);
+      assert.ok(os.drSh > os.drCh, `docked drawer scrolls internally: ${JSON.stringify(os)}`);
+      assert.ok(os.padB > 16, `docked drawer padding-block-end wins cascade: ${os.padB}`);
+      assert.ok(os.lastBot <= os.bbTop + 1, `docked drawer last child clears bottombar: ${JSON.stringify(os)}`);
+      assert.deepEqual(desk['closedSnap'], os.pane, 'closed .fw-scroll remains full-bleed inside pane');
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      resetNet();
+    }
   });
 });
 

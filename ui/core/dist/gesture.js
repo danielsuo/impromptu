@@ -49,7 +49,8 @@ catch { } }, nPt = (e) => e === 'touch' || e === 'pen' ? e : 'mouse', badBtn = (
     let e = { passive: !0, signal: n }, t = (e) => { if (c(e.pointerId))
         r(); };
     on(s, 'pointercancel', t, e);
-    on(a, 'lostpointercapture', t, e);
+    on(a, 'lostpointercapture', (e) => { if (e.target === a)
+        t(e); }, e);
     bWin(o, i, n, r);
 };
 /** Returns `true` when `clientX` falls inside the `0..16px` OS edge-back pass-through zone. */

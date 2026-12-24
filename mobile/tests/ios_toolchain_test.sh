@@ -11,6 +11,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SELECT_XCODE="${REPO_ROOT}/mobile/ios/scripts/select_xcode.sh"
 ARCHIVE_SCRIPT="${REPO_ROOT}/mobile/ios/scripts/archive_testflight.sh"
 BUILD_RUST_SCRIPT="${REPO_ROOT}/mobile/ios/scripts/build_rust_phase.sh"
+SYNC_WEB_PHASE_SCRIPT="${REPO_ROOT}/mobile/ios/scripts/sync_web_phase.sh"
 IOS_WORKFLOW="${REPO_ROOT}/.github/workflows/ios.yml"
 
 TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
@@ -142,7 +143,10 @@ if [[ "${1:-}" == "archive" ]]; then
       raw="${arg#IMP_UI_BUNDLE_MANIFEST_URL=}"
       # Mirror Xcode xcconfig evaluation: truncate unescaped // comments, then expand $(IMP_URL_SCHEME_SEP).
       raw="${raw%%//*}"
-      raw="${raw//\$(IMP_URL_SCHEME_SEP)/:\/}"
+      sep_tok='$(IMP_URL_SCHEME_SEP)'
+      while [[ "${raw}" == *"${sep_tok}"* ]]; do
+        raw="${raw%%"${sep_tok}"*}:/${raw#*"${sep_tok}"}"
+      done
       ota_url="${raw}"
     elif [[ "${arg}" == IMP_UI_BUNDLE_PUBLIC_KEY_HEX=* ]]; then
       ota_pub="${arg#IMP_UI_BUNDLE_PUBLIC_KEY_HEX=}"
@@ -448,7 +452,8 @@ archive_line="$(grep '^xcodebuild archive ' "${log}" || true)"
 assert_contains "archive passes IMP_SKIP_BUNDLE_SYNC=1 as xcodebuild build setting" \
   " IMP_SKIP_BUNDLE_SYNC=1" "${archive_line}"
 
-sim_cmd="$(python3 - "${IOS_WORKFLOW}" <<'PY'
+sim_cmd_file="${WORK_DIR}/sim_cmd.txt"
+python3 - "${IOS_WORKFLOW}" > "${sim_cmd_file}" <<'PY'
 import pathlib, sys
 lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 out = []
@@ -464,7 +469,7 @@ for raw in lines:
             break
 print(" ".join(out))
 PY
-)"
+sim_cmd="$(cat "${sim_cmd_file}")"
 sim_prefix="${sim_cmd%%xcodebuild build*}"
 sim_args="${sim_cmd#*xcodebuild build}"
 assert_not_contains "ios.yml does not pass IMP_SKIP_BUNDLE_SYNC as env prefix" \
@@ -723,6 +728,113 @@ else
     bash "${SELECT_XCODE}" --check-only --xcode-select 2>&1)" || rc=$?
   assert_eq "select_xcode rejects --check-only with --xcode-select" "2" "${rc}"
 fi
+
+echo "=== [ios_toolchain_test] macOS Bash 3.2 compatibility ==="
+
+bash32_report="${WORK_DIR}/bash32_report.txt"
+python3 - "${REPO_ROOT}" > "${bash32_report}" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+dirs = [
+    root / "mobile" / "scripts",
+    root / "mobile" / "ios" / "scripts",
+    root / "mobile" / "tests",
+]
+heredoc_re = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+bash4_re = re.compile(
+    r"(\$\{[A-Za-z_][A-Za-z0-9_]*[,\^]{1,2}\}"
+    r"|\$\{[A-Za-z_][A-Za-z0-9_]*/[^}]*\\/"
+    r"|\b(?:declare|local)\s+-[A-Za-z]*[Ang]\b"
+    r"|\b(?:mapfile|readarray)\b"
+    r"|\|&|&>>|\[\[\s+-v\s+)"
+)
+guard_re = re.compile(r"\|\|\s*(?:exit|return|rc=|true|die|fail)\b")
+findings = []
+
+for d in dirs:
+    for path in sorted(d.glob("*.sh")):
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        in_heredoc = None
+        pending_cmdsub = False
+        pending_start = 0
+        in_prod = d.name != "tests"
+        in_multiline_subshell = False
+        subshell_start = 0
+        for idx, raw in enumerate(lines, 1):
+            if in_heredoc is not None:
+                if raw.strip() == in_heredoc:
+                    in_heredoc = None
+                continue
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Detect heredocs (excluding <<< here-strings) inside $(...) command
+            # substitutions, including backslash-continued invocations. Bash 3.2
+            # scans $(...) without recognizing heredocs, so quotes/apostrophes
+            # inside the heredoc body trigger parse errors.
+            no_herestr = stripped.replace("<<<", "")
+            hm = heredoc_re.search(no_herestr)
+            if hm:
+                prefix = no_herestr[: hm.start()]
+                if pending_cmdsub or "$(" in prefix and prefix.count("(") > prefix.count(")"):
+                    findings.append(
+                        f"{rel}:{pending_start or idx}: heredoc inside $(...) breaks Bash 3.2"
+                    )
+                in_heredoc = hm.group(2)
+                pending_cmdsub = False
+                pending_start = 0
+                continue
+            if stripped.endswith("\\"):
+                if not pending_cmdsub and "$(" in stripped and stripped.count("(") > stripped.count(")"):
+                    pending_cmdsub = True
+                    pending_start = idx
+            else:
+                pending_cmdsub = False
+                pending_start = 0
+            if bash4_re.search(stripped):
+                findings.append(f"{rel}:{idx}: Bash 4+ construct incompatible with Bash 3.2")
+            # Bash 3.2 `set -e` does not exit on failed subshell compound commands.
+            if in_prod:
+                if stripped == "(":
+                    in_multiline_subshell = True
+                    subshell_start = idx
+                elif in_multiline_subshell and stripped.startswith(")"):
+                    if not guard_re.search(stripped):
+                        findings.append(
+                            f"{rel}:{subshell_start}: unguarded subshell (add '|| exit $?')"
+                        )
+                    in_multiline_subshell = False
+                elif stripped.startswith("(") and not stripped.startswith("((") and stripped.endswith(")"):
+                    if not guard_re.search(stripped):
+                        findings.append(f"{rel}:{idx}: unguarded subshell (add '|| exit $?')")
+
+for item in findings:
+    print(item)
+PY
+assert_eq "mobile shell scripts avoid Bash 3.2 heredoc-in-\$(...), Bash 4+, and unguarded subshells" \
+  "" "$(cat "${bash32_report}")"
+
+# Verify sync_web_phase.sh propagates a non-zero sync_bundle.sh exit code (e.g. parse/sign error).
+fail_repo="${WORK_DIR}/fail_sync_repo"
+mkdir -p "${fail_repo}/mobile/scripts" "${fail_repo}/mobile/www"
+printf '<!doctype html>\n' > "${fail_repo}/mobile/www/index.html"
+cat > "${fail_repo}/mobile/scripts/sync_web.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "${fail_repo}/mobile/scripts/sync_bundle.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "simulated sync_bundle failure" >&2
+exit 2
+EOF
+chmod 0755 "${fail_repo}/mobile/scripts/sync_web.sh" "${fail_repo}/mobile/scripts/sync_bundle.sh"
+rc=0
+out="$(IMP_SYNC_DEMO_STORE=1 bash "${SYNC_WEB_PHASE_SCRIPT}" --sync-only --root "${fail_repo}" 2>&1)" || rc=$?
+assert_eq "sync_web_phase propagates sync_bundle.sh exit code 2" "2" "${rc}"
+assert_not_contains "sync_web_phase does not report Verified after sync_bundle failure" \
+  "[ios-sync] Verified" "${out}"
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"

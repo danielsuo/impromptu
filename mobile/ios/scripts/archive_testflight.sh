@@ -171,7 +171,8 @@ fi
 
 OTA_MANIFEST_URL=""
 if [[ -n "${IMP_UI_BUNDLE_MANIFEST_URL+x}" && -n "${IMP_UI_BUNDLE_MANIFEST_URL}" ]]; then
-  OTA_MANIFEST_URL="$(python3 - "${IMP_UI_BUNDLE_MANIFEST_URL}" <<'PY'
+  OTA_URL_FILE="${WORK_DIR}/ota_manifest_url.txt"
+  python3 - "${IMP_UI_BUNDLE_MANIFEST_URL}" > "${OTA_URL_FILE}" <<'PY'
 import sys, urllib.parse
 raw = sys.argv[1].strip()
 if not raw or any(ch.isspace() for ch in raw):
@@ -190,8 +191,9 @@ if (
     )
 print(raw)
 PY
-)"
-  OTA_MANIFEST_URL_XCCONFIG="${OTA_MANIFEST_URL/https:\/\//https\$(IMP_URL_SCHEME_SEP)\/}"
+  OTA_MANIFEST_URL="$(cat "${OTA_URL_FILE}")"
+  # Avoid `\/` in `${var/pat/rep}`: macOS Bash 3.2 preserves the literal backslash.
+  OTA_MANIFEST_URL_XCCONFIG="${OTA_MANIFEST_URL%%://*}"'$(IMP_URL_SCHEME_SEP)/'"${OTA_MANIFEST_URL#*://}"
   BUILD_SETTINGS+=("IMP_UI_BUNDLE_MANIFEST_URL=${OTA_MANIFEST_URL_XCCONFIG}")
 fi
 

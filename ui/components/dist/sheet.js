@@ -7,7 +7,7 @@ import { isElementInert, pushFocusScope } from '../core/focus.js';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture.js';
 import { hapticTick, isReducedMotion, presence, spring } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
-import { attachKeyboardScrollAnchor } from './scroll_helpers.js';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers.js';
 const DEFAULTS = Object.freeze([0.5, 0.92]);
 let seq = 0;
 const [LOCK, ESEQ] = [Symbol.for('imp.overlay.scrollLock'), Symbol.for('imp.overlay.escSeq')];
@@ -58,6 +58,9 @@ export class ImpSheet extends HTMLElement {
     _drv = null;
     _ext = 0;
     _epoch = 0;
+    _rTok = 0;
+    _rest = 0;
+    _slack = 0;
     _locked = false;
     _settled = true;
     _sync = false;
@@ -115,6 +118,7 @@ export class ImpSheet extends HTMLElement {
     disconnectedCallback() {
         delete this.dataset['impEsc'];
         this._epoch++;
+        this._rTok++;
         this._scopeAc?.abort();
         this._ac?.abort();
         this._scopeAc = this._ac = null;
@@ -160,13 +164,8 @@ export class ImpSheet extends HTMLElement {
         const ch = next !== this._active;
         this._active = next;
         this._handle?.setAttribute('aria-valuenow', String(Math.round(this._active * 100)));
-        if (this._ac && this.open) {
-            const tgt = this._offFor(next);
-            if (isReducedMotion(this))
-                this._sp?.set(tgt);
-            else
-                void this._sp?.retarget(tgt, vel !== undefined ? { velocity: vel } : undefined);
-        }
+        if (this._ac && this.open)
+            void this._go(this._offFor(next), true, vel);
         this._drv?.bumpEpoch();
         if (ch && emit) {
             hapticTick('selection');
@@ -177,12 +176,29 @@ export class ImpSheet extends HTMLElement {
     _horiz() { return this.side === 'start' || this.side === 'end'; }
     _span() { const r = resolveSafeWorkRect(this); return Math.max(120, this._horiz() ? r.width : r.height); }
     _offFor(d) { return Math.max(0, Math.round(this._ext - this._span() * d)); }
+    _setRest(v) { if (this._rest !== v) {
+        this._rest = v;
+        this.style.setProperty('--_sheet-rest', `${v}px`);
+    } }
+    _go(tgt, anim, vel) {
+        const rt = ++this._rTok, nr = Math.max(0, Math.round(tgt - this._slack));
+        if (!anim || isReducedMotion(this) || !this._sp) {
+            this._setRest(nr);
+            this._sp?.set(tgt);
+            return;
+        }
+        if (nr < this._rest)
+            this._setRest(nr);
+        return this._sp.retarget(tgt, vel !== undefined ? { velocity: vel } : undefined).then(() => { if (rt === this._rTok && this.open)
+            this._setRest(nr); });
+    }
     _buildChrome(sig) {
         if (!this._handle) {
             const doc = this.ownerDocument;
             const [grip, pill, head, h, x] = [doc.createElement('button'), doc.createElement('span'), doc.createElement('div'), doc.createElement('h2'), doc.createElement('button')];
             grip.type = 'button';
             grip.className = 'imp-sheet-handle';
+            grip.style.touchAction = 'none';
             grip.setAttribute('data-imp-chrome', '');
             grip.setAttribute('role', 'slider');
             grip.setAttribute('aria-label', 'Sheet size');
@@ -215,6 +231,8 @@ export class ImpSheet extends HTMLElement {
                 const d = s === 'bottom' ? f.dy : s === 'top' ? -f.dy : s === 'end' ? f.inlineDx : -f.inlineDx;
                 const vel = s === 'bottom' ? f.vy : s === 'top' ? -f.vy : (s === 'end' ? 1 : -1) * (rtl ? -f.vx : f.vx);
                 if (f.phase === 'start') {
+                    this._rTok++;
+                    this._setRest(0);
                     o0 = this._sp.value.peek();
                     this._sp.stop();
                     return;
@@ -231,7 +249,7 @@ export class ImpSheet extends HTMLElement {
                 }
                 this._sp.set(pos);
                 if (f.phase === 'cancel') {
-                    void this._sp.retarget(this._offFor(this._active));
+                    void this._go(this._offFor(this._active), true);
                     return;
                 }
                 const stops = this._detents.map((x) => this._offFor(x));
@@ -287,20 +305,15 @@ export class ImpSheet extends HTMLElement {
     _layout(mode) {
         const [safe, win, max, rtl] = [resolveSafeWorkRect(this), this.ownerDocument.defaultView, this._detents[this._detents.length - 1], isRtl(this)];
         const [l, r, bot] = [safe.left, (win?.innerWidth ?? safe.right) - safe.right, (win?.innerHeight ?? safe.bottom) - safe.bottom];
-        const cs = win?.getComputedStyle(this);
+        const cs = win?.getComputedStyle(this), vvB = readVisualViewportInsets(this.ownerDocument, win, false, this).bottom;
         const [inT, inB] = [parseFloat(cs?.getPropertyValue('--imp-inset-top') ?? '') || 0, parseFloat(cs?.getPropertyValue('--imp-inset-bottom') ?? '') || 0];
         const [bleedT, bleedB] = [inT > 0 && safe.top <= inT + 0.5 ? inT : 0, inB > 0 && bot <= inB + 0.5 ? inB : 0];
         this._ext = Math.max(120, Math.round((this._horiz() ? safe.width : safe.height) * max));
-        for (const [k, v] of [['extent', this._ext], ['top', safe.top], ['bottom', bot], ['is', rtl ? r : l], ['ie', rtl ? l : r], ['bleed-t', bleedT], ['bleed-b', bleedB]]) {
+        this._slack = this.modal && this.side === 'bottom' ? Math.max(0, Math.round(bot) - Math.round(vvB + inB)) : 0;
+        for (const [k, v] of [['extent', this._ext], ['top', safe.top], ['bottom', bot], ['is', rtl ? r : l], ['ie', rtl ? l : r], ['bleed-t', bleedT], ['bleed-b', bleedB]])
             this.style.setProperty(`--_sheet-${k}`, `${Math.max(0, Math.round(v))}px`);
-        }
-        if (mode === 'measure')
-            return;
-        const tgt = this._offFor(this._active);
-        if (mode === 'animate' && !isReducedMotion(this))
-            void this._sp?.retarget(tgt);
-        else
-            this._sp?.set(tgt);
+        if (mode !== 'measure')
+            void this._go(this._offFor(this._active), mode === 'animate');
     }
     _applyOff(off) {
         const [tx, ty] = this.side === 'bottom' ? [0, off] : this.side === 'top' ? [0, -off] : [((this.side === 'end' ? 1 : -1) * (isRtl(this) ? -1 : 1)) * off, 0];
@@ -366,16 +379,18 @@ export class ImpSheet extends HTMLElement {
         this._layout('measure');
         const tgt = this._offFor(this._active);
         if (isReducedMotion(this) || wasOpen) {
-            this._sp?.set(tgt);
+            this._go(tgt, false);
             this._sig.set(true);
         }
         else {
             if (mid)
                 this.dataset['state'] = 'entering';
-            else
+            else {
+                this._setRest(Math.max(0, Math.round(tgt - this._slack)));
                 this._sp?.set(this._ext);
+            }
             this._sig.set(true);
-            void this._sp?.retarget(tgt).then(() => { if (tok === this._epoch)
+            void this._go(tgt, true)?.then(() => { if (tok === this._epoch)
                 this.dataset['state'] = 'open'; });
         }
         const [win, upd] = [this.ownerDocument.defaultView, () => { if (this.open)
@@ -394,6 +409,7 @@ export class ImpSheet extends HTMLElement {
     }
     _deactivate(vel) {
         const tok = ++this._epoch;
+        this._rTok++;
         delete this.dataset['impEsc'];
         this._scopeAc?.abort();
         this._scopeAc = null;

@@ -2521,4 +2521,294 @@ describe('M3b overlays headless Chrome CDP verification', () => {
     assert.deepEqual(r['seen'], [['info', 'Working…', 0], ['ok', 'Done', 2000]]);
     assert.deepEqual(cdp.consoleErrors, []);
   });
+
+  it('13. <imp-sheet> sub-max detent scrollport reachability & real touch-drag on handle pill', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const touchDrag = async (x: number, y0: number, y1: number, steps = 10, cancel = false, stepMs = 12): Promise<void> => {
+      await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: y0, id: 1 }] });
+      for (let i = 1; i <= steps; i++) {
+        const y = Math.round(y0 + ((y1 - y0) * i) / steps);
+        await new Promise((r) => setTimeout(r, stepMs));
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+      }
+      await cdp!.send('Input.dispatchTouchEvent', { type: cancel ? 'touchCancel' : 'touchEnd', touchPoints: [] });
+    };
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+    try {
+      const reach = await cdp.eval<Record<string, unknown>>(`
+        await window.__resetStage();
+        const root = document.documentElement;
+        const stage = document.getElementById('stage');
+        const st = document.createElement('style');
+        st.textContent = '@layer widgets { .t-sh { overflow: clip; padding-block-end: 8px; } .t-body { flex: 1 1 0%; min-block-size: 0; overflow-y: auto; overflow-x: hidden; padding-block-end: 12px; } }';
+        stage.append(st);
+
+        // (a) Modal bottom sheet over 111px dimmed reserved bottombar, then +34px chin, then +120px VK, then non-modal.
+        root.style.setProperty('--imp-reserve-bottom', '111px');
+        const sh = document.createElement('imp-sheet');
+        sh.className = 't-sh';
+        sh.title = 'Triage';
+        sh.detents = [0.55, 0.92];
+        const body = document.createElement('div');
+        body.className = 't-body';
+        for (let i = 0; i < 12; i++) {
+          const row = document.createElement('div');
+          row.style.cssText = 'height: 90px; flex-shrink: 0;';
+          row.textContent = 'Row ' + i;
+          body.append(row);
+        }
+        sh.append(body);
+        stage.append(sh);
+        sh.open = true;
+        await window.__sleep(500);
+        const snap = () => {
+          body.scrollTop = body.scrollHeight;
+          const br = body.getBoundingClientRect();
+          const lr = body.lastElementChild.getBoundingClientRect();
+          return {
+            bodyBot: Math.round(br.bottom),
+            lastBot: Math.round(lr.bottom),
+            ch: body.clientHeight,
+            sh: body.scrollHeight,
+            rest: parseFloat(sh.style.getPropertyValue('--_sheet-rest') || '0'),
+          };
+        };
+        const modalBar = snap();
+
+        root.style.setProperty('--imp-inset-bottom', '34px');
+        window.dispatchEvent(new Event('resize'));
+        await window.__raf(2);
+        const modalChin = snap();
+
+        root.style.setProperty('--imp-inset-kb', '120px');
+        window.dispatchEvent(new Event('resize'));
+        await window.__raf(2);
+        const modalVk = snap();
+
+        root.style.removeProperty('--imp-inset-kb');
+        root.style.removeProperty('--imp-inset-bottom');
+        sh.modal = false;
+        await window.__sleep(120);
+        const nonModalBar = snap();
+
+        // Manual --_sheet-y override must not shrink scrollport (decoupled from --_sheet-rest).
+        const chBeforeY = body.clientHeight;
+        sh.style.setProperty('--_sheet-y', '900px');
+        const chAfterY = body.clientHeight;
+        sh.remove();
+
+        // (b) Direct-scroll sheet with content taller than 0.55 visible height (474px) but shorter than 0.92 (793px).
+        root.style.removeProperty('--imp-reserve-bottom');
+        const dsh = document.createElement('imp-sheet');
+        dsh.title = 'Short';
+        dsh.detents = [0.55, 0.92];
+        const block = document.createElement('div');
+        const blockInner = document.createElement('div');
+        blockInner.style.cssText = 'height: 520px;';
+        blockInner.textContent = 'End';
+        block.append(blockInner);
+        dsh.append(block);
+        stage.append(dsh);
+        dsh.open = true;
+        await window.__sleep(500);
+        dsh.scrollTop = dsh.scrollHeight;
+        const directShort = {
+          scrollable: dsh.scrollHeight > dsh.clientHeight,
+          st: dsh.scrollTop,
+          lastBot: Math.round(block.getBoundingClientRect().bottom),
+          portBot: Math.round(dsh.getBoundingClientRect().top + dsh.clientTop + dsh.clientHeight),
+        };
+        dsh.remove();
+
+        // (b2) Inner scroller with min-block-size: 0 + overscroll-behavior: contain (no explicit flex-shrink)
+        // must still shrink and scroll instead of trapping scroll at full content height.
+        const ish = document.createElement('imp-sheet');
+        ish.title = 'Inner';
+        ish.detents = [0.55, 0.92];
+        const ibody = document.createElement('div');
+        ibody.style.cssText = 'display: flex; flex-direction: column; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain;';
+        const itall = document.createElement('div');
+        itall.style.cssText = 'height: 900px; flex-shrink: 0;';
+        ibody.append(itall);
+        ish.append(ibody);
+        stage.append(ish);
+        ish.open = true;
+        await window.__sleep(500);
+        ibody.scrollTop = ibody.scrollHeight;
+        const innerImplicit = {
+          ch: ibody.clientHeight,
+          sh: ibody.scrollHeight,
+          st: ibody.scrollTop,
+          headH: Math.round(ish.querySelector('.imp-sheet-head').getBoundingClientRect().height),
+          lastBot: Math.round(itall.getBoundingClientRect().bottom),
+        };
+        ish.remove();
+
+        // (c) top, start, end sub-max detent padding boxes stay inside viewport.
+        const sides = {};
+        for (const side of ['top', 'start', 'end']) {
+          const s = document.createElement('imp-sheet');
+          s.side = side;
+          s.detents = [0.5, 0.9];
+          s.title = side;
+          stage.append(s);
+          s.open = true;
+          await window.__sleep(450);
+          const r = s.getBoundingClientRect();
+          sides[side] = {
+            t: Math.round(r.top + s.clientTop),
+            b: Math.round(r.top + s.clientTop + s.clientHeight),
+            l: Math.round(r.left + s.clientLeft),
+            r: Math.round(r.left + s.clientLeft + s.clientWidth),
+          };
+          s.remove();
+        }
+
+        // (d) Prepare modal sheet for real touch-drag on handle pill center.
+        root.style.setProperty('--imp-reserve-bottom', '111px');
+        const tsh = document.createElement('imp-sheet');
+        tsh.id = 'touch-sh';
+        tsh.title = 'Drag me';
+        tsh.detents = [0.55, 0.92];
+        const reasons = [];
+        tsh.addEventListener('imp-close', (e) => reasons.push(e.detail.reason));
+        stage.append(tsh);
+        tsh.open = true;
+        await window.__sleep(500);
+        window.__touchReasons = reasons;
+        const h = tsh.querySelector('.imp-sheet-handle');
+        const pill = tsh.querySelector('.imp-sheet-pill');
+        const pr = pill.getBoundingClientRect();
+        return {
+          modalBar, modalChin, modalVk, nonModalBar,
+          yDecoupled: chBeforeY === chAfterY,
+          directShort, innerImplicit, sides,
+          handleTa: getComputedStyle(h).touchAction,
+          pillPe: getComputedStyle(pill).pointerEvents,
+          pillPt: { x: Math.round(pr.left + pr.width / 2), y: Math.round(pr.top + pr.height / 2) },
+          initRest: parseFloat(tsh.style.getPropertyValue('--_sheet-rest') || '0'),
+        };
+      `);
+      const mb = reach['modalBar'] as { bodyBot: number; lastBot: number; rest: number };
+      const mc = reach['modalChin'] as { bodyBot: number; lastBot: number };
+      const mv = reach['modalVk'] as { bodyBot: number; lastBot: number };
+      const nm = reach['nonModalBar'] as { bodyBot: number; lastBot: number };
+      assert.ok(mb.bodyBot <= 862 && mb.bodyBot >= 840, `modal bottom sheet uses full visible viewport above 862, got ${JSON.stringify(mb)}`);
+      assert.ok(mb.lastBot <= 862, `modal last child reachable <= 862, got ${mb.lastBot}`);
+      assert.ok(mc.lastBot <= 862 - 34, `modal + 34px chin clears 828, got ${mc.lastBot}`);
+      assert.ok(mv.lastBot <= 862 - 34 - 120, `modal + chin + VK clears 708, got ${mv.lastBot}`);
+      assert.ok(nm.lastBot <= 862 - 111, `non-modal clears safe.bottom 751, got ${nm.lastBot}`);
+      assert.equal(reach['yDecoupled'], true);
+
+      const ds = reach['directShort'] as { scrollable: boolean; st: number; lastBot: number; portBot: number };
+      assert.equal(ds.scrollable, true, `short direct-scroll sheet must scroll at 0.55: ${JSON.stringify(ds)}`);
+      assert.ok(ds.st > 0 && ds.lastBot <= 862 && ds.portBot <= 863, `direct-scroll reach: ${JSON.stringify(ds)}`);
+      const ii = reach['innerImplicit'] as { ch: number; sh: number; st: number; headH: number; lastBot: number };
+      assert.ok(ii.sh > ii.ch && ii.st > 0 && ii.lastBot <= 862 && ii.headH >= 24, `implicit-shrink inner scroller must scroll: ${JSON.stringify(ii)}`);
+
+      const sides = reach['sides'] as Record<string, { t: number; b: number; l: number; r: number }>;
+      for (const [side, box] of Object.entries(sides)) {
+        assert.ok(box.t >= -1 && box.b <= 863 && box.l >= -1 && box.r <= 444, `side=${side} padding box out of viewport: ${JSON.stringify(box)}`);
+      }
+
+      assert.equal(reach['handleTa'], 'none', 'sheet handle must keep touch-action: none');
+      assert.equal(reach['pillPe'], 'none', 'sheet pill must set pointer-events: none');
+      const initRest = Number(reach['initRest']);
+      assert.ok(initRest > 0, `expected positive initial --_sheet-rest, got ${initRest}`);
+
+      const pt = reach['pillPt'] as { x: number; y: number };
+      // Upward real touch drag on pill center expands 0.55 -> 0.92.
+      await touchDrag(pt.x, pt.y, pt.y - 240, 10, false, 16);
+      const afterUp = await cdp.eval<{ detent: number; rest: number; x: number; y: number }>(`
+        await window.__sleep(550);
+        const s = document.getElementById('touch-sh');
+        const pr = s.querySelector('.imp-sheet-pill').getBoundingClientRect();
+        return {
+          detent: s.activeDetent,
+          rest: parseFloat(s.style.getPropertyValue('--_sheet-rest') || '0'),
+          x: Math.round(pr.left + pr.width / 2),
+          y: Math.round(pr.top + pr.height / 2),
+        };
+      `);
+      assert.equal(afterUp.detent, 0.92, 'real touch drag up on pill center expands sheet to 0.92');
+      assert.equal(afterUp.rest, 0, 'expanded max detent clears --_sheet-rest');
+
+      // Slow downward drag shrinks 0.92 -> 0.55 and restores --_sheet-rest on settle.
+      await touchDrag(afterUp.x, afterUp.y, afterUp.y + 240, 16, false, 30);
+      const afterDown = await cdp.eval<{ detent: number; rest: number; x: number; y: number }>(`
+        await window.__sleep(600);
+        const s = document.getElementById('touch-sh');
+        const pr = s.querySelector('.imp-sheet-pill').getBoundingClientRect();
+        return {
+          detent: s.activeDetent,
+          rest: parseFloat(s.style.getPropertyValue('--_sheet-rest') || '0'),
+          x: Math.round(pr.left + pr.width / 2),
+          y: Math.round(pr.top + pr.height / 2),
+        };
+      `);
+      assert.equal(afterDown.detent, 0.55, 'real touch drag down shrinks sheet to 0.55');
+      assert.equal(afterDown.rest, initRest, 'shrinking restores --_sheet-rest after settle');
+
+      // Cancelled drag restores 0.55 and --_sheet-rest.
+      await touchDrag(afterDown.x, afterDown.y, afterDown.y - 120, 6, true, 16);
+      const afterCancel = await cdp.eval<{ detent: number; rest: number; open: boolean; x: number; y: number }>(`
+        await window.__sleep(550);
+        const s = document.getElementById('touch-sh');
+        const pr = s.querySelector('.imp-sheet-pill').getBoundingClientRect();
+        return {
+          detent: s.activeDetent,
+          rest: parseFloat(s.style.getPropertyValue('--_sheet-rest') || '0'),
+          open: s.open,
+          x: Math.round(pr.left + pr.width / 2),
+          y: Math.round(pr.top + pr.height / 2),
+        };
+      `);
+      assert.equal(afterCancel.open, true);
+      assert.equal(afterCancel.detent, 0.55);
+      assert.equal(afterCancel.rest, initRest, 'touchCancel restores --_sheet-rest');
+
+      // Fast downward drag dismisses via swipe.
+      await touchDrag(afterCancel.x, afterCancel.y, afterCancel.y + 320, 6, false, 8);
+      const afterDismiss = await cdp.eval<{ open: boolean; reasons: string[] }>(`
+        await window.__sleep(550);
+        const s = document.getElementById('touch-sh');
+        return { open: s.open, reasons: window.__touchReasons };
+      `);
+      assert.equal(afterDismiss.open, false);
+      assert.ok(afterDismiss.reasons.includes('swipe'), `expected swipe close, got ${JSON.stringify(afterDismiss.reasons)}`);
+
+      // Independent gesture.ts check: real touch drag starting on a hit-testable child span completes without cancel.
+      const childPt = await cdp.eval<{ x: number; y: number }>(`
+        document.documentElement.style.removeProperty('--imp-reserve-bottom');
+        await window.__resetStage();
+        const { attachDrag } = await import('/ui/core/gesture.js');
+        const btn = document.createElement('button');
+        btn.style.cssText = 'position:fixed;left:160px;top:300px;width:120px;height:60px;touch-action:none;padding:0;';
+        const span = document.createElement('span');
+        span.style.cssText = 'display:block;width:100%;height:100%;';
+        btn.append(span);
+        document.getElementById('stage').append(btn);
+        window.__dragAc = new AbortController();
+        window.__dragPhases = [];
+        attachDrag(btn, { signal: window.__dragAc.signal, role: 'sheet', axis: 'both', onFrame: (f) => window.__dragPhases.push(f.phase) });
+        return { x: 220, y: 330 };
+      `);
+      await touchDrag(childPt.x, childPt.y, childPt.y - 120, 6, false, 16);
+      const dragPhases = await cdp.eval<string[]>(`
+        window.__dragAc.abort();
+        return window.__dragPhases;
+      `);
+      assert.equal(dragPhases[0], 'start');
+      assert.equal(dragPhases[dragPhases.length - 1], 'end', `child-span touch drag must not cancel: ${JSON.stringify(dragPhases)}`);
+      assert.equal(dragPhases.includes('cancel'), false);
+      assert.deepEqual(cdp.consoleErrors, []);
+    } finally {
+      await cdp.eval(`
+        for (const p of ['--imp-reserve-bottom', '--imp-inset-bottom', '--imp-inset-kb']) document.documentElement.style.removeProperty(p);
+      `);
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    }
+  });
 });

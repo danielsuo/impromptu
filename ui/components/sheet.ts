@@ -5,7 +5,7 @@ import { isElementInert, pushFocusScope } from '../core/focus';
 import { attachDrag, projectSnap, rubberBand } from '../core/gesture';
 import { type SpringController, hapticTick, isReducedMotion, presence, spring } from '../core/motion';
 import { attachPress } from '../core/press';
-import { attachKeyboardScrollAnchor } from './scroll_helpers';
+import { attachKeyboardScrollAnchor, readVisualViewportInsets } from './scroll_helpers';
 
 export type SheetSide = 'bottom' | 'top' | 'start' | 'end';
 export type SheetCloseReason = 'escape' | 'backdrop' | 'swipe' | 'close-button' | 'programmatic';
@@ -34,7 +34,7 @@ export class ImpSheet extends HTMLElement {
   private _scrim: HTMLDivElement | null = null; private _handle: HTMLButtonElement | null = null;
   private _titleEl: HTMLHeadingElement | null = null; private _closeBtn: HTMLButtonElement | null = null;
   private _sp: SpringController | null = null; private _ac: AbortController | null = null; private _scopeAc: AbortController | null = null;
-  private _drv: DrivableHandle | null = null; private _ext = 0; private _epoch = 0;
+  private _drv: DrivableHandle | null = null; private _ext = 0; private _epoch = 0; private _rTok = 0; private _rest = 0; private _slack = 0;
   private _locked = false; private _settled = true; private _sync = false;
   private readonly _sig = mkSig();
 
@@ -81,7 +81,7 @@ export class ImpSheet extends HTMLElement {
 
   connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
-    delete this.dataset['impEsc']; this._epoch++; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
+    delete this.dataset['impEsc']; this._epoch++; this._rTok++; this._scopeAc?.abort(); this._ac?.abort(); this._scopeAc = this._ac = null; this._sp = null;
     this._scrim?.remove(); this._scrim = null; if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
   }
   attributeChangedCallback(n: string, o: string | null, v: string | null): void {
@@ -99,7 +99,7 @@ export class ImpSheet extends HTMLElement {
     const next = near(Number.isFinite(detent) ? detent : this._active, this._detents);
     const ch = next !== this._active; this._active = next;
     this._handle?.setAttribute('aria-valuenow', String(Math.round(this._active * 100)));
-    if (this._ac && this.open) { const tgt = this._offFor(next); if (isReducedMotion(this)) this._sp?.set(tgt); else void this._sp?.retarget(tgt, vel !== undefined ? { velocity: vel } : undefined); }
+    if (this._ac && this.open) void this._go(this._offFor(next), true, vel);
     this._drv?.bumpEpoch();
     if (ch && emit) { hapticTick('selection'); this.dispatchEvent(new CustomEvent('imp-change', { detail: { detent: next }, bubbles: true, composed: true })); }
     return next;
@@ -108,12 +108,16 @@ export class ImpSheet extends HTMLElement {
   private _horiz(): boolean { return this.side === 'start' || this.side === 'end'; }
   private _span(): number { const r = resolveSafeWorkRect(this); return Math.max(120, this._horiz() ? r.width : r.height); }
   private _offFor(d: number): number { return Math.max(0, Math.round(this._ext - this._span() * d)); }
+  private _setRest(v: number): void { if (this._rest !== v) { this._rest = v; this.style.setProperty('--_sheet-rest', `${v}px`); } }
+  private _go(tgt: number, anim: boolean, vel?: number): Promise<void> | undefined { const rt = ++this._rTok, nr = Math.max(0, Math.round(tgt - this._slack));
+    if (!anim || isReducedMotion(this) || !this._sp) { this._setRest(nr); this._sp?.set(tgt); return; }
+    if (nr < this._rest) this._setRest(nr); return this._sp.retarget(tgt, vel !== undefined ? { velocity: vel } : undefined).then(() => { if (rt === this._rTok && this.open) this._setRest(nr); }); }
 
   private _buildChrome(sig: AbortSignal): void {
     if (!this._handle) {
       const doc = this.ownerDocument;
       const [grip, pill, head, h, x] = [doc.createElement('button'), doc.createElement('span'), doc.createElement('div'), doc.createElement('h2'), doc.createElement('button')];
-      grip.type = 'button'; grip.className = 'imp-sheet-handle'; grip.setAttribute('data-imp-chrome', '');
+      grip.type = 'button'; grip.className = 'imp-sheet-handle'; grip.style.touchAction = 'none'; grip.setAttribute('data-imp-chrome', '');
       grip.setAttribute('role', 'slider'); grip.setAttribute('aria-label', 'Sheet size'); grip.setAttribute('aria-valuemin', '0'); grip.setAttribute('aria-valuemax', '100');
       pill.className = 'imp-sheet-pill'; pill.setAttribute('aria-hidden', 'true'); grip.append(pill);
       head.className = 'imp-sheet-head'; head.setAttribute('data-imp-chrome', '');
@@ -129,12 +133,12 @@ export class ImpSheet extends HTMLElement {
       const [s, rtl] = [this.side, isRtl(this)];
       const d = s === 'bottom' ? f.dy : s === 'top' ? -f.dy : s === 'end' ? f.inlineDx : -f.inlineDx;
       const vel = s === 'bottom' ? f.vy : s === 'top' ? -f.vy : (s === 'end' ? 1 : -1) * (rtl ? -f.vx : f.vx);
-      if (f.phase === 'start') { o0 = this._sp.value.peek(); this._sp.stop(); return; }
+      if (f.phase === 'start') { this._rTok++; this._setRest(0); o0 = this._sp.value.peek(); this._sp.stop(); return; }
       let pos = o0 + d; const floor = this._offFor(this._detents[0]!);
       if (pos < 0) pos = -rubberBand(-pos, this._ext); else if (!this.dismissible && pos > floor) pos = floor + rubberBand(pos - floor, this._ext);
       if (f.phase === 'move') { this._applyOff(pos); return; }
       this._sp.set(pos);
-      if (f.phase === 'cancel') { void this._sp.retarget(this._offFor(this._active)); return; }
+      if (f.phase === 'cancel') { void this._go(this._offFor(this._active), true); return; }
       const stops = this._detents.map((x) => this._offFor(x));
       const hit = projectSnap(pos, vel, this.dismissible ? [...stops, this._ext] : stops);
       if (this.dismissible && hit === this._ext && (pos > floor || vel > 0.5)) { this.close('swipe', vel); return; }
@@ -162,16 +166,12 @@ export class ImpSheet extends HTMLElement {
   private _layout(mode: 'snap' | 'animate' | 'measure'): void {
     const [safe, win, max, rtl] = [resolveSafeWorkRect(this), this.ownerDocument.defaultView, this._detents[this._detents.length - 1]!, isRtl(this)];
     const [l, r, bot] = [safe.left, (win?.innerWidth ?? safe.right) - safe.right, (win?.innerHeight ?? safe.bottom) - safe.bottom];
-    const cs = win?.getComputedStyle(this);
+    const cs = win?.getComputedStyle(this), vvB = readVisualViewportInsets(this.ownerDocument, win, false, this).bottom;
     const [inT, inB] = [parseFloat(cs?.getPropertyValue('--imp-inset-top') ?? '') || 0, parseFloat(cs?.getPropertyValue('--imp-inset-bottom') ?? '') || 0];
     const [bleedT, bleedB] = [inT > 0 && safe.top <= inT + 0.5 ? inT : 0, inB > 0 && bot <= inB + 0.5 ? inB : 0];
-    this._ext = Math.max(120, Math.round((this._horiz() ? safe.width : safe.height) * max));
-    for (const [k, v] of [['extent', this._ext], ['top', safe.top], ['bottom', bot], ['is', rtl ? r : l], ['ie', rtl ? l : r], ['bleed-t', bleedT], ['bleed-b', bleedB]] as const) {
-      this.style.setProperty(`--_sheet-${k}`, `${Math.max(0, Math.round(v))}px`);
-    }
-    if (mode === 'measure') return;
-    const tgt = this._offFor(this._active);
-    if (mode === 'animate' && !isReducedMotion(this)) void this._sp?.retarget(tgt); else this._sp?.set(tgt);
+    this._ext = Math.max(120, Math.round((this._horiz() ? safe.width : safe.height) * max)); this._slack = this.modal && this.side === 'bottom' ? Math.max(0, Math.round(bot) - Math.round(vvB + inB)) : 0;
+    for (const [k, v] of [['extent', this._ext], ['top', safe.top], ['bottom', bot], ['is', rtl ? r : l], ['ie', rtl ? l : r], ['bleed-t', bleedT], ['bleed-b', bleedB]] as const) this.style.setProperty(`--_sheet-${k}`, `${Math.max(0, Math.round(v))}px`);
+    if (mode !== 'measure') void this._go(this._offFor(this._active), mode === 'animate');
   }
   private _applyOff(off: number): void {
     const [tx, ty] = this.side === 'bottom' ? [0, off] : this.side === 'top' ? [0, -off] : [((this.side === 'end' ? 1 : -1) * (isRtl(this) ? -1 : 1)) * off, 0];
@@ -199,8 +199,8 @@ export class ImpSheet extends HTMLElement {
     const mid = !this._settled && this._sp !== null;
     this._settled = false; this.hidden = false; this.inert = false; this.style.pointerEvents = '';
     this._layout('measure'); const tgt = this._offFor(this._active);
-    if (isReducedMotion(this) || wasOpen) { this._sp?.set(tgt); this._sig.set(true); }
-    else { if (mid) this.dataset['state'] = 'entering'; else this._sp?.set(this._ext); this._sig.set(true); void this._sp?.retarget(tgt).then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
+    if (isReducedMotion(this) || wasOpen) { this._go(tgt, false); this._sig.set(true); }
+    else { if (mid) this.dataset['state'] = 'entering'; else { this._setRest(Math.max(0, Math.round(tgt - this._slack))); this._sp?.set(this._ext); } this._sig.set(true); void this._go(tgt, true)?.then(() => { if (tok === this._epoch) this.dataset['state'] = 'open'; }); }
     const [win, upd] = [this.ownerDocument.defaultView, (): void => { if (this.open) this._layout('snap'); }];
     win?.addEventListener('resize', upd, { passive: true, signal: sc.signal });
     for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: sc.signal });
@@ -209,7 +209,7 @@ export class ImpSheet extends HTMLElement {
     pushFocusScope(this, { layer: this.modal ? 'modal' : 'drawer', trap: this.modal, modal: this.modal, restoreFocus: true, ...(this.dismissible ? { onDismiss: () => this.close('escape') } : {}), signal: sc.signal });
   }
   private _deactivate(vel?: number): void {
-    const tok = ++this._epoch; delete this.dataset['impEsc'];
+    const tok = ++this._epoch; this._rTok++; delete this.dataset['impEsc'];
     this._scopeAc?.abort(); this._scopeAc = null;
     if (this._scrim) this._scrim.style.pointerEvents = 'none';
     this.inert = true; this.style.pointerEvents = 'none'; this.dataset['state'] = 'exiting';

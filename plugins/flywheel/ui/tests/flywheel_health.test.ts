@@ -414,5 +414,128 @@ describe('plugins/flywheel/ui — M2.2 compact 1-row Project Health scorecard & 
     assert.equal(reqs.filter((r) => r.url.includes('/health') && r.method === 'GET').at(-1)?.url, '/api/flywheel/health?detail=full');
     ac.abort();
   });
+
+  it('formats dense metric chips, summaries, mobile freshness, deduplicated suite sublines & default drawer tab', () => {
+    // Goal-only chips stay concise so long values never repeat or crush metric names.
+    const above = fwMod.classifyHealthMetric({
+      id: 'uncached_tok',
+      label: 'Uncached tokens per landed change',
+      value: 1_694_026.17,
+      unit: 'tok',
+      direction: 'down',
+      baseline: null,
+      target: 850_000,
+    });
+    assert.equal(above.state, 'above_goal');
+    assert.equal(above.statusText, 'Above goal');
+    assert.equal(above.boundsText, 'goal 850,000 tok');
+
+    const below = fwMod.classifyHealthMetric({
+      id: 'hit_rate',
+      label: 'KV-Cache Hit Rate',
+      value: 88.5,
+      unit: '%',
+      direction: 'up',
+      baseline: null,
+      target: 95,
+    });
+    assert.equal(below.state, 'above_goal');
+    assert.equal(below.statusText, 'Below goal');
+
+    // Passing summary omits filler words while keeping exact counts.
+    const passSum = fwMod.presentHealthSuite(
+      mkSuite({
+        metrics: [
+          { id: 'a', label: 'A', value: 2, unit: 'count', direction: 'down', baseline: 3, target: 0 },
+          { id: 'b', label: 'B', value: 1, unit: 'count', direction: 'down', baseline: 2, target: 0 },
+          { id: 'c', label: 'C', value: 0, unit: 'count', direction: 'down', baseline: 0, target: 0 },
+        ],
+        counts: { baseline_capped: 13, within_limit: 2, at_goal: 1 },
+      }),
+    );
+    assert.equal(passSum.summary, '3 limits OK · 2 toward goal · 13 capped');
+
+    // Short mobile freshness strips redundant revisions/next-due tails while keeping desktop labels & stale honesty.
+    assert.equal(
+      healthRenderMod.compactHealthFreshnessLabel('Current · no matching changes since @1000000512', true),
+      'Unchanged',
+    );
+    assert.equal(healthRenderMod.compactHealthFreshnessLabel('Current · @1000000512', true), 'Current');
+    assert.equal(healthRenderMod.compactHealthFreshnessLabel('2h 2m ago · next 3h 56m', true), '2h 2m ago');
+    assert.equal(healthRenderMod.compactHealthFreshnessLabel('Stale · behind @1000000512', true), 'Stale');
+    assert.equal(healthRenderMod.compactHealthFreshnessLabel('Stale · 9h ago', true), 'Stale · 9h ago');
+    assert.equal(healthRenderMod.compactHealthFreshnessLabel('Not run', true), 'Not run');
+
+    // Suite drawer subline drops duplicate @rev only on an exact whole-number match (never @50 inside @500).
+    const buildSub = healthRenderMod.buildSuiteDrawerSubline;
+    assert.equal(
+      buildSub(
+        mkSuite({ suite_id: 'arch-semantic', last_promoted_rev: 500, last_duration_ms: 26_932 }),
+        'Every 7d + path changes',
+        'Current · @500',
+      ),
+      'arch-semantic · Every 7d + path changes · 26.9s',
+    );
+    assert.equal(
+      buildSub(
+        mkSuite({ suite_id: 'arch-semantic', last_promoted_rev: 50, last_duration_ms: 26_932 }),
+        'Every 7d + path changes',
+        'Stale · behind @500',
+      ),
+      'arch-semantic · Every 7d + path changes · run @50 · 26.9s',
+    );
+    assert.equal(
+      buildSub(
+        mkSuite({ suite_id: 'arch-oss', last_promoted_rev: null, last_revision: 'abcdef0123456789' }),
+        'Manual',
+        'Current · 5m ago',
+      ),
+      'arch-oss · Manual · rev abcdef012345',
+    );
+
+    // Clean suites with metrics default to Checks; findings, errors, breaches, never-run & metricless stay on Findings.
+    const defaultTab = healthRenderMod.defaultSuiteDrawerTab;
+    const okMetric = { id: 'm1', label: 'M1', value: 0, unit: 'count', direction: 'down', baseline: 0, target: 0 };
+    assert.equal(defaultTab(mkSuite({ metrics: [okMetric] })), 'checks');
+    assert.equal(
+      defaultTab(
+        mkSuite({
+          metrics: [okMetric],
+          open_violations_count: 1,
+          open_violations: [{ fingerprint: 'fp-c', severity: 'warning', summary: 'capped', baseline_capped: true }],
+        }),
+      ),
+      'checks',
+    );
+    assert.equal(defaultTab(mkSuite({ metrics: [] })), 'findings');
+    assert.equal(defaultTab(mkSuite({ metrics: [okMetric], last_run_at_ms: null })), 'findings');
+    assert.equal(defaultTab(mkSuite({ metrics: [okMetric], last_error: 'runner timed out' })), 'findings');
+    assert.equal(
+      defaultTab(
+        mkSuite({
+          metrics: [okMetric],
+          open_violations: [{ fingerprint: 'fp-1', severity: 'warning', summary: 'open issue' }],
+        }),
+      ),
+      'findings',
+    );
+    assert.equal(
+      defaultTab(
+        mkSuite({
+          metrics: [{ id: 'm2', label: 'M2', value: 5, unit: 'count', direction: 'down', baseline: 2, target: 0 }],
+        }),
+      ),
+      'findings',
+    );
+    assert.equal(
+      defaultTab(
+        mkSuite({
+          metrics: [okMetric],
+          ratchet_resolution: { binding_id: 'b-1', triage_status: 'pending' },
+        }),
+      ),
+      'findings',
+    );
+  });
 });
 

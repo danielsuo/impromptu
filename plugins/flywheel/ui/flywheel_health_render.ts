@@ -24,6 +24,7 @@ const MIN_CRON_BUDGET_MS = 30 * MINUTE_MS;
 const DEFAULT_MANUAL_STALE_MS = 4 * HOUR_MS;
 const MAX_ERROR_PREVIEW_CHARS = 140;
 const RUN_ALL_CONFIRM_THRESHOLD = 3;
+const MOBILE_FILTER_THRESHOLD = 6;
 const TASK_REF_RE = /\btask-[a-z0-9][a-z0-9_-]*\b/gi;
 
 export interface FlywheelTriageCounts {
@@ -358,16 +359,6 @@ export interface FlywheelSuiteDrawerInput {
   readonly mobileLayout?: boolean;
 }
 
-const VALID_DISPLAY_STATUSES: ReadonlySet<string> = new Set<HealthDisplayStatus>([
-  'blocking_fail',
-  'run_error',
-  'needs_triage',
-  'fixing',
-  'advisory',
-  'passing',
-  'not_run',
-]);
-
 const STATUS_SORT_RANK: Readonly<Record<HealthDisplayStatus, number>> = Object.freeze({
   blocking_fail: 0,
   run_error: 1,
@@ -385,7 +376,7 @@ const QUICK_FILTERS: readonly { readonly id: HealthQuickFilter; readonly label: 
   { id: 'passing', label: 'Passing' },
 ]);
 
-function hEl<K extends keyof HTMLElementTagNameMap>(
+export function hEl<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
   className?: string,
@@ -397,11 +388,36 @@ function hEl<K extends keyof HTMLElementTagNameMap>(
   return n;
 }
 
-function setTxt(node: Node, text: string): void {
+function hBtn(doc: Document, className: string, text?: string): HTMLButtonElement {
+  const b = hEl(doc, 'button', className, text);
+  b.type = 'button';
+  return b;
+}
+
+function hChip(doc: Document, text: string, tone?: HealthTone, className = 'fw-chip'): HTMLSpanElement {
+  const c = hEl(doc, 'span', className, text);
+  if (tone) c.dataset['tone'] = tone;
+  return c;
+}
+
+function hIcon(doc: Document, name?: string): HTMLElement {
+  const ic = doc.createElement('imp-icon');
+  if (name) ic.setAttribute('name', name);
+  ic.setAttribute('size', 'sm');
+  return ic;
+}
+
+function setOfflineHint(btn: HTMLButtonElement, offline: boolean, queueable = false): void {
+  if (!offline) return;
+  btn.title = queueable ? 'Queues offline until reconnected' : 'Needs connection';
+  btn.dataset[queueable ? 'offlineQueueable' : 'offlineReason'] = queueable ? 'true' : 'Needs connection';
+}
+
+export function setTxt(node: Node, text: string): void {
   if (node.textContent !== text) node.textContent = text;
 }
 
-function setData(node: HTMLElement, key: string, val: string | null): void {
+export function setData(node: HTMLElement, key: string, val: string | null): void {
   if (val === null) {
     if (key in node.dataset) delete node.dataset[key];
   } else if (node.dataset[key] !== val) {
@@ -409,18 +425,9 @@ function setData(node: HTMLElement, key: string, val: string | null): void {
   }
 }
 
-function syncKids(parent: HTMLElement, next: readonly HTMLElement[]): void {
+export function syncKids(parent: HTMLElement, next: readonly HTMLElement[]): void {
   const cur = parent.children;
-  if (cur.length === next.length) {
-    let same = true;
-    for (let i = 0; i < next.length; i++) {
-      if (cur[i] !== next[i]) {
-        same = false;
-        break;
-      }
-    }
-    if (same) return;
-  }
+  if (cur.length === next.length && next.every((n, i) => cur[i] === n)) return;
   const keep = new Set<Element>(next);
   for (let i = cur.length - 1; i >= 0; i--) {
     const ch = cur[i]!;
@@ -433,8 +440,11 @@ function syncKids(parent: HTMLElement, next: readonly HTMLElement[]): void {
   }
 }
 
-function clampCount(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+export function clampCount(v: unknown): number {
+  return isNum(v) && v > 0 ? Math.floor(v) : 0;
 }
 
 function formatMetricNum(v: number, unit: string): string {
@@ -442,10 +452,7 @@ function formatMetricNum(v: number, unit: string): string {
   const num = formatNumber(v, { maxDecimals: Number.isInteger(v) ? 0 : 2 });
   const u = unit.trim();
   if (!u || u === 'count') return num;
-  if (u === '%' || u === 'ms' || u === 's' || u === 'px' || u === 'B' || u === 'KB' || u === 'MB') {
-    return `${num}${u}`;
-  }
-  return `${num} ${u}`;
+  return /^(%|ms|s|px|B|KB|MB)$/.test(u) ? `${num}${u}` : `${num} ${u}`;
 }
 
 function compactAge(ms: number): string {
@@ -499,19 +506,18 @@ export function estimateHealthCronIntervalMs(expr: string | null | undefined): n
   const parts = (expr ?? '').trim().split(/\s+/);
   if (parts.length !== 5) return null;
   const [min, hour, dom, , dow] = parts as [string, string, string, string, string];
-  const minStep = /^\*\/(\d+)$/.exec(min);
-  if (minStep && hour === '*' && dom === '*' && dow === '*') {
-    const n = Number(minStep[1]);
-    return n > 0 ? n * MINUTE_MS : null;
+  if (dom !== '*') return null;
+  const isInt = (s: string): boolean => /^\d+$/.test(s);
+  const step = (s: string, unit: number): number | null => {
+    const n = Number(/^\*\/(\d+)$/.exec(s)?.[1]);
+    return n > 0 ? n * unit : null;
+  };
+  if (dow === '*') {
+    if (hour === '*') return isInt(min) ? HOUR_MS : step(min, MINUTE_MS);
+    if (isInt(min)) return isInt(hour) ? DAY_MS : step(hour, HOUR_MS);
+  } else if (isInt(min) && isInt(hour) && isInt(dow)) {
+    return 7 * DAY_MS;
   }
-  const hrStep = /^\*\/(\d+)$/.exec(hour);
-  if (/^\d+$/.test(min) && hrStep && dom === '*' && dow === '*') {
-    const n = Number(hrStep[1]);
-    return n > 0 ? n * HOUR_MS : null;
-  }
-  if (/^\d+$/.test(min) && hour === '*' && dom === '*' && dow === '*') return HOUR_MS;
-  if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === '*' && dow === '*') return DAY_MS;
-  if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === '*' && /^\d+$/.test(dow)) return 7 * DAY_MS;
   return null;
 }
 
@@ -538,8 +544,8 @@ export function classifyHealthMetric(metric: FlywheelHealthMetric): ClassifiedHe
   const up = metric.direction.trim().toLowerCase() === 'up';
   const finite = Number.isFinite(metric.value);
   const val = finite ? metric.value : NaN;
-  const lim = typeof metric.baseline === 'number' && Number.isFinite(metric.baseline) ? metric.baseline : null;
-  const tgt = typeof metric.target === 'number' && Number.isFinite(metric.target) ? metric.target : null;
+  const lim = isNum(metric.baseline) ? metric.baseline : null;
+  const tgt = isNum(metric.target) ? metric.target : null;
   const valueText = formatMetricNum(val, metric.unit);
 
   let state: HealthMetricState = 'observed';
@@ -572,7 +578,7 @@ export function classifyHealthMetric(metric: FlywheelHealthMetric): ClassifiedHe
     if (missed) {
       state = 'above_goal';
       tone = 'info';
-      statusText = `Goal ${formatMetricNum(tgt, metric.unit)} (${valueText} now)`;
+      statusText = up ? 'Below goal' : 'Above goal';
     } else {
       state = 'at_goal';
       tone = 'ok';
@@ -622,11 +628,13 @@ export function describeHealthSuite(suite: FlywheelHealthSuite): HealthSuiteDesc
   };
 }
 
-/** Shortens verbose path-unchanged freshness labels for compact table rows (full text stays in `title` and drawers). */
-export function compactHealthFreshnessLabel(label: string): string {
-  const clean = label.trim();
-  const m = /^Current\s*·\s*no matching changes since\s+(@\S+)$/i.exec(clean);
-  return m?.[1] ? `Unchanged · ${m[1]}` : clean;
+/** Shortens verbose freshness labels for compact rows and chips (full text stays in `title`). */
+export function compactHealthFreshnessLabel(label: string, short = false): string {
+  const clean = label.trim().replace(/^Current\s*·\s*no matching changes since\s+(@\S+)$/i, 'Unchanged · $1');
+  if (!short) return clean;
+  return clean
+    .replace(/^(Current|Unchanged)\s*·\s*@\S+$/i, '$1')
+    .replace(/\s*·\s*(?:next|behind)\s+.+$/i, '');
 }
 
 /** Schedule- and path-aware suite freshness (`specs/flywheel.md` §2.3, Edge Case #3, `OD-8`). */
@@ -635,55 +643,35 @@ export function evaluateHealthFreshness(
   nowMs: number,
   currentPromotedRev?: number | null,
 ): HealthFreshness {
+  const mk = (
+    state: HealthFreshnessState,
+    label: string,
+    detail: string,
+    fixPromotedSinceRun = false,
+  ): HealthFreshness => ({
+    state,
+    label,
+    tone: state === 'stale' ? 'warn' : fixPromotedSinceRun ? 'accent' : 'neutral',
+    detail,
+    fixPromotedSinceRun,
+  });
   const srv = suite.freshness;
-  if (srv && typeof srv.label === 'string' && srv.label.trim().length > 0) {
-    const rawState = srv.state.trim().toLowerCase();
-    const state: HealthFreshnessState =
-      rawState === 'retired' ||
-      rawState === 'disabled' ||
-      rawState === 'never' ||
-      rawState === 'stale' ||
-      rawState === 'scheduled_ok'
-        ? rawState
-        : 'current';
-    const fixPromoted = srv.fix_promoted_since_run === true;
-    const tone: HealthTone =
-      state === 'stale' ? 'warn' : fixPromoted ? 'accent' : 'neutral';
-    return {
-      state,
-      label: srv.label.trim(),
-      tone,
-      detail: (srv.detail ?? '').trim() || srv.label.trim(),
-      fixPromotedSinceRun: fixPromoted,
-    };
+  const srvLabel = typeof srv?.label === 'string' ? srv.label.trim() : '';
+  if (srv && srvLabel) {
+    const raw = srv.state.trim().toLowerCase();
+    const state = (
+      /^(retired|disabled|never|stale|scheduled_ok)$/.test(raw) ? raw : 'current'
+    ) as HealthFreshnessState;
+    return mk(state, srvLabel, (srv.detail ?? '').trim() || srvLabel, srv.fix_promoted_since_run === true);
   }
-
   if (!isHealthSuiteConfigured(suite)) {
-    return {
-      state: 'retired',
-      label: 'Retired',
-      tone: 'neutral',
-      detail: 'Removed from configuration; historical snapshot kept until archived.',
-      fixPromotedSinceRun: false,
-    };
+    return mk('retired', 'Retired', 'Removed from configuration; historical snapshot kept until archived.');
   }
   if (!isHealthSuiteActive(suite)) {
-    return {
-      state: 'disabled',
-      label: 'Disabled',
-      tone: 'neutral',
-      detail: 'Paused in configuration; excluded from active health counts.',
-      fixPromotedSinceRun: false,
-    };
+    return mk('disabled', 'Disabled', 'Paused in configuration; excluded from active health counts.');
   }
-  if (suite.last_run_at_ms === null || !Number.isFinite(suite.last_run_at_ms)) {
-    return {
-      state: 'never',
-      label: 'Not run',
-      tone: 'neutral',
-      detail: 'No saved run yet.',
-      fixPromotedSinceRun: false,
-    };
+  if (!isNum(suite.last_run_at_ms)) {
+    return mk('never', 'Not run', 'No saved run yet.');
   }
 
   const refNow = Number.isFinite(nowMs) ? nowMs : suite.last_run_at_ms;
@@ -692,9 +680,11 @@ export function evaluateHealthFreshness(
   const cronMs = estimateHealthCronIntervalMs(suite.schedule_cron);
   const hasCron = Boolean((suite.schedule_cron ?? '').trim());
   const hasPaths = (suite.trigger_paths?.length ?? 0) > 0;
-  const lastRev = suite.last_promoted_rev && suite.last_promoted_rev > 0 ? suite.last_promoted_rev : null;
-  const curRev = currentPromotedRev && currentPromotedRev > 0 ? currentPromotedRev : null;
-  const relRev = suite.last_relevant_rev && suite.last_relevant_rev > 0 ? suite.last_relevant_rev : null;
+  const pos = (v?: number | null): number | null => (v && v > 0 ? v : null);
+  const lastRev = pos(suite.last_promoted_rev);
+  const curRev = pos(currentPromotedRev);
+  const relRev = pos(suite.last_relevant_rev);
+  const cronBudget = cronMs !== null ? Math.max(MIN_CRON_BUDGET_MS, Math.round(cronMs * 1.5)) : null;
 
   // Path staleness compares strictly against `last_relevant_rev` (never unrelated promotions).
   const pathBehind =
@@ -704,78 +694,32 @@ export function evaluateHealthFreshness(
     (suite.last_relevant_at_ms == null || refNow - suite.last_relevant_at_ms > PATH_GRACE_MS);
 
   if (hasCron && !hasPaths) {
-    const budget = cronMs !== null ? Math.max(MIN_CRON_BUDGET_MS, Math.round(cronMs * 1.5)) : DEFAULT_MANUAL_STALE_MS;
-    if (ageMs > budget) {
-      return {
-        state: 'stale',
-        label: `Stale · ${age} ago`,
-        tone: 'warn',
-        detail: `Schedule overdue (last run ${age} ago).`,
-        fixPromotedSinceRun: false,
-      };
+    if (ageMs > (cronBudget ?? DEFAULT_MANUAL_STALE_MS)) {
+      return mk('stale', `Stale · ${age} ago`, `Schedule overdue (last run ${age} ago).`);
     }
-    const nextMs = cronMs !== null ? Math.max(0, suite.last_run_at_ms + cronMs - refNow) : null;
-    const label = nextMs !== null && nextMs > 0 ? `${age} ago · next ${compactAge(nextMs)}` : `${age} ago`;
-    return {
-      state: 'scheduled_ok',
-      label,
-      tone: 'neutral',
-      detail: `On schedule (last run ${age} ago).`,
-      fixPromotedSinceRun: false,
-    };
+    const nextMs = cronMs !== null ? Math.max(0, suite.last_run_at_ms + cronMs - refNow) : 0;
+    const label = nextMs > 0 ? `${age} ago · next ${compactAge(nextMs)}` : `${age} ago`;
+    return mk('scheduled_ok', label, `On schedule (last run ${age} ago).`);
   }
 
   if (hasPaths) {
-    const cronOverdue =
-      hasCron &&
-      cronMs !== null &&
-      ageMs > Math.max(MIN_CRON_BUDGET_MS, Math.round(cronMs * 1.5));
-    if (pathBehind || cronOverdue) {
-      return {
-        state: 'stale',
-        label: pathBehind && relRev ? `Stale · behind @${relRev}` : `Stale · ${age} ago`,
-        tone: 'warn',
-        detail: pathBehind && relRev
-          ? `Matching path promoted at @${relRev} (last checked ${lastRev ? `@${lastRev}` : `${age} ago`}).`
-          : `Schedule overdue (last run ${age} ago).`,
-        fixPromotedSinceRun: false,
-      };
+    if (pathBehind || (hasCron && cronBudget !== null && ageMs > cronBudget)) {
+      return pathBehind && relRev
+        ? mk('stale', `Stale · behind @${relRev}`, `Matching path promoted at @${relRev} (last checked ${lastRev ? `@${lastRev}` : `${age} ago`}).`)
+        : mk('stale', `Stale · ${age} ago`, `Schedule overdue (last run ${age} ago).`);
     }
-    const label =
-      lastRev !== null && curRev !== null && curRev > lastRev
-        ? 'Current'
-        : lastRev !== null
-          ? `Current · @${lastRev}`
-          : `Current · ${age} ago`;
-    const detail =
-      lastRev !== null && curRev !== null && curRev > lastRev
+    const unchanged = lastRev !== null && curRev !== null && curRev > lastRev;
+    return mk(
+      'current',
+      unchanged ? 'Current' : `Current · ${lastRev !== null ? `@${lastRev}` : `${age} ago`}`,
+      unchanged
         ? `Current · no matching changes since @${lastRev} (live @${curRev}, ran ${age} ago).`
-        : `Checked ${lastRev ? `at @${lastRev} ` : ''}(${age} ago).`;
-    return {
-      state: 'current',
-      label,
-      tone: 'neutral',
-      detail,
-      fixPromotedSinceRun: false,
-    };
+        : `Checked ${lastRev ? `at @${lastRev} ` : ''}(${age} ago).`,
+    );
   }
 
-  if (ageMs > DEFAULT_MANUAL_STALE_MS) {
-    return {
-      state: 'stale',
-      label: `Stale · ${age} ago`,
-      tone: 'warn',
-      detail: `Last run ${age} ago.`,
-      fixPromotedSinceRun: false,
-    };
-  }
-  return {
-    state: 'current',
-    label: `Current · ${age} ago`,
-    tone: 'neutral',
-    detail: `Last run ${age} ago.`,
-    fixPromotedSinceRun: false,
-  };
+  const stale = ageMs > DEFAULT_MANUAL_STALE_MS;
+  return mk(stale ? 'stale' : 'current', `${stale ? 'Stale' : 'Current'} · ${age} ago`, `Last run ${age} ago.`);
 }
 
 /** Projects strict `ratchet_ok`, gate-aware `display_status`, honest badge, and 1-line summary. */
@@ -820,7 +764,7 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
   let towardGoal = 0;
   let anyBaseline = false;
   for (const m of suite.metrics) {
-    if (typeof m.baseline === 'number' && Number.isFinite(m.baseline)) anyBaseline = true;
+    if (isNum(m.baseline)) anyBaseline = true;
     const cm = classifyHealthMetric(m);
     if (cm.state === 'over_limit') overLimit += 1;
     else if (cm.state === 'within_limit') withinLimit += 1;
@@ -834,15 +778,12 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
     (f) => f.includes('missing from HealthReport') || f.includes('regressed '),
   );
   // Strict hard-limit compliance: unratcheted findings and goal-only metrics never flip ratchet_ok false.
-  const computedRatchetOk = overLimit === 0 && !hasMetricFailureText && (hasRatchet ? suite.ratchet_ok !== false || suite.metrics.length > 0 : true);
   const ratchetOk =
-    overLimit > 0 || hasMetricFailureText
-      ? false
-      : suite.display_status !== undefined
-        ? suite.ratchet_ok !== false
-        : hasRatchet && suite.metrics.length === 0
-          ? suite.ratchet_ok !== false
-          : computedRatchetOk;
+    overLimit === 0 &&
+    !hasMetricFailureText &&
+    (suite.display_status !== undefined || (hasRatchet && suite.metrics.length === 0)
+      ? suite.ratchet_ok !== false
+      : true);
 
   let uErr = 0;
   let uWarn = 0;
@@ -925,7 +866,7 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
 
   let status: HealthDisplayStatus;
   const srvStatus = typeof suite.display_status === 'string' ? suite.display_status.trim().toLowerCase() : '';
-  if (VALID_DISPLAY_STATUSES.has(srvStatus)) {
+  if (Object.hasOwn(STATUS_SORT_RANK, srvStatus)) {
     const candidate = srvStatus as HealthDisplayStatus;
     // Enforce hard invariant: non-blocking suites NEVER render as red `blocking_fail`.
     status = candidate === 'blocking_fail' && gate !== 'blocking'
@@ -964,53 +905,17 @@ export function presentHealthSuite(suite: FlywheelHealthSuite): HealthSuitePrese
   const breachTotal = counts.unhandled_errors + counts.over_limit;
   const advisoryTotal = counts.unhandled_errors + counts.unhandled_warnings + counts.over_limit + uInfo;
 
-  let badgeLabel: string;
-  let tone: HealthTone;
-  let icon: string;
-  let actionCount = 0;
-
-  switch (status) {
-    case 'blocking_fail':
-      actionCount = Math.max(1, breachTotal);
-      badgeLabel = 'Blocking';
-      tone = 'danger';
-      icon = 'x-circle';
-      break;
-    case 'run_error':
-      actionCount = 1;
-      badgeLabel = 'Check error';
-      tone = 'warn';
-      icon = 'alert-circle';
-      break;
-    case 'needs_triage':
-      actionCount = Math.max(1, breachTotal);
-      badgeLabel = `Needs triage (${actionCount})`;
-      tone = 'warn';
-      icon = 'inbox';
-      break;
-    case 'fixing':
-      actionCount = Math.max(1, counts.fixing || linkedTasks.length);
-      badgeLabel = `Fixing (${actionCount})`;
-      tone = 'accent';
-      icon = 'pinwheel';
-      break;
-    case 'advisory':
-      actionCount = Math.max(1, advisoryTotal);
-      badgeLabel = `Advisory (${actionCount})`;
-      tone = 'info';
-      icon = 'info';
-      break;
-    case 'passing':
-      badgeLabel = 'Passing';
-      tone = 'ok';
-      icon = 'check-circle';
-      break;
-    case 'not_run':
-      badgeLabel = 'Not run';
-      tone = 'neutral';
-      icon = 'target';
-      break;
-  }
+  const badgeMap: Record<HealthDisplayStatus, readonly [string, HealthTone, string, number, boolean?]> = {
+    blocking_fail: ['Blocking', 'danger', 'x-circle', Math.max(1, breachTotal)],
+    run_error: ['Check error', 'warn', 'alert-circle', 1],
+    needs_triage: ['Needs triage', 'warn', 'inbox', Math.max(1, breachTotal), true],
+    fixing: ['Fixing', 'accent', 'pinwheel', Math.max(1, counts.fixing || linkedTasks.length), true],
+    advisory: ['Advisory', 'info', 'info', Math.max(1, advisoryTotal), true],
+    passing: ['Passing', 'ok', 'check-circle', 0],
+    not_run: ['Not run', 'neutral', 'target', 0],
+  };
+  const [baseLabel, tone, icon, actionCount, showCount] = badgeMap[status];
+  const badgeLabel = showCount ? `${baseLabel} (${actionCount})` : baseLabel;
 
   const subParts: string[] = [];
   if (status === 'passing') {
@@ -1059,9 +964,7 @@ function buildSuiteOneLine(
   }
 
   const parts: string[] = [];
-  if (c.over_limit > 0) {
-    parts.push(`${c.over_limit} ${c.over_limit === 1 ? 'limit' : 'limits'} breached`);
-  }
+  if (c.over_limit > 0) parts.push(`${plural(c.over_limit, 'limit')} breached`);
   const unhandled = c.unhandled_errors + c.unhandled_warnings;
   if (unhandled > 0) {
     const lead = suite.open_violations.find(
@@ -1072,15 +975,10 @@ function buildSuiteOneLine(
       parts.push(leadText.length > 96 ? `${leadText.slice(0, 95)}…` : leadText);
     } else {
       const sevParts: string[] = [];
-      if (c.unhandled_errors > 0) {
-        sevParts.push(`${c.unhandled_errors} ${c.unhandled_errors === 1 ? 'error' : 'errors'}`);
-      }
-      if (c.unhandled_warnings > 0) {
-        sevParts.push(`${c.unhandled_warnings} ${c.unhandled_warnings === 1 ? 'warning' : 'warnings'}`);
-      }
+      if (c.unhandled_errors > 0) sevParts.push(plural(c.unhandled_errors, 'error'));
+      if (c.unhandled_warnings > 0) sevParts.push(plural(c.unhandled_warnings, 'warning'));
       const topGate = suite.violation_gates?.[0]?.gate_id;
-      const gateHint = topGate && topGate !== 'general' ? ` (${topGate})` : '';
-      parts.push(`${sevParts.join(', ')}${gateHint}`);
+      parts.push(`${sevParts.join(', ')}${topGate && topGate !== 'general' ? ` (${topGate})` : ''}`);
     }
   }
   if (c.fixing > 0) {
@@ -1089,18 +987,16 @@ function buildSuiteOneLine(
   }
 
   if (parts.length === 0) {
-    const ratchetedTotal = suite.metrics.filter(
-      (m) => typeof m.baseline === 'number' && Number.isFinite(m.baseline),
-    ).length;
+    const ratchetedTotal = suite.metrics.filter((m) => isNum(m.baseline)).length;
     if (ratchetedTotal > 0) {
-      parts.push(ratchetedTotal === 1 ? '1 limit OK' : `All ${ratchetedTotal} limits OK`);
+      parts.push(`${plural(ratchetedTotal, 'limit')} OK`);
     } else if (suite.metrics.length > 0) {
-      parts.push(`${suite.metrics.length} ${suite.metrics.length === 1 ? 'check' : 'checks'} clean`);
+      parts.push(`${plural(suite.metrics.length, 'check')} clean`);
     } else {
       parts.push(status === 'passing' ? 'Clean' : 'Needs review');
     }
     if (towardGoal > 0) parts.push(`${towardGoal} toward goal`);
-    if (c.baseline_capped > 0) parts.push(`${c.baseline_capped} baseline-capped`);
+    if (c.baseline_capped > 0) parts.push(`${c.baseline_capped} capped`);
   }
 
   if (c.snoozed > 0) parts.push(`${c.snoozed} snoozed`);
@@ -1175,13 +1071,9 @@ export function summarizeHealthOverview(
 ): HealthOverviewSummary {
   const active: FlywheelHealthSuite[] = [];
   const inactive: FlywheelHealthSuite[] = [];
-  let blockingCount = 0;
-  let errorCount = 0;
-  let needsTriageCount = 0;
-  let fixingCount = 0;
-  let advisoryCount = 0;
-  let passingCount = 0;
-  let notRunCount = 0;
+  const by: Record<HealthDisplayStatus, number> = {
+    blocking_fail: 0, run_error: 0, needs_triage: 0, fixing: 0, advisory: 0, passing: 0, not_run: 0,
+  };
   let retiredCount = 0;
   let disabledCount = 0;
 
@@ -1190,52 +1082,28 @@ export function summarizeHealthOverview(
       inactive.push(s);
       if (!isHealthSuiteConfigured(s)) retiredCount += 1;
       else disabledCount += 1;
-      continue;
-    }
-    active.push(s);
-    const p = presentHealthSuite(s);
-    switch (p.status) {
-      case 'blocking_fail':
-        blockingCount += 1;
-        break;
-      case 'run_error':
-        errorCount += 1;
-        break;
-      case 'needs_triage':
-        needsTriageCount += 1;
-        break;
-      case 'fixing':
-        fixingCount += 1;
-        break;
-      case 'advisory':
-        advisoryCount += 1;
-        break;
-      case 'passing':
-        passingCount += 1;
-        break;
-      case 'not_run':
-        notRunCount += 1;
-        break;
+    } else {
+      active.push(s);
+      by[presentHealthSuite(s).status] += 1;
     }
   }
 
-  active.sort((a, b) => {
-    const ra = STATUS_SORT_RANK[presentHealthSuite(a).status];
-    const rb = STATUS_SORT_RANK[presentHealthSuite(b).status];
-    return ra !== rb ? ra - rb : a.suite_id.localeCompare(b.suite_id);
-  });
+  active.sort((a, b) =>
+    STATUS_SORT_RANK[presentHealthSuite(a).status] - STATUS_SORT_RANK[presentHealthSuite(b).status] ||
+    a.suite_id.localeCompare(b.suite_id),
+  );
   inactive.sort((a, b) => a.suite_id.localeCompare(b.suite_id));
 
   return {
     active,
     inactive,
-    blockingCount,
-    errorCount,
-    needsTriageCount,
-    fixingCount,
-    advisoryCount,
-    passingCount,
-    notRunCount,
+    blockingCount: by.blocking_fail,
+    errorCount: by.run_error,
+    needsTriageCount: by.needs_triage,
+    fixingCount: by.fixing,
+    advisoryCount: by.advisory,
+    passingCount: by.passing,
+    notRunCount: by.not_run,
     retiredCount,
     disabledCount,
     triageCounts: normalizeTriageCounts(rawTriage, fallbackPending),
@@ -1261,13 +1129,13 @@ interface SuiteRowRefs {
   readonly summary: HTMLElement;
   readonly recheck: HTMLElement;
   readonly freshness: HTMLElement;
-  readonly actions: HTMLElement;
   readonly triageBtn: HTMLButtonElement;
   readonly taskBtn: HTMLButtonElement;
   readonly runBtn: HTMLButtonElement;
+  readonly runIcon: HTMLElement;
+  readonly runLabel: HTMLElement;
   suiteId: string;
   taskId: string;
-  canTriage: boolean;
 }
 
 interface InactiveRowRefs {
@@ -1317,11 +1185,11 @@ function formatMetricDelta(metric: FlywheelHealthMetric, history: readonly Flywh
   return `${sign}${mag} vs prev`;
 }
 
-/** Compact Band 3b `Project Health` scorecard: 1 keyed `44 px` row per active suite, zero card wall. */
+/** Compact Band 3b `Project Health` scorecard: 1 keyed compact row per active suite, zero card wall. */
 export class FlywheelHealthRenderer {
   private _built = false;
-  private _head: HTMLElement | null = null;
   private _chips: HTMLElement | null = null;
+  private _seg: HTMLElement | null = null;
   private _filterBtns = new Map<HealthQuickFilter, HTMLButtonElement>();
   private _runDueBtn: HTMLButtonElement | null = null;
   private _runAllBtn: HTMLButtonElement | null = null;
@@ -1361,12 +1229,42 @@ export class FlywheelHealthRenderer {
     return this._armedRunAll || this._armedArchiveSuiteId !== null;
   }
 
+  private _rerender(): void {
+    if (this._lastInput) this.render(this._lastInput);
+  }
+
+  private _setFilter(next: HealthQuickFilter): void {
+    if (this._filter === next) return;
+    this._filter = next;
+    this.disarmActions();
+    this._rerender();
+  }
+
+  private _clearRows(): void {
+    this._activeSuiteCount = 0;
+    this._rowRefs.clear();
+    this._inactiveRefs.clear();
+    if (!this._built) return;
+    for (const n of [this._chips!, this._list!, this._empty!, this._passingList!, this._inactiveList!]) {
+      syncKids(n, []);
+    }
+    for (const n of [this._list!, this._empty!, this._passingList!, this._passingWrap!, this._inactiveWrap!]) {
+      n.hidden = true;
+    }
+  }
+
+  private _clearSlot(): void {
+    syncKids(this._slot!, []);
+    this._slot!.hidden = true;
+    for (const k of ['loading', 'reserved', 'emptySlots']) setData(this._body!, k, null);
+  }
+
   /** Disarms any pending `inline_double_tap` state (`specs/flywheel.md` §4.3); returns true when disarmed. */
   disarmActions(): boolean {
     if (!this.hasArmedAction()) return false;
     this._armedRunAll = false;
     this._armedArchiveSuiteId = null;
-    if (this._lastInput) this.render(this._lastInput);
+    this._rerender();
     return true;
   }
 
@@ -1376,32 +1274,16 @@ export class FlywheelHealthRenderer {
 
   /** Clears rendered suite DOM and cached input references on scope switch or sign-out. */
   reset(): void {
-    this.closePopovers();
+    this.disarmActions();
     this._lastInput = null;
     this._lastError = null;
     this._dismissedError = null;
-    this._activeSuiteCount = 0;
     this._passingOpen = false;
-    this._rowRefs.clear();
-    this._inactiveRefs.clear();
+    this._clearRows();
     if (!this._built) return;
-    syncKids(this._chips!, []);
-    syncKids(this._list!, []);
-    syncKids(this._slot!, []);
-    syncKids(this._empty!, []);
-    syncKids(this._passingList!, []);
-    syncKids(this._inactiveList!, []);
-    this._list!.hidden = true;
-    this._slot!.hidden = true;
-    this._empty!.hidden = true;
-    this._passingList!.hidden = true;
-    this._passingWrap!.hidden = true;
-    this._inactiveWrap!.hidden = true;
+    this._clearSlot();
     this._errBar!.hidden = true;
     setTxt(this._errText!, '');
-    setData(this._body!, 'loading', null);
-    setData(this._body!, 'reserved', null);
-    setData(this._body!, 'emptySlots', null);
   }
 
   /** Deep-link helper for `?section=health&focus=suite:<id>` (`specs/flywheel.md` §4.4). */
@@ -1464,28 +1346,18 @@ export class FlywheelHealthRenderer {
 
     const busyAll = inp.runningSuite === '__all__' || inp.runningSuite === '__due__';
     const canRun = Boolean(inp.onRunHealth) && !inp.offline && inp.runningSuite === null;
+    const isMobile = inp.mobileLayout === true;
 
     if (!data) {
-      this._activeSuiteCount = 0;
-      this._rowRefs.clear();
-      this._inactiveRefs.clear();
-      syncKids(this._chips!, []);
-      syncKids(this._list!, []);
-      syncKids(this._passingList!, []);
-      syncKids(this._inactiveList!, []);
-      syncKids(this._empty!, []);
-      this._list!.hidden = true;
-      this._empty!.hidden = true;
-      this._passingList!.hidden = true;
-      this._passingWrap!.hidden = true;
-      this._inactiveWrap!.hidden = true;
+      this._clearRows();
       const rawExpected = inp.expectedSuiteCount;
       const slots =
-        typeof rawExpected === 'number' && Number.isFinite(rawExpected) && rawExpected >= 0
+        isNum(rawExpected) && rawExpected >= 0
           ? Math.min(MAX_HEALTH_SUITE_SLOTS, Math.floor(rawExpected))
           : DEFAULT_HEALTH_SUITE_SLOTS;
       setData(body, 'emptySlots', slots === 0 ? 'true' : null);
       body.style.setProperty('--_fw-suite-slots', String(slots));
+      this._seg!.hidden = isMobile && slots <= MOBILE_FILTER_THRESHOLD && this._filter === 'all';
       if (error) {
         setData(body, 'loading', null);
         setData(body, 'reserved', 'true');
@@ -1521,11 +1393,7 @@ export class FlywheelHealthRenderer {
       return;
     }
 
-    setData(body, 'loading', null);
-    setData(body, 'reserved', null);
-    setData(body, 'emptySlots', null);
-    syncKids(this._slot!, []);
-    this._slot!.hidden = true;
+    this._clearSlot();
 
     const promotedRev = data.live_promoted_rev ?? data.current_promoted_rev ?? inp.fallbackPromotedRev;
     // Reconcile health triage counts identically with dashboard `health_triage_counts` when supplied.
@@ -1560,7 +1428,7 @@ export class FlywheelHealthRenderer {
     setData(runAll, 'armed', this._armedRunAll ? 'true' : null);
     runAll.title = inp.offline ? 'Needs connection' : 'Force re-run all active health suites';
 
-    const isMobile = inp.mobileLayout === true;
+    this._seg!.hidden = isMobile && ov.active.length <= MOBILE_FILTER_THRESHOLD && this._filter === 'all';
     const collapsePassing = isMobile && this._filter === 'all';
     const visible = ov.active.filter((s) => matchesQuickFilter(presentHealthSuite(s).status, this._filter));
     const primarySuites: FlywheelHealthSuite[] = [];
@@ -1573,46 +1441,34 @@ export class FlywheelHealthRenderer {
       }
     }
 
-    const nextRows: HTMLElement[] = [];
     const seen = new Set<string>();
-    for (const suite of primarySuites) {
-      seen.add(suite.suite_id);
-      const refs = this._getOrCreateRow(doc, suite.suite_id);
-      this._updateRow(refs, suite, inp, promotedRev, busyAll);
-      nextRows.push(refs.row);
-    }
+    const mapRows = (arr: readonly FlywheelHealthSuite[]): HTMLElement[] =>
+      arr.map((suite) => {
+        seen.add(suite.suite_id);
+        const refs = this._getOrCreateRow(doc, suite.suite_id);
+        this._updateRow(refs, suite, inp, promotedRev, busyAll);
+        return refs.row;
+      });
+    const nextRows = mapRows(primarySuites);
     syncKids(this._list!, nextRows);
     this._list!.hidden = nextRows.length === 0;
 
     const passWrap = this._passingWrap!;
     const passList = this._passingList!;
-    if (foldedPassing.length > 0) {
-      passWrap.hidden = false;
-      const passLabel =
+    const hasFolded = foldedPassing.length > 0;
+    passWrap.hidden = !hasFolded;
+    passList.hidden = !(hasFolded && this._passingOpen);
+    if (hasFolded) {
+      setTxt(
+        this._passingLabel!,
         primarySuites.length === 0
           ? `All ${foldedPassing.length} suites passing`
-          : `Passing suites (${foldedPassing.length})`;
-      setTxt(this._passingLabel!, passLabel);
-      this._passingToggle!.setAttribute('aria-expanded', this._passingOpen ? 'true' : 'false');
+          : `Passing suites (${foldedPassing.length})`,
+      );
+      this._passingToggle!.setAttribute('aria-expanded', String(this._passingOpen));
       this._passingIcon!.setAttribute('name', this._passingOpen ? 'chevron-down' : 'chevron-right');
-      passList.hidden = !this._passingOpen;
-      if (this._passingOpen) {
-        const passRows: HTMLElement[] = [];
-        for (const suite of foldedPassing) {
-          seen.add(suite.suite_id);
-          const refs = this._getOrCreateRow(doc, suite.suite_id);
-          this._updateRow(refs, suite, inp, promotedRev, busyAll);
-          passRows.push(refs.row);
-        }
-        syncKids(passList, passRows);
-      } else {
-        syncKids(passList, []);
-      }
-    } else {
-      passWrap.hidden = true;
-      passList.hidden = true;
-      syncKids(passList, []);
     }
+    syncKids(passList, hasFolded && this._passingOpen ? mapRows(foldedPassing) : []);
 
     for (const sid of [...this._rowRefs.keys()]) {
       if (!seen.has(sid)) this._rowRefs.delete(sid);
@@ -1638,16 +1494,10 @@ export class FlywheelHealthRenderer {
         if (!acts) {
           acts = hEl(doc, 'div');
           acts.dataset['slot'] = 'actions';
-          const clearBtn = hEl(doc, 'button', 'fw-btn', 'Clear filter');
-          clearBtn.type = 'button';
+          const clearBtn = hBtn(doc, 'fw-btn', 'Clear filter');
           clearBtn.dataset['healthAction'] = 'clear-filter';
           clearBtn.dataset['action'] = 'clear-filter';
-          clearBtn.addEventListener('click', () => {
-            if (this._filter === 'all') return;
-            this._filter = 'all';
-            this.closePopovers();
-            if (this._lastInput) this.render(this._lastInput);
-          });
+          clearBtn.addEventListener('click', () => this._setFilter('all'));
           acts.append(clearBtn);
           this._emptyActions = acts;
         }
@@ -1681,29 +1531,21 @@ export class FlywheelHealthRenderer {
     seg.setAttribute('role', 'group');
     seg.setAttribute('aria-label', 'Filter health suites');
     for (const f of QUICK_FILTERS) {
-      const b = hEl(doc, 'button', 'fw-seg-btn', f.label);
-      b.type = 'button';
+      const b = hBtn(doc, 'fw-seg-btn', f.label);
       b.dataset['healthFilter'] = f.id;
-      b.addEventListener('click', () => {
-        if (this._filter === f.id) return;
-        this._filter = f.id;
-        this.closePopovers();
-        if (this._lastInput) this.render(this._lastInput);
-      });
+      b.addEventListener('click', () => this._setFilter(f.id));
       this._filterBtns.set(f.id, b);
       seg.append(b);
     }
 
-    const runDue = hEl(doc, 'button', 'fw-btn', 'Run Due');
-    runDue.type = 'button';
+    const runDue = hBtn(doc, 'fw-btn', 'Run Due');
     runDue.dataset['healthAction'] = 'run-due';
     runDue.addEventListener('click', () => {
       this._armedRunAll = false;
       this._lastInput?.onRunHealth?.({ onlyDue: true });
     });
 
-    const runAll = hEl(doc, 'button', 'fw-btn', 'Run All');
-    runAll.type = 'button';
+    const runAll = hBtn(doc, 'fw-btn', 'Run All');
     runAll.dataset['healthAction'] = 'run-all';
     runAll.addEventListener('click', (ev) => {
       const cur = this._lastInput;
@@ -1729,14 +1571,10 @@ export class FlywheelHealthRenderer {
     errBar.setAttribute('role', 'status');
     errBar.hidden = true;
     const errText = hEl(doc, 'span', 'fw-notice-text');
-    const errDismiss = hEl(doc, 'button', 'fw-icon-btn fw-notice-dismiss');
-    errDismiss.type = 'button';
+    const errDismiss = hBtn(doc, 'fw-icon-btn fw-notice-dismiss');
     errDismiss.dataset['healthAction'] = 'dismiss-error';
     errDismiss.setAttribute('aria-label', 'Dismiss health notice');
-    const errIcon = doc.createElement('imp-icon');
-    errIcon.setAttribute('name', 'x');
-    errIcon.setAttribute('size', 'sm');
-    errDismiss.append(errIcon);
+    errDismiss.append(hIcon(doc, 'x'));
     errDismiss.addEventListener('click', () => {
       if (!this._lastInput?.error || !this._lastInput.data) return;
       this._dismissedError = this._lastInput.error;
@@ -1752,47 +1590,37 @@ export class FlywheelHealthRenderer {
     const empty = hEl(doc, 'div', 'fw-empty-slot');
     empty.hidden = true;
 
-    const passingWrap = hEl(doc, 'div', 'fw-passing-wrap');
-    passingWrap.hidden = true;
-    const passingToggle = hEl(doc, 'button', 'fw-disclosure-btn');
-    passingToggle.type = 'button';
-    passingToggle.dataset['healthAction'] = 'toggle-passing';
-    passingToggle.setAttribute('aria-expanded', 'false');
-    const passingIcon = doc.createElement('imp-icon');
-    passingIcon.setAttribute('name', 'chevron-right');
-    passingIcon.setAttribute('size', 'sm');
-    const passingLabel = hEl(doc, 'span', 'fw-disclosure-label');
-    passingToggle.append(passingIcon, passingLabel);
-    passingToggle.addEventListener('click', () => {
-      this._passingOpen = !this._passingOpen;
-      if (this._lastInput) this.render(this._lastInput);
-    });
-    const passingList = hEl(doc, 'div', 'fw-suite-list fw-passing-list');
+    const mkFold = (kind: string, listCls: string, flip: () => void) => {
+      const wrap = hEl(doc, 'div', `fw-${kind}-wrap`);
+      const toggle = hBtn(doc, 'fw-disclosure-btn');
+      toggle.dataset['healthAction'] = `toggle-${kind}`;
+      toggle.setAttribute('aria-expanded', 'false');
+      const icon = hIcon(doc, 'chevron-right');
+      const label = hEl(doc, 'span', 'fw-disclosure-label');
+      toggle.append(icon, label);
+      toggle.addEventListener('click', () => {
+        flip();
+        this._rerender();
+      });
+      const items = hEl(doc, 'div', listCls);
+      wrap.hidden = items.hidden = true;
+      wrap.append(toggle, items);
+      return [wrap, toggle, icon, label, items] as const;
+    };
+    const [passingWrap, passingToggle, passingIcon, passingLabel, passingList] = mkFold(
+      'passing',
+      'fw-suite-list fw-passing-list',
+      () => { this._passingOpen = !this._passingOpen; },
+    );
     passingList.setAttribute('role', 'list');
-    passingList.hidden = true;
-    passingWrap.append(passingToggle, passingList);
+    const [inactiveWrap, inactiveToggle, inactiveIcon, inactiveLabel, inactiveList] = mkFold(
+      'inactive',
+      'fw-inactive-list',
+      () => { this._inactiveOpen = !this._inactiveOpen; },
+    );
 
-    const inactiveWrap = hEl(doc, 'div', 'fw-inactive-wrap');
-    inactiveWrap.hidden = true;
-    const inactiveToggle = hEl(doc, 'button', 'fw-disclosure-btn');
-    inactiveToggle.type = 'button';
-    inactiveToggle.dataset['healthAction'] = 'toggle-inactive';
-    inactiveToggle.setAttribute('aria-expanded', 'false');
-    const inactiveIcon = doc.createElement('imp-icon');
-    inactiveIcon.setAttribute('name', 'chevron-right');
-    inactiveIcon.setAttribute('size', 'sm');
-    const inactiveLabel = hEl(doc, 'span', 'fw-disclosure-label');
-    inactiveToggle.append(inactiveIcon, inactiveLabel);
-    inactiveToggle.addEventListener('click', () => {
-      this._inactiveOpen = !this._inactiveOpen;
-      if (this._lastInput) this.render(this._lastInput);
-    });
-    const inactiveList = hEl(doc, 'div', 'fw-inactive-list');
-    inactiveList.hidden = true;
-    inactiveWrap.append(inactiveToggle, inactiveList);
-
-    this._head = head;
     this._chips = chips;
+    this._seg = seg;
     this._runDueBtn = runDue;
     this._runAllBtn = runAll;
     this._body = body;
@@ -1813,35 +1641,27 @@ export class FlywheelHealthRenderer {
     this._inactiveList = inactiveList;
 
     body.append(list, slot, empty, passingWrap, inactiveWrap, errBar);
-    card.replaceChildren(this._head, body);
+    card.replaceChildren(head, body);
   }
 
   private _renderSummaryChips(doc: Document, ov: HealthOverviewSummary): void {
-    const specs: Array<{ text: string; tone: HealthTone }> = [];
-    if (ov.blockingCount > 0) specs.push({ text: `${ov.blockingCount} blocking`, tone: 'danger' });
-    if (ov.errorCount > 0) specs.push({ text: `${ov.errorCount} check error`, tone: 'warn' });
-    if (ov.needsTriageCount > 0) specs.push({ text: `${ov.needsTriageCount} needs triage`, tone: 'warn' });
-    if (ov.fixingCount > 0) specs.push({ text: `${ov.fixingCount} fixing`, tone: 'accent' });
-    if (ov.advisoryCount > 0) specs.push({ text: `${ov.advisoryCount} advisory`, tone: 'info' });
-    if (ov.passingCount > 0) specs.push({ text: `${ov.passingCount} passing`, tone: 'ok' });
-    if (ov.notRunCount > 0) specs.push({ text: `${ov.notRunCount} not run`, tone: 'neutral' });
-    if (ov.triageCounts.pending > 0 && ov.needsTriageCount === 0) {
-      specs.push({ text: `${ov.triageCounts.pending} to triage`, tone: 'warn' });
-    }
-    if (ov.triageCounts.snoozed > 0) {
-      specs.push({ text: `${ov.triageCounts.snoozed} snoozed`, tone: 'neutral' });
-    }
-
+    const specs: ReadonlyArray<readonly [number, string, HealthTone]> = [
+      [ov.blockingCount, 'blocking', 'danger'],
+      [ov.errorCount, 'check error', 'warn'],
+      [ov.needsTriageCount, 'needs triage', 'warn'],
+      [ov.fixingCount, 'fixing', 'accent'],
+      [ov.advisoryCount, 'advisory', 'info'],
+      [ov.passingCount, 'passing', 'ok'],
+      [ov.notRunCount, 'not run', 'neutral'],
+      [ov.needsTriageCount === 0 ? ov.triageCounts.pending : 0, 'to triage', 'warn'],
+      [ov.triageCounts.snoozed, 'snoozed', 'neutral'],
+    ];
     const nodes: HTMLElement[] = [];
-    for (let i = 0; i < specs.length; i++) {
-      const sp = specs[i]!;
-      let chip = this._chipPool[i];
-      if (!chip) {
-        chip = hEl(doc, 'span', 'fw-chip');
-        this._chipPool.push(chip);
-      }
-      chip.dataset['tone'] = sp.tone;
-      setTxt(chip, sp.text);
+    for (const [n, label, tone] of specs) {
+      if (n <= 0) continue;
+      const chip = (this._chipPool[nodes.length] ??= hChip(doc, ''));
+      chip.dataset['tone'] = tone;
+      setTxt(chip, `${n} ${label}`);
       nodes.push(chip);
     }
     syncKids(this._chips!, nodes);
@@ -1857,39 +1677,39 @@ export class FlywheelHealthRenderer {
     row.dataset['fwNav'] = `suite:${suiteId}`;
 
     const badge = hEl(doc, 'span', 'fw-suite-badge');
-    const icon = doc.createElement('imp-icon');
-    icon.setAttribute('size', 'sm');
+    const icon = hIcon(doc);
     const badgeText = hEl(doc, 'span', 'fw-suite-badge-text');
     badge.append(icon, badgeText);
 
-    const title = hEl(doc, 'button', 'fw-suite-title');
-    title.type = 'button';
+    const title = hBtn(doc, 'fw-suite-title');
 
     const gate = hEl(doc, 'span', 'fw-gate-tag');
     const summaryWrap = hEl(doc, 'div', 'fw-suite-summary-wrap');
     const summary = hEl(doc, 'span', 'fw-suite-summary');
-    const recheck = hEl(doc, 'span', 'fw-chip', 'Fix landed · re-checking');
-    recheck.dataset['tone'] = 'accent';
+    const recheck = hChip(doc, 'Fix landed · re-checking', 'accent');
     recheck.hidden = true;
     summaryWrap.append(summary, recheck);
 
     const freshness = hEl(doc, 'span', 'fw-suite-fresh');
+    const meta = hEl(doc, 'div', 'fw-suite-meta');
+    meta.append(summaryWrap, freshness);
     const actions = hEl(doc, 'div', 'fw-row-actions');
 
-    const triageBtn = hEl(doc, 'button', 'fw-btn', 'Triage');
-    triageBtn.type = 'button';
+    const triageBtn = hBtn(doc, 'fw-btn', 'Triage');
     triageBtn.dataset['suiteAction'] = 'triage';
 
-    const taskBtn = hEl(doc, 'button', 'fw-btn', 'View Task');
-    taskBtn.type = 'button';
+    const taskBtn = hBtn(doc, 'fw-btn', 'View Task');
     taskBtn.dataset['suiteAction'] = 'view-task';
 
-    const runBtn = hEl(doc, 'button', 'fw-btn', 'Run');
-    runBtn.type = 'button';
+    const runBtn = hBtn(doc, 'fw-btn');
     runBtn.dataset['suiteAction'] = 'run';
+    const runIcon = hIcon(doc, 'play');
+    runIcon.className = 'fw-suite-run-icon';
+    const runLabel = hEl(doc, 'span', 'fw-suite-run-label', 'Run');
+    runBtn.append(runIcon, runLabel);
 
     actions.append(triageBtn, taskBtn, runBtn);
-    row.append(badge, title, gate, summaryWrap, freshness, actions);
+    row.append(badge, title, gate, meta, actions);
 
     const refs: SuiteRowRefs = {
       row,
@@ -1901,13 +1721,13 @@ export class FlywheelHealthRenderer {
       summary,
       recheck,
       freshness,
-      actions,
       triageBtn,
       taskBtn,
       runBtn,
+      runIcon,
+      runLabel,
       suiteId,
       taskId: '',
-      canTriage: false,
     };
 
     row.addEventListener('click', (ev) => {
@@ -1945,13 +1765,16 @@ export class FlywheelHealthRenderer {
     const pres = presentHealthSuite(suite);
     const fresh = evaluateHealthFreshness(suite, inp.nowMs, promotedRev);
 
+    const isMobile = inp.mobileLayout === true;
     refs.suiteId = suite.suite_id;
     refs.row.dataset['status'] = pres.status;
     refs.row.dataset['gate'] = desc.gate;
     refs.row.dataset['ratchetOk'] = pres.ratchetOk ? 'true' : 'false';
     refs.badge.dataset['tone'] = pres.tone;
+    refs.badge.setAttribute('aria-label', pres.badgeLabel);
+    refs.badge.title = pres.badgeLabel;
     if (refs.icon.getAttribute('name') !== pres.icon) refs.icon.setAttribute('name', pres.icon);
-    setTxt(refs.badgeText, pres.badgeLabel);
+    setTxt(refs.badgeText, isMobile ? pres.badgeLabel.replace('Needs triage', 'Triage') : pres.badgeLabel);
 
     setTxt(refs.title, desc.title);
     refs.title.title = `${desc.title} (${suite.suite_id}) · ${desc.cadenceText}`;
@@ -1964,7 +1787,7 @@ export class FlywheelHealthRenderer {
     refs.recheck.hidden = !fresh.fixPromotedSinceRun;
 
     const showInlineRecheck = fresh.fixPromotedSinceRun && fresh.label === 'Fix landed · re-checking';
-    setTxt(refs.freshness, showInlineRecheck ? 'Current' : compactHealthFreshnessLabel(fresh.label));
+    setTxt(refs.freshness, showInlineRecheck ? 'Current' : compactHealthFreshnessLabel(fresh.label, isMobile));
     refs.freshness.dataset['tone'] = fresh.state === 'stale' ? 'warn' : 'neutral';
     refs.freshness.title = fresh.detail || fresh.label;
 
@@ -1977,15 +1800,13 @@ export class FlywheelHealthRenderer {
         suite.ratchet_resolution.triage_status === 'rejected'),
     );
     const hasPendingRatchet = suite.ratchet_resolution?.triage_status === 'pending';
-    refs.canTriage = hasTriageableFindings || hasReopenable || hasPendingRatchet;
-
     const showTriageBtn =
-      refs.canTriage &&
+      (hasTriageableFindings || hasReopenable || hasPendingRatchet) &&
       (pres.status === 'needs_triage' ||
         pres.status === 'blocking_fail' ||
         pres.status === 'advisory' ||
         hasReopenable);
-    refs.triageBtn.hidden = !showTriageBtn;
+    refs.triageBtn.hidden = isMobile || !showTriageBtn;
     const isReopenOnly =
       pres.status === 'passing' && hasReopenable && !hasPendingRatchet &&
       pres.counts.unhandled_errors === 0 && pres.counts.unhandled_warnings === 0;
@@ -1996,19 +1817,22 @@ export class FlywheelHealthRenderer {
     refs.triageBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
 
     refs.taskId = pres.linkedTasks[0] ?? '';
-    refs.taskBtn.hidden = !refs.taskId;
+    refs.taskBtn.hidden = isMobile || !refs.taskId;
     if (refs.taskId) {
       refs.taskBtn.setAttribute('aria-label', `View ${refs.taskId}`);
     }
 
     const isRunning = busyAll || inp.runningSuite === suite.suite_id;
+    const isRerun = pres.status === 'run_error';
+    const runVerb = isRunning ? 'Running' : isRerun ? 'Re-run' : 'Run';
     refs.runBtn.disabled = !inp.onRunHealth || inp.offline || inp.runningSuite !== null;
-    setTxt(
-      refs.runBtn,
-      isRunning ? 'Running…' : pres.status === 'run_error' ? 'Re-run' : 'Run',
-    );
-    refs.runBtn.setAttribute('aria-label', `Run ${desc.title}`);
-    refs.runBtn.title = inp.offline ? 'Needs connection' : `Run ${desc.title}`;
+    refs.runBtn.setAttribute('aria-busy', isRunning ? 'true' : 'false');
+    const wantIcon = isRunning || isRerun ? 'refresh-cw' : 'play';
+    if (refs.runIcon.getAttribute('name') !== wantIcon) refs.runIcon.setAttribute('name', wantIcon);
+    setTxt(refs.runLabel, isRunning ? 'Running…' : runVerb);
+    const runAria = `${runVerb} ${desc.title}`;
+    refs.runBtn.setAttribute('aria-label', runAria);
+    refs.runBtn.title = inp.offline ? 'Needs connection' : runAria;
   }
 
   private _renderInactive(
@@ -2043,13 +1867,10 @@ export class FlywheelHealthRenderer {
         const row = hEl(doc, 'div', 'fw-inactive-row');
         row.dataset['inactiveSuiteId'] = s.suite_id;
         row.dataset['fwNav'] = `suite:${s.suite_id}`;
-        const state = hEl(doc, 'span', 'fw-chip');
-        state.dataset['tone'] = 'neutral';
-        const title = hEl(doc, 'button', 'fw-suite-title fw-inactive-title');
-        title.type = 'button';
+        const state = hChip(doc, '', 'neutral');
+        const title = hBtn(doc, 'fw-suite-title fw-inactive-title');
         const meta = hEl(doc, 'span', 'fw-inactive-meta');
-        const actionBtn = hEl(doc, 'button', 'fw-btn');
-        actionBtn.type = 'button';
+        const actionBtn = hBtn(doc, 'fw-btn');
         const created: InactiveRowRefs = {
           row,
           state,
@@ -2204,24 +2025,25 @@ export function renderInlineDagPreview(
   if (dag.proposedEdges.length > 0 && dag.cycleOk && onApply) {
     const applying = busyKey === 'control:sync_dag_edges';
     const count = dag.proposedEdges.length;
-    const applyBtn = hEl(
+    const applyBtn = hBtn(
       doc,
-      'button',
       'fw-btn fw-btn-primary',
       applying ? 'Applying…' : `Apply ${count} ${count === 1 ? 'edge' : 'edges'}`,
     );
-    applyBtn.type = 'button';
     applyBtn.dataset['dagAction'] = 'apply';
     applyBtn.disabled = offline || applying;
-    if (offline) {
-      applyBtn.title = 'Needs connection';
-      applyBtn.dataset['offlineReason'] = 'Needs connection';
-    }
+    setOfflineHint(applyBtn, offline);
     applyBtn.addEventListener('click', (ev) => onApply(dag.taskIds, ev));
     box.append(applyBtn);
   }
   return box;
 }
+
+const FINDING_TRIAGE_ACTIONS = [
+  ['accept', 'Create Task', true],
+  ['defer', 'Snooze', false],
+  ['reject', 'Dismiss', false],
+] as const;
 
 function appendBoundSuiteActions(
   doc: Document,
@@ -2234,24 +2056,11 @@ function appendBoundSuiteActions(
   const canQueue = inp.offline && inp.canQueueOfflineTriage === true;
   const twoWayDisabled = !inp.onTriageFinding || (inp.offline && !canQueue) || busy;
   if (res.triage_status === 'pending') {
-    for (const [act, lbl, primary] of [
-      ['accept', 'Create Task', true],
-      ['defer', 'Snooze', false],
-      ['reject', 'Dismiss', false],
-    ] as const) {
-      const b = hEl(doc, 'button', primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
-      b.type = 'button';
+    for (const [act, lbl, primary] of FINDING_TRIAGE_ACTIONS) {
+      const b = hBtn(doc, primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
       const isOnlineOnly = act === 'accept';
       b.disabled = isOnlineOnly ? onlineDisabled : twoWayDisabled;
-      if (inp.offline) {
-        if (isOnlineOnly || !canQueue) {
-          b.title = 'Needs connection';
-          b.dataset['offlineReason'] = 'Needs connection';
-        } else {
-          b.title = 'Queues offline until reconnected';
-          b.dataset['offlineQueueable'] = 'true';
-        }
-      }
+      setOfflineHint(b, inp.offline, !isOnlineOnly && canQueue);
       b.dataset['findingAction'] = act;
       b.addEventListener('click', () => {
         inp.onTriageFinding?.({
@@ -2266,25 +2075,15 @@ function appendBoundSuiteActions(
       });
       bar.append(b);
     }
-    const evBtn = hEl(doc, 'button', 'fw-btn', 'Evidence');
-    evBtn.type = 'button';
+    const evBtn = hBtn(doc, 'fw-btn', 'Evidence');
     evBtn.dataset['findingAction'] = 'inspect-triage';
     evBtn.addEventListener('click', () => inp.onSelectTriage(res.binding_id, evBtn));
     bar.append(evBtn);
   } else if (res.triage_status === 'deferred' || res.triage_status === 'rejected') {
     const label = res.triage_status === 'deferred' ? 'Unsnooze' : 'Reopen';
-    const b = hEl(doc, 'button', 'fw-btn', label);
-    b.type = 'button';
+    const b = hBtn(doc, 'fw-btn', label);
     b.disabled = twoWayDisabled;
-    if (inp.offline) {
-      if (!canQueue) {
-        b.title = 'Needs connection';
-        b.dataset['offlineReason'] = 'Needs connection';
-      } else {
-        b.title = 'Queues offline until reconnected';
-        b.dataset['offlineQueueable'] = 'true';
-      }
-    }
+    setOfflineHint(b, inp.offline, canQueue);
     b.dataset['findingAction'] = 'reopen';
     b.addEventListener('click', () => {
       inp.onTriageFinding?.({
@@ -2298,8 +2097,7 @@ function appendBoundSuiteActions(
     bar.append(b);
   } else if (res.triage_status === 'accepted' && res.task_id) {
     const tid = res.task_id;
-    const b = hEl(doc, 'button', 'fw-btn', `View ${tid}`);
-    b.type = 'button';
+    const b = hBtn(doc, 'fw-btn', `View ${tid}`);
     b.dataset['findingAction'] = 'view-task';
     b.addEventListener('click', () => inp.onSelectTask(tid, b));
     bar.append(b);
@@ -2321,47 +2119,39 @@ function appendSuiteFindingRow(
 
   const fMain = hEl(doc, 'div', 'fw-finding-main');
   const fTop = hEl(doc, 'div', 'fw-finding-top');
-  const sev = hEl(doc, 'span', 'fw-chip', pv.severityLabel);
-  sev.dataset['tone'] = pv.tone;
-  fTop.append(sev);
-  if (baselineTag) {
-    const bc = hEl(doc, 'span', 'fw-chip', 'Baseline');
-    bc.dataset['tone'] = 'neutral';
-    fTop.append(bc);
-  }
+  fTop.append(hChip(doc, pv.severityLabel, pv.tone));
+  if (baselineTag) fTop.append(hChip(doc, 'Baseline', 'neutral'));
   if (pv.gateId) fTop.append(hEl(doc, 'span', 'fw-finding-gate', pv.gateId));
   if (pv.resolution?.triage_status === 'deferred') {
     const rem = pv.resolution.deferred_until_ms
-      ? `Snoozed (${compactAge(Math.max(0, pv.resolution.deferred_until_ms - inp.nowMs))} left)`
+      ? `Snoozed (${compactAge(pv.resolution.deferred_until_ms - inp.nowMs)} left)`
       : 'Snoozed';
-    fTop.append(hEl(doc, 'span', 'fw-chip', rem));
+    fTop.append(hChip(doc, rem));
   } else if (pv.resolution?.triage_status === 'rejected') {
-    const reason = pv.resolution.reason ? `Dismissed (${pv.resolution.reason})` : 'Dismissed';
-    fTop.append(hEl(doc, 'span', 'fw-chip', reason));
+    fTop.append(hChip(doc, pv.resolution.reason ? `Dismissed (${pv.resolution.reason})` : 'Dismissed'));
+  }
+  const parsedLoc = pv.location && inp.diffEnabled && inp.onNavigate ? splitLocationFile(pv.location) : null;
+  if (pv.location && !parsedLoc) {
+    const loc = hEl(doc, 'code', 'fw-code-ref', pv.location);
+    loc.title = pv.location;
+    fTop.append(loc);
   }
   const fText = hEl(doc, 'span', 'fw-finding-text', pv.summary);
   fMain.append(fTop, fText);
 
-  if (pv.location || pv.taskRefs.length > 0) {
+  if (parsedLoc || pv.taskRefs.length > 0) {
     const meta = hEl(doc, 'div', 'fw-finding-meta');
-    if (pv.location) {
-      const parsedLoc = splitLocationFile(pv.location);
-      if (parsedLoc && inp.diffEnabled && inp.onNavigate) {
-        const locBtn = hEl(doc, 'button', 'fw-link-chip fw-code-ref', pv.location);
-        locBtn.type = 'button';
-        locBtn.dataset['findingAction'] = 'open-diff';
-        const targetUrl =
-          `/?view=diff&file=${encodeURIComponent(parsedLoc.file)}` +
-          (parsedLoc.line !== null ? `&line=${parsedLoc.line}` : '');
-        locBtn.addEventListener('click', () => inp.onNavigate?.(targetUrl));
-        meta.append(locBtn);
-      } else {
-        meta.append(hEl(doc, 'code', 'fw-code-ref', pv.location));
-      }
+    if (parsedLoc && pv.location) {
+      const locBtn = hBtn(doc, 'fw-link-chip fw-code-ref', pv.location);
+      locBtn.dataset['findingAction'] = 'open-diff';
+      const targetUrl =
+        `/?view=diff&file=${encodeURIComponent(parsedLoc.file)}` +
+        (parsedLoc.line !== null ? `&line=${parsedLoc.line}` : '');
+      locBtn.addEventListener('click', () => inp.onNavigate?.(targetUrl));
+      meta.append(locBtn);
     }
     for (const tid of pv.taskRefs) {
-      const tb = hEl(doc, 'button', 'fw-link-chip', tid);
-      tb.type = 'button';
+      const tb = hBtn(doc, 'fw-link-chip', tid);
       tb.dataset['findingAction'] = 'inspect-task-ref';
       tb.addEventListener('click', () => inp.onSelectTask(tid, tb));
       meta.append(tb);
@@ -2378,13 +2168,9 @@ function appendSuiteFindingRow(
     // Send only the subject task (`taskRefs[0]`): target IDs are its prose dependencies and must
     // not be rewritten (and may include unresolved refs that `/control` 404s on).
     const subjectTaskId = pv.taskRefs[0]!;
-    const dagBtn = hEl(doc, 'button', 'fw-btn', 'Sync DAG');
-    dagBtn.type = 'button';
+    const dagBtn = hBtn(doc, 'fw-btn', 'Sync DAG');
     dagBtn.disabled = inp.offline || inp.busyKey === 'control:sync_dag_edges';
-    if (inp.offline) {
-      dagBtn.title = 'Needs connection';
-      dagBtn.dataset['offlineReason'] = 'Needs connection';
-    }
+    setOfflineHint(dagBtn, inp.offline);
     dagBtn.dataset['findingAction'] = 'sync-dag';
     dagBtn.addEventListener('click', () => inp.onPreviewDag?.([subjectTaskId]));
     fActs.append(dagBtn);
@@ -2395,18 +2181,10 @@ function appendSuiteFindingRow(
     // Unbound finding -> atomic `POST /api/flywheel/health/findings` (`M2.1`).
     const busy = inp.busyKey === `finding:${suite.suite_id}:${v.fingerprint}`;
     const disabled = !inp.onTriageFinding || inp.offline || busy;
-    for (const [act, lbl, primary] of [
-      ['accept', 'Create Task', true],
-      ['defer', 'Snooze', false],
-      ['reject', 'Dismiss', false],
-    ] as const) {
-      const b = hEl(doc, 'button', primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
-      b.type = 'button';
+    for (const [act, lbl, primary] of FINDING_TRIAGE_ACTIONS) {
+      const b = hBtn(doc, primary ? 'fw-btn fw-btn-tonal' : 'fw-btn', lbl);
       b.disabled = disabled;
-      if (inp.offline) {
-        b.title = 'Needs connection';
-        b.dataset['offlineReason'] = 'Needs connection';
-      }
+      setOfflineHint(b, inp.offline);
       b.dataset['findingAction'] = `unbound-${act}`;
       b.addEventListener('click', () => {
         inp.onTriageFinding?.({
@@ -2423,7 +2201,8 @@ function appendSuiteFindingRow(
       fActs.append(b);
     }
   }
-  fRow.append(fMain, fActs);
+  fRow.append(fMain);
+  if (fActs.childElementCount > 0) fRow.append(fActs);
   rows.push(fRow);
 
   const dag = inp.dagPreview;
@@ -2438,6 +2217,46 @@ function appendSuiteFindingRow(
   }
 }
 
+function suiteFindingTotals(suite: FlywheelHealthSuite, baselineCapped: number) {
+  const activeViolations = suite.open_violations.filter((v) => v.baseline_capped !== true);
+  const baselineViolations = suite.open_violations.filter((v) => v.baseline_capped === true);
+  const totalOpen = clampCount(suite.open_violations_count);
+  const cappedTotal = Math.max(baselineViolations.length, baselineCapped);
+  const activeTotal =
+    Math.max(activeViolations.length, totalOpen - cappedTotal) +
+    (suite.ratchet_resolution && suite.ratchet_resolution.triage_status !== 'accepted' ? 1 : 0);
+  return { activeViolations, baselineViolations, totalOpen, cappedTotal, activeTotal };
+}
+
+/** Picks the initial suite drawer tab: `checks` for clean executed suites with metrics, else `findings`. */
+export function defaultSuiteDrawerTab(suite: FlywheelHealthSuite): FlywheelSuiteDrawerTab {
+  if (suite.metrics.length === 0 || suite.last_run_at_ms === null || (suite.last_error ?? '').trim()) {
+    return 'findings';
+  }
+  const pres = presentHealthSuite(suite);
+  if (suiteFindingTotals(suite, pres.counts.baseline_capped).activeTotal > 0) return 'findings';
+  return suite.metrics.some((m) => classifyHealthMetric(m).state === 'over_limit') ? 'findings' : 'checks';
+}
+
+/** Builds the concise suite drawer metadata line, omitting `@rev` when already shown in `freshLabel`. */
+export function buildSuiteDrawerSubline(
+  suite: FlywheelHealthSuite,
+  cadenceText: string,
+  freshLabel: string,
+): string {
+  const parts = [suite.suite_id, cadenceText];
+  if (suite.last_promoted_rev != null) {
+    const rev = `@${suite.last_promoted_rev}`;
+    if (!freshLabel.match(/@\d+/g)?.includes(rev)) parts.push(`run ${rev}`);
+  } else if (suite.last_revision) {
+    parts.push(`rev ${suite.last_revision.slice(0, 12)}`);
+  }
+  if (typeof suite.last_duration_ms === 'number' && suite.last_duration_ms > 0) {
+    parts.push(formatDuration(suite.last_duration_ms));
+  }
+  return parts.join(' · ');
+}
+
 /** Pure DOM renderer for the 3-tab (`Findings | Checks | Runs`) Suite inspection drawer (`specs/flywheel.md` §4.2). */
 export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
   const { doc, body, suite } = inp;
@@ -2448,36 +2267,24 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
   const fresh = evaluateHealthFreshness(suite, inp.nowMs, inp.promotedRev);
 
   const metaStrip = hEl(doc, 'div', 'fw-drawer-strip');
-  const statusChip = hEl(
+  const statusChip = hChip(
     doc,
-    'span',
-    'fw-chip',
     !configured ? 'Retired' : !active ? 'Disabled' : pres.badgeLabel,
+    !active ? 'neutral' : pres.tone,
   );
-  statusChip.dataset['tone'] = !active ? 'neutral' : pres.tone;
-  const gateChip = hEl(doc, 'span', 'fw-chip fw-drawer-gate', desc.gateTag);
+  const gateChip = hChip(doc, desc.gateTag, desc.blocksLanding ? 'danger' : 'neutral', 'fw-chip fw-drawer-gate');
   gateChip.dataset['gate'] = desc.gate;
-  gateChip.dataset['tone'] = desc.gate === 'blocking' ? 'danger' : 'neutral';
-  const freshChip = hEl(doc, 'span', 'fw-chip', fresh.label);
-  freshChip.dataset['tone'] = fresh.tone;
+  const freshLabel = compactHealthFreshnessLabel(fresh.label);
+  const freshChip = hChip(doc, freshLabel, fresh.tone);
   freshChip.title = fresh.detail;
   metaStrip.append(statusChip, gateChip, freshChip);
   if (fresh.fixPromotedSinceRun && fresh.label !== 'Fix landed · re-checking') {
-    const rc = hEl(doc, 'span', 'fw-chip', 'Fix landed · re-checking');
-    rc.dataset['tone'] = 'accent';
-    metaStrip.append(rc);
+    metaStrip.append(hChip(doc, 'Fix landed · re-checking', 'accent'));
   }
 
-  const subParts: string[] = [suite.suite_id, desc.cadenceText];
-  if (suite.last_promoted_rev !== null && suite.last_promoted_rev !== undefined) {
-    subParts.push(`run @${suite.last_promoted_rev}`);
-  } else if (suite.last_revision) {
-    subParts.push(`rev ${suite.last_revision.slice(0, 12)}`);
-  }
-  if (typeof suite.last_duration_ms === 'number' && suite.last_duration_ms > 0) {
-    subParts.push(formatDuration(suite.last_duration_ms));
-  }
-  const subLine = hEl(doc, 'div', 'fw-drawer-sub', subParts.join(' · '));
+  const subText = buildSuiteDrawerSubline(suite, desc.cadenceText, freshLabel);
+  const subLine = hEl(doc, 'div', 'fw-drawer-sub', subText);
+  subLine.title = subText;
 
   const actRow = hEl(doc, 'div', 'fw-drawer-actions');
   if (configured && inp.onRunHealth) {
@@ -2485,21 +2292,12 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
       inp.runningSuite === suite.suite_id ||
       inp.runningSuite === '__all__' ||
       inp.runningSuite === '__due__';
-    const runLabel = isRunning
-      ? 'Running…'
-      : inp.mobileLayout
-        ? 'Re-run Suite'
-        : pres.status === 'run_error'
-          ? 'Re-run suite'
-          : 'Run suite';
-    const runBtn = hEl(doc, 'button', 'fw-btn fw-btn-primary', runLabel);
-    runBtn.type = 'button';
+    const runVerb = isRunning ? 'Running' : inp.mobileLayout || pres.status === 'run_error' ? 'Re-run' : 'Run';
+    const runBtn = hBtn(doc, 'fw-btn fw-btn-primary', isRunning ? 'Running…' : runVerb);
     runBtn.dataset['drawerAction'] = 'run-suite';
+    runBtn.setAttribute('aria-label', `${runVerb} suite`);
     runBtn.disabled = inp.offline || inp.runningSuite !== null;
-    if (inp.offline) {
-      runBtn.title = 'Needs connection';
-      runBtn.dataset['offlineReason'] = 'Needs connection';
-    }
+    setOfflineHint(runBtn, inp.offline);
     runBtn.addEventListener('click', () => {
       inp.onRunHealth?.(active ? { suiteId: suite.suite_id } : { suiteId: suite.suite_id, force: true });
     });
@@ -2508,38 +2306,23 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
   if (!configured && inp.onArchiveSuite) {
     const busy = inp.busyKey === `archive:${suite.suite_id}`;
     const armed = !busy && !inp.offline && inp.armedArchive;
-    const archBtn = hEl(
-      doc,
-      'button',
-      'fw-btn',
-      busy ? 'Archiving…' : armed ? 'Confirm archive' : 'Archive snapshot',
-    );
-    archBtn.type = 'button';
+    const archBtn = hBtn(doc, 'fw-btn', busy ? 'Archiving…' : armed ? 'Confirm archive' : 'Archive snapshot');
     archBtn.dataset['drawerAction'] = 'archive-suite';
     setData(archBtn, 'armed', armed ? 'true' : null);
     archBtn.disabled = inp.offline || busy;
-    if (inp.offline) {
-      archBtn.title = 'Needs connection';
-      archBtn.dataset['offlineReason'] = 'Needs connection';
-    }
+    setOfflineHint(archBtn, inp.offline);
     archBtn.addEventListener('click', (ev) => inp.onArchiveSuite?.(suite.suite_id, ev));
     actRow.append(archBtn);
   }
   for (const tid of pres.linkedTasks.slice(0, 3)) {
-    const tb = hEl(doc, 'button', 'fw-btn', `View ${tid}`);
-    tb.type = 'button';
+    const tb = hBtn(doc, 'fw-btn', `View ${tid}`);
     tb.dataset['drawerAction'] = 'inspect-task';
     tb.addEventListener('click', () => inp.onSelectTask(tid, tb));
     actRow.append(tb);
   }
 
-  const activeViolations = suite.open_violations.filter((v) => v.baseline_capped !== true);
-  const baselineViolations = suite.open_violations.filter((v) => v.baseline_capped === true);
-  const totalOpen = clampCount(suite.open_violations_count);
-  const cappedTotal = Math.max(baselineViolations.length, pres.counts.baseline_capped);
-  const activeTotal =
-    Math.max(activeViolations.length, totalOpen - cappedTotal) +
-    (suite.ratchet_resolution && suite.ratchet_resolution.triage_status !== 'accepted' ? 1 : 0);
+  const { activeViolations, baselineViolations, totalOpen, cappedTotal, activeTotal } =
+    suiteFindingTotals(suite, pres.counts.baseline_capped);
 
   const tabCounts: Readonly<Record<FlywheelSuiteDrawerTab, number>> = {
     findings: activeTotal,
@@ -2553,8 +2336,7 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
   for (const t of SUITE_DRAWER_TABS) {
     const selected = inp.tab === t.id;
     const count = tabCounts[t.id];
-    const btn = hEl(doc, 'button', 'fw-drawer-tab', count > 0 ? `${t.label} (${count})` : t.label);
-    btn.type = 'button';
+    const btn = hBtn(doc, 'fw-drawer-tab', count > 0 ? `${t.label} (${count})` : t.label);
     btn.id = `fw-suite-tab-${t.id}`;
     btn.dataset['suiteTab'] = t.id;
     btn.setAttribute('role', 'tab');
@@ -2590,9 +2372,7 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
       const rRow = hEl(doc, 'div', 'fw-finding-row');
       const rMain = hEl(doc, 'div', 'fw-finding-main');
       const rTop = hEl(doc, 'div', 'fw-finding-top');
-      const rChip = hEl(doc, 'span', 'fw-chip', 'Limit');
-      rChip.dataset['tone'] = 'danger';
-      rTop.append(rChip);
+      rTop.append(hChip(doc, 'Limit', 'danger'));
       rMain.append(
         rTop,
         hEl(
@@ -2637,13 +2417,11 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
         for (const cm of overMetrics) {
           const mRow = hEl(doc, 'div', 'fw-metric-row');
           mRow.dataset['state'] = cm.state;
-          const mChip = hEl(doc, 'span', 'fw-chip', cm.statusText);
-          mChip.dataset['tone'] = cm.tone;
           mRow.append(
             hEl(doc, 'span', 'fw-metric-name', cm.metric.label || cm.metric.id),
             hEl(doc, 'span', 'fw-metric-val', cm.valueText),
             hEl(doc, 'span', 'fw-metric-bounds', cm.boundsText || cm.statusText),
-            mChip,
+            hChip(doc, cm.statusText, cm.tone),
           );
           mList.append(mRow);
         }
@@ -2663,25 +2441,13 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
     if (hasMoreLocal || (serverTruncated && inp.onLoadFullHealth)) {
       const foot = hEl(doc, 'div', 'fw-drawer-foot');
       if (hasMoreLocal) {
-        const nextBtn = hEl(
-          doc,
-          'button',
-          'fw-btn',
-          `Show more (${ordered.length - limit} remaining)`,
-        );
-        nextBtn.type = 'button';
+        const nextBtn = hBtn(doc, 'fw-btn', `Show more (${ordered.length - limit} remaining)`);
         nextBtn.dataset['healthAction'] = 'more-findings';
         nextBtn.addEventListener('click', () => inp.onShowMoreFindings());
         foot.append(nextBtn);
       }
       if (serverTruncated && inp.onLoadFullHealth) {
-        const more = hEl(
-          doc,
-          'button',
-          'fw-btn',
-          inp.detailLoading ? 'Loading…' : `Load all ${totalOpen}`,
-        );
-        more.type = 'button';
+        const more = hBtn(doc, 'fw-btn', inp.detailLoading ? 'Loading…' : `Load all ${totalOpen}`);
         more.disabled = inp.detailLoading;
         more.dataset['healthAction'] = 'load-full';
         more.addEventListener('click', () => inp.onLoadFullHealth?.());
@@ -2692,15 +2458,11 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
 
     if (cappedTotal > 0) {
       const disc = hEl(doc, 'div', 'fw-baseline-wrap');
-      const toggle = hEl(doc, 'button', 'fw-disclosure-btn');
-      toggle.type = 'button';
+      const toggle = hBtn(doc, 'fw-disclosure-btn');
       toggle.dataset['healthAction'] = 'toggle-baseline';
-      toggle.setAttribute('aria-expanded', inp.baselineOpen ? 'true' : 'false');
-      const icon = doc.createElement('imp-icon');
-      icon.setAttribute('name', inp.baselineOpen ? 'chevron-down' : 'chevron-right');
-      icon.setAttribute('size', 'sm');
+      toggle.setAttribute('aria-expanded', String(inp.baselineOpen));
       toggle.append(
-        icon,
+        hIcon(doc, inp.baselineOpen ? 'chevron-down' : 'chevron-right'),
         hEl(
           doc,
           'span',
@@ -2753,38 +2515,30 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
         mRow.dataset['state'] = cm.state;
         mRow.dataset['metricId'] = m.id;
         const top = hEl(doc, 'div', 'fw-check-top');
-        const chip = hEl(doc, 'span', 'fw-chip', cm.statusText);
-        chip.dataset['tone'] = cm.tone;
-        top.append(
-          hEl(doc, 'span', 'fw-metric-name', m.label || m.id),
-          hEl(doc, 'span', 'fw-metric-val', cm.valueText),
-          chip,
-        );
+        const nameEl = hEl(doc, 'span', 'fw-metric-name', m.label || m.id);
+        nameEl.title = nameEl.textContent!;
+        top.append(nameEl, hEl(doc, 'span', 'fw-metric-val', cm.valueText), hChip(doc, cm.statusText, cm.tone));
         mRow.append(top);
 
-        const bound =
-          typeof m.baseline === 'number' && Number.isFinite(m.baseline) && m.baseline > 0
-            ? m.baseline
-            : typeof m.target === 'number' && Number.isFinite(m.target) && m.target > 0
-              ? m.target
-              : null;
-        if (bound !== null && Number.isFinite(m.value) && m.value >= 0) {
-          const pct = Math.min(100, Math.max(0, Math.round((m.value / bound) * 100)));
-          const bar = hEl(doc, 'div', 'fw-check-meter');
-          const fill = hEl(doc, 'div', 'fw-check-meter-fill');
-          fill.dataset['tone'] = cm.tone;
-          fill.style.width = `${pct}%`;
-          bar.append(fill);
-          mRow.append(bar);
-        }
-
-        const delta = formatMetricDelta(m, suite.history);
-        const metaParts: string[] = [];
-        if (cm.boundsText) metaParts.push(cm.boundsText);
-        if (delta) metaParts.push(delta);
-        if (metaParts.length > 0) {
+        const bound = isNum(m.baseline) && m.baseline > 0 ? m.baseline : isNum(m.target) && m.target > 0 ? m.target : null;
+        const bText = [cm.boundsText, formatMetricDelta(m, suite.history)].filter(Boolean).join(' · ');
+        const hasBar = bound !== null && Number.isFinite(m.value) && m.value >= 0;
+        if (bText || hasBar) {
           const sub = hEl(doc, 'div', 'fw-check-sub');
-          sub.append(hEl(doc, 'span', 'fw-metric-bounds', metaParts.join(' · ')));
+          if (bText) {
+            const bEl = hEl(doc, 'span', 'fw-metric-bounds', bText);
+            bEl.title = bText;
+            sub.append(bEl);
+          }
+          if (hasBar) {
+            const pct = Math.min(100, Math.max(0, Math.round((m.value / bound) * 100)));
+            const bar = hEl(doc, 'div', 'fw-check-meter');
+            const fill = hEl(doc, 'div', 'fw-check-meter-fill');
+            fill.dataset['tone'] = cm.tone;
+            fill.style.width = `${pct}%`;
+            bar.append(fill);
+            sub.append(bar);
+          }
           mRow.append(sub);
         }
         list.append(mRow);
@@ -2806,34 +2560,21 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
         const rRow = hEl(doc, 'div', 'fw-run-row');
         rRow.dataset['passed'] = runPassed ? 'true' : 'false';
         const line = hEl(doc, 'div', 'fw-run-line');
-        const chip = hEl(doc, 'span', 'fw-chip', runPassed ? 'Passed' : 'Failed');
-        chip.dataset['tone'] = runPassed ? 'ok' : desc.blocksLanding ? 'danger' : 'warn';
-
-        const metaParts: string[] = [`${compactAge(Math.max(0, inp.nowMs - run.ts_ms))} ago`];
-        if (Number.isFinite(run.duration_ms) && run.duration_ms >= 0) {
-          metaParts.push(formatDuration(Math.max(0, run.duration_ms)));
-        }
-        if (run.promoted_rev !== null && run.promoted_rev !== undefined) {
-          metaParts.push(`@${run.promoted_rev}`);
-        } else if (run.revision) {
-          metaParts.push(run.revision.slice(0, 10));
-        }
-        if (run.trigger) {
-          metaParts.push(run.trigger.replace(/_/g, ' '));
-        }
+        const chip = hChip(doc, runPassed ? 'Passed' : 'Failed', runPassed ? 'ok' : desc.blocksLanding ? 'danger' : 'warn');
+        const metaParts: string[] = [`${compactAge(inp.nowMs - run.ts_ms)} ago`];
+        if (Number.isFinite(run.duration_ms) && run.duration_ms >= 0) metaParts.push(formatDuration(run.duration_ms));
+        if (run.promoted_rev != null) metaParts.push(`@${run.promoted_rev}`);
+        else if (run.revision) metaParts.push(run.revision.slice(0, 10));
+        if (run.trigger) metaParts.push(run.trigger.replace(/_/g, ' '));
         const vCount = clampCount(run.violation_count);
-        const countTxt = vCount > 0 ? `${vCount} ${vCount === 1 ? 'finding' : 'findings'}` : 'Clean';
-        line.append(
-          chip,
-          hEl(doc, 'span', 'fw-run-meta', metaParts.join(' · ')),
-          hEl(doc, 'span', 'fw-run-count', countTxt),
-        );
+        const metaEl = hEl(doc, 'span', 'fw-run-meta', metaParts.join(' · '));
+        metaEl.title = metaEl.textContent!;
+        line.append(chip, metaEl, hEl(doc, 'span', 'fw-run-count', vCount > 0 ? plural(vCount, 'finding') : 'Clean'));
 
         const errText = (run.error_summary ?? '').trim();
         if (errText) {
           const open = inp.expandedRunTs === run.ts_ms;
-          const errBtn = hEl(doc, 'button', 'fw-btn', open ? 'Hide error' : 'Error');
-          errBtn.type = 'button';
+          const errBtn = hBtn(doc, 'fw-btn', open ? 'Hide error' : 'Error');
           errBtn.dataset['runAction'] = 'toggle-error';
           errBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
           errBtn.addEventListener('click', () => inp.onToggleRunError(run.ts_ms));
@@ -2851,8 +2592,10 @@ export function renderSuiteDrawerContent(inp: FlywheelSuiteDrawerInput): void {
     }
   }
 
-  const out: HTMLElement[] = [metaStrip, subLine];
-  if (actRow.childElementCount > 0) out.push(actRow);
+  const head = hEl(doc, 'div', 'fw-suite-head');
+  head.append(metaStrip, subLine);
+  if (actRow.childElementCount > 0) head.append(actRow);
+  const out: HTMLElement[] = [head];
   const lastErr = (suite.last_error ?? '').trim();
   if (lastErr && inp.tab !== 'findings') {
     const notice = hEl(doc, 'div', 'fw-inline-notice', lastErr);

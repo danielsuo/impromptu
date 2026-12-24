@@ -659,7 +659,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 "keyboard": latestInsets.keyboard,
             ],
             in: nil,
-            contentWorld: .page,
+            in: .page,
             completionHandler: nil
         )
     }

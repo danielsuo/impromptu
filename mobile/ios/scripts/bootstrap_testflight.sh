@@ -545,12 +545,13 @@ pathlib.Path(out).write_text(json.dumps(payload), encoding="utf-8")
 PY
   asc_request POST "/bundleIds" "${REQ_BODY}"
   if [[ "${ASC_HTTP_STATUS}" == "200" || "${ASC_HTTP_STATUS}" == "201" ]]; then
-    BUNDLE_RESOURCE_ID="$(python3 - "${RESP_BODY}" <<'PY'
+    BUNDLE_ID_FILE="${WORK_DIR}/bundle_resource_id.txt"
+    python3 - "${RESP_BODY}" > "${BUNDLE_ID_FILE}" <<'PY'
 import json, pathlib, sys
 doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 print((doc.get("data") or {}).get("id") or "")
 PY
-)"
+    BUNDLE_RESOURCE_ID="$(cat "${BUNDLE_ID_FILE}")"
     [[ -n "${BUNDLE_RESOURCE_ID}" ]] || die "Bundle ID creation succeeded but returned no resource ID."
     printf '  [ok] Registered Bundle ID: %s (id=%s)\n' "${BUNDLE_ID}" "${BUNDLE_RESOURCE_ID}"
   elif [[ "${ASC_HTTP_STATUS}" == "409" ]]; then

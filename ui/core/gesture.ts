@@ -110,7 +110,7 @@ const F = Number.isFinite, abs = Math.abs, mx = Math.max, mn = Math.min, hy = Ma
   },
   bPtr = (s: EventTarget, a: HTMLElement, o: Window | null, i: Document, n: AbortSignal, c: (id: number) => boolean, r: () => void): void => {
     let e = { passive: !0, signal: n }, t = (e: Event) => { if (c((e as PointerEvent).pointerId)) r(); };
-    on(s, 'pointercancel', t, e); on(a, 'lostpointercapture', t, e); bWin(o, i, n, r);
+    on(s, 'pointercancel', t, e); on(a, 'lostpointercapture', (e) => { if (e.target === a) t(e); }, e); bWin(o, i, n, r);
   };
 
 /** Returns `true` when `clientX` falls inside the `0..16px` OS edge-back pass-through zone. */
