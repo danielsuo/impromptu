@@ -5,9 +5,9 @@
 import type { ImpClient } from '@imp/core/host/client.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
 import { createOmniboxVersionedCache, parseOptionalSourceView } from '@imp/components/omnibox_helpers.js';
-import { type ReadonlySignal, effect, signal } from '@imp/core/reactive.js';
+import { type ReadonlySignal, createScope, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord, OutboxActionExecutor } from '@imp/core/state.js';
-import type { WidgetManifest, WidgetRegistry, WidgetTrust } from '@imp/core/widgets.js';
+import type { WidgetContext, WidgetFactory, WidgetManifest, WidgetRegistry, WidgetTrust } from '@imp/core/widgets.js';
 import '@imp/components/drawer.js';
 import type { ImpDrawer } from '@imp/components/drawer.js';
 import type { ImpFeed } from '@imp/components/feed.js';
@@ -15,40 +15,35 @@ import type { FrameHostBridge } from '@imp/components/frame.js';
 import { type ImpNavStack, defineNavStack } from '@imp/components/nav_stack.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import type { AgentsApiClient } from './agent_crud.js';
-import { type WaitingSubscribeStoreDelta, acquireWaitingStore } from './waiting.js';
-import {
-  SWARM_AGENT_DETAIL_KIND,
-  SWARM_AGENT_DETAIL_MANIFEST,
-  createSwarmAgentDetailFactory,
-  mountSwarmAgentDetail,
-} from './agent_pane.js';
-import {
-  SWARM_AGENTS_KIND,
-  SWARM_AGENTS_MANIFEST,
-  type SwarmAgentsMountOptions,
-  createSwarmAgentsFactory,
-  mountSwarmAgents,
-} from './agents.js';
-import {
-  SWARM_AGENTS_PET_KIND,
-  SWARM_AGENTS_PET_MANIFEST,
-  type SwarmAgentsPetMountOptions,
-  createSwarmAgentsPetFactory,
-  mountSwarmAgentsPet,
-} from './agents_pet.js';
+import type { SwarmAgentsMountOptions } from './agents.js';
+import type { SwarmAgentsPetMountOptions } from './agents_pet.js';
 import { acquireActivityPreviewStore, recordLiveOptimisticSend } from './activity_preview.js';
 import { type AnyUiState, acquireSwarmBus, collectGraphEdges, enqueueSwarmMessage, queryNodes } from './bus.js';
 import type { QueryResult } from '@imp/core/mount.js';
-import { attachSwarmLiveStream, lazyQueryNodes } from './bus.js';
-import { attachReactionStoreDelta } from './reactions.js';
-import { type ChannelsApiClient, channelRecordToNode, createChannelsApiClient, mergeChannelNodes } from './channel_crud.js';
+import { attachSwarmLiveStream, bindBusLocalReady, lazyQueryNodes } from './bus.js';
+import { bindEmbeddedReactionDelta } from './history_cache.js';
+import type { ChannelsApiClient } from './channel_crud.js';
 import { canProbeReadHead, notifyChannelMarkedRead, probeChannelReadHead } from './feed_read.js';
+import {
+  SWARM_AGENTS_KIND,
+  SWARM_AGENTS_MANIFEST,
+  SWARM_AGENT_DETAIL_KIND,
+  SWARM_AGENT_DETAIL_MANIFEST,
+  SWARM_AGENTS_PET_KIND,
+  SWARM_AGENTS_PET_MANIFEST,
+  SWARM_THREAD_KIND,
+  type ThreadLayoutMode,
+  resolveThreadLayout,
+} from './mention_mask.js';
 import { getUnreadMentions } from './mentions.js';
+import { SWARM_THREAD_MANIFEST } from './message_body.js';
 import { acquireThreadReadStore } from './message_status.js';
 import {
   attachReadMarkerSync,
+  bindReadStoreReset,
   bindSwarmOutboxState,
   canRecordOptimisticWake,
+  createChannelsApiClient,
   isSwarmOutboxState,
   registerChannelOutboxExecutors,
 } from './outbox.js';
@@ -57,9 +52,13 @@ import {
   type SwarmHistoryApiClient,
   acquireChannelReadStore,
   acquireFeedUnreadOwners,
+  clearBusUnreadCache,
   createHttpHistoryApi,
   lookupHydratedNode,
   lookupHydratedThreadChannel,
+  pauseBusReadSeedGate,
+  resolveReadSeedGate,
+  setBusReadSeedGate,
 } from './history.js';
 import {
   CHANNEL_QUERY_TAGS,
@@ -74,7 +73,9 @@ import {
   type UserChannelDescriptor,
   buildRoutedAboutIndex,
   buildVisibleChannels,
+  channelRecordToNode,
   createBusUnreadTracker,
+  mergeChannelNodes,
   parsePluginChannelNode,
   parseUserChannelNode,
   projectPluginChannels,
@@ -83,7 +84,12 @@ import {
   resolveRenamedChannelTarget,
   resolveSendChannel,
 } from './channels.js';
-import { acquireChannelMuteStore, sumUnmutedUnread } from './channel_mute.js';
+import {
+  type WaitingSubscribeStoreDelta,
+  acquireChannelMuteStore,
+  registerWaitingStoreDelta,
+  sumUnmutedUnread,
+} from './channel_mute.js';
 import {
   SWARM_FEED_KIND,
   SWARM_FEED_MANIFEST,
@@ -104,21 +110,91 @@ import {
   resolveWorkAssignee,
   stripAgentPrincipal,
 } from './graph.js';
-import { type SwarmOmniboxConfig, createSwarmGoProvider } from './search_tags.js';
-export { createSwarmGoProvider };
+import type { SwarmOmniboxConfig } from './search_tags.js';
 import { resolveViewerHandle } from './tokens.js';
-import {
-  SWARM_THREAD_KIND,
-  SWARM_THREAD_MANIFEST,
-  type SwarmThreadMountOptions,
-  type ThreadLayoutMode,
-  type ThreadOmniboxContext,
-  buildThreadOmniboxContext,
-  createSwarmThreadFactory,
-  mountSwarmThread,
-  resolveThreadHeaderTitle,
-  resolveThreadLayout,
-} from './thread.js';
+import type { SwarmThreadMountOptions, ThreadOmniboxContext } from './thread.js';
+
+function memoImport<M>(loader: () => Promise<M>): { readonly get: () => M | null; readonly load: () => Promise<M> } {
+  let cached: M | null = null;
+  let pending: Promise<M> | null = null;
+  return {
+    get: () => cached,
+    load: () => cached
+      ? Promise.resolve(cached)
+      : (pending ?? (pending = loader().then((m) => (cached = m), (e) => { pending = null; throw e; }))),
+  };
+}
+
+function lazyWidget<M>(
+  mod: { readonly get: () => M | null; readonly load: () => Promise<M> },
+  make: (m: M) => WidgetFactory,
+): WidgetFactory {
+  return (root: HTMLElement, ctx: WidgetContext): void | Promise<void> => {
+    if (ctx.signal.aborted) return;
+    const ready = mod.get();
+    if (ready) return make(ready)(root, ctx);
+    const scope = createScope({ signal: ctx.signal, ...(ctx.owner ? { owner: ctx.owner } : {}) });
+    return mod.load().then((m) => {
+      if (ctx.signal.aborted) return;
+      return scope.run(() => make(m)(root, ctx));
+    });
+  };
+}
+
+const threadMod = memoImport(() => import('./thread.js'));
+const agentsMod = memoImport(() => import('./agents.js'));
+const agentsPetMod = memoImport(() => import('./agents_pet.js'));
+const agentPaneMod = memoImport(() => import('./agent_pane.js'));
+const searchTagsMod = memoImport(() => import('./search_tags.js'));
+
+function createSwarmThreadFactory(opts?: SwarmThreadMountOptions): WidgetFactory {
+  return lazyWidget(threadMod, (m) => m.createSwarmThreadFactory(opts));
+}
+function createSwarmAgentsFactory(opts?: SwarmAgentsMountOptions): WidgetFactory {
+  return lazyWidget(agentsMod, (m) => m.createSwarmAgentsFactory(opts));
+}
+function createSwarmAgentsPetFactory(opts?: SwarmAgentsPetMountOptions): WidgetFactory {
+  return lazyWidget(agentsPetMod, (m) => m.createSwarmAgentsPetFactory(opts));
+}
+function createSwarmAgentDetailFactory(): WidgetFactory {
+  return lazyWidget(agentPaneMod, (m) => m.createSwarmAgentDetailFactory());
+}
+const mountSwarmThread: WidgetFactory = createSwarmThreadFactory();
+const mountSwarmAgents: WidgetFactory = createSwarmAgentsFactory();
+const mountSwarmAgentsPet: WidgetFactory = createSwarmAgentsPetFactory();
+const mountSwarmAgentDetail: WidgetFactory = createSwarmAgentDetailFactory();
+
+export function createSwarmGoProvider(
+  state: AnyUiState,
+  opts: {
+    readonly signal: AbortSignal;
+    readonly document?: Document | null;
+    readonly view?: ReadonlySignal<string>;
+    readonly omniboxConfig?: SwarmOmniboxConfig;
+    readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
+  },
+): OmniboxProvider {
+  if (opts.omniboxConfig?.enabled !== true) {
+    return { id: 'swarm.omnibox.go', triggers: ['>'], query: () => [] };
+  }
+  const ready = searchTagsMod.get();
+  if (ready) return ready.createSwarmGoProvider(state, opts);
+  const scope = createScope({ signal: opts.signal });
+  let inner: OmniboxProvider | null = null;
+  return {
+    id: 'swarm.omnibox.go',
+    triggers: ['>'],
+    query: (req) => {
+      if (req.signal.aborted || opts.signal.aborted) return [];
+      if (inner) return inner.query(req);
+      return searchTagsMod.load().then((m) => {
+        if (req.signal.aborted || opts.signal.aborted) return [];
+        if (!inner) inner = scope.run(() => m.createSwarmGoProvider(state, opts));
+        return inner.query(req);
+      });
+    },
+  };
+}
 
 export const SWARM_WIDGET_MANIFESTS: readonly WidgetManifest[] = Object.freeze([
   SWARM_FEED_MANIFEST,
@@ -536,6 +612,8 @@ function attachBackgroundUnreadPublisher(opts: {
     || typeof state.local !== 'function'
   ) return;
   const bus = acquireSwarmBus(doc, hostSig);
+  bindBusLocalReady(bus, state, hostSig);
+  const gateOwner = {};
   const owners = acquireFeedUnreadOwners(bus);
   const keyPrefix = `widget:${SWARM_FEED_KIND}:`;
   let runAc: AbortController | null = null;
@@ -549,6 +627,7 @@ function attachBackgroundUnreadPublisher(opts: {
   let activeLastRead: ReturnType<typeof state.local<number>> | null = null;
 
   const stop = (): void => {
+    setBusReadSeedGate(bus, gateOwner, null);
     if (runAc) {
       runAc.abort();
       runAc = null;
@@ -606,10 +685,22 @@ function attachBackgroundUnreadPublisher(opts: {
       const overlay = bus.channelOverlay.value;
       const persistedWm = lastReadSig.value;
       const overrideWm = bus.readOverride.value;
+      const localReady = bus.localReady.value;
+      const storeUid = bus.liveStoreUid.value;
       if (sig.aborted || owners.peek() > 0) return;
       const complete = mq.completeness === 'complete' && cq.completeness === 'complete';
       const wm = overrideWm ?? (typeof persistedWm === 'number' && Number.isFinite(persistedWm) && persistedWm >= 0 ? persistedWm : null);
       if (!complete) return;
+      setBusReadSeedGate(bus, gateOwner, resolveReadSeedGate({
+        complete,
+        live,
+        hasMore: mq.hasMore,
+        nextCursor: mq.nextCursor,
+        itemCount: mq.items.length,
+        historyFetched: false,
+        localReady,
+        storeUid,
+      }));
       const selfId = resolveViewerHandle(getViewerUserName?.());
       const chNodes = mergeChannelNodes(cq.items, overlay);
       const registered = projectPluginChannels(chNodes);
@@ -702,9 +793,9 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
   const bgDoc = host?.document ?? (typeof document !== 'undefined' ? document : null);
   if (host?.state && host.signal && host.subscribeStoreDelta && bgDoc) {
     const wBus = acquireSwarmBus(bgDoc, host.signal);
-    acquireWaitingStore(wBus).attachStoreDelta(host.subscribeStoreDelta, host.signal);
+    registerWaitingStoreDelta(wBus, host.subscribeStoreDelta, host.signal);
     attachSwarmLiveStream(wBus, host.subscribeStoreDelta, host.signal, host.client);
-    attachReactionStoreDelta(wBus, host.subscribeStoreDelta, host.signal);
+    bindEmbeddedReactionDelta(wBus, host.subscribeStoreDelta, host.signal);
   }
   registerSwarmWidgets(registry, {
     replace: true,
@@ -753,6 +844,18 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
       });
     }
     if (bgDoc) {
+      const rBus = acquireSwarmBus(bgDoc, signal);
+      bindBusLocalReady(rBus, state, signal);
+      bindReadStoreReset({
+        bus: rBus,
+        ...(isSwarmOutboxState(state) ? { state } : {}),
+        channelRead: acquireChannelReadStore(rBus),
+        threadRead: acquireThreadReadStore(rBus),
+        ...(state.sync ? { sync: state.sync } : {}),
+        ...(host.getViewerUserName ? { getViewer: host.getViewerUserName } : {}),
+        onReset: () => { pauseBusReadSeedGate(rBus); clearBusUnreadCache(rBus); },
+        signal,
+      });
       attachBackgroundUnreadPublisher({
         doc: bgDoc,
         state,
@@ -1145,7 +1248,6 @@ export {
   SWARM_FEED_MANIFEST,
   SWARM_THREAD_KIND,
   SWARM_THREAD_MANIFEST,
-  buildThreadOmniboxContext,
   createSwarmAgentDetailFactory,
   createSwarmAgentsFactory,
   createSwarmAgentsPetFactory,
@@ -1158,7 +1260,6 @@ export {
   mountSwarmFeed,
   mountSwarmThread,
   renderMentionCandidate,
-  resolveThreadHeaderTitle,
   resolveThreadLayout,
 };
 export type {
@@ -1167,6 +1268,7 @@ export type {
   SwarmFeedMountOptions,
   SwarmMentionsProvider,
   SwarmMentionsProviderOptions,
+  SwarmOmniboxConfig,
   SwarmThreadMountOptions,
   ThreadLayoutMode,
   ThreadOmniboxContext,
@@ -1174,9 +1276,9 @@ export type {
 export * from './channel_mute.js';
 export * from './outbox.js';
 export * from './channels.js';
-export * from './channel_crud.js';
+export type * from './channel_crud.js';
 export * from './graph.js';
-export * from './provenance.js';
+export type * from './provenance.js';
 export {
   type MentionableMessage,
   collectUnreadReplyMentionIds,
@@ -1191,47 +1293,8 @@ export {
 } from './mentions.js';
 export * from './history.js';
 export * from './feed_read.js';
-export * from './waiting.js';
-export * from './search_tags.js';
-export {
-  BUILTIN_AGENT_TYPES,
-  EMPTY_MODEL_CATALOG,
-  RESERVED_AGENT_IDS,
-  agentRecordToNode,
-  buildAgentTypeOptions,
-  buildModelSelectEntries,
-  clampModelSelection,
-  createHttpAgentsApi,
-  dedupeModelOptions,
-  extractCustomTags,
-  isAgentActive,
-  isAgentTypeId,
-  isManagedAgentTag,
-  parseAgentTypesResponse,
-  parseCustomTags,
-  readAgentEditableFields,
-  validateAgentId,
-} from './agent_crud.js';
-export {
-  agentHandleKey,
-  createCatalogRefresher,
-  isDeletedAgentEdge,
-  mergeActorNodes,
-  reconcileActorOverlay,
-  tableRowsDigest,
-} from './agent_sync.js';
-export {
-  LIFECYCLE_OPTIMISTIC_TTL_MS,
-  applyLifecycleToRows,
-  collectLiveAgentIds,
-  createAgentLifecycleController,
-  decorateDetailForLifecycle,
-  formatLifecycleToast,
-  parseAgentLifecycle,
-  projectResumableWorkerRows,
-  reconcileLifecycleOverlay,
-  resolveAgentLifecycle,
-} from './agent_lifecycle.js';
+export type * from './waiting.js';
+export type * from './search_tags.js';
 export type {
   AgentLifecycleAction,
   AgentLifecyclePayload,

@@ -2,9 +2,12 @@
 
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import { mintClientOpId } from '@imp/core/dispatch.js';
+import type { FilterBoxDisclosureTarget, FilterBoxShortcut, createFilterBoxDisclosure } from '@imp/components/filter_box.js';
+import type { PageSearchTag } from '@imp/components/omnibox_helpers.js';
 import { VIEW_TAG_PREFIX, isValidSourceView, sourceViewFromTags } from '@imp/components/omnibox_search.js';
+import { onCrossTabPurge } from '@imp/core/idb.js';
 import type { UiState as MountUiState } from '@imp/core/mount.js';
-import { effect, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, batch, effect, untrack } from '@imp/core/reactive.js';
 import {
   type CancelQueuedOptions,
   type CancelQueuedResult,
@@ -30,9 +33,11 @@ import type {
   ChannelsApiResult,
 } from './channel_crud.js';
 import {
+  type SwarmCachePartition,
   getSharedOfflineCache,
   invalidateSwarmGet,
   normalizeChannelParam,
+  resolveSwarmPartition,
   singleFlightGet,
   wipeSwarmAuth,
 } from './channel_mute.js';
@@ -45,8 +50,10 @@ import {
   isSwarmSyncOffline,
   syncInlineOutboxBar,
 } from './history_cache.js';
+import type { ChatFilterShortcuts } from './channel_mute.js';
+import { MENTION_BADGE_ICON, UNREAD_BADGE_ICON, WAITING_BADGE_ICON } from './mentions.js';
 import type { PersistedThreadReadState, ThreadReadStore } from './message_status.js';
-import { formatHumanPrincipal } from './tokens.js';
+import { formatHumanPrincipal, isGenericHumanHandle, normalizeUserHandle } from './tokens.js';
 
 export {
   type InlineOutboxHooks,
@@ -1059,7 +1066,55 @@ export const channelReadScopeKey = (channelId: string): string => {
   return !c || c === 'main' ? 'main' : `channel:${c}`;
 };
 
+export const channelThreadsScopeKey = (channelId: string): string => {
+  const c = normalizeChannelParam(channelId);
+  return `threads:${c || 'main'}`;
+};
+
 export const threadReadScopeKey = (rootId: string): string => `thread:${rootId.trim()}`;
+
+const RM_MONO_SEQ_MAX = 1e11;
+const serverSeededByStore = new WeakMap<ThreadReadStore, Map<string, number>>();
+const sameRmSpace = (a: number, b: number): boolean =>
+  a <= 0 || b <= 0 || (a >= RM_MONO_SEQ_MAX) === (b >= RM_MONO_SEQ_MAX);
+const putMax = (m: Map<string, number>, k: string, v: number): void => {
+  if (v > (m.get(k) ?? -1)) m.set(k, v);
+};
+const noteServerSeeded = (store: ThreadReadStore, k: string, v: number): void => {
+  let m = serverSeededByStore.get(store);
+  if (!m) { m = new Map(); serverSeededByStore.set(store, m); }
+  putMax(m, k, v);
+};
+const firstStateSeq = (st: PersistedThreadReadState | null): number => {
+  if (!st) return 0;
+  if (st.b > 0) return st.b;
+  for (const c of Object.values(st.t)) if (c.s > 0) return c.s;
+  if (st.c) for (const c of Object.values(st.c)) if (c.s > 0) return c.s;
+  return 0;
+};
+const minMapVal = (m: ReadonlyMap<string, number>): number => {
+  let lo = Number.POSITIVE_INFINITY;
+  for (const v of m.values()) if (v < lo) lo = v;
+  return lo;
+};
+
+function clearReadStores(
+  channelRead: ThreadReadStore,
+  threadRead: ThreadReadStore,
+  obState: Pick<SwarmOutboxState, 'local'> | null,
+): void {
+  serverSeededByStore.delete(channelRead);
+  serverSeededByStore.delete(threadRead);
+  if (obState) {
+    try {
+      const ls = obState.local<Record<string, JsonValue>>('persisted', READ_MARKERS_LOCAL_KEY, {});
+      const cur = ls.peek();
+      if (isObj(cur) && Object.keys(cur).length > 0) ls.value = {};
+    } catch { /* tainted */ }
+  }
+  channelRead.restore(null);
+  threadRead.restore(null);
+}
 
 function normalizeReadMarkerPrincipal(raw?: string): string {
   const p = formatHumanPrincipal(raw, raw).trim();
@@ -1137,6 +1192,7 @@ export function attachReadMarkerSync(opts: {
   if (opts.signal.aborted) return;
   const watch = (store: ThreadReadStore, isChannel: boolean): void => {
     let seededSid: string | null = null;
+    let seededUid = '';
     let prevBase = -1;
     const seen = new Map<string, number>();
     const collect = (st: PersistedThreadReadState): Array<[string, number]> => {
@@ -1149,7 +1205,7 @@ export function attachReadMarkerSync(opts: {
       if (st.c) {
         for (const [k, cur] of Object.entries(st.c)) {
           if (cur && Number.isFinite(cur.s) && cur.s >= 0) {
-            out.push([channelReadScopeKey(k), Math.trunc(cur.s)]);
+            out.push([isChannel ? channelReadScopeKey(k) : channelThreadsScopeKey(k), Math.trunc(cur.s)]);
           }
         }
       }
@@ -1157,26 +1213,43 @@ export function attachReadMarkerSync(opts: {
     };
     effect(() => {
       const st = store.state.value;
-      if (!st || opts.signal.aborted) return;
+      if (opts.signal.aborted) return;
+      if (!st) {
+        seededSid = null;
+        seededUid = '';
+        prevBase = -1;
+        seen.clear();
+        serverSeededByStore.delete(store);
+        return;
+      }
       untrack(() => {
         const entries = collect(st);
         const base = Number.isFinite(st.b) && st.b >= 0 ? Math.trunc(st.b) : -1;
-        if (seededSid !== st.sid) {
+        const uid = st.uid ?? '';
+        if (seededSid !== st.sid || (seededUid && uid && seededUid !== uid)) {
           seededSid = st.sid;
+          seededUid = uid;
           prevBase = base;
           seen.clear();
+          serverSeededByStore.delete(store);
           for (const [k, s] of entries) seen.set(k, Math.max(seen.get(k) ?? -1, s));
           if (isChannel && base >= 0) seen.set('main', Math.max(seen.get('main') ?? -1, base));
           return;
         }
+        if (!seededUid && uid) seededUid = uid;
         if (isChannel && base > prevBase) {
           entries.push(['main', base]);
           prevBase = base;
         }
+        const srv = serverSeededByStore.get(store);
         const principal = opts.getViewerUserName?.();
         for (const [scopeKey, s] of entries) {
-          const prev = seen.get(scopeKey) ?? 0;
-          if (s <= 0 || s <= prev) continue;
+          const prevSeen = seen.get(scopeKey) ?? 0;
+          const prev = Math.max(prevSeen, srv?.get(scopeKey) ?? 0);
+          if (s <= 0 || s <= prev) {
+            if (s > prevSeen) seen.set(scopeKey, s);
+            continue;
+          }
           seen.set(scopeKey, s);
           void enqueueReadMarker(opts.state, {
             ...(principal ? { principal } : {}),
@@ -1185,10 +1258,197 @@ export function attachReadMarkerSync(opts: {
           }).catch(() => undefined);
         }
       });
-    }, { signal: opts.signal });
+    }, { signal: opts.signal, lane: 'P0' });
   };
   watch(opts.channelRead, true);
   watch(opts.threadRead, false);
+}
+
+export interface MergeServerReadMarkersOptions {
+  readonly bus?: object;
+  readonly state?: Pick<SwarmOutboxState, 'local'>;
+  readonly channelRead: ThreadReadStore;
+  readonly threadRead: ThreadReadStore;
+  readonly markers?: Readonly<Record<string, number>>;
+  readonly storeId: string;
+  readonly storeUid?: string;
+  readonly channel?: string;
+  readonly refSeq?: number;
+  readonly fromCache?: boolean;
+  readonly onReset?: () => void;
+}
+
+/** Monotonically merges caller-scoped server `ui_read_markers` without rewinding local state or echoing commits. */
+export function mergeServerReadMarkers(opts: MergeServerReadMarkersOptions): boolean {
+  const { channelRead, threadRead, markers } = opts;
+  const sid = opts.storeId.trim() || 'default';
+  const uid = opts.storeUid?.trim() || undefined;
+  const fromCache = opts.fromCache === true;
+  const obState = opts.state ?? (opts.bus ? getSwarmOutboxState(opts.bus) : null);
+  let chCur = channelRead.state.peek();
+  let thCur = threadRead.state.peek();
+  const mismatch = (chCur !== null && chCur.sid !== sid)
+    || (thCur !== null && thCur.sid !== sid)
+    || Boolean(uid && ((chCur?.uid && chCur.uid !== uid) || (thCur?.uid && thCur.uid !== uid)));
+  if (mismatch && fromCache) return false;
+
+  let changed = false;
+  batch(() => {
+    if (mismatch) {
+      opts.onReset?.();
+      clearReadStores(channelRead, threadRead, obState);
+      chCur = null;
+      thCur = null;
+      changed = true;
+    }
+    if (!markers) return;
+    const rawRef = typeof opts.refSeq === 'number' && Number.isFinite(opts.refSeq) && opts.refSeq > 0 ? opts.refSeq : 0;
+    const ref = rawRef || firstStateSeq(chCur) || firstStateSeq(thCur);
+    const chRef = chCur?.b ?? 0;
+    const thRef = thCur?.b ?? 0;
+    const chFloors = new Map<string, number>();
+    const thChFloors = new Map<string, number>();
+    const thFloors = new Map<string, number>();
+    const localUp = new Map<string, number>();
+
+    for (const k of Object.keys(markers)) {
+      if (!isValidReadMarkerScopeKey(k)) continue;
+      const v = markers[k];
+      if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || !sameRmSpace(ref, v)) continue;
+      if (k === 'main' || k.startsWith('channel:')) {
+        const ch = k === 'main' ? 'main' : normalizeChannelParam(k);
+        if (!ch || PROTO_KEYS.has(ch) || !sameRmSpace(chRef, v)) continue;
+        putMax(chFloors, ch, v);
+        putMax(localUp, channelReadScopeKey(ch), v);
+      } else if (k.startsWith('threads:')) {
+        const ch = normalizeChannelParam(k.slice(8));
+        if (!ch || PROTO_KEYS.has(ch) || !sameRmSpace(thRef, v)) continue;
+        putMax(thChFloors, ch, v);
+        putMax(localUp, channelThreadsScopeKey(ch), v);
+      } else if (k.startsWith('thread:')) {
+        const tid = k.slice(7).trim();
+        if (!tid || PROTO_KEYS.has(tid) || !sameRmSpace(thRef, v)) continue;
+        putMax(thFloors, tid, v);
+        putMax(localUp, threadReadScopeKey(tid), v);
+      }
+    }
+
+    // Recover legacy per-channel thread floors when local read state is missing or wiped to `b: 0`
+    // and behind the server channel cursor (without clobbering passive-scroll reloads or `threads:<ch>`).
+    for (const [ch, s] of chFloors) {
+      if (thChFloors.has(ch) || !sameRmSpace(thRef, s)) continue;
+      const thWiped = !thCur || (thCur.b === 0 && !(thCur.c && Object.hasOwn(thCur.c, ch)));
+      const chBehind = !chCur || (chCur.b === 0 && (channelRead.cursorFor(ch)?.s ?? 0) < s);
+      if (thWiped && chBehind) thChFloors.set(ch, s);
+    }
+
+    if (!chFloors.size && !thChFloors.size && !thFloors.size) return;
+
+    const activeCh = normalizeChannelParam(opts.channel) || 'main';
+    const chInit = !chCur && chFloors.has(activeCh) ? minMapVal(chFloors) : undefined;
+    const thInit = !thCur && thChFloors.has(activeCh) ? minMapVal(thChFloors) : undefined;
+
+    for (const [ch, s] of chFloors) noteServerSeeded(channelRead, channelReadScopeKey(ch), s);
+    if (chInit !== undefined) noteServerSeeded(channelRead, 'main', chInit);
+    for (const [ch, s] of thChFloors) noteServerSeeded(threadRead, channelThreadsScopeKey(ch), s);
+    for (const [tid, s] of thFloors) noteServerSeeded(threadRead, threadReadScopeKey(tid), s);
+
+    if (obState && localUp.size > 0) {
+      try {
+        const ls = obState.local<Record<string, JsonValue>>('persisted', READ_MARKERS_LOCAL_KEY, {});
+        const cur = ls.peek();
+        const base = isObj(cur) ? cur : {};
+        let next: Record<string, JsonValue> | null = null;
+        for (const [k, s] of localUp) {
+          const prev = Object.hasOwn(base, k) && typeof base[k] === 'number' ? base[k] as number : -1;
+          if (s > prev) (next ??= { ...base })[k] = s;
+        }
+        if (next) ls.value = next;
+      } catch { /* tainted */ }
+    }
+
+    if (chFloors.size > 0) {
+      const prevB = chCur?.b ?? -1;
+      if (channelRead.mergeFloors({
+        storeId: sid,
+        ...(uid ? { storeUid: uid } : {}),
+        ...(chInit !== undefined ? { initBase: chInit } : {}),
+        threads: chFloors,
+      })) {
+        changed = true;
+        const afterB = channelRead.state.peek()?.b ?? -1;
+        if (afterB > prevB) noteServerSeeded(channelRead, 'main', Math.trunc(afterB));
+      }
+    }
+    if (thFloors.size > 0 || thChFloors.size > 0) {
+      if (threadRead.mergeFloors({
+        storeId: sid,
+        ...(uid ? { storeUid: uid } : {}),
+        ...(thInit !== undefined ? { initBase: thInit } : {}),
+        ...(thFloors.size > 0 ? { threads: thFloors } : {}),
+        ...(thChFloors.size > 0 ? { channels: thChFloors } : {}),
+      })) changed = true;
+    }
+  });
+  return changed;
+}
+
+export interface BindReadStoreResetOptions {
+  readonly bus?: { readonly liveStoreResetGen?: ReadonlySignal<number> };
+  readonly state?: Pick<SwarmOutboxState, 'local'>;
+  readonly channelRead: ThreadReadStore;
+  readonly threadRead: ThreadReadStore;
+  readonly sync?: ReadonlySignal<{ readonly storeId?: string }>;
+  readonly getViewer?: () => string;
+  readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
+  readonly onReset?: () => void;
+  readonly signal: AbortSignal;
+}
+
+/** Wipes read stores and `swarm.read.v1` on `store_changed`, store/principal switch, or sign-out purge. */
+export function bindReadStoreReset(opts: BindReadStoreResetOptions): void {
+  const { signal: sig } = opts;
+  if (sig.aborted) return;
+  const normViewer = (raw?: string): string => {
+    const h = normalizeUserHandle(raw ?? '');
+    return h && !isGenericHumanHandle(h) ? h : '';
+  };
+  let prevPart: SwarmCachePartition | null = null;
+  let prevHadCache = false;
+  let prevViewer = '';
+  let prevResetGen: number | null = null;
+  const wipe = (): void => {
+    if (sig.aborted) return;
+    untrack(() => batch(() => {
+      opts.onReset?.();
+      clearReadStores(opts.channelRead, opts.threadRead, opts.state ?? (opts.bus ? getSwarmOutboxState(opts.bus) : null));
+    }));
+  };
+  onCrossTabPurge((target) => {
+    const hit = target === null
+      || (typeof target === 'string' && (!prevPart?.dbName || prevPart.dbName === target))
+      || (typeof target === 'object' && (!prevPart || target.instanceId === prevPart.instanceId));
+    if (hit) wipe();
+  }, sig);
+  effect(() => {
+    const sid = opts.sync?.value?.storeId?.trim() || 'default';
+    const cache = getSharedOfflineCache();
+    const part = resolveSwarmPartition(cache, sid, opts.getPartition?.());
+    const viewer = normViewer(opts.getViewer?.());
+    const rGen = opts.bus?.liveStoreResetGen?.value ?? 0;
+    const compareCache = prevHadCache || !cache;
+    const partChanged = prevPart !== null && (
+      prevPart.storeId !== part.storeId
+      || (compareCache && (prevPart.instanceId !== part.instanceId || prevPart.principalHash !== part.principalHash))
+    );
+    const viewerChanged = Boolean(prevViewer && viewer && prevViewer !== viewer);
+    const storeReset = prevResetGen !== null && rGen !== prevResetGen;
+    prevPart = part;
+    prevHadCache = cache !== null;
+    if (viewer) prevViewer = viewer;
+    prevResetGen = rGen;
+    if (partChanged || viewerChanged || storeReset) wipe();
+  }, { signal: sig, lane: 'P0' });
 }
 
 export function isUnsentQueuedChannel(state: SwarmOutboxState | null, channelId: string): boolean {
@@ -1225,3 +1485,181 @@ export function collectPendingReactionKeys(state: AnyState, track: boolean): Rea
   return out;
 }
 
+function chIsObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function chAsNum(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function chAsStr(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function parseChannelRecord(raw: unknown): ChannelApiRecord | null {
+  if (!chIsObj(raw)) return null;
+  const id = normalizeChannelParam(chAsStr(raw['id']));
+  if (!id) return null;
+  const srcRaw = raw['source'];
+  const source: ChannelApiRecord['source'] =
+    srcRaw === 'builtin' || srcRaw === 'plugin' || srcRaw === 'user' ? srcRaw : 'user';
+  const createdBy = chAsStr(raw['created_by']);
+  const renamedFrom = chAsStr(raw['renamed_from']);
+  const out: Record<string, unknown> = {
+    id,
+    label: chAsStr(raw['label']) || id,
+    description: chAsStr(raw['description']),
+    source,
+    ...(typeof raw['editable'] === 'boolean' && { editable: raw['editable'] }),
+    ...(createdBy && { created_by: createdBy }),
+    ...(renamedFrom && { renamed_from: renamedFrom }),
+  };
+  for (const k of ['version', 'created_at', 'updated_at', 'renamed_at', 'message_count', 'task_count', 'subscription_count']) {
+    if (Number.isFinite(raw[k])) out[k] = raw[k];
+  }
+  return out as unknown as ChannelApiRecord;
+}
+
+/** Creates the `ImpClient`-backed `/api/channels` client. */
+export function createChannelsApiClient(opts?: {
+  readonly client?: ImpClient;
+  readonly fetchFn?: typeof fetch;
+  readonly getStoreId?: () => string | null | undefined;
+}): ChannelsApiClient {
+  const chPath = (id: string): string => `/api/channels/${encodeURIComponent(id)}`;
+  const req = createChannelHttpRequester(opts);
+  const asCh = (r: ChannelsApiResult<Record<string, unknown>>): ChannelsApiResult<ChannelApiRecord> => {
+    if (!r.ok) return r;
+    const data = parseChannelRecord(r.data['channel']);
+    return data
+      ? { ...r, data }
+      : { ok: false, status: r.status, error: 'Malformed channel response.' };
+  };
+
+  return {
+    getChannel: async (id, signal) => asCh(await req('GET', chPath(id), undefined, signal)),
+    createChannel: async (input, signal) => asCh(await req('POST', '/api/channels', {
+      name: input.name,
+      ...(input.description !== undefined && { description: input.description }),
+      ...(input.client_op_id && { client_op_id: input.client_op_id }),
+    }, signal)),
+    async updateChannel(id, patch, signal) {
+      const r = await req('PATCH', chPath(id), {
+        ...(patch.name !== undefined && { name: patch.name }),
+        ...(patch.description !== undefined && { description: patch.description }),
+        ...(patch.expected_version !== undefined && { expected_version: patch.expected_version }),
+        ...(patch.client_op_id && { client_op_id: patch.client_op_id }),
+      }, signal);
+      if (!r.ok) return r;
+      const ch = asCh(r);
+      if (!ch.ok) return ch;
+      return {
+        ...r,
+        data: {
+          channel: ch.data,
+          previous_id: normalizeChannelParam(chAsStr(r.data['previous_id'])) || normalizeChannelParam(id),
+          renamed: r.data['renamed'] === true,
+          changed: r.data['changed'] === true,
+          migrated_messages: chAsNum(r.data['migrated_messages'], 0),
+          migrated_tasks: chAsNum(r.data['migrated_tasks'], 0),
+          migrated_subscriptions: chAsNum(r.data['migrated_subscriptions'], 0),
+        },
+      };
+    },
+    async deleteChannel(id, signal) {
+      const r = await req('DELETE', chPath(id), undefined, signal);
+      if (!r.ok) return r;
+      return {
+        ok: true,
+        status: r.status,
+        data: {
+          id: normalizeChannelParam(chAsStr(r.data['id'])) || normalizeChannelParam(id),
+          deleted: r.data['deleted'] === true,
+          moved_messages: chAsNum(r.data['moved_messages'], 0),
+          moved_tasks: chAsNum(r.data['moved_tasks'], 0),
+          removed_subscriptions: chAsNum(r.data['removed_subscriptions'], 0),
+        },
+      };
+    },
+  };
+}
+
+export const CHAT_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
+  { tag: 'unread', description: 'Unread messages or replies', icon: UNREAD_BADGE_ICON, alwaysShow: true },
+  { tag: 'working', description: 'Active agent turn or linked work', icon: 'bot', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
+  { tag: 'mention', description: 'Mentions you', icon: MENTION_BADGE_ICON, alwaysShow: true },
+  { tag: 'attachment', description: 'Has attachment', icon: 'paperclip', alwaysShow: true },
+]);
+
+/** Builds the `<imp-filter-box>` shortcut descriptors for Chat in `waiting > mention > unread` order. */
+export function buildChatFilterShortcuts(
+  active: ChatFilterShortcuts,
+  counts?: { readonly unread?: number; readonly mentions?: number; readonly working?: number; readonly waiting?: number },
+): readonly FilterBoxShortcut[] {
+  return ([
+    ['waiting', 'Waiting on me', WAITING_BADGE_ICON],
+    ['mentions', 'Mentions', MENTION_BADGE_ICON],
+    ['unread', 'Unread', UNREAD_BADGE_ICON],
+    ['working', 'Working', 'bot'],
+  ] as const).map(([id, label, icon]) => {
+    const count = counts?.[id] ?? 0;
+    return { id, label, icon, active: active[id], ...(count > 0 ? { count } : {}) };
+  });
+}
+
+/** Keeps `swarm.feed`'s docked `<imp-filter-box>` collapsed in `workbench.shell` (omnibox `?` owns search/filter UI). */
+export function makeFeedTopbarSync(
+  opts: {
+    readonly wrap: HTMLElement;
+    readonly bar: HTMLElement;
+    readonly filterBox: FilterBoxDisclosureTarget & { readonly id?: string };
+    readonly signal: AbortSignal;
+    readonly isActive: () => boolean;
+  },
+  makeDisclosure: typeof createFilterBoxDisclosure,
+): {
+  readonly sync: (state: {
+    readonly inChat: boolean;
+    readonly hasFilter: boolean;
+    readonly hasUnread: boolean;
+  }) => boolean;
+  readonly reset: () => void;
+  readonly dismiss: (expectActive?: boolean) => void;
+} {
+  const { wrap, bar, filterBox, signal: sig } = opts;
+  let lastSig = '';
+  const disclosure = makeDisclosure(filterBox, {
+    signal: sig,
+    isActive: opts.isActive,
+    isAlwaysOpen: () => false,
+    isVisible: () => !bar.hidden,
+  });
+  const dispatch = (sigKey: string, detail: Record<string, unknown>): void => {
+    if (sigKey === lastSig) return;
+    lastSig = sigKey;
+    wrap.dispatchEvent(new CustomEvent('imp-workbench-view-actions', { bubbles: true, detail }));
+  };
+  return {
+    sync({ inChat, hasFilter, hasUnread }): boolean {
+      const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
+      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
+      if (!inChat) {
+        disclosure.reset();
+        untrack(() => disclosure.sync(false, false));
+        bar.hidden = true;
+        if (inShell) dispatch('C', { view: 'chat', signal: sig, actions: [], tabs: null });
+        return false;
+      }
+      // In shell, omnibox `?` page search owns the filter UI; keep the docked bar collapsed.
+      const showFilter = disclosure.sync(!inShell && hasFilter, false);
+      bar.hidden = !showFilter && (inShell || !hasUnread);
+      if (inShell) dispatch('C', { view: 'chat', signal: sig, actions: [], tabs: null });
+      return showFilter;
+    },
+    reset: () => disclosure.reset(),
+    dismiss: (expectActive) => disclosure.dismiss(expectActive),
+  };
+}

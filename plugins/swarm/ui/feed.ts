@@ -5,7 +5,7 @@ import { type CommandSpec, type JsonSchema, mintClientOpId } from '@imp/core/dis
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { MAX_SOURCE_VIEW_LEN, parseOptionalSourceView } from '@imp/components/omnibox_search.js';
-import { computed, effect, signal } from '@imp/core/reactive.js';
+import { computed, createScope, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
 import { type ImpAvatar, defineAvatar } from '@imp/components/avatar.js';
@@ -17,25 +17,50 @@ import { defineIcon } from '@imp/components/icon.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
-import { createFeedFilterController, createWaitingFilterChip, describeEmptyChatFilter, serializeChatFilter } from './agent_sync.js';
-import { type ChannelsApiClient, bindFeedChannels } from './channel_crud.js';
-import { createDelayedLoader, isSwarmAuthBlocked, syncClearFilterAction } from './channel_mute.js';
-import { MAIN_CHANNEL, bindFeedFilterEscape } from './channels.js';
-import { attachFeedChannelRead, canProbeReadHead, countFeedChannelMentions, countFeedChannelUnread, probeChannelReadHead, syncMarkReadControl } from './feed_read.js';
-import { canRecordOptimisticWake, filterLiveOptimisticWakes } from './outbox.js';
+import type { ChannelsApiClient } from './channel_crud.js';
+import {
+  createDelayedLoader,
+  getProvenanceParsers,
+  hasWaitingActivityHint,
+  isSwarmAuthBlocked,
+  onWaitingActivityHint,
+  readNodeWaiting,
+  syncClearFilterAction,
+} from './channel_mute.js';
+import { MAIN_CHANNEL, bindFeedChannels, bindFeedFilterEscape } from './channels.js';
+import {
+  attachFeedChannelRead,
+  canProbeReadHead,
+  countFeedChannelMentions,
+  countFeedChannelUnread,
+  createFeedFilterController,
+  createFeedReadMetaQueue,
+  describeEmptyChatFilter,
+  probeChannelReadHead,
+  serializeChatFilter,
+  syncMarkReadControl,
+} from './feed_read.js';
+import { ensureReactionTrigger } from './mention_mask.js';
+import { bindReadStoreReset, canRecordOptimisticWake, filterLiveOptimisticWakes } from './outbox.js';
 import {
   type HistoryScope,
+  type ReadSeedGate,
   type SwarmHistoryApiClient,
   bindHistoryScopeGuard,
   canShowWarmChannel,
+  clearBusUnreadCache,
   clearHydratedThreads,
   createHistoryPager,
   mergeHistoryEdges,
   mergeHistoryNodes,
+  pauseBusReadSeedGate,
   resolveFeedHydration,
   resolveHistoryStoreId,
+  resolveReadSeedGate,
+  sameReadSeedGate,
   scopedHistory,
   selectHistoryData,
+  setBusReadSeedGate,
   createOfflineOlderNote,
   loadOlderHistory,
   scheduleHistoryBackfill,
@@ -102,11 +127,30 @@ import {
   scheduleActivityExpiry,
   syncMountedFeedActivity,
 } from './activity_preview.js';
-import { bindFeedProvenance } from './provenance.js';
-import { openSurfaceQueries } from './bus.js';
-import { bindLiveHistory } from './history_cache.js';
-import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
-import { attachFeedThreadPrefetch } from './search_tags.js';
+import type { DerivedWorkRef, PaneProvenanceOptions } from './provenance.js';
+import { bindBusLocalReady, openSurfaceQueries } from './bus.js';
+import {
+  applyEmbeddedReactionPage,
+  bindLiveHistory,
+  ensureProvenanceParsers,
+  getEmbeddedReactionHub,
+} from './history_cache.js';
+import type { SwarmReactionsController } from './reactions.js';
+import type { WaitingFilterChipHandle } from './search_tags.js';
+import type { RolledWait } from './waiting.js';
+
+type ReactionsMod = typeof import('./reactions.js');
+type FeedProv = ReturnType<typeof import('./provenance.js').bindFeedProvenance>;
+type RxRowInfo = { readonly id: string; readonly createdAt: number; readonly compact: boolean; readonly canReact: boolean };
+const EMPTY_DERIVED_MAP: ReadonlyMap<string, readonly DerivedWorkRef[]> = new Map();
+const EMPTY_WAIT_MAP: ReadonlyMap<string, readonly RolledWait[]> = new Map();
+const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hidden="true"]';
+const hasNodeWait = (n: NodeRecord): boolean => (readNodeWaiting(n)?.length ?? 0) > 0;
+let cachedRxMod: ReactionsMod | null = null;
+let rxLoadP: Promise<ReactionsMod> | null = null;
+const loadRxMod = (): Promise<ReactionsMod> => cachedRxMod
+  ? Promise.resolve(cachedRxMod)
+  : (rxLoadP ?? (rxLoadP = import('./reactions.js').then((m) => (cachedRxMod = m), (e) => { rxLoadP = null; throw e; })));
 
 export const SWARM_FEED_KIND = 'swarm.feed' as const;
 
@@ -295,7 +339,7 @@ const KNOWLEDGE_ANY_TAGS = Object.freeze([
 ]);
 
 export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): WidgetFactory {
-  return (root: HTMLElement, ctx: WidgetContext): void => {
+  const mount = (root: HTMLElement, ctx: WidgetContext): void => {
     defineFeed(); defineButton(); defineBadge(); defineIcon(); defineStateCard();
     const doc = root.ownerDocument;
     const sig = ctx.signal;
@@ -345,23 +389,46 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         preFilterScroll = snap ? { channel: readActiveCh(), snap } : null;
       }
     };
-    const waitingChip = root.closest?.('[data-widget="workbench.shell"]')
-      ? null
-      : createWaitingFilterChip(doc, {
-          signal: sig,
-          onToggle: (next) => { fc.toggleWaiting(next); },
-        });
+    const paneScope = createScope({ signal: sig, ...(ctx.owner ? { owner: ctx.owner } : {}) });
+    const wantWaitingChip = !root.closest?.('[data-widget="workbench.shell"]');
+    let waitingChip: WaitingFilterChipHandle | null = null;
+    let lastWaitSync: { readonly active: boolean; readonly count: number } | null = null;
+    const syncWaitingChip = (st: { readonly active: boolean; readonly count: number }): void => {
+      lastWaitSync = st;
+      if (!waitingChip) return;
+      const inShell = wrap.dataset['inShell'] === 'true';
+      if (waitingChip.strip.hidden !== inShell) waitingChip.strip.hidden = inShell;
+      if (!inShell) waitingChip.sync(st);
+    };
     const offlineOlderEl = createOfflineOlderNote(doc);
     const loader = createDelayedLoader(doc, 4, true, sig, wrap);
-    wrap.append(feedBar, offlineOlderEl, ...(waitingChip ? [waitingChip.strip] : []), loader.el, stateCard, feed);
+    wrap.append(feedBar, offlineOlderEl, loader.el, stateCard, feed);
     root.replaceChildren(wrap);
+    if (wantWaitingChip) {
+      void import('./search_tags.js').then((m) => {
+        if (sig.aborted) return;
+        waitingChip = m.createWaitingFilterChip(doc, { signal: sig, onToggle: (next) => { fc.toggleWaiting(next); } });
+        if (lastWaitSync) syncWaitingChip(lastWaitSync);
+        wrap.insertBefore(waitingChip.strip, loader.el);
+      }, () => undefined);
+    }
 
     const expandedAudits = signal<ReadonlySet<string>>(new Set());
 
+    bindBusLocalReady(bus, ctx.state, sig);
+    const gateOwner = {};
+    sig.addEventListener('abort', () => setBusReadSeedGate(bus, gateOwner, null), { once: true });
     const live = Boolean((mountOpts.client || mountOpts.historyApi) && bus.liveStreamActive.peek());
     const { msgQuery, wakesQuery, taskQuery, taskLazy, resolveKn } = openSurfaceQueries(ctx.state, bus, sig, live, KNOWLEDGE_ANY_TAGS, TAG_SWARM_WAKE, true);
     const actorsQuery = queryNodes(ctx.state, undefined, sig, ['actor', 'agent']);
-    const liveHist = bindLiveHistory(ctx.state, bus, live, sig, ctx.owner, (rx, ids, startSeq) => seedEmbeddedReactions(bus, rx, ids, startSeq));
+    const pendingRxSeeds: Array<readonly [Readonly<Record<string, unknown>> | undefined, readonly string[], number | undefined]> = [];
+    let kickRx = (): void => {};
+    const liveHist = bindLiveHistory(ctx.state, bus, live, sig, ctx.owner, (rx, ids, startSeq) => {
+      if (cachedRxMod && pendingRxSeeds.length === 0) { cachedRxMod.seedEmbeddedReactions(bus, rx, ids, startSeq); return; }
+      const nonEmpty = Boolean(rx && Object.values(rx).some((v) => Array.isArray(v) && v.length > 0));
+      if (nonEmpty || pendingRxSeeds.length > 0) { pendingRxSeeds.push([rx, ids, startSeq]); kickRx(); }
+      else applyEmbeddedReactionPage(bus, rx, ids, startSeq, () => {});
+    });
     const taskQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
     const activityTick = signal(0);
     const previewStore = acquireActivityPreviewStore(doc, sig);
@@ -423,7 +490,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       ...(mountOpts.frameBridge ? { frameBridge: mountOpts.frameBridge } : {}),
       ...clientOpt,
     });
-    const prov = bindFeedProvenance({
+    const provOpts: PaneProvenanceOptions = {
       doc, host: wrap, feed, ctx, bus, getEdges: mountOpts.getEdges,
       client: mountOpts.client,
       getStoreId: readStoreId,
@@ -434,7 +501,58 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       beforeNav: () => { feed.saveScroll(); },
       onActivateWait: (_rw, mid) => { if (mid) openThread(mid, 'reply'); },
       getWaitActionLabel: () => 'Waiting on you — open thread to reply',
-    });
+    };
+    const readyProv = getProvenanceParsers();
+    const provSig = signal<FeedProv | null>(readyProv ? readyProv.bindFeedProvenance(provOpts) : null);
+    let provStartArgs: Parameters<FeedProv['start']> | null = null;
+    let provReq = false;
+    const attachProv = (api: NonNullable<ReturnType<typeof getProvenanceParsers>>): void => {
+      if (sig.aborted || provSig.peek()) return;
+      untrack(() => paneScope.run(() => {
+        const p = api.bindFeedProvenance(provOpts);
+        if (provStartArgs) { p.start(...provStartArgs); p.resync(); }
+        provSig.value = p;
+      }));
+    };
+    const ensureProv = (): void => {
+      if (provReq || provSig.peek() || sig.aborted) return;
+      const ready = getProvenanceParsers();
+      if (ready) { attachProv(ready); return; }
+      provReq = true;
+      void ensureProvenanceParsers().then(attachProv, () => { provReq = false; });
+    };
+    const prov = {
+      applyRow: (a: HTMLElement, id: string) => provSig.peek()?.applyRow(a, id) ?? false,
+      resync: () => provSig.peek()?.resync() ?? false,
+      close: () => provSig.peek()?.close() ?? false,
+      byThread: () => provSig.value?.byThread() ?? EMPTY_DERIVED_MAP,
+      waitingByThread: () => provSig.value?.waitingByThread() ?? EMPTY_WAIT_MAP,
+      start: (...args: Parameters<FeedProv['start']>) => {
+        provStartArgs = args;
+        const cur = provSig.peek();
+        if (cur) { cur.start(...args); return; }
+        onWaitingActivityHint(bus, ensureProv, sig);
+        if (!live) { ensureProv(); return; }
+        const [tq, mq, , hd] = args;
+        const wakeAc = new AbortController();
+        sig.addEventListener('abort', () => wakeAc.abort(), { once: true });
+        effect(() => {
+          if (provSig.value) { wakeAc.abort(); return; }
+          if (
+            hd.value.derivedGoals.size > 0
+            || tq.value.items.length > 0
+            || bus.liveGoals.value.items.length > 0
+            || (ctx.chromeSummary?.value?.waitingCount ?? 0) > 0
+            || fc.hasFilterSig.value
+            || mq.value.items.some(hasNodeWait)
+            || (hd.value.nodes?.some(hasNodeWait) ?? false)
+          ) {
+            ensureProv();
+          }
+        }, { signal: wakeAc.signal, owner: ctx.owner });
+        if (!ctx.chromeSummary && doc.querySelector?.('meta[name="imp-asset-manifest"]')) ensureProv();
+      },
+    };
 
     const inChatSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'view', 'chat') === 'chat');
     const activeThreadSig = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'thread', ''));
@@ -444,15 +562,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       getWaitingByThread: prov.waitingByThread,
       trackWaiting: true,
       onBeforeWaitingToggle: capturePreFilterScroll,
-      ...(waitingChip
-        ? {
-            onWaitingSync: (st) => {
-              const inShell = wrap.dataset['inShell'] === 'true';
-              if (waitingChip.strip.hidden !== inShell) waitingChip.strip.hidden = inShell;
-              if (!inShell) waitingChip.sync(st);
-            },
-          }
-        : {}),
+      ...(wantWaitingChip ? { onWaitingSync: syncWaitingChip } : {}),
       ...(mountOpts.getEdges ? { getEdges: mountOpts.getEdges } : {}),
     });
     feedBar.append(fc.box, markReadBtn);
@@ -513,6 +623,13 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       signal: sig,
     };
 
+    const readMeta = createFeedReadMetaQueue({
+      bus,
+      getStoreId: () => getStoreId() || ctx.state.sync?.peek().storeId || 'default',
+      isBlocked: () => isSwarmAuthBlocked(ctx.state.sync?.peek()),
+      onReset: () => { clearHydratedThreads(bus); },
+      signal: sig,
+    });
     const history = createHistoryPager({
       ...clientOpt,
       ...(mountOpts.historyApi ? { api: mountOpts.historyApi } : {}),
@@ -522,6 +639,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       getViewer: () => selfIdSig.peek(),
       getKnownNodes: () => msgQuery.peek().items,
       ...liveHist.rxHooks,
+      onPageMeta: readMeta.onPageMeta,
       signal: sig,
     });
     liveHist.watchResync(() => { if (history.state.peek().fetched) void history.revalidate({ force: true }); });
@@ -571,15 +689,64 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       if (typeof s === 'string' && s.trim()) return resolveViewerHandle(s);
       return resolveViewerHandle(mountOpts.getViewerUserName?.());
     });
-    const reactions = createSwarmReactionsController({
-      host: feed,
-      state: ctx.state,
-      hubKey: bus,
-      getSelfId: () => selfIdSig.peek(),
-      selfIdSignal: selfIdSig,
-      ...clientOpt,
-      signal: sig,
-    });
+    const rxOpts = {
+      host: feed, state: ctx.state, hubKey: bus,
+      getSelfId: () => selfIdSig.peek(), selfIdSignal: selfIdSig,
+      ...clientOpt, signal: sig,
+    };
+    let rxCtrl: SwarmReactionsController | null = cachedRxMod ? cachedRxMod.createSwarmReactionsController(rxOpts) : null;
+    let rxCtrlP: Promise<SwarmReactionsController | null> | null = null;
+    let rxTpl: HTMLButtonElement | null = null;
+    const pendingRxRows = new Map<HTMLElement, RxRowInfo>();
+    const rxWakeAc = new AbortController();
+    sig.addEventListener('abort', () => { rxWakeAc.abort(); pendingRxRows.clear(); pendingRxSeeds.length = 0; }, { once: true });
+    const ensureRx = (): Promise<SwarmReactionsController | null> => {
+      if (rxCtrl) return Promise.resolve(rxCtrl);
+      if (sig.aborted) return Promise.resolve(null);
+      return rxCtrlP ?? (rxCtrlP = loadRxMod().then((m) => {
+        if (sig.aborted) return null;
+        return paneScope.run(() => {
+          for (const [rx, ids, sq] of pendingRxSeeds.splice(0)) m.seedEmbeddedReactions(bus, rx, ids, sq);
+          rxCtrl = m.createSwarmReactionsController(rxOpts);
+          rxWakeAc.abort();
+          for (const [el, info] of pendingRxRows) if (el.isConnected) rxCtrl.attachRow(el, info);
+          pendingRxRows.clear();
+          return rxCtrl;
+        });
+      }, (e) => { rxCtrlP = null; throw e; }));
+    };
+    kickRx = () => { void ensureRx().catch(() => undefined); };
+    if (!rxCtrl) {
+      for (const ev of ['pointerover', 'pointerdown', 'focusin', 'contextmenu', 'keydown'] as const) {
+        feed.addEventListener(ev, kickRx, { passive: true, signal: rxWakeAc.signal });
+      }
+      feed.addEventListener('click', (ev) => {
+        const trig = (ev.target as Element | null)?.closest?.<HTMLElement>('.swarm-rx-trigger');
+        if (!trig) return;
+        let art: HTMLElement | null = trig;
+        while (art && !pendingRxRows.has(art)) art = art.parentElement;
+        const info = art ? pendingRxRows.get(art) : undefined;
+        if (!info) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        void ensureRx().then((c) => { if (c && !sig.aborted && trig.isConnected) c.openQuickBar(info.id, trig, { returnFocus: trig }); }, () => undefined);
+      }, { signal: rxWakeAc.signal });
+      const rxHub = getEmbeddedReactionHub(bus) ?? getEmbeddedReactionHub(ctx.state);
+      if (rxHub) {
+        effect(() => { if (rxHub.rxSig.value.items.length > 0) kickRx(); }, { signal: rxWakeAc.signal, owner: ctx.owner });
+      }
+      if (pendingRxSeeds.length > 0) kickRx();
+    }
+    const reactions = {
+      attachRow(el: HTMLElement, info: RxRowInfo): void {
+        if (rxCtrl) { rxCtrl.attachRow(el, info); return; }
+        if (!info.canReact || !info.id || sig.aborted) return;
+        ensureReactionTrigger(doc, el, info.compact, () => rxTpl, (b) => { rxTpl = b; });
+        pendingRxRows.set(el, info);
+        if (pendingRxRows.size > 128) for (const k of pendingRxRows.keys()) if (k !== el && !k.isConnected) pendingRxRows.delete(k);
+        if (!live) kickRx();
+      },
+    };
     feed.renderItem = (row, _idx, prev) => {
       const el = renderStreamRow(doc, row, hooks, { inThread: false, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
@@ -652,6 +819,21 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     });
     effect(() => { history.setScope(historyScopeSig.value); }, { signal: sig, owner: ctx.owner });
     const historyDataSig = selectHistoryData(history.state, historyScopeSig);
+    const seedGateSig = computed<ReadSeedGate>(() => {
+      const mq = msgQuery.value;
+      const hSnap = scopedHistory(history.state.value, historyScopeSig.value);
+      return resolveReadSeedGate({
+        complete: mq.completeness === 'complete',
+        live,
+        hasMore: mq.hasMore,
+        nextCursor: mq.nextCursor,
+        itemCount: mq.items.length,
+        historyFetched: Boolean(hSnap?.fetched && !hSnap.notFound),
+        localReady: bus.localReady.value && !readMeta.pending.value,
+        storeUid: bus.liveStoreUid.value,
+      });
+    }, { equals: sameReadSeedGate });
+    setBusReadSeedGate(bus, gateOwner, seedGateSig.peek());
 
     const projection = computed(() => {
       const mq = msgQuery.value;
@@ -705,6 +887,9 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
       getViewer: () => selfIdSig.value,
       onWipe: () => {
+        readMeta.clear();
+        pauseBusReadSeedGate(bus);
+        clearBusUnreadCache(bus);
         clearHydratedThreads(bus);
         preFilterScroll = null;
         if (!inChatSig.peek()) fc.resetWaiting();
@@ -714,6 +899,25 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         feed.items = [];
         rowStabilizer.reset();
       },
+    });
+    bindReadStoreReset({
+      bus,
+      channelRead: readCtrl.channelRead,
+      threadRead: readCtrl.threadRead,
+      ...(ctx.state.sync ? { sync: ctx.state.sync } : {}),
+      getViewer: () => selfIdSig.value,
+      getPartition: () => {
+        const s = resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value);
+        return s ? { storeId: s } : undefined;
+      },
+      onReset: () => {
+        readMeta.clear();
+        pauseBusReadSeedGate(bus);
+        clearBusUnreadCache(bus);
+        clearHydratedThreads(bus);
+        if (live) history.wipe(false);
+      },
+      signal: sig,
     });
     const isNewLocalSend = createLocalSendTracker(bus);
 
@@ -751,19 +955,50 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       projection,
       activeChannel: ch.active,
       registered: ch.registered,
+      seedGate: seedGateSig,
       getSeedWatermark: () => readCtrl.seedWatermark(),
       includeRoot: true,
       now: nowFn,
       onChange: () => drv.bumpEpoch(),
     });
-    attachFeedThreadPrefetch({
-      doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig,
-      activeChannelSig: ch.active,
-      unreadCounts: threadUnread.counts,
-      getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
-      getViewer: () => selfIdSig.value,
-      getSnapshot: () => rowsModel.value,
-    });
+    const pfWakeAc = new AbortController();
+    let pfStarted = false;
+    let pfIdle = 0;
+    let pfUsedRic = false;
+    const win = doc.defaultView as (Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void }) | null;
+    const cancelPfIdle = (): void => {
+      if (!pfIdle) return;
+      if (pfUsedRic && win?.cancelIdleCallback) win.cancelIdleCallback(pfIdle); else clearTimeout(pfIdle);
+      pfIdle = 0;
+    };
+    sig.addEventListener('abort', () => { cancelPfIdle(); pfWakeAc.abort(); }, { once: true });
+    const startPf = (): void => {
+      if (pfStarted || sig.aborted || !inChatSig.peek() || wrap.hidden || wrap.closest?.(INACTIVE_PANE_SEL)) return;
+      pfStarted = true;
+      cancelPfIdle();
+      void import('./embed_pool.js').then((m) => {
+        pfWakeAc.abort();
+        if (sig.aborted) return;
+        paneScope.run(() => m.attachFeedThreadPrefetch({
+          doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig,
+          activeChannelSig: ch.active,
+          unreadCounts: threadUnread!.counts,
+          getStoreId: () => resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value),
+          getViewer: () => selfIdSig.value,
+          getSnapshot: () => rowsModel.value,
+        }));
+      }, () => { pfStarted = false; });
+    };
+    for (const ev of ['pointerover', 'pointerdown', 'focusin', 'imp-select'] as const) {
+      feed.addEventListener(ev, startPf, { passive: true, signal: pfWakeAc.signal });
+    }
+    effect(() => {
+      if (!inChatSig.value || pfStarted || pfIdle) return;
+      if (threadUnread!.counts.value.size === 0 && !rowsModel.value.channelMessages.some((m) => m.replyCount > 0)) return;
+      const run = (): void => { pfIdle = 0; startPf(); };
+      pfUsedRic = Boolean(win?.requestIdleCallback);
+      pfIdle = win?.requestIdleCallback ? win.requestIdleCallback(run, { timeout: 1_500 }) : Number(setTimeout(run, 120));
+    }, { signal: pfWakeAc.signal, owner: ctx.owner });
     effect(() => {
       void threadUnread?.counts.value;
       if (latestGraph) syncUnreadPill();
@@ -877,6 +1112,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       }
       stateCard.hidden = !isOfflineEmpty && !isEmpty;
       if (preFilterScroll && preFilterScroll.channel !== vm.activeChannel) preFilterScroll = null;
+      const seedGate = seedGateSig.value;
+      setBusReadSeedGate(bus, gateOwner, seedGate);
       readCtrl.syncRender({
         channel: vm.activeChannel,
         channelMessages: vm.channelMessages,
@@ -885,6 +1122,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         ...(vm.graph.replySummaries ? { replySummaries: vm.graph.replySummaries } : {}),
         headSeq: vm.graph.headSeq,
         complete: latestComplete,
+        seedGate,
         selfId: vm.selfId,
         hasFilter,
         isHydrating,
@@ -1201,6 +1439,16 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     for (const cmd of [sendCmd, retryCmd, markReadCmd, fc.command, openThreadCmd, openAuxCmd, refreshCmd]) {
       ctx.registerCommand(cmd);
     }
+  };
+  return (root: HTMLElement, ctx: WidgetContext): void | Promise<void> => {
+    const sig = ctx.signal;
+    // Avoid post-paint CLS when waiting state is already active before first feed mount.
+    if (!getProvenanceParsers() && hasWaitingActivityHint(acquireSwarmBus(root.ownerDocument, sig))) {
+      const scope = createScope({ signal: sig, ...(ctx.owner ? { owner: ctx.owner } : {}) });
+      const run = (): void => { if (!sig.aborted) scope.run(() => mount(root, ctx)); };
+      return ensureProvenanceParsers().then(run, run);
+    }
+    mount(root, ctx);
   };
 }
 

@@ -1573,8 +1573,7 @@ pub(crate) async fn handle_get_feed(
     State(st): State<AppState>, method: axum::http::Method, headers: axum::http::HeaderMap,
     auth: Option<axum::extract::Extension<crate::auth::AuthContext>>, Query(q): Query<FeedQueryParams>,
 ) -> impl IntoResponse {
-    let store_id = q.store_id.clone();
-    let auth_ref = auth.as_ref().map(|e| &e.0);
+    let (store_id, auth_ref) = (q.store_id.clone(), auth.as_ref().map(|e| &e.0));
     let viewer = crate::auth::resolve_http_caller(&headers).ok().map(|c| crate::api_reactions::primary_reaction_actor(&st.cfg, &headers, &c, &c.principal));
     let thread_root = q.thread_root_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let channel = q.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(MAIN_CHANNEL).to_string();
@@ -1589,12 +1588,13 @@ pub(crate) async fn handle_get_feed(
         let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
         return serve_cached_feed_head(&st, &method, &headers, auth_ref, store_id.as_deref(), &channel, (limit, viewer)).await;
     }
+    let include_rm = thread_root.is_none() && cursor.is_none() && !is_http_untrusted(&headers);
     crate::server::run_conditional_json_for_store_ignoring(&st, &method, &headers, auth_ref, store_id.as_deref(), &["head_ts"], move |cfg, target| {
         let (status, mut val) = match thread_root.as_deref() {
             Some(root_id) => query_thread_feed(&target.store, &q, root_id, cfg.stale_after_secs)?,
             None => query_channel_feed(&target.store, &q, &channel, cfg.stale_after_secs)?,
         };
-        if let Some(ref v) = viewer { mark_feed_viewer_reactions(&mut val, v); }
+        crate::feed_cache::attach_feed_viewer_state(&target.store, &mut val, viewer.as_deref(), include_rm, None)?;
         Ok((status, val))
     }).await.into_response()
 }

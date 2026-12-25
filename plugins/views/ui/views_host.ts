@@ -20,6 +20,7 @@ import { effect, signal } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
 import { type ViewsHub, acquireViewsHub } from './views_api.js';
 import {
+  addDashboardInstance,
   buildPageConfigForm,
   buildPagePromotionButtons,
   buildPageViewCard,
@@ -86,6 +87,7 @@ import {
   isLiveInstance,
   isModuleClass,
   isPageBackedClass,
+  isPendingInstance,
   isProjectedPageInstance,
   isPromotedInstanceStale,
   pageDefaultsStorageKey,
@@ -222,7 +224,7 @@ export function createViewSurface(opts: {
     const rec = target.instance;
     const cls = target.cls?.class;
     const clsOk = Boolean(cls && !isClassTainted(cls) && cls.lifecycle !== 'trashed' && cls.lifecycle !== 'deleted');
-    const nextId = rec && clsOk && !isProjectedPageInstance(rec, target.cls) && !target.offline && !rec.instance.detached_snapshot && isLiveInstance(rec)
+    const nextId = rec && clsOk && !isPendingInstance(rec) && !isProjectedPageInstance(rec, target.cls) && !target.offline && !rec.instance.detached_snapshot && isLiveInstance(rec)
       ? rec.instance.id
       : '';
     if (nextId === presenceInstId) return;
@@ -606,6 +608,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
   const readSlug = (p: JsonObject): string => (isPageSlot ? readPromotedPageSlug(p) : '');
   const readId = (p: JsonObject): string => (typeof p['view_id'] === 'string' ? p['view_id'].trim() : '');
   const readSec = (p: JsonObject): ViewsHostTab => (p['section'] === 'configure' || p['section'] === 'inspect' ? p['section'] : 'preview');
+  const readWs = (p: JsonObject): string => (typeof p['workspace'] === 'string' && p['workspace'].trim() ? p['workspace'].trim() : DEFAULT_WORKSPACE_ID);
   const p0 = ctx.params.peek();
   let pageSlug = readSlug(p0), viewId = readId(p0), activeTab: ViewsHostTab = readSec(p0);
   let configSig = '', inspectSig = '', detailCache: ViewClassGetResp | null = null, detailKey = '', detailAc: AbortController | null = null;
@@ -916,15 +919,24 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
           pinBtn.dataset['pinned'] = navPinned ? 'true' : 'false';
           headPromo.push(pinBtn);
         }
-      } else if (cls && !inst && isClassInstantiable(cls.class)) {
-        headLead.push(mkButton(doc, '', {
-          variant: 'primary', icon: 'plus', ariaLabel: 'Add to dashboard', action: 'host-add-instance', disabled: snap.offline,
-          onAction: () => { void runner.run(`add:${cls.class.id}`, `Adding ${cls.class.title}\u2026`, async () => {
-            const r = await hub.api.createInstance({ class_id: cls.class.id, workspace_id: DEFAULT_WORKSPACE_ID, surface: 'grid', order: snap.instances.length }, ctx.signal);
-            hub.upsertInstance(r); navigate({ view: 'views', tab: 'dashboard', view_id: r.instance.id });
-            return { value: r, toast: { tone: 'ok', message: `Added ${cls.class.title}` } };
-          }); },
-        }));
+      } else if (cls && !inst && !isPageBackedClass(cls.class)) {
+        if (isClassInstantiable(cls.class)) {
+          headLead.push(mkButton(doc, 'Add to dashboard', {
+            variant: 'primary', action: 'host-add-instance', disabled: snap.offline,
+            ...(snap.offline && { title: 'Unavailable offline' }),
+            onAction: () => {
+              void addDashboardInstance({
+                doc, hub, cls, workspaceId: readWs(ctx.params.peek()), signal: ctx.signal,
+                onCreated: (r) => navigate({ view: 'views', tab: 'dashboard', view_id: r.instance.id }),
+                onUndone: (closed) => {
+                  if (viewId === closed.instance.id) navigate({ view: 'views', tab: 'dashboard', view_id: null, section: null }, true);
+                },
+                onViewDashboard: () => navigate({ view: 'views', tab: 'dashboard', view_id: null, section: null }),
+                onManifestDirty: refreshPages,
+              });
+            },
+          }));
+        }
         if (!isClassEditable(cls.class, cls.owner) && isClassForkable(cls.class)) {
           headLead.push(mkButton(doc, '', {
             icon: 'copy', ariaLabel: `Fork ${cls.class.title}`, action: 'host-fork-class', disabled: snap.offline,
@@ -935,7 +947,7 @@ export function mountViewsHost(root: HTMLElement, ctx: WidgetContext, host?: Vie
           }));
         }
       }
-      if (inst && isLiveInstance(inst) && !isProjectedPageInstance(inst, cls)) {
+      if (inst && isLiveInstance(inst) && !isPendingInstance(inst) && !isProjectedPageInstance(inst, cls)) {
         headPromo = buildPagePromotionButtons({ doc, hub, signal: ctx.signal, instance: inst, cls, offline: snap.offline, onPromotedPage: Boolean(pageSlug), navigate, refreshPages, ...(navHost && { nav: navHost }) });
         headTail.push(mkButton(doc, '', { variant: 'ghost', icon: 'trash', ariaLabel: `Remove ${label}`, action: 'host-remove-instance', disabled: snap.offline, onAction: async () => { if (await softCloseInstance(doc, hub, inst, label, ctx.signal, undefined, refreshPages)) closeDetail(); } }));
       }

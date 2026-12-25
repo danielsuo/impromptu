@@ -1,11 +1,9 @@
 // swarm.agent_detail — Collapsible Agent Detail side-pane host, single-controller dock & scoped L1 detail cache (specs/workbench.md).
 
-import type { JsonSchema } from '@imp/core/dispatch.js';
-import type { Capability } from '@imp/core/doors.js';
 import { movePaneElement } from '@imp/core/layout.js';
 import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { EdgeRecord, JsonValue, NodeRecord } from '@imp/core/state.js';
-import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
+import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import type { AvatarStatus } from '@imp/components/avatar.js';
 import type { BadgeTone } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
@@ -44,10 +42,18 @@ import {
   type AgentState,
   type ClassifiedAgent,
   type GraphMessage,
-  ROLE_POOL_KEY_PREFIX,
   type RolePoolsSnapshot,
   normalizeUserHandle,
 } from './graph.js';
+import {
+  SWARM_AGENTS_KIND,
+  SWARM_AGENTS_MANIFEST,
+  SWARM_AGENTS_PARAMS_SCHEMA,
+  SWARM_AGENT_DETAIL_KIND,
+  SWARM_AGENT_DETAIL_MANIFEST,
+  SWARM_AGENT_DETAIL_PARAMS_SCHEMA,
+} from './mention_mask.js';
+import { ROLE_POOL_KEY_PREFIX } from './mood.js';
 import {
   type SwarmNetworkConnectionLike,
   type SwarmPrefetchTask,
@@ -67,39 +73,17 @@ import {
 } from './message_body.js';
 import { findRosterFocusTarget, parsePoolDetailKey, resolveRosterRow } from './role_pool.js';
 
-export const SWARM_AGENT_DETAIL_KIND = 'swarm.agent_detail' as const;
+export {
+  SWARM_AGENTS_KIND,
+  SWARM_AGENTS_MANIFEST,
+  SWARM_AGENTS_PARAMS_SCHEMA,
+  SWARM_AGENT_DETAIL_KIND,
+  SWARM_AGENT_DETAIL_MANIFEST,
+  SWARM_AGENT_DETAIL_PARAMS_SCHEMA,
+};
 
 export type AgentDetailLayoutMode = 'split' | 'drawer' | 'stack';
 export type AgentsSurfaceMode = 'roster' | 'split' | 'detail';
-
-export const SWARM_AGENT_DETAIL_PARAMS_SCHEMA: JsonSchema = Object.freeze({
-  type: 'object',
-  additionalProperties: true,
-  properties: Object.freeze({
-    agent: Object.freeze({ type: 'string', maxLength: 128 }),
-    focus: Object.freeze({ type: 'string', maxLength: 128 }),
-    human: Object.freeze({ type: 'string', maxLength: 128 }),
-  }),
-});
-
-export const SWARM_AGENT_DETAIL_MANIFEST: WidgetManifest = Object.freeze({
-  schemaVersion: 1,
-  kind: SWARM_AGENT_DETAIL_KIND,
-  title: 'Agent',
-  description: 'Collapsible agent detail side pane docked beside the live Agents roster across desktop split, compact drawer, and mobile stack.',
-  icon: 'bot',
-  mode: 'module',
-  entry: 'ui/dist/agent_pane.js',
-  slot: 'main',
-  order: 21,
-  paramsSchema: SWARM_AGENT_DETAIL_PARAMS_SCHEMA,
-  capabilities: Object.freeze({
-    capabilities: Object.freeze<readonly Capability[]>([
-      'ui.read', 'ui.navigate', 'ui.select', 'state.read',
-    ]),
-    reads: Object.freeze(['*']),
-  }),
-});
 
 /** Resolves the Agent Detail responsive band matching Workbench's 768/1120 px split breakpoints. */
 export function resolveAgentDetailLayout(viewportWidth: number): AgentDetailLayoutMode {

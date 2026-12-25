@@ -1556,10 +1556,12 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
         head_links.push_str(&format!(
             "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">\n"
         ));
-        let needs_extra_css = modulepreloads
-            .iter()
-            .any(|u| u.contains("/ui/components/chunk-components-extra-"))
-            || active_plugin_bundle.is_some_and(plugin_uses_extra_ui);
+        let asset_prefix = format!("/assets/{hash}/");
+        let needs_extra_css = modulepreloads.iter().any(|u| {
+            u.contains("/ui/components/chunk-components-extra-")
+                || u.strip_prefix(&asset_prefix)
+                    .is_some_and(|lp| EXTRA_UI_JS.contains(&lp))
+        }) || active_plugin_bundle.is_some_and(plugin_uses_extra_ui);
         if needs_extra_css && !ordered_ui_css_keys(manifest, UiCssBundleKind::Extra).is_empty() {
             head_links.push_str(&format!(
                 "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{UI_CSS_EXTRA_LOGICAL}\" data-imp-ui-extra-bundle=\"1\">\n"
@@ -4849,16 +4851,56 @@ fn is_synthetic_plugin_sourcemap(rel: &str) -> bool {
         || (base.starts_with("ui/dist/") && (base.ends_with(".js") || base.ends_with(".mjs")))
 }
 
+/// Returns `true` when the active plugin's eager `ui/dist/index.js` static-import
+/// closure reaches `@imp/components-extra` (mirroring `collect_mvp_modulepreloads_for_route`
+/// and `verifiers/perf_ratchet.sh` `closure_nodes`). Dynamically imported lazy chunks are
+/// excluded so they do not force eager SSR `ui/components-extra.css` on cold routes; their
+/// companion stylesheet is attached by `chunk-components-extra-*.js` on first import.
 fn plugin_uses_extra_ui(bundle: &MvpPluginBundle) -> bool {
+    if bundle.entry_url.is_none() {
+        return false;
+    }
     let Some(tree) = bundle.tree.as_deref() else {
         return false;
     };
-    tree.module_imports.values().any(|specs| {
-        specs.iter().any(|spec| {
-            crate::esm_bundle::resolve_ui_specifier("", spec)
-                .is_some_and(|lp| EXTRA_UI_JS.contains(&lp.as_str()))
-        })
-    })
+    let pack = bundle.esm_pack.as_deref();
+    let exists = |rel: &str| {
+        tree.files.contains_key(rel) || pack.is_some_and(|p| p.chunks.contains_key(rel))
+    };
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let entry = "ui/dist/index.js".to_string();
+    if exists(&entry) {
+        seen.insert(entry.clone());
+        queue.push_back(entry);
+    }
+    while let Some(rel) = queue.pop_front() {
+        let Some(specs) = pack
+            .and_then(|p| p.chunk_imports.get(&rel))
+            .or_else(|| tree.module_imports.get(&rel))
+        else {
+            continue;
+        };
+        for spec in specs {
+            if spec.starts_with("./") || spec.starts_with("../") {
+                if let Some(mut resolved) = resolve_relative_posix(&rel, spec) {
+                    if !resolved.ends_with(".js") && !resolved.ends_with(".mjs") {
+                        resolved.push_str(".js");
+                    }
+                    if exists(&resolved) && seen.insert(resolved.clone()) {
+                        queue.push_back(resolved);
+                    }
+                }
+            } else if spec == "@imp/components-extra"
+                || crate::esm_bundle::resolve_ui_specifier("", spec).is_some_and(|lp| {
+                    !LAZY_UI_JS.contains(&lp.as_str()) && EXTRA_UI_JS.contains(&lp.as_str())
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_css_ident_like(b: u8) -> bool {
@@ -9858,5 +9900,104 @@ door = "two_way"
         let mut segs2 = Vec::new();
         append_minified_css_chunk(&mut out2, b":root { --on: ; }", 0, &mut gl2, &mut segs2);
         assert_eq!(std::str::from_utf8(&out2).unwrap().trim_end_matches('\n'), ":root{--on: }");
+    }
+
+    #[test]
+    fn plugin_uses_extra_ui_walks_only_eager_entry_closure() {
+        let sha = "abcdef0123456789";
+        let r1a = mvp_blocks::PluginProvenance::from_ring(
+            impromptu_services::blocks::TrustRing::Ring1a,
+            false,
+        );
+        let mk = |mods: &[(&str, &str)], has_entry: bool, packed: bool| -> MvpPluginBundle {
+            let mut files = HashMap::new();
+            let mut module_imports = HashMap::new();
+            for &(rel, src) in mods {
+                files.insert(
+                    rel.to_string(),
+                    CachedAsset::from_vec(
+                        sha.into(),
+                        "text/javascript; charset=utf-8",
+                        src.as_bytes().to_vec(),
+                    ),
+                );
+                module_imports.insert(rel.to_string(), extract_static_esm_specifiers(src));
+            }
+            let tree = Arc::new(CachedPluginTree {
+                tree_sha16: sha.to_string(),
+                keys: files.keys().cloned().collect(),
+                files,
+                style_bundle: None,
+                style_bundle_map: None,
+                module_imports,
+                esm_pack: OnceLock::new(),
+            });
+            let esm_pack = if packed {
+                tree.first_party_esm_pack()
+            } else {
+                None
+            };
+            MvpPluginBundle {
+                name: "sample".to_string(),
+                tree_sha16: sha.to_string(),
+                provenance: r1a,
+                boot_url: None,
+                entry_url: has_entry
+                    .then(|| format!("/plugin-assets/sample/{sha}/ui/dist/index.js")),
+                layout_url: None,
+                style_urls: Vec::new(),
+                style_bundle_url: None,
+                omnibox: MvpPluginOmniboxManifest::default(),
+                layouts: Vec::new(),
+                pages: Vec::new(),
+                blocks: Vec::new(),
+                tree: Some(tree),
+                esm_pack,
+            }
+        };
+
+        // Lazy-only extra import (plus cycle and plugin-local lookalike path) stays false.
+        let lazy_mods = [
+            (
+                "ui/dist/index.js",
+                "import { a } from './a.js';\nimport './ui/components/switch.js';\nexport const load = () => import('./lazy.js');\nexport const v = a;\n",
+            ),
+            (
+                "ui/dist/a.js",
+                "import './index.js';\nimport '@imp/components/button.js';\nexport const a = 1;\n",
+            ),
+            ("ui/dist/ui/components/switch.js", "export const local = 1;\n"),
+            (
+                "ui/dist/lazy.js",
+                "import '@imp/components/switch.js';\nimport { a } from './a.js';\nexport const b = a + 1;\n",
+            ),
+        ];
+        assert!(!plugin_uses_extra_ui(&mk(&lazy_mods, true, false)));
+        let packed_lazy = mk(&lazy_mods, true, true);
+        assert!(packed_lazy.esm_pack.is_some(), "expected packed plugin plan");
+        assert!(!plugin_uses_extra_ui(&packed_lazy));
+
+        // Direct, transitive (extensionless), and bare `@imp/components-extra` eager imports match.
+        let eager_direct = [("ui/dist/index.js", "import '@imp/components/tabs.js';\n")];
+        assert!(plugin_uses_extra_ui(&mk(&eager_direct, true, false)));
+        assert!(!plugin_uses_extra_ui(&mk(&eager_direct, false, false)));
+
+        let eager_trans = [
+            ("ui/dist/index.js", "import { x } from './a.js';\nexport { x };\n"),
+            ("ui/dist/a.js", "import { y } from './b';\nexport const x = y;\n"),
+            ("ui/dist/b.js", "import '@imp/components/plot.js';\nexport const y = 2;\n"),
+        ];
+        assert!(plugin_uses_extra_ui(&mk(&eager_trans, true, false)));
+
+        let eager_packed = [
+            ("ui/dist/index.js", "import { x } from './a.js';\nexport { x };\n"),
+            ("ui/dist/a.js", "import '@imp/components/sheet.js';\nexport const x = 3;\n"),
+        ];
+        let packed_eager = mk(&eager_packed, true, true);
+        assert!(packed_eager.esm_pack.is_some(), "expected packed plugin plan");
+        assert!(plugin_uses_extra_ui(&packed_eager));
+
+        let eager_alias = [("ui/dist/index.js", "import '@imp/components-extra';\n")];
+        assert!(plugin_uses_extra_ui(&mk(&eager_alias, true, false)));
     }
 }

@@ -37,18 +37,15 @@ import {
   peekSwarmPage,
   recordSwarmEtag,
   resolveSwarmPartition,
+  type SwarmProvenanceParsers,
+  attachNodeWaiting,
+  getProvenanceParsers,
   singleFlightGet,
   watchSwarmCacheScope,
 } from './channel_mute.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import type { GraphMessage, ReplySummary, ReplySummaryEntry } from './graph.js';
-import {
-  type DerivedWorkRef,
-  type OriginMessageRef,
-  parseDerivedGoalsMap,
-  parseOriginMessages,
-} from './provenance.js';
-import { attachNodeWaiting } from './waiting.js';
+import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
 
 export interface FeedCursor {
   readonly beforeTs: number;
@@ -83,6 +80,9 @@ export interface HistoryPageResult {
   readonly derivedGoals?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
   readonly threadOrigins?: readonly OriginMessageRef[];
   readonly reactions?: Readonly<Record<string, unknown>>;
+  readonly readMarkers?: Readonly<Record<string, number>>;
+  readonly storeUid?: string;
+  readonly fromCache?: boolean;
   readonly headTs?: number;
 }
 
@@ -517,7 +517,18 @@ function feedCacheKeys(
   return { key: `${scopeKey}:l${lim}:c${cur}`, scopeKey, kind: 'thread' };
 }
 
-function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>): HistoryPageResult {
+function parseFeedReadMarkers(raw: unknown): Record<string, number> | undefined {
+  if (!isRec(raw)) return undefined;
+  let out: Record<string, number> | undefined;
+  for (const k of Object.keys(raw)) {
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const v = raw[k];
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) (out ??= {})[k] = v;
+  }
+  return out;
+}
+
+function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>, fromCache = false): HistoryPageResult {
   const rawList = scope.kind === 'channel' ? data['posts'] : data['replies'];
   const items: NodeRecord[] = [];
   if (Array.isArray(rawList)) {
@@ -540,13 +551,17 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
   const replySummaries = parseReplySummaries(data['reply_summaries']);
   const nextCursor = parseFeedCursor(data['next_cursor']);
   const hasMore = data['has_more'] === true && nextCursor !== null;
-  const derivedGoals = parseDerivedGoalsMap(data['derived_goals']);
+  const prov = getProvenanceParsers();
+  const hasRawProv = hasRawProvenance(scope, data);
+  const derivedGoals = prov ? prov.parseDerivedGoalsMap(data['derived_goals']) : undefined;
   const threadOrigins = scope.kind === 'thread' && Array.isArray(data['thread_origins'])
-    ? parseOriginMessages(data['thread_origins'])
+    ? (prov ? prov.parseOriginMessages(data['thread_origins']) : (data['thread_origins'].length === 0 ? EMPTY_ORIGINS : undefined))
     : undefined;
   const rawHead = data['head_ts'];
   const headTs = isFin(rawHead) && rawHead >= 0 ? rawHead : undefined;
-  return {
+  const readMarkers = parseFeedReadMarkers(data['read_markers']);
+  const storeUid = typeof data['store_uid'] === 'string' ? data['store_uid'].trim() : '';
+  const page: HistoryPageResult = {
     root,
     items,
     edges,
@@ -555,11 +570,50 @@ function parseFeedPagePayload(scope: HistoryScope, data: Record<string, unknown>
     nextCursor: hasMore ? nextCursor : null,
     ...(rootId ? { rootId } : {}),
     ...(rawChannel ? { channel: rawChannel } : {}),
-    ...(derivedGoals.size > 0 ? { derivedGoals } : {}),
+    ...(derivedGoals && derivedGoals.size > 0 ? { derivedGoals } : {}),
     ...(threadOrigins !== undefined ? { threadOrigins } : {}),
     ...(isRec(data['reactions']) ? { reactions: data['reactions'] } : {}),
+    ...(readMarkers ? { readMarkers } : {}),
+    ...(storeUid ? { storeUid } : {}),
+    ...(fromCache ? { fromCache: true } : {}),
     ...(headTs !== undefined ? { headTs } : {}),
   };
+  if (hasRawProv && !prov) pendingProvPages.add(page);
+  return page;
+}
+
+const EMPTY_ORIGINS: readonly OriginMessageRef[] = Object.freeze([]);
+const pendingProvPages = new WeakSet<object>();
+let provLoadP: Promise<SwarmProvenanceParsers> | null = null;
+
+function hasRawProvenance(scope: HistoryScope, data: Record<string, unknown>): boolean {
+  const dg = data['derived_goals'];
+  if (isRec(dg) && Object.keys(dg).length > 0) return true;
+  return scope.kind === 'thread' && Array.isArray(data['thread_origins']) && data['thread_origins'].length > 0;
+}
+
+export const hasPendingProvenance = (page: HistoryPageResult): boolean => pendingProvPages.has(page);
+
+export function ensureProvenanceParsers(): Promise<SwarmProvenanceParsers> {
+  const cur = getProvenanceParsers();
+  if (cur) return Promise.resolve(cur);
+  return provLoadP ?? (provLoadP = import('./provenance.js').then(
+    (m) => getProvenanceParsers() ?? {
+      parseDerivedGoalsMap: m.parseDerivedGoalsMap,
+      parseOriginMessages: m.parseOriginMessages,
+      bindFeedProvenance: m.bindFeedProvenance,
+    },
+    (err) => { provLoadP = null; throw err; },
+  ));
+}
+
+async function parseFeedPageAsync(scope: HistoryScope, data: Record<string, unknown>, fromCache = false): Promise<HistoryPageResult> {
+  if (!getProvenanceParsers()) {
+    const list = scope.kind === 'channel' ? data['posts'] : data['replies'];
+    const hasWait = Array.isArray(list) && list.some((r) => isRec(r) && Array.isArray(r['waiting_on']) && r['waiting_on'].length > 0);
+    if (hasWait || hasRawProvenance(scope, data)) await ensureProvenanceParsers().catch(() => undefined);
+  }
+  return parseFeedPagePayload(scope, data, fromCache);
 }
 
 export function createHttpHistoryApi(opts: {
@@ -614,7 +668,7 @@ export function createHttpHistoryApi(opts: {
       const sc = scopedCache(req.scope);
       const raw = peekRaw(sc.cache, req.scope, req.cursor, req.limit, sc.part.storeId);
       if (!raw) return null;
-      const page = parseFeedPagePayload(req.scope, raw.payload);
+      const page = parseFeedPagePayload(req.scope, raw.payload, true);
       if (isMismatchedChannelPage(req.scope, page)) return null;
       return {
         page, stale: raw.stale, cacheKey: raw.cacheKey, payloadRef: raw.payload,
@@ -683,10 +737,10 @@ export function createHttpHistoryApi(opts: {
         }
         if (!res.ok) throw new Error(`GET /api/feed failed (${res.status})`);
         if (res.notModified && isRec(res.json)) {
-          return { page: parseFeedPagePayload(req.scope, res.json), notModified: true };
+          return { page: await parseFeedPageAsync(req.scope, res.json), notModified: true };
         }
         if (!isRec(res.json)) throw new Error('Invalid /api/feed payload');
-        const parsed = parseFeedPagePayload(req.scope, res.json);
+        const parsed = await parseFeedPageAsync(req.scope, res.json);
         if (!signal?.aborted && getSwarmWipeEpoch() === myEpoch) {
           const storedKey = await storePayload(res.json, parsed);
           if (!signal?.aborted && getSwarmWipeEpoch() === myEpoch) {
@@ -717,7 +771,7 @@ export function createHttpHistoryApi(opts: {
           if (hit && isRec(hit.payload)) { payload = hit.payload; stale = hit.stale === true; }
         }
         if (payload) {
-          const parsed = parseFeedPagePayload(req.scope, payload);
+          const parsed = await parseFeedPageAsync(req.scope, payload, true);
           if (!req.cacheOnly && isOnline() && (req.cursor === null || stale)) {
             const reval = fetchNetwork(req.signal, payload, hitKey).then((fresh) => {
               if (!fresh.notModified) req.onRevalidated?.(fresh.page);

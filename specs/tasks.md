@@ -103,8 +103,10 @@ TOML vs. bounded `AGENT.md`/`SKILL.md` prompts).
     (`Breaker`, `Workers`, `Submit` with folded batch history and `lane:train`
     compatibility, `Promote` with reason-confirmed culprit override, and `Cycle`
     under `Landed`), `Pipeline Items` (opening `tasks.detail` via `?task=<id>`
-    while preserving `tab=pipeline`, `window`, and `stage`), and `6h|24h|4d|7d`
-    `Trends & Dwell`. When `plugins/flywheel` is disabled, `Pipeline` stays
+    while preserving `tab=pipeline`, `window`, and `stage`), and a
+    collapsed-by-default `6h|24h|4d|7d` `Trends & Dwell` `<imp-section>`
+    (auto-expanded on `section=trends`). When `plugins/flywheel` is disabled,
+    `Pipeline` stays
     error-free with live task stages/items/dwell, swarm `Breaker`/`Workers`
     lanes, and calm unconfigured `Submit`/`Promote` states (never fake `0`s).
     Clicking any task opens the list-detail right drawer without losing scroll
@@ -1285,6 +1287,19 @@ autofixing:
 
 <!-- enableFinding(LINE_OVER_80) -->
 
+-   **Compact responsive layout:** `Global`, `Explore`, and `Pipeline` share
+    one horizontal gutter (`--imp-space-2` below `768px`). `Pipeline` keeps the
+    window switcher, source `<imp-select>`, and `Clear` action on one flush row
+    (`32px` painted / `44px` coarse hit boxes), centers mobile stage chevrons
+    with mark-only non-color health dots (full labels above `400px`, short at
+    `<= 400px`, full reason in `aria-label`/`title` and paired lane sheet),
+    aligns all 5 lanes 1:1 with proportional `Submit`/`Promote` tracks at
+    `340..444px` so paired icon buttons sit side by side in one row (wrapping
+    below `340px` or on 3-action incidents), renders a flush hairline item
+    tablist with inline-markdown titles and trailing-aligned status badges, and
+    collapses `Trends & Dwell` by default in `<imp-section>` (auto-expanded on
+    `section=trends`, hosting borderless `imp-plot[data-embedded]` charts and
+    subgrid-aligned dwell bars).
 -   **Strict coupling boundary:** `plugins/tasks` carries zero crate dependency
     on `plugins/flywheel`, zero `plugins/tasks/ui -> plugins/flywheel/ui`
     import, and zero `flywheel_*` tag/state read. When both plugins are loaded,

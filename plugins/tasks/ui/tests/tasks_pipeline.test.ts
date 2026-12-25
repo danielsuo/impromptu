@@ -544,4 +544,95 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.deepEqual(navs[0], { view: 'tasks', tab: 'pipeline', window: '4d', stage: 'approved' });
     ac.abort();
   });
+
+  it('projects compact mobile lane shortVals, concise stage sub, and clean bottleneck plurals', () => {
+    const dense = parseTasksPipelineResponse(
+      samplePayload({
+        summary: {
+          ...(samplePayload()['summary'] as Record<string, unknown>),
+          working: 7,
+          in_review: 2,
+          in_flight: 9,
+          workers_active: 7,
+          workers_max: 20,
+          reviewers_active: 2,
+          approved: 0,
+          submitted: 0,
+          live_promoted_rev: 1_234_567_890,
+          bottleneck_reason: '7 item(s) in Working (oldest 56m)',
+        },
+        lane_health: {
+          ...(samplePayload()['lane_health'] as Record<string, unknown>),
+          submit_lane: { configured: true, controls_enabled: true, state: 'idle', paused: false, queued: 0, active_prep: null, batches: [] },
+          promote_lane: { configured: true, controls_enabled: true, state: 'idle', paused: false, promoting: 0, live_promoted_rev: 1_234_567_890 },
+          merge_train: { window: '24h', batches_assembled: 15, batches_submitted: 7, batches_promoted: 7, pass_pct: 47, tasks_peeled: 2 },
+        },
+      }),
+    )!;
+    assert.equal(dense.summary.bottleneck_reason, '7 items in Working (oldest 56m)');
+    assert.equal(buildPipelineStages(dense)[1]?.sub, '7 work \u00b7 2 rev');
+    const wk = describePipelineLane(dense, 'workers');
+    assert.equal(wk.shortVal, '7/20\u00b72r');
+    assert.equal(wk.fullVal, '7/20 \u00b7 2 rev');
+    const sb = describePipelineLane(dense, 'submit');
+    assert.equal(sb.shortVal, 'Idle\u00b747%');
+    assert.equal(sb.fullVal, 'Idle \u00b7 47% clean');
+    const pr = describePipelineLane(dense, 'promote');
+    assert.equal(pr.shortVal, 'Live');
+    assert.equal(pr.fullVal, 'Live @1234567890');
+
+    const singular = parseTasksPipelineResponse(
+      samplePayload({
+        summary: {
+          ...(samplePayload()['summary'] as Record<string, unknown>),
+          workers_active: 1,
+          workers_max: null,
+          reviewers_active: 0,
+          bottleneck_reason: '1 ready item(s) in Queued (oldest 5m)',
+        },
+        lane_health: {
+          ...(samplePayload()['lane_health'] as Record<string, unknown>),
+          promote_lane: { configured: true, controls_enabled: true, state: 'promoting', paused: false, promoting: 2, target_tip: 1_234_567_891 },
+        },
+      }),
+    )!;
+    assert.equal(singular.summary.bottleneck_reason, '1 ready item in Queued (oldest 5m)');
+    assert.equal(describePipelineLane(singular, 'workers').shortVal, '1/\u2014\u00b70r');
+    assert.equal(describePipelineLane(singular, 'submit').shortVal, '#42\u00b790%');
+    assert.equal(describePipelineLane(singular, 'promote').shortVal, '2 active');
+    assert.equal(describePipelineLane(singular, 'promote').fullVal, 'Promoting 2 active');
+    assert.match(describePipelineLane(singular, 'promote').detail, /toward @1234567891/);
+
+    const shortRev = parseTasksPipelineResponse(samplePayload())!;
+    assert.equal(shortRev.summary.bottleneck_reason, 'In Review median 12m');
+    assert.equal(describePipelineLane(shortRev, 'promote').shortVal, '@512');
+    assert.equal(describePipelineLane(shortRev, 'promote').fullVal, 'Live @512');
+    const shortProm = parseTasksPipelineResponse(
+      samplePayload({
+        lane_health: {
+          ...(samplePayload()['lane_health'] as Record<string, unknown>),
+          promote_lane: { configured: true, controls_enabled: true, state: 'promoting', paused: false, promoting: 1, target_tip: 513 },
+        },
+      }),
+    )!;
+    assert.equal(describePipelineLane(shortProm, 'promote').shortVal, '@513');
+    assert.equal(describePipelineLane(shortProm, 'promote').fullVal, 'Promoting @513');
+
+    const blocked = parseTasksPipelineResponse(
+      samplePayload({
+        lane_health: {
+          ...(samplePayload()['lane_health'] as Record<string, unknown>),
+          promote_lane: { configured: true, controls_enabled: true, state: 'blocked', paused: false, promoting: 1, blocked_culprit_rev: 777 },
+        },
+      }),
+    )!;
+    assert.equal(describePipelineLane(blocked, 'promote').shortVal, 'Blocked');
+    assert.equal(describePipelineLane(blocked, 'promote').fullVal, 'Blocked @777');
+
+    const src = readFileSync(resolve(TASKS_UI, 'tasks_pipeline.ts'), 'utf8');
+    assert.match(src, /setTaskInlineMarkdown/);
+    assert.match(src, /@imp\/components\/section/);
+    const plotCss = readFileSync(resolve(REPO_ROOT, 'ui/components/plot.css'), 'utf8');
+    assert.match(plotCss, /:scope\[data-embedded\]/);
+  });
 });

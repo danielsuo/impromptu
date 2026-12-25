@@ -4,7 +4,7 @@ import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
 import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
 import type { ImpClient } from '@imp/core/host/client.js';
 import type { JsonObject, QueryResult, TableQuerySpec, UiState as MountUiState } from '@imp/core/mount.js';
-import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type {
   EdgeRecord,
   InboundSyncEvent,
@@ -120,6 +120,9 @@ export interface SwarmSharedBus {
   readonly liveGoals: Signal<QueryResult<NodeRecord>>;
   readonly liveEdges: Signal<readonly EdgeRecord[]>;
   readonly liveResyncGen: Signal<number>;
+  readonly liveStoreUid: Signal<string>;
+  readonly liveStoreResetGen: Signal<number>;
+  readonly localReady: Signal<boolean>;
   readonly sendCache: Map<string, SendMessageInput>;
   readonly dismissedOpIds: Set<string>;
   syncFromLocation(win: Window): void;
@@ -134,6 +137,7 @@ const EMPTY_NODES: QueryResult<NodeRecord> = Object.freeze({
   hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
 });
 
+// Live-delta placeholder: `complete` + `hasMore: true` triggers `/api/feed` backfill; never an authoritative read-seed snapshot.
 const EMPTY_PAGED_NODES: QueryResult<NodeRecord> = Object.freeze({
   items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: null,
   hasMore: true, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
@@ -189,6 +193,9 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
       liveGoals: signal<QueryResult<NodeRecord>>(EMPTY_NODES),
       liveEdges: signal<readonly EdgeRecord[]>(EMPTY_EDGE_LIST),
       liveResyncGen: signal<number>(0),
+      liveStoreUid: signal<string>(''),
+      liveStoreResetGen: signal<number>(0),
+      localReady: signal<boolean>(true),
       sendCache: new Map<string, SendMessageInput>(),
       dismissedOpIds: new Set<string>(),
       syncFromLocation(w) {
@@ -1428,7 +1435,18 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
   bus.liveStreamActive.value = true;
   const unsub = subscribe((ev) => {
     if (sig.aborted) return;
-    if (ev.kind === 'resync') { clearAll(ev.headSeq ?? 0); bus.liveResyncGen.value = bus.liveResyncGen.peek() + 1; return; }
+    if (ev.kind === 'resync') {
+      const nextUid = typeof ev.storeUid === 'string' ? ev.storeUid.trim() : '';
+      const prevUid = bus.liveStoreUid.peek();
+      const rotated = ev.reason === 'store_changed' || Boolean(nextUid && prevUid && nextUid !== prevUid);
+      batch(() => {
+        clearAll(ev.headSeq ?? 0);
+        if (nextUid && nextUid !== prevUid) bus.liveStoreUid.value = nextUid;
+        if (rotated) bus.liveStoreResetGen.value = bus.liveStoreResetGen.peek() + 1;
+        bus.liveResyncGen.value = bus.liveResyncGen.peek() + 1;
+      });
+      return;
+    }
     if (ev.lastSeq > seq) seq = ev.lastSeq;
     const dirty = [false, false, false, false];
     let dE = false;
@@ -1469,9 +1487,27 @@ export function attachSwarmLiveStream(bus: SwarmSharedBus, subscribe: SwarmSubsc
     buckets.forEach(([m, , , more, s], i) => { if (dirty[i]) s.value = buildLiveNodeQr(m, seq, more); });
     if (dE) bus.liveEdges.value = edges.size ? Object.freeze([...edges.values()]) : NO_EDGES;
   }, sig);
-  const stop = (): void => { unsub(); bus.liveStreamActive.value = false; clearAll(0); };
+  const stop = (): void => { unsub(); bus.liveStreamActive.value = false; bus.liveStoreUid.value = ''; clearAll(0); };
   sig.addEventListener('abort', stop, { once: true });
   return stop;
+}
+
+const boundLocalReady = new WeakMap<SwarmSharedBus, WeakSet<object>>();
+
+/** Holds `bus.localReady` false until `state.ready` settles so seeding cannot clobber IDB `localPersisted`. */
+export function bindBusLocalReady(bus: SwarmSharedBus, state: unknown, sig: AbortSignal): void {
+  if (sig.aborted || !state || typeof state !== 'object') return;
+  const ready = (state as { readonly ready?: PromiseLike<unknown> }).ready;
+  if (!ready || typeof ready !== 'object' || typeof ready.then !== 'function') return;
+  let seen = boundLocalReady.get(bus);
+  if (!seen) { seen = new WeakSet(); boundLocalReady.set(bus, seen); }
+  if (seen.has(ready)) return;
+  seen.add(ready);
+  const phase = (state as { readonly sync?: { peek?: () => { readonly phase?: string } } }).sync?.peek?.()?.phase;
+  if (phase === 'live') return;
+  bus.localReady.value = false;
+  const done = (): void => { bus.localReady.value = true; };
+  Promise.resolve(ready).then(done, done);
 }
 
 export function resolveVisibleKnowledgeNodes(state: AnyUiState, msgNodes: readonly NodeRecord[], knLazy: LazyNodeQuery): readonly NodeRecord[] {

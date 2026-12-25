@@ -26,12 +26,13 @@ plugin_lazy_chunk_gz_bytes = 81920  # 80 KiB gz
 
 [metrics]
 # Current deterministic ceilings (gzip -9, mtime=0). Compatible with Flywheel RatchetFile.
-# M1.3 measured: workspace=1668641, cold_root_js=789784, cold_root_css=55891, preloads=6.
-# Strictly tightened below prior HEAD with bounded headroom (+24 KiB workspace, +16 KiB
-# cold_root_js, +2 KiB cold_root_css, +12 KiB workbench, +2 KiB capped per plugin) for
-# concurrent M1.4/M1.2 and queued MergeTrain CLs (0 waivers).
+# M1.3b measured: workspace=1680401, cold_root_js=645397, cold_root_css=56136, preloads=6,
+# swarm=157970 (17/36 eager, 19/36 lazy; down from 802504 cold_root_js / 304424 swarm at HEAD).
+# Strictly tightened below prior HEAD with bounded headroom (+16 KiB cold_root_js,
+# +2 KiB swarm; workspace +24 KiB = 1704977 capped at prior HEAD 1693217 so +12816 B
+# headroom remains for concurrent M1.2 without raising any ceiling; 0 waivers).
 workspace_js_gz_bytes = 1693217
-cold_root_js_gz_bytes = 806168
+cold_root_js_gz_bytes = 661781
 cold_root_css_gz_bytes = 57939
 cold_root_modulepreload_count = 6
 
@@ -43,7 +44,7 @@ diff = 680
 flywheel = 100988
 models = 114774
 speech2text = 10240
-swarm = 309125
+swarm = 160018
 tasks = 146625
 views = 960
 workbench = 238676

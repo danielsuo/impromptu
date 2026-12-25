@@ -7,7 +7,7 @@ import CoreFoundation
 /// iOS companion app (`specs/mobile-native.md` and `specs/offline.md`).
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.1621"
+    public static let defaultAppVersion = "0.0.1627"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"

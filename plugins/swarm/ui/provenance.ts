@@ -61,6 +61,7 @@ import {
   setHidden,
   setText,
 } from './provenance_detail.js';
+import { registerProvenanceParsers } from './channel_mute.js';
 
 export type DerivedWorkKind = 'task' | 'goal';
 
@@ -1388,6 +1389,8 @@ export function bindFeedProvenance(opts: PaneProvenanceOptions) {
     },
   };
 }
+
+registerProvenanceParsers({ parseDerivedGoalsMap, parseOriginMessages, bindFeedProvenance });
 
 export interface ThreadProvenanceView {
   readonly open: boolean;

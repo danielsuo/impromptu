@@ -2,11 +2,10 @@
 
 import type { ImpClient } from '@imp/core/host/client.js';
 import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
-import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
-import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
+import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import { type AvatarStatus, defineAvatar } from '@imp/components/avatar.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
@@ -23,18 +22,25 @@ import {
   type AgentStatusFilter,
   type ClassifiedAgent,
   type ClassifyAgentOptions,
+  isGenericHumanHandle,
+  normalizeUserHandle,
+  projectStoreGraph,
+  resolveViewerHandle,
+} from './graph.js';
+import {
+  SWARM_AGENTS_KIND,
+  SWARM_AGENTS_MANIFEST,
+  SWARM_AGENTS_PARAMS_SCHEMA,
+} from './mention_mask.js';
+import {
   ROLE_POOL_KEY_PREFIX,
   classifyAgentsMood,
   compareRosterRows,
-  isGenericHumanHandle,
-  normalizeUserHandle,
   projectAgents,
   projectRolePoolRows,
-  projectStoreGraph,
   resolveAgentActiveThread,
   resolveAgentFilterQuery,
-  resolveViewerHandle,
-} from './graph.js';
+} from './mood.js';
 import {
   type AgentDeletePayload,
   type AgentMutationPayload,
@@ -102,7 +108,7 @@ import {
   readRouteParam,
 } from './message_body.js';
 
-export const SWARM_AGENTS_KIND = 'swarm.agents' as const;
+export { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, SWARM_AGENTS_PARAMS_SCHEMA };
 let agentsFilterSeq = 0;
 
 const VALID_STATUS = new Set<string>(['all', 'attention', 'working', 'idle', 'offline']);
@@ -110,42 +116,6 @@ function parseStatusFilter(raw: string): AgentStatusFilter {
   const clean = raw.trim().toLowerCase();
   return VALID_STATUS.has(clean) ? (clean as AgentStatusFilter) : 'all';
 }
-
-export const SWARM_AGENTS_PARAMS_SCHEMA: JsonSchema = Object.freeze({
-  type: 'object',
-  additionalProperties: true,
-  properties: Object.freeze({
-    status: Object.freeze({ type: 'string', enum: ['', 'all', 'attention', 'working', 'idle', 'offline'] }),
-    q: Object.freeze({ type: 'string', maxLength: 256 }),
-    focus: Object.freeze({ type: 'string', maxLength: 128 }),
-    agent: Object.freeze({ type: 'string', maxLength: 128 }),
-    human: Object.freeze({ type: 'string', maxLength: 128 }),
-    selfId: Object.freeze({ type: 'string', maxLength: 64 }),
-    models: Object.freeze({ type: 'array', maxItems: 64, items: Object.freeze({ type: 'string', maxLength: 128 }) }),
-    staleAfterMs: Object.freeze({ type: 'number', minimum: 1_000 }),
-    offlineTtlMs: Object.freeze({ type: 'number', minimum: 1_000 }),
-    now: Object.freeze({ type: 'number', minimum: 0 }),
-  }),
-});
-
-export const SWARM_AGENTS_MANIFEST: WidgetManifest = Object.freeze({
-  schemaVersion: 1,
-  kind: SWARM_AGENTS_KIND,
-  title: 'Agents',
-  description: 'Live agent projection roster with attention sorting, instant filters, deep-linkable detail page, and Omni-Chat links.',
-  icon: 'bot',
-  mode: 'module',
-  entry: 'ui/dist/agents.js',
-  slot: 'main',
-  order: 20,
-  paramsSchema: SWARM_AGENTS_PARAMS_SCHEMA,
-  capabilities: Object.freeze({
-    capabilities: Object.freeze<readonly Capability[]>([
-      'ui.read', 'ui.navigate', 'ui.select', 'state.read',
-    ]),
-    reads: Object.freeze(['*']),
-  }),
-});
 
 const AVATAR_STATUS: Readonly<Record<AgentState, AvatarStatus>> = {
   error: 'busy', throttled: 'busy', blocked: 'busy', stale: 'idle',

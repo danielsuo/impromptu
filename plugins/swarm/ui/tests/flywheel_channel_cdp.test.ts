@@ -186,7 +186,9 @@ ${swCss}
     import { createWidgetRegistry } from '@imp/core/widgets.js';
     import { getResolvedTheme } from '@imp/theme';
     import { mountWorkbench, createBrowserUrlDriver } from '@plugin/workbench/index.js';
-    import * as swarm from '@plugin/swarm/index.js';
+    import * as swarmIndex from '@plugin/swarm/index.js';
+    import * as swarmWaiting from '@plugin/swarm/waiting.js';
+    const swarm = { ...swarmWaiting, ...swarmIndex };
 
     const initSearch = new URLSearchParams(window.location.search);
     const fwState = {
@@ -4855,6 +4857,7 @@ describe(
             + 'import { getResolvedTheme } from "@imp/theme";'
             + 'import { acquireSwarmBus } from "@plugin/swarm/bus.js";'
             + 'import * as swarm from "@plugin/swarm/index.js";'
+            + 'import { acquireWaitingStore } from "@plugin/swarm/waiting.js";'
             + 'window.__soloDone = (async () => {'
             + '  const errs = [];'
             + '  const ac = new AbortController();'
@@ -4866,7 +4869,7 @@ describe(
             + '  ] }, ac.signal);'
             + '  if (!sRes.ok) throw new Error("solo commit failed: " + JSON.stringify(sRes));'
             + '  const bus = acquireSwarmBus(document, ac.signal);'
-            + '  swarm.acquireWaitingStore(bus).applySnapshot({ asOfSeq: 20, items: [{ nodeId: "msg-solo-1", version: 1, kind: "message", linkedMessageIds: [], waitingOn: [{ kind: "human", id: "alice", wait_target: "human:alice" }] }] });'
+            + '  acquireWaitingStore(bus).applySnapshot({ asOfSeq: 20, items: [{ nodeId: "msg-solo-1", version: 1, kind: "message", linkedMessageIds: [], waitingOn: [{ kind: "human", id: "alice", wait_target: "human:alice" }] }] });'
             + '  const host = document.getElementById("imp-root");'
             + '  const reg = createWidgetRegistry({ state: st, theme: signal(getResolvedTheme()), dispatcher: createDispatcher(), allowFirstParty: true, onError: (e) => errs.push(String(e?.stack || e)) });'
             + '  swarm.registerSwarmWidgets(reg, { getViewerUserName: () => "alice" });'

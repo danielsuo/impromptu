@@ -2,14 +2,13 @@
 
 import type { ImpClient } from '@imp/core/host/client.js';
 import { recoverFilterFocus, shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers.js';
-import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
-import type { Capability } from '@imp/core/doors.js';
+import type { CommandSpec } from '@imp/core/dispatch.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { hasOpenOverlay, isEditableElement } from '@imp/core/focus.js';
 import { movePaneElement } from '@imp/core/layout.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
-import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
+import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import type { ImpBadge } from '@imp/components/badge.js';
 import type { ImpButton } from '@imp/components/button.js';
 import { type ImpFeed, defineFeed } from '@imp/components/feed.js';
@@ -17,7 +16,7 @@ import type { FrameHostBridge } from '@imp/components/frame.js';
 import { filterLiveOptimisticWakes } from './outbox.js';
 import { BOTTOM_THRESHOLD_PX } from '@imp/components/scroll.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
-import { mergeChannelNodes } from './channel_crud.js';
+import { mergeChannelNodes } from './channels.js';
 import { createDelayedLoader, isSwarmAuthBlocked } from './channel_mute.js';
 import {
   DEFAULT_HISTORY_PAGE_SIZE,
@@ -67,7 +66,7 @@ import {
   type FrameChordDetail,
   type MessageRenderHooks,
   type RestoreDraftHandler,
-  SWARM_CHAT_WRITES,
+  SWARM_THREAD_MANIFEST,
   acquireSwarmBus,
   applyFeedItemsPreservingFocus,
   attachControlTooltip,
@@ -119,15 +118,13 @@ import { bindLiveHistory } from './history_cache.js';
 import { createSwarmReactionsController, seedEmbeddedReactions } from './reactions.js';
 import { createThreadSearch, resolveFeedMessageTarget } from './search_tags.js';
 
-export const SWARM_THREAD_KIND = 'swarm.thread' as const;
-
-export type ThreadLayoutMode = 'split' | 'drawer' | 'stack';
-
-export function resolveThreadLayout(viewportWidth: number): ThreadLayoutMode {
-  if (viewportWidth < 768) return 'stack';
-  if (viewportWidth < 1024) return 'drawer';
-  return 'split';
-}
+import {
+  SWARM_THREAD_KIND,
+  SWARM_THREAD_PARAMS_SCHEMA,
+  type ThreadLayoutMode,
+  resolveThreadLayout,
+} from './mention_mask.js';
+export { SWARM_THREAD_KIND, SWARM_THREAD_MANIFEST, SWARM_THREAD_PARAMS_SCHEMA, type ThreadLayoutMode, resolveThreadLayout };
 
 export interface ThreadProvenanceSlotOptions {
   readonly layout: ThreadLayoutMode;
@@ -191,35 +188,6 @@ export function buildThreadOmniboxContext(threadId: string): ThreadOmniboxContex
     clearCommand: 'swarm.thread.close',
   });
 }
-
-export const SWARM_THREAD_PARAMS_SCHEMA: JsonSchema = Object.freeze({
-  type: 'object',
-  additionalProperties: true,
-  properties: Object.freeze({
-    thread: Object.freeze({ type: 'string', maxLength: 128 }),
-    selfId: Object.freeze({ type: 'string', maxLength: 64 }),
-  }),
-});
-
-export const SWARM_THREAD_MANIFEST: WidgetManifest = Object.freeze({
-  schemaVersion: 1,
-  kind: SWARM_THREAD_KIND,
-  title: 'Thread',
-  description: 'Collapsible reply thread view over Store replies_to edges.',
-  icon: 'message-circle',
-  mode: 'module',
-  entry: 'ui/dist/thread.js',
-  slot: 'aside',
-  order: 20,
-  paramsSchema: SWARM_THREAD_PARAMS_SCHEMA,
-  capabilities: Object.freeze({
-    capabilities: Object.freeze<readonly Capability[]>([
-      'ui.read', 'ui.navigate', 'ui.clipboard', 'state.read', 'state.write',
-    ]),
-    reads: Object.freeze(['*']),
-    writes: SWARM_CHAT_WRITES,
-  }),
-});
 
 const KNOWLEDGE_ANY_TAGS = Object.freeze([
   'knowledge', 'artifact', 'aux', 'doc', 'report', 'plot', 'dataset', 'snapshot', 'decision', 'runbook', 'note',

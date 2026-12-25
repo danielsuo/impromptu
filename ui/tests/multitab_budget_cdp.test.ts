@@ -962,6 +962,10 @@ describe('N=6 multi-tab HTTP/1.1 connection & latency budget CDP gate', () => {
     const tabs: Array<{ targetId: string; sessionId: string }> = [];
     const lastSseQuery = (): URLSearchParams =>
       new URL(srv.sseUrls[srv.sseUrls.length - 1] ?? '/api/events', 'http://127.0.0.1').searchParams;
+    // `open()` closes the prior EventSource before opening its replacement, but the old socket's
+    // server-side `res.on('close')` can arrive after the new GET; wait until only the newest is open.
+    const onlyLatestSseActive = (): boolean =>
+      srv.activeSseCount() === 1 && srv.sseConns.at(-1)?.closed === false;
     const bootTab = async (label: string): Promise<{ targetId: string; sessionId: string }> => {
       const tab = await cdp!.openTab(`${srv.baseUrl}/app?trace_tab=${label}`);
       tabs.push(tab);
@@ -991,19 +995,23 @@ describe('N=6 multi-tab HTTP/1.1 connection & latency budget CDP gate', () => {
       const tabIdle = await bootTab('idle');
       const tabA = await bootTab('a');
       const tabB = await bootTab('b');
-      await srv.waitFor(() => srv.sseUrls.length > beforeCount && srv.activeSseCount() === 1, 'initial traces=0 SSE');
+      await srv.waitFor(() => srv.sseUrls.length > beforeCount && onlyLatestSseActive(), 'initial traces=0 SSE');
       assert.equal(lastSseQuery().get('traces'), null, `expected traces omitted by default: ${srv.sseUrls.at(-1)}`);
       assert.equal(lastSseQuery().get('trace_scopes'), null);
 
       // Tab A leases `agent:worker1`, Tab B leases `agent:worker2` -> shared upstream unions both scopes.
       await cdp!.eval(tabA.sessionId, `(() => { window.__tm.unsub = window.__tm.tr.subscribeTraces(['agent:worker1']); })()`);
       await srv.waitFor(
-        () => lastSseQuery().get('traces') === '1' && lastSseQuery().get('trace_scopes') === 'agent:worker1',
+        () => lastSseQuery().get('traces') === '1'
+          && lastSseQuery().get('trace_scopes') === 'agent:worker1'
+          && onlyLatestSseActive(),
         'upgrade SSE to agent:worker1',
       );
       await cdp!.eval(tabB.sessionId, `(() => { window.__tm.unsub = window.__tm.tr.subscribeTraces(['agent:worker2']); })()`);
       await srv.waitFor(
-        () => lastSseQuery().get('traces') === '1' && lastSseQuery().get('trace_scopes') === 'agent:worker1,agent:worker2',
+        () => lastSseQuery().get('traces') === '1'
+          && lastSseQuery().get('trace_scopes') === 'agent:worker1,agent:worker2'
+          && onlyLatestSseActive(),
         'union SSE to agent:worker1,agent:worker2',
       );
       assert.equal(srv.activeSseCount(), 1, 'still a single upstream EventSource across 3 tabs');
@@ -1033,7 +1041,9 @@ describe('N=6 multi-tab HTTP/1.1 connection & latency budget CDP gate', () => {
       await cdp!.closeTab(tabA.targetId);
       tabs.splice(tabs.indexOf(tabA), 1);
       await srv.waitFor(
-        () => lastSseQuery().get('traces') === '1' && lastSseQuery().get('trace_scopes') === 'agent:worker2',
+        () => lastSseQuery().get('traces') === '1'
+          && lastSseQuery().get('trace_scopes') === 'agent:worker2'
+          && onlyLatestSseActive(),
         'narrow SSE to agent:worker2 after Tab A close',
       );
       srv.sendSse('trace_delta', { agent_id: 'agent:worker1', kind: 'turn.end', seq: 4 });
@@ -1053,7 +1063,9 @@ describe('N=6 multi-tab HTTP/1.1 connection & latency budget CDP gate', () => {
       await cdp!.closeTab(tabB.targetId);
       tabs.splice(tabs.indexOf(tabB), 1);
       await srv.waitFor(
-        () => lastSseQuery().get('traces') === null && lastSseQuery().get('trace_scopes') === null && srv.activeSseCount() === 1,
+        () => lastSseQuery().get('traces') === null
+          && lastSseQuery().get('trace_scopes') === null
+          && onlyLatestSseActive(),
         'downgrade SSE back to traces=0 after Tab B close',
       );
       assert.equal(await cdp!.eval<number>(tabIdle.sessionId, 'window.__tm.traces.length'), 0);

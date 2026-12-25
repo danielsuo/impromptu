@@ -11,7 +11,9 @@ import { defineTextarea } from '@imp/components/textarea';
 import { createWorkingToasts, toast } from '@imp/components/toast';
 import { mintClientOpId } from '@imp/core/dispatch';
 import { defaultUndoStack } from '@imp/core/doors';
+import { hasOpenOverlay } from '@imp/core/focus';
 import { formatBytes, formatCount } from '@imp/core/format';
+import { isProtoKey } from '@imp/core/mount';
 import { effect } from '@imp/core/reactive';
 import { type ViewsHub, offlineOneWayError } from './views_api.js';
 import {
@@ -52,11 +54,14 @@ import {
   describeMirrorState,
   describeNavBadge,
   describeOriginBadge,
+  filterDashboardInstances,
   formatErrorMessage,
   formatParamValue,
   formatSharedSource,
   formatCrossAppImpact,
   isAbortError,
+  isClassInstantiable,
+  isLiveInstance,
   isValidPageSlug,
   isValidSlug,
   isViewConflictError,
@@ -107,7 +112,7 @@ const addKvRow = (doc: Document, dl: HTMLElement, k: string, v: string, mono = f
 function mountModal(
   doc: Document,
   parentSignal: AbortSignal,
-  opts: { readonly title: string; readonly description: string; readonly part: string; readonly size?: 'sm' | 'md' | 'lg' },
+  opts: { readonly title: string; readonly description: string; readonly part: string; readonly size?: 'sm' | 'md' | 'lg'; readonly returnFocus?: HTMLElement | null },
 ): { readonly dlg: ImpDialog; readonly body: HTMLDivElement; readonly actions: HTMLDivElement; readonly ac: AbortController; close(): void } {
   ensureViewsComponents();
   if (typeof customElements !== 'undefined') {
@@ -134,6 +139,11 @@ function mountModal(
     ac.abort();
     if (dlg.open) dlg.open = false;
     dlg.remove();
+    const rf = opts.returnFocus;
+    if (!parentSignal.aborted && rf?.isConnected && !rf.hidden && !rf.hasAttribute('disabled') && !rf.closest?.('[hidden], [inert]') && !hasOpenOverlay(doc)) {
+      const ae = doc.activeElement;
+      if (ae !== rf && !rf.contains(ae)) rf.focus({ preventScroll: true });
+    }
   };
   dlg.addEventListener('imp-close', (e) => { if (e.target === dlg) close(); }, { signal: ac.signal });
   parentSignal.addEventListener('abort', close, { once: true, signal: ac.signal });
@@ -165,18 +175,27 @@ export interface ClassEditorDialogOpts {
   readonly getSourceView?: () => string | undefined;
   readonly initialPrompt?: string;
   readonly initialError?: string;
+  readonly returnFocus?: HTMLElement | null;
   readonly onSaved?: (rec: ViewClassRecord) => void;
   readonly onRequested?: (messageId?: string) => void;
 }
 
 export function openClassEditorDialog(opts: ClassEditorDialogOpts): void {
   const { doc, hub, existing } = opts;
+  if (!existing) {
+    const open = doc.querySelector?.<HTMLElement>('[data-part="views-editor-dialog"][open]');
+    if (open) {
+      (open.querySelector?.<HTMLElement>('textarea, input') ?? open).focus({ preventScroll: true });
+      return;
+    }
+  }
   const cls = existing?.class;
   const modal = mountModal(doc, opts.signal, {
     title: cls ? `Edit ${cls.title}` : 'New View',
     description: cls ? `Save a revision of ${cls.slug} (v${cls.class_version}, LKG v${cls.lkg_version}).` : '',
     part: 'views-editor-dialog',
     size: cls ? 'lg' : 'md',
+    ...(opts.returnFocus && { returnFocus: opts.returnFocus }),
   });
   let paradigm: ViewParadigm = cls?.paradigm ?? 'imp.view@1', sizeSlot: SizeSlot = cls?.default_size_slot ?? 'md', specTouched = Boolean(cls);
   const slugInp = mkInput(doc, { label: 'Slug', part: 'class-slug', value: cls?.slug ?? '', placeholder: 'task-pulse', disabled: Boolean(cls), spellcheck: false });
@@ -561,6 +580,11 @@ export function buildPagePromotionButtons(opts: {
 }
 
 const instBusy = new WeakMap<ViewsHub, Set<string>>();
+const busySet = (hub: ViewsHub): Set<string> => {
+  let s = instBusy.get(hub);
+  if (!s) instBusy.set(hub, (s = new Set()));
+  return s;
+};
 const mkInstRunner = (doc: Document, hub: ViewsHub, sig: AbortSignal) =>
   createViewsActionRunner(doc, sig, { isOffline: hub.isOffline, onConflict: () => { void hub.refresh({ force: true }); } });
 
@@ -578,9 +602,7 @@ async function setInstLifecycle(
   if (effSig.aborted) return null;
   const runner = mkInstRunner(doc, hub, effSig);
   if (hub.isOffline()) { runner.warnOffline(); return null; }
-  const id = rec.instance.id;
-  let set = instBusy.get(hub);
-  if (!set) instBusy.set(hub, (set = new Set()));
+  const id = rec.instance.id, set = busySet(hub);
   if (set.has(id)) return null;
   set.add(id);
   const ov = hub.overlayInstance(id, (cur) => {
@@ -630,6 +652,94 @@ export const softCloseInstance = (
   onManifestDirty?: () => Promise<void> | void,
 ): Promise<ViewInstanceRecord | null> =>
   setInstLifecycle(doc, hub, rec, label, sig, false, onSoftClosed, onManifestDirty);
+
+export interface AddDashboardInstanceOpts {
+  readonly doc: Document;
+  readonly hub: ViewsHub;
+  readonly cls: ViewClassRecord;
+  readonly workspaceId: string;
+  readonly containerId?: string;
+  readonly signal: AbortSignal;
+  readonly onCreated?: (rec: ViewInstanceRecord) => void;
+  readonly onUndone?: (closed: ViewInstanceRecord) => void;
+  readonly onViewDashboard?: (rec: ViewInstanceRecord) => void;
+  readonly onManifestDirty?: () => Promise<void> | void;
+}
+
+/** Places a grid-capable view on the dashboard with a 0 ms overlay, dedup, Undo, and rollback. */
+export async function addDashboardInstance(opts: AddDashboardInstanceOpts): Promise<ViewInstanceRecord | null> {
+  const { doc, hub, cls, workspaceId, containerId, signal } = opts;
+  if (signal.aborted) return null;
+  const c = cls.class, label = c.title || c.slug, toasts = createWorkingToasts(doc, signal);
+  if (!isClassInstantiable(c)) {
+    toasts.emit({ tone: 'warn', message: `${label} cannot be placed on the dashboard.`, durationMs: 4000 });
+    return null;
+  }
+  if (hub.isOffline()) {
+    toasts.emit({ tone: 'warn', title: 'Unavailable offline', description: 'Reconnect to update views.', durationMs: 3000 });
+    return null;
+  }
+  const key = `add:${workspaceId}\0${containerId ?? ''}\0${c.id}`, set = busySet(hub);
+  if (set.has(key)) return null;
+  set.add(key);
+  const ep = hub.scopeEpoch();
+  const curGrid = filterDashboardInstances(hub.snapshot.peek().instances, {
+    workspaceId, surface: 'grid', ...(containerId && { containerId }),
+  });
+  const order = curGrid.reduce((m, r) => Math.max(m, r.instance.placement.order + 1), curGrid.length);
+  const defaults: Record<string, JsonValue> = {};
+  for (const [k, def] of Object.entries(c.params_schema)) {
+    if (def.default !== undefined && !isProtoKey(k)) defaults[k] = def.default;
+  }
+  const pendingId = `vi_pending_${mintClientOpId()}`;
+  const pendingRec: ViewInstanceRecord = {
+    node_version: 0, owner: '', updated_at_ms: Date.now(),
+    instance: {
+      id: pendingId, class_id: c.id, upgrade_policy: 'follow_latest', surface: 'grid',
+      placement: { workspace_id: workspaceId, ...(containerId && { container_id: containerId }), order, size_slot: c.default_size_slot, pinned: false },
+      param_values: defaults, filter_state: {}, lifecycle: 'constructing',
+    },
+  };
+  const ov = hub.overlayInstance(pendingId, () => pendingRec);
+  const wt = toasts.open(`Adding ${label} to dashboard\u2026`);
+  try {
+    const r = await hub.api.createInstance({
+      class_id: c.id, workspace_id: workspaceId, surface: 'grid',
+      ...(containerId && { container_id: containerId }), order,
+    }, signal);
+    if (signal.aborted || hub.scopeEpoch() !== ep) { ov.rollback(); toasts.dismiss(wt); return null; }
+    ov.commit(r);
+    opts.onCreated?.(r);
+    const undo = async (): Promise<void> => {
+      if (hub.scopeEpoch() !== ep) return;
+      const cur = hub.snapshot.peek().instances.find((x) => x.instance.id === r.instance.id) ?? r;
+      if (!isLiveInstance(cur)) return;
+      const uSig = signal.aborted ? AbortSignal.timeout(15_000) : signal;
+      await softCloseInstance(doc, hub, cur, label, uSig, (closed) => { if (!signal.aborted) opts.onUndone?.(closed); }, opts.onManifestDirty);
+    };
+    defaultUndoStack.push({ id: mintClientOpId(), commandId: 'views.instance.create', label: `Add ${label} to dashboard`, timestamp: Date.now(), source: 'pointer', undo });
+    toasts.settle(wt, {
+      tone: 'ok', message: `Added ${label} to dashboard`, durationMs: 10_000,
+      undo, undoLabel: 'Undo',
+      ...(opts.onViewDashboard && {
+        action: { label: 'View dashboard', onAction: () => { if (!signal.aborted && hub.scopeEpoch() === ep) opts.onViewDashboard?.(r); } },
+      }),
+    });
+    return r;
+  } catch (e) {
+    ov.rollback();
+    if (signal.aborted || hub.scopeEpoch() !== ep || isAbortError(e) || viewErrorStatus(e) === 401) {
+      toasts.dismiss(wt);
+      return null;
+    }
+    const conflict = isViewConflictError(e);
+    toasts.settle(wt, { tone: conflict ? 'warn' : 'danger', message: formatErrorMessage(e), durationMs: 5000 });
+    if (conflict) void hub.refresh({ force: true });
+    return null;
+  } finally {
+    set.delete(key);
+  }
+}
 
 /** Opens the 3-phase View Class deletion dialog (impact plan -> policy select -> <imp-confirm-gate>). */
 export function openDeleteClassDialog(opts: {

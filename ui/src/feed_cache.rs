@@ -21,17 +21,17 @@ use axum::response::{IntoResponse, Response};
 use impromptu_core::lock_or_recover;
 use impromptu_models::QUOTA_UPDATED_EVENT;
 use impromptu_services::plugin_bridge::PLUGIN_STATUS_EVENT_KIND;
-use impromptu_store::backend::{StoreEventKind, StoreSyncMeta, MAX_NODE_PUT_INLINE_BODY_BYTES};
+use impromptu_store::backend::{StoreEventKind, MAX_NODE_PUT_INLINE_BODY_BYTES};
 use impromptu_store::{
     is_human_principal, node_has_visibility_marker, Edge, Node, Store, StoreEvent, StoreRead,
     StoreReadResult,
 };
 use impromptu_swarm::{
-    parse_reaction_row_pk, RegisteredPluginChannel, RegisteredUserChannel, ThreadActivity,
-    EDGE_KIND_WORKING_ON, MAIN_CHANNEL, MESSAGE_TAG, META_ACTIVE_NODE, META_ACTIVE_NODES,
-    META_ACTIVE_THREAD, META_FORK_ORIGIN_THREAD, META_ORIGIN_THREAD_ID, NON_POST_NODE_TAGS,
-    TABLE_MESSAGE_REACTIONS, TAG_ACTOR, TAG_AGENT, TAG_PLUGIN_CHANNEL, TAG_SWARM_WAKE,
-    TAG_USER_CHANNEL,
+    parse_reaction_row_pk, read_markers_for_principal, RegisteredPluginChannel,
+    RegisteredUserChannel, ThreadActivity, EDGE_KIND_WORKING_ON, MAIN_CHANNEL, MESSAGE_TAG,
+    META_ACTIVE_NODE, META_ACTIVE_NODES, META_ACTIVE_THREAD, META_FORK_ORIGIN_THREAD,
+    META_ORIGIN_THREAD_ID, NON_POST_NODE_TAGS, TABLE_MESSAGE_REACTIONS, TAG_ACTOR, TAG_AGENT,
+    TAG_PLUGIN_CHANNEL, TAG_SWARM_WAKE, TAG_USER_CHANNEL,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -338,6 +338,7 @@ pub(crate) struct FeedHeadCacheKey {
     pub(crate) stale_after_secs: u64,
     pub(crate) viewer_scope: String,
     pub(crate) viewer_actor: Option<String>,
+    pub(crate) include_read_markers: bool,
 }
 
 #[derive(Clone)]
@@ -354,9 +355,105 @@ struct FeedHeadCacheSlot {
     head_seq: u64,
     events_floor_seq: u64,
     db_stamp: DbFileStamp,
+    rm_gen: u64,
+    rm_hash: [u8; 32],
+    rm_scopes: Arc<[String]>,
     cached_at: Instant,
     watch: FeedHeadWatch,
     resp: FeedHeadCachedResponse,
+}
+
+const MAX_READ_MARKER_GEN_ENTRIES: usize = 256;
+
+fn collect_feed_priority_scopes(payload: &Value) -> Vec<String> {
+    let mut out = vec![
+        MAIN_CHANNEL.to_string(),
+        "channel:main".to_string(),
+        "threads:main".to_string(),
+    ];
+    let mut push_ch = |raw: &str| {
+        let ch = raw.trim().to_ascii_lowercase();
+        if !ch.is_empty() && ch != MAIN_CHANNEL {
+            out.push(format!("channel:{ch}"));
+            out.push(format!("threads:{ch}"));
+        }
+    };
+    if let Some(ch) = payload.get("channel").and_then(Value::as_str) {
+        push_ch(ch);
+    }
+    if let Some(chs) = payload.get("channels").and_then(Value::as_array) {
+        for ch in chs.iter().filter_map(Value::as_str) {
+            push_ch(ch);
+        }
+    }
+    if let Some(posts) = payload.get("posts").and_then(Value::as_array) {
+        for id in posts.iter().filter_map(|p| p.get("id").and_then(Value::as_str)) {
+            let id = id.trim();
+            if !id.is_empty() {
+                out.push(format!("thread:{id}"));
+            }
+        }
+    }
+    if let Some(root) = payload.get("thread_root_id").and_then(Value::as_str) {
+        let root = root.trim();
+        if !root.is_empty() {
+            out.push(format!("thread:{root}"));
+        }
+    }
+    out
+}
+
+fn hash_read_markers(markers: &BTreeMap<String, i64>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    if markers.is_empty() {
+        return [0u8; 32];
+    }
+    let mut h = Sha256::new();
+    for (k, v) in markers {
+        h.update((k.len() as u32).to_le_bytes());
+        h.update(k.as_bytes());
+        h.update(v.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Applies viewer-scoped reaction flags, optional `store_uid`, and (when `include_read_markers` is
+/// `true`) caller-scoped `ui_read_markers` to a `/api/feed` JSON payload without creating tables.
+pub(crate) fn attach_feed_viewer_state(
+    store: &Store,
+    payload: &mut Value,
+    viewer: Option<&str>,
+    include_read_markers: bool,
+    store_uid: Option<&str>,
+) -> Result<(Arc<[String]>, [u8; 32]), ApiErr> {
+    if let Some(v) = viewer {
+        mark_feed_viewer_reactions(payload, v);
+    }
+    let owned_uid;
+    let uid = match store_uid {
+        Some(u) => u,
+        None => {
+            owned_uid = store.sync_meta().ok().map(|m| m.store_uid).unwrap_or_default();
+            owned_uid.as_str()
+        }
+    };
+    if !uid.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("store_uid".into(), Value::String(uid.to_string()));
+        }
+    }
+    let (Some(actor), true) = (viewer, include_read_markers) else {
+        return Ok((Arc::from([]), [0u8; 32]));
+    };
+    let scopes: Arc<[String]> = collect_feed_priority_scopes(payload).into();
+    let markers = read_markers_for_principal(store, actor, &scopes).map_err(internal_err)?;
+    let digest = hash_read_markers(&markers);
+    if !markers.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("read_markers".into(), json!(markers));
+        }
+    }
+    Ok((scopes, digest))
 }
 
 type FeedFlightVal = Option<Result<(FeedHeadCachedResponse, bool), (StatusCode, String)>>;
@@ -635,10 +732,11 @@ fn is_feed_cache_ignorable_event(ev: &StoreEvent, watch: &FeedHeadWatch) -> bool
 
 /// Per-channel, store- and viewer-scoped, event-validated single-flight cache for first-page
 /// `GET /api/feed` responses (modeled on [`crate::tasks_cache::TasksReadCache`]).
-/// Lock order (strictly acyclic): `inflight` -> `entries`.
+/// Lock order (strictly acyclic): `inflight` -> `entries`; `rm_gens` is a leaf lock.
 pub(crate) struct FeedHeadCache {
     inflight: Mutex<HashMap<FeedHeadCacheKey, FeedInflightEntry>>,
     entries: RwLock<HashMap<FeedHeadCacheKey, FeedHeadCacheSlot>>,
+    rm_gens: RwLock<(u64, HashMap<PathBuf, u64>)>,
     next_id: AtomicU64,
     ttl: Duration,
     #[cfg(test)]
@@ -650,11 +748,29 @@ impl FeedHeadCache {
         Self {
             inflight: Mutex::new(HashMap::new()),
             entries: RwLock::new(HashMap::new()),
+            rm_gens: RwLock::new((0, HashMap::new())),
             next_id: AtomicU64::new(1),
             ttl: FEED_HEAD_CACHE_TTL,
             #[cfg(test)]
             stats: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn rm_gen_for(&self, store_path: &std::path::Path) -> u64 {
+        let g = rw_read(&self.rm_gens);
+        g.1.get(store_path).copied().unwrap_or(g.0)
+    }
+
+    fn bump_rm_gen(&self, store_path: &std::path::Path) {
+        let mut g = rw_write(&self.rm_gens);
+        if !g.1.contains_key(store_path) && g.1.len() >= MAX_READ_MARKER_GEN_ENTRIES {
+            g.0 = g.1.values().copied().max().unwrap_or(g.0).saturating_add(1);
+            g.1.clear();
+            return;
+        }
+        let base = g.0;
+        let slot = g.1.entry(store_path.to_path_buf()).or_insert(base);
+        *slot = slot.saturating_add(1);
     }
 
     #[cfg(test)]
@@ -710,9 +826,10 @@ impl FeedHeadCache {
         if slot.cached_at.elapsed() >= self.ttl {
             return None;
         }
-        // Capture `db_stamp` before the Snapshot RPC so writes landing mid-check stay visible.
+        // Capture `rm_gen` and `db_stamp` before the Snapshot RPC so writes landing mid-check stay visible.
+        let cur_rm_gen = self.rm_gen_for(&key.store_path);
         let cur_db_stamp = db_file_stamp(&key.store_path);
-        if slot.db_stamp.is_some() && cur_db_stamp == slot.db_stamp {
+        if cur_rm_gen == slot.rm_gen && slot.db_stamp.is_some() && cur_db_stamp == slot.db_stamp {
             #[cfg(test)]
             self.bump_stat(key, |s| s.fast_hits += 1);
             return Some(slot.resp.clone());
@@ -746,6 +863,16 @@ impl FeedHeadCache {
                 return None;
             }
         }
+        // `ui_read_markers` commits are `silent = true` (no StoreEvent), so verify the viewer's
+        // marker digest whenever `db_stamp` or `rm_gen` moved.
+        if key.include_read_markers {
+            if let Some(ref actor) = key.viewer_actor {
+                let markers = read_markers_for_principal(store, actor, &slot.rm_scopes).ok()?;
+                if hash_read_markers(&markers) != slot.rm_hash {
+                    return None;
+                }
+            }
+        }
         {
             let mut entries = rw_write(&self.entries);
             if let Some(cur) = entries.get_mut(key) {
@@ -753,6 +880,7 @@ impl FeedHeadCache {
                     cur.head_seq = snap.seq;
                     cur.events_floor_seq = snap.events_floor_seq;
                     cur.db_stamp = cur_db_stamp;
+                    cur.rm_gen = cur.rm_gen.max(cur_rm_gen);
                 }
             }
         }
@@ -761,15 +889,7 @@ impl FeedHeadCache {
         Some(slot.resp.clone())
     }
 
-    fn insert(
-        &self,
-        key: FeedHeadCacheKey,
-        pre_meta: StoreSyncMeta,
-        schema_version: u64,
-        pre_db_stamp: DbFileStamp,
-        watch: FeedHeadWatch,
-        resp: FeedHeadCachedResponse,
-    ) {
+    fn insert(&self, key: FeedHeadCacheKey, slot: FeedHeadCacheSlot) {
         let mut entries = rw_write(&self.entries);
         if !entries.contains_key(&key) && entries.len() >= MAX_FEED_HEAD_CACHE_ENTRIES {
             if let Some(oldest) = entries
@@ -780,20 +900,7 @@ impl FeedHeadCache {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(
-            key,
-            FeedHeadCacheSlot {
-                slot_id: self.next_id.fetch_add(1, Ordering::Relaxed),
-                store_uid: pre_meta.store_uid,
-                schema_version,
-                head_seq: pre_meta.head_seq,
-                events_floor_seq: pre_meta.events_floor_seq,
-                db_stamp: pre_db_stamp,
-                cached_at: Instant::now(),
-                watch,
-                resp,
-            },
-        );
+        entries.insert(key, slot);
     }
 
     fn build_and_store(
@@ -801,6 +908,7 @@ impl FeedHeadCache {
         key: &FeedHeadCacheKey,
         store: &Store,
     ) -> Result<(FeedHeadCachedResponse, bool), ApiErr> {
+        let pre_rm_gen = self.rm_gen_for(&key.store_path);
         let pre_db_stamp = db_file_stamp(&key.store_path);
         let pre_meta = store.sync_meta().ok();
         let q = FeedQueryParams {
@@ -816,9 +924,13 @@ impl FeedHeadCache {
             key.stale_after_secs,
             Some(&mut watch),
         )?;
-        if let Some(ref v) = key.viewer_actor {
-            mark_feed_viewer_reactions(&mut val, v);
-        }
+        let (rm_scopes, rm_hash) = attach_feed_viewer_state(
+            store,
+            &mut val,
+            key.viewer_actor.as_deref(),
+            key.include_read_markers,
+            Some(pre_meta.as_ref().map_or("", |m| m.store_uid.as_str())),
+        )?;
         let post_meta = store.sync_meta().ok();
         let raw = Bytes::from(serde_json::to_vec(&val).map_err(|e| internal_err(e.to_string()))?);
         let gzip = crate::asset_pack::gzip_bytes(&raw, flate2::Compression::default());
@@ -848,15 +960,24 @@ impl FeedHeadCache {
         #[cfg(test)]
         self.bump_stat(key, |s| s.builds += 1);
         let inserted = if let Some(pre) = cacheable_pre {
-            // Insert at `pre.head_seq` / `pre_db_stamp` so any concurrent write during a cold
-            // build is checked via `EventsSince` on the next read rather than dropping the slot.
+            // Insert at `pre.head_seq` / `pre_db_stamp` / `pre_rm_gen` so any concurrent write
+            // during a cold build is checked on the next read rather than dropping the slot.
             self.insert(
                 key.clone(),
-                pre,
-                schema_ver,
-                pre_db_stamp,
-                watch,
-                resp.clone(),
+                FeedHeadCacheSlot {
+                    slot_id: self.next_id.fetch_add(1, Ordering::Relaxed),
+                    store_uid: pre.store_uid,
+                    schema_version: schema_ver,
+                    head_seq: pre.head_seq,
+                    events_floor_seq: pre.events_floor_seq,
+                    db_stamp: pre_db_stamp,
+                    rm_gen: pre_rm_gen,
+                    rm_hash,
+                    rm_scopes,
+                    cached_at: Instant::now(),
+                    watch,
+                    resp: resp.clone(),
+                },
             );
             true
         } else {
@@ -937,6 +1058,12 @@ fn global_feed_head_cache() -> &'static Arc<FeedHeadCache> {
     CACHE.get_or_init(|| Arc::new(FeedHeadCache::new()))
 }
 
+/// Forces cached first-page `/api/feed` slots for `store_path` to re-check viewer read markers
+/// after a silent `ui_read_markers` commit (which emits no `StoreEvent`).
+pub(crate) fn invalidate_feed_head_read_markers(store_path: &std::path::Path) {
+    global_feed_head_cache().bump_rm_gen(store_path);
+}
+
 #[cfg(test)]
 pub(crate) fn feed_head_cache_stats(
     store_path: &std::path::Path,
@@ -967,6 +1094,7 @@ pub(crate) async fn serve_cached_feed_head(
         stale_after_secs: st.cfg.stale_after_secs,
         viewer_scope: compute_viewer_etag_scope(&st.cfg, headers, auth_ref),
         viewer_actor: viewer,
+        include_read_markers: !crate::auth::is_http_untrusted(headers),
     };
     match global_feed_head_cache()
         .get_or_build(key, target.store)

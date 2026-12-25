@@ -265,6 +265,8 @@ export interface ViewInstanceOverlayHandle {
 export interface ViewsHub {
   readonly api: ViewsApi;
   readonly snapshot: ReadonlySignal<ViewsSnapshot>;
+  /** Bumps only on optimistic `overlayInstance` apply/commit/rollback for `P0` sync flush. */
+  readonly overlayRev: ReadonlySignal<number>;
   readonly getStoreId: () => string;
   readonly isOffline: () => boolean;
   readonly scopeEpoch: () => number;
@@ -491,6 +493,8 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     stale: false, offline: isOffline(), error: null, seq: 0, rev: 0,
   });
   const patch = (p: Partial<ViewsSnapshot>): void => { const c = snap.peek(); snap.value = { ...c, ...p, rev: c.rev + 1 }; };
+  const overlayRev = signal(0);
+  const bumpOverlay = (): void => { overlayRev.value = overlayRev.peek() + 1; };
   const knownIds = (): Set<string> => {
     const c = snap.peek(), ids = new Set(c.classes.map((x) => x.class.id));
     for (const r of baseInstances) ids.add(r.instance.id);
@@ -608,15 +612,15 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     const ep = epoch, prev = instOverlays.get(id), token = ++overlaySeq;
     let resolve = (): void => {};
     instOverlays.set(id, { token, fn, done: new Promise<void>((r) => { resolve = r; }), resolve });
-    prev?.resolve(); patch({ instances: project() });
+    prev?.resolve(); patch({ instances: project() }); bumpOverlay();
     const rel = (): boolean => {
       const c = instOverlays.get(id);
       if (!c || c.token !== token) return false;
       instOverlays.delete(id); c.resolve(); return true;
     };
     return {
-      commit(r) { rel(); if (epoch === ep && !ac.signal.aborted) upsertInstance(r); },
-      rollback() { if (rel() && epoch === ep) patch({ instances: project() }); },
+      commit(r) { rel(); if (epoch === ep && !ac.signal.aborted) { upsertInstance(r); bumpOverlay(); } },
+      rollback() { if (rel() && epoch === ep) { patch({ instances: project() }); bumpOverlay(); } },
     };
   };
   const waitInstance = async (id: string): Promise<void> => {
@@ -775,7 +779,7 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
 
   return {
     hub: {
-      api, snapshot: snap, getStoreId, isOffline, scopeEpoch: () => epoch,
+      api, snapshot: snap, overlayRev, getStoreId, isOffline, scopeEpoch: () => epoch,
       getCreateDraft: () => createDraft, setCreateDraft: (t) => { createDraft = t; },
       refresh, upsertClass, upsertInstance, overlayInstance, waitInstance, purgeDeletedArtifacts,
       getCachedRender: (k) => rendered[k], fetchRender, getCachedDetail: (id) => details[id], fetchDetail, persist,

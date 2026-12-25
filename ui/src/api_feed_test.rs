@@ -2290,4 +2290,146 @@ async fn feed_head_cache_exact_invalidation_isolation_and_node_body_expand() {
     let exp_304 =
         get_json("/api/nodes/big-1/body".into(), vec![("If-None-Match", exp_etag)]).await;
     assert_eq!(exp_304.status, 304);
+
+    // 8. Caller-scoped `ui_read_markers` + `store_uid` on `/api/feed` (silent commit invalidates
+    //    only the mutated viewer's cached slot & ETag; other viewer, store, and untrusted stay isolated).
+    let primary_uid = primary.sync_meta().unwrap().store_uid;
+    let secondary_uid = secondary.sync_meta().unwrap().store_uid;
+    assert_eq!(vm["store_uid"], json!(primary_uid));
+    assert_eq!(vs["store_uid"], json!(secondary_uid));
+    assert!(vm.get("read_markers").is_none(), "empty read_markers omitted");
+    impromptu_swarm::ensure_read_marker_table(&primary).unwrap();
+
+    let ha0 = get_json(
+        "/api/feed?channel=beta&limit=2".into(),
+        vec![("x-impromptu-principal", "human:alice".into())],
+    )
+    .await;
+    let ha0_etag = feed_header_val(&ha0.headers, "etag").unwrap().to_string();
+    let hb0 = get_json(
+        "/api/feed?channel=beta&limit=2".into(),
+        vec![("x-impromptu-principal", "human:bob".into())],
+    )
+    .await;
+    let hb0_etag = feed_header_val(&hb0.headers, "etag").unwrap().to_string();
+    let beta_builds_before = feed_head_cache_stats(stat_path, "beta").builds;
+    let seq_before_rm = primary.head_seq().unwrap();
+
+    let alice_pk = impromptu_swarm::read_marker_row_pk("human:alice", "main");
+    let rm_body = json!({
+        "client_op_id": "t413-rm-alice-1",
+        "ops": [{
+            "TablePut": {
+                "table": impromptu_swarm::TABLE_UI_READ_MARKERS,
+                "pk": { "Text": alice_pk },
+                "values": {
+                    "principal": { "Text": "human:alice" },
+                    "scope_key": { "Text": "main" },
+                    "last_read_seq": { "Int": 1_798_000_005_000_i64 }
+                },
+                "silent": true
+            }
+        }]
+    })
+    .to_string();
+    let rm_res = raw_http(
+        addr,
+        "POST",
+        "/api/commit",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+            ("x-impromptu-principal", "human:alice"),
+        ],
+        Some(rm_body.as_str()),
+    )
+    .await;
+    assert_eq!(rm_res.status, 200, "{}", rm_res.body());
+    assert_eq!(primary.head_seq().unwrap(), seq_before_rm, "read marker commit stays silent");
+
+    let ha1 = get_json(
+        "/api/feed?channel=beta&limit=2".into(),
+        vec![
+            ("x-impromptu-principal", "human:alice".into()),
+            ("If-None-Match", ha0_etag.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(ha1.status, 200, "alice silent read_marker commit must bust cached ETag");
+    let ha1_etag = feed_header_val(&ha1.headers, "etag").unwrap().to_string();
+    assert_ne!(ha1_etag, ha0_etag);
+    let ha1_v: Value = serde_json::from_str(ha1.body()).unwrap();
+    assert_eq!(ha1_v["read_markers"], json!({ "main": 1_798_000_005_000_i64 }));
+    assert_eq!(feed_head_cache_stats(stat_path, "beta").builds, beta_builds_before + 1);
+
+    let hb1 = get_json(
+        "/api/feed?channel=beta&limit=2".into(),
+        vec![
+            ("x-impromptu-principal", "human:bob".into()),
+            ("If-None-Match", hb0_etag),
+        ],
+    )
+    .await;
+    assert_eq!(hb1.status, 304, "bob must not rebuild or see alice's read markers");
+    assert_eq!(feed_head_cache_stats(stat_path, "beta").builds, beta_builds_before + 1);
+
+    let ha_sec: Value = serde_json::from_str(
+        get_json(
+            "/api/feed?channel=main&limit=2&store_id=secondary".into(),
+            vec![("x-impromptu-principal", "human:alice".into())],
+        )
+        .await
+        .body(),
+    )
+    .unwrap();
+    assert!(ha_sec.get("read_markers").is_none(), "secondary store must not leak primary markers");
+
+    let ha_untrusted: Value = serde_json::from_str(
+        get_json(
+            "/api/feed?channel=beta&limit=2".into(),
+            vec![
+                ("x-impromptu-principal", "human:alice".into()),
+                ("x-impromptu-tainted", "1".into()),
+            ],
+        )
+        .await
+        .body(),
+    )
+    .unwrap();
+    assert!(ha_untrusted.get("read_markers").is_none(), "untrusted request omits read_markers");
+
+    // Non-cached channel head (source_view) includes read_markers + store_uid;
+    // thread head and older cursor pages omit read_markers to keep prefetches/paging lean.
+    let ha_sv: Value = serde_json::from_str(
+        get_json(
+            "/api/feed?channel=beta&limit=2&source_view=chat".into(),
+            vec![("x-impromptu-principal", "human:alice".into())],
+        )
+        .await
+        .body(),
+    )
+    .unwrap();
+    assert_eq!(ha_sv["store_uid"], json!(primary_uid));
+    assert_eq!(ha_sv["read_markers"], json!({ "main": 1_798_000_005_000_i64 }));
+    let ha_th: Value = serde_json::from_str(
+        get_json(
+            "/api/feed?thread_root_id=big-1&limit=2".into(),
+            vec![("x-impromptu-principal", "human:alice".into())],
+        )
+        .await
+        .body(),
+    )
+    .unwrap();
+    assert_eq!(ha_th["store_uid"], json!(primary_uid));
+    assert!(ha_th.get("read_markers").is_none(), "thread pages omit read_markers");
+    let ha_cur: Value = serde_json::from_str(
+        get_json(
+            "/api/feed?channel=beta&limit=2&before_ts=1&before_id=z".into(),
+            vec![("x-impromptu-principal", "human:alice".into())],
+        )
+        .await
+        .body(),
+    )
+    .unwrap();
+    assert!(ha_cur.get("read_markers").is_none(), "older cursor pages omit read_markers");
 }

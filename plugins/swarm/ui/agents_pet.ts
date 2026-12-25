@@ -1,10 +1,9 @@
 // swarm.agents_pet — Passive top-right icon-only 4-mood animated 20x20 geometric cat pet (WORKBENCH.md §5.5).
 
-import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
-import type { Capability } from '@imp/core/doors.js';
+import type { CommandSpec } from '@imp/core/dispatch.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { computed, effect, signal } from '@imp/core/reactive.js';
-import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
+import type { WidgetContext, WidgetFactory } from '@imp/core/widgets.js';
 import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { defineIcon } from '@imp/components/icon.js';
@@ -16,12 +15,15 @@ import {
   type AgentsMoodResult,
   type ClassifiedAgent,
   type ClassifyMoodOptions,
-  DEFAULT_WORKING_HOLD_MS,
-  createMoodTracker,
-  projectAgents,
   projectStoreGraph,
   resolveViewerHandle,
 } from './graph.js';
+import {
+  SWARM_AGENTS_PET_KIND,
+  SWARM_AGENTS_PET_MANIFEST,
+  SWARM_AGENTS_PET_PARAMS_SCHEMA,
+} from './mention_mask.js';
+import { DEFAULT_WORKING_HOLD_MS, createMoodTracker, projectAgents } from './mood.js';
 import { type ProfileResolveContext, collectProfileContext, createAgentLink, setMentionText } from './tokens.js';
 import { lazyQueryNodes } from './bus.js';
 import {
@@ -34,41 +36,12 @@ import {
   queryNodes,
 } from './message_body.js';
 
-export const SWARM_AGENTS_PET_KIND = 'swarm.agents_pet' as const;
+export { SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, SWARM_AGENTS_PET_PARAMS_SCHEMA };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const HOVER_OPEN_MS = 220;
 const PAT_DURATION_MS = 420;
 const QUIET_LABEL_OFF = 'Quiet motion: pause companion animation (does not pause agents)';
 const QUIET_LABEL_ON = 'Quiet motion on: resume companion animation (does not pause agents)';
-
-export const SWARM_AGENTS_PET_PARAMS_SCHEMA: JsonSchema = Object.freeze({
-  type: 'object',
-  additionalProperties: true,
-  properties: Object.freeze({
-    quiet: Object.freeze({ type: 'boolean' }),
-    staleAfterMs: Object.freeze({ type: 'number', minimum: 1_000 }),
-    offlineTtlMs: Object.freeze({ type: 'number', minimum: 1_000 }),
-    workingHoldMs: Object.freeze({ type: 'number', minimum: 0 }),
-    now: Object.freeze({ type: 'number', minimum: 0 }),
-  }),
-});
-
-export const SWARM_AGENTS_PET_MANIFEST: WidgetManifest = Object.freeze({
-  schemaVersion: 1,
-  kind: SWARM_AGENTS_PET_KIND,
-  title: 'Agents',
-  description: 'Passive top-right icon-only 4-mood animated cat companion reflecting live agent health.',
-  icon: 'cat',
-  mode: 'module',
-  entry: 'ui/dist/agents_pet.js',
-  slot: 'bottom-nav',
-  order: 40,
-  paramsSchema: SWARM_AGENTS_PET_PARAMS_SCHEMA,
-  capabilities: Object.freeze({
-    capabilities: Object.freeze<readonly Capability[]>(['ui.read', 'ui.navigate', 'state.read']),
-    reads: Object.freeze(['*']),
-  }),
-});
 
 const STATE_BADGE_TONE: Readonly<Record<AgentState, BadgeTone>> = {
   error: 'danger', throttled: 'danger', blocked: 'warn', stale: 'warn',

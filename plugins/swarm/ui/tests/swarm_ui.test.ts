@@ -61,8 +61,9 @@ import type { EdgeRecord, NodeRecord, OutboxEntry } from '../../../../ui/core/st
 // Prove `tokens.ts`, `mood.ts`, and `graph.ts` evaluate in bare Node with ZERO DOM globals installed.
 assert.equal(typeof globalThis.HTMLElement, 'undefined');
 const pureGraph = await import('../graph.ts');
+const pureMood = await import('../mood.ts');
 assert.equal(typeof pureGraph.projectStoreGraph, 'function');
-assert.equal(typeof pureGraph.classifyAgentsMood, 'function');
+assert.equal(typeof pureMood.classifyAgentsMood, 'function');
 const msgStatus = await import('../message_status.ts');
 assert.equal(typeof msgStatus.projectThreadActivity, 'function');
 const actPreview = await import('../activity_preview.ts');
@@ -78,7 +79,15 @@ const [
   { createWidgetRegistry, wrapCapabilityState },
   msgBody,
   emojiCatalog,
-  swarm,
+  swarmIndex,
+  swarmThread,
+  swarmChannelCrud,
+  swarmProvenance,
+  swarmWaiting,
+  swarmSearchTags,
+  swarmAgentCrud,
+  swarmAgentSync,
+  swarmAgentLifecycle,
 ] = await Promise.all([
   import('../../../../ui/core/dispatch.ts'),
   import('../../../../ui/core/state.ts'),
@@ -87,7 +96,27 @@ const [
   import('../message_body.ts'),
   import('../emoji_catalog.ts'),
   import('../index.ts'),
+  import('../thread.ts'),
+  import('../channel_crud.ts'),
+  import('../provenance.ts'),
+  import('../waiting.ts'),
+  import('../search_tags.ts'),
+  import('../agent_crud.ts'),
+  import('../agent_sync.ts'),
+  import('../agent_lifecycle.ts'),
 ]);
+const swarm = {
+  ...pureMood,
+  ...swarmChannelCrud,
+  ...swarmProvenance,
+  ...swarmWaiting,
+  ...swarmSearchTags,
+  ...swarmAgentCrud,
+  ...swarmAgentSync,
+  ...swarmAgentLifecycle,
+  ...swarmThread,
+  ...swarmIndex,
+};
 const {
   AUTHOR_GROUP_WINDOW_MS,
   DEFAULT_OFFLINE_TTL_MS,
@@ -4734,26 +4763,26 @@ describe('Agents CRUD, plugin model catalog & responsive column planner (task-63
     const qProj = swarm.projectAgents(qActors, [], now, { activityById });
     const qById = new Map(qProj.map((a) => [a.id, a]));
     const lookup = (id: string) => hydrated.get(id);
-    const forkAt = pureGraph.resolveAgentActiveThread('working', '', qActors[0], qGraph.messagesById, lookup);
+    const forkAt = pureMood.resolveAgentActiveThread('working', '', qActors[0], qGraph.messagesById, lookup);
     assert.deepEqual(forkAt, { text: 'Please add this tweak', target: { threadId: 'msg-q1', focusId: 'msg-q1-r' }, loaded: true });
     assert.deepEqual(rolePoolMod.formatAgentWorkLine(qById.get('lead-f-8ef642')!, null, forkAt), {
       text: 'Please add this tweak', title: 'Please add this tweak', idle: false, hasLink: true, attention: false,
     });
-    const unloadedAt = pureGraph.resolveAgentActiveThread('working', '', qActors[1], qGraph.messagesById, lookup);
+    const unloadedAt = pureMood.resolveAgentActiveThread('working', '', qActors[1], qGraph.messagesById, lookup);
     assert.equal(unloadedAt?.loaded, false);
     assert.deepEqual(unloadedAt?.target, { threadId: 'msg-missing-1234' });
     assert.equal(qById.get('lead-f-unloaded')!.activeThreadId, 'msg-missing-1234');
     assert.match(rolePoolMod.formatAgentWorkLine(qById.get('lead-f-unloaded')!, null, unloadedAt).text, /^Thread #/);
     assert.deepEqual(
-      pureGraph.resolveAgentActiveThread('working', '', qActors[2], qGraph.messagesById, lookup),
+      pureMood.resolveAgentActiveThread('working', '', qActors[2], qGraph.messagesById, lookup),
       { text: 'Hydrated question?', target: { threadId: 'msg-hyd-root', focusId: 'msg-hyd' }, loaded: true },
     );
-    assert.equal(pureGraph.resolveAgentActiveThread('working', '', qActors[3], qGraph.messagesById, lookup), null);
-    const helperAt = pureGraph.resolveAgentActiveThread('working', 'msg-q1', qActors[4], qGraph.messagesById, lookup);
+    assert.equal(pureMood.resolveAgentActiveThread('working', '', qActors[3], qGraph.messagesById, lookup), null);
+    const helperAt = pureMood.resolveAgentActiveThread('working', 'msg-q1', qActors[4], qGraph.messagesById, lookup);
     assert.deepEqual(helperAt, { text: 'How do forks work? with cache', target: { threadId: 'msg-q1' }, loaded: true });
     assert.equal(rolePoolMod.formatAgentWorkLine(qById.get('helper')!, null, helperAt).text, 'How do forks work? with cache');
     assert.equal(rolePoolMod.formatAgentWorkLine(qById.get('helper')!, null, helperAt).hasLink, true);
-    assert.equal(pureGraph.resolveAgentActiveThread('idle', '', qActors[5], qGraph.messagesById, lookup), null);
+    assert.equal(pureMood.resolveAgentActiveThread('idle', '', qActors[5], qGraph.messagesById, lookup), null);
     const forkDetail = projectAgentDetail({
       requested: 'lead-f-8ef642', agents: qProj, actorNodes: qActors, taskAndReviewNodes: [],
       messagesById: qGraph.messagesById, edges: [], loading: false, offline: false, lookupNode: lookup,
@@ -5874,7 +5903,6 @@ describe('Worker Stop & Resume lifecycle actions (task-156)', () => {
   });
 
   it('encodes HTTP stop/resume, confirms mid-turn stop, deduplicates double-taps, and preserves detail DOM', async () => {
-    const swarm = await import('../index.ts');
     const calls: Array<{ url: string; method: string; body: string }> = [];
     const api = swarm.createHttpAgentsApi({
       getStoreId: () => 'alt',
@@ -14654,7 +14682,7 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
       { id: 'agent:alpha', version: 1, tags: ['actor', 'agent', 'role:lead', 'rust', 'secret:x', 'wl:1'], body: { name: 'alpha', spec: { role: 'lead', model: 'model-alpha' }, meta: { status: 'idle', heartbeat_ms: now } } },
       { id: 'agent:beta', version: 1, tags: ['actor', 'agent', 'role:worker', 'rust'], body: { name: 'beta', spec: { role: 'worker', model: 'model-beta' }, meta: { status: 'blocked', heartbeat_ms: now } } },
     ], [], now);
-    const aItems = searchTags.buildAgentSearchItems(agents);
+    const aItems = swarmAgentSync.buildAgentSearchItems(agents);
     const alphaItem = aItems.find((i) => i.label === '@alpha')!;
     assert.equal(alphaItem.description, 'model-alpha · Idle');
     for (const want of ['idle', 'status:idle', 'role:lead', 'model:model-alpha', 'rust']) {
@@ -14663,9 +14691,9 @@ describe('Page-scoped # tag search & filtering across Chat, thread, and Agents (
     for (const banned of ['actor', 'agent', 'secret:x', 'wl:1']) {
       assert.equal(alphaItem.tags?.includes(banned), false, `alpha leaked ${banned}`);
     }
-    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#attention #rust').map((a) => a.id), ['beta']);
-    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#idle #role:lead').map((a) => a.id), ['alpha']);
-    assert.deepEqual(searchTags.filterAgentsWithTags(agents, 'all', '#secret:x'), []);
+    assert.deepEqual(swarmAgentSync.filterAgentsWithTags(agents, 'all', '#attention #rust').map((a) => a.id), ['beta']);
+    assert.deepEqual(swarmAgentSync.filterAgentsWithTags(agents, 'all', '#idle #role:lead').map((a) => a.id), ['alpha']);
+    assert.deepEqual(swarmAgentSync.filterAgentsWithTags(agents, 'all', '#secret:x'), []);
   });
 
   it('locks PutEdge.kind to closed CanonicalWriteEdgeKind and retries non-main channel legacy/fresh replies under guarded manifests (task-6622)', async () => {
@@ -15805,6 +15833,7 @@ describe('task-6744: <=8 live chat <imp-frame> pool & 0-reload optimistic-ACK ro
     }) as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
 
     // Mount 20 feed embed rows (10 visible in [0..800], 10 offscreen in [900..1900]).
+    await import('../embed_pool.ts');
     const feedRows = Array.from({ length: 20 }, (_, i) => {
       const tag = i % 3 === 0 ? 'html-widget' : 'html-inline';
       const m = baseMsg(`fm-${i}`, `<${tag} title="Feed ${i}"><div>card ${i}</div></${tag}>`);
@@ -15996,6 +16025,7 @@ describe('task-6744: <=8 live chat <imp-frame> pool & 0-reload optimistic-ACK ro
       pendingStatus: 'queued',
       clientOpId: 'cop-ack-1',
     });
+    await import('../embed_pool.ts');
     const el1 = msgBody.renderStreamRow(
       doc as unknown as Document,
       { kind: 'message', key: mOpt.id, message: mOpt, compact: false },
@@ -17097,7 +17127,7 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
 
   it('enforces 80 ms dwell cancel/fire, 0 ms pointerdown, maxConcurrency <= 2, singleFlightGet dedup, P2 top-5 unread & agent prefetch', async (t) => {
     const [pfMod, hist, mentions, pane, crud, { createImpClient }, { signal }] = await Promise.all([
-      import('../search_tags.ts'),
+      import('../embed_pool.ts'),
       import('../history.ts'),
       import('../mentions.ts'),
       import('../agent_pane.ts'),
@@ -17440,7 +17470,7 @@ describe('Instant Loads S5e: inline raster thumbnails & bounded 2-way intent/P2 
 
   it('suppresses and synchronously cancels prefetches on offline/saveData/<=3g/hidden/auth/401/scope/purge/unmount', async (t) => {
     const [pfMod, swr, { IDB_PREFIX, purgeInstance }, { createImpClient }, { signal }] = await Promise.all([
-      import('../search_tags.ts'),
+      import('../embed_pool.ts'),
       import('../channel_mute.ts'),
       import('@imp/core/idb.js'),
       import('@imp/core/host/client.js'),
@@ -18159,6 +18189,589 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
       state.dispose();
     }
   });
+
+  it('task-413: preserves persisted read cursors on live non-Chat boot, resync, partial/older pages, and gates fresh seed + store reset', async () => {
+    const ch = await import('../dist/channels.js');
+    const hist = await import('../dist/history.js');
+    const distStatus = await import('../dist/message_status.js');
+    const distBody = await import('../dist/message_body.js');
+    const distFeedRead = await import('../dist/feed_read.js');
+    const distBus = await import('../dist/bus.js');
+    const { signal } = await import('@imp/core/reactive.js');
+
+    const base = 1_798_000_000_000;
+    const savedCh = {
+      v: 1, sid: 'default', b: base + 5_000, bf: true,
+      t: { main: { s: base + 6_000, h: ['m-6'] }, 'imp::ops': { s: base + 5_500, f: true } },
+    };
+    const savedTh = {
+      v: 1, sid: 'default', b: base + 5_000, bh: ['m-5a', 'm-5b'],
+      t: { 'm-1': { s: base + 7_000, h: ['r-7'] } },
+      c: { 'imp::ops': { s: base + 5_800, f: true } },
+    };
+
+    const makeFakeDoc = (emitted: Array<{ count: number; mentions: number }>) => {
+      const listeners = new Map<string, Set<(ev: Event) => void>>();
+      return {
+        defaultView: null,
+        visibilityState: 'visible',
+        addEventListener(type: string, fn: (ev: Event) => void, opts?: { signal?: AbortSignal }) {
+          let set = listeners.get(type);
+          if (!set) { set = new Set(); listeners.set(type, set); }
+          set.add(fn);
+          opts?.signal?.addEventListener('abort', () => set!.delete(fn), { once: true });
+        },
+        removeEventListener(type: string, fn: (ev: Event) => void) { listeners.get(type)?.delete(fn); },
+        dispatchEvent(ev: Event) {
+          const d = (ev as CustomEvent<{ view?: string; count?: number; mentions?: number }>).detail;
+          if (ev.type === ch.CHAT_VIEW_UNREAD_EVENT && d?.view === 'chat' && typeof d.count === 'number') {
+            emitted.push({ count: d.count, mentions: d.mentions ?? 0 });
+          }
+          for (const fn of [...(listeners.get(ev.type) ?? [])]) fn(ev);
+          return true;
+        },
+      } as unknown as Document;
+    };
+
+    // 1. Live non-Chat boot (subscribeStoreDelta, owners === 0, empty liveMessages) must preserve
+    //    { b, bf, bh, t, c } across boot and gap_exceeded/schema_changed/cursor_ahead resync,
+    //    count live arrivals strictly after cursor, and reset only on store_changed.
+    {
+      const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-a' });
+      const seedAc = new AbortController();
+      await transport.commit({
+        storeId: 'default',
+        clientOpId: 't413-ch',
+        preconditions: [],
+        ops: [{ PutNode: { id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true } } }],
+      }, seedAc.signal);
+      const chKey = `widget:swarm.feed:${hist.CHANNEL_READ_STORAGE_KEY}`;
+      const thKey = `widget:swarm.feed:${distStatus.THREAD_READ_STORAGE_KEY}`;
+      const savedLocal: Record<string, unknown> = {
+        [chKey]: structuredClone(savedCh),
+        [thKey]: structuredClone(savedTh),
+        'swarm.read.v1': { main: base + 6_000 },
+      };
+      const bgState = createState({
+        transport,
+        storeId: 'default',
+        storage: {
+          async load() { return { meta: null, nodes: [], rows: [], edges: [], outbox: [], localPersisted: structuredClone(savedLocal) as never }; },
+          async saveCheckpoint() {},
+          async saveOutbox() {},
+          async saveLocal(k, v) { if (v === undefined) delete savedLocal[k]; else savedLocal[k] = structuredClone(v); },
+          async clearRemoteCache() {},
+          async purge() {},
+          close() {},
+        },
+        channelFactory: null,
+        url: null,
+        retryBaseMs: 10,
+      });
+      const deltaSubs = new Set<(ev: Record<string, unknown>) => void>();
+      const emitDelta = (ev: Record<string, unknown>) => { for (const fn of [...deltaSubs]) fn(ev); };
+      const emitted: Array<{ count: number; mentions: number }> = [];
+      const bgDoc = makeFakeDoc(emitted);
+      const bgAc = new AbortController();
+      swarm.registerWidgets(createWidgetRegistry({ dispatcher: createDispatcher() }), {
+        state: bgState,
+        document: bgDoc,
+        signal: bgAc.signal,
+        getViewerUserName: () => 'alex',
+        subscribeStoreDelta: ((fn: (ev: Record<string, unknown>) => void) => {
+          deltaSubs.add(fn);
+          return () => { deltaSubs.delete(fn); };
+        }) as never,
+      });
+      try {
+        await bgState.ready;
+        for (let i = 0; i < 50 && emitted.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.ok(emitted.length > 0, 'background publisher settled');
+        assert.deepEqual(emitted[emitted.length - 1], { count: 0, mentions: 0 });
+        assert.deepEqual(savedLocal[chKey], savedCh, 'live non-Chat boot must not wipe channelRead');
+        assert.deepEqual(savedLocal[thKey], savedTh, 'live non-Chat boot must not wipe threadRead');
+
+        // Old edited message (<= cursor) stays read; new message (> cursor) with @alex increments unread.
+        emitDelta({
+          kind: 'delta', txSeq: 2, lastSeq: 2,
+          ops: [
+            { kind: 'put_node', node: { id: 'm-old', version: 2, updated_at: base + 4_000, owner: 'agent:lead', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'old @alex', created_at: base + 4_000 } } },
+            { kind: 'put_node', node: { id: 'm-new', version: 1, updated_at: base + 8_000, owner: 'agent:lead', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'hi @alex', created_at: base + 8_000 } } },
+          ],
+        });
+        assert.deepEqual(emitted[emitted.length - 1], { count: 1, mentions: 1 });
+
+        // Non-rotation SSE resyncs preserve persisted cursors intact.
+        for (const reason of ['gap_exceeded', 'schema_changed', 'cursor_ahead'] as const) {
+          emitDelta({ kind: 'resync', reason, storeUid: 'uid-a', headSeq: 0 });
+          await new Promise((r) => setTimeout(r, 5));
+          assert.deepEqual(savedLocal[chKey], savedCh, `${reason} resync must preserve channelRead`);
+          assert.deepEqual(savedLocal[thKey], savedTh, `${reason} resync must preserve threadRead`);
+        }
+
+        // Genuine store_changed resets persisted read cursors & swarm.read.v1 without seeding b: 0.
+        emitDelta({ kind: 'resync', reason: 'store_changed', storeUid: 'uid-b', headSeq: 0 });
+        await new Promise((r) => setTimeout(r, 5));
+        assert.equal(savedLocal[chKey], undefined, 'store_changed clears channelRead until new feed loads');
+        assert.equal(savedLocal[thKey], undefined, 'store_changed clears threadRead until new feed loads');
+        assert.equal(savedLocal['swarm.read.v1'], undefined, 'store_changed clears swarm.read.v1');
+      } finally {
+        bgAc.abort();
+        seedAc.abort();
+        bgState.dispose();
+      }
+    }
+
+    // 2. Fresh client on live non-Chat boot must NOT seed b: 0 before /api/feed hydrates.
+    {
+      const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-fresh' });
+      const savedLocal: Record<string, unknown> = {};
+      const bgState = createState({
+        transport,
+        storeId: 'default',
+        storage: {
+          async load() { return { meta: null, nodes: [], rows: [], edges: [], outbox: [], localPersisted: {} }; },
+          async saveCheckpoint() {},
+          async saveOutbox() {},
+          async saveLocal(k, v) { if (v === undefined) delete savedLocal[k]; else savedLocal[k] = structuredClone(v); },
+          async clearRemoteCache() {},
+          async purge() {},
+          close() {},
+        },
+        channelFactory: null,
+        url: null,
+        retryBaseMs: 10,
+      });
+      const emitted: Array<{ count: number; mentions: number }> = [];
+      const bgAc = new AbortController();
+      swarm.registerWidgets(createWidgetRegistry({ dispatcher: createDispatcher() }), {
+        state: bgState,
+        document: makeFakeDoc(emitted),
+        signal: bgAc.signal,
+        getViewerUserName: () => 'alex',
+        subscribeStoreDelta: (() => () => {}) as never,
+      });
+      try {
+        await bgState.ready;
+        for (let i = 0; i < 50 && emitted.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+        assert.equal(savedLocal[`widget:swarm.feed:${hist.CHANNEL_READ_STORAGE_KEY}`], undefined, 'fresh live non-Chat boot must not seed channelRead b: 0');
+        assert.equal(savedLocal[`widget:swarm.feed:${distStatus.THREAD_READ_STORAGE_KEY}`], undefined, 'fresh live non-Chat boot must not seed threadRead b: 0');
+      } finally {
+        bgAc.abort();
+        bgState.dispose();
+      }
+    }
+
+    // 3. resolveReadSeedGate matrix.
+    const resolveGate = (hist as Record<string, unknown>)['resolveReadSeedGate'] as (i: Record<string, unknown>) => Record<string, unknown>;
+    assert.equal(typeof resolveGate, 'function');
+    assert.deepEqual(resolveGate({ complete: true, live: true, hasMore: true, itemCount: 0, historyFetched: false, localReady: true }), { canSeed: false, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: true, hasMore: true, itemCount: 1, historyFetched: false, localReady: true }), { canSeed: false, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: true, hasMore: true, itemCount: 0, historyFetched: true, localReady: false }), { canSeed: false, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: true, hasMore: true, itemCount: 0, historyFetched: true, localReady: true, storeUid: ' u1 ' }), { canSeed: true, partial: true, storeUid: 'u1' });
+    assert.deepEqual(resolveGate({ complete: true, live: false, hasMore: true, itemCount: 0, historyFetched: false }), { canSeed: false, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: false, hasMore: true, itemCount: 100, historyFetched: false }), { canSeed: true, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: false, hasMore: false, nextCursor: 'c1', itemCount: 0 }), { canSeed: false, partial: true });
+    assert.deepEqual(resolveGate({ complete: true, live: false, hasMore: false, nextCursor: null, itemCount: 0 }), { canSeed: true, partial: false });
+
+    // 4. ThreadReadStore.seed: partial preserves ahead-of-page cursors & leaves verifiedInitial open
+    //    for later authoritative full-store reset; storeUid adopts then re-seeds on rotation;
+    //    partial legacy watermark > headSeq preserved; headMarkers covers replySummaries on fresh seed.
+    {
+      const ac = new AbortController();
+      const p = signal<import('../../../../ui/core/state.ts').JsonValue>(structuredClone(savedTh));
+      const s = distStatus.createThreadReadStore();
+      s.bind(p, ac.signal);
+      assert.equal(s.seed({ storeId: 'default', messagesById: new Map(), headSeq: 0, complete: true, partial: true } as never), false);
+      assert.deepEqual(s.state.peek(), savedTh);
+      assert.equal(s.seed({ storeId: 'default', messagesById: new Map([['o1', { id: 'o1', seq: base + 1_000, author: 'lead', pending: false }]]), headSeq: base + 1_000, complete: true, partial: true } as never), false);
+      assert.deepEqual(s.state.peek(), savedTh);
+      // Authoritative full-store snapshot strictly behind cur.b still triggers aheadOnBoot.
+      assert.equal(s.seed({ storeId: 'default', messagesById: new Map([['l1', { id: 'l1', seq: base + 300, author: 'lead', pending: false }]]), headSeq: base + 300, complete: true }), true);
+      assert.equal(s.state.peek()?.b, base + 300);
+      assert.deepEqual(s.state.peek()?.t, {});
+      assert.equal(s.state.peek()?.c, undefined);
+
+      // storeUid adoption preserves cursor; rotation re-seeds even when partial.
+      const sUid = distStatus.createThreadReadStore();
+      sUid.bind(signal<import('../../../../ui/core/state.ts').JsonValue>(structuredClone(savedTh)), ac.signal);
+      assert.equal(sUid.seed({ storeId: 'default', messagesById: new Map(), headSeq: 0, complete: true, partial: true, storeUid: 'uid-1' } as never), true);
+      assert.deepEqual(sUid.state.peek(), { ...savedTh, uid: 'uid-1' });
+      assert.equal(sUid.seed({ storeId: 'default', messagesById: new Map([['n1', { id: 'n1', seq: base + 50, author: 'lead', pending: false }]]), headSeq: base + 50, complete: true, partial: true, storeUid: 'uid-2' } as never), true);
+      assert.deepEqual(sUid.state.peek(), { v: 1, sid: 'default', uid: 'uid-2', b: base + 50, bh: ['n1'], t: {} });
+
+      // Partial seed keeps legacy watermark > older channel headSeq in same seq space.
+      const sWm = distStatus.createThreadReadStore();
+      sWm.seed({ storeId: 'default', messagesById: new Map(), headSeq: base + 1_000, complete: true, partial: true, watermark: base + 5_000 } as never);
+      assert.deepEqual(sWm.state.peek(), { v: 1, sid: 'default', b: base + 5_000, bf: true, t: {} });
+
+      // Fresh client attachFeedThreadUnread waits for seedGate and covers replySummaries head (0 false unread/mention).
+      const bus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      const persisted = signal<unknown>(null);
+      const proj = signal({
+        graph: projectStoreGraph([], [], { selfId: 'alex' }),
+        completeness: 'complete',
+        queryHasMore: true,
+        queryNextCursor: null,
+        selfId: 'alex',
+      });
+      const gate = signal({ canSeed: false, partial: true });
+      const tu = distBody.attachFeedThreadUnread({
+        ctx: { signal: ac.signal, owner: undefined, state: { local: () => persisted, sync: { peek: () => ({ storeId: 'default' }) } } } as never,
+        bus,
+        feed: { querySelector: () => null } as unknown as ParentNode,
+        projection: proj,
+        seedGate: gate,
+        activeChannel: signal('main'),
+        registered: signal([]),
+        getSeedWatermark: () => null,
+        now: () => base + 10_000,
+        onChange: () => {},
+      } as never);
+      assert.equal(persisted.peek(), null, 'unfetched live feed must not seed threadRead');
+      const sums = new Map([['r0', {
+        count: 1, lastReplyAt: base + 9_000, lastReplyId: 'rep-1', authors: ['agent:lead'],
+        replies: [{ id: 'rep-1', seq: base + 9_000, author: 'agent:lead', mentions: ['alex'] }],
+      }]]);
+      const rootNode: NodeRecord = { id: 'r0', version: 1, updated_at: base + 1_000, owner: 'agent:lead', tags: ['message'], body: { author: 'agent:lead', text: 'root', created_at: base + 1_000 } };
+      proj.value = { graph: projectStoreGraph([rootNode], [], { selfId: 'alex', replySummaries: sums }), completeness: 'complete', queryHasMore: true, queryNextCursor: null, selfId: 'alex' };
+      gate.value = { canSeed: true, partial: true };
+      assert.equal(tu.get('r0'), 0, 'fresh seed covers historical reply summary');
+      assert.equal(tu.getMentions('r0'), 0, 'fresh seed produces 0 false unread mention');
+      assert.equal(distStatus.acquireThreadReadStore(bus).state.peek()?.b, base + 9_000);
+
+      // attachFeedChannelRead does not set wasEmpty/auto-mark offline arrivals while seedGate.canSeed is false.
+      const rBus = {};
+      const rCh = signal<unknown>(structuredClone(savedCh));
+      const rLegacy = signal<number>(-1);
+      const noopEl = { hidden: false, isConnected: true, clientHeight: 500, clientWidth: 500, closest: () => null, addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500, width: 500 }) };
+      const sc = { ...noopEl, scrollTop: 0, scrollHeight: 100, clientHeight: 500, dispatchEvent() { return true; } };
+      const fakeFeed = { ...noopEl, scrollerElement: sc, pinned: signal(true), unreadAfterKey: null, jumpToLatest() {}, scrollToItem: () => true };
+      let pill = -1;
+      const ctrl = distFeedRead.attachFeedChannelRead({
+        doc: { visibilityState: 'visible', addEventListener() {}, defaultView: null } as unknown as Document,
+        wrap: noopEl as unknown as HTMLElement,
+        feed: fakeFeed as never,
+        ctx: {
+          signal: ac.signal,
+          owner: undefined,
+          state: {
+            sync: { peek: () => ({ storeId: 'default' }) },
+            local: (_s: string, k: string) => (k === hist.CHANNEL_READ_STORAGE_KEY ? rCh : rLegacy),
+          },
+        } as never,
+        bus: rBus,
+        startKey: '__start__',
+        paramReadSig: signal<number | null>(null),
+        inChatSig: signal(true),
+        onUnreadUi: (n: number) => { pill = n; },
+        onSyncChannels: () => {},
+        onBump: () => {},
+      });
+      ctrl.syncRender({
+        channel: 'main', channelMessages: [], rows: [], messagesById: new Map(), headSeq: 0,
+        complete: true, seedGate: { canSeed: false, partial: true }, selfId: 'alex',
+        hasFilter: false, isHydrating: false, isEmpty: true, streamChanged: false, followSend: false,
+        focusKey: null, usedDivider: null, applyItems: () => {},
+      } as never);
+      assert.deepEqual(rCh.peek(), savedCh, 'unfetched offline-empty render preserves channelRead');
+      const offMsg: NodeRecord = { id: 'm-off', version: 1, updated_at: base + 9_000, owner: 'agent:lead', tags: ['message'], body: { author: 'agent:lead', text: 'offline arrival', created_at: base + 9_000 } };
+      const offG = projectStoreGraph([offMsg], [], { selfId: 'alex' });
+      const offRows = swarm.buildOmniRows(offG.omniMessages, { selfId: 'alex' });
+      ctrl.syncRender({
+        channel: 'main', channelMessages: offG.omniMessages, rows: offRows.rows, messagesById: offG.messagesById,
+        headSeq: offG.headSeq, complete: true, seedGate: { canSeed: true, partial: true }, selfId: 'alex',
+        hasFilter: false, isHydrating: false, isEmpty: false, streamChanged: true, followSend: false,
+        focusKey: null, usedDivider: null, applyItems: () => {},
+      } as never);
+      assert.equal(pill, 1, 'offline arrival after unfetched empty state stays unread');
+      ac.abort();
+    }
+  });
+
+  it('task-413: merges server ui_read_markers monotonically without echo commits and isolates on purge/principal/store switch', async () => {
+    const outboxMod = await import('../dist/outbox.js') as Record<string, unknown>;
+    const hist = await import('../dist/history.js');
+    const distStatus = await import('../dist/message_status.js');
+    const distBus = await import('../dist/bus.js');
+    const { batch, signal } = await import('@imp/core/reactive.js');
+    const { purgeInstance } = await import('@imp/core/idb.js');
+
+    const merge = outboxMod['mergeServerReadMarkers'] as (opts: Record<string, unknown>) => boolean;
+    const bindReset = outboxMod['bindReadStoreReset'] as (opts: Record<string, unknown>) => void;
+    assert.equal(typeof merge, 'function');
+    assert.equal(typeof bindReset, 'function');
+
+    const base = 1_798_000_000_000;
+    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-1' });
+    transport.setFaults({ offline: true });
+    const state = createState({ transport, storeId: 'default', channelFactory: null, url: null, retryBaseMs: 10 });
+    const ac = new AbortController();
+    try {
+      await state.ready;
+      const bus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      const chRead = hist.acquireChannelReadStore(bus);
+      const thRead = distStatus.acquireThreadReadStore(bus);
+      const chSig = signal<import('../../../../ui/core/state.ts').JsonValue>({
+        v: 1, sid: 'default', b: base + 100, bf: true,
+        t: { main: { s: base + 300, h: ['m-3'] }, 'imp::ops': { s: base + 900, f: true } },
+      });
+      const thSig = signal<import('../../../../ui/core/state.ts').JsonValue>({
+        v: 1, sid: 'default', b: base + 100, bf: true,
+        t: { 't-1': { s: base + 200, h: ['r-2'] } },
+      });
+      chRead.bind(chSig, ac.signal);
+      thRead.bind(thSig, ac.signal);
+      const bindOb = outboxMod['bindSwarmOutboxState'] as typeof swarm.bindSwarmOutboxState;
+      const attachSync = outboxMod['attachReadMarkerSync'] as typeof swarm.attachReadMarkerSync;
+      bindOb(bus, state as never, ac.signal);
+      attachSync({ state: state as never, channelRead: chRead, threadRead: thRead, getViewerUserName: () => 'alice', signal: ac.signal });
+
+      // 1. Same-seq preserves `h`, newer local `imp::ops` is never rewound, wrong seq-space & proto ignored,
+      //    passive `main` does NOT raise `threadRead.c` when `b > 0`, `threads:design` does, and 0 echo commits even inside outer batch().
+      const raw = JSON.parse(JSON.stringify({
+        main: base + 300,
+        'channel:imp::ops': base + 400,
+        'channel:design': base + 500,
+        'threads:design': base + 450,
+        'thread:t-1': base + 200,
+        'thread:t-2': base + 600,
+        'thread:mono-stale': 42,
+        'unknown:foo': base + 999,
+      })) as Record<string, number>;
+      Object.defineProperty(raw, '__proto__', { value: base + 9999, enumerable: true });
+      batch(() => {
+        merge({ bus, channelRead: chRead, threadRead: thRead, markers: raw, storeId: 'default', storeUid: 'uid-1', channel: 'main', refSeq: base + 500 });
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(chRead.cursorFor('main'), { s: base + 300, h: ['m-3'] }, 'same-seq server marker preserves head IDs');
+      assert.deepEqual(chRead.cursorFor('imp::ops'), { s: base + 900, f: true }, 'newer local cursor never rewound');
+      assert.deepEqual(chRead.cursorFor('design'), { s: base + 500, f: true });
+      assert.equal(thRead.channelFloor('main'), null, 'passive main cursor must not raise thread floor when b > 0');
+      assert.deepEqual(thRead.channelFloor('design'), { s: base + 450, f: true });
+      assert.deepEqual(thRead.cursorFor('t-1'), { s: base + 200, h: ['r-2'] });
+      assert.deepEqual(thRead.cursorFor('t-2'), { s: base + 600, f: true });
+      assert.equal(thRead.cursorFor('mono-stale')?.s, base + 100, 'mismatched seq-space marker ignored');
+      assert.equal(state.outbox.peek().length, 0, 'merging server markers must emit 0 echo commits');
+
+      // `channel:main` combines monotonically with `main` (still 0 echo).
+      merge({ bus, channelRead: chRead, threadRead: thRead, markers: { main: base + 350, 'channel:main': base + 700 }, storeId: 'default', storeUid: 'uid-1', channel: 'main', refSeq: base + 700 });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(chRead.cursorFor('main'), { s: base + 700, f: true });
+      assert.equal(thRead.channelFloor('main'), null);
+      assert.equal(state.outbox.peek().length, 0);
+
+      // Explicit threadRead.markChannelRead emits `threads:main` (not `main`).
+      thRead.markChannelRead('main', [{ id: '', seq: base + 800, author: '', pending: false }]);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(state.outbox.peek().map((e) => e.coalesceKey), ['read:threads:main']);
+
+      // 2. Legacy b === 0 wipe recovery vs passive-scroll reload (where channelRead is already at server seq).
+      const wCh = distStatus.createThreadReadStore();
+      const wTh = distStatus.createThreadReadStore();
+      wCh.restore({ v: 1, sid: 'default', b: 0, t: {} });
+      wTh.restore({ v: 1, sid: 'default', b: 0, t: {} });
+      merge({ channelRead: wCh, threadRead: wTh, markers: { main: base + 500, 'channel:ops': base + 400, 'threads:ops': base + 200, 'thread:t1': base + 600 }, storeId: 'default', channel: 'main', refSeq: base + 600 });
+      assert.deepEqual(wCh.cursorFor('main'), { s: base + 500, f: true });
+      assert.deepEqual(wTh.channelFloor('main'), { s: base + 500, f: true }, 'wiped b:0 recovers legacy main thread floor');
+      assert.deepEqual(wTh.channelFloor('ops'), { s: base + 200, f: true }, 'explicit threads:ops wins over legacy channel:ops');
+      assert.deepEqual(wTh.cursorFor('t1'), { s: base + 600, f: true });
+
+      const pCh = distStatus.createThreadReadStore();
+      const pTh = distStatus.createThreadReadStore();
+      pCh.restore({ v: 1, sid: 'default', b: 0, t: { main: { s: base + 500, h: ['m5'] } } });
+      pTh.restore({ v: 1, sid: 'default', b: 0, t: {} });
+      merge({ channelRead: pCh, threadRead: pTh, markers: { main: base + 500 }, storeId: 'default', channel: 'main', refSeq: base + 500 });
+      assert.equal(pTh.channelFloor('main'), null, 'passive-scroll reload on b:0 store keeps unread threads unread');
+
+      // 3. Missing local (null) initializes from active-channel server marker so newer messages stay unread,
+      //    and skips init when only a thread marker exists (so seed() still seeds to loaded head).
+      const mCh = distStatus.createThreadReadStore();
+      const mTh = distStatus.createThreadReadStore();
+      merge({ channelRead: mCh, threadRead: mTh, markers: { main: base + 300, 'channel:ops': base + 150, 'threads:main': base + 200, 'thread:t1': base + 250 }, storeId: 'default', storeUid: 'uid-1', channel: 'main', refSeq: base + 400 });
+      assert.deepEqual(mCh.cursorFor('main'), { s: base + 300, f: true });
+      assert.deepEqual(mCh.cursorFor('ops'), { s: base + 150, f: true });
+      assert.deepEqual(mTh.cursorFor('t1', null, 'main'), { s: base + 250, f: true });
+      assert.deepEqual(mTh.cursorFor('t-other', null, 'main'), { s: base + 200, f: true });
+
+      const tOnlyCh = distStatus.createThreadReadStore();
+      const tOnlyTh = distStatus.createThreadReadStore();
+      merge({ channelRead: tOnlyCh, threadRead: tOnlyTh, markers: { 'thread:t1': base + 900 }, storeId: 'default', channel: 'main', refSeq: base + 400 });
+      assert.equal(tOnlyCh.state.peek(), null);
+      assert.equal(tOnlyTh.state.peek(), null);
+      tOnlyTh.seed({ storeId: 'default', messagesById: new Map(), headSeq: base + 400, complete: true, partial: true } as never);
+      assert.equal(tOnlyTh.state.peek()?.b, base + 400);
+      assert.deepEqual(tOnlyTh.cursorFor('t1'), { s: base + 900, f: true });
+
+      // 4. Stale cached storeUid mismatch is ignored; fresh network storeUid mismatch resets & applies new markers.
+      assert.equal(merge({ channelRead: mCh, threadRead: mTh, markers: { main: base + 999 }, storeId: 'default', storeUid: 'uid-old', channel: 'main', refSeq: base + 999, fromCache: true }), false);
+      assert.equal(mCh.cursorFor('main')?.s, base + 300);
+      merge({ channelRead: mCh, threadRead: mTh, markers: { main: base + 20 }, storeId: 'default', storeUid: 'uid-2', channel: 'main', refSeq: base + 50, fromCache: false });
+      assert.equal(mCh.cursorFor('main')?.s, base + 20);
+      assert.equal((mCh.state.peek() as { uid?: string } | null)?.uid, 'uid-2');
+
+      // 5. Scope guard preserves `user -> alice`, wipes on `alice -> bob`, storeId switch, and purgeInstance.
+      const viewerSig = signal('user');
+      const syncSig = signal({ storeId: 'default', phase: 'live' as const });
+      const sBus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      const sCh = hist.acquireChannelReadStore(sBus);
+      const sTh = distStatus.acquireThreadReadStore(sBus);
+      sCh.restore({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+      sTh.restore({ v: 1, sid: 'default', b: base + 100, bf: true, t: {} });
+      bindReset({
+        bus: sBus, channelRead: sCh, threadRead: sTh, sync: syncSig,
+        getViewer: () => viewerSig.value,
+        getPartition: () => ({ instanceId: 'inst-t413', principalHash: 'ph-a', storeId: syncSig.value.storeId }),
+        signal: ac.signal,
+      });
+      viewerSig.value = 'alice';
+      assert.equal(sCh.state.peek()?.b, base + 100, 'generic user -> alice must not wipe');
+      viewerSig.value = 'bob';
+      assert.equal(sCh.state.peek(), null, 'alice -> bob wipes channelRead');
+      assert.equal(sTh.state.peek(), null, 'alice -> bob wipes threadRead');
+      sCh.restore({ v: 1, sid: 'default', b: base + 200, bf: true, t: {} });
+      syncSig.value = { storeId: 'secondary', phase: 'live' };
+      assert.equal(sCh.state.peek(), null, 'storeId switch wipes channelRead');
+      sCh.restore({ v: 1, sid: 'secondary', b: base + 300, bf: true, t: {} });
+      await purgeInstance('inst-other', { indexedDB: null, localStorage: null, sessionStorage: null });
+      assert.equal(sCh.state.peek()?.b, base + 300, 'unrelated instance purge ignored');
+      await purgeInstance('inst-t413', { indexedDB: null, localStorage: null, sessionStorage: null });
+      assert.equal(sCh.state.peek(), null, 'matching instance purge wipes channelRead');
+
+      // 6. createHttpHistoryApi parses read_markers & store_uid strictly.
+      const api = hist.createHttpHistoryApi({
+        fetchFn: (async () => new Response(JSON.stringify({
+          ok: true, channel: 'main', posts: [], edges: [], has_more: false, next_cursor: null,
+          store_uid: 'uid-feed',
+          read_markers: { main: 123, 'thread:t1': 456, bad_neg: -1, bad_flt: 1.5, bad_str: '9' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+      });
+      const page = await api.fetchPage({ scope: { kind: 'channel', channel: 'main' }, cursor: null, limit: 75, signal: ac.signal }) as unknown as Record<string, unknown>;
+      assert.equal(page['storeUid'], 'uid-feed');
+      assert.deepEqual(page['readMarkers'], { main: 123, 'thread:t1': 456 });
+    } finally {
+      ac.abort();
+      state.dispose();
+    }
+  });
+
+  it('task-413: keeps read-cursor sync in P0 under deferred P1 scheduler and lazy-loads agents.js', async () => {
+    const [distBus, distHist, distFeedRead, distStatus, distOutbox, distIdx, distPane, distAgents, { batch, signal }, { createQueue }] = await Promise.all([
+      import('../dist/bus.js'),
+      import('../dist/history.js'),
+      import('../dist/feed_read.js'),
+      import('../dist/message_status.js'),
+      import('../dist/outbox.js'),
+      import('../dist/index.js'),
+      import('../dist/agent_pane.js'),
+      import('../dist/agents.js'),
+      import('@imp/core/reactive.js'),
+      import('@imp/core/queue.js'),
+    ]);
+
+    const base = 1_798_000_000_000;
+    const queue = createQueue({
+      host: {
+        now: () => 0,
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        isHidden: () => false,
+        onVisibilityChange: () => () => {},
+      },
+    });
+    const sched = queue.createEffectScheduler({ install: true });
+    const ac = new AbortController();
+    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-1' });
+    transport.setFaults({ offline: true });
+    const state = createState({ transport, storeId: 'default', channelFactory: null, url: null, retryBaseMs: 10 });
+    try {
+      await state.ready;
+      const bus = distBus.acquireSwarmBus({ defaultView: null } as unknown as Document, ac.signal);
+      const chRead = distHist.acquireChannelReadStore(bus);
+      const thRead = distStatus.acquireThreadReadStore(bus);
+      const chSig = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+      const thSig = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+      chRead.bind(chSig, ac.signal);
+      thRead.bind(thSig, ac.signal);
+      distOutbox.bindSwarmOutboxState(bus, state as never, ac.signal);
+      distOutbox.attachReadMarkerSync({
+        state: state as never, channelRead: chRead, threadRead: thRead, getViewerUserName: () => 'alice', signal: ac.signal,
+      });
+      distOutbox.bindReadStoreReset({
+        bus, state: state as never, channelRead: chRead, threadRead: thRead, signal: ac.signal,
+      });
+
+      let resolveReady!: () => void;
+      const ready = new Promise<void>((r) => { resolveReady = r; });
+      distBus.bindBusLocalReady(bus, { ready, sync: signal({ phase: 'connecting' }) }, ac.signal);
+      assert.equal(bus.localReady.peek(), false);
+
+      const metaQ = distFeedRead.createFeedReadMetaQueue({
+        bus, getStoreId: () => 'default', isBlocked: () => false, onReset: () => {}, signal: ac.signal,
+      });
+      const mkPage = (readMarkers: Record<string, number>, storeUid = 'uid-1') => ({
+        root: null, items: [], edges: [], hasMore: false, nextCursor: null, storeUid, readMarkers,
+      });
+      const scope = { kind: 'channel' as const, channel: 'main' };
+      metaQ.onPageMeta(mkPage({ main: base + 200, 'channel:early': base + 600 }), scope, true);
+      assert.equal(metaQ.pending.peek(), true);
+
+      // Simulate IDB localPersisted hydration right before state.ready resolves, with P1 rAF held.
+      batch(() => {
+        chSig.value = { v: 1, sid: 'default', b: base + 500, bf: true, t: { ops: { s: base + 900, f: true } } };
+        thSig.value = { v: 1, sid: 'default', b: base + 500, bf: true, t: {} };
+      });
+      resolveReady();
+      await ready;
+      await Promise.resolve();
+      assert.equal(bus.localReady.peek(), true);
+
+      // Fresh /api/feed arrives in a microtask before the first P1 rAF fires: must not rewind local cursors.
+      metaQ.onPageMeta(mkPage({ main: base + 300, 'channel:design': base + 700 }), scope, false);
+      assert.equal(metaQ.pending.peek(), false, 'queued page meta drains in P0 before rAF');
+      assert.equal(chRead.state.peek()?.b, base + 500, 'newer local base must survive pre-rAF server merge');
+      assert.deepEqual(chRead.cursorFor('ops'), { s: base + 900, f: true }, 'newer local ops cursor preserved');
+      assert.deepEqual(chRead.cursorFor('early'), { s: base + 600, f: true }, 'queued cached marker merged');
+      assert.deepEqual(chRead.cursorFor('design'), { s: base + 700, f: true }, 'fresh server marker merged');
+      assert.equal(state.outbox.peek().length, 0, 'zero echo commits on P0 hydration + merge');
+
+      // Store reset wipes read stores and resets attachReadMarkerSync seen-set synchronously before rAF.
+      bus.liveStoreResetGen.value = bus.liveStoreResetGen.peek() + 1;
+      assert.equal(chRead.state.peek(), null, 'store_changed wipes channelRead in P0 before rAF');
+      assert.equal(thRead.state.peek(), null, 'store_changed wipes threadRead in P0 before rAF');
+      chRead.restore({ v: 1, sid: 'default', b: base + 10, bf: true, t: {} });
+      chRead.markThreadRead('design', [{ id: 'm-new', seq: base + 20, author: 'agent:lead', pending: false }]);
+      await Promise.resolve();
+      assert.ok(
+        state.outbox.peek().some((e) => e.coalesceKey === 'read:channel:design'),
+        'post-reset lower read marker still enqueues when reset + re-seed happen before rAF',
+      );
+      queue.flushSync();
+    } finally {
+      ac.abort();
+      state.dispose();
+      sched.detach();
+      queue.dispose();
+    }
+
+    // swarm.agents stays out of the eager dist/index.js static-import closure with a single shared manifest.
+    const idxJs = readFileSync(join(SWARM_UI_ROOT, 'dist', 'index.js'), 'utf8');
+    assert.doesNotMatch(idxJs, /\bfrom\s*['"]\.\/agents\.js['"]/, 'dist/index.js must not statically import ./agents.js');
+    assert.match(idxJs, /\bimport\(['"]\.\/agents\.js['"]\)/, 'dist/index.js must lazy-import ./agents.js');
+    assert.equal(distIdx.SWARM_AGENTS_MANIFEST, distAgents.SWARM_AGENTS_MANIFEST);
+    assert.equal(
+      (distPane as Record<string, unknown>)['SWARM_AGENTS_PARAMS_SCHEMA'],
+      distAgents.SWARM_AGENTS_PARAMS_SCHEMA,
+    );
+    const aborted = new AbortController();
+    aborted.abort();
+    assert.equal(
+      distIdx.createSwarmAgentsFactory()({} as HTMLElement, { signal: aborted.signal } as never),
+      undefined,
+    );
+  });
 });
 
 describe('Chat single-layer spacing, alignment & compact action-pill CSS contract (task-412)', () => {
@@ -18221,5 +18834,72 @@ describe('Chat single-layer spacing, alignment & compact action-pill CSS contrac
       .join('\n');
     const allGz = gzipSync(Buffer.from(stripForGzip(allCss, true), 'utf8'), { level: 9 }).byteLength;
     assert.ok(allGz < 8192, `expected combined Swarm CSS strictly < 8192 B, got ${allGz} B`);
+  });
+});
+
+describe('M1.3b: swarm/ui eager barrel elimination & lazy subview boundaries (task-6894)', () => {
+  it('keeps all 19 non-chat/overlay modules out of dist/index.js static closure and buffers pending waiting deltas', async () => {
+    const distDir = resolve(fileURLToPath(import.meta.url), '..', '..', 'dist');
+    const importRe = /(?:import|export)\s*(?:[^;'"]*?\s+from\s*)?['"](\.\/[^'"]+)['"]/g;
+    const seen = new Set<string>();
+    const queue = ['index.js'];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const src = readFileSync(resolve(distDir, cur), 'utf8');
+      for (const m of src.matchAll(importRe)) {
+        if (src.slice(m.index, m.index + 7) === 'import(') continue;
+        const rel = m[1]!.slice(2);
+        const name = rel.endsWith('.js') ? rel : `${rel}.js`;
+        if (!seen.has(name)) queue.push(name);
+      }
+    }
+    const mustBeLazy = [
+      'agent_crud.js', 'agent_detail.js', 'agent_detail_rows.js', 'agent_lifecycle.js',
+      'agent_pane.js', 'agent_sync.js', 'agents.js', 'agents_pet.js',
+      'channel_crud.js', 'embed_pool.js', 'emoji_catalog.js',
+      'provenance.js', 'provenance_detail.js', 'reactions.js', 'role_pool.js',
+      'search_tags.js', 'task_blocker.js', 'thread.js', 'waiting.js',
+    ];
+    for (const mod of mustBeLazy) {
+      assert.equal(seen.has(mod), false, `${mod} must stay out of dist/index.js eager closure`);
+    }
+    assert.equal(seen.size, 17, `expected 17 eager modules, got ${[...seen].sort().join(', ')}`);
+
+    // Public mount contracts remain on index.ts while lazy barrels are not eagerly re-exported.
+    assert.equal(typeof swarmIndex.registerWidgets, 'function');
+    assert.equal(typeof swarmIndex.registerWorkbenchPlugin, 'function');
+    assert.equal(typeof swarmIndex.registerSwarmWidgets, 'function');
+    assert.equal(typeof swarmIndex.createSwarmThreadFactory, 'function');
+    assert.equal(typeof swarmIndex.createSwarmAgentsFactory, 'function');
+    assert.equal(typeof swarmIndex.createSwarmAgentsPetFactory, 'function');
+    assert.equal(typeof swarmIndex.createSwarmAgentDetailFactory, 'function');
+    assert.equal(typeof swarmIndex.createSwarmGoProvider, 'function');
+    assert.equal('createHttpAgentsApi' in swarmIndex, false);
+    assert.equal('acquireWaitingStore' in swarmIndex, false);
+    assert.equal('bindFeedProvenance' in swarmIndex, false);
+
+    // registerWaitingStoreDelta fires activity hint and attaches buffered subscriber once waiting.js acquires.
+    const bus = {};
+    const ac = new AbortController();
+    const listeners = new Set<(ev: unknown) => void>();
+    const sub = (fn: (ev: unknown) => void) => {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    };
+    let hints = 0;
+    swarmIndex.onWaitingActivityHint(bus, () => { hints += 1; }, ac.signal);
+    swarmIndex.registerWaitingStoreDelta(bus, sub as never, ac.signal);
+    assert.equal(listeners.size, 1);
+    for (const fn of [...listeners]) {
+      fn({ kind: 'delta', lastSeq: 7, ops: [{ kind: 'emit_event', eventKind: 'wait.opened', payload: { node_id: 'msg-1' } }] });
+    }
+    assert.equal(hints, 1);
+    const ws = swarmWaiting.acquireWaitingStore(bus);
+    assert.ok(ws);
+    assert.equal(listeners.size, 1, 'pending probe listener hands off cleanly to WaitingStore');
+    ac.abort();
+    assert.equal(listeners.size, 0);
   });
 });

@@ -13,18 +13,18 @@
     header strong { font-size: var(--imp-fs-sm); font-weight: var(--imp-fw-semibold); }
     .bg { padding-inline: var(--imp-space-1); border-radius: var(--imp-radius-xs); background: var(--imp-warn-soft); color: var(--imp-on-warn-soft); font-size: var(--imp-fs-2xs); }
     button {
-      display: inline-flex; align-items: center; gap: var(--imp-space-1); min-block-size: var(--imp-control-xs);
-      padding-inline: var(--imp-space-2); color: var(--imp-fg-muted); border-radius: var(--imp-radius-sm);
-      font: inherit; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center; gap: var(--imp-space-1); min-block-size: var(--imp-control-xs);
+      padding: 0 var(--imp-space-2); color: var(--imp-fg-muted); border-radius: var(--imp-radius-sm);
+      font: inherit; line-height: 1.2; cursor: pointer;
     }
     [aria-pressed='true'], [aria-expanded='true'] { color: var(--imp-fg); }
     [aria-pressed='false'] { opacity: 0.55; text-decoration: line-through; }
-    [aria-expanded='true'] { background: var(--imp-state-selected); border-color: var(--imp-border-strong); }
+    [aria-expanded='true'] { background-color: var(--imp-state-selected); border-color: var(--imp-border-strong); }
     :focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; }
     i { inline-size: 14px; border-block-start: 2px solid var(--_c); }
     [data-dash] i { border-block-start-style: dashed; }
     [data-dot] i, .dt { inline-size: 8px; block-size: 8px; border: 0; border-radius: 50%; background: var(--_c); }
-    @media (hover: hover) and (pointer: fine) { button:hover { background: var(--imp-state-hover); border-color: var(--imp-border-strong); color: var(--imp-fg); } }
+    @media (hover: hover) and (pointer: fine) { button:hover { background-color: var(--imp-state-hover); border-color: var(--imp-border-strong); color: var(--imp-fg); } }
     .st { position: relative; block-size: var(--imp-plot-height, 220px); touch-action: pan-y; user-select: none; }
     :scope[brush] .st { touch-action: none; cursor: crosshair; }
     canvas, .ov, .ms { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; pointer-events: none; }
@@ -43,8 +43,48 @@
     table { inline-size: 100%; border-collapse: collapse; }
     th, td { padding: var(--imp-space-1); border-block-start: var(--imp-border-width) solid var(--imp-border-subtle); text-align: start; }
     td:last-child { text-align: end; }
+    :scope[data-embedded] { position: relative; gap: var(--imp-space-1); padding: 0; border: 0; border-radius: 0; background: transparent; min-inline-size: 0; }
+    :scope[data-embedded] > .st { order: -1; flex: 0 0 auto; }
+    :scope[data-embedded] > .tw { order: 1; min-inline-size: 0; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
+    :scope[data-embedded] > header { min-inline-size: 0; }
+    :scope[data-embedded] > header > strong { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    :scope[data-embedded] > header nav { flex: 1 1 auto; min-inline-size: 0; margin-inline-start: 0; gap: var(--imp-space-0h); }
+    :scope[data-embedded] > header .lg:not([hidden]) { display: contents; }
+    :where(:scope[data-embedded] > header) button {
+      flex: 0 0 auto; white-space: nowrap; padding-inline: var(--imp-space-1);
+      border-color: var(--imp-border-subtle); background-color: transparent; font-size: var(--imp-fs-2xs);
+    }
+    :where(:scope[data-embedded] > header .lg) button { border-color: transparent; padding-inline: var(--imp-space-0h); }
+    :where(:scope[data-embedded] > header) button[aria-expanded='true'] { background-color: var(--imp-accent-soft); border-color: var(--imp-accent); color: var(--imp-on-accent-soft); }
+    :where(:scope[data-embedded] > header) button:focus-visible { outline-offset: -2px; }
+    @media (any-pointer: coarse), (max-width: 767px) {
+      :scope[data-embedded] > header {
+        flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+        overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch;
+        touch-action: pan-x pan-y; scrollbar-width: none;
+      }
+      :scope[data-embedded] > header::-webkit-scrollbar { display: none; }
+      :scope[data-embedded] > header nav { flex: 0 0 auto; flex-wrap: nowrap; }
+    }
     [hidden] { display: none; }
-    @media (any-pointer: coarse) { button { min-inline-size: var(--imp-touch-min); min-block-size: var(--imp-touch-min); } }
+    @media (any-pointer: coarse) {
+      button { min-inline-size: var(--imp-touch-min); min-block-size: var(--imp-touch-min); }
+      @media (forced-colors: none) {
+        button {
+          --_pb: var(--imp-border);
+          border-block: 10px solid transparent; border-inline: 0;
+          border-radius: var(--imp-radius-sm) / calc(var(--imp-radius-sm) + 10px);
+          background-clip: padding-box;
+          box-shadow: inset 0 0 0 var(--imp-border-width) var(--_pb);
+        }
+        button[aria-expanded='true'] { --_pb: var(--imp-border-strong); border-color: transparent; }
+        @media (hover: hover) and (pointer: fine) { button:hover { --_pb: var(--imp-border-strong); border-color: transparent; } }
+        button:focus-visible { outline-offset: -2px; }
+        :where(:scope[data-embedded] > header) button { --_pb: var(--imp-border-subtle); }
+        :where(:scope[data-embedded] > header .lg) button { --_pb: transparent; }
+        :where(:scope[data-embedded] > header) button[aria-expanded='true'] { --_pb: var(--imp-accent); }
+      }
+    }
     @media (forced-colors: active) { i, canvas { forced-color-adjust: none; } }
   }
 }

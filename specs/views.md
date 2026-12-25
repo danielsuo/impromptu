@@ -844,7 +844,7 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
 | Verb | Target | Human UX Surface | Agent Tool / RPC | Default `DoorClass` |
 |---|---|---|---|---|
 | **Add** | View Class | Prompt (`"Build a dashboard for…"`) -> live `ui_construct` pane -> `[Allow & Pin]` | `view_construct` / `view_class_save` | `two_way` *(elevates to `one_way` if granting write/external caps)* |
-| **Add** | View Instance | Catalog `[+ Add to workspace]`, `/views add <slug>`, or `[Duplicate]` on a tile | `view_instance_create` | `two_way` |
+| **Add** | View Instance | Dashboard or view detail `[Add to dashboard]` (`grid` views), `/views add <slug>`, or `[Duplicate]` on a tile | `view_instance_create` | `two_way` |
 | **Move** | View Instance | Drag handle / `Alt+Arrow` reorder, resize corner, menu `Move to…` / `Promote to page` / `Demote to split` | `view_instance_move` | `two_way` |
 | **Manipulate** | View Instance | Filter bar, param drawer, saved filter chips, `Pin version` toggle, `Undo` | `view_instance_update` | `two_way` |
 | **Manipulate** | View Class | `"Edit this view…"` prompt, spec inspector, `[Fork view]`, `[Revert to vN]` | `view_class_save`, `view_class_fork`, `view_class_revert` | `two_way` *(widening diff -> `one_way` human confirm)* |
@@ -875,6 +875,14 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
     defaults, allocates a unique `vi_<uuidv7>` ID with isolated
     `block:${instanceId}:*` `local.persisted` storage, and places it atomically
     in the target workspace/surface (`placed_in` edge + `workspace` CAS patch).
+    Catalog rows omit a per-row `+` button (reserving the topbar `+` for
+    `New view` and keeping row actions focused on inspect, pin, open, restore,
+    and delete). Dashboard placement lives behind an explicit label-only
+    `Add to dashboard` button in the Dashboard tab and view detail, shown only
+    for active non-module views whose `supported_surfaces` includes `grid`, with
+    a `0 ms` optimistic tile overlay, single-flight dedup, in-place morphing
+    `<imp-toast>` (`Undo`, plus `View dashboard` from view detail), and clean
+    rollback on error, conflict, read-only rejection, or offline state.
 3.  **Clone Instance vs. Fork Class:**
     -   *Clone Instance* copies `param_values` and `filter_state` into a new
         `ViewInstance` sharing the same `class_id` (future class updates flow to

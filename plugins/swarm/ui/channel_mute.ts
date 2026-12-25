@@ -5,8 +5,10 @@
 import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/host/client.js';
 import { IDB_PREFIX, type PurgeTarget, onCrossTabPurge } from '@imp/core/idb.js';
 import { LOADING_DELAY_MS, MOTION_EASING, tierDurationMs } from '@imp/core/motion.js';
-import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
+import { type ReadonlySignal, type Signal, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { EdgeRecord, InboundSyncEvent, JsonValue, NodeRecord } from '@imp/core/state.js';
+import type { ReplySummary } from './graph.js';
+import type { ProjectWaitingInput, WaitingProjection, WaitingStoreState } from './waiting.js';
 
 /** Persisted `state.local('persisted', ...)` key for per-store muted channel IDs. */
 export const CHANNEL_MUTE_STORAGE_KEY = 'swarm.channel.muted' as const;
@@ -1325,4 +1327,300 @@ export function buildHttpWaitingApi<S extends { readonly asOfSeq: number }, W>(
       throw new Error(`POST ${url} failed (409)`);
     },
   };
+}
+
+// --- Eager typed `waiting_on` node attachment + deferred lazy-module seams ---
+
+export type WaitTargetKind = 'human' | 'agent' | 'role' | 'external';
+
+export interface WaitTargetView {
+  readonly kind: WaitTargetKind;
+  readonly id: string;
+  readonly wait_target: string;
+  readonly since_ms?: number;
+}
+
+export const WAIT_TARGET_RANK: Readonly<Record<WaitTargetKind, number>> = Object.freeze({
+  human: 1, agent: 2, role: 3, external: 4,
+});
+const EMPTY_WAITS: readonly WaitTargetView[] = Object.freeze([]);
+const nodeWaits = new WeakMap<object, readonly WaitTargetView[]>();
+const waitLow = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+
+export function parseWaitTargetView(raw: unknown): WaitTargetView | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const kind = waitLow(r['kind']), id = waitLow(r['id']);
+  if (!Object.hasOwn(WAIT_TARGET_RANK, kind) || !id) return null;
+  const wt = `${kind}:${id}`, got = waitLow(r['wait_target']);
+  if (got && got !== wt) return null;
+  const s = r['since_ms'];
+  return Object.freeze({
+    kind: kind as WaitTargetKind,
+    id,
+    wait_target: wt,
+    ...(typeof s === 'number' && Number.isFinite(s) ? { since_ms: Math.trunc(s) } : {}),
+  });
+}
+
+export function parseWaitingOn(raw: unknown): readonly WaitTargetView[] {
+  if (!Array.isArray(raw) || !raw.length) return EMPTY_WAITS;
+  const m = new Map<string, WaitTargetView>();
+  for (const it of raw) {
+    const v = parseWaitTargetView(it);
+    if (!v) continue;
+    const p = m.get(v.wait_target);
+    if (!p || (v.since_ms !== undefined && (p.since_ms === undefined || v.since_ms < p.since_ms))) {
+      m.set(v.wait_target, v);
+    }
+  }
+  if (!m.size) return EMPTY_WAITS;
+  return Object.freeze(Array.from(m.values()).sort((a, b) => (
+    WAIT_TARGET_RANK[a.kind] - WAIT_TARGET_RANK[b.kind]
+    || (a.wait_target < b.wait_target ? -1 : a.wait_target > b.wait_target ? 1 : 0)
+  )));
+}
+
+export function attachNodeWaiting<T extends NodeRecord>(node: T, raw: unknown): T {
+  nodeWaits.set(node, parseWaitingOn(raw));
+  return node;
+}
+
+export function readNodeWaiting(node: NodeRecord): readonly WaitTargetView[] | undefined {
+  const a = nodeWaits.get(node);
+  if (a !== undefined) return a;
+  const w = (node as unknown as Record<string, unknown>)['waiting_on'];
+  return Array.isArray(w) ? parseWaitingOn(w) : undefined;
+}
+
+interface PendingWaitDeltaSub {
+  readonly subscribe: WaitingSubscribeStoreDelta;
+  readonly signal: AbortSignal;
+  probeUnsub?: (() => void) | undefined;
+}
+interface BufferedWaitEvent {
+  readonly kind: 'wait.opened' | 'wait.resolved';
+  readonly seq: number;
+  readonly target?: string;
+  readonly payload?: Readonly<Record<string, unknown>>;
+}
+interface WaitDeltaSlot {
+  readonly subs: Set<PendingWaitDeltaSub>;
+  readonly hints: Set<() => void>;
+  buffered: BufferedWaitEvent[];
+  active: boolean;
+  attach?: (subscribe: WaitingSubscribeStoreDelta, signal: AbortSignal) => void;
+}
+const waitDeltaSlots = new WeakMap<object, WaitDeltaSlot>();
+const getWaitSlot = (bus: object): WaitDeltaSlot => {
+  let s = waitDeltaSlots.get(bus);
+  if (!s) waitDeltaSlots.set(bus, (s = { subs: new Set(), hints: new Set(), buffered: [], active: false }));
+  return s;
+};
+const fireWaitHints = (s: WaitDeltaSlot): void => {
+  s.active = true;
+  for (const fn of [...s.hints]) fn();
+};
+
+/** Defers `WaitingStore.attachStoreDelta` until `waiting.js` loads, buffering live `wait.*` events. */
+export function registerWaitingStoreDelta(
+  bus: object,
+  subscribe: WaitingSubscribeStoreDelta,
+  sig: AbortSignal,
+): void {
+  if (sig.aborted) return;
+  const slot = getWaitSlot(bus);
+  if (slot.attach) {
+    slot.attach(subscribe, sig);
+    return;
+  }
+  const entry: PendingWaitDeltaSub = { subscribe, signal: sig };
+  entry.probeUnsub = subscribe((ev) => {
+    if (slot.attach) return;
+    if (ev.kind !== 'delta') {
+      if (ev.kind === 'resync') slot.buffered.length = 0;
+      return;
+    }
+    let hit = false;
+    for (const op of ev.ops) {
+      if (op.kind === 'emit_event' && (op.eventKind === 'wait.opened' || op.eventKind === 'wait.resolved')) {
+        if (slot.buffered.length >= 64) slot.buffered.shift();
+        slot.buffered.push({
+          kind: op.eventKind,
+          seq: ev.lastSeq,
+          ...(op.target !== undefined ? { target: op.target } : {}),
+          ...(op.payload ? { payload: op.payload } : {}),
+        });
+        hit = true;
+      }
+    }
+    if (hit) fireWaitHints(slot);
+  }, sig);
+  slot.subs.add(entry);
+  sig.addEventListener('abort', () => {
+    slot.subs.delete(entry);
+    entry.probeUnsub?.();
+    entry.probeUnsub = undefined;
+  }, { once: true });
+}
+
+/** Binds a newly acquired `WaitingStore` to any deferred `registerWaitingStoreDelta` subscriptions. */
+export function bindPendingWaitingStoreDelta(
+  bus: object,
+  attach: (subscribe: WaitingSubscribeStoreDelta, signal: AbortSignal) => void,
+  ingest: (ev: BufferedWaitEvent) => void,
+): void {
+  const slot = getWaitSlot(bus);
+  slot.attach = attach;
+  for (const entry of [...slot.subs]) {
+    entry.probeUnsub?.();
+    entry.probeUnsub = undefined;
+    if (!entry.signal.aborted) attach(entry.subscribe, entry.signal);
+  }
+  slot.subs.clear();
+  const buf = slot.buffered;
+  slot.buffered = [];
+  for (const ev of buf) ingest(ev);
+  fireWaitHints(slot);
+}
+
+/** True once `waiting.js` has been acquired on `bus` or a `wait.*` delta has already arrived. */
+export const hasWaitingActivityHint = (bus: object): boolean => waitDeltaSlots.get(bus)?.active === true;
+
+/** Invokes `fn` immediately (if already active) or once `waiting.js` is acquired or a `wait.*` delta arrives. */
+export function onWaitingActivityHint(bus: object, fn: () => void, sig: AbortSignal): void {
+  if (sig.aborted) return;
+  const slot = getWaitSlot(bus);
+  if (slot.active) { fn(); return; }
+  const once = (): void => { slot.hints.delete(once); if (!sig.aborted) fn(); };
+  slot.hints.add(once);
+  sig.addEventListener('abort', () => { slot.hints.delete(once); }, { once: true });
+}
+
+const EMPTY_WAIT_MAP: ReadonlyMap<string, never> = new Map<string, never>();
+const EMPTY_WAIT_SET: ReadonlySet<string> = new Set<string>();
+export const EMPTY_WAITING_PROJECTION: WaitingProjection = Object.freeze({
+  byMessage: EMPTY_WAIT_MAP, byThread: EMPTY_WAIT_MAP, viewerIds: EMPTY_WAIT_SET, viewerByThread: EMPTY_WAIT_MAP,
+});
+const busWaitProjs = new WeakMap<object, Signal<ReadonlySignal<WaitingProjection> | null>>();
+const waitProjByMap = new WeakMap<object, WaitingProjection>();
+export const waitingProjSigOf = (bus: object): Signal<ReadonlySignal<WaitingProjection> | null> => {
+  let s = busWaitProjs.get(bus);
+  if (!s) busWaitProjs.set(bus, (s = signal<ReadonlySignal<WaitingProjection> | null>(null)));
+  return s;
+};
+export const setWaitingProjectionOf = (m: object, p: WaitingProjection): void => { waitProjByMap.set(m, p); };
+export const waitingProjectionOf = (m?: object): WaitingProjection | undefined => (m ? waitProjByMap.get(m) : undefined);
+export const readBusWaiting = (bus: object, track = true): WaitingProjection | null => {
+  const r = waitingProjSigOf(bus), inner = track ? r.value : r.peek();
+  return inner ? (track ? inner.value : inner.peek()) : null;
+};
+export interface SwarmWaitingBridge {
+  readonly track: (bus: object) => WaitingStoreState;
+  readonly resolve: (
+    bus: object,
+    messagesById: ProjectWaitingInput['messagesById'],
+    selfId: string,
+    replySummaries: ReadonlyMap<string, ReplySummary> | undefined,
+    workNodes: readonly NodeRecord[] | undefined,
+    track: boolean,
+  ) => WaitingProjection;
+}
+const waitingBridgeSig = signal<SwarmWaitingBridge | null>(null);
+export const registerWaitingBridge = (b: SwarmWaitingBridge): void => { waitingBridgeSig.value = b; };
+export const trackBusWait = (bus: object): WaitingProjection | WaitingStoreState | null =>
+  readBusWaiting(bus, true) ?? waitingBridgeSig.value?.track(bus) ?? null;
+export function sameBusWait(a: WaitingProjection | WaitingStoreState | null, b: WaitingProjection | WaitingStoreState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || !('viewerIds' in a) || !('viewerIds' in b)) return false;
+  if (a.viewerIds.size !== b.viewerIds.size || a.viewerByThread.size !== b.viewerByThread.size) return false;
+  for (const id of a.viewerIds) if (!b.viewerIds.has(id)) return false;
+  for (const [k, s] of a.viewerByThread) if (b.viewerByThread.get(k)?.size !== s.size) return false;
+  return true;
+}
+export function resolveBusWaiting(
+  bus: object | undefined,
+  messagesById: ProjectWaitingInput['messagesById'],
+  selfId: string,
+  replySummaries?: ReadonlyMap<string, ReplySummary>,
+  workNodes?: readonly NodeRecord[],
+  track = true,
+): WaitingProjection {
+  if (!bus) return EMPTY_WAITING_PROJECTION;
+  const bound = readBusWaiting(bus, track);
+  if (bound) return bound;
+  const br = track ? waitingBridgeSig.value : waitingBridgeSig.peek();
+  return br ? br.resolve(bus, messagesById, selfId, replySummaries, workNodes, track) : EMPTY_WAITING_PROJECTION;
+}
+
+export interface SwarmProvenanceParsers {
+  readonly parseDerivedGoalsMap: (raw: unknown) => ReadonlyMap<string, readonly import('./provenance.js').DerivedWorkRef[]>;
+  readonly parseOriginMessages: (raw: unknown) => readonly import('./provenance.js').OriginMessageRef[];
+  readonly bindFeedProvenance: typeof import('./provenance.js').bindFeedProvenance;
+}
+let provParsers: SwarmProvenanceParsers | null = null;
+export const getProvenanceParsers = (): SwarmProvenanceParsers | null => provParsers;
+export const registerProvenanceParsers = (p: SwarmProvenanceParsers): void => { provParsers = p; };
+
+export interface SwarmEmbedPoolApi {
+  readonly createPooledChatEmbed: typeof import('./embed_pool.js').createPooledChatEmbed;
+  readonly createSandboxedEmbedFrame: typeof import('./embed_pool.js').createSandboxedEmbedFrame;
+}
+let embedPoolApi: SwarmEmbedPoolApi | null = null;
+export const getEmbedPoolApi = (): SwarmEmbedPoolApi | null => embedPoolApi;
+export const registerEmbedPoolApi = (api: SwarmEmbedPoolApi): void => { embedPoolApi = api; };
+
+export interface ChatFilterShortcuts {
+  readonly unread: boolean;
+  readonly mentions: boolean;
+  readonly working: boolean;
+  readonly waiting: boolean;
+}
+
+export const EMPTY_CHAT_SHORTCUTS: ChatFilterShortcuts = Object.freeze({ unread: false, mentions: false, working: false, waiting: false });
+
+/** Parses canonical `?filter=unread,mentions,working,waiting` URL parameter into shortcut toggle booleans. */
+export function parseChatFilter(raw: string): ChatFilterShortcuts {
+  if (!raw) return EMPTY_CHAT_SHORTCUTS;
+  let unread = false, mentions = false, working = false, waiting = false;
+  for (const tok of raw.toLowerCase().split(/[\s,]+/)) {
+    if (tok === 'unread') unread = true;
+    else if (tok === 'mentions') mentions = true;
+    else if (tok === 'working') working = true;
+    else if (tok === 'waiting') waiting = true;
+  }
+  return unread || mentions || working || waiting ? Object.freeze({ unread, mentions, working, waiting }) : EMPTY_CHAT_SHORTCUTS;
+}
+
+/** Serializes Chat shortcut toggles into a deterministic `?filter=` value (`""` when inactive). */
+export function serializeChatFilter(s: ChatFilterShortcuts): string {
+  const out: string[] = [];
+  if (s.unread) out.push('unread');
+  if (s.mentions) out.push('mentions');
+  if (s.working) out.push('working');
+  if (s.waiting) out.push('waiting');
+  return out.join(',');
+}
+
+/** Calm 0-match description for active Chat filter criteria. */
+export function describeEmptyChatFilter(q: string, shortcuts: ChatFilterShortcuts): string {
+  const trimmed = q.trim();
+  const parts: string[] = [];
+  if (shortcuts.unread) parts.push('unread');
+  if (shortcuts.mentions) parts.push('unread-mention');
+  if (shortcuts.working) parts.push('working');
+  if (shortcuts.waiting) parts.push('waiting-on-you');
+  const scope = parts.length <= 2
+    ? parts.join(' or ')
+    : `${parts.slice(0, -1).join(', ')}, or ${parts[parts.length - 1]}`;
+  if (trimmed) {
+    if (parts.length === 0 && trimmed.toLowerCase() === 'waiting:me') return 'Nothing is waiting on you in this channel.';
+    if (shortcuts.mentions && parts.length === 1) return `No unread mentions matched "${q}".`;
+    if (shortcuts.waiting && parts.length === 1) return `No messages waiting on you matched "${q}".`;
+    return scope ? `No ${scope} messages matched "${q}".` : `No messages matched "${q}".`;
+  }
+  if (shortcuts.mentions && parts.length === 1) return 'No unread mentions in this channel.';
+  if (shortcuts.waiting && parts.length === 1) return 'Nothing is waiting on you in this channel.';
+  if (shortcuts.working && parts.length === 1) return 'No messages are currently being worked on.';
+  return scope ? `No ${scope} messages in this channel.` : 'No messages matched the current filter.';
 }

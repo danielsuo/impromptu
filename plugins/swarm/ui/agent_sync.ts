@@ -1,21 +1,24 @@
-// Live plugin model-catalog refresh and optimistic actor-overlay reconciliation for `swarm.agents`.
+// Live plugin model-catalog refresh, optimistic actor-overlay reconciliation, and agent search for `swarm.agents`.
 
-import { type ImpBadge, defineBadge } from '@imp/components/badge.js';
-import { type ImpChip, defineChip } from '@imp/components/chip.js';
 import {
   type FilterBoxDisclosureTarget,
-  type FilterBoxQueryDetail,
-  type FilterBoxShortcut,
-  type FilterBoxToggleDetail,
   type ImpFilterBox,
   createFilterBoxDisclosure,
-  defineFilterBox,
 } from '@imp/components/filter_box.js';
-import { type ImpIcon, defineIcon } from '@imp/components/icon.js';
-import type {CommandSpec} from '@imp/core/dispatch.js';
-import {batch, computed, effect, type ReadonlySignal, signal, untrack} from '@imp/core/reactive.js';
+import type { ImpList } from '@imp/components/list.js';
+import {
+  type PageSearchItem,
+  type PageSearchTag,
+  type SearchTagExclude,
+  matchesSearchTags,
+  registerPageSearch,
+  sanitizeNodeSearchTag,
+  splitSearchTagTokens,
+} from '@imp/components/omnibox_helpers.js';
+import {computed, effect, type ReadonlySignal, signal, untrack} from '@imp/core/reactive.js';
 import type {EdgeRecord, JsonObject, NodeRecord, TableRowRecord} from '@imp/core/state.js';
 import type {WidgetContext} from '@imp/core/widgets.js';
+import type {SwarmSharedBus} from './bus.js';
 import {
   formatSwarmPartitionKey,
   getSharedOfflineCache,
@@ -35,63 +38,38 @@ import {
 import {
   type AnyUiState,
   DIRECT_EDGE_SCAN_LIMIT,
-  type SwarmSharedBus,
   bindSwarmResumeSync,
-  collectGraphEdges,
   hasFullEdges,
-  navigateSwarm,
-  queryNodes,
   queryTableSafe,
-  readRouteParam,
 } from './bus.js';
+import type { AgentActiveThread, AgentStatusFilter, ClassifiedAgent, RolePoolsSnapshot } from './graph.js';
+import { TAG_SWARM_WAKE } from './message_status.js';
+import { filterAgents } from './mood.js';
 import {
-  type GraphMessage,
-  type RolePoolsSnapshot,
-  type StoreGraphProjection,
-  filterOmniMessages,
-  normalizeUserHandle,
-} from './graph.js';
-import { acquireChannelReadStore, isRootReadByThread } from './history.js';
-import {
-  type ChannelUnreadToggle,
-  MENTION_BADGE_ICON,
-  UNREAD_BADGE_ICON,
-  WAITING_BADGE_ICON,
-  clampUnreadCount,
-  classifyAttentionBucket,
-  getUnreadMentions,
-  isDirectSelfMention,
-} from './mentions.js';
-import { type ThreadReadCursor, type ThreadReadStore, acquireThreadReadStore, isThreadReplyUnread } from './message_status.js';
-import { type DerivedWorkRef, hasActiveDerivedWork } from './provenance.js';
-import type { ImpList } from '@imp/components/list.js';
-import { splitSearchTagTokens } from '@imp/components/omnibox_helpers.js';
-import {
-  type AgentSearchView,
-  HAS_UNREAD_TAG_RE,
-  HAS_WAITING_TAG_RE,
-  HAS_WORKING_TAG_RE,
-  filterAgentsWithTags,
-  matchesMessageSearchTags,
-  registerAgentsPageSearch,
-  registerFeedPageSearch,
+  type AgentTaskWork,
+  formatAgentType,
+  formatAgentWorkLine,
+  resolveAgentTaskWork,
+} from './role_pool.js';
+export {
+  type ChatFilterShortcuts,
+  EMPTY_CHAT_SHORTCUTS,
+  type RootAttentionCounts,
+  type WaitingFilterChipHandle,
+  buildChatFilterShortcuts,
+  collectWorkingRootIds,
+  countRootAttention,
+  createFeedFilterController,
+  createFeedTopbarSync,
+  createWaitingFilterChip,
+  describeEmptyChatFilter,
+  filterChatMessages,
+  isRootMessageMentionUnread,
+  isRootMessageUnread,
+  parseChatFilter,
+  serializeChatFilter,
 } from './search_tags.js';
-import {
-  type RolledWait,
-  type WaitingProjection,
-  WORK_LINK_EDGE_KINDS,
-  WORK_LINK_KEYS,
-  acquireWaitingStore,
-  hasViewerWait,
-  hasWaitingQueryToken,
-  isActiveWorkNode,
-  matchesWaitingToken,
-  projectWaiting,
-  splitWaitingQuery,
-  waitingProjectionOf,
-} from './waiting.js';
-
-export { isActiveWorkNode };
+export { isActiveWorkNode } from './waiting.js';
 
 /** Edge kinds purged locally and server-side when an agent is deleted. */
 export const DELETED_AGENT_EDGE_KINDS: ReadonlySet<string> = new Set([
@@ -628,7 +606,6 @@ export interface AgentsTopbarSyncOptions {
   };
 }
 
-export { filterAgentsWithTags };
 
 /** Syncs `swarm.agents` inline topbar actions when hosted inside `workbench.shell` (standalone keeps inline search + add). */
 export function createAgentsTopbarSync(opts: AgentsTopbarSyncOptions): {
@@ -715,779 +692,180 @@ export function createAgentsTopbarSync(opts: AgentsTopbarSyncOptions): {
   };
 }
 
-export interface ChatFilterShortcuts {
-  readonly unread: boolean;
-  readonly mentions: boolean;
-  readonly working: boolean;
-  readonly waiting: boolean;
-}
 
-export const EMPTY_CHAT_SHORTCUTS: ChatFilterShortcuts = Object.freeze({ unread: false, mentions: false, working: false, waiting: false });
-const hasShortcut = (s: ChatFilterShortcuts): boolean => s.unread || s.mentions || s.working || s.waiting;
+const MAX_SEARCH_ITEMS = 500;
+const AGENT_TAG_EXCLUDE: SearchTagExclude = {
+  tags: new Set(['actor', 'agent', 'human', 'waiting', TAG_SWARM_WAKE]),
+  prefixes: ['waiting:', 'swarm:', `${TAG_SWARM_WAKE}:`, 'ephemeral_for:'],
+};
 
-const IS_WORKING_TOKEN_RE = /(?:^|\s)is:working(?:\s|$)/i;
-const stripNodeRef = (raw: string): string => raw.trim().replace(/^node:/i, '');
+export const AGENT_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
+  { tag: 'attention', description: 'Needs attention', icon: 'alert-triangle', alwaysShow: true },
+  { tag: 'working', description: 'Working', icon: 'bot', alwaysShow: true },
+  { tag: 'idle', description: 'Idle', icon: 'check-circle', alwaysShow: true },
+  { tag: 'blocked', description: 'Blocked agents', icon: 'alert-triangle' },
+  { tag: 'offline', description: 'Offline', icon: 'wifi-off', alwaysShow: true },
+  { tag: 'error', description: 'Error state', icon: 'x-circle' },
+  { tag: 'throttled', description: 'Rate-limited or throttled', icon: 'gauge' },
+  { tag: 'stale', description: 'Stale heartbeat', icon: 'alert-circle' },
+  { tag: 'paused', description: 'Paused role pool', icon: 'square' },
+  { tag: 'pool', description: 'Role pool', icon: 'bot' },
+  { tag: 'ephemeral', description: 'Ephemeral instance', icon: 'bot' },
+  { tag: 'fork', description: 'Prefix fork', icon: 'bot' },
+]);
 
-/** Parses canonical `?filter=unread,mentions,working,waiting` URL parameter into shortcut toggle booleans. */
-export function parseChatFilter(raw: string): ChatFilterShortcuts {
-  if (!raw) return EMPTY_CHAT_SHORTCUTS;
-  let unread = false, mentions = false, working = false, waiting = false;
-  for (const tok of raw.toLowerCase().split(/[\s,]+/)) {
-    if (tok === 'unread') unread = true;
-    else if (tok === 'mentions') mentions = true;
-    else if (tok === 'working') working = true;
-    else if (tok === 'waiting') waiting = true;
-  }
-  return unread || mentions || working || waiting ? Object.freeze({ unread, mentions, working, waiting }) : EMPTY_CHAT_SHORTCUTS;
-}
-
-/** Serializes Chat shortcut toggles into a deterministic `?filter=` value (`""` when inactive). */
-export function serializeChatFilter(s: ChatFilterShortcuts): string {
+const clip = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}\u2026`);
+const cssEsc = (v: string): string =>
+  typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&');
+const uniq = (xs: readonly string[]): string[] => {
   const out: string[] = [];
-  if (s.unread) out.push('unread');
-  if (s.mentions) out.push('mentions');
-  if (s.working) out.push('working');
-  if (s.waiting) out.push('waiting');
-  return out.join(',');
+  const seen = new Set<string>();
+  for (const raw of xs) {
+    const s = raw.trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+};
+const tick = (): Promise<void> => new Promise((r) => queueMicrotask(r));
+
+function collectRealAgentTags(a: ClassifiedAgent): string[] {
+  const out = new Set<string>();
+  for (const raw of a.tags) {
+    const t = sanitizeNodeSearchTag(raw, AGENT_TAG_EXCLUDE);
+    if (t) out.add(t);
+  }
+  return [...out];
 }
 
-/** Collects root message IDs with active in-flight work (live turns, streaming, or active linked tasks/goals). */
-export function collectWorkingRootIds(opts: {
-  readonly messages: readonly GraphMessage[];
-  readonly messagesById: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId'>>;
-  readonly repliesByRoot?: ReadonlyMap<string, readonly GraphMessage[]>;
-  readonly activeThreadIds?: ReadonlySet<string>;
-  readonly workNodes?: readonly NodeRecord[];
-  readonly edges?: readonly EdgeRecord[];
-  readonly derivedByThread?: ReadonlyMap<string, readonly DerivedWorkRef[]>;
-}): ReadonlySet<string> {
+/** Collects canonical lowercase `#` tags (state, role, pool, model, and sanitized node tags) for an agent row. */
+export function collectAgentSearchTags(a: ClassifiedAgent): readonly string[] {
   const out = new Set<string>();
-  const isCovered = (rootId: string, wid: string): boolean =>
-    Boolean(opts.derivedByThread?.get(rootId)?.some((it) => it.id === wid));
-  const addRef = (raw: unknown, workId?: string): void => {
-    if (typeof raw !== 'string') return;
-    const id = stripNodeRef(raw);
-    const m = id ? opts.messagesById.get(id) : undefined;
-    if (!m) return;
-    const rootId = m.rootId || m.id;
-    if (workId && isCovered(rootId, workId)) return;
-    out.add(rootId);
+  const add = (raw: string): void => {
+    const t = sanitizeNodeSearchTag(raw, AGENT_TAG_EXCLUDE);
+    if (t) out.add(t);
   };
-  if (opts.activeThreadIds) for (const id of opts.activeThreadIds) addRef(id);
-  if (opts.derivedByThread) {
-    for (const [tid, items] of opts.derivedByThread) {
-      if (hasActiveDerivedWork(items)) addRef(tid);
-    }
+  out.add(a.state);
+  out.add(`status:${a.state}`);
+  if (a.attention) { out.add('attention'); out.add('status:attention'); }
+  if (a.isPool && (a.state === 'blocked' || a.state === 'offline')) { out.add('paused'); out.add('status:paused'); }
+  if (a.role) add(`role:${a.role}`);
+  if (a.isPool) {
+    out.add('pool');
+    if (a.role) add(`pool:${a.role}`);
+    if (a.poolLifecycle) add(a.poolLifecycle);
   }
-  const activeWork = new Set<string>();
-  for (const n of opts.workNodes ?? []) {
-    if (!isActiveWorkNode(n)) continue;
-    const wid = stripNodeRef(n.id);
-    activeWork.add(wid);
-    const b = n.body && typeof n.body === 'object' && !Array.isArray(n.body)
-      ? (n.body as Record<string, unknown>)
-      : null;
-    if (!b) continue;
-    for (const k of WORK_LINK_KEYS) addRef(b[k], wid);
-    for (const ak of ['origin_message_ids', 'origins'] as const) {
-      const arr = b[ak];
-      if (Array.isArray(arr)) for (const v of arr) addRef(v, wid);
-    }
-  }
-  if (activeWork.size > 0 && opts.edges) {
-    for (const e of opts.edges) {
-      if (!WORK_LINK_EDGE_KINDS.has(e.kind)) continue;
-      const src = stripNodeRef(e.src), dst = stripNodeRef(e.dst);
-      if (activeWork.has(src)) addRef(dst, src);
-      if (activeWork.has(dst)) addRef(src, dst);
-    }
-  }
-  const hasWorkAbout = (m: GraphMessage, rootId: string): boolean =>
-    m.status === 'streaming' || (activeWork.size > 0 && m.about.some((a) => {
-      const wid = stripNodeRef(a);
-      return activeWork.has(wid) && !isCovered(rootId, wid);
-    }));
-  for (const m of opts.messages) {
-    if (out.has(m.id)) continue;
-    if (hasWorkAbout(m, m.id) || opts.repliesByRoot?.get(m.id)?.some((r) => hasWorkAbout(r, m.id))) out.add(m.id);
+  if (a.poolRole) add(`pool:${a.poolRole}`);
+  if (a.isEphemeral) out.add('ephemeral');
+  if (a.forkOf) out.add('fork');
+  if (a.model) add(`model:${a.model}`);
+  for (const t of collectRealAgentTags(a)) out.add(t);
+  return [...out];
+}
+
+/** Filters agents with canonical `#<tag>` (`AND`) support over derived + sanitized tags, delegating remaining tokens to `filterAgents`. */
+export function filterAgentsWithTags(
+  agents: readonly ClassifiedAgent[],
+  statusFilter: AgentStatusFilter = 'all',
+  rawQuery = '',
+  extraText?: (agent: ClassifiedAgent) => string,
+): readonly ClassifiedAgent[] {
+  if (!rawQuery.includes('#')) return filterAgents(agents, statusFilter, rawQuery, extraText);
+  const { tags, rest } = splitSearchTagTokens(rawQuery);
+  const base = tags.length > 0
+    ? agents.filter((a) => matchesSearchTags(collectAgentSearchTags(a), tags))
+    : agents;
+  return filterAgents(base, statusFilter, rest, extraText);
+}
+
+export interface AgentSearchView {
+  readonly q: string;
+  readonly filtered: readonly ClassifiedAgent[];
+  readonly taskIndex: Parameters<typeof resolveAgentTaskWork>[1];
+  readonly activeThreads: ReadonlyMap<string, AgentActiveThread>;
+  readonly detail: unknown;
+}
+
+/** Builds page-search items for the `swarm.agents` roster without duplicating state labels in descriptions. */
+export function buildAgentSearchItems(
+  rows: readonly ClassifiedAgent[],
+  opts: {
+    readonly category?: string;
+    readonly getTaskWork?: (row: ClassifiedAgent) => AgentTaskWork | null;
+    readonly activeThreads?: ReadonlyMap<string, AgentActiveThread>;
+    readonly list?: ImpList<unknown> | null;
+  } = {},
+): readonly PageSearchItem[] {
+  const out: PageSearchItem[] = [];
+  const category = opts.category?.trim() || 'Agents';
+  const list = opts.list ?? null;
+  for (let i = 0; i < rows.length && out.length < MAX_SEARCH_ITEMS; i++) {
+    const row = rows[i]!;
+    const badge = formatAgentType(row)?.label || row.state;
+    const work = formatAgentWorkLine(row, opts.getTaskWork?.(row) ?? null, opts.activeThreads?.get(row.nodeId) ?? null);
+    const desc = clip([row.model || row.poolCommand || '', work.text].filter(Boolean).join(' \u00b7 '), 200);
+    const realTags = collectRealAgentTags(row);
+    const tags = collectAgentSearchTags(row);
+    const kws = uniq([
+      row.nodeId, row.id, `@${row.id}`, row.role, row.model, row.host, row.state, row.stateLabel,
+      work.text, row.poolCommand ?? '', row.poolTraceId ?? '', row.forkOf ?? '', ...realTags,
+    ]);
+    out.push({
+      id: `list:0:${row.nodeId}`,
+      label: clip(`@${row.id}`, 120),
+      ...(desc ? { description: desc } : {}),
+      category,
+      ...(badge ? { badge: clip(badge, 24) } : {}),
+      icon: 'bot',
+      keywords: kws,
+      tags,
+      ...(list ? {
+        resolveTarget: async () => {
+          list.scrollToKey?.(row.nodeId, 'center');
+          const find = (): HTMLElement | null => list.querySelector<HTMLElement>(`:scope > [data-key="${cssEsc(row.nodeId)}"]`);
+          const hit = find();
+          if (hit) return hit;
+          await tick();
+          return find();
+        },
+      } : {}),
+    });
   }
   return out;
 }
 
-/** Returns true when a root message is unread itself or has unread thread replies. */
-export function isRootMessageUnread(
-  msg: GraphMessage,
-  watermark: number | null,
-  selfId: string,
-  unreadReplies?: ReadonlyMap<string, number>,
-  channelCursor?: ThreadReadCursor | null,
-  threadStore?: ThreadReadStore | null,
-): boolean {
-  if ((unreadReplies?.get(msg.id) ?? 0) > 0) return true;
-  if (isRootReadByThread(msg, threadStore)) return false;
-  if (channelCursor) {
-    if (!isThreadReplyUnread(msg, channelCursor, selfId)) return false;
-    return watermark === null || msg.seq > watermark;
-  }
-  if (watermark === null || msg.pending || msg.status === 'failed') return false;
-  const selfLower = normalizeUserHandle(selfId) || 'user';
-  return msg.author.toLowerCase() !== selfLower && msg.seq > watermark;
-}
-
-/** Disjoint `waiting > mention > unread` message counts for a root message and its thread. */
-export interface RootAttentionCounts {
-  readonly waiting: number;
-  readonly mention: number;
-  readonly unread: number;
-}
-
-/** Computes disjoint `waiting > mention > unread` message counts for one root and its thread replies. */
-export function countRootAttention(
-  msg: GraphMessage,
-  watermark: number | null,
-  selfId: string,
-  unreadReplies?: ReadonlyMap<string, number>,
-  channelCursor?: ThreadReadCursor | null,
-  threadStore?: ThreadReadStore | null,
-  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
-): RootAttentionCounts {
-  const repTotal = clampUnreadCount(unreadReplies?.get(msg.id));
-  let mention = clampUnreadCount(getUnreadMentions(unreadReplies).get(msg.id), repTotal);
-  let unread = repTotal - mention;
-  const rootW = Boolean(msg.id && waiting?.viewerIds.has(msg.id));
-  const rootU = !rootW && isRootMessageUnread(msg, watermark, selfId, undefined, channelCursor, threadStore);
-  const b = classifyAttentionBucket(rootW, rootU, rootU && isDirectSelfMention(msg, selfId));
-  if (b === 'mention') mention++;
-  else if (b === 'unread') unread++;
-  return { waiting: waiting?.viewerByThread.get(msg.id)?.size ?? (rootW ? 1 : 0), mention, unread };
-}
-
-/** Returns true when a root message is an unread direct viewer mention or has unread mention replies. */
-export function isRootMessageMentionUnread(
-  msg: GraphMessage,
-  watermark: number | null,
-  selfId: string,
-  unreadReplies?: ReadonlyMap<string, number>,
-  channelCursor?: ThreadReadCursor | null,
-  threadStore?: ThreadReadStore | null,
-  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
-): boolean {
-  return countRootAttention(msg, watermark, selfId, unreadReplies, channelCursor, threadStore, waiting).mention > 0;
-}
-
-/** Composes Chat shortcut toggles (OR) AND `waiting:*` + text query over channel root messages. */
-export function filterChatMessages(
-  messages: readonly GraphMessage[],
-  q: string,
-  shortcuts: ChatFilterShortcuts,
-  opts: {
-    readonly repliesByRoot?: ReadonlyMap<string, readonly GraphMessage[]>;
-    readonly unreadIds?: ReadonlySet<string>;
-    readonly mentionIds?: ReadonlySet<string>;
-    readonly workingIds?: ReadonlySet<string>;
-    readonly waitingByThread?: ReadonlyMap<string, readonly RolledWait[]>;
-    readonly selfId?: string;
-  } = {},
-): readonly GraphMessage[] {
-  let base = hasShortcut(shortcuts)
-    ? messages.filter((m) =>
-        (shortcuts.unread && Boolean(opts.unreadIds?.has(m.id)))
-        || (shortcuts.mentions && Boolean(opts.mentionIds?.has(m.id)))
-        || (shortcuts.working && Boolean(opts.workingIds?.has(m.id)))
-        || (shortcuts.waiting && hasViewerWait(opts.waitingByThread?.get(m.id))))
-    : messages;
-  const { tags, rest: afterTags } = splitSearchTagTokens(q);
-  if (tags.length > 0) {
-    base = base.filter((m) => {
-      const waits = opts.waitingByThread?.get(m.id);
-      const replies = opts.repliesByRoot?.get(m.id);
-      return matchesMessageSearchTags(m, tags, {
-        unread: Boolean(opts.unreadIds?.has(m.id)),
-        working: Boolean(opts.workingIds?.has(m.id)),
-        ...(waits ? { waits } : {}),
-        ...(opts.selfId ? { selfId: opts.selfId } : {}),
-        ...(replies ? { replies } : {}),
-      });
-    });
-  }
-  const { tokens: waitTokens, rest } = splitWaitingQuery(afterTags);
-  if (waitTokens.length > 0) {
-    base = base.filter((m) => {
-      const ws = opts.waitingByThread?.get(m.id);
-      return waitTokens.every((t) => matchesWaitingToken(ws, t, opts.selfId));
-    });
-  }
-  return filterOmniMessages(
-    base,
-    rest,
-    opts.repliesByRoot,
-    opts.workingIds ? { isWorking: (m) => opts.workingIds!.has(m.id) } : undefined,
-  );
-}
-
-/** Calm 0-match description for active Chat filter criteria. */
-export function describeEmptyChatFilter(q: string, shortcuts: ChatFilterShortcuts): string {
-  const trimmed = q.trim();
-  const parts: string[] = [];
-  if (shortcuts.unread) parts.push('unread');
-  if (shortcuts.mentions) parts.push('unread-mention');
-  if (shortcuts.working) parts.push('working');
-  if (shortcuts.waiting) parts.push('waiting-on-you');
-  const scope = parts.length <= 2
-    ? parts.join(' or ')
-    : `${parts.slice(0, -1).join(', ')}, or ${parts[parts.length - 1]}`;
-  if (trimmed) {
-    if (parts.length === 0 && trimmed.toLowerCase() === 'waiting:me') return 'Nothing is waiting on you in this channel.';
-    if (shortcuts.mentions && parts.length === 1) return `No unread mentions matched "${q}".`;
-    if (shortcuts.waiting && parts.length === 1) return `No messages waiting on you matched "${q}".`;
-    return scope ? `No ${scope} messages matched "${q}".` : `No messages matched "${q}".`;
-  }
-  if (shortcuts.mentions && parts.length === 1) return 'No unread mentions in this channel.';
-  if (shortcuts.waiting && parts.length === 1) return 'Nothing is waiting on you in this channel.';
-  if (shortcuts.working && parts.length === 1) return 'No messages are currently being worked on.';
-  return scope ? `No ${scope} messages in this channel.` : 'No messages matched the current filter.';
-}
-
-let feedFilterSeq = 0;
-const EMPTY_ID_SET: ReadonlySet<string> = new Set();
-const EMPTY_WAITING_MAP: ReadonlyMap<string, readonly RolledWait[]> = new Map();
-
-export interface WaitingFilterChipHandle {
-  readonly strip: HTMLDivElement;
-  readonly chip: ImpChip;
-  sync(state: { readonly active: boolean; readonly count: number }): void;
-}
-
-function countViewerWaiting(
-  messages: readonly GraphMessage[],
-  waitingByThread: ReadonlyMap<string, readonly RolledWait[]>,
-): number {
-  if (waitingByThread.size === 0 || messages.length === 0) return 0;
-  const vbt = waitingProjectionOf(waitingByThread)?.viewerByThread;
-  const seen = new Set<string>();
-  let total = 0;
-  for (const m of messages) {
-    if (seen.has(m.id)) continue;
-    seen.add(m.id);
-    if (vbt) total += vbt.get(m.id)?.size ?? 0;
-    else if (hasViewerWait(waitingByThread.get(m.id))) total += 1;
-  }
-  return total;
-}
-
-/** Creates the compact single-row `Waiting on me` `<imp-chip>` strip synced to `?filter=waiting`. */
-export function createWaitingFilterChip(
-  doc: Document,
-  opts: { readonly signal: AbortSignal; readonly onToggle: (next: boolean) => void },
-): WaitingFilterChipHandle {
-  defineChip();
-  defineBadge();
-  defineIcon();
-  const strip = doc.createElement('div');
-  strip.className = 'swarm-feed-strip';
-  strip.dataset['part'] = 'feed-strip';
-  const chip = doc.createElement('imp-chip') as ImpChip;
-  chip.className = 'swarm-waiting-chip';
-  chip.size = 'sm';
-  chip.tone = 'neutral';
-  chip.value = 'waiting';
-  chip.dataset['quiet'] = '';
-  chip.dataset['part'] = 'waiting-chip';
-  chip.dataset['action'] = 'toggle-waiting';
-  const icon = doc.createElement('imp-icon') as ImpIcon;
-  icon.size = 'sm';
-  icon.name = 'hourglass';
-  icon.setAttribute('aria-hidden', 'true');
-  const label = doc.createElement('span');
-  label.dataset['part'] = 'waiting-label';
-  label.textContent = 'Waiting on me';
-  const countEl = doc.createElement('imp-badge') as ImpBadge;
-  countEl.dataset['part'] = 'waiting-count';
-  countEl.variant = 'solid';
-  countEl.tone = 'warn';
-  countEl.size = 'sm';
-  countEl.setAttribute('aria-hidden', 'true');
-  countEl.hidden = true;
-  chip.append(icon, label, countEl);
-  strip.appendChild(chip);
-
-  let syncing = false;
-  let lastLabel = '';
-  const sync = ({ active, count }: { readonly active: boolean; readonly count: number }): void => {
-    const n = Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0;
-    const has = n > 0;
-    const tone = has ? 'warn' : 'neutral';
-    const iconName = active ? 'check' : 'hourglass';
-    const countText = has ? String(n) : '';
-    const countAttr = String(n);
-    const ariaLabel = has ? `Waiting on me (${n})` : 'Waiting on me';
-    syncing = true;
-    try {
-      if (chip.selected !== active) chip.selected = active;
-      if (chip.tone !== tone) chip.tone = tone;
-      if (has) {
-        if (chip.dataset['hasWaiting'] !== 'true') chip.dataset['hasWaiting'] = 'true';
-      } else if ('hasWaiting' in chip.dataset) {
-        delete chip.dataset['hasWaiting'];
-      }
-      if (chip.dataset['count'] !== countAttr) chip.dataset['count'] = countAttr;
-      if (icon.name !== iconName) icon.name = iconName;
-      if (countEl.textContent !== countText) countEl.textContent = countText;
-      if (countEl.hidden !== !has) countEl.hidden = !has;
-      if (lastLabel !== ariaLabel) {
-        lastLabel = ariaLabel;
-        chip.setAttribute('aria-label', ariaLabel);
-      }
-    } finally {
-      syncing = false;
-    }
-  };
-  sync({ active: false, count: 0 });
-
-  chip.addEventListener('imp-change', (ev) => {
-    if (syncing || ev.target !== chip) return;
-    const d = (ev as CustomEvent<{ readonly selected?: boolean }>).detail;
-    opts.onToggle(typeof d?.selected === 'boolean' ? d.selected : chip.selected);
-  }, { signal: opts.signal });
-
-  return { strip, chip, sync };
-}
-
-/** Builds the `<imp-filter-box>` shortcut descriptors for Chat in `waiting > mention > unread` order. */
-export function buildChatFilterShortcuts(
-  active: ChatFilterShortcuts,
-  counts?: { readonly unread?: number; readonly mentions?: number; readonly working?: number; readonly waiting?: number },
-): readonly FilterBoxShortcut[] {
-  return ([
-    ['waiting', 'Waiting on me', WAITING_BADGE_ICON],
-    ['mentions', 'Mentions', MENTION_BADGE_ICON],
-    ['unread', 'Unread', UNREAD_BADGE_ICON],
-    ['working', 'Working', 'bot'],
-  ] as const).map(([id, label, icon]) => {
-    const count = counts?.[id] ?? 0;
-    return { id, label, icon, active: active[id], ...(count > 0 ? { count } : {}) };
-  });
-}
-
-/** Keeps `swarm.feed`'s docked `<imp-filter-box>` collapsed in `workbench.shell` (omnibox `?` owns search/filter UI). */
-export function createFeedTopbarSync(opts: {
+/** Registers the `swarm.agents` `PageSearchSource` on `wrap`. */
+export function registerAgentsPageSearch(opts: {
   readonly wrap: HTMLElement;
-  readonly bar: HTMLElement;
-  readonly filterBox: FilterBoxDisclosureTarget & { readonly id?: string };
+  readonly list: ImpList<unknown>;
   readonly signal: AbortSignal;
-  readonly isActive: () => boolean;
-}): {
-  readonly sync: (state: {
-    readonly inChat: boolean;
-    readonly hasFilter: boolean;
-    readonly hasUnread: boolean;
-  }) => boolean;
-  readonly reset: () => void;
-  readonly dismiss: (expectActive?: boolean) => void;
-} {
-  const { wrap, bar, filterBox, signal: sig } = opts;
-  let lastSig = '';
-  const disclosure = createFilterBoxDisclosure(filterBox, {
-    signal: sig,
-    isActive: opts.isActive,
-    isAlwaysOpen: () => false,
-    isVisible: () => !bar.hidden,
-  });
-  const dispatch = (sigKey: string, detail: Record<string, unknown>): void => {
-    if (sigKey === lastSig) return;
-    lastSig = sigKey;
-    wrap.dispatchEvent(new CustomEvent('imp-workbench-view-actions', { bubbles: true, detail }));
-  };
-  return {
-    sync({ inChat, hasFilter, hasUnread }): boolean {
-      const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
-      wrap.dataset['inShell'] = inShell ? 'true' : 'false';
-      if (!inChat) {
-        disclosure.reset();
-        untrack(() => disclosure.sync(false, false));
-        bar.hidden = true;
-        if (inShell) dispatch('C', { view: 'chat', signal: sig, actions: [], tabs: null });
-        return false;
-      }
-      // In shell, omnibox `?` page search owns the filter UI; keep the docked bar collapsed.
-      const showFilter = disclosure.sync(!inShell && hasFilter, false);
-      bar.hidden = !showFilter && (inShell || !hasUnread);
-      if (inShell) dispatch('C', { view: 'chat', signal: sig, actions: [], tabs: null });
-      return showFilter;
-    },
-    reset: () => disclosure.reset(),
-    dismiss: (expectActive) => disclosure.dismiss(expectActive),
-  };
-}
-
-/** Wires `<imp-filter-box>`, URL `?q=`/`?filter=` state, live `Unread`/`Working` projection & topbar trigger for `swarm.feed`. */
-export function createFeedFilterController(opts: {
-  readonly doc: Document;
-  readonly wrap: HTMLElement;
-  readonly bar: HTMLElement;
-  readonly ctx: WidgetContext;
-  readonly bus: SwarmSharedBus;
-  readonly paramsSig: ReadonlySignal<JsonObject>;
-  readonly inChatSig: ReadonlySignal<boolean>;
-  readonly activeThreadSig: ReadonlySignal<string>;
-  readonly taskQuery: ReturnType<typeof queryNodes>;
-  readonly getEdges?: () => readonly EdgeRecord[];
-  readonly getDerivedByThread?: () => ReadonlyMap<string, readonly DerivedWorkRef[]>;
-  readonly getWaitingByThread?: () => ReadonlyMap<string, readonly RolledWait[]>;
-  readonly trackWaiting?: boolean;
-  readonly onBeforeWaitingToggle?: (next: boolean) => void;
-  readonly onWaitingSync?: (state: { readonly active: boolean; readonly count: number }) => void;
-}) {
-  defineFilterBox();
-  const { doc, wrap, bar, ctx, bus, paramsSig, inChatSig, taskQuery } = opts;
-  const sig = ctx.signal;
-
-  const box = doc.createElement('imp-filter-box') as ImpFilterBox;
-  box.id = `swarm-feed-filter-${++feedFilterSeq}`;
-  box.className = 'swarm-feed-filter';
-  box.size = 'sm';
-  box.placeholder = 'Filter messages, @agent, waiting:me, tag';
-  box.setAttribute('aria-label', 'Filter messages');
-  box.shortcuts = buildChatFilterShortcuts(EMPTY_CHAT_SHORTCUTS);
-
-  // Keep shared route aligned when Workbench clears omitted empty params (`q`, `filter`) or navigates Back.
-  const unsub = ctx.params.subscribe((next) => {
-    if (typeof next['view'] !== 'string') return;
-    const nextQ = typeof next['q'] === 'string' ? next['q'] : '';
-    const nextFilter = typeof next['filter'] === 'string' ? next['filter'] : '';
-    const cur = bus.route.peek();
-    if (cur.view !== next['view'] || cur.q !== nextQ || cur.filter !== nextFilter) {
-      bus.route.value = { ...cur, view: next['view'], q: nextQ, filter: nextFilter };
-    }
-  });
-  sig.addEventListener('abort', unsub, { once: true });
-
-  const qSig = computed(() => (inChatSig.value ? readRouteParam(paramsSig.value, bus.route.value, 'q', '') : ''));
-  const rawFilterSig = computed(() => (inChatSig.value ? readRouteParam(paramsSig.value, bus.route.value, 'filter', '') : ''));
-  const shortcutsSig = computed(() => parseChatFilter(rawFilterSig.value));
-  const needsUnreadSig = computed(() => shortcutsSig.value.unread || shortcutsSig.value.mentions || HAS_UNREAD_TAG_RE.test(qSig.value));
-  const hasFilterSig = computed(() => qSig.value.trim().length > 0 || hasShortcut(shortcutsSig.value));
-
-  const activeThreadsSig = signal<ReadonlySet<string>>(EMPTY_ID_SET);
-  const goalQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
-  const hasUnreadSig = signal(false);
-  const channelStore = acquireChannelReadStore(bus);
-  const threadStore = acquireThreadReadStore(bus);
-  const readChannelCursor = (activeChannel: string, wm: number | null): ThreadReadCursor | null =>
-    channelStore.state.value ? channelStore.cursorFor(activeChannel, wm) : null;
-
-  let goalStarted = false;
-  const ensureGoals = (): void => {
-    if (goalStarted || sig.aborted) return;
-    goalStarted = true;
-    goalQuerySig.value = queryNodes(ctx.state, undefined, sig, ['goal']);
-  };
-
-  let lastRouteQ = '';
-  let lastRouteFilter = '';
-  let uiShortcuts: ChatFilterShortcuts = EMPTY_CHAT_SHORTCUTS;
-
-  const topbar = createFeedTopbarSync({
-    wrap,
-    bar,
-    filterBox: box,
-    signal: sig,
-    isActive: () => hasFilterSig.peek(),
-  });
-
-  const setQuery = (q: string, replace = true): void => {
-    if (!box.open && q.trim().length > 0) topbar.reset();
-    navigateSwarm(doc, bus, ctx, { view: 'chat', q }, { replace });
-  };
-  const setFilterState = (q: string, filter: string, replace = true): void => {
-    uiShortcuts = parseChatFilter(filter);
-    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
-    if (!box.open && q.trim().length > 0) topbar.reset();
-    navigateSwarm(doc, bus, ctx, { view: 'chat', q, filter: serializeChatFilter(uiShortcuts) }, { replace });
-  };
-  const clearAll = (collapse = false): void => {
-    uiShortcuts = EMPTY_CHAT_SHORTCUTS;
-    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
-    if (box.value !== '') box.value = '';
-    if (Array.isArray(box.shortcuts) && box.shortcuts.some((s) => s.active)) {
-      box.shortcuts = box.shortcuts.map((s) => (s.active ? { ...s, active: false } : s));
-    }
-    if (collapse) topbar.reset();
-    navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
-  };
-
-  box.addEventListener('imp-input', (ev) => {
-    const d = (ev as CustomEvent<FilterBoxQueryDetail>).detail;
-    setQuery(typeof d?.value === 'string' ? d.value : box.value, true);
-  }, { signal: sig });
-  box.addEventListener('imp-toggle', (ev) => {
-    const d = (ev as CustomEvent<FilterBoxToggleDetail>).detail;
-    const ids = d?.activeShortcuts ?? box.activeShortcuts;
-    const rawU = ids.includes('unread'), rawM = ids.includes('mentions');
-    // Unread and direct-unread mentions switch cleanly while preserving working/waiting.
-    const unread = d?.active && d.id === 'mentions' ? false : rawU;
-    const mentions = d?.active && d.id === 'unread' ? false : rawM;
-    uiShortcuts = Object.freeze({
-      unread,
-      mentions,
-      working: ids.includes('working'),
-      waiting: ids.includes('waiting'),
-    });
-    if (unread !== rawU || mentions !== rawM) {
-      box.shortcuts = box.shortcuts.map((s) => (
-        s.id === 'unread' ? { ...s, active: unread } : s.id === 'mentions' ? { ...s, active: mentions } : s
-      ));
-    }
-    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
-    navigateSwarm(doc, bus, ctx, { view: 'chat', filter: serializeChatFilter(uiShortcuts) }, { replace: true });
-  }, { signal: sig });
-  box.addEventListener('imp-clear', () => {
-    uiShortcuts = EMPTY_CHAT_SHORTCUTS;
-    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
-    navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
-  }, { signal: sig });
-
-  const readWorkNodes = (): readonly NodeRecord[] => {
-    const tasks = taskQuery.value.items;
-    const gq = goalQuerySig.value;
-    const goals = gq ? gq.value.items : [];
-    return goals.length === 0 ? tasks : [...tasks, ...goals];
-  };
-
-  const computeWorkingIds = (messages: readonly GraphMessage[], graph: StoreGraphProjection): ReadonlySet<string> => {
-    const activeNodes = readWorkNodes().filter(isActiveWorkNode);
-    const edges = activeNodes.length > 0
-      ? collectGraphEdges(ctx.state, activeNodes, [], undefined, opts.getEdges)
-      : (opts.getEdges ? opts.getEdges() : undefined);
-    const derivedByThread = opts.getDerivedByThread?.();
-    return collectWorkingRootIds({
-      messages,
-      messagesById: graph.messagesById,
-      repliesByRoot: graph.repliesByRoot,
-      activeThreadIds: activeThreadsSig.value,
-      workNodes: activeNodes,
-      ...(edges ? { edges } : {}),
-      ...(derivedByThread ? { derivedByThread } : {}),
-    });
-  };
-
-  const authBlockedSig = computed(() => isSwarmAuthBlocked(ctx.state.sync?.value));
-  const waitingCountSig = signal(0);
-  const waitingChannelSig = signal('');
-  const setWaiting = (count: number, active: boolean, channel?: string): void => {
-    const chChanged = channel !== undefined && waitingChannelSig.peek() !== channel;
-    const nChanged = waitingCountSig.peek() !== count;
-    if (chChanged || nChanged) {
-      batch(() => {
-        if (chChanged) waitingChannelSig.value = channel;
-        if (nChanged) waitingCountSig.value = count;
+  readonly viewModel: ReadonlySignal<AgentSearchView>;
+  readonly applyFilter: (q: string) => void;
+  readonly clearFilter: () => void;
+}): () => void {
+  let seq = 0;
+  const version = computed(() => { void opts.viewModel.value; return ++seq; });
+  const filterActive = computed(() => opts.viewModel.value.q.trim().length > 0);
+  return registerPageSearch(opts.wrap, {
+    id: 'swarm.agents',
+    label: 'Search Agents',
+    placeholder: 'Search agents or #tag\u2026',
+    version,
+    filterActive,
+    getTags: () => AGENT_SEARCH_TAGS,
+    getFilter: () => opts.viewModel.peek().q,
+    applyFilter: opts.applyFilter,
+    clearFilter: opts.clearFilter,
+    getItems: () => {
+      const vm = opts.viewModel.peek();
+      if (vm.detail) return [];
+      return buildAgentSearchItems(vm.filtered, {
+        category: opts.list.getAttribute('aria-label')?.trim() || 'Agents',
+        getTaskWork: (r) => resolveAgentTaskWork(r, vm.taskIndex),
+        activeThreads: vm.activeThreads,
+        list: opts.list,
       });
-    }
-    opts.onWaitingSync?.({ active, count });
-  };
-
-  const readWaitingByThread = (graph: StoreGraphProjection, selfId: string): ReadonlyMap<string, readonly RolledWait[]> => {
-    if (authBlockedSig.value) return EMPTY_WAITING_MAP;
-    if (opts.getWaitingByThread) return opts.getWaitingByThread();
-    const derivedByThread = opts.getDerivedByThread?.();
-    const edges = opts.getEdges?.();
-    return projectWaiting({
-      messagesById: graph.messagesById,
-      ...(graph.replySummaries ? { replySummaries: graph.replySummaries } : {}),
-      workNodes: readWorkNodes(),
-      ...(edges ? { edges } : {}),
-      ...(derivedByThread ? { derivedByThread } : {}),
-      storeState: acquireWaitingStore(bus).state.value,
-      selfId,
-    }).byThread;
-  };
-
-  const command: CommandSpec = {
-    id: 'swarm.feed.filter',
-    title: 'Find in chat',
-    description: 'Filters Omni-Chat by text, @agent, waiting:<target>, about:<node>, cites:<doc>, or tag.',
-    category: 'Chat',
-    icon: 'search',
-    door: 'two-way',
-    capabilities: ['ui.navigate'],
-    argsSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: { q: { type: 'string', maxLength: 512 }, filter: { type: 'string', maxLength: 64 } },
     },
-    run: (args) => {
-      const prevQ = readRouteParam(paramsSig.peek(), bus.route.peek(), 'q', '');
-      const prevF = readRouteParam(paramsSig.peek(), bus.route.peek(), 'filter', '');
-      const nextQ = typeof args['q'] === 'string' ? args['q'] : (typeof args['filter'] === 'string' ? prevQ : '');
-      const nextF = typeof args['filter'] === 'string' ? args['filter'] : prevF;
-      const apply = (q: string, f: string): void => { box.value = q; setFilterState(q, f, true); };
-      apply(nextQ, nextF);
-      return { value: { q: nextQ, filter: nextF }, undo: () => apply(prevQ, prevF), redo: () => apply(nextQ, nextF) };
-    },
-  };
-
-  const collectUnreadSets = (input: {
-    readonly messages: readonly GraphMessage[];
-    readonly wm: number | null;
-    readonly selfId: string;
-    readonly activeChannel: string;
-    readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
-  }, waitingByThread?: ReadonlyMap<string, readonly RolledWait[]>) => {
-    const replies = input.unreadReplies?.value;
-    const chCursor = readChannelCursor(input.activeChannel, input.wm);
-    void threadStore.state.value;
-    const wp = waitingProjectionOf(waitingByThread);
-    const unreadIds = new Set<string>(), mentionIds = new Set<string>(), seen = new Set<string>();
-    let unreadCount = 0, mentionCount = 0;
-    for (const m of input.messages) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
-      const a = countRootAttention(m, input.wm, input.selfId, replies, chCursor, threadStore, wp);
-      if (a.unread > 0) { unreadIds.add(m.id); unreadCount += a.unread; }
-      if (a.mention > 0) { mentionIds.add(m.id); mentionCount += a.mention; }
-    }
-    return { unreadIds, mentionIds, unreadCount, mentionCount };
-  };
-  const toggleWaiting = (force?: boolean): boolean => {
-    const next = typeof force === 'boolean' ? force : !shortcutsSig.peek().waiting;
-    opts.onBeforeWaitingToggle?.(next);
-    return box.toggleShortcut('waiting', force);
-  };
-  const unreadToggle: Required<ChannelUnreadToggle> = {
-    isActive: () => shortcutsSig.peek().unread,
-    onToggle: () => { box.toggleShortcut('unread'); },
-    isMentionsActive: () => shortcutsSig.peek().mentions,
-    onToggleMentions: () => { box.toggleShortcut('mentions'); },
-    isWaitingActive: () => shortcutsSig.peek().waiting,
-    onToggleWaiting: () => { toggleWaiting(); },
-    getWaitingCount: (channelId: string) => (waitingChannelSig.peek() === channelId ? waitingCountSig.peek() : 0),
-  };
-  const needsWorkQ = (q: string): boolean => IS_WORKING_TOKEN_RE.test(q) || HAS_WORKING_TAG_RE.test(q);
-  const needsWaitQ = (q: string): boolean => hasWaitingQueryToken(q) || HAS_WAITING_TAG_RE.test(q);
-
-  return {
-    box,
-    command,
-    qSig,
-    shortcutsSig,
-    unreadToggle,
-    waitingCountSig: waitingCountSig as ReadonlySignal<number>,
-    waitingChannelSig: waitingChannelSig as ReadonlySignal<string>,
-    toggleWaiting,
-    resetWaiting: (): void => setWaiting(0, uiShortcuts.waiting, ''),
-    needsUnreadSig,
-    hasFilterSig,
-    setQuery,
-    setFilterState,
-    clearAll,
-    setHasUnread(v: boolean): void {
-      if (hasUnreadSig.peek() !== v) hasUnreadSig.value = v;
-    },
-    setActiveThreads(byThread: ReadonlyMap<string, unknown>): void {
-      const prev = activeThreadsSig.peek();
-      if (prev.size === byThread.size) {
-        let same = true;
-        for (const k of byThread.keys()) if (!prev.has(k)) { same = false; break; }
-        if (same) return;
-      }
-      activeThreadsSig.value = byThread.size === 0 ? EMPTY_ID_SET : new Set(byThread.keys());
-    },
-    filterMessages(input: {
-      readonly messages: readonly GraphMessage[];
-      readonly graph: StoreGraphProjection;
-      readonly wm: number | null;
-      readonly selfId: string;
-      readonly activeChannel: string;
-      readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
-    }) {
-      const q = qSig.value;
-      const shortcuts = shortcutsSig.value;
-      const hasFilter = q.trim().length > 0 || hasShortcut(shortcuts);
-      const needUn = needsUnreadSig.value;
-      const waitingByThread = needUn || shortcuts.waiting || needsWaitQ(q)
-        ? readWaitingByThread(input.graph, input.selfId)
-        : undefined;
-      const unread = needUn ? collectUnreadSets(input, waitingByThread) : undefined;
-      const workingIds = shortcuts.working || needsWorkQ(q) ? computeWorkingIds(input.messages, input.graph) : undefined;
-      const filtered = filterChatMessages(input.messages, q, shortcuts, {
-        repliesByRoot: input.graph.repliesByRoot,
-        ...(unread ? { unreadIds: unread.unreadIds, mentionIds: unread.mentionIds } : {}),
-        ...(workingIds ? { workingIds } : {}),
-        ...(waitingByThread ? { waitingByThread } : {}),
-        selfId: input.selfId,
-      });
-      return { q, shortcuts, hasFilter, filterKey: `${q}\0${serializeChatFilter(shortcuts)}`, filtered };
-    },
-    start(readSnapshot: (needUnread?: boolean) => {
-      readonly messages: readonly GraphMessage[];
-      readonly graph: StoreGraphProjection;
-      readonly wm: number | null;
-      readonly selfId: string;
-      readonly activeChannel: string;
-      readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
-    }): void {
-      registerFeedPageSearch({
-        wrap,
-        signal: sig,
-        filterActive: hasFilterSig,
-        getFilter: () => qSig.peek(),
-        applyFilter: (q) => {
-          topbar.dismiss(q.trim().length > 0 || hasShortcut(shortcutsSig.peek()));
-          navigateSwarm(doc, bus, ctx, { view: 'chat', q }, { replace: true });
-        },
-        clearFilter: () => { topbar.dismiss(false); clearAll(false); },
-        onOpen: ensureGoals,
-        readState: () => {
-          const snap = readSnapshot(true);
-          const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
-          const { unreadIds, mentionIds } = collectUnreadSets(snap, waitingByThread);
-          const workingIds = computeWorkingIds(snap.messages, snap.graph);
-          const messages = filterChatMessages(snap.messages, qSig.value, shortcutsSig.value, {
-            repliesByRoot: snap.graph.repliesByRoot, unreadIds, mentionIds, workingIds, waitingByThread, selfId: snap.selfId,
-          });
-          return { messages, selfId: snap.selfId, repliesByRoot: snap.graph.repliesByRoot, unreadIds, workingIds, waitingByThread };
-        },
-      });
-      effect(() => {
-        const inChat = inChatSig.value;
-        const q = qSig.value;
-        const sc = shortcutsSig.value;
-        const rawF = serializeChatFilter(sc);
-        const hasFilter = hasFilterSig.value;
-        const hasUnread = hasUnreadSig.value;
-        if (q !== lastRouteQ) {
-          lastRouteQ = q;
-          untrack(() => {
-            if (box.value !== q && (!inChat || doc.activeElement !== box.inputElement)) box.value = q;
-          });
-        }
-        if (rawF !== lastRouteFilter) {
-          lastRouteFilter = rawF;
-          uiShortcuts = parseChatFilter(rawF);
-        }
-        const show = topbar.sync({ inChat, hasFilter, hasUnread });
-        const needFull = show || (inChat && (hasFilter || box.observed));
-        if (!needFull && !(inChat && (opts.onWaitingSync || opts.trackWaiting))) {
-          if (!inChat && authBlockedSig.value) setWaiting(0, false, '');
-          else opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
-          box.shortcuts = buildChatFilterShortcuts(uiShortcuts);
-          return;
-        }
-        if (needFull || !opts.getWaitingByThread) ensureGoals();
-        const snap = readSnapshot(needFull);
-        const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
-        const waiting = countViewerWaiting(snap.messages, waitingByThread);
-        setWaiting(waiting, uiShortcuts.waiting, snap.activeChannel);
-        if (!needFull) {
-          box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { waiting });
-          return;
-        }
-        const { unreadCount, mentionCount } = collectUnreadSets(snap, waitingByThread);
-        const workingSet = computeWorkingIds(snap.messages, snap.graph);
-        let working = 0;
-        for (const m of snap.messages) if (workingSet.has(m.id)) working++;
-        box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { unread: unreadCount, mentions: mentionCount, working, waiting });
-      }, { signal: sig, owner: ctx.owner });
-    },
-  };
+  }, opts.signal);
 }

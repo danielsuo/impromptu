@@ -639,6 +639,23 @@ impl GitEngine {
         let use_ignore_revs = repo_root.join(ignore_revs_rel).symlink_metadata().is_ok()
             && ensure_confined_path(&repo_root, ignore_revs_rel, true).is_ok_and(|p| p.is_file());
         let range_arg = format!("{},{}", req.start, req.end);
+        // Clear repo-configured blame.ignoreRevsFile entries before Git opens
+        // them; on Git <= 2.56, `-c blame.ignoreRevsFile=` leaves prior paths
+        // in the list and still tries to open them.
+        let blame_args = || {
+            let mut args = vec![
+                "blame",
+                "--porcelain",
+                "--no-textconv",
+                "--no-ignore-revs-file",
+                "-L",
+                &range_arg,
+            ];
+            if use_ignore_revs {
+                args.push("--ignore-revs-file=.git-blame-ignore-revs");
+            }
+            args
+        };
 
         match source {
             ContentSource::Empty => Err(GitError::NotFound(format!(
@@ -651,10 +668,7 @@ impl GitEngine {
             ContentSource::Treeish(oid) => {
                 self.check_git_symlink_confined(&repo_root, Some(oid), &rel, &rel_posix)
                     .await?;
-                let mut args = vec!["blame", "--porcelain", "--no-textconv", "-L", &range_arg];
-                if use_ignore_revs {
-                    args.push("--ignore-revs-file=.git-blame-ignore-revs");
-                }
+                let mut args = blame_args();
                 args.extend_from_slice(&[oid.as_str(), "--", rel_posix.as_str()]);
                 let out = self
                     .runner
@@ -682,10 +696,7 @@ impl GitEngine {
                         .uncommitted_blame_span(&repo_root, &bytes, req.start, req.end)
                         .await;
                 }
-                let mut args = vec!["blame", "--porcelain", "--no-textconv", "-L", &range_arg];
-                if use_ignore_revs {
-                    args.push("--ignore-revs-file=.git-blame-ignore-revs");
-                }
+                let mut args = blame_args();
                 args.extend_from_slice(&["--", rel_posix.as_str()]);
                 let out = self
                     .runner
@@ -707,19 +718,8 @@ impl GitEngine {
                         .uncommitted_blame_span(&repo_root, &bytes, req.start, req.end)
                         .await;
                 }
-                let mut args = vec![
-                    "blame",
-                    "--porcelain",
-                    "--no-textconv",
-                    "--contents",
-                    "-",
-                    "-L",
-                    &range_arg,
-                ];
-                if use_ignore_revs {
-                    args.push("--ignore-revs-file=.git-blame-ignore-revs");
-                }
-                args.extend_from_slice(&["--", rel_posix.as_str()]);
+                let mut args = blame_args();
+                args.extend_from_slice(&["--contents", "-", "--", rel_posix.as_str()]);
                 let mut opts = GitRunOpts::read();
                 opts.stdin = Some(&bytes);
                 let out = self.runner.run_ok(&repo_root, &args, opts).await?;

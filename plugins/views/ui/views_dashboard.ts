@@ -9,10 +9,10 @@ import { registerPageSearch } from '@imp/components/omnibox_search';
 import type { SelectOption } from '@imp/components/select';
 import { resolveViewportTier } from '@imp/core/layout';
 import type { UiState } from '@imp/core/mount';
-import { effect, signal } from '@imp/core/reactive';
+import { effect, signal, untrack } from '@imp/core/reactive';
 import type { WidgetContext } from '@imp/core/widgets';
 import { type ViewsHub, acquireViewsHub } from './views_api.js';
-import { openMoveInstanceDialog } from './views_dialogs.js';
+import { addDashboardInstance, openMoveInstanceDialog } from './views_dialogs.js';
 import {
   createViewsActionRunner,
   el,
@@ -39,6 +39,7 @@ import {
   filterDashboardInstances,
   isAbortError,
   isClassInstantiable,
+  isPendingInstance,
   isProjectedPageInstance,
   resolveTierPlacement,
   sortInstancesForTier,
@@ -114,17 +115,31 @@ export function createDashboardPanel(opts: {
   syncSelect(surfSel, SURFACE_FILTER_OPTS, surfaceFilter);
   const addSel = mkSelect(doc, 'View', 'dash-add-select', (v) => { addClassId = v; });
   const runner = createViewsActionRunner(doc, ac.signal, { isOffline: hub.isOffline, onConflict: () => { void hub.refresh({ force: true }); } });
-  const addBtn = mkButton(doc, '', {
-    icon: 'plus', ariaLabel: 'Add tile', action: 'dash-add-instance',
+  const addBtn = mkButton(doc, 'Add to dashboard', {
+    action: 'dash-add-instance',
     onAction: () => {
       const cid = addClassId;
       if (!cid) return;
-      const snap = hub.snapshot.peek(), cls = snap.classes.find((c) => c.class.id === cid);
-      const order = filterDashboardInstances(snap.instances, { workspaceId, surface: 'grid' }).length;
-      void runner.run(`add:${cid}`, `Adding ${cls?.class.title ?? 'tile'}\u2026`, async () => {
-        const r = await hub.api.createInstance({ class_id: cid, workspace_id: workspaceId, surface: 'grid', ...(opts.containerId && { container_id: opts.containerId }), order }, ac.signal);
-        hub.upsertInstance(r);
-        return { value: r, toast: { tone: 'ok', message: `Added ${cls?.class.title ?? r.instance.id}` } };
+      const cls = hub.snapshot.peek().classes.find((c) => c.class.id === cid);
+      if (!cls) return;
+      const prevSurf = surfaceFilter;
+      const switched = prevSurf !== 'grid' && prevSurf !== 'all' && !hub.isOffline() && isClassInstantiable(cls.class);
+      if (switched) {
+        surfaceFilter = 'grid';
+        syncSelect(surfSel, SURFACE_FILTER_OPTS, 'grid');
+        syncFilterActive();
+      }
+      void addDashboardInstance({
+        doc, hub, cls, workspaceId, ...(opts.containerId && { containerId: opts.containerId }),
+        signal: ac.signal,
+        onManifestDirty: () => host?.refreshPages?.().catch(() => {}),
+      }).then((r) => {
+        if (!r && switched && !ac.signal.aborted && surfaceFilter === 'grid') {
+          surfaceFilter = prevSurf;
+          syncSelect(surfSel, SURFACE_FILTER_OPTS, prevSurf);
+          render();
+          syncFilterActive();
+        }
       });
     },
   });
@@ -206,7 +221,9 @@ export function createDashboardPanel(opts: {
     if (hub.isOffline()) { runner.warnOffline('Reconnect to reorder tiles.'); return; }
     const activeTier = currentTier();
     tier = activeTier;
-    const moves = buildReorderMoves(visibleOrdered(), activeTier, instanceId, targetIdx);
+    const ordered = visibleOrdered();
+    if (ordered.some(isPendingInstance)) return;
+    const moves = buildReorderMoves(ordered, activeTier, instanceId, targetIdx);
     if (!moves.length) return;
     moving = true;
     const pending = new Map(moves.map((mv) => [
@@ -257,7 +274,7 @@ export function createDashboardPanel(opts: {
     const head = el(doc, 'div', 'vw-tile-head'), meta = el(doc, 'div', 'vw-tile-meta');
     const titleBtn = Object.assign(el(doc, 'button', 'vw-tile-title'), { type: 'button' as const });
     titleBtn.dataset['action'] = 'open-tile';
-    titleBtn.addEventListener('click', () => opts.onSelect(id), { signal: ac.signal });
+    titleBtn.addEventListener('click', () => { if (!isPendingInstance(entry.rec)) opts.onSelect(id); }, { signal: ac.signal });
     const spanBadge = mkBadge(doc, '1×1', 'neutral', 'outline'), srcBadge = mkBadge(doc, '', 'neutral', 'outline');
     spanBadge.dataset['part'] = 'tile-span'; spanBadge.className = 'vw-wide-only';
     srcBadge.dataset['part'] = 'tile-sources'; srcBadge.hidden = true;
@@ -297,7 +314,10 @@ export function createDashboardPanel(opts: {
       const list = visibleOrdered(), idx = list.findIndex((r) => r.instance.id === id);
       if (idx >= 0 && idx + d >= 0 && idx + d < list.length) { ev.preventDefault(); void reorderTo(id, idx + d); }
     }, sig);
-    card.addEventListener('dragstart', (ev) => { dragId = id; card.dataset['dragging'] = 'true'; ev.dataTransfer?.setData('text/plain', id); }, sig);
+    card.addEventListener('dragstart', (ev) => {
+      if (isProjectedPageInstance(entry.rec, entry.cls) || visibleOrdered().some(isPendingInstance)) { ev.preventDefault(); return; }
+      dragId = id; card.dataset['dragging'] = 'true'; ev.dataTransfer?.setData('text/plain', id);
+    }, sig);
     card.addEventListener('dragend', () => { dragId = null; delete card.dataset['dragging']; }, sig);
     card.addEventListener('dragover', (ev) => { if (dragId && dragId !== id) ev.preventDefault(); }, sig);
     card.addEventListener('drop', (ev) => {
@@ -311,11 +331,13 @@ export function createDashboardPanel(opts: {
     return entry;
   };
 
+  let lastSnap: unknown = null;
   const render = (): void => {
     if (ac.signal.aborted) return;
     tier = currentTier();
     syncGridColumns();
     const snap = hub.snapshot.peek();
+    lastSnap = snap;
     const activeClasses = snap.classes.filter((c) => isClassInstantiable(c.class));
     const addOpts: SelectOption[] = activeClasses.map((c) => ({ value: c.class.id, label: c.class.title }));
     if (!activeClasses.some((c) => c.class.id === addClassId)) {
@@ -324,6 +346,7 @@ export function createDashboardPanel(opts: {
     if (!addSel.hasAttribute('open')) syncSelect(addSel, addOpts, addClassId);
     setBoolAttr(addSel, 'disabled', addOpts.length === 0 || snap.offline);
     setBoolAttr(addBtn, 'disabled', !addClassId || snap.offline);
+    setAttr(addBtn, 'title', snap.offline ? 'Unavailable offline' : (!addClassId ? 'No views support dashboard tiles' : null));
 
     undoBar.hidden = !lastClosed;
     if (lastClosed) { setText(undoText, `Removed "${lastClosed.label}".`); setBoolAttr(undoBtn, 'disabled', snap.offline); }
@@ -340,20 +363,23 @@ export function createDashboardPanel(opts: {
       return;
     }
     emptySlot.hidden = true; grid.hidden = false;
-    const classById = new Map(snap.classes.map((c) => [c.class.id, c]));
+    const classById = new Map(snap.classes.map((c) => [c.class.id, c])), hasPend = ordered.some(isPendingInstance);
     syncChildren(grid, ordered.map((rec, i) => {
       const id = rec.instance.id, cls = classById.get(rec.instance.class_id);
       let e = tiles.get(id);
       if (!e) tiles.set(id, e = makeTile(rec, cls));
       const label = rec.instance.title_override || cls?.class.title || id, eff = resolveTierPlacement(rec.instance.placement, tier);
-      const snap0 = Boolean(rec.instance.detached_snapshot), isV = cls?.class.paradigm === 'imp.view@1', proj = isProjectedPageInstance(rec, cls);
+      const snap0 = Boolean(rec.instance.detached_snapshot), isV = cls?.class.paradigm === 'imp.view@1', proj = isProjectedPageInstance(rec, cls), pend = isPendingInstance(rec);
       e.rec = rec; e.cls = cls; e.label = label;
       setAttr(e.el, 'data-col-span', String(eff.grid.col_span));
       setAttr(e.el, 'data-row-span', String(eff.grid.row_span));
       setAttr(e.el, 'data-tier-override', eff.hasTierOverride ? 'true' : null);
       setAttr(e.el, 'data-selected', id === selectedId ? 'true' : null);
       setAttr(e.el, 'data-follows', rec.follows_selection_of ?? null);
-      setAttr(e.el, 'draggable', String(!proj));
+      setAttr(e.el, 'data-pending', pend ? 'true' : null);
+      setAttr(e.el, 'aria-busy', pend ? 'true' : null);
+      setAttr(e.el, 'draggable', String(!proj && !hasPend));
+      e.titleBtn.disabled = pend;
       setText(e.titleBtn, label);
       setAttr(e.titleBtn, 'title', label);
       setText(e.spanBadge, `${eff.grid.col_span}×${eff.grid.row_span}${eff.hasTierOverride ? ` · ${tier}` : ''}`);
@@ -361,12 +387,12 @@ export function createDashboardPanel(opts: {
       e.srcBadge.className = snap0 ? '' : 'vw-wide-only';
       if (!e.srcBadge.hidden) { e.srcBadge.tone = snap0 ? 'warn' : 'neutral'; setText(e.srcBadge, snap0 ? 'snapshot' : `${countViewSources(cls!.class.spec)}/${MAX_VIEW_SOURCES} src`); }
       for (const [btn, lbl, dis] of [
-        [e.upBtn, `Move ${label} up`, i === 0], [e.downBtn, `Move ${label} down`, i === ordered.length - 1],
+        [e.upBtn, `Move ${label} up`, i === 0 || hasPend], [e.downBtn, `Move ${label} down`, i === ordered.length - 1 || hasPend],
         [e.moveBtn, `Move or resize ${label}`, proj], [e.removeBtn, `Remove ${label}`, proj],
       ] as const) {
-        btn.hidden = proj; setBtnLabel(btn, lbl); setBoolAttr(btn, 'disabled', dis || snap.offline);
+        btn.hidden = proj; setBtnLabel(btn, lbl); setBoolAttr(btn, 'disabled', dis || pend || snap.offline);
       }
-      e.surface.update({ ...(cls && { cls }), instance: rec, offline: snap.offline, mode: 'widget' });
+      e.surface.update({ ...(cls && { cls }), ...(!pend && { instance: rec }), offline: snap.offline, mode: 'widget' });
       return e.el;
     }));
   };
@@ -389,11 +415,19 @@ export function createDashboardPanel(opts: {
   const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(onResize) : null;
   ro?.observe(root);
 
-  const stopSnap = effect(() => {
-    void hub.snapshot.value;
+  const flushSnap = (): void => {
+    if (hub.snapshot.peek() === lastSnap) return;
     render();
     syncFilterActive();
+  };
+  const stopSnap = effect(() => {
+    void hub.snapshot.value;
+    untrack(flushSnap);
   });
+  const stopOv = effect(() => {
+    void hub.overlayRev.value;
+    if (doc.visibilityState !== 'hidden' && !root.closest?.('[hidden], [inert]')) untrack(flushSnap);
+  }, { lane: 'P0' });
 
   registerPageSearch(root, {
     id: 'views.dashboard',
@@ -403,7 +437,7 @@ export function createDashboardPanel(opts: {
     filterActive,
     getFilter: () => (surfaceFilter !== 'grid' ? `surface:${surfaceFilter}` : ''),
     clearFilter: () => { clearFilters(); },
-    getItems: () => [...tiles.values()].map((e) => ({
+    getItems: () => [...tiles.values()].filter((e) => !isPendingInstance(e.rec)).map((e) => ({
       id: e.rec.instance.id,
       label: e.label,
       category: 'Dashboard',
@@ -413,6 +447,7 @@ export function createDashboardPanel(opts: {
 
   const dispose = (): void => {
     stopSnap();
+    stopOv();
     ro?.disconnect();
     if (rafId !== null) doc.defaultView?.cancelAnimationFrame?.(rafId);
     if (undoTimer !== null) clearTimeout(undoTimer);
@@ -423,6 +458,7 @@ export function createDashboardPanel(opts: {
   };
   ac.signal.addEventListener('abort', () => {
     stopSnap();
+    stopOv();
     ro?.disconnect();
   }, { once: true });
 

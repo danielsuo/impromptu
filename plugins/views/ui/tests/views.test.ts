@@ -907,6 +907,7 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     });
     const fakeHub = {
       snapshot: snapSig,
+      overlayRev: reactiveMod.signal(0),
       isOffline: () => false,
       getCreateDraft: () => '',
       setCreateDraft: () => {},
@@ -954,6 +955,11 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     });
     const dashEl = panel.el as unknown as FakeNode;
     assert.equal(findOne(dashEl, (n) => n.dataset['part'] === 'dash-add-select')!.getAttribute('aria-label'), 'View');
+    const dashAddBtn = findOne(dashEl, (n) => n.dataset['action'] === 'dash-add-instance')!;
+    assert.equal(allText(dashAddBtn), 'Add to dashboard');
+    assert.equal(dashAddBtn.hasAttribute('icon-only'), false);
+    assert.equal(dashAddBtn.hasAttribute('disabled'), true);
+    assert.equal(dashAddBtn.getAttribute('title'), 'No views support dashboard tiles');
     const dashCard = findOne(dashEl, (n) => n.tagName === 'IMP-STATE-CARD')!;
     assert.equal(dashCard.title, 'No placed views');
     assert.equal(dashCard.description, 'Add a view to build a dashboard.');
@@ -1789,6 +1795,24 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     assert.equal(model.isClassEditable(localWidget.class, localWidget.owner), false);
     assert.equal(model.isClassForkable(localWidget.class), true);
     assert.equal(model.isClassInstantiable(localWidget.class), true);
+    // Non-grid user/workspace_repo/plugin classes cannot be placed as dashboard tiles
+    // (mirrors backend surface check in plugins/views/src/lifecycle/instances.rs).
+    for (const origin of ['user', 'workspace_repo', 'plugin', 'builtin'] as const) {
+      const pageOnly = mkClass({ id: `vc_page_${origin}`, slug: `page_${origin}`, origin, supported_surfaces: ['page', 'pane'] });
+      const inlineOnly = mkClass({ id: `vc_inline_${origin}`, slug: `inline_${origin}`, origin, supported_surfaces: ['inline'] });
+      const emptySurf = mkClass({ id: `vc_empty_${origin}`, slug: `empty_${origin}`, origin, supported_surfaces: [] });
+      assert.equal(model.isClassInstantiable(pageOnly.class), false, `${origin} page/pane-only must not be grid-instantiable`);
+      assert.equal(model.isClassInstantiable(inlineOnly.class), false, `${origin} inline-only must not be grid-instantiable`);
+      assert.equal(model.isClassInstantiable(emptySurf.class), false, `${origin} empty surfaces must not be grid-instantiable`);
+    }
+    assert.equal(
+      model.isClassInstantiable(mkClass({ origin: 'workspace_repo', supported_surfaces: ['grid', 'pane'] }).class),
+      true,
+    );
+    const nonGridPlugin = mkClass({ origin: 'plugin', ring: 'ring1b', paradigm: 'imp.view@1', supported_surfaces: ['page', 'pane'] });
+    assert.equal(model.isClassInstantiable(nonGridPlugin.class), false);
+    assert.equal(model.isClassEditable(nonGridPlugin.class, 'plugin:ext'), false);
+    assert.equal(model.isClassForkable(nonGridPlugin.class), true);
     assert.notEqual(
       model.classRowSig(localWidget, 0, false, false),
       model.classRowSig({ ...localWidget, owner: 'human:owner' }, 0, false, false),
@@ -2331,5 +2355,314 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
 
     ac.abort();
     rootState.dispose();
+  });
+
+  it('17. task-fw-6df5f4cd36d64514: drops catalog row +, restores New View focus without stacking, and runs addDashboardInstance with 0ms overlay, dedup, Undo & rollback', async () => {
+    const [dialogs, hostMod, catMod, doors] = await Promise.all([
+      import('../views_dialogs.ts'),
+      import('../views_host.ts'),
+      import('../views_catalog.ts'),
+      import('@imp/core/doors'),
+    ]);
+
+    // Catalog omits per-row add-instance; bare plus is reserved strictly for New view (new-class).
+    const catSrc = readFileSync(resolve(VIEWS_UI, 'views_catalog.ts'), 'utf8');
+    const dashSrc = readFileSync(resolve(VIEWS_UI, 'views_dashboard.ts'), 'utf8');
+    const hostSrc = readFileSync(resolve(VIEWS_UI, 'views_host.ts'), 'utf8');
+    assert.doesNotMatch(catSrc, /add-instance/, 'views_catalog.ts must remove per-row add-instance');
+    assert.doesNotMatch(dashSrc, /icon:\s*['"]plus['"]|['"]Add tile['"]|['"]Add view['"]/, 'dashboard must use explicit Add to dashboard label');
+    assert.doesNotMatch(hostSrc, /icon:\s*['"]plus['"]|['"]Add tile['"]|['"]Add view['"]/, 'host must use explicit Add to dashboard label');
+    assert.equal((catSrc.match(/icon:\s*['"]plus['"]/g) ?? []).length, 2, 'only topbar + standalone new-class use plus icon');
+    assert.ok(dashSrc.includes("'Add to dashboard'") && hostSrc.includes("'Add to dashboard'"));
+
+    // Pending-instance predicate matches only optimistic node_version=0 constructing records.
+    const isPending = (model as Record<string, unknown>)['isPendingInstance'] as ((r: ViewInstanceRecord) => boolean) | undefined;
+    assert.equal(typeof isPending, 'function', 'views_model must export isPendingInstance');
+    assert.equal(isPending!(mkInstance('vi_p', {}, { lifecycle: 'constructing' }, 0)), true);
+    assert.equal(isPending!(mkInstance('vi_p', {}, { lifecycle: 'constructing' }, 1)), false);
+    assert.equal(isPending!(mkInstance('vi_p', {}, { lifecycle: 'active' }, 0)), false);
+    assert.equal(isPending!(mkInstance('vi_p', {}, { lifecycle: 'active' }, 1)), false);
+
+    // addDashboardInstance: 0ms overlay, IDB cleanliness, dedup, order, Undo, 400/403/409/500/401 rollback, scope wipe.
+    const addDash = (dialogs as Record<string, unknown>)['addDashboardInstance'] as (opts: Record<string, unknown>) => Promise<ViewInstanceRecord | null>;
+    assert.equal(typeof addDash, 'function', 'views_dialogs must export addDashboardInstance');
+
+    const gridCls = mkClass({
+      id: 'vc_grid', slug: 'grid', title: 'Grid Card',
+      supported_surfaces: ['grid', 'pane'],
+      params_schema: { scope: { type: 'string', default: 'all' }, note: { type: 'string' } },
+    });
+    const pageOnlyCls = mkClass({
+      id: 'vc_page_only', slug: 'page-only', title: 'Page Only',
+      supported_surfaces: ['page', 'pane'],
+    });
+    const existing = mkInstance('vi_gap', { workspace_id: 'ops', order: 11 }, { class_id: 'vc_grid' }, 1);
+    let serverInsts: ViewInstanceRecord[] = [existing];
+    let listGets = 0;
+    const createCalls: Array<{ body: Record<string, unknown>; resolve: (v: unknown) => void; reject: (e: unknown) => void }> = [];
+    const deleteCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const presenceCalls: unknown[] = [];
+    const client: ViewsHttpClient = {
+      baseUrl: 'http://127.0.0.1:1',
+      resolveUrl: (u) => u,
+      fetch: async () => { throw new Error('unexpected'); },
+      json: async <T>(url: string, init?: { method?: string; body?: unknown }): Promise<T> => {
+        const method = init?.method ?? 'GET';
+        const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : (init?.body ?? {}) as Record<string, unknown>;
+        if (method === 'GET' && url.includes('/api/views/classes')) return { classes: [gridCls, pageOnlyCls], truncated: false } as T;
+        if (method === 'GET' && url.includes('/api/views/instances')) { listGets++; return { instances: serverInsts, truncated: false } as T; }
+        if (method === 'POST' && url.includes('/api/views/triggers/presence')) { presenceCalls.push(parsed); return { ok: true } as T; }
+        if (method === 'POST' && /\/api\/views\/instances\/[^/]+\/delete/.test(url)) {
+          deleteCalls.push({ url, body: parsed });
+          const id = String(parsed['instance_id']);
+          const closed = mkInstance(id, { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid', lifecycle: 'soft_closed' }, 2);
+          serverInsts = serverInsts.map((r) => (r.instance.id === id ? closed : r));
+          return { record: closed } as T;
+        }
+        if (method === 'POST' && url.includes('/api/views/instances')) {
+          return await new Promise<T>((res, rej) => createCalls.push({ body: parsed, resolve: res as (v: unknown) => void, reject: rej }));
+        }
+        return { ok: true } as T;
+      },
+    };
+    const stored = new Map<string, { payload: Record<string, unknown> }>();
+    const cache: ViewsOfflineCacheLike = {
+      getPage: async <T>(k: string) => (stored.get(k) as { payload: T } | undefined) ?? null,
+      putPage: async (inp) => { stored.set(inp.key, { payload: inp.payload as Record<string, unknown> }); return true; },
+    };
+    const syncSig = reactiveMod.signal({
+      phase: 'live' as 'live' | 'offline' | 'paused_auth', storeId: 'proj-plus', lastSeq: 1,
+      pendingCount: 0, conflictCount: 0, unknownCount: 0,
+    });
+    const fakeState = {
+      sync: syncSig,
+      local: <T>(_s: string, _k: string, fb: T) => reactiveMod.signal(fb),
+    } as unknown as UiState;
+    const fakeDoc = {
+      visibilityState: 'visible', defaultView: null, addEventListener() {}, removeEventListener() {},
+    } as unknown as Document;
+    const ac = new AbortController();
+    const hub = api.acquireViewsHub(fakeDoc, fakeState, { client, offlineCache: cache, getStoreId: () => 'proj-plus' }, ac.signal);
+    await hub.refresh({ force: true });
+    const cachedIds = (): string[] => {
+      const p = stored.get(model.viewsSnapKey('proj-plus'))?.payload as { instances?: ViewInstanceRecord[] } | undefined;
+      return (p?.instances ?? []).map((r) => r.instance.id);
+    };
+
+    // Non-grid and offline fail closed with 0 POSTs and 0 overlays.
+    assert.equal(await addDash({ doc: fakeDoc, hub, cls: pageOnlyCls, workspaceId: 'ops', signal: ac.signal }), null);
+    assert.equal(createCalls.length, 0);
+    assert.equal(hub.snapshot.peek().instances.length, 1);
+    syncSig.value = { ...syncSig.peek(), phase: 'offline' };
+    assert.equal(await addDash({ doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal }), null);
+    assert.equal(createCalls.length, 0);
+    assert.equal(hub.snapshot.peek().instances.length, 1);
+    syncSig.value = { ...syncSig.peek(), phase: 'live' };
+
+    // 0ms overlay + single-flight dedup + non-contiguous order + commit + Undo.
+    const createdIds: string[] = [];
+    const undoneIds: string[] = [];
+    const undoBefore = doors.defaultUndoStack.humanEntries().length;
+    const ovRev0 = hub.overlayRev.peek();
+    assert.equal(ovRev0, 0, 'refresh must not bump overlayRev');
+    const p1 = addDash({
+      doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+      onCreated: (r: ViewInstanceRecord) => createdIds.push(r.instance.id),
+      onUndone: (r: ViewInstanceRecord) => undoneIds.push(r.instance.id),
+    });
+    const pDup = addDash({ doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal });
+    assert.equal(await pDup, null, 'concurrent add for same workspace+view deduplicates');
+    assert.equal(createCalls.length, 1);
+    assert.deepEqual(createCalls[0]!.body, { class_id: 'vc_grid', workspace_id: 'ops', surface: 'grid', order: 12 });
+    const mid = hub.snapshot.peek().instances;
+    assert.equal(mid.length, 2, 'pending instance projected at 0ms');
+    const pendRec = mid.find((r) => r.instance.id !== 'vi_gap')!;
+    assert.equal(isPending!(pendRec), true);
+    assert.deepEqual(pendRec.instance.param_values, { scope: 'all' });
+    assert.deepEqual(cachedIds(), ['vi_gap'], 'pending overlay must not persist into IDB');
+    assert.equal(hub.overlayRev.peek(), ovRev0 + 1, 'overlay apply bumps overlayRev for P0 flush');
+
+    const committed = mkInstance('vi_real_1', { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid', param_values: { scope: 'all' } }, 1);
+    serverInsts = [existing, committed];
+    createCalls.shift()!.resolve(committed);
+    assert.equal((await p1)?.instance.id, 'vi_real_1');
+    assert.equal(hub.overlayRev.peek(), ovRev0 + 2, 'overlay commit bumps overlayRev for P0 flush');
+    assert.deepEqual(hub.snapshot.peek().instances.map((r) => r.instance.id), ['vi_gap', 'vi_real_1']);
+    assert.deepEqual(cachedIds(), ['vi_gap', 'vi_real_1']);
+    assert.deepEqual(createdIds, ['vi_real_1']);
+    const entries = doors.defaultUndoStack.humanEntries();
+    assert.equal(entries.length, undoBefore + 1);
+    assert.equal(entries.at(-1)?.commandId, 'views.instance.create');
+    await doors.defaultUndoStack.undo();
+    assert.equal(deleteCalls.length, 1);
+    assert.equal(deleteCalls[0]!.body['instance_id'], 'vi_real_1');
+    assert.deepEqual(undoneIds, ['vi_real_1']);
+    assert.deepEqual(hub.snapshot.peek().instances.filter(model.isLiveInstance).map((r) => r.instance.id), ['vi_gap']);
+
+    // Rollback on 400, 403 (read-only), 409 (triggers refresh), 500, and 401.
+    for (const status of [400, 403, 409, 500, 401]) {
+      const getsBefore = listGets;
+      const ovBefore = hub.overlayRev.peek();
+      const undoN = doors.defaultUndoStack.humanEntries().length;
+      let called = false;
+      const pf = addDash({
+        doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+        onCreated: () => { called = true; },
+      });
+      assert.equal(hub.snapshot.peek().instances.filter(model.isLiveInstance).length, 2, `0ms overlay before ${status}`);
+      const err = Object.assign(new Error(`fail ${status}`), { status });
+      createCalls.shift()!.reject(err);
+      assert.equal(await pf, null, `${status} returns null`);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(called, false, `${status} must not invoke onCreated`);
+      assert.equal(doors.defaultUndoStack.humanEntries().length, undoN, `${status} must not push undo`);
+      assert.deepEqual(hub.snapshot.peek().instances.filter(model.isLiveInstance).map((r) => r.instance.id), ['vi_gap'], `${status} rolls back overlay`);
+      assert.equal(cachedIds().some((id) => id.startsWith('vi_pending_')), false, `${status} keeps IDB clean`);
+      assert.equal(hub.overlayRev.peek(), ovBefore + 2, `${status} bumps overlayRev on apply + rollback only`);
+      if (status === 409) assert.ok(listGets > getsBefore, '409 conflict triggers refresh');
+    }
+
+    // Pending instance passed directly to createViewSurface skips trigger presence.
+    const mkMiniDoc = () => {
+      const listeners = new WeakMap<object, Map<string, Array<(e: unknown) => void>>>();
+      let openEditor: Record<string, unknown> | null = null;
+      const d: Record<string, unknown> = {
+        visibilityState: 'visible', activeElement: null, defaultView: null,
+        addEventListener() {}, removeEventListener() {},
+        querySelector: (sel: string) => (sel.includes('views-editor-dialog') ? openEditor : null),
+        querySelectorAll: () => [],
+      };
+      const mk = (tag: string, connected = false): Record<string, unknown> => {
+        const attrs = new Map<string, string>();
+        const kids: Array<Record<string, unknown>> = [];
+        const ds: Record<string, string> = {};
+        const n: Record<string, unknown> = {
+          tagName: tag.toUpperCase(), className: '', textContent: '', value: '', hidden: false, open: false,
+          parentNode: null, ownerDocument: d, dataset: ds, childNodes: kids, children: kids,
+          isConnected: connected, focusCount: 0,
+          get firstChild() { return kids[0] ?? null; },
+          get nextSibling() {
+            const p = n['parentNode'] as { childNodes: unknown[] } | null;
+            if (!p) return null;
+            const i = p.childNodes.indexOf(n);
+            return i >= 0 ? (p.childNodes[i + 1] ?? null) : null;
+          },
+          setAttribute(k: string, v: string) { attrs.set(k, String(v)); },
+          getAttribute(k: string) { return attrs.get(k) ?? null; },
+          hasAttribute(k: string) { return attrs.has(k); },
+          removeAttribute(k: string) { attrs.delete(k); },
+          toggleAttribute(k: string, f?: boolean) { const on = f ?? !attrs.has(k); if (on) attrs.set(k, ''); else attrs.delete(k); return on; },
+          insertBefore(c: Record<string, unknown>, ref: Record<string, unknown> | null) {
+            const i = ref ? kids.indexOf(ref) : -1;
+            if (i >= 0) kids.splice(i, 0, c); else kids.push(c);
+            c['parentNode'] = n; return c;
+          },
+          appendChild(c: Record<string, unknown>) { return (n['insertBefore'] as (a: Record<string, unknown>, b: null) => unknown)(c, null); },
+          append(...cs: Array<Record<string, unknown>>) { for (const c of cs) (n['appendChild'] as (a: Record<string, unknown>) => unknown)(c); },
+          removeChild(c: Record<string, unknown>) { const i = kids.indexOf(c); if (i >= 0) { kids.splice(i, 1); c['parentNode'] = null; } return c; },
+          remove() { (n['parentNode'] as { removeChild?: (a: Record<string, unknown>) => unknown } | null)?.removeChild?.(n); },
+          focus() { n['focusCount'] = Number(n['focusCount']) + 1; d['activeElement'] = n; },
+          contains(o: unknown) { return o === n; },
+          closest: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener(t: string, fn: (e: unknown) => void) {
+            let m = listeners.get(n); if (!m) listeners.set(n, (m = new Map()));
+            const arr = m.get(t) ?? []; arr.push(fn); m.set(t, arr);
+          },
+          removeEventListener() {},
+          dispatchEvent(ev: { type: string; target?: unknown }) {
+            const arr = listeners.get(n)?.get(ev.type) ?? [];
+            for (const fn of [...arr]) fn({ ...ev, target: ev.target ?? n });
+            return true;
+          },
+        };
+        return n;
+      };
+      const body = mk('body', true);
+      d['body'] = body;
+      d['createElement'] = (t: string) => mk(t);
+      d['createElementNS'] = (_ns: string, t: string) => mk(t);
+      return { d, body, mk, setOpenEditor: (el: Record<string, unknown> | null) => { openEditor = el; } };
+    };
+    const mini = mkMiniDoc();
+    const mdCls = mkClass({ id: 'vc_md_p', slug: 'md-p', paradigm: 'imp.markdown@1', spec: { content: 'hi' } });
+    const surf = hostMod.createViewSurface({ doc: mini.d as unknown as Document, hub, state: fakeState, scopeId: 't-pend' });
+    surf.update({ cls: mdCls, instance: mkInstance('vi_pending_x', {}, { class_id: 'vc_md_p', lifecycle: 'constructing' }, 0), offline: false });
+    await Promise.resolve();
+    assert.equal(presenceCalls.length, 0, 'pending instance must not post trigger presence');
+    surf.dispose();
+
+    // openClassEditorDialog: restores focus to returnFocus on close, skips disabled/aborted, prevents duplicate stacking.
+    const trigger = mini.mk('button', true);
+    dialogs.openClassEditorDialog({
+      doc: mini.d as unknown as Document, hub, signal: ac.signal,
+      returnFocus: trigger as unknown as HTMLElement,
+    } as Parameters<typeof dialogs.openClassEditorDialog>[0]);
+    const dlg1 = (mini.body['childNodes'] as Array<Record<string, unknown>>).at(-1)!;
+    assert.equal((dlg1['dataset'] as Record<string, string>)['part'], 'views-editor-dialog');
+    mini.setOpenEditor(dlg1);
+    const countBeforeDup = (mini.body['childNodes'] as unknown[]).length;
+    dialogs.openClassEditorDialog({ doc: mini.d as unknown as Document, hub, signal: ac.signal });
+    assert.equal((mini.body['childNodes'] as unknown[]).length, countBeforeDup, 'must not stack duplicate New View dialog');
+    mini.setOpenEditor(null);
+    (dlg1['dispatchEvent'] as (ev: { type: string; target?: unknown }) => boolean)({ type: 'imp-close', target: dlg1 });
+    assert.equal(trigger['focusCount'], 1, 'closing New View restores focus to invoking trigger');
+
+    const disTrigger = mini.mk('button', true);
+    (disTrigger['setAttribute'] as (k: string, v: string) => void)('disabled', '');
+    dialogs.openClassEditorDialog({
+      doc: mini.d as unknown as Document, hub, signal: ac.signal,
+      returnFocus: disTrigger as unknown as HTMLElement,
+    } as Parameters<typeof dialogs.openClassEditorDialog>[0]);
+    const dlg2 = (mini.body['childNodes'] as Array<Record<string, unknown>>).at(-1)!;
+    (dlg2['dispatchEvent'] as (ev: { type: string; target?: unknown }) => boolean)({ type: 'imp-close', target: dlg2 });
+    assert.equal(disTrigger['focusCount'], 0, 'must not focus disabled trigger');
+
+    const abortTrigger = mini.mk('button', true);
+    const dlgAc = new AbortController();
+    dialogs.openClassEditorDialog({
+      doc: mini.d as unknown as Document, hub, signal: dlgAc.signal,
+      returnFocus: abortTrigger as unknown as HTMLElement,
+    } as Parameters<typeof dialogs.openClassEditorDialog>[0]);
+    dlgAc.abort();
+    assert.equal(abortTrigger['focusCount'], 0, 'must not steal focus on parent abort');
+
+    // createViewsTopbarSync forwards trigger to onCreate.
+    let seenTrigger: unknown = null;
+    let dispatchedActions: Array<Record<string, unknown>> = [];
+    const wrap = mini.mk('section', true);
+    wrap['closest'] = () => ({});
+    wrap['dispatchEvent'] = (ev: CustomEvent<{ actions: Array<Record<string, unknown>> }>) => { dispatchedActions = ev.detail.actions; return true; };
+    const tb = catMod.createViewsTopbarSync({
+      wrap: wrap as unknown as HTMLElement,
+      actionsEl: mini.mk('div') as unknown as HTMLElement,
+      newBtn: mini.mk('button') as unknown as HTMLElement,
+      refreshBtn: mini.mk('button') as unknown as HTMLElement,
+      signal: ac.signal,
+      onCreate: ((t?: HTMLElement) => { seenTrigger = t; }) as () => void,
+      onRefresh: () => {},
+    });
+    tb.sync({ inViews: true, hideTrigger: false, offline: false, loading: false });
+    const createAct = dispatchedActions.find((a) => a['id'] === 'new-class')!;
+    (createAct['onActivate'] as (t: unknown) => void)(trigger);
+    assert.equal(seenTrigger, trigger);
+
+    // Scope switch (paused_auth) mid-flight drops stale commit, onCreated, and undo entry.
+    let wipeCreated = false;
+    const undoPreWipe = doors.defaultUndoStack.humanEntries().length;
+    const pWipe = addDash({
+      doc: fakeDoc, hub, cls: gridCls, workspaceId: 'ops', signal: ac.signal,
+      onCreated: () => { wipeCreated = true; },
+    });
+    syncSig.value = { ...syncSig.peek(), phase: 'paused_auth' };
+    createCalls.shift()!.resolve(mkInstance('vi_stale', { workspace_id: 'ops', order: 12 }, { class_id: 'vc_grid' }, 1));
+    assert.equal(await pWipe, null);
+    assert.equal(wipeCreated, false);
+    assert.equal(hub.snapshot.peek().instances.length, 0);
+    assert.equal(doors.defaultUndoStack.humanEntries().length, undoPreWipe);
+
+    ac.abort();
   });
 });

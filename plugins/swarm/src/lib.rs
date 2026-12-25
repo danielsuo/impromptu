@@ -349,8 +349,9 @@ pub use reactions::{
 #[cfg(feature = "store")]
 pub use read_markers::{
     commit_with_monotonic_read_markers, ensure_read_marker_table, ops_touch_read_markers,
-    parse_read_marker_row_pk, read_marker_row_pk, validate_and_normalize_read_marker_commit_ops,
-    validate_read_marker_before_commit, validate_read_marker_scope_key, UiReadMarker,
+    parse_read_marker_row_pk, read_marker_row_pk, read_markers_for_principal,
+    validate_and_normalize_read_marker_commit_ops, validate_read_marker_before_commit,
+    validate_read_marker_scope_key, UiReadMarker, MAX_READ_MARKERS_PER_FEED,
     MAX_READ_MARKER_SCOPE_KEY_BYTES, TABLE_UI_READ_MARKERS,
 };
 #[cfg(feature = "store")]

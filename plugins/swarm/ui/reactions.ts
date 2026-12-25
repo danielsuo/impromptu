@@ -12,6 +12,7 @@ import { showToast } from '@imp/components/toast.js';
 import { type AnyUiState, type OptimisticSlotStore, createOptimisticSlotStore } from './bus.js';
 import { queryTableSafe } from './bus.js';
 import { EMPTY_RX_QR, applyEmbeddedReactionPage, bindEmbeddedReactionDelta, getEmbeddedReactionHub } from './history_cache.js';
+import { ensureReactionTrigger } from './mention_mask.js';
 import { bindClientImage } from './history.js';
 import { collectPendingReactionKeys, reactionCoalesceKey, submitReactionTx } from './outbox.js';
 import {
@@ -132,14 +133,6 @@ function makeSvgIcon(doc: Document, paths: readonly string[], size = 14): SVGSVG
   return svg;
 }
 
-const SMILE_PLUS_PATHS = [
-  'M22 11v1a10 10 0 1 1-9-10',
-  'M8 14s1.5 2 4 2 4-2 4-2',
-  'M9 9h.01',
-  'M15 9h.01',
-  'M16 5h6',
-  'M19 2v6',
-] as const;
 const PLUS_PATHS = ['M5 12h14', 'M12 5v14'] as const;
 const SEARCH_PATHS = ['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z', 'm21 21-4.3-4.3'] as const;
 const CLOCK_PATHS = ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z', 'M12 6v6l4 2'] as const;
@@ -1096,21 +1089,6 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
   }, { once: true });
 
   let triggerTemplate: HTMLButtonElement | null = null;
-  const cloneTrigger = (): HTMLButtonElement => {
-    if (!triggerTemplate) {
-      const t = doc.createElement('button');
-      t.type = 'button';
-      t.className = 'swarm-rx-trigger';
-      t.dataset['action'] = 'add-reaction';
-      t.setAttribute('aria-label', 'Add reaction');
-      t.setAttribute('aria-haspopup', 'true');
-      t.setAttribute('aria-expanded', 'false');
-      t.title = 'Add reaction';
-      t.appendChild(makeSvgIcon(doc, SMILE_PLUS_PATHS, 14));
-      triggerTemplate = t;
-    }
-    return triggerTemplate.cloneNode(true) as HTMLButtonElement;
-  };
   let attachSincePrune = 0;
 
   const attachRow: SwarmReactionsController['attachRow'] = (article, info) => {
@@ -1133,19 +1111,7 @@ export function createSwarmReactionsController(opts: CreateReactionsOptions): Sw
     strip.appendChild(chipsHost);
 
     const im = info.compact ? null : article.querySelector<HTMLElement>(':scope > imp-message');
-    const actionHost = im ?? article;
-    let bar = actionHost.querySelector<HTMLElement>(':scope > .swarm-row-actions');
-    if (!bar) {
-      bar = doc.createElement('div');
-      bar.className = 'swarm-row-actions';
-      bar.dataset['part'] = 'row-actions';
-      bar.dataset['impChrome'] = '';
-      bar.setAttribute('role', 'toolbar');
-      bar.setAttribute('aria-label', 'Message actions');
-      actionHost.insertBefore(bar, actionHost.querySelector(':scope > .swarm-entry-actions'));
-    }
-    const trigger = bar.querySelector<HTMLButtonElement>(':scope > .swarm-rx-trigger') ?? cloneTrigger();
-    if (!trigger.parentNode) bar.appendChild(trigger);
+    const trigger = ensureReactionTrigger(doc, article, info.compact, () => triggerTemplate, (b) => { triggerTemplate = b; });
     if (activeOverlayEl?.dataset['messageId'] === info.id) { setOpenAttr(article, true); activeArticle = article; }
 
     let deferIm: HTMLElement | null = null;

@@ -7,7 +7,8 @@ import type {FrameHostBridge, ImpFrame} from '@imp/components/frame.js';
 import {DEFAULT_FRAME_CAPABILITIES} from '@imp/components/frame.js';
 import type {IconName, ImpIcon} from '@imp/components/icon.js';
 import {type IdleDeadlineLike, type Queue, createQueue} from '@imp/core/queue.js';
-import {type ReadonlySignal, effect, untrack} from '@imp/core/reactive.js';
+import {type ReadonlySignal, computed, effect, untrack} from '@imp/core/reactive.js';
+import type {WidgetContext} from '@imp/core/widgets.js';
 
 import {
   type SwarmCachePartition,
@@ -17,11 +18,15 @@ import {
   getSharedOfflineCache,
   getSwarmWipeEpoch,
   isSwarmAuthBlocked,
+  registerEmbedPoolApi,
   resolveSwarmPartition,
   watchSwarmCacheScope,
 } from './channel_mute.js';
+import {MAIN_CHANNEL} from './channels.js';
 import type {GraphMessage} from './graph.js';
 import {
+  DEFAULT_HISTORY_PAGE_SIZE,
+  type HistoryPager,
   type HistoryScope,
   type SwarmHistoryApiClient,
   historyScopeKey,
@@ -34,9 +39,14 @@ import {
   SWARM_PREFETCH_MAX_CONCURRENCY,
   SWARM_PREFETCH_NAV_YIELD_MS,
   type SwarmPrefetchDwellSource,
+  clearHydratedThreads,
   peekWarmThread,
+  pickTopUnreadThreads,
   recordHydratedThread,
   recordWarmThread,
+  resolveThreadPrefetchTarget,
+  retainWarmThreadLru,
+  warmThreadLruSize,
 } from './mentions.js';
 import {
   buildSandboxFramePayload,
@@ -1340,3 +1350,170 @@ export function createThreadPrefetchTaskFactory(opts: {
     };
   };
 }
+
+export {
+  SWARM_PREFETCH_DWELL_MS,
+  SWARM_PREFETCH_FRESH_MS,
+  SWARM_PREFETCH_IDLE_TOP_N,
+  SWARM_PREFETCH_MAX_CONCURRENCY,
+  SWARM_PREFETCH_NAV_YIELD_MS,
+  pickTopUnreadThreads,
+  resolveThreadPrefetchTarget,
+  warmThreadLruSize,
+};
+
+const INACTIVE_PANE_SEL = '[hidden],[data-pane-inactive="true"],[data-detail-hidden="true"]';
+
+/** Wires `80 ms` hover/focus/`j,k` dwell, `0 ms` `pointerdown`, and P2 idle top-5 unread thread prefetch on `swarm.feed`. */
+export function attachFeedThreadPrefetch(opts: {
+  readonly doc: Document;
+  readonly wrap: HTMLElement;
+  readonly feed: HTMLElement;
+  readonly ctx: Pick<WidgetContext, 'state' | 'signal' | 'owner'>;
+  readonly bus: object;
+  readonly history: Pick<HistoryPager, 'api' | 'state'> & { readonly hasCache?: boolean };
+  readonly inChatSig: ReadonlySignal<boolean>;
+  readonly activeThreadSig: ReadonlySignal<string>;
+  readonly activeChannelSig: ReadonlySignal<string>;
+  readonly unreadCounts: ReadonlySignal<ReadonlyMap<string, number>>;
+  readonly getStoreId: () => string;
+  readonly getViewer: () => string;
+  readonly getPartition?: () => Partial<SwarmCachePartition> | undefined;
+  readonly getCache?: () => SwarmOfflineCacheLike | null;
+  readonly getSnapshot: () => FeedPrefetchSnapshot;
+  readonly canFetch?: () => boolean;
+  readonly pageSize?: number;
+  readonly now?: () => number;
+  readonly idleFallbackMs?: number;
+  readonly navYieldMs?: number;
+  readonly getConnection?: () => SwarmNetworkConnectionLike | null | undefined;
+}): SwarmPrefetcher {
+  const { doc, wrap, feed, ctx, bus, history, inChatSig, activeThreadSig, activeChannelSig, unreadCounts } = opts;
+  const sig = ctx.signal;
+  const limit = Math.max(1, Math.min(100, Math.trunc(opts.pageSize ?? DEFAULT_HISTORY_PAGE_SIZE)));
+  const now = opts.now ?? (() => Date.now());
+  const cacheOf = (): SwarmOfflineCacheLike | null =>
+    opts.getCache ? opts.getCache() : (history.hasCache === false ? null : getSharedOfflineCache());
+  retainWarmThreadLru(bus, sig);
+
+  const isInactive = (): boolean =>
+    !inChatSig.peek() || Boolean(wrap.hidden || wrap.closest?.(INACTIVE_PANE_SEL));
+  const makeTask = createThreadPrefetchTaskFactory({
+    bus,
+    api: history.api,
+    limit,
+    defaultChannel: MAIN_CHANNEL,
+    signal: sig,
+    now,
+    getCache: cacheOf,
+    getSync: () => ctx.state.sync?.peek(),
+    getStoreId: opts.getStoreId,
+    getViewer: opts.getViewer,
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    getActiveThread: () => activeThreadSig.peek().trim(),
+    getSnapshot: opts.getSnapshot,
+    ...(opts.canFetch ? { canFetch: opts.canFetch } : {}),
+  });
+
+  let lastIdleSig = '';
+  const pf = createSwarmPrefetcher({
+    doc,
+    sync: ctx.state.sync,
+    getStoreId: opts.getStoreId,
+    getViewer: opts.getViewer,
+    ...(opts.getPartition ? { getPartition: opts.getPartition } : {}),
+    getCache: cacheOf,
+    isPaused: isInactive,
+    isBusy: () => history.state.peek().loading,
+    pool: getSwarmPrefetchPool(bus),
+    now,
+    ...(opts.idleFallbackMs !== undefined ? { idleFallbackMs: opts.idleFallbackMs } : {}),
+    ...(opts.navYieldMs !== undefined ? { navYieldMs: opts.navYieldMs } : {}),
+    ...(opts.getConnection ? { getConnection: opts.getConnection } : {}),
+    signal: sig,
+    ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}),
+    onWipe: () => { lastIdleSig = ''; clearHydratedThreads(bus); },
+  });
+
+  bindIntentPrefetch({
+    host: feed,
+    prefetcher: pf,
+    resolve: (t, kind) => resolveThreadPrefetchTarget(t, kind, untrack(opts.getSnapshot).graph.messagesById),
+    makeTask,
+    signal: sig,
+  });
+  feed.addEventListener('imp-select', (ev) => {
+    const raw = (ev as CustomEvent<{ readonly keys?: readonly string[] }>).detail?.keys?.[0]?.trim() ?? '';
+    const msgs = untrack(opts.getSnapshot).graph.messagesById;
+    const m = raw ? msgs.get(raw) : undefined;
+    const rootId = m ? (m.rootId || m.id) : '';
+    const root = rootId ? (msgs.get(rootId) ?? m) : undefined;
+    const task = root && root.replyCount > 0 ? makeTask(rootId) : null;
+    if (task) pf.dwell(task, 'focus');
+    else pf.cancelDwell('focus');
+  }, { signal: sig });
+  const defer = (): void => pf.deferIdle();
+  feed.addEventListener('scroll', defer, { capture: true, passive: true, signal: sig });
+  feed.addEventListener('wheel', defer, { passive: true, signal: sig });
+  feed.addEventListener('keydown', defer, { passive: true, signal: sig });
+
+  const scheduleTop = (force = false): void => {
+    if (sig.aborted || !pf.canPrefetch()) { lastIdleSig = ''; return; }
+    const snap = untrack(opts.getSnapshot);
+    const ch = activeChannelSig.peek();
+    const open = activeThreadSig.peek().trim();
+    const top = pickTopUnreadThreads(snap.channelMessages, unreadCounts.peek(), open, SWARM_PREFETCH_IDLE_TOP_N);
+    const tasks: SwarmPrefetchTask[] = [];
+    const parts: string[] = [];
+    for (const id of top) {
+      const t = makeTask(id);
+      if (t) { tasks.push(t); parts.push(`${id}@${threadPrefetchRev(snap, id)}`); }
+    }
+    const nextSig = `${ch}\0${parts.join(',')}`;
+    if (!force && nextSig === lastIdleSig) return;
+    lastIdleSig = nextSig;
+    pf.scheduleIdle(tasks);
+  };
+
+  const syncGateSig = computed<'live' | 'auth' | 'off'>(() => {
+    const s = ctx.state.sync?.value;
+    return isSwarmAuthBlocked(s) ? 'auth' : ((s?.phase ?? 'live') === 'live' ? 'live' : 'off');
+  });
+  let prevInChat: boolean | null = null;
+  let prevCh: string | null = null;
+  let prevThread: string | null = null;
+  effect(() => {
+    const inChat = inChatSig.value;
+    const ch = activeChannelSig.value;
+    const th = activeThreadSig.value.trim();
+    const counts = unreadCounts.value;
+    const snap = opts.getSnapshot();
+    const gate = syncGateSig.value;
+    void counts;
+    void snap.completeness;
+    void snap.queryHasMore;
+    void snap.queryNextCursor;
+    const navChanged = prevInChat !== null && (prevInChat !== inChat || prevCh !== ch || prevThread !== th);
+    const keepKey = prevInChat !== null && inChat && prevCh === ch && th && th !== prevThread ? th : undefined;
+    prevInChat = inChat;
+    prevCh = ch;
+    prevThread = th;
+    untrack(() => {
+      if (!inChat || gate !== 'live') {
+        lastIdleSig = '';
+        pf.cancelAll(gate === 'auth');
+        return;
+      }
+      if (navChanged) pf.yieldToNavigation(keepKey ? { keepKey } : undefined);
+      scheduleTop(navChanged);
+    });
+  }, { signal: sig, ...(ctx.owner !== undefined ? { owner: ctx.owner } : {}) });
+
+  doc.addEventListener?.('visibilitychange', () => {
+    if (!doc.hidden && doc.visibilityState !== 'hidden') scheduleTop(true);
+  }, { signal: sig });
+
+  return pf;
+}
+
+registerEmbedPoolApi({ createPooledChatEmbed, createSandboxedEmbedFrame });

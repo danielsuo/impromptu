@@ -6,12 +6,13 @@ import {EDGE_DERIVED_FROM as v,RAW_INTERNAL_ID_RE as pe,bindButtonRole as H,norm
 import {bindFeedWaiting as ve,bindThreadWaiting as me,parseWaitingOn as ge,readNodeWaiting as ye,resolveThreadWaitTarget as be,} from './waiting.js';
 import {NO_BLOCKER_REASON as we,cleanStr as E,clipText,countProvBuckets as ke,formatBlockedPreviewNote as xe,indexUnresolvedDeps as je,isRec as p,mergeSeededWorkRef as qe,reconcileDomChildren as B,resolveProvWorkBlocker as ze,stripInlineMd as Q,stripNodeRef as z,} from './task_blocker.js';
 import {DAG_EDGE_KINDS as Ee,createWorkDetailView as Te,formatWorkMeta as Ne,loadWorkReadSnapshot as Re,makeBadge as Ie,makeIcon as P,mkEl as T,safeHumanTitle as W,safeSnippet as O,setAttr as S,setData as N,setFormattedTitle as Se,setHidden as R,setText as I,} from './provenance_detail.js';
+import {registerProvenanceParsers as Oe} from './channel_mute.js';
 const q=Object.freeze;
 const t=q(['needs_decision','blocked','working','in_review','queued','done']);
-const Oe=q({needs_decision: 'needs decision',blocked: 'blocked',working: 'working',in_review: 'in review',queued: 'queued',done: 'done'});
+const Ue=q({needs_decision: 'needs decision',blocked: 'blocked',working: 'working',in_review: 'in review',queued: 'queued',done: 'done'});
 const l=q({needs_decision: 'warn',blocked: 'danger',working: 'accent',in_review: 'info',queued: 'neutral',done: 'ok'});
 const c=56;
-const Ue=48;
+const Ae=48;
 const y='step_of';
 const Z='superseded';
 const D=q([]);
@@ -20,7 +21,7 @@ const F=new Map();
 const d=q({byMessage: F,byThread: F,workById: new Map()});
 const V=new WeakMap();
 const u=new WeakMap();
-const Ae=(e)=>e.replace(/["\\]/g,'\\$&');
+const Fe=(e)=>e.replace(/["\\]/g,'\\$&');
 const g=(e,p)=>e.find((t)=>t.startsWith(p))?.slice(p.length).trim()??'';
 const f=(e,t,n=l[e],r=e!=='done')=>({bucket: e,label: t,tone: n,pulse: e==='working',active: r});
 const n=f('needs_decision','Needs decision');
@@ -28,8 +29,8 @@ const r=f('working','Working');
 const i=f('done','Cancelled','neutral');
 const e=f('done','Done');
 const a={waiting_on_human: n,needs_decision: n,blocked: f('blocked','Blocked'),in_progress: r,active: r,in_review: f('in_review','In review'),approved: f('in_review','Approved'),archived: f('done','Archived','neutral'),cancelled: i,canceled: i,done: e,shipped: e,completed: e,closed: e,resolved: e};
-const Fe=f('queued','Queued');
-function A(e){const k=e.trim().toLowerCase();return Object.hasOwn(a,k)?a[k]:Fe}
+const Le=f('queued','Queued');
+function A(e){const k=e.trim().toLowerCase();return Object.hasOwn(a,k)?a[k]:Le}
 const K=(e)=>t.indexOf(A(e).bucket);
 const h=(e)=>A(e.status).active;
 function b(r,i){if(r.length<=1)
@@ -38,10 +39,10 @@ n.add(e.goalId);}}
 if(!t.size)
 return r;const e=r.filter((e)=>e.kind!=='goal'||A(e.status).bucket==='needs_decision'||!(n.has(e.id)||(e.originTaskId&&t.has(e.originTaskId))));return e.length?e:r}
 const w=(e)=>b(e,true);
-const Le=(e)=>b(e,false);
+const Ce=(e)=>b(e,false);
 const k=(e)=>Boolean(e?.length&&w(e).some(h));
-const Ve=(e,t,n)=>Boolean(t?.has(e))||k(n?.get(e));
-function Me(r){const n=new Set();for(const[e,t]of r)
+const Be=(e,t,n)=>Boolean(t?.has(e))||k(n?.get(e));
+function We(r){const n=new Set();for(const[e,t]of r)
 if(k(t))
 n.add(e);return n}
 function x(id,m,y,b,w,g,k,x,j){const e=(y||(m==='task'?'todo':'active')).toLowerCase();if(e===Z)
@@ -50,18 +51,18 @@ function _(t,n){if(t.deleted||t.tags.includes(Z))
 return null;const e=t.tags.includes('task');if(!e&&!t.tags.includes('goal'))
 return null;const b=p(t.body)?t.body:{};if(E(b['superseded_by']))
 return null;return x(t.id,e?'task':'goal',g(t.tags,'status:')||E(b['status']),b,g(t.tags,'channel:'),t.updated_at,ye(t),t.tags,n);}
-function Ce(n){if(!p(n))
+function He(n){if(!p(n))
 return null;const t=E(n['id']);const e=E(n['kind']);if(!t||(e!=='task'&&e!=='goal'))
 return null;return x(t,e,E(n['status']),n,'',n['updated_at']??n['updatedAt'],n['waiting_on']);}
 function m(i,s,o,e,t,n,r){return q({messageId: i,...(e?{threadId: e}:{}),...(t?{author: t}:{}),...(n?{channel: n}:{}),...(r?{snippet: r}:{}),primary: s,deleted: o});}
-function Ge(e){if(!p(e))
+function Pe(e){if(!p(e))
 return F;const i=new Map();for(const[t,r]of Object.entries(e)){const e=t.trim();if(!e||!Array.isArray(r))
-continue;const n=[];for(const t of r){const e=Ce(t);if(e)
+continue;const n=[];for(const t of r){const e=He(t);if(e)
 n.push(e);}
 if(n.length)
 i.set(e,q(n));}
 return i.size?i:F}
-function Ye(e){if(!Array.isArray(e)||!e.length)
+function De(e){if(!Array.isArray(e)||!e.length)
 return U;const n=[];for(const t of e){if(!p(t))
 continue;const e=z(t['message_id']??t['messageId']);if(!e)
 continue;n.push(m(e,t['primary']===true,t['deleted']===true,z(t['thread_id']??t['threadId']),E(t['author']),E(t['channel']),O(E(t['snippet']))));}
@@ -123,13 +124,13 @@ continue}
 if(t){a.push(q({...t,...(r&&!t.threadId?{threadId: r}:{}),primary: i}));continue}
 const s=Boolean(h.messagesExhaustive);a.push(m(o,i,s,r||(s?undefined:o)));}
 return q(a);}
-const ne=(e)=>ke(e.map((e)=>A(e.status).bucket),t,Oe,'done');
+const ne=(e)=>ke(e.map((e)=>A(e.status).bucket),t,Ue,'done');
 function re(a){if(!a?.length)
-return null;const e=w(a);const t=Le(a);if(!e.length)
+return null;const e=w(a);const t=Ce(a);if(!e.length)
 return null;const{counts: u,top: n,label: r}=ne(e);const s=e[0];const o={primary: s,items: e,allItems: t,counts: q(u)};if(e.length===1){const e=A(s.status);const n=Q(W(s.title,s.kind));const t=e.bucket==='working'?s.activeForm:(e.bucket==='blocked'&&s.blocker&&s.blocker.summary!==we?s.blocker.summary:'');const r=t?O(t,c):'';const i=`${e.label}: ${n}${r?` \u2014 ${O(t,160)}`:''}`;return q({...e,detail: r||clipText(n,c),ariaLabel: i,tooltip: i,...o});}
 const i=`Linked work: ${r}`;return q({...f(n,r,l[n],e.some(h)),detail: '',ariaLabel: `${i}. Show ${t.length} items`,tooltip: i,...o});}
 function ie(r){const t=r.primary?'Origin message':'Follow-up message';if(r.deleted){const e=`${t} unavailable`;return{label: e,detail: '',ariaLabel: e}}
-const n=O(r.snippet,Ue);const e=r.author?Y(r.author).id:'';return{label: t,detail: n?`\u201c${n}\u201d`:(e?`from @${e}`:''),ariaLabel: `Open ${t.toLowerCase()}${n?`: ${O(r.snippet)}`:(e?` from @${e}`:'')}`}}
+const n=O(r.snippet,Ae);const e=r.author?Y(r.author).id:'';return{label: t,detail: n?`\u201c${n}\u201d`:(e?`from @${e}`:''),ariaLabel: `Open ${t.toLowerCase()}${n?`: ${O(r.snippet)}`:(e?` from @${e}`:'')}`}}
 function se(i){const t=T(i,'span','imp-control swarm-prov-pill');t.dataset['part']='provenance-pill';t.setAttribute('aria-haspopup','dialog');t.setAttribute('aria-expanded','false');const e=T(i,'span','swarm-prov-dot');e.setAttribute('aria-hidden','true');const r=T(i,'span','swarm-prov-label');const n=T(i,'span','swarm-prov-detail');n.hidden=true;t.append(e,r,n);H(t,()=>{const e=V.get(t);if(e)
 u.get(t)?.(e,t);},true);return t}
 function oe(n,r,i,s){V.set(n,r);u.set(n,i);const t=n.querySelector('.swarm-prov-label')??n.children[1];const e=n.querySelector('.swarm-prov-detail')??n.children[2];let c=false;c=N(n,'bucket',r.bucket)||c;c=N(n,'tone',r.tone)||c;c=N(n,'pulse',r.pulse?'true':'')||c;c=N(n,'count',String(r.items.length))||c;c=N(n,'workId',r.items.length===1?r.primary.id:'')||c;c=S(n,'aria-label',r.ariaLabel)||c;c=S(n,'title',r.tooltip)||c;if(t)
@@ -142,12 +143,12 @@ let e=t;let r=false;if(!e){e=T(u.ownerDocument,'div','swarm-entry-provenance');e
 const i=(e.querySelector('.swarm-prov-pill')??e.firstElementChild);const s=oe(i,n,f,l);const o=N(u,'hasProvenance','true');return r||s||o}
 function ae(o,t,s,u,a){if(t.size===0&&s.size===0)
 return false;let r=false;const i=new Set();const n=(t,n)=>{if(i.has(t))
-return;i.add(t);const e=o.querySelector(`article.swarm-entry[data-message-id="${Ae(t)}"]`);if(e&&ue(e,n,u,a))
+return;i.add(t);const e=o.querySelector(`article.swarm-entry[data-message-id="${Fe(t)}"]`);if(e&&ue(e,n,u,a))
 r=true};for(const[e,t]of s)
 n(e,t);for(const e of t.keys())
 if(!s.has(e))
 n(e,null);return r}
-function He(E){const d=E.host.ownerDocument;let r=F;let f=null;let k=null;let x=null;let m='';let g=[];let i=null;let c=false;let y=D;const v=new Map();const h=()=>{if(i?.getAttribute('aria-haspopup'))
+function Ve(E){const d=E.host.ownerDocument;let r=F;let f=null;let k=null;let x=null;let m='';let g=[];let i=null;let c=false;let y=D;const v=new Map();const h=()=>{if(i?.getAttribute('aria-haspopup'))
 i.setAttribute('aria-expanded','false');i=null;c=false;y=D;f?.detail.reset();};const a=()=>{const e=Boolean(f?.pop.open);if(f)
 f.pop.open=false;h();return e};const l={...E,onBeforeNavigate: a};const b=()=>{if(f)
 return f;const e=d.createElement('imp-popover');e.className='swarm-prov-popover';e.trigger='manual';e.placement='bottom-start';e.setAttribute('role','dialog');const i=T(d,'div','swarm-prov-pop-bar');const s=T(d,'div');const o=T(d,'div','swarm-prov-pop-head');const u=T(d,'div','swarm-prov-pop-meta');s.append(o,u);const x=T(d,'button');x.type='button';x.dataset['action']='close-popover';x.setAttribute('aria-label','Close');x.appendChild(P(d,'x'));x.addEventListener('click',()=>{a();});const t=T(d,'div','swarm-prov-pop-note');t.dataset['part']='blocked-note';t.dataset['tone']='danger';t.hidden=true;const r=T(d,'div','swarm-prov-pop-body');const n=Te({doc: d,linkOpts: l,formatStatus: A,statusRank: K,summarizeNode: (n)=>_(n),getBody: ()=>r,getListRow: (e)=>v.get(e)?.row,getCloseBtn: ()=>x,onRender: ()=>{if(c)
@@ -174,14 +175,14 @@ a();else p(r.allItems);};const s=(n,t)=>{const e=n.allItems;if(!e.length||(f?.po
 f?.detail.reset();p(e);o(t,true);y=e};const e=(n,r)=>{if(!n.length)
 return;if(f?.pop.open&&i===r){a();return}
 const{pop,body: e,detail: t}=b();t.reset();N(pop,'view','origins');v.clear();m='';g=[];w(`Linked from (${n.length})`);B(e,n.map(j));o(r,false);};E.signal.addEventListener('abort',()=>{a();v.clear();f?.pop.remove();f=null},{once: true});return{applyRow: (e,t)=>ue(e,r.get(t)??null,s,l),sync(n,t){const e=r;r=t;const c=ae(n,e,t,s,l);z();return c},resync(e){const c=r.size>0&&ae(e,r,r,s,l);z();return c},activateRollup: s,openOrigins: e,openOrigin: u,close: a,linkOpts: l}}
-function Pe(t,y){const l=T(t,'div','swarm-thread-provenance');l.dataset['part']='thread-provenance';l.hidden=true;const p=se(t);p.hidden=true;const f=T(t,'span','imp-control swarm-origin-link');f.dataset['part']='origin-link';f.dataset['action']='open-origin';f.hidden=true;const g=T(t,'span','swarm-prov-label');const d=T(t,'span','swarm-prov-detail');d.hidden=true;f.append(P(t,'arrow-left'),g,d);const h=T(t,'span','swarm-origin-missing');h.dataset['part']='origin-missing';h.hidden=true;const a=T(t,'button','swarm-origin-more');a.type='button';a.dataset['part']='origin-more';a.setAttribute('aria-haspopup','dialog');a.hidden=true;let v=null;let m=U;H(f,()=>{if(v&&!v.deleted)
+function Me(t,y){const l=T(t,'div','swarm-thread-provenance');l.dataset['part']='thread-provenance';l.hidden=true;const p=se(t);p.hidden=true;const f=T(t,'span','imp-control swarm-origin-link');f.dataset['part']='origin-link';f.dataset['action']='open-origin';f.hidden=true;const g=T(t,'span','swarm-prov-label');const d=T(t,'span','swarm-prov-detail');d.hidden=true;f.append(P(t,'arrow-left'),g,d);const h=T(t,'span','swarm-origin-missing');h.dataset['part']='origin-missing';h.hidden=true;const a=T(t,'button','swarm-origin-more');a.type='button';a.dataset['part']='origin-more';a.setAttribute('aria-haspopup','dialog');a.hidden=true;let v=null;let m=U;H(f,()=>{if(v&&!v.deleted)
 y.openOrigin(v);});a.addEventListener('click',()=>{if(m.length>1)
 y.openOrigins(m,a);});l.append(f,h,a,p);const e=(u,o)=>{const n=re(u);const t=o.find((o)=>o.primary)??o[0]??null;v=t;m=o;let c=false;const r=Boolean(t&&!t.deleted);const s=Boolean(t?.deleted);if(t){const e=ie(t);if(r){c=I(g,e.label)||c;c=L(d,e.detail?`\u00b7 ${e.detail}`:'',y.linkOpts)||c;c=R(d,!e.detail)||c;c=S(f,'aria-label',e.ariaLabel)||c;c=S(f,'title',e.ariaLabel)||c}else{c=I(h,e.label)||c}}
 c=R(f,!r)||c;c=R(h,!s)||c;const e=o.length-1;if(e>0){c=I(a,`+${e} more`)||c;c=S(a,'aria-label',`Also linked from ${e} more message${e===1?'':'s'}`)||c}
 c=R(a,e<=0)||c;if(n)
 c=oe(p,n,y.activateRollup,y.linkOpts)||c;c=R(p,!n)||c;const i=Boolean(n||t);N(l,'hasProv',i?'true':'');return R(l,!i&&l.dataset['hasWaiting']!=='true')||c};return{el: l,update: e,clear: ()=>e(D,U)}}
 function M(e,t){return t.length===0?e:(e.length===0?t:[...e,...t]);}
-function De(t,r,i){const n=[];const e=(t)=>{for(const e of t)
+function Ge(t,r,i){const n=[];const e=(t)=>{for(const e of t)
 if(Ee.has(e.kind))
 n.push(e);};if(i)
 e(i());if(C(t)){e(t.edges(r,'out').value);e(t.edges(r,'in').value);}
@@ -190,12 +191,13 @@ const fe=(o)=>(o.client&&o.bus.liveStreamActive.peek()?o.bus.liveEdges.value:und
 function le(h){const{doc: s,host,ctx: r,bus: e}=h;const u=r.signal;const t=h.client&&e.liveStreamActive.peek()?e.liveGoals:he(r.state,undefined,u,['goal']);let n=null;let i=d;const o=(e)=>r.state.node?.(e).peek()??M(n?.peek().items??[],t.peek().items).find((n)=>n.id===e);const a=()=>Boolean(s.querySelector?.('button[data-slot-id="tasks"]:not([hidden]):not([disabled])'));const f=(e)=>{h.beforeNav?.();void Promise.resolve(r.dispatch('workbench.navigate',{view: 'tasks',task: e})).catch(()=>{});};const l=(n)=>{const e=i.workById.get(n)?.kind;if(e==='task'||e==='goal')
 return e;const t=o(n)?.tags;if(!t)
 return undefined;if(t.some((t)=>t.toLowerCase()==='task'))
-return'task';return t.some((t)=>t.toLowerCase()==='goal')?'goal':undefined};const c=He({host,signal: u,getCurrentThreadId: h.getThread,getWorkById: ()=>i.workById,getWorkNode: o,getWorkEdges: (e)=>De(r.state,e,h.getEdges),loadWorkSnapshot: h.client?(t,n)=>{const s=r.state.sync?.peek();if(s?.phase==='offline'||s?.authRequired)
+return'task';return t.some((t)=>t.toLowerCase()==='goal')?'goal':undefined};const c=Ve({host,signal: u,getCurrentThreadId: h.getThread,getWorkById: ()=>i.workById,getWorkNode: o,getWorkEdges: (e)=>Ge(r.state,e,h.getEdges),loadWorkSnapshot: h.client?(t,n)=>{const s=r.state.sync?.peek();if(s?.phase==='offline'||s?.authRequired)
 return null;const e=h.getStoreId?.()||r.state.sync?.peek().storeId||'';return Re(h.client,t,{storeId: e,signal: n,hasNode: (e)=>Boolean(o(e))});}:undefined,canOpenTask: a,onOpenTask: f,onOpenDiff: (e,t)=>{h.beforeNav?.();void Promise.resolve(r.dispatch('workbench.navigate',{view: 'diff',change: e,task: t})).catch(()=>{});},getOriginsForWork: (e)=>te({rootId: e,workNodes: M(n?.peek().items??[],t.peek().items),edges: X(r.state,[],[e],h.getEdges),messagesById: h.getMsgs(),lookupNode: (e)=>r.state.node?.(e).peek(),selfId: h.getSelf()}),onNavigate: (t)=>{h.beforeNav?.();e.threadOpenIntent.value='inspect';e.restoreFocusTo.value=null;ce(s,e,r,{view: 'chat',...(t.channel!==undefined?{channel: t.channel}:{}),thread: t.threadId,...(t.focusId?{focus: t.focusId}:{})});},onOpenProfile: h.onOpenProfile,onOpenAgent: h.onOpenAgent,onOpenHuman: h.onOpenHuman,getProfileContext: h.getProfileContext});return{ctrl: c,goalQuery: t,canOpenTask: a,openTask: f,getWorkKind: l,setTasks: (e)=>{n=e},setLatest: (p)=>{i=p}}}
-function Be(p){const{ctx: c,feed: i}=p;const h=le(p);const r=ve(p,h.ctrl.linkOpts,h.goalQuery);const e=o(null);const t=()=>e.value?.value.byThread??F;return{applyRow: (a,e)=>{const c=h.ctrl.applyRow(a,e);return r.applyRow(a,e)||c},resync: ()=>{const c=h.ctrl.resync(i);return r.resync()||c},close: h.ctrl.close,byThread: t,waitingByThread: r.byThread,start: (u,a,f,l,n)=>{h.setTasks(u);const t=computed(()=>{const n=M(u.value.items,h.goalQuery.value.items);const{graph: r}=f.value;const e=l.value.derivedGoals;if(n.length===0&&e.size===0)
+function Ye(p){const{ctx: c,feed: i}=p;const h=le(p);const r=ve(p,h.ctrl.linkOpts,h.goalQuery);const e=o(null);const t=()=>e.value?.value.byThread??F;return{applyRow: (a,e)=>{const c=h.ctrl.applyRow(a,e);return r.applyRow(a,e)||c},resync: ()=>{const c=h.ctrl.resync(i);return r.resync()||c},close: h.ctrl.close,byThread: t,waitingByThread: r.byThread,start: (u,a,f,l,n)=>{h.setTasks(u);const t=computed(()=>{const n=M(u.value.items,h.goalQuery.value.items);const{graph: r}=f.value;const e=l.value.derivedGoals;if(n.length===0&&e.size===0)
 return d;const t=a.value.items;const i=fe(p),o=X(c.state,t,[],p.getEdges,i);const s=!i&&e.size>0&&C(c.state)&&t.length<=G?new Set(t.map((n)=>n.id)):undefined;return $({workNodes: n,edges: o,messagesById: r.messagesById,repliesByRoot: r.repliesByRoot,...(e.size>0?{seededByMessage: e}:{}),...(s?{scannedMessageIds: s}:{})});});e.value=t;s(()=>{const e=t.value;h.setLatest(e);if(h.ctrl.sync(i,e.byThread))
 n();},{signal: c.signal,owner: c.owner});r.start(u,a,f,l,t,n);}}}
-function We(T){const{ctx: j,feed: z}=T;const x=le(T);const k=Pe(T.doc,x.ctrl);const n=me(T,x.ctrl.linkOpts,x.goalQuery,k.el);const q=o(d);const E=()=>{x.setLatest(d);if(q.peek()!==d)
+Oe({parseDerivedGoalsMap: Pe,parseOriginMessages: De,bindFeedProvenance: Ye});
+function Ke(T){const{ctx: j,feed: z}=T;const x=le(T);const k=Me(T.doc,x.ctrl);const n=me(T,x.ctrl.linkOpts,x.goalQuery,k.el);const q=o(d);const E=()=>{x.setLatest(d);if(q.peek()!==d)
 q.value=d;const e=k.clear();return x.ctrl.sync(z,F)||e};return{bar: k.el,applyRow: (a,e)=>{const c=x.ctrl.applyRow(a,e);return n.applyRow(a,e)||c},resync: ()=>{const c=x.ctrl.resync(z);return n.resync()||c},close: x.ctrl.close,clear: ()=>{x.ctrl.close();k.clear();n.clear();},canOpenTask: x.canOpenTask,openTask: x.openTask,resolveWaitTarget: (e,t)=>be(e,{rootId: T.getThread(),messagesById: T.getMsgs(),rowMessageId: t,getNodeKind: (e)=>{const k=n.getNodeKind(e);return k&&k!=='other'?k:(x.getWorkKind(e)??k);}}),start: (m,g,y,b,w,v)=>{x.setTasks(m);s(()=>{const n=g.value;const e=y.value;if(!n.open||n.missing||!e||(n.hydrating&&!e.rootNode)){if(E())
 v();return}
 const t=M(m.value.items,x.goalQuery.value.items);const{derivedGoals: i,threadOrigins: s}=b.value;if(t.length===0&&i.size===0&&s.length===0){if(E())
@@ -207,4 +209,4 @@ let f=false;w(()=>{const e=k.el.hidden;if(k.update(u,p))
 f=true;return e!==k.el.hidden});if(x.ctrl.sync(z,h))
 f=true;if(f)
 v();},{signal: j.signal,owner: j.owner});n.start(m,g,y,b,q,w,v);}}}
-export{d as EMPTY_PROVENANCE,A as formatDerivedStatus,h as isDerivedWorkActive,w as effectiveDerivedWork,k as hasActiveDerivedWork,Ve as isMessageWorking,Me as collectActiveDerivedIds,_ as summarizeWorkNode,Ge as parseDerivedGoalsMap,Ye as parseOriginMessages,X as collectDerivedEdges,$ as projectDerivedWork,ee as findThreadSubjectWorkId,te as resolveThreadOrigins,re as formatProvenanceRollup,ie as formatOriginLabel,ue as applyEntryProvenance,ae as syncMountedProvenance,He as createProvenanceController,Pe as createThreadProvenanceBar,Be as bindFeedProvenance,We as bindThreadProvenance};
+export{d as EMPTY_PROVENANCE,A as formatDerivedStatus,h as isDerivedWorkActive,w as effectiveDerivedWork,k as hasActiveDerivedWork,Be as isMessageWorking,We as collectActiveDerivedIds,_ as summarizeWorkNode,Pe as parseDerivedGoalsMap,De as parseOriginMessages,X as collectDerivedEdges,$ as projectDerivedWork,ee as findThreadSubjectWorkId,te as resolveThreadOrigins,re as formatProvenanceRollup,ie as formatOriginLabel,ue as applyEntryProvenance,ae as syncMountedProvenance,Ve as createProvenanceController,Me as createThreadProvenanceBar,Ye as bindFeedProvenance,Ke as bindThreadProvenance};

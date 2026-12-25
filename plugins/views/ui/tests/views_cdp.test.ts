@@ -42,6 +42,7 @@ import {
   resetDensityCls,
   type DensityCdpEval,
 } from '../../../../ui/tests/density_audit.ts';
+import { auditOverlayRoundtrip, formatRoundtripReport } from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const CHROME = findChromeBin();
@@ -767,24 +768,25 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
   });
 
   it('3. edits instance params/filters (isolated), updates/reverts/forks class, and isolates PerTierLayoutDeltas', async () => {
-    // Add two instances: task-pulse (A) and doc-card (B), plus a sibling doc-card (C) for isolation.
-    await trustedClick('[data-class-id="vc_task-pulse"] [data-action="add-instance"]');
-    await waitFor(`(document.querySelector('[data-class-id="vc_task-pulse"]')?.textContent || '').includes('1 placed')`, 'task-pulse placed');
-    await trustedClick('[data-class-id="vc_doc-card"] [data-action="add-instance"]');
-    await waitFor(`(document.querySelector('[data-class-id="vc_doc-card"]')?.textContent || '').includes('1 placed')`, 'doc-card 1 placed');
-    await trustedClick('[data-class-id="vc_doc-card"] [data-action="add-instance"]');
-    await waitFor(`(document.querySelector('[data-class-id="vc_doc-card"]')?.textContent || '').includes('2 placed')`, 'doc-card 2 placed');
+    // Switch to Dashboard tab at 1440x900 (wide) and add task-pulse (A), doc-card (B),
+    // and sibling doc-card (C) via the explicit Add to dashboard control.
+    await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
+    await waitFor(`document.querySelector('[data-part="views-dashboard"]')?.dataset.tier === 'wide' && Boolean(document.querySelector('[data-action="dash-add-instance"]'))`, 'wide tier');
+    assert.equal(await ev<string | null>(`return document.querySelector('[data-part="dash-add-select"]')?.getAttribute('aria-label') ?? null;`), 'View');
+    assert.equal(await ev<string>(`return (document.querySelector('[data-action="dash-add-instance"]')?.textContent || '').trim();`), 'Add to dashboard');
+    await pickSelect('[data-part="dash-add-select"]', 'vc_task-pulse');
+    await trustedClick('[data-action="dash-add-instance"]');
+    await waitFor(`document.querySelectorAll('.vw-tile:not([data-pending])').length === 1`, 'task-pulse placed');
+    await pickSelect('[data-part="dash-add-select"]', 'vc_doc-card');
+    await trustedClick('[data-action="dash-add-instance"]');
+    await waitFor(`document.querySelectorAll('.vw-tile:not([data-pending])').length === 2`, 'doc-card 1 placed');
+    await trustedClick('[data-action="dash-add-instance"]');
+    await waitFor(`document.querySelectorAll('.vw-tile:not([data-pending])').length === 3`, 'doc-card 2 placed');
 
     const instList = (await apiJson('GET', '/api/views/instances'))['instances'] as Array<{ instance: { id: string; class_id: string } }>;
     const pulseId = instList.find((r) => r.instance.class_id === 'vc_task-pulse')!.instance.id;
     const docIds = instList.filter((r) => r.instance.class_id === 'vc_doc-card').map((r) => r.instance.id);
     const [docA, docB] = docIds as [string, string];
-
-    // Switch to Dashboard tab at 1440x900 (wide).
-    await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
-    await waitFor(`document.querySelector('[data-part="views-dashboard"]')?.dataset.tier === 'wide'`, 'wide tier');
-    await waitFor(`document.querySelectorAll('.vw-tile').length === 3`, '3 dashboard tiles');
-    assert.equal(await ev<string | null>(`return document.querySelector('[data-part="dash-add-select"]')?.getAttribute('aria-label') ?? null;`), 'View');
     assert.ok(await ev<boolean>(`return (document.querySelector('.vw-tile[data-instance-id="${pulseId}"] [data-part="tile-sources"]')?.textContent || '') === '1/1 src';`));
 
     // Resize pulseId to 3x2 on wide tier.
@@ -1406,16 +1408,19 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
     await waitFor(`!window.__vwOld && location.origin === ${JSON.stringify(srv.baseUrl)} && Boolean(document.querySelector('[data-widget="views.catalog"] [data-part="catalog-tabs"]'))`, 'catalog tabs');
     const setTab = (v: string) => ev(`document.querySelector('[data-part="catalog-tabs"]').dispatchEvent(new CustomEvent('imp-change', { detail: { value: '${v}' } }));`);
-    const act = (sel: string) => `document.querySelector('${sel}').dispatchEvent(new CustomEvent('imp-action'));`;
+    const act = (sel: string) => `document.querySelector('${sel}').click();`;
     const lastToast = `[...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1)`;
     const tileIds = `[...document.querySelectorAll('.vw-tile')].map((e) => e.dataset.instanceId)`;
     await setTab('catalog');
-    await waitFor(`Boolean(document.querySelector('[data-class-id="vc_opt-353"] [data-action="add-instance"]'))`, 'opt-353 row');
-    for (const n of [1, 2]) {
-      await ev(act('[data-class-id="vc_opt-353"] [data-action="add-instance"]'));
-      await waitFor(`(document.querySelector('[data-class-id="vc_opt-353"]')?.textContent || '').includes('${n} placed')`, `opt-353 ${n} placed`);
-    }
+    await waitFor(`Boolean(document.querySelector('[data-class-id="vc_opt-353"]'))`, 'opt-353 row');
     await setTab('dashboard');
+    await waitFor(`Boolean(document.querySelector('[data-part="dash-add-select"]') && document.querySelector('[data-action="dash-add-instance"]'))`, 'dashboard add controls');
+    await pickSelect('[data-part="dash-add-select"]', 'vc_opt-353');
+    const baseTiles = await ev<number>(`return document.querySelectorAll('.vw-tile:not([data-pending])').length;`);
+    for (const n of [1, 2]) {
+      await ev(act('[data-action="dash-add-instance"]'));
+      await waitFor(`document.querySelectorAll('.vw-tile:not([data-pending])').length === ${baseTiles + n}`, `opt-353 ${n} placed`);
+    }
     const insts = (await apiJson('GET', '/api/views/instances'))['instances'] as Array<{ instance: { id: string; class_id: string } }>;
     const [idA, idB] = insts.filter((r) => r.instance.class_id === 'vc_opt-353').map((r) => r.instance.id) as [string, string];
     await waitFor(`Boolean(document.querySelector('.vw-tile[data-instance-id="${idA}"]') && document.querySelector('.vw-tile[data-instance-id="${idB}"]'))`, 'opt tiles');
@@ -2548,13 +2553,13 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       await setViewport(1440, 900, false);
       await cdp.send('Page.navigate', { url: `${freshSrv.baseUrl}/?view=views` });
       await waitFor(`Boolean(document.querySelector('[data-class-id="workbench.settings"]'))`, 'fresh catalog lists workbench.settings');
-      const rowAudit = await ev<Record<string, { text: string; delHidden: boolean; addHidden: boolean; openHidden: boolean }>>(`
+      const rowAudit = await ev<Record<string, { text: string; delHidden: boolean; hasAdd: boolean; openHidden: boolean }>>(`
         const out = {};
         for (const r of document.querySelectorAll('[data-part="catalog-list"] [data-class-id]')) {
           out[r.dataset.classId] = {
             text: r.textContent || '',
             delHidden: Boolean(r.querySelector('[data-action="delete-class"]')?.hidden ?? true),
-            addHidden: Boolean(r.querySelector('[data-action="add-instance"]')?.hidden ?? true),
+            hasAdd: Boolean(r.querySelector('[data-action="add-instance"]')),
             openHidden: Boolean(r.querySelector('[data-action="open-view"]')?.hidden ?? true),
           };
         }
@@ -2567,7 +2572,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         assert.doesNotMatch(info.text, /imp\.module@1/, `${cid} paradigm belongs in detail inspector`);
         assert.match(info.text, nav === 'actions' ? /Actions nav/ : /Primary nav/);
         assert.equal(info.delHidden, true, `${cid} delete button must be hidden`);
-        assert.equal(info.addHidden, true, `${cid} add button must be hidden`);
+        assert.equal(info.hasAdd, false, `${cid} catalog row must omit add-instance`);
         assert.equal(info.openHidden, false, `${cid} open button must be visible`);
       }
       assert.ok(rowAudit['oopframe.oopframe'], 'oopframe row visible');
@@ -2575,7 +2580,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       assert.doesNotMatch(rowAudit['oopframe.oopframe']!.text, /imp\.frame@1/, 'oopframe paradigm belongs in detail inspector');
       assert.equal(rowAudit['oopframe.oopframe']!.delHidden, true);
       assert.equal('views.views' in rowAudit, true, 'views.views renders in catalog');
-      assert.equal(rowAudit['flywheel.glance']?.addHidden, false, 'flywheel.glance instantiable');
+      assert.equal(rowAudit['flywheel.glance']?.hasAdd, false, 'flywheel.glance omits per-row add-instance (placed via detail/Dashboard)');
       assert.equal(rowAudit['flywheel.glance']?.delHidden, true, 'flywheel.glance immutable');
       assert.equal(rowAudit['flywheel.glance']?.openHidden, true, 'flywheel.glance not page-backed');
       assert.equal(rowAudit['vc_local_brief']?.delHidden, true, 'unmirrored local widget hides delete');
@@ -2681,6 +2686,10 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       assert.equal(forkGet['record']['class']['ring'], 'ring3a');
       await trustedClick('[data-class-id="flywheel.glance"] [data-action="select-class"]');
       await waitFor(`new URLSearchParams(location.search).get('view_id') === 'flywheel.glance' && Boolean(document.querySelector('[data-action="host-add-instance"]'))`, 're-select flywheel.glance');
+      assert.deepEqual(
+        await ev<{ text: string; iconOnly: boolean }>(`const b = document.querySelector('[data-action="host-add-instance"]'); return { text: (b?.textContent || '').trim(), iconOnly: Boolean(b?.hasAttribute('icon-only')) };`),
+        { text: 'Add to dashboard', iconOnly: false },
+      );
       await trustedClick('[data-action="host-add-instance"]');
       await waitFor(`(() => { const p = new URLSearchParams(location.search); return p.get('tab') === 'dashboard' && (p.get('view_id') || '').startsWith('vi_'); })()`, 'flywheel.glance instantiated on dashboard');
 
@@ -3542,8 +3551,9 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         '[data-action="new-class"]',
         '[data-action="toggle-filter-shortcuts"]',
         '[data-class-id="swarm.chat"] [data-action="select-class"]',
+        '[data-class-id="swarm.chat"] [data-action="toggle-page-nav"]',
         '[data-class-id="swarm.chat"] [data-action="open-view"]',
-        '[data-class-id="vc_dense-user"] [data-action="add-instance"]',
+        '[data-class-id="vc_dense-user"] [data-action="select-class"]',
         '[data-class-id="vc_dense-user"] [data-action="delete-class"]',
       ]);
       assert.deepEqual(focusSamples.filter((s) => !s.ok), [], 'all catalog focus rings unclipped');
@@ -3907,7 +3917,13 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       `;
       await waitFor(`!window.__impWorkbench.inspect().pages.includes('v_ops') && !document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'acting tab dropped v_ops');
       await tab2.wait(`new URLSearchParams(location.search).get('view') === 'views' && !window.__impWorkbench.inspect().pages.includes('v_ops')`, 'tab2 redirected from v_ops to views');
-      await tab3.wait(`!window.__impWorkbench.inspect().pages.includes('v_ops') && !document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'tab3 dropped v_ops nav');
+      await tab3.wait(`!window.__impWorkbench.inspect().pages.includes('v_ops')`, 'tab3 dropped v_ops page');
+      // Foreground each hidden sibling tab so M1.4's P1 frame queue flushes reconcileNav DOM.
+      await tab2.tc.send('Page.bringToFront');
+      await tab2.wait(`!document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'tab2 dropped v_ops nav');
+      await tab3.tc.send('Page.bringToFront');
+      await tab3.wait(`!document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'tab3 dropped v_ops nav');
+      await cdp.send('Page.bringToFront');
       const expectedGone = { inPages: false, hasNav: false, inNavLayout: false, inSlash: false, inGo: false, hasCmd: false };
       assert.deepEqual(await ev(checkGone), expectedGone, 'acting tab surfaces cleared');
       assert.deepEqual(await tab2.run(checkGone), expectedGone, 'tab2 surfaces cleared');
@@ -3987,5 +4003,501 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-395 page errors');
     assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-395 console errors');
     assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-395 HTTP >= 400 errors');
+  });
+
+  it('14. task-fw-6df5f4cd36d64514: removes catalog row +, opens topbar New view on first tap, and adds to dashboard explicitly with 0ms feedback + Undo/rollback', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+    const ws = 'plus-audit';
+    const shotDir = process.env['IMP_VIEWS_SHOT_DIR']?.trim();
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      await ev(`
+        await Promise.race([
+          Promise.allSettled(document.getAnimations().map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 400)),
+        ]);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      `);
+      const png = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, name), Buffer.from(String(png['data']), 'base64'));
+    };
+    const clearToasts = () => ev(`for (const t of document.querySelectorAll('imp-toast')) { if (typeof t.dismiss === 'function') t.dismiss(); t.remove(); }`);
+    const lastToast = `[...document.querySelectorAll('imp-toast')].filter((e) => !e.dismissed).at(-1)`;
+    const dashBadge = () => ev<number>(`
+      const t = document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard');
+      return typeof t?.badge === 'number' ? t.badge : -1;
+    `);
+    const checkBar = async (sel: string, label: string, mobile: boolean): Promise<void> => {
+      const r = await ev<{
+        found: boolean; wrap: string; spread: number; ov: number; docOv: number;
+        small: string[]; overlaps: string[];
+      }>(`
+        const bar = document.querySelector(${JSON.stringify(sel)});
+        if (!bar) return { found: false, wrap: '', spread: 0, ov: 0, docOv: 0, small: [], overlaps: [] };
+        const cs = getComputedStyle(bar);
+        const kids = [...bar.children].filter((c) => {
+          if (c.hasAttribute('hidden') || c.hasAttribute('popover')) return false;
+          const kcs = getComputedStyle(c);
+          if (kcs.display === 'none' || kcs.position === 'fixed' || kcs.position === 'absolute') return false;
+          const kr = c.getBoundingClientRect();
+          return kr.width > 0 && kr.height > 0;
+        });
+        const ys = kids.map((c) => { const kr = c.getBoundingClientRect(); return kr.top + kr.height / 2; });
+        const spread = ys.length > 1 ? Math.max(...ys) - Math.min(...ys) : 0;
+        const ctrls = [...bar.querySelectorAll('imp-button, button, imp-select [data-part="trigger"]')].filter((c) => {
+          if (c.closest('[hidden], [popover]:not(:popover-open)')) return false;
+          if (c.tagName === 'BUTTON' && c.closest('imp-button')) return false;
+          const kcs = getComputedStyle(c);
+          if (kcs.display === 'none' || kcs.visibility === 'hidden') return false;
+          const kr = c.getBoundingClientRect();
+          return kr.width > 0 && kr.height > 0;
+        });
+        const small = [], overlaps = [];
+        const boxes = ctrls.map((c) => ({ id: c.dataset?.action || c.dataset?.part || c.getAttribute('aria-label') || c.tagName, r: c.getBoundingClientRect() }));
+        for (const b of boxes) {
+          if (${mobile} && (b.r.width < 43.5 || b.r.height < 43.5)) small.push(b.id + ':' + Math.round(b.r.width) + 'x' + Math.round(b.r.height));
+        }
+        for (let i = 0; i < boxes.length; i++) {
+          for (let j = i + 1; j < boxes.length; j++) {
+            const a = boxes[i].r, b = boxes[j].r;
+            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+            if (ox > 0.5 && oy > 0.5) overlaps.push(boxes[i].id + '<->' + boxes[j].id);
+          }
+        }
+        const de = document.documentElement;
+        return {
+          found: true, wrap: cs.flexWrap, spread: Math.round(spread * 10) / 10,
+          ov: Math.max(0, bar.scrollWidth - bar.clientWidth),
+          docOv: Math.max(0, de.scrollWidth - de.clientWidth),
+          small, overlaps,
+        };
+      `);
+      assert.equal(r.found, true, `missing ${sel} (${label})`);
+      assert.equal(r.wrap, 'nowrap', `${sel} must stay nowrap (${label})`);
+      assert.ok(r.spread <= 4, `${sel} wrapped spread=${r.spread}px (${label})`);
+      assert.ok(r.ov <= 1, `${sel} overflow ${r.ov}px (${label})`);
+      assert.equal(r.docOv, 0, `document overflow ${r.docOv}px (${label})`);
+      assert.deepEqual(r.small, [], `undersized coarse targets in ${sel} (${label})`);
+      assert.deepEqual(r.overlaps, [], `overlapping hit boxes in ${sel} (${label})`);
+    };
+
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'plus-grid', title: 'Plus Grid', paradigm: 'imp.markdown@1',
+      supported_surfaces: ['grid', 'pane', 'page'],
+      spec: { title: 'Plus Grid', content: '## Plus Grid\n\nPlaced cleanly.' },
+    });
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'plus-page', title: 'Plus Page Only', paradigm: 'imp.markdown@1',
+      supported_surfaces: ['page', 'pane'],
+      spec: { title: 'Plus Page Only', content: '## Page Only\n\nNo grid surface.' },
+    });
+
+    const clsInj = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_OBSERVER_INIT_JS });
+    const clsInjId = clsInj['identifier'];
+    const shellChrome = ['#pane-topbar', '#pane-bottombar', '#pane-omnibox', '.imp-wb-omnibox-dock'] as const;
+    const densityEval: DensityCdpEval = {
+      send: (m, p) => cdp.send(m, p),
+      async eval<T>(expression: string): Promise<T> {
+        const out = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+        const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+        if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'eval error');
+        return (out['result'] as { value?: T } | undefined)?.value as T;
+      },
+    };
+    try {
+      // 1. Cold 443x862 load: zero per-row +, clean row actions, and first-tap New View via real touch.
+      await setViewport(443, 862, true);
+      await ev(`window.__vwOld14 = 1;`).catch(() => {});
+      await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog&workspace=${ws}` });
+      await waitFor(`!window.__vwOld14 && Boolean(document.querySelector('[data-class-id="vc_plus-grid"]') && document.querySelector('[data-class-id="vc_plus-page"]') && document.querySelector('[data-class-id="flywheel.glance"]') && document.querySelector('#pane-topbar [data-action="new-class"]'))`, 'cold 443 catalog');
+      await ev(`
+        while (window.__impWorkbench?.constructions?.dismissActive?.()) {}
+        const r = document.documentElement;
+        r.dataset.theme = 'terminal-one-dark';
+        r.dataset.scheme = 'dark';
+        r.style.colorScheme = 'dark';
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+      `);
+      await clearToasts();
+
+      const catAudit = await ev<{
+        addBtns: number;
+        rowActions: string[];
+        gridVis: string[];
+        pageVis: string[];
+        chatVis: string[];
+        glanceVis: string[];
+        tb: { aria: string | null; title: string | null; popup: string | null; w: number; h: number; covered: boolean };
+      }>(`
+        const visActs = (cid) => [...document.querySelectorAll('[data-class-id="' + cid + '"] .vw-row-actions [data-action]')]
+          .filter((b) => !b.hidden && !b.hasAttribute('hidden'))
+          .map((b) => b.dataset.action);
+        const allActs = [...new Set([...document.querySelectorAll('[data-part="catalog-list"] .vw-row-actions [data-action]')].map((b) => b.dataset.action))].sort();
+        const tb = document.querySelector('#pane-topbar [data-action="new-class"]');
+        const r = tb.getBoundingClientRect();
+        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return {
+          addBtns: document.querySelectorAll('[data-part="catalog-list"] [data-action="add-instance"]').length,
+          rowActions: allActs,
+          gridVis: visActs('vc_plus-grid'),
+          pageVis: visActs('vc_plus-page'),
+          chatVis: visActs('swarm.chat'),
+          glanceVis: visActs('flywheel.glance'),
+          tb: {
+            aria: tb.getAttribute('aria-label'),
+            title: tb.getAttribute('title'),
+            popup: tb.getAttribute('aria-haspopup'),
+            w: r.width, h: r.height,
+            covered: Boolean(top && top !== tb && !tb.contains(top)),
+          },
+        };
+      `);
+      assert.equal(catAudit.addBtns, 0, 'zero per-row add-instance buttons in catalog');
+      assert.deepEqual(catAudit.rowActions, ['delete-class', 'open-view', 'restore-class', 'toggle-page-nav']);
+      assert.deepEqual(catAudit.gridVis, ['delete-class']);
+      assert.deepEqual(catAudit.pageVis, ['delete-class']);
+      assert.deepEqual(catAudit.chatVis, ['toggle-page-nav', 'open-view']);
+      assert.deepEqual(catAudit.glanceVis, []);
+      assert.equal(catAudit.tb.aria, 'New view');
+      assert.equal(catAudit.tb.title, 'New view');
+      assert.equal(catAudit.tb.popup, 'dialog');
+      assert.equal(catAudit.tb.covered, false, 'topbar New view must not be covered');
+      assert.ok(catAudit.tb.w >= 43.5 && catAudit.tb.h >= 43.5, `topbar New view hit box ${catAudit.tb.w}x${catAudit.tb.h}`);
+
+      const coldClsRep = await auditLayoutDensity(densityEval, {
+        name: 'plus-cat-cold@443x862',
+        mobile: true,
+        scopeSelector: '[data-widget="views.catalog"]',
+        scrollerSelector: '.vw-catalog .vw-scroll',
+        chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+        clsMode: 'total',
+      });
+      assert.equal(coldClsRep.ok, true, `cold catalog CLS/density 443x862: ${coldClsRep.violations.map((v) => v.message).join(' | ')}`);
+      await resetDensityCls(densityEval);
+      await ev(`document.querySelector('[data-class-id="flywheel.glance"]')?.scrollIntoView({ block: 'nearest' });`);
+      await saveShot('plus_catalog_443x862.png');
+
+      // 2. Topbar New view symmetric open/close round-trip across 443x862 (cold touch), 375x812 (touch), 1440x900 (mouse).
+      for (const [w, h, mobile] of [[443, 862, true], [375, 812, true], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        await clearToasts();
+        await checkBar('#pane-topbar', `topbar ${w}x${h}`, mobile);
+        const rep = await auditOverlayRoundtrip(cdp, {
+          label: `views-new-view@${w}x${h}`,
+          triggerSelector: '#pane-topbar [data-action="new-class"]',
+          modality: mobile ? 'touch' : 'mouse',
+          hitTarget: 'icon',
+          overlaySelector: '[data-part="views-editor-dialog"]',
+          outsideTap: true,
+          closeButtonSelector: '[data-part="views-editor-dialog"] .imp-dialog-close',
+          actionSelector: '[data-part="views-editor-dialog"] [data-action="cancel-dialog"]',
+          checkFocusRestore: true,
+          checkPointerEscapeFocus: true,
+          keyboardKeys: ['Enter', 'Space'],
+        });
+        assert.equal(rep.ok, true, formatRoundtripReport(rep));
+        assert.equal(rep.steps['outside'], 'passed', `backdrop dismiss ran at ${w}x${h}`);
+
+        // Verify 2nd open is synchronous (0ms, cached module) and never stacks a duplicate dialog.
+        const syncOpen = await ev<number>(`
+          const b = document.querySelector('#pane-topbar [data-action="new-class"]');
+          b.click();
+          b.click();
+          return document.querySelectorAll('[data-part="views-editor-dialog"][open]').length;
+        `);
+        assert.equal(syncOpen, 1, `cached New view opens synchronously without stacking at ${w}x${h}`);
+        if (w === 443) await saveShot('plus_new_view_443x862.png');
+        await trustedClick('[data-part="views-editor-dialog"] [data-action="cancel-dialog"]');
+        await waitFor(`!document.querySelector('[data-part="views-editor-dialog"]')`, `cancel closes at ${w}x${h}`);
+        assert.equal(
+          await ev<boolean>(`const b = document.querySelector('#pane-topbar [data-action="new-class"]'); return document.activeElement === b || Boolean(b?.contains(document.activeElement));`),
+          true,
+          `Cancel restores focus to New view trigger at ${w}x${h}`,
+        );
+
+        // Backdrop click also closes and restores focus to the New view trigger.
+        await trustedClick('#pane-topbar [data-action="new-class"]');
+        await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open] dialog[open]'))`, `reopen for backdrop at ${w}x${h}`);
+        const bdPt = await ev<{ x: number; y: number }>(`
+          const r = document.querySelector('[data-part="views-editor-dialog"] dialog').getBoundingClientRect();
+          return { x: Math.round(window.innerWidth / 2), y: r.top > 16 ? Math.round(r.top / 2) : Math.round((r.bottom + window.innerHeight) / 2) };
+        `);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: bdPt.x, y: bdPt.y, button: 'left', clickCount: 1 });
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: bdPt.x, y: bdPt.y, button: 'left', clickCount: 1 });
+        await waitFor(`!document.querySelector('[data-part="views-editor-dialog"]')`, `backdrop closes at ${w}x${h}`);
+        assert.equal(
+          await ev<boolean>(`const b = document.querySelector('#pane-topbar [data-action="new-class"]'); return document.activeElement === b || Boolean(b?.contains(document.activeElement));`),
+          true,
+          `backdrop close restores focus to New view trigger at ${w}x${h}`,
+        );
+
+        // Catalog density + 0px overflow in LTR and RTL.
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await ev(`document.documentElement.dir = ${JSON.stringify(dir)}; await new Promise((r) => requestAnimationFrame(r));`);
+          const dRep = await auditLayoutDensity(densityEval, {
+            name: `plus-cat@${w}x${h}-${dir}`,
+            mobile,
+            scopeSelector: '[data-widget="views.catalog"]',
+            scrollerSelector: '.vw-catalog .vw-scroll',
+            chromeSelectors: [...shellChrome, '.vw-catalog .vw-header'],
+            clsMode: 'none',
+            rowGroups: [{
+              label: 'catalog-row',
+              selector: '.vw-catalog .vw-row',
+              maxHeightPx: mobile ? DENSITY_BUDGETS.mobileRowMaxPx : DENSITY_BUDGETS.desktopRowMaxPx,
+              checkHitOverlap: true,
+            }],
+          });
+          assert.equal(dRep.ok, true, `catalog density ${w}x${h} ${dir}: ${dRep.violations.map((v) => v.message).join(' | ')}`);
+        }
+        await ev(`document.documentElement.dir = 'ltr';`);
+        if (w === 1440) await saveShot('plus_catalog_1440x900.png');
+      }
+
+      // 3. Dashboard tab: explicit label-only Add to dashboard, non-grid excluded, single-row LTR/RTL.
+      await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
+      await waitFor(`Boolean(document.querySelector('[data-part="dash-add-select"]') && document.querySelector('[data-action="dash-add-instance"]'))`, 'dashboard controls');
+      const dashMeta = await ev<{ text: string; iconOnly: boolean; svgs: number; opts: string[] }>(`
+        const b = document.querySelector('[data-action="dash-add-instance"]');
+        const s = document.querySelector('[data-part="dash-add-select"]');
+        return {
+          text: (b?.textContent || '').trim(),
+          iconOnly: Boolean(b?.hasAttribute('icon-only')),
+          svgs: b ? [...b.querySelectorAll('svg, imp-icon')].filter((ic) => !ic.closest('[data-part="overlay"]')).length : -1,
+          opts: (s?.options || []).map((o) => o.value),
+        };
+      `);
+      assert.equal(dashMeta.text, 'Add to dashboard');
+      assert.equal(dashMeta.iconOnly, false);
+      assert.equal(dashMeta.svgs, 0);
+      assert.equal(dashMeta.opts.includes('vc_plus-grid'), true, 'grid user view selectable');
+      assert.equal(dashMeta.opts.includes('flywheel.glance'), true, 'grid builtin view selectable');
+      assert.equal(dashMeta.opts.includes('vc_plus-page'), false, 'non-grid user view excluded');
+      assert.equal(dashMeta.opts.includes('swarm.chat'), false, 'page-backed module excluded');
+
+      for (const [w, h, mobile] of [[375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+        await setViewport(w, h, mobile);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await ev(`document.documentElement.dir = ${JSON.stringify(dir)}; await new Promise((r) => requestAnimationFrame(r));`);
+          await checkBar('.vw-dashboard .vw-toolbar', `dash ${w}x${h} ${dir}`, mobile);
+        }
+        await ev(`document.documentElement.dir = 'ltr';`);
+        if (w === 375 || w === 443) await saveShot(`plus_dash_${w}x${h}.png`);
+      }
+
+      // 4. Dashboard 0ms feedback, dedup, filter switch, 0 pending presence, 403/409/500 rollback, and 200 + Undo.
+      await setViewport(443, 862, true);
+      await clearToasts();
+      await pickSelect('[data-part="dash-add-select"]', 'vc_plus-grid');
+      const badge0 = await dashBadge();
+      const held: Array<{ id: string; postData: string }> = [];
+      const pendingPresence: string[] = [];
+      const nextHeld = async () => {
+        for (let i = 0; i < 80 && !held.length; i++) await new Promise((r) => setTimeout(r, 25));
+        const item = held.shift();
+        assert.ok(item, 'expected paused POST /api/views/instances');
+        return item;
+      };
+      const fulfill = (requestId: string, responseCode: number, body: unknown) =>
+        cdp.send('Fetch.fulfillRequest', {
+          requestId, responseCode,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify(body)).toString('base64'),
+        });
+      const offFetch = cdp.on('Fetch.requestPaused', (p) => {
+        const req = p['request'] as { url?: string; method?: string; postData?: string } | undefined;
+        const u = req?.url ? new URL(req.url).pathname : '';
+        if (req?.method === 'POST' && u === '/api/views/instances') {
+          held.push({ id: String(p['requestId']), postData: req.postData ?? '' });
+          return;
+        }
+        if (req?.method === 'POST' && u === '/api/views/triggers/presence' && (req.postData ?? '').includes('vi_pending_')) {
+          pendingPresence.push(req.postData ?? '');
+        }
+        void cdp.send('Fetch.continueRequest', { requestId: p['requestId'] });
+      });
+      allowNetworkErrors = true;
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/views/*', requestStage: 'Request' }] });
+      try {
+        // 403 read-only from non-grid filter -> 0ms sync toast/filter/pending tile/badge on trusted click -> rollback + restore filter.
+        await pickSelect('[data-part="dash-surface-filter"]', 'page');
+        await ev(`
+          window.__vwSnap403 = null;
+          const btn = document.querySelector('[data-action="dash-add-instance"]');
+          btn.addEventListener('click', () => {
+            const p = document.querySelector('.vw-tile[data-pending="true"]');
+            const allDis = Boolean(p && p.querySelector('[data-action="open-tile"]')?.disabled
+              && [...p.querySelectorAll('.vw-tile-actions imp-button')].every((b) => b.hasAttribute('disabled')));
+            const t = (window.__vwAddT = ${lastToast});
+            const badge = document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard')?.badge ?? -1;
+            window.__vwSnap403 = {
+              surf: document.querySelector('[data-part="dash-surface-filter"]')?.value ?? '',
+              pendCount: document.querySelectorAll('.vw-tile[data-pending="true"]').length,
+              allDis, badge, tone: t?.tone ?? '', dur: t?.duration ?? -1, msg: t?.message ?? '',
+            };
+          }, { once: true });
+        `);
+        await trustedClick('[data-action="dash-add-instance"]');
+        await ev(`document.querySelector('[data-action="dash-add-instance"]').click();`);
+        assert.deepEqual(await ev<Record<string, unknown> | null>(`return window.__vwSnap403;`), {
+          surf: 'grid', pendCount: 1, allDis: true, badge: badge0 + 1,
+          tone: 'info', dur: 0, msg: 'Adding Plus Grid to dashboard\u2026',
+        });
+        const h403 = await nextHeld();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(held.length, 0, 'duplicate add-instance click must be deduplicated');
+        assert.equal(JSON.parse(h403.postData)['workspace_id'], ws);
+        await fulfill(h403.id, 403, { ok: false, code: 'E_FORBIDDEN', error: 'Read-only session' });
+        await waitFor(`window.__vwAddT?.tone === 'danger' && document.querySelectorAll('.vw-tile').length === 0 && document.querySelector('[data-part="dash-surface-filter"]')?.value === 'page' && (document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard')?.badge ?? -1) === ${badge0}`, '403 rollback + filter restore');
+        await clearToasts();
+
+        // 409 conflict & 500 server error rollbacks.
+        await pickSelect('[data-part="dash-surface-filter"]', 'grid');
+        for (const [code, tone, body] of [
+          [409, 'warn', { ok: false, code: 'E_VERSION_CONFLICT', error: 'stale version' }],
+          [500, 'danger', { ok: false, error: 'create boom' }],
+        ] as const) {
+          const pendNow = await ev<number>(`document.querySelector('[data-action="dash-add-instance"]').click(); window.__vwAddT = ${lastToast}; return document.querySelectorAll('.vw-tile[data-pending="true"]').length;`);
+          assert.equal(pendNow, 1, `0ms tile before ${code}`);
+          await fulfill((await nextHeld()).id, code, body);
+          await waitFor(`window.__vwAddT?.tone === ${JSON.stringify(tone)} && document.querySelectorAll('.vw-tile').length === 0 && (document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard')?.badge ?? -1) === ${badge0}`, `${code} rollback`);
+          await clearToasts();
+        }
+
+        // 200 commit morphs same toast to ok + Undo, then Undo removes tile.
+        await trustedClick('[data-action="dash-add-instance"]');
+        await ev(`window.__vwAddT = ${lastToast};`);
+        await cdp.send('Fetch.continueRequest', { requestId: (await nextHeld()).id });
+        await waitFor(`window.__vwAddT?.tone === 'ok' && window.__vwAddT?.hasAttribute('undo') && document.querySelectorAll('.vw-tile:not([data-pending])').length === 1 && !document.querySelector('.vw-tile[data-pending]') && (document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard')?.badge ?? -1) === ${badge0 + 1}`, '200 commit + Undo');
+        assert.equal(await ev<string>(`return window.__vwAddT?.message ?? '';`), 'Added Plus Grid to dashboard');
+        const addedId = await ev<string>(`return document.querySelector('.vw-tile')?.dataset.instanceId ?? '';`);
+        assert.ok(addedId.startsWith('vi_') && !addedId.startsWith('vi_pending_'));
+        assert.equal(await dashBadge(), badge0 + 1);
+        await trustedClick('imp-toast button[data-kind="undo"]');
+        await waitFor(`document.querySelectorAll('.vw-tile').length === 0 && [...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && t.tone === 'neutral' && t.message === 'Removed Plus Grid')`, 'Undo removes dashboard tile');
+        await waitFor(`(document.querySelector('[data-part="catalog-tabs"]')?.tabs?.find((x) => x.id === 'dashboard')?.badge ?? -1) === ${badge0}`, 'badge restored after Undo');
+        const afterUndo = ((await apiJson('GET', '/api/views/instances?include_closed=true'))['instances'] as Array<{ instance: { id: string; lifecycle: string } }>)
+          .find((r) => r.instance.id === addedId);
+        assert.equal(afterUndo?.instance.lifecycle, 'soft_closed');
+        assert.deepEqual(pendingPresence, [], 'zero trigger presence calls for pending instance');
+      } finally {
+        offFetch();
+        while (held.length) await cdp.send('Fetch.continueRequest', { requestId: held.shift()!.id }).catch(() => {});
+        await cdp.send('Fetch.disable').catch(() => {});
+        allowNetworkErrors = false;
+      }
+
+      // 5. Offline state disables New view & Add to dashboard with clear title and 0 POSTs.
+      await clearToasts();
+      const postsBeforeOff = requests.filter((r) => r.method === 'POST' && r.pathname === '/api/views/instances').length;
+      allowNetworkErrors = true;
+      try {
+        await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+        await ev(`window.dispatchEvent(new Event('offline'));`);
+        await waitFor(`document.querySelector('[data-action="dash-add-instance"]')?.hasAttribute('disabled') && document.querySelector('#pane-topbar [data-action="new-class"]')?.hasAttribute('disabled')`, 'offline disables add & new-class');
+        assert.deepEqual(
+          await ev<{ addTitle: string | null; selDis: boolean; newAria: string | null; newTitle: string | null }>(`
+            const a = document.querySelector('[data-action="dash-add-instance"]');
+            const s = document.querySelector('[data-part="dash-add-select"]');
+            const n = document.querySelector('#pane-topbar [data-action="new-class"]');
+            return { addTitle: a?.getAttribute('title') ?? null, selDis: Boolean(s?.hasAttribute('disabled')), newAria: n?.getAttribute('aria-label') ?? null, newTitle: n?.getAttribute('title') ?? null };
+          `),
+          { addTitle: 'Unavailable offline', selDis: true, newAria: 'New view (Unavailable offline)', newTitle: 'Unavailable offline' },
+        );
+        await ev(`document.querySelector('[data-action="dash-add-instance"]').dispatchEvent(new CustomEvent('imp-action'));`);
+        await waitFor(`[...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && t.tone === 'warn')`, 'offline warn toast');
+        assert.equal(requests.filter((r) => r.method === 'POST' && r.pathname === '/api/views/instances').length, postsBeforeOff, '0 POSTs offline');
+      } finally {
+        await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+        await ev(`window.dispatchEvent(new Event('online'));`);
+        await waitFor(`!document.querySelector('[data-action="dash-add-instance"]')?.hasAttribute('disabled') && window.__impWorkbench?.state.sync.peek().phase !== 'offline'`, 'back online');
+        allowNetworkErrors = false;
+      }
+
+      // 6. View detail (views.host): non-grid hides Add to dashboard; flywheel.glance fits single-row;
+      //    host Add to dashboard honors ?workspace=, offers View dashboard + Undo, and Undo exits detail.
+      await clearToasts();
+      await clickTab('[data-part="catalog-tabs"]', 'Catalog');
+      await waitFor(`Boolean(document.querySelector('[data-class-id="vc_plus-page"] [data-action="select-class"]'))`, 'catalog for host checks');
+      await trustedClick('[data-class-id="vc_plus-page"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'vc_plus-page' && (document.querySelector('.vw-host .vw-title')?.textContent || '').includes('Plus Page Only')`, 'page-only host');
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-action="host-add-instance"]'));`), false, 'non-grid view hides host Add to dashboard');
+      await trustedClick('.vw-host [data-action="close-detail"]');
+      await waitFor(`!new URLSearchParams(location.search).has('view_id')`, 'closed page-only host');
+
+      await trustedClick('[data-class-id="flywheel.glance"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'flywheel.glance' && Boolean(document.querySelector('[data-action="host-add-instance"]'))`, 'glance host');
+      assert.deepEqual(
+        await ev<{ text: string; iconOnly: boolean; hasFork: boolean }>(`
+          const b = document.querySelector('[data-action="host-add-instance"]');
+          return { text: (b?.textContent || '').trim(), iconOnly: Boolean(b?.hasAttribute('icon-only')), hasFork: Boolean(document.querySelector('[data-action="host-fork-class"]')) };
+        `),
+        { text: 'Add to dashboard', iconOnly: false, hasFork: true },
+      );
+      for (const [w, h] of [[375, 812], [443, 862]] as const) {
+        await setViewport(w, h, true);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await ev(`document.documentElement.dir = ${JSON.stringify(dir)}; await new Promise((r) => requestAnimationFrame(r));`);
+          await checkBar('.vw-host .vw-header', `glance host ${w}x${h} ${dir}`, true);
+        }
+        await ev(`document.documentElement.dir = 'ltr';`);
+        const titleW = await ev<number>(`return document.querySelector('.vw-host .vw-title')?.getBoundingClientRect().width ?? 0;`);
+        assert.ok(titleW >= 40, `glance host title width ${titleW}px at ${w}x${h}`);
+        await saveShot(`plus_host_glance_${w}x${h}.png`);
+      }
+      await trustedClick('.vw-host [data-action="close-detail"]');
+      await waitFor(`!new URLSearchParams(location.search).has('view_id')`, 'closed glance host');
+
+      await setViewport(443, 862, true);
+      await clearToasts();
+      await trustedClick('[data-class-id="vc_plus-grid"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'vc_plus-grid' && Boolean(document.querySelector('[data-action="host-add-instance"]'))`, 'plus-grid host');
+      await trustedClick('[data-action="host-add-instance"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); const t = ${lastToast}; return p.get('tab') === 'dashboard' && (p.get('view_id') || '').startsWith('vi_') && t?.tone === 'ok' && t?.hasAttribute('undo') && t?.action === 'View dashboard'; })()`, 'host add settled with View dashboard + Undo');
+      const hostInst1 = await ev<string>(`return new URLSearchParams(location.search).get('view_id') || '';`);
+      const toastFit = await ev<{ left: number; right: number; vw: number; ov: number; msg: string }>(`
+        const t = ${lastToast};
+        const r = t.getBoundingClientRect();
+        return { left: r.left, right: r.right, vw: window.innerWidth, ov: Math.max(0, t.scrollWidth - t.clientWidth), msg: t.message };
+      `);
+      assert.equal(toastFit.msg, 'Added Plus Grid to dashboard');
+      assert.ok(toastFit.left >= 0 && toastFit.right <= toastFit.vw + 0.5 && toastFit.ov <= 1, `toast clipped: ${JSON.stringify(toastFit)}`);
+      await saveShot('plus_host_toast_443x862.png');
+      const inst1Rec = ((await apiJson('GET', '/api/views/instances'))['instances'] as Array<{ instance: { id: string; placement: { workspace_id: string } } }>)
+        .find((r) => r.instance.id === hostInst1);
+      assert.equal(inst1Rec?.instance.placement.workspace_id, ws, 'host Add to dashboard honors ?workspace=');
+
+      await trustedClick('imp-toast button[data-kind="action"]');
+      await waitFor(`new URLSearchParams(location.search).get('tab') === 'dashboard' && !new URLSearchParams(location.search).has('view_id') && Boolean(document.querySelector('.vw-tile[data-instance-id="${hostInst1}"]'))`, 'View dashboard reveals placed tile');
+      await clickTab('[data-part="catalog-tabs"]', 'Catalog');
+      await waitFor(`(document.querySelector('[data-class-id="vc_plus-grid"]')?.textContent || '').includes('1 placed')`, 'catalog reflects 1 placed');
+
+      // Second host add -> Undo exits removed instance detail and leaves only hostInst1.
+      await clearToasts();
+      await trustedClick('[data-class-id="vc_plus-grid"] [data-action="select-class"]');
+      await waitFor(`new URLSearchParams(location.search).get('view_id') === 'vc_plus-grid' && Boolean(document.querySelector('[data-action="host-add-instance"]'))`, 'plus-grid host 2');
+      await trustedClick('[data-action="host-add-instance"]');
+      await waitFor(`(() => { const p = new URLSearchParams(location.search); const t = ${lastToast}; return p.get('tab') === 'dashboard' && (p.get('view_id') || '').startsWith('vi_') && t?.tone === 'ok' && t?.hasAttribute('undo'); })()`, 'host add 2 settled');
+      const hostInst2 = await ev<string>(`return new URLSearchParams(location.search).get('view_id') || '';`);
+      assert.notEqual(hostInst2, hostInst1);
+      await trustedClick('imp-toast button[data-kind="undo"]');
+      await waitFor(`new URLSearchParams(location.search).get('tab') === 'dashboard' && !new URLSearchParams(location.search).has('view_id') && !document.querySelector('.vw-tile[data-instance-id="${hostInst2}"]') && Boolean(document.querySelector('.vw-tile[data-instance-id="${hostInst1}"]'))`, 'host Undo exits detail & leaves first tile');
+
+      // Check focus-visible on dash-add-instance at 443x862.
+      await clearToasts();
+      const dashFocus = await auditFocusVisible(densityEval, ['[data-action="dash-add-instance"]']);
+      assert.deepEqual(dashFocus.filter((s) => !s.ok), [], 'dash-add-instance focus ring unclipped');
+    } finally {
+      await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clsInjId }).catch(() => {});
+      await ev(`const r = document.documentElement; r.dir = 'ltr'; r.dataset.theme = 'default'; delete r.dataset.scheme; r.style.colorScheme = '';`).catch(() => {});
+    }
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-fw-6df5f4cd36d64514 page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-fw-6df5f4cd36d64514 console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-fw-6df5f4cd36d64514 HTTP >= 400 errors');
   });
 });

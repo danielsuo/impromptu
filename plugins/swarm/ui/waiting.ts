@@ -3,23 +3,40 @@
 import type { ImpIcon } from '@imp/components/icon.js';
 import type { ImpToast, WorkingToastScope } from '@imp/components/toast.js';
 import type { ImpClient } from '@imp/core/host/client.js';
-import { type ReadonlySignal, type Signal, computed, effect, signal } from '@imp/core/reactive.js';
+import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import { type SwarmSharedBus, collectGraphEdges } from './bus.js';
 import {
   type SwarmCachePartition,
   type SwarmOfflineCacheLike,
+  WAIT_TARGET_RANK as RANK,
+  type WaitTargetKind,
+  type WaitTargetView,
   type WaitingStoreDeltaEvent,
   type WaitingSubscribeStoreDelta,
+  attachNodeWaiting,
+  bindPendingWaitingStoreDelta,
   buildHttpWaitingApi,
   formatSwarmPartitionKey,
   getSharedOfflineCache,
   isSwarmAuthBlocked,
   WAITING_SCOPED_FILTER,
   isWaitingRelevantDelta,
+  parseWaitTargetView,
+  parseWaitingOn,
+  EMPTY_WAITING_PROJECTION,
+  readBusWaiting,
+  readNodeWaiting,
   registerSwarmWipeHook,
+  registerWaitingBridge,
+  resolveBusWaiting,
   resolveSwarmPartition,
+  sameBusWait,
+  setWaitingProjectionOf,
+  trackBusWait,
+  waitingProjSigOf as projSigOf,
+  waitingProjectionOf,
 } from './channel_mute.js';
 import { EDGE_DERIVED_FROM, type GraphMessage, type ReplySummary } from './graph.js';
 import {
@@ -29,15 +46,9 @@ import {
   normalizeUserHandle,
 } from './tokens.js';
 
-export type WaitTargetKind = 'human' | 'agent' | 'role' | 'external';
+export type { WaitTargetKind, WaitTargetView };
+export { attachNodeWaiting, parseWaitTargetView, parseWaitingOn, readNodeWaiting };
 export type ActiveWaitNodeKind = 'message' | 'task' | 'goal' | 'other';
-
-export interface WaitTargetView {
-  readonly kind: WaitTargetKind;
-  readonly id: string;
-  readonly wait_target: string;
-  readonly since_ms?: number;
-}
 
 export interface ActiveWaitNode {
   readonly nodeId: string;
@@ -170,7 +181,6 @@ export const WORK_LINK_EDGE_KINDS: ReadonlySet<string> = new Set([EDGE_DERIVED_F
 const frz = Object.freeze;
 const isArr = Array.isArray;
 const trunc = Math.trunc;
-const RANK: Readonly<Record<WaitTargetKind, number>> = { human: 1, agent: 2, role: 3, external: 4 };
 const NKINDS = new Set(['message', 'task', 'goal', 'other']);
 const EMPTY_ARR: readonly never[] = frz([]);
 const EMPTY_MAP: ReadonlyMap<string, never> = new Map<string, never>();
@@ -178,54 +188,20 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 const Q_PFX = 'waiting:';
 const Q_RE = /(?:^|\s)waiting:\S*/i;
 
-export const EMPTY_WAITING_PROJECTION: WaitingProjection = frz({
-  byMessage: EMPTY_MAP, byThread: EMPTY_MAP, viewerIds: EMPTY_SET, viewerByThread: EMPTY_MAP,
-});
+export {
+  EMPTY_WAITING_PROJECTION,
+  readBusWaiting,
+  resolveBusWaiting,
+  sameBusWait,
+  trackBusWait,
+  waitingProjectionOf,
+};
 
 const EMPTY_STATE: WaitingStoreState = frz({
   snapshotLoaded: false, snapshotSeq: 0, byNode: EMPTY_MAP, overrides: EMPTY_MAP, pendingClears: EMPTY_SET,
 });
 
-const nodeWaits = new WeakMap<object, readonly WaitTargetView[]>();
 const busStores = new WeakMap<object, WaitingStore>();
-const busProjs = new WeakMap<object, Signal<ReadonlySignal<WaitingProjection> | null>>();
-const projByMap = new WeakMap<object, WaitingProjection>();
-const projSigOf = (bus: object): Signal<ReadonlySignal<WaitingProjection> | null> => {
-  let s = busProjs.get(bus);
-  if (!s) busProjs.set(bus, (s = signal<ReadonlySignal<WaitingProjection> | null>(null)));
-  return s;
-};
-export const readBusWaiting = (bus: object, track = true): WaitingProjection | null => {
-  const r = projSigOf(bus), inner = track ? r.value : r.peek();
-  return inner ? (track ? inner.value : inner.peek()) : null;
-};
-export const waitingProjectionOf = (m?: object): WaitingProjection | undefined => (m ? projByMap.get(m) : undefined);
-export const trackBusWait = (bus: object): WaitingProjection | WaitingStoreState =>
-  readBusWaiting(bus, true) ?? acquireWaitingStore(bus).state.value;
-export function sameBusWait(a: WaitingProjection | WaitingStoreState | null, b: WaitingProjection | WaitingStoreState | null): boolean {
-  if (a === b) return true;
-  if (!a || !b || !('viewerIds' in a) || !('viewerIds' in b)) return false;
-  if (a.viewerIds.size !== b.viewerIds.size || a.viewerByThread.size !== b.viewerByThread.size) return false;
-  for (const id of a.viewerIds) if (!b.viewerIds.has(id)) return false;
-  for (const [k, s] of a.viewerByThread) if (b.viewerByThread.get(k)?.size !== s.size) return false;
-  return true;
-}
-export function resolveBusWaiting(
-  bus: object | undefined,
-  messagesById: ProjectWaitingInput['messagesById'],
-  selfId: string,
-  replySummaries?: ReadonlyMap<string, ReplySummary>,
-  workNodes?: readonly NodeRecord[],
-  track = true,
-): WaitingProjection {
-  if (!bus) return EMPTY_WAITING_PROJECTION;
-  const bound = readBusWaiting(bus, track);
-  if (bound) return bound;
-  const s = acquireWaitingStore(bus).state, st = track ? s.value : s.peek();
-  return st.byNode.size || st.overrides.size
-    ? projectWaiting({ messagesById, ...(replySummaries ? { replySummaries } : {}), ...(workNodes ? { workNodes } : {}), storeState: st, selfId })
-    : EMPTY_WAITING_PROJECTION;
-}
 export interface WaitPillActionOptions {
   readonly onActivate: (rw: RolledWait, messageId?: string) => void;
   readonly getLabel?: ((rw: RolledWait, messageId?: string) => string) | undefined;
@@ -274,40 +250,6 @@ export function isActiveWorkNode(node: NodeRecord): boolean {
   if (!work) return false;
   const b = isRec(node.body) ? node.body : null;
   return b?.['resolved'] !== true && !str(b?.['superseded_by']) && isStatusActive(str(b?.['status']));
-}
-
-export function parseWaitTargetView(raw: unknown): WaitTargetView | null {
-  if (!isRec(raw)) return null;
-  const kind = low(raw['kind']), id = low(raw['id']);
-  if (!isKind(kind) || !id) return null;
-  const wt = `${kind}:${id}`, got = low(raw['wait_target']);
-  if (got && got !== wt) return null;
-  const s = raw['since_ms'];
-  return frz({ kind, id, wait_target: wt, ...(isFin(s) ? { since_ms: trunc(s) } : {}) });
-}
-
-export function parseWaitingOn(raw: unknown): readonly WaitTargetView[] {
-  if (!isArr(raw) || !raw.length) return EMPTY_ARR;
-  const m = new Map<string, WaitTargetView>();
-  for (const it of raw) {
-    const v = parseWaitTargetView(it);
-    if (!v) continue;
-    const p = m.get(v.wait_target);
-    if (!p || earlier(v.since_ms, p.since_ms)) m.set(v.wait_target, v);
-  }
-  return m.size ? frz(Array.from(m.values()).sort(cmpT)) : EMPTY_ARR;
-}
-
-export function attachNodeWaiting<T extends NodeRecord>(node: T, raw: unknown): T {
-  nodeWaits.set(node, parseWaitingOn(raw));
-  return node;
-}
-
-export function readNodeWaiting(node: NodeRecord): readonly WaitTargetView[] | undefined {
-  const a = nodeWaits.get(node);
-  if (a !== undefined) return a;
-  const w = (node as unknown as Record<string, unknown>)['waiting_on'];
-  return isArr(w) ? parseWaitingOn(w) : undefined;
 }
 
 const sameWaits = (a: readonly WaitTargetView[], b: readonly WaitTargetView[]): boolean =>
@@ -726,7 +668,11 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
 
 export function acquireWaitingStore(bus: object): WaitingStore {
   let s = busStores.get(bus);
-  if (!s) busStores.set(bus, (s = createWaitingStore()));
+  if (!s) {
+    s = createWaitingStore();
+    busStores.set(bus, s);
+    bindPendingWaitingStoreDelta(bus, (sub, sig) => { s!.attachStoreDelta(sub, sig); }, (ev) => { s!.ingestEvent(ev); });
+  }
   return s;
 }
 
@@ -902,7 +848,7 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
   for (const s of vd.values()) for (const id of s) vids.add(id);
   const byThread = finish(tb);
   const proj = frz({ byMessage: finish(mb), byThread, viewerIds: vids.size ? vids : EMPTY_SET, viewerByThread: mapOrEmpty(vd) });
-  if (byThread.size) projByMap.set(byThread, proj);
+  if (byThread.size) setWaitingProjectionOf(byThread, proj);
   return proj;
 }
 
@@ -1295,3 +1241,13 @@ export function bindThreadWaiting(
     },
   };
 }
+
+registerWaitingBridge({
+  track: (bus) => acquireWaitingStore(bus).state.value,
+  resolve: (bus, messagesById, selfId, replySummaries, workNodes, track) => {
+    const s = acquireWaitingStore(bus).state, st = track ? s.value : s.peek();
+    return st.byNode.size || st.overrides.size
+      ? projectWaiting({ messagesById, ...(replySummaries ? { replySummaries } : {}), ...(workNodes ? { workNodes } : {}), storeState: st, selfId })
+      : EMPTY_WAITING_PROJECTION;
+  },
+});

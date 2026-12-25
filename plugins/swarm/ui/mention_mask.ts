@@ -1,5 +1,9 @@
 // Linear O(n) Markdown code, suppressed HTML tag, and URL boundary helpers for @mention & aux:// extraction.
 
+import type { JsonSchema } from '@imp/core/dispatch.js';
+import type { Capability } from '@imp/core/doors.js';
+import type { WidgetManifest } from '@imp/core/widgets.js';
+
 const HTML_MASK_TAGS = ['code', 'pre', 'script', 'html-inline', 'html-widget'] as const;
 const HTML_WS_RE = /^[\t\n\f\r ]$/;
 const LINE_BLANK_RE = /^[\t\r ]*$/;
@@ -466,4 +470,181 @@ export function parseMessageAttachments(raw: unknown): readonly MessageAttachmen
     });
   }
   return out;
+}
+
+// --- Zero-dependency lazy-widget manifests & shared thread layout helper ---
+
+export const SWARM_THREAD_KIND = 'swarm.thread' as const;
+export type ThreadLayoutMode = 'split' | 'drawer' | 'stack';
+
+export function resolveThreadLayout(viewportWidth: number): ThreadLayoutMode {
+  if (viewportWidth < 768) return 'stack';
+  if (viewportWidth < 1024) return 'drawer';
+  return 'split';
+}
+
+export const SWARM_THREAD_PARAMS_SCHEMA: JsonSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: true,
+  properties: Object.freeze({
+    thread: Object.freeze({ type: 'string', maxLength: 128 }),
+    selfId: Object.freeze({ type: 'string', maxLength: 64 }),
+  }),
+});
+
+export const SWARM_AGENTS_KIND = 'swarm.agents' as const;
+
+export const SWARM_AGENTS_PARAMS_SCHEMA: JsonSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: true,
+  properties: Object.freeze({
+    status: Object.freeze({ type: 'string', enum: ['', 'all', 'attention', 'working', 'idle', 'offline'] }),
+    q: Object.freeze({ type: 'string', maxLength: 256 }),
+    focus: Object.freeze({ type: 'string', maxLength: 128 }),
+    agent: Object.freeze({ type: 'string', maxLength: 128 }),
+    human: Object.freeze({ type: 'string', maxLength: 128 }),
+    selfId: Object.freeze({ type: 'string', maxLength: 64 }),
+    models: Object.freeze({ type: 'array', maxItems: 64, items: Object.freeze({ type: 'string', maxLength: 128 }) }),
+    staleAfterMs: Object.freeze({ type: 'number', minimum: 1_000 }),
+    offlineTtlMs: Object.freeze({ type: 'number', minimum: 1_000 }),
+    now: Object.freeze({ type: 'number', minimum: 0 }),
+  }),
+});
+
+export const SWARM_AGENTS_MANIFEST: WidgetManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: SWARM_AGENTS_KIND,
+  title: 'Agents',
+  description: 'Live agent projection roster with attention sorting, instant filters, deep-linkable detail page, and Omni-Chat links.',
+  icon: 'bot',
+  mode: 'module',
+  entry: 'ui/dist/agents.js',
+  slot: 'main',
+  order: 20,
+  paramsSchema: SWARM_AGENTS_PARAMS_SCHEMA,
+  capabilities: Object.freeze({
+    capabilities: Object.freeze<readonly Capability[]>([
+      'ui.read', 'ui.navigate', 'ui.select', 'state.read',
+    ]),
+    reads: Object.freeze(['*']),
+  }),
+});
+
+export const SWARM_AGENT_DETAIL_KIND = 'swarm.agent_detail' as const;
+
+export const SWARM_AGENT_DETAIL_PARAMS_SCHEMA: JsonSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: true,
+  properties: Object.freeze({
+    agent: Object.freeze({ type: 'string', maxLength: 128 }),
+    focus: Object.freeze({ type: 'string', maxLength: 128 }),
+    human: Object.freeze({ type: 'string', maxLength: 128 }),
+  }),
+});
+
+export const SWARM_AGENT_DETAIL_MANIFEST: WidgetManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: SWARM_AGENT_DETAIL_KIND,
+  title: 'Agent',
+  description: 'Collapsible agent detail side pane docked beside the live Agents roster across desktop split, compact drawer, and mobile stack.',
+  icon: 'bot',
+  mode: 'module',
+  entry: 'ui/dist/agent_pane.js',
+  slot: 'main',
+  order: 21,
+  paramsSchema: SWARM_AGENT_DETAIL_PARAMS_SCHEMA,
+  capabilities: Object.freeze({
+    capabilities: Object.freeze<readonly Capability[]>([
+      'ui.read', 'ui.navigate', 'ui.select', 'state.read',
+    ]),
+    reads: Object.freeze(['*']),
+  }),
+});
+
+export const SWARM_AGENTS_PET_KIND = 'swarm.agents_pet' as const;
+
+export const SWARM_AGENTS_PET_PARAMS_SCHEMA: JsonSchema = Object.freeze({
+  type: 'object',
+  additionalProperties: true,
+  properties: Object.freeze({
+    quiet: Object.freeze({ type: 'boolean' }),
+    staleAfterMs: Object.freeze({ type: 'number', minimum: 1_000 }),
+    offlineTtlMs: Object.freeze({ type: 'number', minimum: 1_000 }),
+    workingHoldMs: Object.freeze({ type: 'number', minimum: 0 }),
+    now: Object.freeze({ type: 'number', minimum: 0 }),
+  }),
+});
+
+export const SWARM_AGENTS_PET_MANIFEST: WidgetManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: SWARM_AGENTS_PET_KIND,
+  title: 'Agents',
+  description: 'Passive top-right icon-only 4-mood animated cat companion reflecting live agent health.',
+  icon: 'cat',
+  mode: 'module',
+  entry: 'ui/dist/agents_pet.js',
+  slot: 'bottom-nav',
+  order: 40,
+  paramsSchema: SWARM_AGENTS_PET_PARAMS_SCHEMA,
+  capabilities: Object.freeze({
+    capabilities: Object.freeze<readonly Capability[]>(['ui.read', 'ui.navigate', 'state.read']),
+    reads: Object.freeze(['*']),
+  }),
+});
+
+const RX_SVG_NS = 'http://www.w3.org/2000/svg';
+const RX_SMILE_PLUS = [
+  'M22 11v1a10 10 0 1 1-9-10', 'M8 14s1.5 2 4 2 4-2 4-2',
+  'M9 9h.01', 'M15 9h.01', 'M16 5h6', 'M19 2v6',
+] as const;
+
+/** Ensures a message row carries its `.swarm-rx-trigger` button before `reactions.js` loads (reused in place). */
+export function ensureReactionTrigger(
+  doc: Document,
+  article: HTMLElement,
+  compact: boolean,
+  getTpl: () => HTMLButtonElement | null,
+  setTpl: (b: HTMLButtonElement) => void,
+): HTMLButtonElement {
+  const im = compact ? null : article.querySelector<HTMLElement>(':scope > imp-message');
+  const actionHost = im ?? article;
+  let bar = actionHost.querySelector<HTMLElement>(':scope > .swarm-row-actions');
+  if (!bar) {
+    bar = doc.createElement('div');
+    bar.className = 'swarm-row-actions';
+    bar.dataset['part'] = 'row-actions';
+    bar.dataset['impChrome'] = '';
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', 'Message actions');
+    actionHost.insertBefore(bar, actionHost.querySelector(':scope > .swarm-entry-actions'));
+  }
+  const existing = bar.querySelector<HTMLButtonElement>(':scope > .swarm-rx-trigger');
+  if (existing) return existing;
+  let tpl = getTpl();
+  if (!tpl) {
+    tpl = doc.createElement('button');
+    tpl.type = 'button';
+    tpl.className = 'swarm-rx-trigger';
+    tpl.dataset['action'] = 'add-reaction';
+    tpl.setAttribute('aria-label', 'Add reaction');
+    tpl.setAttribute('aria-haspopup', 'true');
+    tpl.setAttribute('aria-expanded', 'false');
+    tpl.title = 'Add reaction';
+    const svg = doc.createElementNS(RX_SVG_NS, 'svg');
+    for (const [k, v] of [
+      ['viewBox', '0 0 24 24'], ['width', '14'], ['height', '14'], ['fill', 'none'],
+      ['stroke', 'currentColor'], ['stroke-width', '1.75'], ['stroke-linecap', 'round'],
+      ['stroke-linejoin', 'round'], ['aria-hidden', 'true'], ['focusable', 'false'],
+    ] as const) svg.setAttribute(k, v);
+    for (const d of RX_SMILE_PLUS) {
+      const p = doc.createElementNS(RX_SVG_NS, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    }
+    tpl.appendChild(svg);
+    setTpl(tpl);
+  }
+  const trigger = tpl.cloneNode(true) as HTMLButtonElement;
+  bar.appendChild(trigger);
+  return trigger;
 }

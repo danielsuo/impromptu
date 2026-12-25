@@ -62,8 +62,8 @@ export const isClassEditable = (c: Pick<ViewClassBody, 'origin' | 'ring' | 'para
 export const isClassForkable = (c: Pick<ViewClassBody, 'paradigm' | 'lifecycle' | 'page' | 'origin'>): boolean =>
   c.lifecycle !== 'trashed' && c.lifecycle !== 'deleted' && c.paradigm !== 'imp.module@1'
   && ((c.page === undefined && (isDeclarativeParadigm(c.paradigm) || (c.origin !== 'builtin' && c.origin !== 'plugin'))) || isDeclarativeParadigm(c.paradigm));
-export const isClassInstantiable = (c: Pick<ViewClassBody, 'origin' | 'paradigm' | 'lifecycle' | 'page' | 'supported_surfaces'>): boolean =>
-  c.lifecycle === 'active' && !isModuleClass(c) && (c.supported_surfaces.includes('grid') || c.origin === 'user' || c.origin === 'workspace_repo');
+export const isClassInstantiable = (c: Pick<ViewClassBody, 'paradigm' | 'lifecycle' | 'page' | 'supported_surfaces'>): boolean =>
+  c.lifecycle === 'active' && !isModuleClass(c) && c.supported_surfaces.includes('grid');
 export const isProjectedPageInstance = (r: ViewInstanceRecord, cls?: ViewClassRecord): boolean =>
   (cls !== undefined && isModuleClass(cls.class)) || r.owner.startsWith('plugin:');
 
@@ -245,6 +245,7 @@ export function buildResizeMove(rec: ViewInstanceRecord, tier: ViewportTier, col
 }
 
 export const isLiveInstance = (r: ViewInstanceRecord): boolean => r.instance.lifecycle === 'active' || r.instance.lifecycle === 'constructing';
+export const isPendingInstance = (r: ViewInstanceRecord): boolean => r.node_version === 0 && r.instance.lifecycle === 'constructing';
 
 export const filterDashboardInstances = (
   list: readonly ViewInstanceRecord[],

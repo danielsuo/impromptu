@@ -310,7 +310,10 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
     assert_eq!(graph_js.status, 200);
     let resolve_import_local = |src: &str, remote: &str| -> String {
         let needle = format!("{remote} as ");
-        for line in src.lines().filter(|l| l.starts_with("import ")) {
+        for line in src
+            .lines()
+            .filter(|l| l.starts_with("import ") || l.starts_with("import{"))
+        {
             if let Some(pos) = line.find(&needle) {
                 let prev_ok = pos == 0
                     || !matches!(
@@ -358,23 +361,70 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
         !msg_body_js.body().contains("'reply_to'"),
         "served message_body.js must not list retired 'reply_to'"
     );
-    for bundle in ["feed.js", "thread.js"] {
-        let js = raw_http(
-            u.addr,
-            "GET",
-            &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/{bundle}"),
-            &[],
-            None,
-        )
-        .await;
-        assert_eq!(js.status, 200);
-        let writes_local = resolve_import_local(js.body(), "SWARM_CHAT_WRITES");
-        assert!(
-            js.body().contains(&format!("writes: {writes_local}"))
-                && !js.body().contains("'reply_to'"),
-            "served {bundle} capabilities.writes must bind SWARM_CHAT_WRITES"
-        );
-    }
+    let resolve_export_local = |src: &str, exported: &str| -> String {
+        let needle = format!(" as {exported}");
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        for line in src
+            .lines()
+            .filter(|l| l.starts_with("export ") || l.starts_with("export{"))
+        {
+            if let Some(pos) = line.find(&needle) {
+                let after = pos + needle.len();
+                let next_ok = after == line.len() || !is_ident(line.as_bytes()[after]);
+                if next_ok {
+                    let bytes = &line.as_bytes()[..pos];
+                    let start = bytes.iter().rposition(|&b| !is_ident(b)).map_or(0, |i| i + 1);
+                    if start < pos {
+                        return line[start..pos].to_string();
+                    }
+                }
+            }
+        }
+        exported.to_string()
+    };
+    let msg_writes_local = resolve_export_local(msg_body_js.body(), "SWARM_CHAT_WRITES");
+    let thread_manifest_local = resolve_export_local(msg_body_js.body(), "SWARM_THREAD_MANIFEST");
+    assert!(
+        msg_body_js.body().lines().any(|l| {
+            l.contains(&format!("const {thread_manifest_local}="))
+                && l.contains("entry: 'ui/dist/thread.js'")
+                && l.contains(&format!("writes: {msg_writes_local}"))
+        }),
+        "served message_body.js SWARM_THREAD_MANIFEST capabilities.writes must bind SWARM_CHAT_WRITES"
+    );
+    let feed_js = raw_http(
+        u.addr,
+        "GET",
+        &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/feed.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(feed_js.status, 200);
+    let feed_writes_local = resolve_import_local(feed_js.body(), "SWARM_CHAT_WRITES");
+    assert!(
+        feed_js
+            .body()
+            .contains(&format!("writes: {feed_writes_local}"))
+            && !feed_js.body().contains("'reply_to'"),
+        "served feed.js capabilities.writes must bind SWARM_CHAT_WRITES"
+    );
+    let thread_js = raw_http(
+        u.addr,
+        "GET",
+        &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/thread.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(thread_js.status, 200);
+    assert!(
+        thread_js.body().lines().any(|l| {
+            (l.starts_with("export ") || l.starts_with("export{"))
+                && l.contains("SWARM_THREAD_MANIFEST")
+        }) && !thread_js.body().contains("'reply_to'"),
+        "served thread.js must re-export SWARM_THREAD_MANIFEST and omit retired 'reply_to'"
+    );
 
     // Seed a top-level human message, an agent reply under it, a nested reply under the agent
     // reply, and a non-main channel root message.

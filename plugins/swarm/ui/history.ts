@@ -8,7 +8,10 @@ import {
   type SwarmCachePartition,
   cacheMatchesStore,
   createScopedLru,
+  resolveBusWaiting,
   resolveSwarmPartition,
+  sameBusWait,
+  trackBusWait,
 } from './channel_mute.js';
 import type { GraphMessage, ReplySummary } from './graph.js';
 import {
@@ -21,7 +24,9 @@ import {
   applyPeekedPage,
   canRunInitialBackfill,
   createHttpHistoryApi,
+  ensureProvenanceParsers,
   getSharedOfflineCache,
+  hasPendingProvenance,
   historyScopeKey,
   isAbortError,
   isFin,
@@ -63,7 +68,7 @@ import {
   retainWarmThreadLru,
 } from './mentions.js';
 import { normalizeUserHandle } from './tokens.js';
-import { type WaitingProjection, type WaitingStoreState, resolveBusWaiting, sameBusWait, trackBusWait } from './waiting.js';
+import type { WaitingProjection, WaitingStoreState } from './waiting.js';
 
 export {
   clearHydratedThreads,
@@ -135,6 +140,7 @@ export interface HistoryPagerOptions {
   readonly warmBus?: object;
   readonly isAuthBlocked?: () => boolean;
   readonly onPageReactions?: (reactions: Readonly<Record<string, unknown>> | undefined, messageIds: readonly string[], startSeq: number) => void;
+  readonly onPageMeta?: (page: HistoryPageResult, scope: HistoryScope, fromCache: boolean) => void;
   readonly getStartSeq?: () => number;
   readonly signal: AbortSignal;
 }
@@ -427,6 +433,9 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
   };
   const emitRx = (p: HistoryPageResult, sq = 0): void =>
     opts.onPageReactions?.(p.reactions, [...(p.root ? [p.root.id] : []), ...p.items.map((x) => x.id)], sq);
+  const emitMeta = (p: HistoryPageResult, sc: HistoryScope, fromCache: boolean): void => {
+    if (opts.onPageMeta && (p.readMarkers || p.storeUid)) untrack(() => opts.onPageMeta!(p, sc, fromCache));
+  };
   const cancelInflight = (): void => {
     gen += 1;
     inflight = null;
@@ -470,7 +479,16 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     if (!page) return null;
     const { snap } = applyPeekedPage(emptySnapshot(key), page, opts.getKnownNodes?.() ?? EMPTY_NODES);
     emitRx(page, 0);
+    emitMeta(page, sc, true);
     saveLru(sc, key, snap, warm);
+    if (warm && hasPendingProvenance(page)) {
+      const myGen = gen;
+      void ensureProvenanceParsers().then(() => {
+        if (myGen !== gen || opts.signal.aborted) return;
+        const fresh = peekFor(sc, null);
+        if (fresh) applyRevalidated(myGen, sc, key, fresh.page, 0);
+      }, () => undefined);
+    }
     return snap;
   };
   const seedPage = (sc: HistoryScope, page: HistoryPageResult): void => {
@@ -574,8 +592,10 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const rid = cur.rootId || page.rootId || page.root?.id;
     const chn = cur.channel || page.channel;
     const addMore = cur.cursor === null && cur.hasMore === false && page.hasMore && page.nextCursor !== null;
+    const fromCache = page.fromCache === true;
     if (nextNodes === cur.nodes && nextEdges === cur.edges && sums === cur.replySummaries && der === cur.derivedGoals
       && orig === cur.threadOrigins && rid === cur.rootId && chn === cur.channel && !addMore) {
+      emitMeta(page, myScope, fromCache);
       saveLru(myScope, myKey, cur);
       return false;
     }
@@ -590,7 +610,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       ...(der && der.size > 0 ? { derivedGoals: der } : {}),
       ...(orig && orig.length > 0 ? { threadOrigins: orig } : {}),
     });
-    state.value = next;
+    batch(() => { emitMeta(page, myScope, fromCache); state.value = next; });
     saveLru(myScope, myKey, next);
     return true;
   };
@@ -626,12 +646,14 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
     const cacheOnly = loadOpts?.cacheOnly === true;
     const onRevalidated = (fresh: HistoryPageResult): void => { applyRevalidated(myGen, myScope, myKey, fresh, baseSeq); };
     let added = 0, hop = 0;
+    const warmPages: HistoryPageResult[] = [];
     while (hop < maxBridge) {
       const warmCur = snap.cursor;
       const warm = peekFor(myScope, warmCur);
       if (!warm) break;
       const r = applyPeekedPage(snap, warm.page, opts.getKnownNodes?.() ?? EMPTY_NODES);
       emitRx(warm.page, 0);
+      warmPages.push(warm.page);
       snap = r.snap;
       added += r.added;
       hop += 1;
@@ -644,7 +666,10 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       if (added > 0 || snap.hasMore === false) break;
     }
     if (hop > 0) {
-      state.value = snap;
+      batch(() => {
+        for (const wp of warmPages) emitMeta(wp, myScope, true);
+        state.value = snap;
+      });
       saveLru(myScope, myKey, snap);
       if (added > 0 || snap.hasMore === false || hop >= maxBridge) return Promise.resolve(added > 0);
     }
@@ -655,6 +680,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
       try {
         let acc = snap;
         let skipLru = false;
+        const metaPages: HistoryPageResult[] = [];
         for (; hop < maxBridge; hop++) {
           const reqSeq = opts.getStartSeq?.() ?? Number.POSITIVE_INFINITY;
           const page = await awaitWithAbort(
@@ -676,6 +702,7 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
           }
           const r = applyPeekedPage(acc, page, opts.getKnownNodes?.() ?? EMPTY_NODES);
           emitRx(page, reqSeq);
+          metaPages.push(page);
           acc = r.snap;
           added += r.added;
           if (!acc.hasMore || added > 0) break;
@@ -686,7 +713,10 @@ export function createHistoryPager(opts: HistoryPagerOptions): HistoryPager {
         if (latest.scopeKey === myKey && latest.nodes !== snap.nodes) {
           acc = Object.freeze({ ...acc, nodes: mergeRevalidatedNodes(acc.nodes, latest.nodes, opts.getKnownNodes?.()) });
         }
-        batch(() => { state.value = acc; });
+        batch(() => {
+          for (const mp of metaPages) emitMeta(mp, myScope, mp.fromCache === true);
+          state.value = acc;
+        });
         if (!skipLru) saveLru(myScope, myKey, acc);
         return added > 0;
       } catch (err) {
@@ -807,6 +837,87 @@ export function acquireFeedUnreadOwners(bus: object): Signal<number> {
   return sig;
 }
 
+export interface ReadSeedGate {
+  readonly canSeed: boolean;
+  readonly partial: boolean;
+  readonly storeUid?: string;
+}
+
+export interface ReadSeedGateInput {
+  readonly complete: boolean;
+  readonly live?: boolean | undefined;
+  readonly hasMore?: boolean | undefined;
+  readonly nextCursor?: string | null | undefined;
+  readonly itemCount: number;
+  readonly historyFetched?: boolean | undefined;
+  readonly localReady?: boolean | undefined;
+  readonly storeUid?: string | undefined;
+}
+
+/** Separates query completion from whether a snapshot may seed or authoritatively reset read cursors. */
+export function resolveReadSeedGate(inp: ReadSeedGateInput): ReadSeedGate {
+  const live = inp.live === true;
+  const partial = live || Boolean(inp.hasMore) || inp.nextCursor != null;
+  const hydrated = !partial
+    || (live ? Boolean(inp.historyFetched) : (Boolean(inp.historyFetched) || inp.itemCount > 0));
+  const canSeed = inp.complete && inp.localReady !== false && hydrated;
+  const storeUid = inp.storeUid?.trim();
+  return storeUid ? { canSeed, partial, storeUid } : { canSeed, partial };
+}
+
+export function sameReadSeedGate(a: ReadSeedGate, b: ReadSeedGate): boolean {
+  return a.canSeed === b.canSeed && a.partial === b.partial && (a.storeUid ?? '') === (b.storeUid ?? '');
+}
+
+const busReadSeedGates = new WeakMap<object, { readonly owner: object; readonly gate: ReadSeedGate }>();
+
+export function setBusReadSeedGate(bus: object, owner: object, gate: ReadSeedGate | null): void {
+  if (gate === null) {
+    if (busReadSeedGates.get(bus)?.owner === owner) busReadSeedGates.delete(bus);
+    return;
+  }
+  busReadSeedGates.set(bus, { owner, gate });
+}
+
+export function pauseBusReadSeedGate(bus: object): void {
+  const cur = busReadSeedGates.get(bus);
+  if (cur && cur.gate.canSeed) busReadSeedGates.set(bus, { owner: cur.owner, gate: { ...cur.gate, canSeed: false } });
+}
+
+export function clearBusUnreadCache(bus: object): void {
+  const c = unreadCacheByBus.get(bus);
+  if (!c) return;
+  c.summaries.clear();
+  c.rootChannels.clear();
+  if (c.counts.peek() !== EMPTY_UNREAD_MAP) c.counts.value = EMPTY_UNREAD_MAP;
+}
+
+/** Collects highest same-space `replySummaries` markers (`>= refSeq`) so fresh partial seeds cover historical replies. */
+export function collectSummarySeedMarkers(
+  summaries: ReadonlyMap<string, ReplySummary> | undefined,
+  refSeq: number,
+): ThreadReadMessage[] | undefined {
+  if (!summaries || summaries.size === 0) return undefined;
+  let max = refSeq;
+  let out: ThreadReadMessage[] | undefined;
+  const push = (seq: number, id: string): void => {
+    if (!isFin(seq) || seq < max || !sameSeqSpace(refSeq, seq)) return;
+    if (seq > max || (seq === max && !id)) {
+      max = seq;
+      out = [readMarker(id, seq)];
+    } else if (!out) {
+      out = [readMarker(id, seq)];
+    } else if (out[0]?.id && out.length < MAX_HEAD_BATCH && !out.some((m) => m.id === id)) {
+      out.push(readMarker(id, seq));
+    }
+  };
+  for (const sum of summaries.values()) {
+    if (sum.lastReplyAt !== null) push(sum.lastReplyAt, sum.lastReplyId || '');
+    if (sum.replies) for (const r of sum.replies) push(r.seq, r.id || '');
+  }
+  return out;
+}
+
 const readMarker = (id: string, seq: number): ThreadReadMessage => ({ id, seq, author: '', pending: false });
 const finWm = (v: number | null): number | null => (isFin(v) ? v : null);
 
@@ -914,17 +1025,29 @@ export function createPersistedUnreadTracker<
 
   const ensureSeeded = (snapshot: S, wm: number | null): boolean => {
     if (snapshot.complete) {
-      const seedIn = {
-        storeId: getStoreId(),
-        messagesById: snapshot.messagesById,
-        headSeq: snapshot.headSeq,
-        complete: true,
-        watermark: wm,
-      };
-      channelStore.seed(seedIn);
-      threadStore.seed(seedIn);
-      ready = true;
-      return true;
+      const gate = busReadSeedGates.get(bus)?.gate;
+      const sid = getStoreId();
+      if (!gate || gate.canSeed) {
+        const partial = gate?.partial === true;
+        const headMarkers = partial ? collectSummarySeedMarkers(snapshot.replySummaries, snapshot.headSeq) : undefined;
+        const seedIn = {
+          storeId: sid,
+          ...(gate?.storeUid ? { storeUid: gate.storeUid } : {}),
+          messagesById: snapshot.messagesById,
+          headSeq: snapshot.headSeq,
+          complete: true,
+          ...(partial ? { partial: true } : {}),
+          ...(headMarkers ? { headMarkers } : {}),
+          watermark: wm,
+        };
+        channelStore.seed(seedIn);
+        threadStore.seed(seedIn);
+        ready = true;
+        return true;
+      }
+      const chSt = channelStore.state.peek();
+      const thSt = threadStore.state.peek();
+      if ((chSt && chSt.sid === sid) || (thSt && thSt.sid === sid)) return true;
     }
     return ready || wm !== null;
   };

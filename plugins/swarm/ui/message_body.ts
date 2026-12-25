@@ -26,12 +26,8 @@ import {
   restoreFailedDraft,
   retrySwarmSend,
 } from './bus.js';
-import {
-  type FrameChordDetail,
-  MAX_LIVE_CHAT_EMBED_FRAMES,
-  createPooledChatEmbed,
-  createSandboxedEmbedFrame,
-} from './embed_pool.js';
+import { type SwarmEmbedPoolApi, getEmbedPoolApi, resolveBusWaiting } from './channel_mute.js';
+import type { FrameChordDetail } from './embed_pool.js';
 import { computeFeedThreadUnread } from './feed_read.js';
 import {
   type SwarmOutboxState,
@@ -41,13 +37,14 @@ import {
   syncInlineOutboxBar,
 } from './outbox.js';
 import {
+  type ReadSeedGate,
   acquireChannelReadStore,
   bindClientImage,
+  collectSummarySeedMarkers,
   isRootReadByThread,
   markAttachmentOffline,
   markSummariesRead,
 } from './history.js';
-import { resolveBusWaiting } from './waiting.js';
 import {
   EDGE_ABOUT,
   EDGE_CITES,
@@ -97,18 +94,68 @@ import {
   acquireThreadReadStore,
   isThreadReplyUnread,
 } from './message_status.js';
+export const MAX_LIVE_CHAT_EMBED_FRAMES = 8;
 export {
   type FormattedReplyBar,
   type FrameChordDetail,
-  MAX_LIVE_CHAT_EMBED_FRAMES,
-  createSandboxedEmbedFrame,
   formatReplyBarMeta,
 };
 export * from './bus.js';
 
+let embedLoadP: Promise<SwarmEmbedPoolApi> | null = null;
+function mountLazyEmbed(
+  doc: Document,
+  sig: AbortSignal,
+  build: (api: SwarmEmbedPoolApi) => HTMLElement,
+): HTMLElement {
+  const ready = getEmbedPoolApi();
+  if (ready) return build(ready);
+  const ph = doc.createElement('div');
+  ph.className = 'swarm-embed-slot';
+  ph.dataset['embedLoading'] = 'true';
+  if (!sig.aborted) {
+    const p = embedLoadP ?? (embedLoadP = import('./embed_pool.js').then(
+      (m) => getEmbedPoolApi() ?? {
+        createPooledChatEmbed: m.createPooledChatEmbed,
+        createSandboxedEmbedFrame: m.createSandboxedEmbedFrame,
+      },
+      (err) => { embedLoadP = null; throw err; },
+    ));
+    void p.then((api) => {
+      if (sig.aborted || !ph.parentNode) return;
+      ph.replaceWith(build(api));
+    }, () => undefined);
+  }
+  return ph;
+}
+
 export const SWARM_CHAT_WRITES = Object.freeze([
   'message', 'channel:*', 'view:*', EDGE_REPLIES_TO, EDGE_MENTIONS, EDGE_CITES, EDGE_ABOUT, 'message_reactions',
 ]);
+
+import type { Capability } from '@imp/core/doors.js';
+import type { WidgetManifest } from '@imp/core/widgets.js';
+import { SWARM_THREAD_KIND, SWARM_THREAD_PARAMS_SCHEMA } from './mention_mask.js';
+
+export const SWARM_THREAD_MANIFEST: WidgetManifest = Object.freeze({
+  schemaVersion: 1,
+  kind: SWARM_THREAD_KIND,
+  title: 'Thread',
+  description: 'Collapsible reply thread view over Store replies_to edges.',
+  icon: 'message-circle',
+  mode: 'module',
+  entry: 'ui/dist/thread.js',
+  slot: 'aside',
+  order: 20,
+  paramsSchema: SWARM_THREAD_PARAMS_SCHEMA,
+  capabilities: Object.freeze({
+    capabilities: Object.freeze<readonly Capability[]>([
+      'ui.read', 'ui.navigate', 'ui.clipboard', 'state.read', 'state.write',
+    ]),
+    reads: Object.freeze(['*']),
+    writes: SWARM_CHAT_WRITES,
+  }),
+});
 
 const KIND_ICON: Readonly<Record<KnowledgeKind, IconName>> = {
   doc: 'file', report: 'file', plot: 'gauge', dataset: 'folder', snapshot: 'eye',
@@ -304,7 +351,9 @@ export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageR
       wrap.appendChild(md);
     } else {
       const idx = embedIndex++;
-      wrap.appendChild(createPooledChatEmbed(doc, msg.id, idx, seg.kind, seg.html, seg.title, hooks));
+      wrap.appendChild(mountLazyEmbed(doc, hooks.signal, (api) => (
+        api.createPooledChatEmbed(doc, msg.id, idx, seg.kind, seg.html, seg.title, hooks)
+      )));
     }
   }
 
@@ -599,6 +648,7 @@ export function attachFeedThreadUnread(opts: {
   }>;
   readonly activeChannel: ReadonlySignal<string>;
   readonly registered: ReadonlySignal<readonly PluginChannelDescriptor[]>;
+  readonly seedGate?: ReadonlySignal<ReadSeedGate>;
   readonly getSeedWatermark: () => number | null;
   readonly includeRoot?: boolean;
   readonly now: () => number;
@@ -644,15 +694,22 @@ export function attachFeedThreadUnread(opts: {
 
   effect(() => {
     const { graph, completeness, selfId } = projection.value;
+    const gate = opts.seedGate?.value;
     const ch = activeChannel.value;
     const reg = registered.value;
     const storeId = ctx.state.sync?.peek().storeId ?? 'default';
     const seedWm = getSeedWatermark();
+    const canSeed = completeness === 'complete' && (gate ? gate.canSeed : true);
+    const partial = gate?.partial === true;
+    const headMarkers = canSeed && partial ? collectSummarySeedMarkers(graph.replySummaries, graph.headSeq) : undefined;
     store.seed({
       storeId,
+      ...(gate?.storeUid ? { storeUid: gate.storeUid } : {}),
       messagesById: graph.messagesById,
       headSeq: graph.headSeq,
-      complete: completeness === 'complete',
+      complete: canSeed,
+      ...(partial ? { partial: true } : {}),
+      ...(headMarkers ? { headMarkers } : {}),
       watermark: seedWm,
     });
     const st = store.state.value;
@@ -685,7 +742,8 @@ export function attachFeedThreadUnread(opts: {
   doc?.addEventListener?.(CHAT_MARK_READ_EVENT, (ev) => {
     const d = (ev as CustomEvent<{ readonly view?: string } | null>).detail;
     if (ctx.signal.aborted || (d?.view && d.view !== 'chat')) return;
-    if (store.state.peek() !== null || projection.peek().completeness === 'complete') markAll();
+    const gateOk = opts.seedGate ? opts.seedGate.peek().canSeed : true;
+    if (store.state.peek() !== null || (projection.peek().completeness === 'complete' && gateOk)) markAll();
   }, { signal: ctx.signal });
 
   return {
@@ -1168,11 +1226,11 @@ export function createAuxOverlayController(
       d.description = descText;
 
       if (kdoc.format === 'html') {
-        body.appendChild(createSandboxedEmbedFrame(doc, 'html-inline', kdoc.body, kdoc.title, {
+        body.appendChild(mountLazyEmbed(doc, signal, (api) => api.createSandboxedEmbedFrame(doc, 'html-inline', kdoc.body, kdoc.title, {
           onFrameChord: opts.onFrameChord,
           ...(opts.frameBridge ? { frameBridge: opts.frameBridge } : {}),
           signal,
-        }, MAX_INLINE_FRAME_PX));
+        }, MAX_INLINE_FRAME_PX)));
       } else if (kdoc.format === 'image' && kdoc.blobId) {
         const img = Object.assign(doc.createElement('img'), {
           className: 'swarm-aux-image',

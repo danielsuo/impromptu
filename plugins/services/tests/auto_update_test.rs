@@ -111,7 +111,7 @@ async fn git_repo_detector_finds_new_upstream_commit() {
     fs::create_dir_all(&bare).unwrap();
     fs::create_dir_all(&seed).unwrap();
 
-    git(&bare, &["init", "--bare"]);
+    git(&bare, &["init", "--bare", "-b", "main"]);
     git(&seed, &["init", "-b", "main"]);
     fs::write(seed.join("README.md"), "v1\n").unwrap();
     git(&seed, &["add", "."]);

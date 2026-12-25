@@ -904,12 +904,27 @@ else
   echo "  ✓ UI unchanged (UI_CLASS=none): skipping headless Chrome CDP suites (pass --ui or --full-ui to run)"
 fi
 
+NO_FAIL_FAST_FLAG=()
+if [[ "${CI:-}" == "true" ]]; then
+  # Surface every failing target in one CI run instead of stopping at the first.
+  NO_FAIL_FAST_FLAG=(--no-fail-fast)
+fi
+TEST_RC=0
+run_stage_cargo_test() {
+  local rc=0
+  cargo test "${OFFLINE_FLAG[@]}" "${NO_FAIL_FAST_FLAG[@]}" "$@" || rc=$?
+  if (( rc != 0 )); then
+    TEST_RC="${rc}"
+    [[ "${CI:-}" == "true" ]] || exit "${rc}"
+  fi
+}
+
 cd "${ROOT}"
 cargo build "${OFFLINE_FLAG[@]}" --workspace --bins
 cargo build "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
 cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
-cargo test "${OFFLINE_FLAG[@]}" --workspace --exclude impromptu_ui
-cargo test "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store
+run_stage_cargo_test --workspace --exclude impromptu_ui
+run_stage_cargo_test -p impromptu_swarm --features store
 
 UI_STAGE_FLAGS=(
   --lib --bins
@@ -953,7 +968,10 @@ elif [[ "${UI_CLASS}" == "full" || "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
   done
   warn_quarantined_targets
 fi
-cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui --features bin-assets "${UI_STAGE_FLAGS[@]}" -- --test-threads=1
+run_stage_cargo_test -p impromptu_ui --features bin-assets "${UI_STAGE_FLAGS[@]}" -- --test-threads=1
+if (( TEST_RC != 0 )); then
+  exit "${TEST_RC}"
+fi
 echo "  ✓ workspace & single-pass UI tests passed"
 
 IMP_HELP="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --help)"

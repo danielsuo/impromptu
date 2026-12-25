@@ -10060,8 +10060,10 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
             // 2. Seed offline cache L1 + ETags via concurrent single-flight GETs across all Swarm endpoints.
             const sAc = new AbortController();
             const hApi = swarm.createHttpHistoryApi({ client, cache });
-            const aApi = swarm.createHttpAgentsApi({ client, cache });
-            const wApi = swarm.createHttpWaitingApi({ client, cache });
+            const { createHttpAgentsApi } = await import('@plugin/swarm/agent_crud.js');
+            const { createHttpWaitingApi } = await import('@plugin/swarm/waiting.js');
+            const aApi = createHttpAgentsApi({ client, cache });
+            const wApi = createHttpWaitingApi({ client, cache });
             const cApi = swarm.createChannelsApiClient({ client });
             await Promise.all([
               hApi.fetchPage({ scope: { kind: 'channel', channel: 'main' }, cursor: null, limit: 75, signal: sAc.signal }),

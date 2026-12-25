@@ -14,13 +14,16 @@ use impromptu_store::backend::{
 };
 use impromptu_store::{
     is_store_principal, store_table, Caller, CommitError, CommitMeta, CommitOp, CommitResult,
-    Precondition, SqlVal, Store, StoreRecord,
+    Filter, FilterOp, OrderBy, Precondition, SqlVal, Store, StoreRecord, TableQuery,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const TABLE_UI_READ_MARKERS: &str = "ui_read_markers";
 pub const MAX_READ_MARKER_SCOPE_KEY_BYTES: usize = 256;
+/// Matches the UI's `MAX_TRACKED_THREADS (512) + MAX_TRACKED_CHANNELS (256)` cap.
+pub const MAX_READ_MARKERS_PER_FEED: usize = 768;
+const READ_MARKER_PRIORITY_CHUNK: usize = 200;
 const MAX_READ_MARKER_CAS_RETRIES: usize = 8;
 
 store_table! {
@@ -44,6 +47,57 @@ store_table! {
 /// Ensures the `ui_read_markers` table exists in `store`.
 pub fn ensure_read_marker_table(store: &Store) -> Result<(), String> {
     store.ensure_table(&UiReadMarker::SCHEMA)
+}
+
+/// Loads up to [`MAX_READ_MARKERS_PER_FEED`] newest read markers strictly owned by `principal`,
+/// plus any missing `priority_scopes` (e.g. visible channels and current-page thread roots) when
+/// the newest slice is saturated. Returns an empty map cleanly when `ui_read_markers` is not yet
+/// registered (never calling `ensure_table` on a read path).
+pub fn read_markers_for_principal(
+    store: &Store,
+    principal: &str,
+    priority_scopes: &[String],
+) -> Result<BTreeMap<String, i64>, String> {
+    let Ok(norm) = canonical_caller_principal(principal) else {
+        return Ok(BTreeMap::new());
+    };
+    if norm.is_empty() || is_store_principal(&norm) {
+        return Ok(BTreeMap::new());
+    }
+    let q = TableQuery::where_eq("principal", SqlVal::Text(norm.clone()))
+        .order_by(OrderBy::desc("last_read_seq"))
+        .limit(MAX_READ_MARKERS_PER_FEED);
+    let rows = store.try_table_query::<UiReadMarker>(q)?;
+    let saturated = rows.len() >= MAX_READ_MARKERS_PER_FEED;
+    let mut out = BTreeMap::new();
+    let ingest = |out: &mut BTreeMap<String, i64>, batch: Vec<UiReadMarker>| {
+        for row in batch {
+            if row.principal != norm || row.last_read_seq < 0 || row.scope_key.is_empty() {
+                continue;
+            }
+            out.entry(row.scope_key)
+                .and_modify(|cur| *cur = (*cur).max(row.last_read_seq))
+                .or_insert(row.last_read_seq);
+        }
+    };
+    ingest(&mut out, rows);
+    if saturated && !priority_scopes.is_empty() {
+        let mut seen = BTreeSet::new();
+        let missing_pks: Vec<SqlVal> = priority_scopes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !out.contains_key(*s) && seen.insert(*s))
+            .take(MAX_READ_MARKERS_PER_FEED)
+            .map(|s| SqlVal::Text(read_marker_row_pk(&norm, s)))
+            .collect();
+        for chunk in missing_pks.chunks(READ_MARKER_PRIORITY_CHUNK) {
+            let pq = TableQuery::new()
+                .filter(Filter { column: "id".into(), op: FilterOp::In(chunk.to_vec()) })
+                .limit(chunk.len());
+            ingest(&mut out, store.try_table_query::<UiReadMarker>(pq)?);
+        }
+    }
+    Ok(out)
 }
 
 fn is_read_markers_table_name(table: &str) -> bool {
@@ -579,5 +633,58 @@ mod tests {
             validate_read_marker_before_commit("agent:w1", &agent_spoof),
             Err(CommitError::PermissionDenied(_))
         ));
+    }
+
+    #[test]
+    fn reads_are_lazy_principal_scoped_and_backfill_priority_scopes_when_saturated() {
+        let store = in_memory_store();
+        assert!(read_markers_for_principal(&store, "human:alice", &[]).unwrap().is_empty());
+        assert!(store
+            .read(impromptu_store::StoreRead::TableQuery {
+                table: TABLE_UI_READ_MARKERS.into(),
+                query: TableQuery::new().limit(1),
+            })
+            .is_err());
+
+        let alice = Caller::new("human:alice");
+        let bob = Caller::new("human:bob");
+        let total = MAX_READ_MARKERS_PER_FEED + 5;
+        let mut ops = Vec::with_capacity(total + 2);
+        ops.push(marker_put("human:alice", "human:alice", "main", 1, true));
+        ops.push(marker_put("human:alice", "human:alice", "channel:ops", 2, true));
+        for i in 0..total {
+            ops.push(marker_put(
+                "human:alice",
+                "human:alice",
+                &format!("thread:t-{i:04}"),
+                100 + i as i64,
+                true,
+            ));
+        }
+        validate_and_normalize_read_marker_commit_ops(&alice, &["human:alice".into()], &mut ops)
+            .unwrap();
+        commit_with_monotonic_read_markers(&store, &alice, &[], &ops, CommitMeta::default())
+            .unwrap();
+
+        let mut bob_ops = vec![marker_put("human:bob", "human:bob", "main", 999_999, true)];
+        validate_and_normalize_read_marker_commit_ops(&bob, &["human:bob".into()], &mut bob_ops)
+            .unwrap();
+        commit_with_monotonic_read_markers(&store, &bob, &[], &bob_ops, CommitMeta::default())
+            .unwrap();
+
+        assert!(read_markers_for_principal(&store, "store", &[]).unwrap().is_empty());
+        assert_eq!(
+            read_markers_for_principal(&store, "human:bob", &["main".into()]).unwrap(),
+            BTreeMap::from([("main".into(), 999_999)])
+        );
+
+        let priority = vec!["main".into(), "channel:ops".into(), "thread:t-0000".into()];
+        let got = read_markers_for_principal(&store, "human:alice", &priority).unwrap();
+        assert_eq!(got.len(), MAX_READ_MARKERS_PER_FEED + 3);
+        assert_eq!(got.get("main"), Some(&1));
+        assert_eq!(got.get("channel:ops"), Some(&2));
+        assert_eq!(got.get("thread:t-0000"), Some(&100));
+        assert_eq!(got.get("thread:t-0001"), None);
+        assert_eq!(got.get(&format!("thread:t-{:04}", total - 1)), Some(&(100 + total as i64 - 1)));
     }
 }

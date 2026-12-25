@@ -837,6 +837,8 @@ export interface ThreadReadCursor {
 export interface PersistedThreadReadState {
   readonly v: 1;
   readonly sid: string;
+  /** Optional authoritative `store_uid` used to detect replaced/reset stores on partial feeds. */
+  readonly uid?: string;
   readonly b: number;
   readonly bh?: readonly string[];
   readonly bf?: true;
@@ -848,10 +850,24 @@ export interface PersistedThreadReadState {
 /** Input passed to `ThreadReadStore.seed` once messages hydrate. */
 export interface ThreadReadSeedInput {
   readonly storeId: string;
+  readonly storeUid?: string;
   readonly messagesById: ReadonlyMap<string, ThreadReadMessage>;
   readonly headSeq: number;
   readonly complete: boolean;
+  /** True for truncated/live-delta/channel-scoped snapshots (never triggers `aheadOnBoot` wipe). */
+  readonly partial?: boolean;
+  /** Optional extra same-space head markers (e.g. `/api/feed` `replySummaries`) for fresh/reset seeds. */
+  readonly headMarkers?: readonly ThreadReadMessage[];
   readonly watermark?: number | null;
+}
+
+/** Batch monotonic floor merge input (used for server `ui_read_markers` hydration). */
+export interface ThreadReadFloorMergeInput {
+  readonly storeId: string;
+  readonly storeUid?: string;
+  readonly initBase?: number;
+  readonly threads?: ReadonlyMap<string, number>;
+  readonly channels?: ReadonlyMap<string, number>;
 }
 
 /** Boundary keys locating the first unread reply row inside a `swarm.thread` row list. */
@@ -870,6 +886,7 @@ export interface ThreadReadStore {
   channelFloor(channelId: string): ThreadReadCursor | null;
   markThreadRead(rootId: string, replies: readonly ThreadReadMessage[]): boolean;
   markChannelRead(channelId: string, markers: readonly ThreadReadMessage[]): boolean;
+  mergeFloors(input: ThreadReadFloorMergeInput): boolean;
   markAllRead(
     messagesById: ReadonlyMap<string, ThreadReadMessage>,
     headSeq: number,
@@ -991,15 +1008,21 @@ function advanceCursor(start: ThreadReadCursor | null, msgs: Iterable<ThreadRead
   return makeCursor(s, ids ?? undefined, floor);
 }
 
-function buildHeadCursor(headSeq: number, msgs: Iterable<ThreadReadMessage>): ThreadReadCursor {
+function buildHeadCursor(
+  headSeq: number,
+  msgs: Iterable<ThreadReadMessage>,
+  extra?: readonly ThreadReadMessage[],
+): ThreadReadCursor {
   const s = isValidSeq(headSeq) ? headSeq : 0;
   const ids: string[] = [];
+  let floor = false;
   for (const m of msgs) {
     if (!isCommittedMsg(m) || m.seq !== s || !m.id || ids.includes(m.id)) continue;
     ids.push(m.id);
-    if (ids.length > MAX_THREAD_HEAD_IDS) return { s, f: true };
+    if (ids.length > MAX_THREAD_HEAD_IDS) { floor = true; break; }
   }
-  return makeCursor(s, ids, false);
+  const base = makeCursor(s, ids, floor);
+  return extra?.length ? (advanceCursor(base, extra) ?? base) : base;
 }
 
 function finalizeReadState(
@@ -1007,6 +1030,7 @@ function finalizeReadState(
   baseIn: ThreadReadCursor,
   entries: Iterable<readonly [string, ThreadReadCursor]>,
   chEntries?: Iterable<readonly [string, ThreadReadCursor]>,
+  uid?: string,
 ): PersistedThreadReadState {
   let base = baseIn;
   const kept: Array<[string, ThreadReadCursor]> = [];
@@ -1041,9 +1065,11 @@ function finalizeReadState(
       for (const [id, cur] of ck) c[id] = cur;
     }
   }
+  const cleanUid = uid?.trim();
   return {
     v: 1,
     sid: sid || 'default',
+    ...(cleanUid ? { uid: cleanUid } : {}),
     b: base.s,
     ...(base.f ? { bf: true as const } : (base.h && base.h.length > 0 ? { bh: base.h } : {})),
     t,
@@ -1067,7 +1093,7 @@ function cursorMapEquals(
 
 function readStateEquals(a: PersistedThreadReadState | null, b: PersistedThreadReadState | null): boolean {
   if (a === b) return true;
-  if (!a || !b || a.sid !== b.sid) return false;
+  if (!a || !b || a.sid !== b.sid || (a.uid ?? '') !== (b.uid ?? '')) return false;
   return cursorEquals(baseCursorOf(a), baseCursorOf(b))
     && cursorMapEquals(a.t, b.t)
     && cursorMapEquals(a.c, b.c);
@@ -1088,9 +1114,9 @@ function mergeCursorMaps(
 }
 
 function mergeReadStates(a: PersistedThreadReadState, b: PersistedThreadReadState): PersistedThreadReadState {
-  if (a.sid !== b.sid) return b;
+  if (a.sid !== b.sid || (a.uid && b.uid && a.uid !== b.uid)) return b;
   const base = mergeCursor(baseCursorOf(a), baseCursorOf(b));
-  return finalizeReadState(a.sid, base, mergeCursorMaps(a.t, b.t), mergeCursorMaps(a.c, b.c));
+  return finalizeReadState(a.sid, base, mergeCursorMaps(a.t, b.t), mergeCursorMaps(a.c, b.c), b.uid ?? a.uid);
 }
 
 function cursorMapToJson(rec: Readonly<Record<string, ThreadReadCursor>>): Record<string, JsonValue> {
@@ -1106,6 +1132,7 @@ function cursorMapToJson(rec: Readonly<Record<string, ThreadReadCursor>>): Recor
 function toJsonState(st: PersistedThreadReadState | null): JsonValue {
   if (!st) return null;
   const out: Record<string, JsonValue> = { v: 1, sid: st.sid, b: st.b, t: cursorMapToJson(st.t) };
+  if (st.uid) out['uid'] = st.uid;
   if (st.bf) out['bf'] = true;
   else if (st.bh?.length) out['bh'] = [...st.bh];
   if (st.c) out['c'] = cursorMapToJson(st.c);
@@ -1128,10 +1155,11 @@ function parseCursorEntries(raw: unknown): Array<[string, ThreadReadCursor]> {
 export function parsePersistedThreadReadState(raw: unknown): PersistedThreadReadState | null {
   if (!isPlainRec(raw) || raw['v'] !== 1 || !isValidSeq(raw['b'])) return null;
   const sid = typeof raw['sid'] === 'string' && raw['sid'].trim() ? raw['sid'].trim() : 'default';
+  const uid = typeof raw['uid'] === 'string' && raw['uid'].trim() ? raw['uid'].trim() : undefined;
   const base = raw['bf'] === true
     ? makeCursor(raw['b'], undefined, true)
     : makeCursor(raw['b'], normalizeHeadIds(raw['bh']), false);
-  return finalizeReadState(sid, base, parseCursorEntries(raw['t']), parseCursorEntries(raw['c']));
+  return finalizeReadState(sid, base, parseCursorEntries(raw['t']), parseCursorEntries(raw['c']), uid);
 }
 
 /** Returns `true` when `reply` was authored by the current viewer (including generic human handles). */
@@ -1221,7 +1249,7 @@ export function createThreadReadStore(): ThreadReadStore {
       map.set(key, prev ? mergeCursor(prev, cur) : cur);
     }
     pendingReads.clear();
-    return finalizeReadState(st.sid, baseCursorOf(st), tMap, cMap);
+    return finalizeReadState(st.sid, baseCursorOf(st), tMap, cMap, st.uid);
   };
 
   const commit = (next: PersistedThreadReadState | null, persist = true, skip?: Signal<JsonValue>): boolean => {
@@ -1273,6 +1301,7 @@ export function createThreadReadStore(): ThreadReadStore {
       baseCursorOf(cur),
       isCh ? Object.entries(cur.t) : map,
       isCh ? map : (cur.c ? Object.entries(cur.c) : undefined),
+      cur.uid,
     ), true);
   };
 
@@ -1298,40 +1327,48 @@ export function createThreadReadStore(): ThreadReadStore {
             }
           } else if (!initialized && cur !== null) {
             flush(cur);
-          } else if (initialized && raw === null && cur !== null) {
+          } else if (initialized && raw === null && (cur !== null || pendingReads.size > 0)) {
             verifiedInitial = false;
             pendingReads.clear();
             commit(null, false);
           }
           initialized = true;
         });
-      }, { signal: abortSignal });
+      }, { signal: abortSignal, lane: 'P0' });
     },
     seed(input) {
       if (!input.complete) return false;
       const sid = input.storeId.trim() || 'default';
+      const uid = input.storeUid?.trim() || undefined;
+      const partial = input.partial === true;
       const headSeq = isValidSeq(input.headSeq) ? input.headSeq : 0;
       const cur = stateSig.peek();
       if (cur !== null) {
         const spaceMismatch = headSeq > 0 && cur.b > 0
           && (cur.b >= THREAD_MONOTONIC_SEQ_MAX) !== (headSeq >= THREAD_MONOTONIC_SEQ_MAX);
-        const aheadOnBoot = !verifiedInitial && cur.b > headSeq;
-        verifiedInitial = true;
-        if (cur.sid !== sid || spaceMismatch || aheadOnBoot) {
-          const next = applyPending(finalizeReadState(sid, buildHeadCursor(headSeq, input.messagesById.values()), []));
-          return commit(next, true);
+        const uidMismatch = Boolean(uid && cur.uid && cur.uid !== uid);
+        const aheadOnBoot = !partial && !verifiedInitial && cur.b > headSeq;
+        if (!partial) verifiedInitial = true;
+        if (cur.sid !== sid || uidMismatch || spaceMismatch || aheadOnBoot) {
+          if (cur.sid !== sid || uidMismatch) pendingReads.clear();
+          const head = buildHeadCursor(headSeq, input.messagesById.values(), input.headMarkers);
+          return commit(applyPending(finalizeReadState(sid, head, [], undefined, uid)), true);
         }
-        if (pendingReads.size > 0) return commit(applyPending(cur), true);
+        const nextUid = cur.uid ?? uid;
+        if (pendingReads.size > 0 || nextUid !== cur.uid) {
+          const stamped = nextUid && nextUid !== cur.uid ? { ...cur, uid: nextUid } : cur;
+          return commit(applyPending(stamped), true);
+        }
         return false;
       }
-      verifiedInitial = true;
+      if (!partial) verifiedInitial = true;
       const wm = input.watermark;
       const wmValid = isValidSeq(wm)
-        && (headSeq === 0 || (wm <= headSeq && (wm === 0 || (wm >= THREAD_MONOTONIC_SEQ_MAX) === (headSeq >= THREAD_MONOTONIC_SEQ_MAX))));
+        && (headSeq === 0 || ((partial || wm <= headSeq) && (wm === 0 || (wm >= THREAD_MONOTONIC_SEQ_MAX) === (headSeq >= THREAD_MONOTONIC_SEQ_MAX))));
       const base = wmValid
         ? ({ s: wm, f: true as const })
-        : buildHeadCursor(headSeq, input.messagesById.values());
-      return commit(applyPending(finalizeReadState(sid, base, [])), true);
+        : buildHeadCursor(headSeq, input.messagesById.values(), input.headMarkers);
+      return commit(applyPending(finalizeReadState(sid, base, [], undefined, uid)), true);
     },
     cursorFor(rootId, fallbackWatermark, channelId) {
       return lookupCursor(stateSig.peek(), rootId, fallbackWatermark, channelId);
@@ -1343,6 +1380,45 @@ export function createThreadReadStore(): ThreadReadStore {
     },
     markThreadRead: (rootId, replies) => markKey(rootId, replies, false),
     markChannelRead: (channelId, markers) => markKey(channelId, markers, true),
+    mergeFloors(input) {
+      const sid = input.storeId.trim() || 'default';
+      const uid = input.storeUid?.trim() || undefined;
+      const cur = stateSig.peek();
+      if (cur && (cur.sid !== sid || (uid && cur.uid && cur.uid !== uid))) return false;
+      if (!cur && !isValidSeq(input.initBase)) {
+        let changed = false;
+        const putPend = (src: ReadonlyMap<string, number> | undefined, pfx: string): void => {
+          if (!src) return;
+          for (const [k, s] of src) {
+            const clean = k.trim();
+            if (!isSafeKey(clean) || !isValidSeq(s) || s <= 0) continue;
+            const pk = pfx + clean;
+            if (s > (pendingReads.get(pk)?.s ?? -1)) { pendingReads.set(pk, { s, f: true }); changed = true; }
+          }
+        };
+        putPend(input.threads, '');
+        putPend(input.channels, CH_PENDING_PREFIX);
+        return changed;
+      }
+      const baseSt = cur ?? applyPending(finalizeReadState(sid, { s: input.initBase!, f: true }, [], undefined, uid));
+      const tMap = mergeCursorMaps(baseSt.t);
+      const cMap = mergeCursorMaps(baseSt.c);
+      let dirty = cur === null;
+      const apply = (src: ReadonlyMap<string, number> | undefined, dst: Map<string, ThreadReadCursor>): void => {
+        if (!src) return;
+        for (const [k, s] of src) {
+          const clean = k.trim();
+          if (!isSafeKey(clean) || !isValidSeq(s) || s <= baseSt.b) continue;
+          // Strict `>` preserves local same-seq `h` head IDs instead of widening them into a floor.
+          if (s > (dst.get(clean)?.s ?? baseSt.b)) { dst.set(clean, { s, f: true }); dirty = true; }
+        }
+      };
+      apply(input.threads, tMap);
+      apply(input.channels, cMap);
+      const nextUid = baseSt.uid ?? uid;
+      if (!dirty && nextUid === baseSt.uid && pendingReads.size === 0) return false;
+      return commit(applyPending(finalizeReadState(baseSt.sid, baseCursorOf(baseSt), tMap, cMap, nextUid)), true);
+    },
     markAllRead(messagesById, headSeq, storeId) {
       const prev = stateSig.peek();
       const sid = (storeId?.trim() || prev?.sid || 'default');
@@ -1356,6 +1432,7 @@ export function createThreadReadStore(): ThreadReadStore {
         base,
         same ? Object.entries(prev!.t) : [],
         same && prev!.c ? Object.entries(prev!.c) : undefined,
+        same ? prev!.uid : undefined,
       ), true);
       return prev;
     },

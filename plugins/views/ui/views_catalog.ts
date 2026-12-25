@@ -6,7 +6,6 @@ import type { ImpButton } from '@imp/components/button';
 import { type FilterBoxQueryDetail, type FilterBoxToggleDetail, type ImpFilterBox, defineFilterBox } from '@imp/components/filter_box';
 import { type PageSearchTag, isPlainEscape, isValidSourceView, registerPageSearch } from '@imp/components/omnibox_search';
 import type { ImpTabs } from '@imp/components/tabs';
-import { toast } from '@imp/components/toast';
 import { attachDrivable } from '@imp/core/drivable';
 import { isEditableElement } from '@imp/core/focus';
 import { formatCount } from '@imp/core/format';
@@ -49,7 +48,6 @@ import {
   formatViewsFilterQuery,
   isAbortError,
   isClassDeletable,
-  isClassInstantiable,
   isClassTainted,
   isLiveInstance,
   isPageBackedClass,
@@ -88,7 +86,6 @@ interface RowEntry {
   readonly statusEl: ImpBadge;
   readonly pinBtn: ImpButton;
   readonly openBtn: ImpButton;
-  readonly addBtn: ImpButton;
   readonly delBtn: ImpButton;
   readonly restoreBtn: ImpButton;
   rec: ViewClassRecord;
@@ -98,12 +95,13 @@ interface RowEntry {
   sig: string;
 }
 
+let dialogsMod: typeof import('./views_dialogs.js') | null = null;
 let dialogsModP: Promise<typeof import('./views_dialogs.js')> | null = null;
 let dashModP: Promise<typeof import('./views_dashboard.js')> | null = null;
 let hostModP: Promise<typeof import('./views_host.js')> | null = null;
 
 const loadDialogs = (): Promise<typeof import('./views_dialogs.js')> =>
-  (dialogsModP ??= import('./views_dialogs.js').catch((err: unknown) => { dialogsModP = null; throw err; }));
+  (dialogsModP ??= import('./views_dialogs.js').then((m) => (dialogsMod = m), (err: unknown) => { dialogsModP = null; throw err; }));
 const loadDashboard = (): Promise<typeof import('./views_dashboard.js')> =>
   (dashModP ??= import('./views_dashboard.js').catch((err: unknown) => { dashModP = null; throw err; }));
 const loadHost = (): Promise<typeof import('./views_host.js')> =>
@@ -120,7 +118,7 @@ export interface ViewsTopbarSyncOptions {
   readonly newBtn: HTMLElement;
   readonly refreshBtn: HTMLElement;
   readonly signal: AbortSignal;
-  readonly onCreate: () => void;
+  readonly onCreate: (trigger?: HTMLElement) => void;
   readonly onRefresh: () => void;
   readonly onPrefetchCreate?: () => void;
 }
@@ -266,27 +264,40 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
   };
   let openingDialog = false;
   const withDialogs = (fn: (mod: typeof import('./views_dialogs.js')) => void): void => {
-    if (openingDialog || ctx.signal.aborted) return;
+    if (ctx.signal.aborted) return;
+    const report = (err: unknown): void => {
+      if (!ctx.signal.aborted) runner.toasts.emit({ tone: 'danger', message: formatErrorMessage(err), durationMs: 5000 });
+    };
+    const run = (mod: typeof import('./views_dialogs.js')): void => {
+      try { fn(mod); } catch (err: unknown) { report(err); }
+    };
+    if (dialogsMod) { run(dialogsMod); return; }
+    if (openingDialog) return;
     openingDialog = true;
     void loadDialogs().then((mod) => {
       openingDialog = false;
-      if (!ctx.signal.aborted) fn(mod);
-    }).catch((err: unknown) => {
+      if (!ctx.signal.aborted) run(mod);
+    }, (err: unknown) => {
       openingDialog = false;
-      if (!ctx.signal.aborted && !isAbortError(err)) {
-        toast({ document: doc, tone: 'danger', message: formatErrorMessage(err) });
-      }
+      report(err);
     });
   };
-  const openNewClass = (): void => withDialogs((mod) => mod.openClassEditorDialog({
-    doc,
-    hub,
-    signal: ctx.signal,
-    workspaceId,
-    getChannel: () => host?.getChannel?.() || new URLSearchParams(doc.defaultView?.location.search ?? '').get('channel') || undefined,
-    getSourceView: () => { const raw = host?.view?.peek() ?? ctx.params.peek()['view']; return isValidSourceView(raw) ? raw : undefined; },
-    onSaved: (rec) => navigate({ view: 'views', view_id: rec.class.id }),
-  }));
+  const openNewClass = (trigger?: HTMLElement): void => {
+    if (ctx.signal.aborted) return;
+    if (hub.isOffline()) { runner.warnOffline('Reconnect to create a view.'); return; }
+    const ae = doc.activeElement;
+    const returnFocus = trigger ?? (typeof HTMLElement === 'function' && ae instanceof HTMLElement ? ae : null);
+    withDialogs((mod) => mod.openClassEditorDialog({
+      doc,
+      hub,
+      signal: ctx.signal,
+      workspaceId,
+      ...(returnFocus && { returnFocus }),
+      getChannel: () => host?.getChannel?.() || new URLSearchParams(doc.defaultView?.location.search ?? '').get('channel') || undefined,
+      getSourceView: () => { const raw = host?.view?.peek() ?? ctx.params.peek()['view']; return isValidSourceView(raw) ? raw : undefined; },
+      onSaved: (rec) => navigate({ view: 'views', view_id: rec.class.id }),
+    }));
+  };
 
   tabs.addEventListener('pointerdown', (ev) => {
     const t = (ev.target as Element | null)?.closest?.('[role="tab"]');
@@ -295,14 +306,14 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     }
   }, { signal: ctx.signal });
 
-  const newBtn = mkButton(doc, '', {
+  const newBtn: ImpButton = mkButton(doc, '', {
     variant: 'primary',
     icon: 'plus',
     ariaLabel: 'New view',
     action: 'new-class',
     iconOnly: true,
     title: 'New view',
-    onAction: openNewClass,
+    onAction: () => openNewClass(newBtn),
   });
   const prefetchDialogs = (): void => prefetch(loadDialogs);
   const refreshViews = (): void => { void hub.refresh({ force: true }); };
@@ -530,17 +541,6 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
         if (intent) navigate(intent);
       },
     });
-    const addBtn = mkButton(doc, '', {
-      variant: 'ghost', icon: 'plus', ariaLabel: `Add ${rec.class.title} to dashboard`, action: 'add-instance',
-      onAction: () => {
-        const c = entry.rec.class;
-        void runner.run(`add:${c.id}`, `Adding ${c.title}\u2026`, async () => {
-          const r = await hub.api.createInstance({ class_id: c.id, workspace_id: workspaceId, surface: 'grid', order: hub.snapshot.peek().instances.filter(isLiveInstance).length }, ctx.signal);
-          hub.upsertInstance(r);
-          return { value: r, toast: { tone: 'ok', message: `Added ${c.title}` } };
-        });
-      },
-    });
     const delBtn = mkButton(doc, '', {
       variant: 'ghost', icon: 'trash', action: 'delete-class', ariaLabel: `Delete ${rec.class.title}`,
       onAction: () => withDialogs((m) => m.openDeleteClassDialog({
@@ -564,9 +564,9 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
       },
     });
     const actions = el(doc, 'div', 'vw-row-actions');
-    actions.append(pinBtn, openBtn, addBtn, restoreBtn, delBtn); row.append(mainBtn, actions);
+    actions.append(pinBtn, openBtn, restoreBtn, delBtn); row.append(mainBtn, actions);
     const entry: RowEntry = {
-      el: row, mainBtn, iconWrap, titleEl, metaEl, statusEl, pinBtn, openBtn, addBtn, delBtn, restoreBtn,
+      el: row, mainBtn, iconWrap, titleEl, metaEl, statusEl, pinBtn, openBtn, delBtn, restoreBtn,
       rec, navPageId: '', navPinned: false, navPromo: null, sig: '',
     };
     return entry;
@@ -597,9 +597,11 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     });
   };
 
+  let lastSnap: unknown = null;
   const render = (): void => {
     if (ctx.signal.aborted) return;
     const snap = hub.snapshot.peek();
+    lastSnap = snap;
     const classById = new Map(snap.classes.map((c) => [c.class.id, c]));
     const liveInstances = snap.instances.filter(isLiveInstance);
     const dashTileCount = liveInstances.filter((r) => r.instance.surface === 'grid' && !classById.get(r.instance.class_id)?.class.page).length;
@@ -691,7 +693,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
             mkButton(doc, 'Clear filter', { action: 'clear-filters', onAction: clearFilters }),
           ])]);
         } else {
-          const b = mkButton(doc, 'New view', { variant: 'primary', action: 'empty-new-class', disabled: snap.offline, onAction: openNewClass });
+          const b: ImpButton = mkButton(doc, 'New view', { variant: 'primary', action: 'empty-new-class', disabled: snap.offline, onAction: () => openNewClass(b) });
           b.addEventListener('pointerdown', () => prefetch(loadDialogs), { signal: ctx.signal });
           syncChildren(emptyEl, [mkStateCard(doc, 'empty', 'No views yet', 'Create a view to get started.', [b])]);
         }
@@ -773,10 +775,9 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
           setAttr(entry.pinBtn, 'data-page-id', null);
         }
         entry.openBtn.hidden = !isPageBackedClass(c) || trashed || c.lifecycle === 'deleted';
-        entry.addBtn.hidden = !isClassInstantiable(c); entry.restoreBtn.hidden = !trashed; entry.delBtn.hidden = !del;
-        for (const b of [entry.addBtn, entry.restoreBtn, entry.delBtn]) setBoolAttr(b, 'disabled', snap.offline);
+        entry.restoreBtn.hidden = !trashed; entry.delBtn.hidden = !del;
+        for (const b of [entry.restoreBtn, entry.delBtn]) setBoolAttr(b, 'disabled', snap.offline);
         setBtnLabel(entry.openBtn, `Open ${c.title} view`);
-        setBtnLabel(entry.addBtn, `Add ${c.title} to dashboard`);
         setBtnLabel(entry.delBtn, `Delete ${c.title}`, snap.offline ? `${ERR_OFFLINE_ONE_WAY}: offline` : undefined);
       }
       nextEls.push(entry.el);
@@ -838,16 +839,24 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
     if (selectedId) syncTopbar();
   }, { passive: true, signal: ctx.signal });
   const unsubParams = ctx.params.subscribe(applyParams);
+  let lastPin: unknown = null, lastCanUnpin: unknown = null;
   const stopSnap = effect(() => {
-    void hub.snapshot.value;
-    void host?.nav?.pinned.value;
-    void host?.nav?.canUnpin.value;
+    const s = hub.snapshot.value, p = host?.nav?.pinned.value, u = host?.nav?.canUnpin.value;
+    if (s === lastSnap && p === lastPin && u === lastCanUnpin) return;
+    lastPin = p; lastCanUnpin = u;
     untrack(render);
   });
+  const stopOv = effect(() => {
+    void hub.overlayRev.value;
+    if (inViews && doc.visibilityState !== 'hidden' && !page.closest?.('[hidden], [inert]') && hub.snapshot.peek() !== lastSnap) {
+      untrack(render);
+    }
+  }, { lane: 'P0' });
 
   ctx.signal.addEventListener('abort', () => {
     unsubParams();
     stopSnap();
+    stopOv();
     cancelQTimer();
     dashPanel?.dispose();
     rows.clear();

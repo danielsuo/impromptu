@@ -7084,6 +7084,10 @@ async fn sse_five_tabs_single_shared_stream_zero_api_events_and_no_heartbeat_sto
     let u = Ui::start_seeded(
         "five_tabs_conn_budget_cdp.db",
         |store, _| {
+            // Pre-create Swarm's typed tables (reactions, ui_read_markers) as a
+            // live Swarm-enabled store does, so the first post-seed read-marker
+            // write does not trigger a one-time schema_changed SSE resync.
+            impromptu_swarm::configure_swarm_store(store);
             let owner = impromptu_store::Caller::new("human:owner");
             for i in 1..=3 {
                 store

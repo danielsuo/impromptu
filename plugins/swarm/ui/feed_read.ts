@@ -2,15 +2,44 @@
 // coordination for `swarm.feed`. Passive visits, switches, and scrolls only advance
 // `swarm.channel.read` (keeping threads unread); explicit mark-read clears roots and threads.
 
-import { type ReadonlySignal, batch, effect, signal, untrack } from '@imp/core/reactive.js';
-import type { JsonValue, NodeRecord } from '@imp/core/state.js';
+import type { ImpFeed } from '@imp/components/feed.js';
+import {
+  type FilterBoxQueryDetail,
+  type FilterBoxToggleDetail,
+  type ImpFilterBox,
+  createFilterBoxDisclosure,
+  defineFilterBox,
+} from '@imp/components/filter_box.js';
+import { type PageSearchItem, registerPageSearch } from '@imp/components/omnibox_helpers.js';
+import type { CommandSpec } from '@imp/core/dispatch.js';
+import { type ReadonlySignal, batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
+import type { EdgeRecord, JsonObject, JsonValue, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
-import type { GraphMessage, ReplySummary, StoreGraphProjection, StreamRow } from './graph.js';
+import { type SwarmSharedBus, collectGraphEdges, navigateSwarm, queryNodes, readRouteParam } from './bus.js';
+import {
+  type ChatFilterShortcuts,
+  EMPTY_CHAT_SHORTCUTS,
+  describeEmptyChatFilter,
+  isSwarmAuthBlocked,
+  parseChatFilter,
+  readBusWaiting,
+  serializeChatFilter,
+  waitingProjectionOf,
+} from './channel_mute.js';
+export { type ChatFilterShortcuts, EMPTY_CHAT_SHORTCUTS, describeEmptyChatFilter, parseChatFilter, serializeChatFilter };
+import { type GraphMessage, type ReplySummary, type StoreGraphProjection, type StreamRow, filterOmniMessages, normalizeUserHandle } from './graph.js';
+import type { DerivedWorkRef } from './provenance.js';
+import type { RolledWait, WaitingProjection } from './waiting.js';
 import {
   CHANNEL_READ_STORAGE_KEY,
   FEED_LAST_READ_STORAGE_KEY,
+  type HistoryPageResult,
+  type HistoryScope,
+  type ReadSeedGate,
   type SwarmHistoryApiClient,
   acquireChannelReadStore,
+  clearBusUnreadCache,
+  collectSummarySeedMarkers,
   countThreadUnread,
   getBusChannelMentions,
   getBusChannelRawUnread,
@@ -19,10 +48,17 @@ import {
   isRootReadByThread,
   markBusChannelRead,
   markThreadReadWithSummary,
+  pauseBusReadSeedGate,
 } from './history.js';
+import { CHAT_SEARCH_TAGS, buildChatFilterShortcuts, makeFeedTopbarSync, mergeServerReadMarkers } from './outbox.js';
+export { CHAT_SEARCH_TAGS, buildChatFilterShortcuts };
+export const createFeedTopbarSync = (opts: Parameters<typeof makeFeedTopbarSync>[0]) =>
+  makeFeedTopbarSync(opts, createFilterBoxDisclosure);
 import {
+  type ChannelUnreadToggle,
   EMPTY_MENTION_IDS,
   addUnreadReplies,
+  clampUnreadCount,
   classifyAttentionBucket,
   getRawUnreadCount,
   getUnreadMentions,
@@ -33,7 +69,6 @@ import {
   syncMountedUnreadMentions,
   syncThreadUnreadBadge,
 } from './mentions.js';
-import { readBusWaiting } from './waiting.js';
 export { syncMarkReadControl, syncThreadUnreadBadge };
 import {
   type PersistedThreadReadState,
@@ -62,6 +97,94 @@ function nodeReadSeq(node: NodeRecord): number | null {
   return finSeq(b['seq'])
     ?? finSeq(b['created_at'] ?? b['createdAt'] ?? b['created_ms'] ?? b['createdMs'])
     ?? finSeq(node.updated_at);
+}
+
+function pageReadRefSeq(page: HistoryPageResult): number {
+  let fb = 0;
+  const scan = (n: NodeRecord): number => {
+    const ex = finSeq(n.body['seq']);
+    if (ex !== null && ex > 0 && ex < READ_MONOTONIC_SEQ_MAX) return ex;
+    if (fb === 0) {
+      const s = nodeReadSeq(n);
+      if (s !== null && s > 0) fb = s;
+    }
+    return 0;
+  };
+  if (page.root) { const m = scan(page.root); if (m > 0) return m; }
+  for (const n of page.items) { const m = scan(n); if (m > 0) return m; }
+  if (fb === 0 && page.replySummaries) {
+    for (const sum of page.replySummaries.values()) {
+      const ts = finSeq(sum.lastReplyAt);
+      if (ts !== null && ts > 0) return ts;
+      if (sum.replies) for (const r of sum.replies) if (r.seq > 0 && Number.isFinite(r.seq)) return r.seq;
+    }
+  }
+  return fb;
+}
+
+/** Queues `/api/feed` `read_markers` + `store_uid` until `localReady` settles, then merges before seeding. */
+export function createFeedReadMetaQueue(opts: {
+  readonly bus: {
+    readonly localReady: ReadonlySignal<boolean>;
+    readonly liveStoreUid: { peek(): string; value: string };
+  };
+  readonly getStoreId: () => string;
+  readonly isBlocked: () => boolean;
+  readonly onReset: () => void;
+  readonly signal: AbortSignal;
+}): {
+  readonly pending: ReadonlySignal<boolean>;
+  onPageMeta(page: HistoryPageResult, scope: HistoryScope, fromCache: boolean): void;
+  clear(): void;
+} {
+  const { bus, signal: sig } = opts;
+  const pending = signal(false);
+  let queue: Array<{ readonly page: HistoryPageResult; readonly scope: HistoryScope; readonly fromCache: boolean }> = [];
+  const apply = (page: HistoryPageResult, scope: HistoryScope, fromCache: boolean): void => {
+    if (sig.aborted || opts.isBlocked()) return;
+    const uid = page.storeUid?.trim() || undefined;
+    const liveUid = bus.liveStoreUid.peek();
+    if (fromCache && uid && liveUid && uid !== liveUid) return;
+    if (!fromCache && uid && uid !== liveUid) bus.liveStoreUid.value = uid;
+    const channel = scope.kind === 'channel' ? scope.channel : page.channel;
+    mergeServerReadMarkers({
+      bus,
+      channelRead: acquireChannelReadStore(bus),
+      threadRead: acquireThreadReadStore(bus),
+      ...(page.readMarkers ? { markers: page.readMarkers } : {}),
+      storeId: scope.storeId?.trim() || opts.getStoreId().trim() || 'default',
+      ...(uid ? { storeUid: uid } : {}),
+      ...(channel ? { channel } : {}),
+      refSeq: pageReadRefSeq(page),
+      fromCache,
+      onReset: () => { pauseBusReadSeedGate(bus); clearBusUnreadCache(bus); opts.onReset(); },
+    });
+  };
+  effect(() => {
+    if (!bus.localReady.value || !pending.value || sig.aborted) return;
+    untrack(() => batch(() => {
+      const items = queue;
+      queue = [];
+      for (const it of items) apply(it.page, it.scope, it.fromCache);
+      pending.value = false;
+    }));
+  }, { signal: sig, lane: 'P0' });
+  return {
+    pending,
+    onPageMeta(page, scope, fromCache) {
+      if (sig.aborted || opts.isBlocked()) return;
+      if (!bus.localReady.peek() || pending.peek()) {
+        queue.push({ page, scope, fromCache });
+        if (!pending.peek()) pending.value = true;
+        return;
+      }
+      apply(page, scope, fromCache);
+    },
+    clear() {
+      queue = [];
+      if (pending.peek()) pending.value = false;
+    },
+  };
 }
 
 /** Subscribes `onChange` (untracked) to `ThreadReadStore` state and pinned-thread changes on `bus`. */
@@ -590,6 +713,7 @@ export interface FeedReadRenderInput {
   readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
   readonly headSeq: number;
   readonly complete: boolean;
+  readonly seedGate?: ReadSeedGate;
   readonly selfId: string;
   readonly hasFilter: boolean;
   readonly isHydrating: boolean;
@@ -1142,12 +1266,19 @@ export function attachFeedChannelRead(opts: {
       const seedWm = seedWatermark();
       const sid = storeId();
       busFeedMsgs.set(opts.bus, { sid, map: inp.messagesById });
-      if (inp.complete) {
+      const gate = inp.seedGate;
+      const canSeed = inp.complete && (gate ? gate.canSeed : true);
+      if (canSeed) {
+        const partial = gate?.partial === true;
+        const headMarkers = partial ? collectSummarySeedMarkers(inp.replySummaries, inp.headSeq) : undefined;
         channelRead.seed({
           storeId: sid,
+          ...(gate?.storeUid ? { storeUid: gate.storeUid } : {}),
           messagesById: inp.messagesById,
           headSeq: inp.headSeq,
           complete: true,
+          ...(partial ? { partial: true } : {}),
+          ...(headMarkers ? { headMarkers } : {}),
           watermark: seedWm,
         });
       }
@@ -1172,8 +1303,8 @@ export function attachFeedChannelRead(opts: {
       hasFilter = wasFilter = inp.hasFilter;
       if (inp.isHydrating || inp.isEmpty) {
         if (inp.isEmpty && !inp.isHydrating) {
-          if (inp.complete && !captured && curFor(inp.channel)) captured = true;
-          wasEmpty = inp.complete && !inp.hasFilter && !msgs.length;
+          if (canSeed && !captured && curFor(inp.channel)) captured = true;
+          wasEmpty = canSeed && !inp.hasFilter && !msgs.length;
           wasVis = false;
         } else {
           wasVis = feedVis();
@@ -1188,7 +1319,7 @@ export function attachFeedChannelRead(opts: {
       const liveCur = curFor(inp.channel);
       recompute();
       let justUnread = false;
-      if (!captured && liveCur) {
+      if (!captured && liveCur && (canSeed || pendingUnread || !gate)) {
         captured = true;
         if (pendingUnread) { divCur = liveCur; divRead = false; justUnread = true; }
       } else if (!pinnedClean && pendingUnread && (!divCur || divRead) && liveCur) {
@@ -1321,6 +1452,556 @@ export function attachFeedChannelRead(opts: {
       }
       if (!all && chId !== visitCh) return;
       syncMarkedActive(false);
+    },
+  };
+}
+
+// --- Eager chat-filter shell (heavy tag/waiting/working engine lazy-loads from search_tags.js) ---
+
+export const HAS_UNREAD_TAG_RE = /(?:^|\s)#unread(?:\s|$)/i;
+export const HAS_WORKING_TAG_RE = /(?:^|\s)#working(?:\s|$)/i;
+export const HAS_WAITING_TAG_RE = /(?:^|\s)#waiting(?::\S*)?(?:\s|$)/i;
+const HAS_WAITING_TOKEN_RE = /(?:^|\s)waiting:\S*/i;
+
+const hasShortcut = (s: ChatFilterShortcuts): boolean => s.unread || s.mentions || s.working || s.waiting;
+
+const IS_WORKING_TOKEN_RE = /(?:^|\s)is:working(?:\s|$)/i;
+
+/** Returns true when a root message is unread itself or has unread thread replies. */
+export function isRootMessageUnread(
+  msg: GraphMessage,
+  watermark: number | null,
+  selfId: string,
+  unreadReplies?: ReadonlyMap<string, number>,
+  channelCursor?: ThreadReadCursor | null,
+  threadStore?: ThreadReadStore | null,
+): boolean {
+  if ((unreadReplies?.get(msg.id) ?? 0) > 0) return true;
+  if (isRootReadByThread(msg, threadStore)) return false;
+  if (channelCursor) {
+    if (!isThreadReplyUnread(msg, channelCursor, selfId)) return false;
+    return watermark === null || msg.seq > watermark;
+  }
+  if (watermark === null || msg.pending || msg.status === 'failed') return false;
+  const selfLower = normalizeUserHandle(selfId) || 'user';
+  return msg.author.toLowerCase() !== selfLower && msg.seq > watermark;
+}
+
+/** Disjoint `waiting > mention > unread` message counts for a root message and its thread. */
+export interface RootAttentionCounts {
+  readonly waiting: number;
+  readonly mention: number;
+  readonly unread: number;
+}
+
+/** Computes disjoint `waiting > mention > unread` message counts for one root and its thread replies. */
+export function countRootAttention(
+  msg: GraphMessage,
+  watermark: number | null,
+  selfId: string,
+  unreadReplies?: ReadonlyMap<string, number>,
+  channelCursor?: ThreadReadCursor | null,
+  threadStore?: ThreadReadStore | null,
+  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
+): RootAttentionCounts {
+  const repTotal = clampUnreadCount(unreadReplies?.get(msg.id));
+  let mention = clampUnreadCount(getUnreadMentions(unreadReplies).get(msg.id), repTotal);
+  let unread = repTotal - mention;
+  const rootW = Boolean(msg.id && waiting?.viewerIds.has(msg.id));
+  const rootU = !rootW && isRootMessageUnread(msg, watermark, selfId, undefined, channelCursor, threadStore);
+  const b = classifyAttentionBucket(rootW, rootU, rootU && isDirectSelfMention(msg, selfId));
+  if (b === 'mention') mention++;
+  else if (b === 'unread') unread++;
+  return { waiting: waiting?.viewerByThread.get(msg.id)?.size ?? (rootW ? 1 : 0), mention, unread };
+}
+
+/** Returns true when a root message is an unread direct viewer mention or has unread mention replies. */
+export function isRootMessageMentionUnread(
+  msg: GraphMessage,
+  watermark: number | null,
+  selfId: string,
+  unreadReplies?: ReadonlyMap<string, number>,
+  channelCursor?: ThreadReadCursor | null,
+  threadStore?: ThreadReadStore | null,
+  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
+): boolean {
+  return countRootAttention(msg, watermark, selfId, unreadReplies, channelCursor, threadStore, waiting).mention > 0;
+}
+
+let feedFilterSeq = 0;
+const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_WAITING_MAP: ReadonlyMap<string, readonly RolledWait[]> = new Map();
+
+function countViewerWaiting(
+  messages: readonly GraphMessage[],
+  waitingByThread: ReadonlyMap<string, readonly RolledWait[]>,
+): number {
+  if (waitingByThread.size === 0 || messages.length === 0) return 0;
+  const vbt = waitingProjectionOf(waitingByThread)?.viewerByThread;
+  const seen = new Set<string>();
+  let total = 0;
+  for (const m of messages) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    if (vbt) total += vbt.get(m.id)?.size ?? 0;
+    else if (waitingByThread.get(m.id)?.some((r) => r.isMe)) total += 1;
+  }
+  return total;
+}
+
+export interface SwarmChatFilterEngine {
+  readonly isActiveWorkNode: (node: NodeRecord) => boolean;
+  readonly collectWorkingRootIds: typeof import('./search_tags.js').collectWorkingRootIds;
+  readonly filterChatMessages: typeof import('./search_tags.js').filterChatMessages;
+  readonly buildFeedSearchItems: (
+    messages: readonly GraphMessage[],
+    opts: Parameters<typeof import('./search_tags.js').buildFeedSearchItems>[1],
+  ) => readonly PageSearchItem[];
+  readonly projectWaitingByThread: (
+    bus: object,
+    messagesById: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId' | 'about'>>,
+    workNodes: readonly NodeRecord[],
+    edges: readonly EdgeRecord[] | undefined,
+    derivedByThread: ReadonlyMap<string, readonly DerivedWorkRef[]> | undefined,
+    selfId: string,
+    replySummaries?: ReadonlyMap<string, ReplySummary>,
+  ) => ReadonlyMap<string, readonly RolledWait[]>;
+}
+const chatFilterEngineSig = signal<SwarmChatFilterEngine | null>(null);
+let chatFilterLoadP: Promise<unknown> | null = null;
+export function registerChatFilterEngine(engine: SwarmChatFilterEngine): void {
+  if (chatFilterEngineSig.peek() !== engine) chatFilterEngineSig.value = engine;
+}
+function requestChatFilterEngine(): void {
+  if (chatFilterEngineSig.peek() || chatFilterLoadP) return;
+  chatFilterLoadP = import('./search_tags.js').catch(() => { chatFilterLoadP = null; });
+}
+
+export function registerFeedPageSearch(opts: {
+  readonly wrap: HTMLElement;
+  readonly signal: AbortSignal;
+  readonly filterActive: ReadonlySignal<boolean>;
+  readonly getFilter: () => string;
+  readonly applyFilter: (q: string) => void;
+  readonly clearFilter: () => void;
+  readonly readState: () => {
+    readonly messages: readonly GraphMessage[];
+    readonly selfId: string;
+    readonly repliesByRoot: ReadonlyMap<string, readonly GraphMessage[]>;
+    readonly unreadIds: ReadonlySet<string>;
+    readonly workingIds: ReadonlySet<string>;
+    readonly waitingByThread: ReadonlyMap<string, readonly RolledWait[]>;
+  };
+  readonly onOpen?: () => void;
+}): () => void {
+  const { wrap } = opts;
+  let seq = 0;
+  const version = computed(() => { opts.readState(); return ++seq; });
+  const getFeed = (): ImpFeed<StreamRow> | null => wrap.querySelector?.<ImpFeed<StreamRow>>('imp-feed') ?? null;
+  return registerPageSearch(wrap, {
+    id: 'swarm.feed',
+    label: 'Search Chat',
+    placeholder: 'Search messages or #tag\u2026',
+    version,
+    filterActive: opts.filterActive,
+    getTags: () => CHAT_SEARCH_TAGS,
+    getFilter: opts.getFilter,
+    applyFilter: opts.applyFilter,
+    clearFilter: opts.clearFilter,
+    getItems: () => {
+      opts.onOpen?.();
+      const st = untrack(opts.readState);
+      const cat = getFeed()?.getAttribute('aria-label')?.trim() || 'Chat';
+      const eng = chatFilterEngineSig.peek();
+      if (!eng) { requestChatFilterEngine(); return []; }
+      return eng.buildFeedSearchItems(st.messages, { ...st, category: cat, getFeed });
+    },
+  }, opts.signal);
+}
+
+/** Wires `<imp-filter-box>`, URL `?q=`/`?filter=` state, live `Unread`/`Working` projection & topbar trigger for `swarm.feed`. */
+export function createFeedFilterController(opts: {
+  readonly doc: Document;
+  readonly wrap: HTMLElement;
+  readonly bar: HTMLElement;
+  readonly ctx: WidgetContext;
+  readonly bus: SwarmSharedBus;
+  readonly paramsSig: ReadonlySignal<JsonObject>;
+  readonly inChatSig: ReadonlySignal<boolean>;
+  readonly activeThreadSig: ReadonlySignal<string>;
+  readonly taskQuery: ReturnType<typeof queryNodes>;
+  readonly getEdges?: () => readonly EdgeRecord[];
+  readonly getDerivedByThread?: () => ReadonlyMap<string, readonly DerivedWorkRef[]>;
+  readonly getWaitingByThread?: () => ReadonlyMap<string, readonly RolledWait[]>;
+  readonly trackWaiting?: boolean;
+  readonly onBeforeWaitingToggle?: (next: boolean) => void;
+  readonly onWaitingSync?: (state: { readonly active: boolean; readonly count: number }) => void;
+}) {
+  defineFilterBox();
+  const { doc, wrap, bar, ctx, bus, paramsSig, inChatSig, taskQuery } = opts;
+  const sig = ctx.signal;
+
+  const box = doc.createElement('imp-filter-box') as ImpFilterBox;
+  box.id = `swarm-feed-filter-${++feedFilterSeq}`;
+  box.className = 'swarm-feed-filter';
+  box.size = 'sm';
+  box.placeholder = 'Filter messages, @agent, waiting:me, tag';
+  box.setAttribute('aria-label', 'Filter messages');
+  box.shortcuts = buildChatFilterShortcuts(EMPTY_CHAT_SHORTCUTS);
+
+  // Keep shared route aligned when Workbench clears omitted empty params (`q`, `filter`) or navigates Back.
+  const unsub = ctx.params.subscribe((next) => {
+    if (typeof next['view'] !== 'string') return;
+    const nextQ = typeof next['q'] === 'string' ? next['q'] : '';
+    const nextFilter = typeof next['filter'] === 'string' ? next['filter'] : '';
+    const cur = bus.route.peek();
+    if (cur.view !== next['view'] || cur.q !== nextQ || cur.filter !== nextFilter) {
+      bus.route.value = { ...cur, view: next['view'], q: nextQ, filter: nextFilter };
+    }
+  });
+  sig.addEventListener('abort', unsub, { once: true });
+
+  const qSig = computed(() => (inChatSig.value ? readRouteParam(paramsSig.value, bus.route.value, 'q', '') : ''));
+  const rawFilterSig = computed(() => (inChatSig.value ? readRouteParam(paramsSig.value, bus.route.value, 'filter', '') : ''));
+  const shortcutsSig = computed(() => parseChatFilter(rawFilterSig.value));
+  const needsUnreadSig = computed(() => shortcutsSig.value.unread || shortcutsSig.value.mentions || HAS_UNREAD_TAG_RE.test(qSig.value));
+  const hasFilterSig = computed(() => qSig.value.trim().length > 0 || hasShortcut(shortcutsSig.value));
+
+  const activeThreadsSig = signal<ReadonlySet<string>>(EMPTY_ID_SET);
+  const goalQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
+  const hasUnreadSig = signal(false);
+  const channelStore = acquireChannelReadStore(bus);
+  const threadStore = acquireThreadReadStore(bus);
+  const readChannelCursor = (activeChannel: string, wm: number | null): ThreadReadCursor | null =>
+    channelStore.state.value ? channelStore.cursorFor(activeChannel, wm) : null;
+
+  let goalStarted = false;
+  const ensureGoals = (): void => {
+    if (goalStarted || sig.aborted) return;
+    goalStarted = true;
+    goalQuerySig.value = queryNodes(ctx.state, undefined, sig, ['goal']);
+  };
+
+  let lastRouteQ = '';
+  let lastRouteFilter = '';
+  let uiShortcuts: ChatFilterShortcuts = EMPTY_CHAT_SHORTCUTS;
+
+  const topbar = createFeedTopbarSync({
+    wrap,
+    bar,
+    filterBox: box,
+    signal: sig,
+    isActive: () => hasFilterSig.peek(),
+  });
+
+  const setQuery = (q: string, replace = true): void => {
+    if (!box.open && q.trim().length > 0) topbar.reset();
+    navigateSwarm(doc, bus, ctx, { view: 'chat', q }, { replace });
+  };
+  const setFilterState = (q: string, filter: string, replace = true): void => {
+    uiShortcuts = parseChatFilter(filter);
+    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
+    if (!box.open && q.trim().length > 0) topbar.reset();
+    navigateSwarm(doc, bus, ctx, { view: 'chat', q, filter: serializeChatFilter(uiShortcuts) }, { replace });
+  };
+  const clearAll = (collapse = false): void => {
+    uiShortcuts = EMPTY_CHAT_SHORTCUTS;
+    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
+    if (box.value !== '') box.value = '';
+    if (Array.isArray(box.shortcuts) && box.shortcuts.some((s) => s.active)) {
+      box.shortcuts = box.shortcuts.map((s) => (s.active ? { ...s, active: false } : s));
+    }
+    if (collapse) topbar.reset();
+    navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
+  };
+
+  box.addEventListener('imp-input', (ev) => {
+    const d = (ev as CustomEvent<FilterBoxQueryDetail>).detail;
+    setQuery(typeof d?.value === 'string' ? d.value : box.value, true);
+  }, { signal: sig });
+  box.addEventListener('imp-toggle', (ev) => {
+    const d = (ev as CustomEvent<FilterBoxToggleDetail>).detail;
+    const ids = d?.activeShortcuts ?? box.activeShortcuts;
+    const rawU = ids.includes('unread'), rawM = ids.includes('mentions');
+    // Unread and direct-unread mentions switch cleanly while preserving working/waiting.
+    const unread = d?.active && d.id === 'mentions' ? false : rawU;
+    const mentions = d?.active && d.id === 'unread' ? false : rawM;
+    uiShortcuts = Object.freeze({
+      unread,
+      mentions,
+      working: ids.includes('working'),
+      waiting: ids.includes('waiting'),
+    });
+    if (unread !== rawU || mentions !== rawM) {
+      box.shortcuts = box.shortcuts.map((s) => (
+        s.id === 'unread' ? { ...s, active: unread } : s.id === 'mentions' ? { ...s, active: mentions } : s
+      ));
+    }
+    opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
+    navigateSwarm(doc, bus, ctx, { view: 'chat', filter: serializeChatFilter(uiShortcuts) }, { replace: true });
+  }, { signal: sig });
+  box.addEventListener('imp-clear', () => {
+    uiShortcuts = EMPTY_CHAT_SHORTCUTS;
+    opts.onWaitingSync?.({ active: false, count: waitingCountSig.peek() });
+    navigateSwarm(doc, bus, ctx, { view: 'chat', q: '', filter: '' }, { replace: true });
+  }, { signal: sig });
+
+  const readWorkNodes = (): readonly NodeRecord[] => {
+    const tasks = taskQuery.value.items;
+    const gq = goalQuerySig.value;
+    const goals = gq ? gq.value.items : [];
+    return goals.length === 0 ? tasks : [...tasks, ...goals];
+  };
+
+  const computeWorkingIds = (messages: readonly GraphMessage[], graph: StoreGraphProjection): ReadonlySet<string> => {
+    const eng = chatFilterEngineSig.value;
+    if (!eng) { requestChatFilterEngine(); return EMPTY_ID_SET; }
+    const activeNodes = readWorkNodes().filter(eng.isActiveWorkNode);
+    const edges = activeNodes.length > 0
+      ? collectGraphEdges(ctx.state, activeNodes, [], undefined, opts.getEdges)
+      : (opts.getEdges ? opts.getEdges() : undefined);
+    const derivedByThread = opts.getDerivedByThread?.();
+    return eng.collectWorkingRootIds({
+      messages,
+      messagesById: graph.messagesById,
+      repliesByRoot: graph.repliesByRoot,
+      activeThreadIds: activeThreadsSig.value,
+      workNodes: activeNodes,
+      ...(edges ? { edges } : {}),
+      ...(derivedByThread ? { derivedByThread } : {}),
+    });
+  };
+
+  const authBlockedSig = computed(() => isSwarmAuthBlocked(ctx.state.sync?.value));
+  const waitingCountSig = signal(0);
+  const waitingChannelSig = signal('');
+  const setWaiting = (count: number, active: boolean, channel?: string): void => {
+    const chChanged = channel !== undefined && waitingChannelSig.peek() !== channel;
+    const nChanged = waitingCountSig.peek() !== count;
+    if (chChanged || nChanged) {
+      batch(() => {
+        if (chChanged) waitingChannelSig.value = channel;
+        if (nChanged) waitingCountSig.value = count;
+      });
+    }
+    opts.onWaitingSync?.({ active, count });
+  };
+
+  const readWaitingByThread = (graph: StoreGraphProjection, selfId: string): ReadonlyMap<string, readonly RolledWait[]> => {
+    if (authBlockedSig.value) return EMPTY_WAITING_MAP;
+    if (opts.getWaitingByThread) return opts.getWaitingByThread();
+    const derivedByThread = opts.getDerivedByThread?.();
+    const edges = opts.getEdges?.();
+    const eng = chatFilterEngineSig.value;
+    if (!eng) { requestChatFilterEngine(); return EMPTY_WAITING_MAP; }
+    return eng.projectWaitingByThread(bus, graph.messagesById, readWorkNodes(), edges, derivedByThread, selfId, graph.replySummaries);
+  };
+
+  const command: CommandSpec = {
+    id: 'swarm.feed.filter',
+    title: 'Find in chat',
+    description: 'Filters Omni-Chat by text, @agent, waiting:<target>, about:<node>, cites:<doc>, or tag.',
+    category: 'Chat',
+    icon: 'search',
+    door: 'two-way',
+    capabilities: ['ui.navigate'],
+    argsSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: { q: { type: 'string', maxLength: 512 }, filter: { type: 'string', maxLength: 64 } },
+    },
+    run: (args) => {
+      const prevQ = readRouteParam(paramsSig.peek(), bus.route.peek(), 'q', '');
+      const prevF = readRouteParam(paramsSig.peek(), bus.route.peek(), 'filter', '');
+      const nextQ = typeof args['q'] === 'string' ? args['q'] : (typeof args['filter'] === 'string' ? prevQ : '');
+      const nextF = typeof args['filter'] === 'string' ? args['filter'] : prevF;
+      const apply = (q: string, f: string): void => { box.value = q; setFilterState(q, f, true); };
+      apply(nextQ, nextF);
+      return { value: { q: nextQ, filter: nextF }, undo: () => apply(prevQ, prevF), redo: () => apply(nextQ, nextF) };
+    },
+  };
+
+  const collectUnreadSets = (input: {
+    readonly messages: readonly GraphMessage[];
+    readonly wm: number | null;
+    readonly selfId: string;
+    readonly activeChannel: string;
+    readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
+  }, waitingByThread?: ReadonlyMap<string, readonly RolledWait[]>) => {
+    const replies = input.unreadReplies?.value;
+    const chCursor = readChannelCursor(input.activeChannel, input.wm);
+    void threadStore.state.value;
+    const wp = waitingProjectionOf(waitingByThread);
+    const unreadIds = new Set<string>(), mentionIds = new Set<string>(), seen = new Set<string>();
+    let unreadCount = 0, mentionCount = 0;
+    for (const m of input.messages) {
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      const a = countRootAttention(m, input.wm, input.selfId, replies, chCursor, threadStore, wp);
+      if (a.unread > 0) { unreadIds.add(m.id); unreadCount += a.unread; }
+      if (a.mention > 0) { mentionIds.add(m.id); mentionCount += a.mention; }
+    }
+    return { unreadIds, mentionIds, unreadCount, mentionCount };
+  };
+  const toggleWaiting = (force?: boolean): boolean => {
+    const next = typeof force === 'boolean' ? force : !shortcutsSig.peek().waiting;
+    opts.onBeforeWaitingToggle?.(next);
+    return box.toggleShortcut('waiting', force);
+  };
+  const unreadToggle: Required<ChannelUnreadToggle> = {
+    isActive: () => shortcutsSig.peek().unread,
+    onToggle: () => { box.toggleShortcut('unread'); },
+    isMentionsActive: () => shortcutsSig.peek().mentions,
+    onToggleMentions: () => { box.toggleShortcut('mentions'); },
+    isWaitingActive: () => shortcutsSig.peek().waiting,
+    onToggleWaiting: () => { toggleWaiting(); },
+    getWaitingCount: (channelId: string) => (waitingChannelSig.peek() === channelId ? waitingCountSig.peek() : 0),
+  };
+  const needsWorkQ = (q: string): boolean => IS_WORKING_TOKEN_RE.test(q) || HAS_WORKING_TAG_RE.test(q);
+  const needsWaitQ = (q: string): boolean => HAS_WAITING_TOKEN_RE.test(q) || HAS_WAITING_TAG_RE.test(q);
+
+  return {
+    box,
+    command,
+    qSig,
+    shortcutsSig,
+    unreadToggle,
+    waitingCountSig: waitingCountSig as ReadonlySignal<number>,
+    waitingChannelSig: waitingChannelSig as ReadonlySignal<string>,
+    toggleWaiting,
+    resetWaiting: (): void => setWaiting(0, uiShortcuts.waiting, ''),
+    needsUnreadSig,
+    hasFilterSig,
+    setQuery,
+    setFilterState,
+    clearAll,
+    setHasUnread(v: boolean): void {
+      if (hasUnreadSig.peek() !== v) hasUnreadSig.value = v;
+    },
+    setActiveThreads(byThread: ReadonlyMap<string, unknown>): void {
+      const prev = activeThreadsSig.peek();
+      if (prev.size === byThread.size) {
+        let same = true;
+        for (const k of byThread.keys()) if (!prev.has(k)) { same = false; break; }
+        if (same) return;
+      }
+      activeThreadsSig.value = byThread.size === 0 ? EMPTY_ID_SET : new Set(byThread.keys());
+    },
+    filterMessages(input: {
+      readonly messages: readonly GraphMessage[];
+      readonly graph: StoreGraphProjection;
+      readonly wm: number | null;
+      readonly selfId: string;
+      readonly activeChannel: string;
+      readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
+    }) {
+      const q = qSig.value;
+      const shortcuts = shortcutsSig.value;
+      const hasFilter = q.trim().length > 0 || hasShortcut(shortcuts);
+      if (!hasFilter) return { q, shortcuts, hasFilter, filterKey: `${q}\0`, filtered: input.messages };
+      const eng = chatFilterEngineSig.value;
+      const filterKey = `${q}\0${serializeChatFilter(shortcuts)}`;
+      const needUn = needsUnreadSig.value;
+      const waitingByThread = needUn || shortcuts.waiting || (Boolean(eng) && needsWaitQ(q))
+        ? readWaitingByThread(input.graph, input.selfId)
+        : undefined;
+      const unread = needUn ? collectUnreadSets(input, waitingByThread) : undefined;
+      if (!eng) {
+        const needEng = shortcuts.working || needsWorkQ(q) || needsWaitQ(q) || q.includes('#');
+        if (needEng) requestChatFilterEngine();
+        const base = hasShortcut(shortcuts) && !shortcuts.working
+          ? input.messages.filter((m) =>
+              (shortcuts.unread && Boolean(unread?.unreadIds.has(m.id)))
+              || (shortcuts.mentions && Boolean(unread?.mentionIds.has(m.id)))
+              || (shortcuts.waiting && Boolean(waitingByThread?.get(m.id)?.some((r) => r.isMe))))
+          : input.messages;
+        const filtered = needEng ? base : filterOmniMessages(base, q, input.graph.repliesByRoot);
+        return { q, shortcuts, hasFilter, filterKey, filtered };
+      }
+      const workingIds = shortcuts.working || needsWorkQ(q) ? computeWorkingIds(input.messages, input.graph) : undefined;
+      const filtered = eng.filterChatMessages(input.messages, q, shortcuts, {
+        repliesByRoot: input.graph.repliesByRoot,
+        ...(unread ? { unreadIds: unread.unreadIds, mentionIds: unread.mentionIds } : {}),
+        ...(workingIds ? { workingIds } : {}),
+        ...(waitingByThread ? { waitingByThread } : {}),
+        selfId: input.selfId,
+      });
+      return { q, shortcuts, hasFilter, filterKey, filtered };
+    },
+    start(readSnapshot: (needUnread?: boolean) => {
+      readonly messages: readonly GraphMessage[];
+      readonly graph: StoreGraphProjection;
+      readonly wm: number | null;
+      readonly selfId: string;
+      readonly activeChannel: string;
+      readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
+    }): void {
+      registerFeedPageSearch({
+        wrap,
+        signal: sig,
+        filterActive: hasFilterSig,
+        getFilter: () => qSig.peek(),
+        applyFilter: (q) => {
+          topbar.dismiss(q.trim().length > 0 || hasShortcut(shortcutsSig.peek()));
+          navigateSwarm(doc, bus, ctx, { view: 'chat', q }, { replace: true });
+        },
+        clearFilter: () => { topbar.dismiss(false); clearAll(false); },
+        onOpen: () => { ensureGoals(); requestChatFilterEngine(); },
+        readState: () => {
+          const eng = chatFilterEngineSig.value;
+          const snap = readSnapshot(true);
+          if (!eng) {
+            return { messages: snap.messages, selfId: snap.selfId, repliesByRoot: snap.graph.repliesByRoot, unreadIds: EMPTY_ID_SET, workingIds: EMPTY_ID_SET, waitingByThread: EMPTY_WAITING_MAP };
+          }
+          const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
+          const { unreadIds, mentionIds } = collectUnreadSets(snap, waitingByThread);
+          const workingIds = computeWorkingIds(snap.messages, snap.graph);
+          const messages = eng.filterChatMessages(snap.messages, qSig.value, shortcutsSig.value, {
+            repliesByRoot: snap.graph.repliesByRoot, unreadIds, mentionIds, workingIds, waitingByThread, selfId: snap.selfId,
+          });
+          return { messages, selfId: snap.selfId, repliesByRoot: snap.graph.repliesByRoot, unreadIds, workingIds, waitingByThread };
+        },
+      });
+      effect(() => {
+        const inChat = inChatSig.value;
+        const q = qSig.value;
+        const sc = shortcutsSig.value;
+        const rawF = serializeChatFilter(sc);
+        const hasFilter = hasFilterSig.value;
+        const hasUnread = hasUnreadSig.value;
+        if (q !== lastRouteQ) {
+          lastRouteQ = q;
+          untrack(() => {
+            if (box.value !== q && (!inChat || doc.activeElement !== box.inputElement)) box.value = q;
+          });
+        }
+        if (rawF !== lastRouteFilter) {
+          lastRouteFilter = rawF;
+          uiShortcuts = parseChatFilter(rawF);
+        }
+        const show = topbar.sync({ inChat, hasFilter, hasUnread });
+        const needFull = show || (inChat && (hasFilter || box.observed));
+        if (!needFull && !(inChat && (opts.onWaitingSync || opts.trackWaiting))) {
+          if (!inChat && authBlockedSig.value) setWaiting(0, false, '');
+          else opts.onWaitingSync?.({ active: uiShortcuts.waiting, count: waitingCountSig.peek() });
+          box.shortcuts = buildChatFilterShortcuts(uiShortcuts);
+          return;
+        }
+        if (needFull || !opts.getWaitingByThread) ensureGoals();
+        const snap = readSnapshot(needFull);
+        const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
+        const waiting = countViewerWaiting(snap.messages, waitingByThread);
+        setWaiting(waiting, uiShortcuts.waiting, snap.activeChannel);
+        if (!needFull) {
+          box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { waiting });
+          return;
+        }
+        const { unreadCount, mentionCount } = collectUnreadSets(snap, waitingByThread);
+        const workingSet = computeWorkingIds(snap.messages, snap.graph);
+        let working = 0;
+        for (const m of snap.messages) if (workingSet.has(m.id)) working++;
+        box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { unread: unreadCount, mentions: mentionCount, working, waiting });
+      }, { signal: sig, owner: ctx.owner });
     },
   };
 }

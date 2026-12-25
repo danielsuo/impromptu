@@ -6,6 +6,12 @@ import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { auditForcedColorsPaddingBox, auditLayoutDensity } from '../../../../ui/tests/density_audit.ts';
+import {
+  auditDisclosureRoundtrip,
+  auditOverlayRoundtrip,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -46,6 +52,7 @@ const HTML = `<!doctype html><html lang="en"><head>
 <script type="importmap">{"imports":{"@imp/core/":"/core/","@imp/components/":"/components/","@imp/theme":"/theme/index.js","@imp/theme/":"/theme/"}}</script>
 <link rel="stylesheet" href="/theme/boot.css" />
 <link rel="stylesheet" href="/theme/theme.css" />
+<link rel="stylesheet" href="/theme/themes/terminal-one-dark.css" />
 <link rel="stylesheet" href="/components/button.css" />
 <link rel="stylesheet" href="/components/badge.css" />
 <link rel="stylesheet" href="/components/chip.css" />
@@ -57,6 +64,7 @@ const HTML = `<!doctype html><html lang="en"><head>
 <link rel="stylesheet" href="/components/input.css" />
 <link rel="stylesheet" href="/components/markdown.css" />
 <link rel="stylesheet" href="/components/plot.css" />
+<link rel="stylesheet" href="/components/section.css" />
 <link rel="stylesheet" href="/components/select.css" />
 <link rel="stylesheet" href="/components/sheet.css" />
 <link rel="stylesheet" href="/components/skeleton.css" />
@@ -93,7 +101,7 @@ import { registerPageSearchHost, findPageSearch } from '/components/omnibox_help
 import * as tasksPlugin from '/tasks/index.js';
 import * as tasksOffline from '/tasks/tasks_offline.js';
 
-theme.setUserPrefs({ theme: 'terminal-one-dark', colorScheme: 'dark' });
+theme.setTheme({ theme: 'terminal-one-dark', scheme: 'dark' });
 let cls = 0;
 new PerformanceObserver((list) => {
   for (const e of list.getEntries()) {
@@ -233,6 +241,7 @@ window.__tp = {
   findSearch: () => findPageSearch(boardSlot.querySelector('.imp-tasks-shell')),
   emitDelta: (ev) => { for (const fn of [...deltaSubs]) fn(ev); },
   setSync: (patch) => { sync.value = { ...sync.peek(), ...patch }; },
+  setTheme: (patch) => theme.setTheme(patch, { persist: false }),
   peekPipeline: (win = '24h', scopeOverride) => {
     const sc = tasksOffline.resolveTasksCacheScope({ client, cache: offlineCache, scope: scopeOverride ?? cacheScope, viewer });
     return tasksOffline.peekTasksPage(client, offlineCache, tasksOffline.tasksPipelineCacheKey(win, '', sc.storeId), sc);
@@ -240,7 +249,7 @@ window.__tp = {
 };
 </script></body></html>`;
 
-type Mode = 'healthy' | 'unhealthy' | 'disabled';
+type Mode = 'healthy' | 'unhealthy' | 'disabled' | 'dense' | 'empty';
 
 describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome missing' : false }, () => {
   let server: ReturnType<typeof createServer> | null = null;
@@ -269,6 +278,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
   let failNextControl = false;
   let holdNextPipeGet = false;
   let releasePipeGet: (() => void) | null = null;
+  let failNextPipeGet = false;
   let liveTitleSuffix = '';
 
   const resetState = (m: Mode): void => {
@@ -412,6 +422,66 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     };
   };
 
+  const buildDensePipeline = (win: string, src: string) => {
+    const base = buildPipeline(win);
+    const allItems = [
+      { id: 'task-122', title: 'R8: Whole-codebase `[workspace.lints]`, strict `tsconfig.base.json`', executor_id: 'local', source_id: 'feedback', source_label: 'Feedback', stage: 'in_review', stage_label: 'In Review', raw_status: 'in_review', priority: 1, stage_age_ms: 62_100_000, change_ref: 'pr/1051', dispatch_parked: false, conflict_peeled: true, blocks_count: 0 },
+      { id: 'task-413', title: 'Fix empty [read cursor](https://example.com) wipe on boot', executor_id: 'local', source_id: 'tasks', source_label: 'Tasks', stage: 'in_review', stage_label: 'In Review', raw_status: 'in_review', priority: 1, stage_age_ms: 382_000, change_ref: 'pr/9', dispatch_parked: false, conflict_peeled: true, blocks_count: 0 },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        id: `task-a${i}`, title: `Active pipeline task ${i}`, executor_id: 'local', source_id: i % 2 === 0 ? 'feedback' : 'tasks', source_label: i % 2 === 0 ? 'Feedback' : 'Tasks', stage: i === 0 ? 'queued' : 'working', stage_label: i === 0 ? 'Queued' : 'Working', raw_status: i === 0 ? 'todo' : 'in_progress', priority: 2, stage_age_ms: 120_000, queued_bucket: i === 0 ? 'ready' : null, dispatch_parked: false, conflict_peeled: false, blocks_count: 0,
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `task-d${i}`, title: `Blocked dep task ${i}`, executor_id: 'local', source_id: 'tasks', source_label: 'Tasks', stage: 'queued', stage_label: 'Queued', raw_status: 'todo', priority: 2, stage_age_ms: 300_000, queued_bucket: 'dag_waiting', dispatch_parked: false, conflict_peeled: false, blocks_count: 0,
+      })),
+      ...Array.from({ length: 101 }, (_, i) => ({
+        id: `task-l${i}`, title: `Landed task ${i}`, executor_id: 'local', source_id: 'tasks', source_label: 'Tasks', stage: 'landed', stage_label: 'Landed', raw_status: 'done', priority: 2, stage_age_ms: 600_000, dispatch_parked: false, conflict_peeled: false, blocks_count: 0,
+      })),
+    ];
+    const items = src && src !== 'all' ? allItems.filter((it) => it.source_id === src) : allItems;
+    return {
+      ...base,
+      source: src || 'all',
+      summary: {
+        ...base.summary,
+        active_wip: 15, queued: 5, ready: 1, dag_waiting: 4, oldest_ready_age_ms: 10_980_000,
+        working: 7, in_review: 2, in_flight: 9, workers_active: 7, workers_max: 20, reviewers_active: 2,
+        approved: 0, approved_in_batch: 0, approved_waiting_batch: 0, submitted: 1,
+        promoting_target_tip: 1_234_567_891, live_promoted_rev: 1_234_567_890,
+        landed_in_window: 101, landed_today: 101, changes_per_hr: 4.21,
+        bottleneck_stage: 'working', bottleneck_reason: '7 item(s) in Working (oldest 56m)',
+        cycle_sample_count: 101, median_cycle_ms: 11_220_000, p90_cycle_ms: 31_020_000,
+      },
+      stages: [
+        { id: 'queued', label: 'Queued', count: 5, median_dwell_ms: 35_800, p90_dwell_ms: 15_900_000 },
+        { id: 'working', label: 'Working', count: 7, median_dwell_ms: 2_628_000, p90_dwell_ms: 5_220_000 },
+        { id: 'in_review', label: 'In Review', count: 2, median_dwell_ms: 407_000, p90_dwell_ms: 1_113_000 },
+        { id: 'approved', label: 'Approved', count: 0, median_dwell_ms: 712_000, p90_dwell_ms: 3_660_000 },
+        { id: 'submitted', label: 'Submitted', count: 1, median_dwell_ms: 377_000, p90_dwell_ms: 791_000 },
+        { id: 'landed', label: 'Landed', count: 101, median_dwell_ms: null, p90_dwell_ms: null },
+      ],
+      lane_health: {
+        ...base.lane_health,
+        submit_lane: { configured: true, controls_enabled: true, state: 'idle', paused: false, queued: 0, in_batch: 0, waiting_batch: 0, active: 0, active_prep: null, baseline_red: null, backoff_until_ms: null, consecutive_errors: 0, last_error: null, batches: [] },
+        promote_lane: { configured: true, controls_enabled: true, state: 'promoting', paused: false, promoting: 1, target_tip: 1_234_567_891, live_promoted_rev: 1_234_567_890, blocked_culprit_rev: null, last_error: null },
+        merge_train: { window: win, batches_assembled: 15, batches_submitted: 7, batches_promoted: 7, pass_pct: 47, tasks_peeled: 2, last_batch_id: '41' },
+      },
+      items,
+      sources: [
+        { id: 'feedback', label: 'Feedback', active_count: 4, landed_count: 35, stale: false },
+        { id: 'health:coordination-axioms', label: 'Health:coordination Axioms', active_count: 0, landed_count: 0, stale: false },
+        { id: 'tasks', label: 'Tasks', active_count: 11, landed_count: 66, stale: false },
+      ],
+      pressure_series: {
+        bucket_ms: 3_600_000,
+        buckets: [
+          { ts_ms: now - 7_200_000, label: '07:00', total: 10, by_stage: { queued: 3, working: 4, in_review: 1, approved: 1, submitted: 1 } },
+          { ts_ms: now - 3_600_000, label: '17:00', total: 12, by_stage: { queued: 4, working: 5, in_review: 1, approved: 1, submitted: 1 } },
+          { ts_ms: now, label: '03:00', total: 15, by_stage: { queued: 5, working: 7, in_review: 2, approved: 0, submitted: 1 } },
+        ],
+      },
+    };
+  };
+
   const send = (method: string, params: Record<string, unknown> = {}): Promise<unknown> =>
     new Promise((res, rej) => {
       const id = nextId++;
@@ -471,10 +541,17 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       if (path === '/favicon.ico') { res.writeHead(204); res.end(); return; }
       if (path === '/api/tasks/pipeline' && req.method === 'GET') {
         const win = u.searchParams.get('window') ?? '24h';
-        const etag = `W/"tp-${mode}-${win}-${rev}"`;
+        const src = u.searchParams.get('source') ?? 'all';
+        const etag = `W/"tp-${mode}-${win}-${src}-${rev}"`;
         const inm = req.headers['if-none-match'] ?? null;
         const reply = () => {
           if (res.destroyed) return;
+          if (failNextPipeGet) {
+            failNextPipeGet = false;
+            pipeGets.push({ window: win, inm, status: 500 });
+            json(500, { error: 'Simulated pipeline fetch error' });
+            return;
+          }
           if (inm === etag) {
             pipeGets.push({ window: win, inm, status: 304 });
             res.writeHead(304, { etag, 'cache-control': 'private, no-cache', vary: 'Accept-Encoding, Cookie, Authorization' });
@@ -482,7 +559,12 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
             return;
           }
           pipeGets.push({ window: win, inm, status: 200 });
-          json(200, buildPipeline(win), { etag, 'cache-control': 'private, no-cache', vary: 'Accept-Encoding, Cookie, Authorization' });
+          const body = mode === 'dense'
+            ? buildDensePipeline(win, src)
+            : mode === 'empty'
+              ? { ...buildPipeline(win), items: [], pressure_series: { buckets: [] }, throughput_series: { buckets: [] } }
+              : buildPipeline(win);
+          json(200, body, { etag, 'cache-control': 'private, no-cache', vary: 'Accept-Encoding, Cookie, Authorization' });
         };
         if (holdNextPipeGet) {
           holdNextPipeGet = false;
@@ -1079,6 +1161,375 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     assert.equal(wipe.leaked, false);
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(pipeGets.length, getsBeforeWipe, 'no refetch while auth_required');
+
+    assert.deepEqual(badHttp, [], 'zero 404/503 HTTP responses');
+    assert.deepEqual(errors, [], 'zero uncaught page errors');
+  });
+
+  it('keeps dense mobile/desktop layout compact, aligned, accessible, and interaction-complete', async () => {
+    const shotDir = process.env['IMP_TASKS_PIPELINE_SCREENSHOT_DIR'] ?? '';
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    resetState('dense');
+    await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+    // Loading skeleton parity on cold mobile fetch.
+    holdNextPipeGet = true;
+    await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'skeleton'`, 'cold skeleton');
+    const skel = await evalJs<{ band: number; trends: number }>(`(() => ({
+      band: Math.round(document.querySelector('.tp-skel-wrap > [data-slot="band"]').getBoundingClientRect().height),
+      trends: Math.round(document.querySelector('.tp-skel-wrap > [data-slot="trends"]').getBoundingClientRect().height),
+    }))()`);
+    releasePipeGet?.();
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'content'`, 'dense loaded');
+    await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+
+    const probeCompact = () => evalJs<{
+      font: string; tbH: number; tbMidSkew: number; tbFlushErr: number; tbPainted: number[];
+      pipeH: number; stageH: number; laneH: number; trendsH: number; trendsTag: string; trendsOpen: boolean;
+      trendsText: string; submitRowCount: number; promoteRowCount: number; reasonVisible: boolean;
+      dotVisible: boolean; trunc: string[]; tabRowCount: number; tabFlushErr: number; tabBorder: number;
+      codeCount: number; nestedLinks: number; badgeEndSkew: number; allOverlaps: number;
+      smallHits: string[]; maxAlignErr: number; overflow: number; tabular: boolean;
+      badgeHeights: number[]; cycleSub: string;
+    }>(`(() => {
+      const root = document.querySelector('.tp-root');
+      const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+      const tb = root.querySelector('.tp-toolbar');
+      const card = root.querySelector('.tp-pipeline-card');
+      const tbBtns = [...tb.querySelectorAll('button')].filter((b) => !b.closest('[hidden]') && b.getBoundingClientRect().width > 0);
+      const mids = tbBtns.map((b) => { const r = b.getBoundingClientRect(); return r.top + r.height / 2; });
+      const paintedH = (b) => {
+        const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
+        return cs.backgroundClip === 'padding-box'
+          ? Math.round(r.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth))
+          : Math.round(r.height);
+      };
+      const cr = card.getBoundingClientRect();
+      const tbLeft = Math.min(...tbBtns.map((b) => b.getBoundingClientRect().left));
+      const tbRight = Math.max(...tbBtns.map((b) => b.getBoundingClientRect().right));
+      const rowCnt = (sel) => new Set([...root.querySelectorAll(sel)].map((e) => Math.round(e.getBoundingClientRect().top))).size;
+      const trunc = [...root.querySelectorAll('.tp-stage-label, .tp-lane-name, .tp-lane-val')]
+        .filter((e) => e.clientWidth > 0 && e.scrollWidth > e.clientWidth + 1)
+        .map((e) => e.textContent.trim() + ':' + e.scrollWidth + '>' + e.clientWidth);
+      const ic = root.querySelector('.tp-items-card').getBoundingClientRect();
+      const tabs = root.querySelector('.tp-items-tabs');
+      const tr = tabs.getBoundingClientRect();
+      const tcs = getComputedStyle(tabs);
+      const rtl = getComputedStyle(root).direction === 'rtl';
+      const ends = [...root.querySelectorAll('.tp-item-stage')].map((e) => rtl ? e.getBoundingClientRect().left : e.getBoundingClientRect().right);
+      const visBtns = [...root.querySelectorAll('button')].filter((b) => {
+        if (b.closest('[hidden], .tp-lane-drawer, .tp-lane-sheet')) return false;
+        const r = b.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      let allOverlaps = 0;
+      const smallHits = [];
+      const coarse = matchMedia('(any-pointer: coarse)').matches;
+      for (let i = 0; i < visBtns.length; i++) {
+        const a = visBtns[i].getBoundingClientRect();
+        if (coarse && (a.width < 43.5 || a.height < 43.5)) {
+          smallHits.push((visBtns[i].className || visBtns[i].textContent.trim()) + ':' + Math.round(a.width) + 'x' + Math.round(a.height));
+        }
+        for (let j = i + 1; j < visBtns.length; j++) {
+          const b = visBtns[j].getBoundingClientRect();
+          if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 &&
+              Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) allOverlaps++;
+        }
+      }
+      const tiles = [...root.querySelectorAll('.tp-stage-tile')];
+      const lanes = [...root.querySelectorAll('.tp-lane-cell')];
+      let maxAlignErr = 0;
+      for (let i = 0; i < 5; i++) {
+        const sr = tiles[i].getBoundingClientRect(), lr = lanes[i].getBoundingClientRect();
+        maxAlignErr = Math.max(maxAlignErr, Math.abs(sr.left - lr.left), Math.abs(sr.width - lr.width));
+      }
+      const trends = root.querySelector('[data-section="trends"]');
+      return {
+        font: getComputedStyle(root).fontFamily,
+        tbH: Math.round(tb.getBoundingClientRect().height),
+        tbMidSkew: Math.max(...mids) - Math.min(...mids),
+        tbFlushErr: Math.max(Math.abs(tbLeft - cr.left), Math.abs(tbRight - cr.right)),
+        tbPainted: tbBtns.map(paintedH),
+        pipeH: Math.round(cr.height),
+        stageH: Math.round(root.querySelector('.tp-stage-grid').getBoundingClientRect().height),
+        laneH: Math.round(root.querySelector('.tp-lane-bar').getBoundingClientRect().height),
+        trendsH: Math.round(trends.getBoundingClientRect().height),
+        trendsTag: trends.tagName,
+        trendsOpen: trends.hasAttribute('open'),
+        trendsText: trends.querySelector('[data-part="header"]')?.textContent ?? trends.textContent ?? '',
+        submitRowCount: rowCnt('[data-lane-cell="submit"] .tp-lane-btn'),
+        promoteRowCount: rowCnt('[data-lane-cell="promote"] .tp-lane-btn'),
+        reasonVisible: getComputedStyle(root.querySelector('[data-stage="queued"] .tp-stage-reason')).display !== 'none',
+        dotVisible: root.querySelector('[data-stage="queued"] .tp-dot').getBoundingClientRect().width > 0,
+        trunc,
+        tabRowCount: rowCnt('.tp-items-tabs [role="tab"]'),
+        tabFlushErr: Math.max(Math.abs(tr.left - (ic.left + 1)), Math.abs(tr.right - (ic.right - 1))),
+        tabBorder: parseFloat(tcs.borderTopWidth) + parseFloat(tcs.borderLeftWidth) + parseFloat(tcs.borderRightWidth),
+        codeCount: root.querySelectorAll('.tp-item-title code').length,
+        nestedLinks: root.querySelectorAll('.tp-item-row a').length,
+        badgeEndSkew: ends.length ? Math.max(...ends) - Math.min(...ends) : 0,
+        allOverlaps,
+        smallHits,
+        maxAlignErr,
+        overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, sc.scrollWidth - sc.clientWidth, root.scrollWidth - root.clientWidth),
+        tabular: getComputedStyle(root.querySelector('.tp-stage-count')).fontVariantNumeric.includes('tabular-nums'),
+        badgeHeights: [...root.querySelectorAll('.tp-count, .tp-item-pri, .tp-item-stage')].map((e) => Math.round(e.getBoundingClientRect().height)),
+        cycleSub: root.querySelector('.tp-cycle-sub')?.textContent?.trim() ?? '',
+      };
+    })()`);
+
+    const c443 = await probeCompact();
+    assert.match(c443.font, /monospace/i, 'terminal-one-dark monospace loaded');
+    assert.ok(Math.abs(skel.band - c443.pipeH) <= 2, `skeleton band ${skel.band} vs pipe ${c443.pipeH}`);
+    assert.ok(Math.abs(skel.trends - c443.trendsH) <= 2, `skeleton trends ${skel.trends} vs trends ${c443.trendsH}`);
+    assert.equal(c443.trendsTag, 'IMP-SECTION');
+    assert.equal(c443.trendsOpen, false, 'Trends & Dwell collapsed by default');
+    assert.match(c443.trendsText, /24h · 7 items in Working \(oldest 56m\)/);
+    assert.doesNotMatch(c443.trendsText, /item\(s\)/);
+    assert.equal(c443.codeCount, 2, 'inline markdown backticks rendered as <code>');
+    assert.equal(c443.nestedLinks, 0, 'zero nested <a> inside item row button');
+    assert.equal(c443.tabular, true);
+    assert.match(c443.cycleSub, /p90\s+8h 37m/);
+
+    const densityCdp = { eval: evalJs, send };
+    for (const vp of [
+      { w: 375, h: 812, mobile: true },
+      { w: 443, h: 862, mobile: true },
+      { w: 1024, h: 768, mobile: false },
+      { w: 1440, h: 900, mobile: false },
+    ]) {
+      await send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: vp.mobile ? 2 : 1, mobile: vp.mobile });
+      await send('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', density: 1, textScale: 1 }); document.documentElement.dir = 'ltr'; document.querySelector('imp-section.tp-trends-card').open = false; new Promise((r) => setTimeout(() => requestAnimationFrame(r), 80))`);
+      const c = await probeCompact();
+      const tag = `dense@${vp.w}`;
+      assert.ok(c.overflow <= 0, `${tag} overflow=${c.overflow}`);
+      assert.ok(c.tbMidSkew <= 2, `${tag} single-row toolbar skew=${c.tbMidSkew}`);
+      assert.ok(c.tbFlushErr <= 4, `${tag} toolbar flush err=${c.tbFlushErr}`);
+      assert.equal(c.submitRowCount, 1, `${tag} Submit actions side-by-side`);
+      assert.equal(c.promoteRowCount, 1, `${tag} Promote actions side-by-side`);
+      assert.equal(c.tabRowCount, 1, `${tag} single-row item tabs`);
+      assert.ok(c.badgeEndSkew <= 1, `${tag} aligned trailing badges skew=${c.badgeEndSkew}`);
+      assert.ok(c.badgeHeights.every((h) => h >= 20 && h <= 24), `${tag} badges=${c.badgeHeights.join(',')}`);
+      assert.equal(c.allOverlaps, 0, `${tag} 0 hit-box overlaps`);
+      assert.deepEqual(c.smallHits, [], `${tag} >=44px coarse hits`);
+      assert.ok(c.maxAlignErr <= 1, `${tag} 1:1 align err=${c.maxAlignErr}`);
+      assert.deepEqual(c.trunc, [], `${tag} zero truncated stage/lane labels`);
+      if (vp.mobile) {
+        assert.ok(c.tbH <= 46, `${tag} toolbar height=${c.tbH}`);
+        assert.ok(c.tbPainted.every((h) => h >= 28 && h <= 34), `${tag} painted toolbar=${c.tbPainted.join(',')}`);
+        assert.ok(Math.max(...c.tbPainted) - Math.min(...c.tbPainted) <= 2, `${tag} uniform toolbar painted=${c.tbPainted.join(',')}`);
+        assert.ok(c.laneH <= 90, `${tag} compact 1-row lane bar=${c.laneH}`);
+        assert.ok(c.stageH <= 56, `${tag} compact stage strip=${c.stageH}`);
+        assert.equal(c.reasonVisible, false, `${tag} mark-only stage flag on mobile`);
+        assert.equal(c.dotVisible, true, `${tag} non-color stage dot visible`);
+        assert.ok(c.tabFlushErr <= 1, `${tag} flush item tabs err=${c.tabFlushErr}`);
+        assert.equal(c.tabBorder, 0, `${tag} zero nested item-tab box border`);
+      } else {
+        assert.equal(c.reasonVisible, true, `${tag} desktop shows stage reason`);
+      }
+
+      // Expanded Trends & Dwell: embedded borderless <imp-plot>, canvas-first, 1-row legend, aligned dwell bars.
+      await evalJs(`document.querySelector('imp-section.tp-trends-card').open = true; new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 240))`);
+      const exp = await evalJs<{
+        embedded: boolean; border: number; canvasFirst: boolean; legendRows: number[];
+        legendOverflow: number; plotPainted: number[]; plotMinHit: number; plotTopSkew: number; dwellSkew: number;
+        dwellHeadH: number; overflow: number;
+      }>(`(() => {
+        const plots = [...document.querySelectorAll('.tp-trends-card imp-plot')];
+        const pBtns = [...document.querySelectorAll('.tp-trends-card imp-plot button')].filter((b) => !b.hidden);
+        const painted = pBtns.map((b) => {
+          const r = b.getBoundingClientRect(), cs = getComputedStyle(b);
+          return cs.backgroundClip === 'padding-box'
+            ? Math.round(r.height - parseFloat(cs.borderTopWidth) - parseFloat(cs.borderBottomWidth))
+            : Math.round(r.height);
+        });
+        const tracks = [...document.querySelectorAll('.tp-dwell-track')].map((t) => t.getBoundingClientRect());
+        const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+        return {
+          embedded: plots.every((p) => p.hasAttribute('data-embedded')),
+          border: Math.max(...plots.map((p) => parseFloat(getComputedStyle(p).borderTopWidth))),
+          canvasFirst: plots.every((p) => p.querySelector('.st').getBoundingClientRect().top < p.querySelector('header').getBoundingClientRect().top),
+          legendRows: plots.map((p) => new Set([...p.querySelectorAll('header button')].filter((b) => !b.hidden).map((b) => Math.round(b.getBoundingClientRect().top))).size),
+          legendOverflow: Math.max(...plots.map((p) => { const h = p.querySelector('header'); return h.scrollWidth - h.clientWidth; })),
+          plotPainted: painted,
+          plotMinHit: Math.min(...pBtns.flatMap((b) => { const r = b.getBoundingClientRect(); return [r.width, r.height]; })),
+          plotTopSkew: Math.abs(plots[0].querySelector('.st').getBoundingClientRect().top - plots[1].querySelector('.st').getBoundingClientRect().top),
+          dwellSkew: Math.max(
+            Math.max(...tracks.map((t) => t.left)) - Math.min(...tracks.map((t) => t.left)),
+            Math.max(...tracks.map((t) => t.width)) - Math.min(...tracks.map((t) => t.width)),
+          ),
+          dwellHeadH: Math.round(document.querySelector('[data-trend="dwell"] .tp-h3').getBoundingClientRect().height),
+          overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, sc.scrollWidth - sc.clientWidth),
+        };
+      })()`);
+      assert.equal(exp.embedded, true, `${tag} data-embedded`);
+      assert.equal(exp.border, 0, `${tag} borderless embedded plot`);
+      assert.equal(exp.canvasFirst, true, `${tag} canvas above legend`);
+      assert.ok(exp.dwellSkew <= 1, `${tag} aligned dwell bars skew=${exp.dwellSkew}`);
+      assert.ok(exp.dwellHeadH <= 20, `${tag} single-line dwell heading=${exp.dwellHeadH}`);
+      assert.ok(exp.overflow <= 0, `${tag} expanded overflow=${exp.overflow}`);
+      if (vp.mobile) {
+        assert.deepEqual(exp.legendRows, [1, 1], `${tag} single-row mobile plot legend`);
+        assert.ok(exp.plotMinHit >= 43.5, `${tag} plot coarse hit=${exp.plotMinHit}`);
+        assert.ok(exp.plotPainted.every((h) => h <= 26), `${tag} plot painted=${exp.plotPainted.join(',')}`);
+      } else {
+        assert.ok(exp.legendOverflow <= 0, `${tag} unclipped desktop plot legend overflow=${exp.legendOverflow}`);
+        assert.ok(exp.legendRows.every((r) => r <= 3), `${tag} compact desktop legend rows=${exp.legendRows.join(',')}`);
+      }
+      if (vp.w === 1440) assert.ok(exp.plotTopSkew <= 1, `1440 aligned plot canvases skew=${exp.plotTopSkew}`);
+
+      // Density + WCAG AA audit (dark & light at 443 and 1440; dark at 375 and 1024).
+      for (const scheme of (vp.w === 443 || vp.w === 1440 ? ['dark', 'light'] : ['dark']) as ReadonlyArray<'dark' | 'light'>) {
+        await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: ${JSON.stringify(scheme)} }); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const rep = await auditLayoutDensity(densityCdp, {
+          name: `${tag}-${scheme}`,
+          mobile: vp.mobile,
+          scopeSelector: '#pane-tasks',
+          scrollerSelector: '#pane-tasks .imp-tasks-scroll',
+          chromeSelectors: ['#topbar'],
+          minContentRatio: vp.mobile ? 0.65 : 0.75,
+          rowGroups: [{ label: 'items', selector: '.tp-item-row', maxHeightPx: vp.mobile ? 52 : 40 }],
+          badgeSelector: '.tp-count, .tp-item-pri, .tp-item-stage',
+          maxBadgeHeightPx: 24,
+          checkHitTargets: vp.mobile,
+          hitScopeSelector: '.tp-root',
+          hitOverlapSelectors: ['.tp-toolbar', '.tp-stage-grid', '.tp-lane-bar', '.tp-items-tabs'],
+          checkFontFloor: true,
+          checkContrast: true,
+          clsMode: 'none',
+        });
+        assert.equal(rep.ok, true, `${tag}-${scheme} density failures: ${JSON.stringify(rep.failures)}`);
+      }
+      if (vp.w === 443) {
+        await send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+        const fc = await auditForcedColorsPaddingBox(densityCdp, '.tp-root');
+        assert.deepEqual(fc.filter((s) => s.thickOpaqueBorder), [], '0 thick opaque padding-box borders in forced-colors');
+        await send('Emulation.setEmulatedMedia', { features: [] });
+      }
+      if (shotDir && (vp.w === 375 || vp.w === 443 || vp.w === 1440)) {
+        await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark' }); new Promise((r) => requestAnimationFrame(r))`);
+        const cap = await send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+        writeFileSync(resolve(shotDir, `tp_dense_${vp.w}_expanded.png`), Buffer.from(cap.data, 'base64'));
+      }
+    }
+
+    // Filtered single-row toolbar + source filter + gutter parity + 320px fallback + scaling matrix.
+    for (const w of [375, 443] as const) {
+      await send('Emulation.setDeviceMetricsOverride', { width: w, height: w === 375 ? 812 : 862, deviceScaleFactor: 1, mobile: true });
+      await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+      await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', density: 1, textScale: 1 }); document.documentElement.dir = 'ltr';`);
+      await evalJs(`window.__tp.navigate({ scope: 'feedback' }, { replace: true })`);
+      await waitFor(`document.querySelectorAll('[data-pipeline-item]').length === 1 && !document.querySelector('[data-action="clear-pipeline-filters"]').hidden`, `source filtered @${w}`);
+      const cf = await probeCompact();
+      assert.ok(cf.tbH <= 46 && cf.tbMidSkew <= 2 && cf.overflow <= 0 && cf.allOverlaps === 0, `filtered toolbar @${w}: ${JSON.stringify({ tbH: cf.tbH, skew: cf.tbMidSkew, ov: cf.overflow, ol: cf.allOverlaps })}`);
+      assert.deepEqual(cf.smallHits, [], `filtered hits @${w}`);
+      await clickTrusted('[data-action="clear-pipeline-filters"]');
+      await waitFor(`!window.__tp.getParams().scope && document.querySelectorAll('[data-pipeline-item]').length === 2`, `source cleared @${w}`);
+
+      // Gutter parity across Global, Explore, Pipeline.
+      const padOf = () => evalJs<string>(`(() => { const cs = getComputedStyle(document.querySelector('#pane-tasks .imp-tasks-scroll')); return cs.paddingInlineStart + '/' + cs.paddingInlineEnd; })()`);
+      const pPipe = await padOf();
+      await evalJs(`window.__tp.navigate({ tab: 'global' }, { replace: true })`);
+      assert.equal(await padOf(), pPipe, `Global gutter parity @${w}`);
+      await evalJs(`window.__tp.navigate({ tab: 'explore' }, { replace: true })`);
+      assert.equal(await padOf(), pPipe, `Explore gutter parity @${w}`);
+      await evalJs(`window.__tp.navigate({ tab: 'pipeline' }, { replace: true })`);
+      await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'content'`, `back to pipeline @${w}`);
+    }
+
+    for (const [w, h, mobile] of [[320, 568, true], [375, 812, true], [443, 862, true], [1440, 900, false]] as const) {
+      await send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile });
+      await send('Emulation.setTouchEmulationEnabled', mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      const presets = w === 320
+        ? [[1, 1]] as const
+        : [[0.85, 1], [1.15, 1], [1, 1.25]] as const;
+      for (const [density, textScale] of presets) {
+        for (const dir of ['ltr', 'rtl'] as const) {
+          await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', density: ${density}, textScale: ${textScale} }); document.documentElement.dir = ${JSON.stringify(dir)}; new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          const sc = await probeCompact();
+          const st = `${w}/d${density}/t${textScale}/${dir}`;
+          assert.ok(sc.overflow <= 0, `${st} overflow=${sc.overflow}`);
+          assert.equal(sc.allOverlaps, 0, `${st} overlaps=${sc.allOverlaps}`);
+          assert.deepEqual(sc.smallHits, [], `${st} smallHits`);
+          assert.ok(sc.maxAlignErr <= 1, `${st} alignErr=${sc.maxAlignErr}`);
+          assert.equal(sc.tabRowCount, 1, `${st} tabRowCount=${sc.tabRowCount}`);
+        }
+      }
+    }
+    await evalJs(`window.__tp.setTheme({ theme: 'terminal-one-dark', scheme: 'dark', density: 1, textScale: 1 }); document.documentElement.dir = 'ltr';`);
+
+    // Interaction completeness: disclosure, source select, mobile sheet, desktop drawer/KPI, RTL tablist keys, kpi focus restore.
+    const trendsTrig = 'imp-section.tp-trends-card [data-part="trigger"]';
+    await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 1, mobile: true });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await evalJs(`document.querySelector('imp-section.tp-trends-card').open = false; new Promise((r) => setTimeout(r, 200))`);
+    const disc443 = await auditDisclosureRoundtrip({ send }, { label: 'trends-443-touch', triggerSelector: trendsTrig, modality: 'touch', hitTarget: 'icon', keyboard: true });
+    assert.equal(disc443.ok, true, formatRoundtripReport(disc443));
+    const sel443 = await auditOverlayRoundtrip({ send }, { label: 'source-select-443-touch', triggerSelector: '.tp-source-select .imp-select-trigger', overlaySelector: '.tp-source-select[open]', modality: 'touch', requireAriaExpanded: true });
+    assert.equal(sel443.ok, true, formatRoundtripReport(sel443));
+    const sheet443 = await auditOverlayRoundtrip({ send }, { label: 'breaker-sheet-443-touch', triggerSelector: '[data-lane="breaker"]', overlaySelector: '.tp-lane-sheet[open]', closeButtonSelector: '.tp-lane-sheet .imp-sheet-close', modality: 'touch', requireAriaExpanded: true });
+    assert.equal(sheet443.ok, true, formatRoundtripReport(sheet443));
+
+    // Paired stage warning notice surfaces inside Breaker sheet on mobile, and kpi:queued restores focus to visible stage button.
+    await clickTrusted('[data-lane="breaker"]');
+    await waitFor(`document.querySelector('.tp-lane-sheet')?.dataset.state === 'open'`, 'breaker sheet open');
+    assert.match(await evalJs<string>(`document.querySelector('.tp-lane-sheet .tp-notice')?.textContent ?? ''`), /over 45m SLA/);
+    await pressKey('Escape', 'Escape');
+    await waitFor(`document.querySelector('.tp-lane-sheet')?.dataset.state === 'closed'`, 'breaker sheet closed');
+    await evalJs(`window.__tp.navigate({ focus: 'kpi:queued' }, { replace: true })`);
+    await waitFor(`document.querySelector('.tp-lane-sheet')?.dataset.state === 'open'`, 'kpi:queued sheet open');
+    await pressKey('Escape', 'Escape');
+    await waitFor(`document.querySelector('.tp-lane-sheet')?.dataset.state === 'closed'`, 'kpi:queued sheet closed');
+    assert.equal(await evalJs<string | null>(`document.activeElement?.getAttribute('data-stage-filter') ?? null`), 'queued');
+
+    // Whole-row tap on Trends subtitle toggles disclosure; section=trends auto-expands and respects manual close across SSE.
+    await evalJs(`document.querySelector('imp-section.tp-trends-card').open = false; new Promise((r) => setTimeout(r, 150))`);
+    await clickTrusted('.tp-trends-sub');
+    await waitFor(`document.querySelector('imp-section.tp-trends-card').open === true`, 'subtitle tap opened trends');
+    await clickTrusted('.tp-trends-sub');
+    await waitFor(`document.querySelector('imp-section.tp-trends-card').open === false`, 'subtitle re-tap closed trends');
+    await evalJs(`window.__tp.navigate({ section: 'trends' }, { replace: true })`);
+    await waitFor(`document.querySelector('imp-section.tp-trends-card').open === true`, 'section=trends auto-expanded');
+    await clickTrusted(trendsTrig);
+    await waitFor(`document.querySelector('imp-section.tp-trends-card').open === false`, 'manual close trends');
+    rev += 1;
+    await evalJs(`window.__tp.emitDelta({ kind: 'resync', ops: [] }); new Promise((r) => setTimeout(r, 250))`);
+    assert.equal(await evalJs<boolean>(`document.querySelector('imp-section.tp-trends-card').open`), false, 'SSE keeps manual collapse');
+
+    // RTL-aware tablist arrow navigation.
+    await evalJs(`document.querySelector('[data-items-tab="action"]').focus()`);
+    await pressKey('ArrowRight', 'ArrowRight');
+    assert.equal(await evalJs<string | null>(`document.activeElement?.getAttribute('data-items-tab') ?? null`), 'active');
+    await evalJs(`document.documentElement.dir = 'rtl'`);
+    await pressKey('ArrowRight', 'ArrowRight');
+    assert.equal(await evalJs<string | null>(`document.activeElement?.getAttribute('data-items-tab') ?? null`), 'action');
+    await evalJs(`document.documentElement.dir = 'ltr'`);
+
+    // 375 touch + 1440 mouse roundtrips.
+    await send('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true });
+    const disc375 = await auditDisclosureRoundtrip({ send }, { label: 'trends-375-touch', triggerSelector: trendsTrig, modality: 'touch', hitTarget: 'icon', keyboard: true });
+    assert.equal(disc375.ok, true, formatRoundtripReport(disc375));
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    const disc1440 = await auditDisclosureRoundtrip({ send }, { label: 'trends-1440-mouse', triggerSelector: trendsTrig, modality: 'mouse', hitTarget: 'icon', keyboard: true });
+    assert.equal(disc1440.ok, true, formatRoundtripReport(disc1440));
+    const drw1440 = await auditOverlayRoundtrip({ send }, { label: 'submit-drawer-1440-mouse', triggerSelector: '[data-lane="submit"]', overlaySelector: '.tp-lane-drawer[open]', closeButtonSelector: '.tp-lane-drawer .imp-drawer-close', modality: 'mouse', requireAriaExpanded: true });
+    assert.equal(drw1440.ok, true, formatRoundtripReport(drw1440));
+    const kpi1440 = await auditOverlayRoundtrip({ send }, { label: 'kpi-drawer-1440-mouse', triggerSelector: '[data-kpi-explain="queued"]', overlaySelector: '.tp-lane-drawer[open]', closeButtonSelector: '.tp-lane-drawer .imp-drawer-close', modality: 'mouse', requireAriaExpanded: true });
+    assert.equal(kpi1440.ok, true, formatRoundtripReport(kpi1440));
+
+    // Empty, error (+ Retry), and cold offline states.
+    resetState('empty');
+    failNextPipeGet = true;
+    await send('Page.navigate', { url: `${origin}/?view=tasks&tab=pipeline` });
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'error'`, 'error state');
+    await clickTrusted('.tp-state-slot button');
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'content' && !document.querySelector('.tp-items-empty').hidden`, 'retry -> empty state');
+    await evalJs(`window.__tp.setSync({ phase: 'offline' }); window.__tp.navigate({ window: '6h' }, { replace: true })`);
+    await waitFor(`document.querySelector('.tp-root')?.dataset.loadState === 'offline'`, 'cold offline state');
 
     assert.deepEqual(badHttp, [], 'zero 404/503 HTTP responses');
     assert.deepEqual(errors, [], 'zero uncaught page errors');

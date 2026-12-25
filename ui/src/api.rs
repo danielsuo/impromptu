@@ -1996,6 +1996,9 @@ async fn handle_post_commit(
     })
     .await?;
     if resp.status().is_success() {
+        if touches_read_markers {
+            crate::feed_cache::invalidate_feed_head_read_markers(&target_store_path);
+        }
         match registry_touch {
             ShellRegistryTouch::Catalog => s.read_cache.invalidate_catalog(),
             ShellRegistryTouch::Channels => s.read_cache.invalidate_mvp_plugins(),

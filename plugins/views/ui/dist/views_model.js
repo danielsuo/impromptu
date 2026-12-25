@@ -26,7 +26,7 @@ const t=(c)=>c.page!==undefined||c.paradigm==='imp.module@1';
 const A=(c,e)=>e!=='local:widgets'&&c.origin!=='builtin'&&c.origin!=='plugin'&&c.ring!=='ring1a'&&c.ring!=='ring1b'&&(c.lifecycle==='active'||c.lifecycle==='deprecated');
 const ue=(c,e)=>A(c,e)&&!t(c);
 const ae=(c)=>c.lifecycle!=='trashed'&&c.lifecycle!=='deleted'&&c.paradigm!=='imp.module@1'&&((c.page===undefined&&(e(c.paradigm)||(c.origin!=='builtin'&&c.origin!=='plugin')))||e(c.paradigm));
-const fe=(c)=>c.lifecycle==='active'&&!t(c)&&(c.supported_surfaces.includes('grid')||c.origin==='user'||c.origin==='workspace_repo');
+const fe=(c)=>c.lifecycle==='active'&&!t(c)&&c.supported_surfaces.includes('grid');
 const le=(r,e)=>(e!==undefined&&t(e.class))||r.owner.startsWith('plugin:');
 const s={builtin: {label: 'Built-in',tone: 'info'},plugin: {label: 'Plugin',tone: 'accent'},workspace_repo: {label: 'Repo',tone: 'warn'},user: {label: 'User',tone: 'neutral'}};
 const F={primary: {label: 'Primary nav',tone: 'accent'},actions: {label: 'Actions nav',tone: 'info'},none: {label: 'Secondary page',tone: 'neutral'}};
@@ -75,7 +75,8 @@ return[];const[r]=e.splice(t,1);if(r)
 e.splice(n,0,r);return e.flatMap((r,i)=>y(r.instance.placement,s).order===i?[]:[{instance_id: r.instance.id,expected_version: r.node_version,tier_deltas: g(r.instance.placement,s,{order: i})}]);}
 function we(t,n,i,s){const e=y(t.instance.placement,n),c=a(i,N),r=a(s,R);return e.grid.col_span===c&&e.grid.row_span===r?null:{instance_id: t.instance.id,expected_version: t.node_version,tier_deltas: g(t.instance.placement,n,{grid: {...e.grid,col_span: c,row_span: r}})}}
 const h=(r)=>r.instance.lifecycle==='active'||r.instance.lifecycle==='constructing';
-const ke=(e,o)=>e.filter((r)=>h(r)&&(!o.workspaceId||r.instance.placement.workspace_id===o.workspaceId)&&(o.surface==='all'||r.instance.surface===o.surface)&&(!o.containerId||r.instance.placement.container_id===o.containerId));
+const ke=(r)=>r.node_version===0&&r.instance.lifecycle==='constructing';
+const xe=(e,o)=>e.filter((r)=>h(r)&&(!o.workspaceId||r.instance.placement.workspace_id===o.workspaceId)&&(o.surface==='all'||r.instance.surface===o.surface)&&(!o.containerId||r.instance.placement.container_id===o.containerId));
 const f={all: 'all',builtin: 'builtin','built-in':'builtin',plugin: 'plugin',user: 'user',workspace_repo: 'workspace_repo',repo: 'workspace_repo'};
 const l={all: 'all',active: 'active',deprecated: 'deprecated',trashed: 'trashed'};
 const D=['user','builtin','plugin','workspace_repo'];
@@ -93,37 +94,37 @@ function Y(s){const e=[];if(s.origin!=='all')
 e.push(`origin:${s.origin}`);if(s.status!=='active')
 e.push(`status:${s.status}`);const t=s.text.trim();if(t)
 e.push(t);return e.join(' ');}
-function xe(p){const e=j(typeof p.q==='string'?p.q:'');const t=e.origin??M(p.origin);const n=e.status??G(p.status);return{origin: t,status: n,text: e.text,query: Y({origin: t,status: n,text: e.text})}}
-function je(s,t,n){if(t.startsWith('origin:')){const o=u(f,t.slice(7));if(o&&o!=='all')
+function je(p){const e=j(typeof p.q==='string'?p.q:'');const t=e.origin??M(p.origin);const n=e.status??G(p.status);return{origin: t,status: n,text: e.text,query: Y({origin: t,status: n,text: e.text})}}
+function qe(s,t,n){if(t.startsWith('origin:')){const o=u(f,t.slice(7));if(o&&o!=='all')
 return{...s,origin: n?o:(s.origin===o?'all':s.origin)}}else if(t.startsWith('status:')){const e=u(l,t.slice(7));if(e&&e!=='active')
 return{...s,status: n?e:(s.status===e?'active':s.status)}}
 return s}
-function qe(t,i){const e={user: 0,builtin: 0,plugin: 0,workspace_repo: 0};const n={deprecated: 0,trashed: 0,all: 0};for(const{class: c}of t){if(c.lifecycle==='deleted')
+function ze(t,i){const e={user: 0,builtin: 0,plugin: 0,workspace_repo: 0};const n={deprecated: 0,trashed: 0,all: 0};for(const{class: c}of t){if(c.lifecycle==='deleted')
 continue;if(i.status==='all'||c.lifecycle===i.status)
 e[c.origin]+=1;if(i.origin==='all'||c.origin===i.origin){n.all+=1;if(c.lifecycle==='deprecated'||c.lifecycle==='trashed')
 n[c.lifecycle]+=1}}
 const r=(id,e,t,n)=>({id,label: e,active: t,...(n>0&&{count: n})});return Object.freeze([...D.map((o)=>r(`origin:${o}`,s[o].label,i.origin===o,e[o])),...V.map(([e,t])=>r(`status:${e}`,t,i.status===e,n[e]))]);}
-function ze(s,o){const e=j(o.q);const n=e.origin??o.origin??'all',t=e.status??o.status??'active',r=e.terms;const i=(x)=>x.page?.nav==='primary'?0:x.page?.nav==='actions'?1:x.page?2:3;return s.filter(({class: c})=>{if((c.lifecycle==='deleted'&&t!=='deleted')||(t!=='all'&&c.lifecycle!==t)||(n!=='all'&&c.origin!==n))
+function Ee(s,o){const e=j(o.q);const n=e.origin??o.origin??'all',t=e.status??o.status??'active',r=e.terms;const i=(x)=>x.page?.nav==='primary'?0:x.page?.nav==='actions'?1:x.page?2:3;return s.filter(({class: c})=>{if((c.lifecycle==='deleted'&&t!=='deleted')||(t!=='all'&&c.lifecycle!==t)||(n!=='all'&&c.origin!==n))
 return false;if(!r.length)
 return true;const e=[c.title,c.slug,c.description,c.paradigm,c.id,c.plugin??'',L(c.origin).label,c.page?.nav??''].map((s)=>s.toLowerCase());return r.every((t)=>e.some((f)=>f.includes(t)));}).sort((a,b)=>(i(a.class)-i(b.class))||(a.class.page&&b.class.page?a.class.page.nav_order-b.class.page.nav_order:0)||a.class.title.localeCompare(b.class.title)||a.class.slug.localeCompare(b.class.slug));}
 function w(i,r,s){const e=i.trim();if(!e)
 return{kind: 'none'};const t=s.find((r)=>r.instance.id===e);if(t)
 return{kind: 'instance',instance: t,cls: r.find((c)=>c.class.id===t.instance.class_id)};const n=r.find((c)=>c.class.id===e||c.class.slug===e);return n?{kind: 'class',cls: n}:{kind: 'missing',id: e}}
-const Ee=(p)=>(typeof p['view']==='string'&&p['view'].startsWith('v_')?p['view'].trim():'');
-function Te(n,r,i,t){if(n){const e=t.find((r)=>r.instance.placement.page_slug===n&&r.instance.surface==='page'&&h(r));if(e&&(!r||e.instance.id===r))
+const Te=(p)=>(typeof p['view']==='string'&&p['view'].startsWith('v_')?p['view'].trim():'');
+function Ne(n,r,i,t){if(n){const e=t.find((r)=>r.instance.placement.page_slug===n&&r.instance.surface==='page'&&h(r));if(e&&(!r||e.instance.id===r))
 return w(e.instance.id,i,t);if(!r){const e=t.find((r)=>r.instance.placement.page_slug===n);return e?w(e.instance.id,i,t):{kind: 'missing',id: n}}}
 return w(r,i,t);}
-const Ne=(t,n)=>{const i=t.instance,e=n?.class.lifecycle;return!h(t)||i.surface!=='page'||Boolean(i.detached_snapshot)||(e!==undefined&&e!=='active'&&e!=='deprecated');};
-const Re=(i,t,e)=>`Surface: ${i.surface==='page'&&i.placement.page_slug?`page (?view=${i.placement.page_slug}, nav=${i.placement.page_nav??'none'})`:i.surface} · ${t}: ${e.grid.col_span}×${e.grid.row_span} · #${e.order}`;
-const Ie=(e,t)=>(e.instance.upgrade_policy==='pin_version'&&e.instance.pinned_class_version)||t?.class.lkg_version||t?.class.class_version||1;
-function Se(e,t){const v=t===undefined?e.default:t;return v==null?'':e.type==='string_list'&&Array.isArray(v)?v.map(String).join(', '):String(v);}
-function Oe(r,e,i){if(e.type==='boolean'){if(typeof i==='boolean')
+const Re=(t,n)=>{const i=t.instance,e=n?.class.lifecycle;return!h(t)||i.surface!=='page'||Boolean(i.detached_snapshot)||(e!==undefined&&e!=='active'&&e!=='deprecated');};
+const Ie=(i,t,e)=>`Surface: ${i.surface==='page'&&i.placement.page_slug?`page (?view=${i.placement.page_slug}, nav=${i.placement.page_nav??'none'})`:i.surface} · ${t}: ${e.grid.col_span}×${e.grid.row_span} · #${e.order}`;
+const Se=(e,t)=>(e.instance.upgrade_policy==='pin_version'&&e.instance.pinned_class_version)||t?.class.lkg_version||t?.class.class_version||1;
+function Oe(e,t){const v=t===undefined?e.default:t;return v==null?'':e.type==='string_list'&&Array.isArray(v)?v.map(String).join(', '):String(v);}
+function Ue(r,e,i){if(e.type==='boolean'){if(typeof i==='boolean')
 return{ok: true,value: i};const s=i.trim().toLowerCase();return!s&&!e.required?{ok: true}:s==='true'||s==='false'?{ok: true,value: s==='true'}:{ok: false,error: `${r}: true/false`}}
 const n=String(i),t=n.trim();if(!t)
 return e.required&&e.default===undefined?{ok: false,error: `${r} required`}:e.type==='string'&&e.required?{ok: true,value: ''}:{ok: true};if(e.type==='number'){const n=Number(t);return!Number.isFinite(n)||(e.min!==undefined&&n<e.min)||(e.max!==undefined&&n>e.max)?{ok: false,error: `${r} out of range`}:{ok: true,value: n}}
 if(e.type==='string_list')
 return{ok: true,value: n.split(',').map((s)=>s.trim()).filter(Boolean)};return e.enum?.length&&!e.enum.some((e)=>String(e)===n)?{ok: false,error: `${r} must be in ${e.enum.join(', ')}`}:{ok: true,value: n}}
-function Ue(n,e,r=false){const t=e.trim();if(!t)
+function Ae(n,e,r=false){const t=e.trim();if(!t)
 return r?{ok: true,value: {}}:{ok: false,error: `${n} required`};let p;try{p=JSON.parse(t);}catch(e){return{ok: false,error: `${n}: ${e instanceof Error?e.message:String(e)}`}}
 if(!o(p)||Object.keys(p).some(c))
 return{ok: false,error: `${n} must be a plain JSON object`};return{ok: true,value: p}}
@@ -137,14 +138,14 @@ if(!c(k))
 f[k]=Object.hasOwn(t,k)?{...e,default: t[k]}:e;e['form']=f}
 return e}
 const W=/-filter-\d+$/;
-function Ae(t){const s=new Map();const i=(r)=>{if(!o(r))
+function Fe(t){const s=new Map();const i=(r)=>{if(!o(r))
 return;const t=typeof r['id']==='string'?r['id']:'';const n=o(r['bind'])?r['bind']:null;if(r['tag']==='imp-select'&&W.test(t)&&n?.['scope']==='param'){const e=n['default'];s.set(t,e==null?'':String(e));}
 const e=r['children'];if(Array.isArray(e))
 for(const k of e)
 i(k);};const e=t;i(e['root']);if(Array.isArray(e['nodes']))
 for(const n of e['nodes'])
 i(n);return s}
-function Fe(o,s,u,a){const t=new Map();const r=(a,b)=>{const s=a.trim(),d=b.trim();if(!s||!d)
+function Le(o,s,u,a){const t=new Map();const r=(a,b)=>{const s=a.trim(),d=b.trim();if(!s||!d)
 return null;if(s===d)
 return`${ERR_VIEW_LINK_CYCLE}: self-link '${s}'`;let e=t.get(s);if(!e)
 t.set(s,e=new Set());e.add(d);return null};const n=(t,e,n)=>{if(n){const e=r(n,t);if(e)
@@ -165,7 +166,7 @@ function q(n,t){const m=n.selection;if(!m)
 return[];if(t)
 return Object.hasOwn(m,t)?(m[t]??[]):[];if(Object.hasOwn(m,'human:owner'))
 return m['human:owner']??[];const e=Object.keys(m).filter((k)=>!c(k));return e.length===1?(m[e[0]]??[]):[]}
-function Le(t,f,l){const i=t.instance.id,r={...t.instance.param_values},n={...t.instance.filter_state};if(t.instance.detached_snapshot)
+function Ce(t,f,l){const i=t.instance.id,r={...t.instance.param_values},n={...t.instance.filter_state};if(t.instance.detached_snapshot)
 return{paramValues: r,filterState: n,linkedFrom: [],activeSelection: []};const s=new Map(f.filter(h).map((r)=>[r.instance.id,r])),o=new Set();let a=[];const u=t.follows_selection_of&&t.follows_selection_of!==i?s.get(t.follows_selection_of):undefined;if(u){o.add(u.instance.id);const e=a=q(u.instance,l),f=e[0],t=f?.field?.trim();if(f){n['selected_id']=f.id;if(e.length>1)
 n['selected_ids']=e.map((s)=>s.id);if(t&&!c(t))
 n[t]=f.value??f.id}}
@@ -182,7 +183,7 @@ if(b.target_instance===i)
 e(b.from_instance||r.instance.id,b);for(const b of t.instance.link_bindings??[])
 if(b.from_instance&&(!b.target_instance||b.target_instance===i))
 e(b.from_instance,b);return{paramValues: r,filterState: n,linkedFrom: [...o].sort(),activeSelection: a}}
-function Ce(r,i,t,n){const e={...r};if(t>=n)
+function He(r,i,t,n){const e={...r};if(t>=n)
 return e;for(const m of i??[]){const p=m.param;if(m.from_version<t||m.to_version>n||c(p))
 continue;if(m.op==='rename'&&m.to_param&&!c(m.to_param)&&Object.hasOwn(e,p)){const v=e[p];delete e[p];if(!Object.hasOwn(e,m.to_param))
 e[m.to_param]=v}else if(m.op==='set_default'&&m.default_value!==undefined&&!Object.hasOwn(e,p))
@@ -191,33 +192,33 @@ delete e[p];else if(m.op==='map_value'&&m.value_map&&Object.hasOwn(e,p)){const k
 e[p]=m.value_map[k];else if(m.default_value!==undefined)
 e[p]=m.default_value}}
 return e}
-const He=(a,b)=>({added: b.capabilities.filter((c)=>!a.capabilities.includes(c)),removed: a.capabilities.filter((c)=>!b.capabilities.includes(c))});
-function Pe(t){const f=t.frozen_document;if(!o(f))
+const Pe=(a,b)=>({added: b.capabilities.filter((c)=>!a.capabilities.includes(c)),removed: a.capabilities.filter((c)=>!b.capabilities.includes(c))});
+function De(t){const f=t.frozen_document;if(!o(f))
 return{paradigm: 'unknown'};if(f['frozen_paradigm']==='imp.frame@1')
 return{paradigm: 'imp.frame@1',title: typeof f['title']==='string'?f['title']:t.source_class_id};if(f['schemaVersion']===1&&(o(f['root'])||typeof f['root']==='string'))
 return{paradigm: 'imp.doc@1',doc: B(f)};if(f['v']===1&&Array.isArray(f['atoms']))
 return{paradigm: 'imp.view@1',spec: f};const c=f['content'],p=f['path'],e=f['empty_label'];return typeof c==='string'||typeof p==='string'?{paradigm: 'imp.markdown@1',...(typeof c==='string'&&{content: c}),...(typeof p==='string'&&{path: p}),...(typeof e==='string'&&{emptyLabel: e})}:{paradigm: 'unknown'}}
-const De=(r)=>r.kind==='nodes'?`nodes${r.tags?.length?` (${r.tags.join(', ')})`:''}`:r.kind==='events'?'events':`${r.kind} ${(r.table??r.edge_kind??r.path??r.endpoint)??'—'}`;
+const Ve=(r)=>r.kind==='nodes'?`nodes${r.tags?.length?` (${r.tags.join(', ')})`:''}`:r.kind==='events'?'events':`${r.kind} ${(r.table??r.edge_kind??r.path??r.endpoint)??'—'}`;
 const K={in_sync: {label: 'Mirror in sync',tone: 'ok'},missing_on_disk: {label: 'Mirror missing',tone: 'warn'},drifted_on_disk: {label: 'Mirror drifted',tone: 'warn'},disabled: {label: 'No disk mirror',tone: 'neutral'}};
-const Ve=(s)=>K[s];
+const Me=(s)=>K[s];
 function X(t){const e=t&&typeof t==='object'?t.code:undefined;return typeof e==='string'&&e.startsWith('E_')?e:O.exec(J(t))?.[1]}
 const J=(e)=>(e instanceof Error&&e.message?e.message:String(e));
-const Me=(e)=>Boolean(e&&typeof e==='object'&&e.name==='AbortError');
+const Ge=(e)=>Boolean(e&&typeof e==='object'&&e.name==='AbortError');
 const Q=(e)=>{const s=e&&typeof e==='object'?e.status:0;return typeof s==='number'&&Number.isFinite(s)?s:0};
-const Ge=(e)=>Q(e)===409||['E_CONFLICT','E_VERSION_CONFLICT','E_CAS_CONFLICT',ERR_PLAN_STALE].includes(X(e)??'');
-const Ye=(t,r,i,s,n='')=>{const c=t.class;const e=[c.id,t.owner,t.node_version,c.class_version,c.lkg_version,c.staged_version,c.lifecycle,c.origin,c.paradigm,c.page?.nav,c.title,c.description,+c.tainted,r,+i,+s];if(n)
+const Ye=(e)=>Q(e)===409||['E_CONFLICT','E_VERSION_CONFLICT','E_CAS_CONFLICT',ERR_PLAN_STALE].includes(X(e)??'');
+const Be=(t,r,i,s,n='')=>{const c=t.class;const e=[c.id,t.owner,t.node_version,c.class_version,c.lkg_version,c.staged_version,c.lifecycle,c.origin,c.paradigm,c.page?.nav,c.title,c.description,+c.tainted,r,+i,+s];if(n)
 e.push(n);return e.join('|');};
-const Be=(t,n)=>{const e=Object.entries(t);return e.length<=n?{...t}:Object.fromEntries(e.slice(-n));};
-const We='Describe the view you want:\n'+'• Layout (grid, table, split)\n'+'• Data model (sources, fields)\n'+'• Behaviors (sort, actions)\n'+'• Inputs (filters, params)';
+const We=(t,n)=>{const e=Object.entries(t);return e.length<=n?{...t}:Object.fromEntries(e.slice(-n));};
+const Ke='Describe the view you want:\n'+'• Layout (grid, table, split)\n'+'• Data model (sources, fields)\n'+'• Behaviors (sort, actions)\n'+'• Inputs (filters, params)';
 const b=/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 const Z=/^(?:imp::)?[a-z0-9_-]+$/;
 function _(e){const s=e.toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^[^a-z]+/,'').slice(0,48).replace(/[-_]+$/,'');return p(s)?s:''}
-function Ke(e){const s=(e??'').trim().toLowerCase().replace(/^(?:channel:|[>#])/,'').trim();return s&&s!=='main'&&s.length<=64&&Z.test(s)?s:''}
-function Xe(u){const r=u.prompt.replace(b,'').trim();if(!r)
+function Xe(e){const s=(e??'').trim().toLowerCase().replace(/^(?:channel:|[>#])/,'').trim();return s&&s!=='main'&&s.length<=64&&Z.test(s)?s:''}
+function Je(u){const r=u.prompt.replace(b,'').trim();if(!r)
 return null;const i=(v)=>(v??'').replace(b,'').replace(/\s+/g,' ').trim();const s=i(u.workspaceId)||DEFAULT_WORKSPACE_ID;const e=i(u.name);const n=i(u.slug);const t=(n&&p(n)?n:'')||_(n||e);const o=['Create a new view using the `views` skill, `ui_construct`, and `view_class_save`.',`Workspace: ${s}`,...(e?[`Title: ${e}`]:[]),...(t?[`Slug: ${t}`]:[]),...(!e||!t?['Derive a concise title and slug when omitted.']:[]),'',r].join('\n');return{prompt: r,workspaceId: s,...(e?{titleHint: e}:{}),...(t?{slugHint: t}:{}),body: o}}
-const Je=(e,t=false)=>e.key==='Enter'&&(e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&!e.defaultPrevented&&!t&&!e.isComposing&&e.keyCode!==229;
-function Qe(t,n,r){const id=p(n)?n:'my-view',e=r.trim()||'My View';if(t==='imp.markdown@1')
+const Qe=(e,t=false)=>e.key==='Enter'&&(e.metaKey||e.ctrlKey)&&!e.altKey&&!e.shiftKey&&!e.defaultPrevented&&!t&&!e.isComposing&&e.keyCode!==229;
+function Ze(t,n,r){const id=p(n)?n:'my-view',e=r.trim()||'My View';if(t==='imp.markdown@1')
 return{v: 1,title: e,content: `## ${e}\n\nNotes.`,empty_label: 'No notes yet.'};if(t==='imp.frame@1')
 return{title: e,protocol: 'imp',module_ts: `document.body.append(Object.assign(document.createElement('p'),{textContent:${JSON.stringify(e)}}));\n`};if(t==='imp.doc@1'){return{schemaVersion: 1,id,title: e,capabilities: {capabilities: ['ui.read']},root: {id: 'root',tag: 'imp-stack',props: {direction: 'column',gap: '2'},children: [{id: 'note',tag: 'imp-callout',props: {tone: 'info',title: e}}]}}}
 return{v: 1,id,title: e,layout: 'stack',sources: {items: {read: {Nodes: {tags: ['task'],limit: 100}}}},params: {},actions: {},capabilities: ['store.read:nodes'],atoms: [{id: 'total',kind: 'metric_chip',source: 'items',label: 'Tasks',agg: 'count',unit: 'tasks',explain: 'Task nodes (up to 100).',empty_label: '0 tasks'}]}}
-export{r as MAX_VIEW_SOURCES,T as MAX_GRID_SPAN,N as MAX_DASHBOARD_COLS,R as MAX_DASHBOARD_ROWS,I as isValidPageSlug,$ as defaultPageSlugForClass,ee as TIER_COLUMNS,te as VIEW_SURFACES,ne as VIEW_PARADIGMS,p as isValidSlug,re as viewsSnapKey,ie as renderCacheKey,se as isClassTainted,e as isDeclarativeParadigm,oe as isPageBackedClass,t as isModuleClass,A as isClassDeletable,ue as isClassEditable,ae as isClassForkable,fe as isClassInstantiable,le as isProjectedPageInstance,L as describeOriginBadge,ce as describeNavBadge,he as describeNavPinOverride,C as pageDefaultsStorageKey,pe as deletedViewLocalTargets,de as formatCrossAppImpact,ve as configurablePageParams,me as buildOpenPageIntent,H as countViewSources,ge as checkViewSourcesLimit,ye as resolveEffectiveManifest,y as resolveTierPlacement,P as sortInstancesForTier,be as buildReorderMoves,we as buildResizeMove,h as isLiveInstance,ke as filterDashboardInstances,M as parseViewOrigin,G as parseViewStatus,j as parseViewsFilterQuery,Y as formatViewsFilterQuery,xe as resolveViewsFilterParams,je as applyViewsFilterShortcut,qe as buildViewsFilterShortcuts,ze as filterClasses,w as resolveSelection,Ee as readPromotedPageSlug,Te as resolveEffectiveSelection,Ne as isPromotedInstanceStale,Re as formatPlacementSummary,Ie as effectiveInstanceVersion,Se as formatParamValue,Oe as parseParamInput,Ue as parseJsonObject,B as applyInstanceParamsToDoc,Ae as collectDocFilterSelectDefaults,Fe as checkLinkCycles,q as readPrincipalSelection,Le as resolveLinkedInstanceState,Ce as previewParamMigrations,He as diffCapabilityManifests,Pe as classifyDetachedSnapshot,De as formatSharedSource,Ve as describeMirrorState,X as parseViewErrorCode,J as formatErrorMessage,Me as isAbortError,Q as viewErrorStatus,Ge as isViewConflictError,Ye as classRowSig,Be as trimRecordLru,We as VIEW_PROMPT_PLACEHOLDER,_ as deriveViewSlug,Ke as normalizeReplyChannel,Xe as buildViewClassRequest,Je as isViewPromptSubmitKey,Qe as starterSpecForParadigm};
+export{r as MAX_VIEW_SOURCES,T as MAX_GRID_SPAN,N as MAX_DASHBOARD_COLS,R as MAX_DASHBOARD_ROWS,I as isValidPageSlug,$ as defaultPageSlugForClass,ee as TIER_COLUMNS,te as VIEW_SURFACES,ne as VIEW_PARADIGMS,p as isValidSlug,re as viewsSnapKey,ie as renderCacheKey,se as isClassTainted,e as isDeclarativeParadigm,oe as isPageBackedClass,t as isModuleClass,A as isClassDeletable,ue as isClassEditable,ae as isClassForkable,fe as isClassInstantiable,le as isProjectedPageInstance,L as describeOriginBadge,ce as describeNavBadge,he as describeNavPinOverride,C as pageDefaultsStorageKey,pe as deletedViewLocalTargets,de as formatCrossAppImpact,ve as configurablePageParams,me as buildOpenPageIntent,H as countViewSources,ge as checkViewSourcesLimit,ye as resolveEffectiveManifest,y as resolveTierPlacement,P as sortInstancesForTier,be as buildReorderMoves,we as buildResizeMove,h as isLiveInstance,ke as isPendingInstance,xe as filterDashboardInstances,M as parseViewOrigin,G as parseViewStatus,j as parseViewsFilterQuery,Y as formatViewsFilterQuery,je as resolveViewsFilterParams,qe as applyViewsFilterShortcut,ze as buildViewsFilterShortcuts,Ee as filterClasses,w as resolveSelection,Te as readPromotedPageSlug,Ne as resolveEffectiveSelection,Re as isPromotedInstanceStale,Ie as formatPlacementSummary,Se as effectiveInstanceVersion,Oe as formatParamValue,Ue as parseParamInput,Ae as parseJsonObject,B as applyInstanceParamsToDoc,Fe as collectDocFilterSelectDefaults,Le as checkLinkCycles,q as readPrincipalSelection,Ce as resolveLinkedInstanceState,He as previewParamMigrations,Pe as diffCapabilityManifests,De as classifyDetachedSnapshot,Ve as formatSharedSource,Me as describeMirrorState,X as parseViewErrorCode,J as formatErrorMessage,Ge as isAbortError,Q as viewErrorStatus,Ye as isViewConflictError,Be as classRowSig,We as trimRecordLru,Ke as VIEW_PROMPT_PLACEHOLDER,_ as deriveViewSlug,Xe as normalizeReplyChannel,Je as buildViewClassRequest,Qe as isViewPromptSubmitKey,Ze as starterSpecForParadigm};
