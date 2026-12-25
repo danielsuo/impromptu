@@ -44,6 +44,7 @@ const {
   sanitizeFrameToolDescription,
   validateFrameToolSchema,
 } = await import('../components/frame.ts');
+const { FRAME_CHORDS } = await import('../core/transports/frame.ts');
 const { THEME_TOKEN_NAMES, getResolvedTheme } = await import('../theme/index.ts');
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
@@ -382,6 +383,9 @@ describe('M4-D <imp-canvas-annotator>, purity, LOC/bundle budgets, prod manifest
     assert.ok(frameRs.includes('pub fn resolve_request_origin_with'), 'resolve_request_origin_with must support proxy headers');
     assert.ok(frameRs.includes('async fn frame_http_routes_enforce_auth_csrf_csp_single_use_fetch_metadata_and_proxy'));
     assert.ok(frameRs.includes('Mod+Shift+p') && frameRs.includes('Mod+Shift+f') && frameRs.includes('Shift+F6'));
+    assert.ok(frameRs.includes("sendChord('prev','Mod+'+k)") && frameRs.includes('IS_MAC'), 'bootstrap must platform-gate Mod+1..9 forwarding');
+    for (let slot = 1; slot <= 9; slot++) assert.equal(FRAME_CHORDS.has(`Mod+${slot}`), true, `FRAME_CHORDS missing Mod+${slot}`);
+    assert.equal(FRAME_CHORDS.has('Mod+0'), false, 'FRAME_CHORDS must exclude sacred Mod+0');
     assert.ok(frameRs.includes('pub fn revoke_principal'));
     assert.ok(!frameRs.includes('imp-frame-v1'));
 

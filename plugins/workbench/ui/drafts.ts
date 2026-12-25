@@ -226,8 +226,10 @@ export function buildDraftRows(
     if (!isVisibleOmniboxDraft(key, draft)) continue;
     const { th, tk, ch, sp } = parseKey(key);
     const o = draft.origin;
-    const targetLabel = o?.targetLabel
-      || (th ? `Thread #${formatThreadShortId(th)}` : tk ? `Task ${formatThreadShortId(tk)}` : ch || sp?.[1] || 'Omni');
+    const targetLabel = draft.channelOverride
+      ? `> ${draft.channelOverride}`
+      : (o?.targetLabel
+        || (th ? `Thread #${formatThreadShortId(th)}` : tk ? `Task ${formatThreadShortId(tk)}` : ch || sp?.[1] || 'Omni'));
     const pg = o
       ? (reg.byId.get(o.view) ?? reg.aliasById.get(o.view)?.page)
       : (th ? findDetail(reg, 'thread') : tk ? findDetail(reg, 'task') : defaultNonDrafts(reg));
@@ -358,7 +360,7 @@ export function mountWorkbenchDrafts(host: HTMLElement, opts: WorkbenchDraftsOpt
         pending.delete(entry);
         const cur = opts.drafts.get(key);
         const next = cur.text || cur.attachments.length
-          ? mergeRestoredDraft(cur, prev.text, prev.attachments, Date.now(), prev.origin)
+          ? mergeRestoredDraft(cur, prev.text, prev.attachments, Date.now(), prev.origin, prev.channelOverride)
           : prev;
         opts.drafts.set(key, next);
         opts.drafts.flush();

@@ -47,7 +47,6 @@ const NESTED_VERTICAL_CHAIN_SCROLLERS: ReadonlyArray<readonly [string, string]> 
   ['plugins/agents/ui/agents.css', '.ag-tape'],
   ['plugins/diff/ui/diff.css', '.df-sym-list'],
   ['plugins/diff/ui/diff.css', '.df-fix-code'],
-  ['plugins/flywheel/ui/flywheel.css', 'imp-flywheel-view imp-plot.fw-plot > .tw'],
   ['plugins/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
   ['plugins/tasks/ui/tasks.css', '.imp-tasks-blocker-pre'],
   ['plugins/tasks/ui/tasks.css', '.imp-tasks-approval-cmd'],

@@ -2418,7 +2418,9 @@ describe(
         releaseMainGate = null;
         store.channelFeedGate = null;
 
-        const expectedIds = ['msg-fw-mention', 'msg-fw-summary', 'msg-fw-unread-root'];
+        // Disjoint priority (task-414): msg-fw-mention holds only an unread @alice reply (mention bucket, @1),
+        // while filter=unread matches the 2 roots in the plain-unread bucket (mail 2).
+        const expectedIds = ['msg-fw-summary', 'msg-fw-unread-root'];
         const readFeedKeys = `(document.querySelector('.swarm-feed imp-feed')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id)`;
         await fw.waitFor(
           `JSON.stringify(${readFeedKeys}) === ${JSON.stringify(JSON.stringify(expectedIds))}`,

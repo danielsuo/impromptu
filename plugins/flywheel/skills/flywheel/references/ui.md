@@ -118,6 +118,39 @@ must be updated in the same change when contracts move.
             `ui/tests/density_audit.ts` (+ `ui/tests/density_audit.test.ts`),
             and `plugins/workbench/ui/tests/layout_density_cdp.test.ts`
             (`IMP_REQUIRE_CDP=1`).
+    -   **UI Interaction Completeness contract**
+        (`ui/skills/ui-interactions/SKILL.md` §7, blocking `P1` in
+        `skills/review/SKILL.md` §2.8.1):
+        -   *(a) Symmetric open/close & dismiss*: 2nd tap/click on a trigger
+            (including an inner `<imp-icon>`) closes and 3rd reopens; sibling
+            triggers switch in 1 tap, or dismiss on 1st outside tap and open on
+            2nd for click-swallowing `<imp-menu>` (1-step programmatic/keyboard
+            retarget). Close via outside/scrim tap, `Escape`, `×`/Cancel, mobile
+            swipe/Back, `Tab`, and item select; sync `aria-expanded` after
+            open/close, restore focus, and leave `0` stuck `inert`,
+            `pointer-events: none`, scroll-lock, or scrims. Imperative
+            `<imp-menu>`/`<imp-popover>` `.show(anchor)` callers set
+            `trigger="manual"` with `.toggle()` or an `.open` + hide/close
+            guard.
+        -   *(b) Modality parity*: Mouse (hover/right-click), coarse touch at
+            `375x812`/`443x862` (`>= 44px` hit boxes), keyboard (`Enter`/
+            `Space`, arrows, `Escape`, `Tab`, IME/modifier safety; bind
+            `<imp-button>` triggers to `imp-action`, not `click` alone), and
+            drag+keyboard parity.
+        -   *(c) Action lifecycle*: `0 ms` optimistic row/count update + working
+            toast + dedup, `Undo`/`<imp-confirm-gate>`, offline/error/`409`
+            rollback + draft safety, SSE `preserveDom`, all 5 states
+            (loading/empty/error/offline/ready), and cleanup on delete.
+        -   *(d) Navigation & context*: URL deep-link/reload/Back, layered
+            `Escape` filter/detail unwind, omnibox, LTR/RTL, themes, and
+            density/text scaling.
+        -   *Executable gates*: `verifiers/doctor.sh`
+            (`ui-interaction-contract`, hard-fail in full and `--ui-only`),
+            `ui/tests/interaction_roundtrip.ts` (+
+            `ui/tests/interaction_roundtrip.test.ts`,
+            `ui/tests/interaction_roundtrip_cdp.test.ts`), and
+            `plugins/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`
+            (`IMP_REQUIRE_CDP=1`).
 
 --------------------------------------------------------------------------------
 

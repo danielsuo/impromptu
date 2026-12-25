@@ -847,9 +847,9 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
 | **Add** | View Instance | Catalog `[+ Add to workspace]`, `/views add <slug>`, or `[Duplicate]` on a tile | `view_instance_create` | `two_way` |
 | **Move** | View Instance | Drag handle / `Alt+Arrow` reorder, resize corner, menu `Move to…` / `Promote to page` / `Demote to split` | `view_instance_move` | `two_way` |
 | **Manipulate** | View Instance | Filter bar, param drawer, saved filter chips, `Pin version` toggle, `Undo` | `view_instance_update` | `two_way` |
-| **Manipulate** | View Class | `"Edit this view…"` prompt, spec inspector, `[Fork as new class]`, `[Revert to vN]` | `view_class_save`, `view_class_fork`, `view_class_revert` | `two_way` *(widening diff -> `one_way` human confirm)* |
+| **Manipulate** | View Class | `"Edit this view…"` prompt, spec inspector, `[Fork view]`, `[Revert to vN]` | `view_class_save`, `view_class_fork`, `view_class_revert` | `two_way` *(widening diff -> `one_way` human confirm)* |
 | **Delete** | View Instance | Tile `×` / menu `Remove view` + undo toast (`30 s` soft-close) | `view_instance_delete` | `two_way` |
-| **Delete** | View Class | Catalog `Delete class…` -> impact preview sheet -> explicit `instance_policy` + `data_policy` -> `<imp-confirm-gate>` | `view_class_delete_plan` (`read`) -> `view_class_delete` (`one_way`) | **`one_way`** *(always human-confirmed; fails closed offline)* |
+| **Delete** | View Class | Catalog `Delete view` -> impact preview sheet -> explicit `instance_policy` + `data_policy` -> `<imp-confirm-gate>` | `view_class_delete_plan` (`read`) -> `view_class_delete` (`one_way`) | **`one_way`** *(always human-confirmed; fails closed offline)* |
 
 <!-- mdformat on -->
 
@@ -858,7 +858,7 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
 ### 6.1 Add: Create, Instantiate, Clone & Compose
 
 1.  **Create Class (live choreography):** When a user requests a new view in
-    chat, the omnibox, or the catalog's minimal prompt-first `New View Class`
+    chat, the omnibox, or the catalog's minimal prompt-first `New View`
     dialog (single `<imp-textarea>` prompting for layout, data model, behaviors,
     and inputs; `0 ms` close with morphing working `<imp-toast>`, offline
     fail-closed gate, scope-wiped draft preservation on failure, canonical
@@ -938,7 +938,7 @@ Every lifecycle verb works identically via direct UI manipulation and via typed
             instance **LKG-pinned** at its previous compatible `vN`
             (`upgrade_policy = "pin_version"`, `pinned_class_version = vN`) and
             display a calm non-blocking banner
-            (`"Class updated to vN+1: parameter changes needed"`) with
+            (`"View updated to vN+1: parameter changes needed"`) with
             `[Review & Migrate]` and `[Stay on vN]`.
     -   **Capability-widening update** (adding any `state.write*`,
         `plugin.action*`, `one_way` action, `imp.frame@1` escalation, or new
@@ -968,12 +968,19 @@ with different `DoorClass` tiers, blast radii, and data-ownership guarantees.
     `ClosedPaneEntry`), and shows a reversible `[Undo]` toast. Restoring before
     expiry recovers the exact placement, `param_values`, and `filter_state`.
 3.  **Final cleanup on expiry (or explicit `force_close`):** Transitions
-    `lifecycle = closed`, deletes `placed_in` and `follows_selection` edges,
-    reaps instance-scoped `owns_trigger` cron jobs via host-mediated
-    `store_delete_trigger` / `RPC_TRIGGER_DELETE`
-    (`plugins/cron/src/trigger.rs`, zero sibling Cargo edge), wipes ephemeral
-    `block:${instanceId}:*` keys in `imp-ui-v2` IDB, and deregisters any dynamic
-    `/?view=v_<slug>` page/omnibox entry owned solely by that instance.
+    `lifecycle = closed`, strips residual `view:*` index tags from the closed
+    instance and external `view:instance:<id>` tags across Store nodes (never
+    deleting or modifying shared node bodies or non-`view:` tags), deletes
+    `instance_of`, `placed_in`, and inbound/outbound `follows_selection` edges,
+    prunes inbound `link_bindings` on sibling `ViewInstance`s, detaches
+    `instance_id` / `view:instance:<id>` on surviving overlays (soft-close
+    stashes these in `view_deletion_journal` for lossless `[Undo]` restore
+    before TTL expiry), reaps instance-scoped `owns_trigger` cron jobs via
+    host-mediated `store_delete_trigger` / `RPC_TRIGGER_DELETE`
+    (`plugins/cron/src/trigger.rs`, zero sibling Cargo edge), wipes persisted
+    `block:${instanceId}:*` ephemeral keys, and deregisters any dynamic
+    `/?view=v_<slug>` page/nav/slash/omnibox entry owned solely by that
+    instance.
 
 #### 6.4.2 Deleting a View Class (`view_class_delete`, `DoorClass::OneWay`)
 
@@ -993,6 +1000,13 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
         Store records (`view_record`, `view_annotation`, `view_saved_filter`,
         `view_rollup`), view-owned Markdown files (`owned_data.markdown_paths`),
         and disk spec mirror (`disk_mirror_path`).
+    -   `cross_app_impact`: symmetric enumeration (included in `plan_hash`) of
+        every cross-app Store reference created under `owns_tags = ["view:",
+        "view_data_orphaned:"]` — external nodes tagged `view:<slug>` (never
+        colliding with reserved `view:class|slug|collection|surface|workspace|
+        instance|target:*`), `view:slug:<slug>`, `view:class:<class_id>`, or
+        `view:instance:<instance_id>`, plus inbound sibling `link_bindings` /
+        `follows_selection` edges and instance-scoped overlay bindings.
     -   `shared_reads_untouched[]`: explicit list of queried shared Store tags,
         edges, and tables confirmed **never modified or purged**.
     -   `registered_surfaces[]`: block catalog IDs, dynamic `[[ui.pages]]`
@@ -1009,7 +1023,7 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
     | Policy Axis | Allowed Values | Behavior & Safety Guarantee |
     |---|---|---|
     | **`instance_policy`** *(how to handle `live_instances`)* | `block_if_active` *(default)* | Fail closed with `E_VIEW_CLASS_IN_USE` if any live/pinned instance exists. |
-    | | `detach_snapshot` | Freeze each live instance into a read-only `detached_snapshot` (zero mutating commands, `"Class deleted: read-only snapshot"` badge, `[Remove]` button) and unlink `instance_of`. |
+    | | `detach_snapshot` | Freeze each live instance into a read-only `detached_snapshot` (zero mutating commands, `"View deleted: read-only snapshot"` badge, `[Remove]` button) and unlink `instance_of`. |
     | | `cascade_remove` | Remove all authorized live instances cleanly (reaping instance bindings/routes). In `MultiUser`, never cascades another principal's personal pinned instances unless `Owner`/`Admin` passes `include_other_principals: true`. |
     | **`data_policy`** *(applies **only** to `view_owned` artifacts; **never** to `shared_read_only`)* | `retain` *(default)* | Leave all `view_owned` Store records and Markdown files intact; tag orphaned Store records `view_data_orphaned:<class_id>` so they stay queryable, exportable, or adoptable. |
     | | `export_then_purge` | Write a timestamped portable JSON + Markdown archive under `<ui_dir>/exports/<slug>-<ts>/` before executing `trash_then_purge`. |
@@ -1029,14 +1043,28 @@ execute a deterministic, crash-safe **Three-Phase Protocol**:
         `view_class` to `trashed` (or `deleted`); executes `instance_policy` on
         all listed `view_instance` nodes; pauses/deletes `owns_trigger` cron
         triggers; applies `data_policy` tags/deletes strictly to `view_owned`
-        Store records (never touching `shared_reads`); emits
+        Store records (never touching `shared_reads`); atomically strips
+        cross-app `view:<slug>`, `view:slug:<slug>`, `view:class:<class_id>`,
+        deregistered `view:v_<page>`, and cascaded `view:instance:<id>` tags
+        (stashing them in `view_deletion_journal.stashed_tag_refs` on reversible
+        policies for lossless `view_class_restore`, purging permanently on
+        `purge_now` / expired `view_recover` along with residual `view:*` index
+        tags on `deleted`/`closed` artifacts and `completed` journals while
+        preserving `view_data_orphaned:<class_id>` on `retain`ed data and
+        leaving shared node bodies/domain tags untouched), prunes dangling
+        sibling `link_bindings` and `derived_from` / `instance_of` edges; emits
         `view.class.deleted` and `block_catalog` generation bump.
-    -   **Dynamic surface deregistration:** Immediately removes the class from
-        the Views block catalog, dynamic `[[ui.pages]]` route table, `/slash`
-        commands, and omnibox registry. Open tabs viewing a cascaded
-        `/?view=v_<slug>` page redirect cleanly to `/?view=views` (or the
-        default enabled page) with a calm toast; detached snapshot tabs switch
-        seamlessly into their read-only snapshot banner.
+    -   **Dynamic surface & ephemeral key deregistration:** Immediately
+        refreshes dynamic `[[ui.pages]]` across the acting and sibling open tabs
+        on `view.class.deleted`, removing the class from the Views block
+        catalog, route table, nav items/saved nav pins, `/slash` commands, and
+        omnibox registry, and purging persisted `block:<instanceId>:*`,
+        `view:<classId>:*`, `{block,widget}:views.<slug>:*`, and
+        `views:page_defaults:*` / `views:page-defaults:*` keys without touching
+        unsent drafts. Open tabs viewing a cascaded `/?view=v_<slug>` page
+        redirect cleanly to `/?view=views` (or the default enabled page);
+        detached snapshot tabs switch seamlessly into their read-only snapshot
+        banner.
     -   **Filesystem move & crash-safe replay:** Atomically renames
         `<ui_dir>/widgets/<slug>.view.json` (and any declared view-owned
         Markdown files under `trash_then_purge` / `purge_now`) into confined

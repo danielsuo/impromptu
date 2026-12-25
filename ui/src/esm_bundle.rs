@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 /// Bundler format version folded into deterministic packed plugin hashes.
-pub(crate) const ESM_PACK_VERSION: &str = "imp-esm-pack-v1";
+pub(crate) const ESM_PACK_VERSION: &str = "imp-esm-pack-v2";
 
 /// Maximum decoded byte size of a single packed ESM chunk (matches
 /// `MAX_PLUGIN_ASSET_BYTES` and the iOS offline shell warmer 2 MiB asset cap).
@@ -92,6 +92,71 @@ enum ChunkExportMode {
     },
 }
 
+/// Single 0-indexed ECMA-426 Source Map v3 mapping point (UTF-16 columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceMapSegment {
+    pub(crate) gen_line: usize,
+    pub(crate) gen_col: usize,
+    pub(crate) src_idx: usize,
+    pub(crate) src_line: usize,
+    pub(crate) src_col: usize,
+}
+
+const VLQ_BASE64: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn push_vlq(value: i64, out: &mut String) {
+    let mut vlq = (value.unsigned_abs() << 1) | u64::from(value < 0);
+    loop {
+        let digit = (vlq & 0x1f) as usize;
+        vlq >>= 5;
+        out.push(VLQ_BASE64[if vlq > 0 { digit | 0x20 } else { digit }] as char);
+        if vlq == 0 {
+            break;
+        }
+    }
+}
+
+/// Encodes sorted [`SourceMapSegment`]s into a deterministic Source Map v3 `mappings` string.
+pub(crate) fn encode_sourcemap_mappings(segments: &[SourceMapSegment]) -> String {
+    let mut out = String::with_capacity(segments.len() * 6);
+    let (mut cur_line, mut first_on_line) = (0usize, true);
+    let (mut prev_gc, mut prev_src, mut prev_sl, mut prev_sc) = (0i64, 0i64, 0i64, 0i64);
+    for seg in segments {
+        while cur_line < seg.gen_line {
+            out.push(';');
+            cur_line += 1;
+            (prev_gc, first_on_line) = (0, true);
+        }
+        if !first_on_line {
+            out.push(',');
+        }
+        first_on_line = false;
+        let (gc, si, sl, sc) = (
+            seg.gen_col as i64,
+            seg.src_idx as i64,
+            seg.src_line as i64,
+            seg.src_col as i64,
+        );
+        for d in [gc - prev_gc, si - prev_src, sl - prev_sl, sc - prev_sc] {
+            push_vlq(d, &mut out);
+        }
+        (prev_gc, prev_src, prev_sl, prev_sc) = (gc, si, sl, sc);
+    }
+    out
+}
+
+/// Serializes a deterministic, timestamp-free Source Map v3 JSON payload.
+pub(crate) fn render_sourcemap_v3(file: &str, sources: &[String], mappings: &str) -> Vec<u8> {
+    let file_json = serde_json::to_string(file).unwrap_or_else(|_| "\"\"".to_string());
+    let sources_json = serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_string());
+    let mappings_json = serde_json::to_string(mappings).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "{{\"version\":3,\"file\":{file_json},\"sources\":{sources_json},\"names\":[],\"mappings\":{mappings_json}}}\n"
+    )
+    .into_bytes()
+}
+
 /// Output of packing a single deterministic ESM chunk.
 #[derive(Debug, Clone)]
 pub(crate) struct PackedChunk {
@@ -100,9 +165,18 @@ pub(crate) struct PackedChunk {
     pub(crate) sha16: String,
     pub(crate) members: Vec<String>,
     pub(crate) external_imports: Vec<String>,
+    pub(crate) source_map_sources: Vec<String>,
+    pub(crate) source_map_mappings: String,
     #[cfg(test)]
     pub(crate) exports: Vec<String>,
     pub(crate) mutable_exports: BTreeSet<String>,
+}
+
+impl PackedChunk {
+    /// Renders a deterministic Source Map v3 JSON document for `file_name`.
+    pub(crate) fn source_map_bytes(&self, file_name: &str) -> Vec<u8> {
+        render_sourcemap_v3(file_name, &self.source_map_sources, &self.source_map_mappings)
+    }
 }
 
 struct ResolvedGraph {
@@ -345,13 +419,19 @@ where
 }
 
 fn choose_prefix(modules: &BTreeMap<String, &ParsedModule>) -> String {
-    let mut cand = "__imp_b_".to_string();
+    for short in ["_$", "$$", "$_"] {
+        if !modules.values().any(|m| m.src.contains(short)) {
+            return short.to_string();
+        }
+    }
     let mut n = 0usize;
-    while modules.values().any(|m| m.src.contains(&cand)) {
-        cand = format!("__imp_b{n}_");
+    loop {
+        let cand = format!("_${n}_");
+        if !modules.values().any(|m| m.src.contains(&cand)) {
+            return cand;
+        }
         n += 1;
     }
-    cand
 }
 
 fn needs_space(prev_kind: TokKind, prev: &str, cur_kind: TokKind, cur: &str) -> bool {
@@ -393,115 +473,180 @@ struct BodyEdits {
     publish: BTreeMap<usize, Vec<String>>,
 }
 
-fn emit_compact_body(pm: &ParsedModule, edits: &BodyEdits, out: &mut String) {
-    let src = pm.src.as_str();
-    let toks = pm.toks.as_slice();
-    let mut i = 0usize;
-    let mut prev_kind = TokKind::Punct;
-    let mut prev_text = String::new();
-    let mut pending_nl = false;
+fn advance_line_col(text: &str, line: &mut usize, col: &mut usize) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            *line += 1;
+            *col = 0;
+        } else {
+            *col += ch.len_utf16();
+        }
+    }
+}
 
-    let push_piece = |out: &mut String,
-                      prev_kind: &mut TokKind,
-                      prev_text: &mut String,
-                      pending_nl: &mut bool,
-                      kind: TokKind,
-                      text: &str| {
+struct EmitCursor<'a> {
+    out: &'a mut String,
+    prev_kind: TokKind,
+    prev_text: String,
+    pending_nl: bool,
+    gen_line: usize,
+    gen_col: usize,
+}
+
+impl EmitCursor<'_> {
+    fn emit_sep(&mut self, kind: TokKind, text: &str) {
+        if !self.prev_text.is_empty() {
+            if self.pending_nl {
+                if !self.out.ends_with('\n') {
+                    self.out.push('\n');
+                    self.gen_line += 1;
+                    self.gen_col = 0;
+                }
+            } else if needs_space(self.prev_kind, &self.prev_text, kind, text) {
+                self.out.push(' ');
+                self.gen_col += 1;
+            }
+        }
+    }
+
+    fn push_piece(&mut self, kind: TokKind, text: &str) {
         if text.is_empty() {
             return;
         }
-        if !prev_text.is_empty() {
-            if *pending_nl {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            } else if needs_space(*prev_kind, prev_text, kind, text) {
-                out.push(' ');
-            }
-        }
-        out.push_str(text);
-        *prev_kind = kind;
-        prev_text.clear();
+        self.emit_sep(kind, text);
+        self.out.push_str(text);
+        advance_line_col(text, &mut self.gen_line, &mut self.gen_col);
+        self.prev_kind = kind;
+        self.prev_text.clear();
         let tail_start = text.len().saturating_sub(2);
         if text.is_char_boundary(tail_start) {
-            prev_text.push_str(&text[tail_start..]);
+            self.prev_text.push_str(&text[tail_start..]);
         } else if let Some(ch) = text.chars().next_back() {
-            prev_text.push(ch);
+            self.prev_text.push(ch);
         }
-        *pending_nl = false;
+        self.pending_nl = false;
+    }
+}
+
+fn emit_compact_body(
+    pm: &ParsedModule,
+    edits: &BodyEdits,
+    out: &mut String,
+    src_idx: usize,
+    gen_line_base: usize,
+    segments: &mut Vec<SourceMapSegment>,
+) {
+    let src = pm.src.as_str();
+    let toks = pm.toks.as_slice();
+    let mut i = 0usize;
+    let mut cur = EmitCursor {
+        out,
+        prev_kind: TokKind::Punct,
+        prev_text: String::new(),
+        pending_nl: false,
+        gen_line: gen_line_base,
+        gen_col: 0,
     };
+    let mut src_cursor = 0usize;
+    let mut src_line = 0usize;
+    let mut src_col = 0usize;
+    let mut last_mapped: Option<(usize, usize)> = None;
 
     while i < toks.len() {
         if toks[i].nl_before {
-            pending_nl = true;
+            cur.pending_nl = true;
         }
         if let Some(items) = edits.before.get(&i) {
             for s in items {
-                push_piece(out, &mut prev_kind, &mut prev_text, &mut pending_nl, TokKind::Punct, s);
+                cur.push_piece(TokKind::Punct, s);
             }
         }
         let next_i = if let Some((end, rep)) = edits.replaces.get(&i) {
             if !rep.is_empty() {
-                push_piece(
-                    out,
-                    &mut prev_kind,
-                    &mut prev_text,
-                    &mut pending_nl,
-                    TokKind::Ident,
-                    rep,
-                );
+                cur.push_piece(TokKind::Ident, rep);
             }
             *end
         } else {
             let t = &toks[i];
-            push_piece(
-                out,
-                &mut prev_kind,
-                &mut prev_text,
-                &mut pending_nl,
-                t.kind,
-                t.text(src),
-            );
+            let text = t.text(src);
+            if !text.is_empty() {
+                let off = text.as_ptr() as usize - src.as_ptr() as usize;
+                if off >= src_cursor && off <= src.len() {
+                    advance_line_col(&src[src_cursor..off], &mut src_line, &mut src_col);
+                    src_cursor = off;
+                }
+                cur.emit_sep(t.kind, text);
+                if last_mapped != Some((cur.gen_line, src_line)) {
+                    segments.push(SourceMapSegment {
+                        gen_line: cur.gen_line,
+                        gen_col: cur.gen_col,
+                        src_idx,
+                        src_line,
+                        src_col,
+                    });
+                    last_mapped = Some((cur.gen_line, src_line));
+                }
+                cur.out.push_str(text);
+                advance_line_col(text, &mut cur.gen_line, &mut cur.gen_col);
+                cur.prev_kind = t.kind;
+                cur.prev_text.clear();
+                let tail_start = text.len().saturating_sub(2);
+                if text.is_char_boundary(tail_start) {
+                    cur.prev_text.push_str(&text[tail_start..]);
+                } else if let Some(ch) = text.chars().next_back() {
+                    cur.prev_text.push(ch);
+                }
+                cur.pending_nl = false;
+            }
             i + 1
         };
         for pos in (i + 1)..=next_i {
             if let Some(items) = edits.after.get(&pos) {
                 for s in items {
-                    push_piece(
-                        out,
-                        &mut prev_kind,
-                        &mut prev_text,
-                        &mut pending_nl,
-                        TokKind::Punct,
-                        s,
-                    );
+                    cur.push_piece(TokKind::Punct, s);
                 }
             }
             if let Some(stmts) = edits.publish.get(&pos) {
-                if !prev_text.is_empty() && !out.ends_with(';') && !out.ends_with('\n') {
-                    out.push(';');
+                if !cur.prev_text.is_empty()
+                    && !cur.out.ends_with(';')
+                    && !cur.out.ends_with('\n')
+                {
+                    cur.out.push(';');
+                    cur.gen_col += 1;
                 }
                 for st in stmts {
-                    out.push('\n');
-                    out.push_str(st);
-                    out.push(';');
+                    cur.out.push('\n');
+                    cur.gen_line += 1;
+                    cur.gen_col = 0;
+                    cur.out.push_str(st);
+                    advance_line_col(st, &mut cur.gen_line, &mut cur.gen_col);
+                    cur.out.push(';');
+                    cur.gen_col += 1;
                 }
-                prev_kind = TokKind::Punct;
-                prev_text.clear();
-                prev_text.push(';');
-                pending_nl = true;
+                cur.prev_kind = TokKind::Punct;
+                cur.prev_text.clear();
+                cur.prev_text.push(';');
+                cur.pending_nl = true;
             }
         }
         i = next_i;
     }
-    if !out.ends_with('\n') {
-        out.push('\n');
+    if !cur.out.ends_with('\n') {
+        cur.out.push('\n');
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiLayerKind {
+    Theme,
+    Core,
+    ComponentsShell,
+    ComponentsExtra,
 }
 
 type ResolvedImport = (String, ExportOrigin, Option<(String, String)>);
 type ExtNsSubset = (String, String, Vec<(String, String)>);
-type UiChunkLayer = (bool, BTreeSet<String>, BTreeMap<String, ExportOrigin>, usize);
+type UiChunkLayer = (UiLayerKind, BTreeSet<String>, BTreeMap<String, ExportOrigin>, usize);
 
 struct PackChunkReq<'a> {
     chunk_path: &'a str,
@@ -510,6 +655,7 @@ struct PackChunkReq<'a> {
     export_mode: ChunkExportMode,
     hints: &'a ExternalHints,
     max_bytes: usize,
+    preamble: Option<&'a str>,
 }
 
 fn pack_chunk<F>(req: &PackChunkReq<'_>, resolve: F) -> Result<PackedChunk, BundleError>
@@ -962,6 +1108,13 @@ where
         }
     }
 
+    if let Some(pre) = req.preamble {
+        out.push_str(pre);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
     if !slot_id.is_empty() {
         out.push_str("let ");
         for idx in 0..slot_id.len() {
@@ -1039,11 +1192,16 @@ where
     }
 
     // Emit each module in DFS post-order inside a strict-mode arrow IIFE.
-    for path in &order {
+    let mut source_map_sources = Vec::with_capacity(order.len());
+    let mut source_map_segments = Vec::new();
+    let mut counted_bytes = 0usize;
+    let mut counted_lines = 0usize;
+    for (src_idx, path) in order.iter().enumerate() {
         let pm = modules[path];
         let def_ident = format!("{pfx}def");
         let meta_ident = format!("{pfx}meta");
         let rel_to_mod = relative_posix(req.chunk_path, path);
+        source_map_sources.push(rel_to_mod.clone());
         let same_dir = path.rsplit_once('/').map_or("", |(d, _)| d) == chunk_dir;
 
         out.push_str("(()=>{\n");
@@ -1205,7 +1363,22 @@ where
             }
         }
 
-        emit_compact_body(pm, &edits, &mut out);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        counted_lines += out.as_bytes()[counted_bytes..]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        counted_bytes = out.len();
+        emit_compact_body(
+            pm,
+            &edits,
+            &mut out,
+            src_idx,
+            counted_lines,
+            &mut source_map_segments,
+        );
         out.push_str("})();\n");
     }
 
@@ -1249,12 +1422,15 @@ where
             }
         }
     }
+    let source_map_mappings = encode_sourcemap_mappings(&source_map_segments);
     Ok(PackedChunk {
         bytes,
         sha256,
         sha16,
         members: order,
         external_imports: ext_order,
+        source_map_sources,
+        source_map_mappings,
         #[cfg(test)]
         exports: public_exports.keys().cloned().collect(),
         mutable_exports,
@@ -1290,19 +1466,28 @@ pub(crate) fn resolve_ui_specifier(from_logical: &str, spec: &str) -> Option<Str
     None
 }
 
+/// Inline preamble attached to `chunk-components-extra-*.js` when `ui/components-extra.css`
+/// is present so dynamic imports attach the companion stylesheet right after `ui/bundle.css`
+/// (preserving `@layer` cascade order and remaining a no-op when unbundled or SSR-linked).
+const EXTRA_CSS_PREAMBLE: &str = "if(typeof document!=='undefined'&&!document.querySelector('link[data-imp-ui-extra-bundle]')){const b=document.querySelector('link[data-imp-ui-bundle]');if(b&&b.parentNode&&b.href){const l=document.createElement('link');l.rel='stylesheet';l.href=new URL('components-extra.css',b.href).href;l.setAttribute('data-imp-ui-extra-bundle','1');b.parentNode.insertBefore(l,b.nextSibling);}}";
+
 /// Returns true when `logical_path` matches a synthetic packed UI ESM chunk path.
 pub(crate) fn is_ui_esm_chunk_path(logical_path: &str) -> bool {
     let rest = logical_path
-        .strip_prefix("ui/core/host/chunk-")
+        .strip_prefix("ui/theme/chunk-")
+        .or_else(|| logical_path.strip_prefix("ui/core/host/chunk-"))
         .or_else(|| logical_path.strip_prefix("ui/components/chunk-"));
     rest.is_some_and(|r| !r.contains('/') && r.ends_with(".js"))
 }
 
 fn is_ui_standalone_js(logical: &str, lazy_js: &[&str]) -> bool {
+    // Note: `ui/core/sw.js` is packed into the main-thread `chunk-core` for ESM imports
+    // (saving a cold `/` modulepreload slot) while `/sw.js` and `/assets/<h>/ui/core/sw.js`
+    // remain served verbatim standalone and retained in offline precache.
     if lazy_js.contains(&logical)
         || matches!(
             logical,
-            "ui/boot.js" | "ui/shell_boot.js" | "ui/core/sw.js" | "ui/core/host/sse_worker.js"
+            "ui/boot.js" | "ui/shell_boot.js" | "ui/core/host/sse_worker.js"
         )
     {
         return true;
@@ -1321,6 +1506,18 @@ fn is_ui_standalone_js(logical: &str, lazy_js: &[&str]) -> bool {
         || logical.starts_with("ui/components/"))
 }
 
+/// Options controlling domain-free `ui/` ESM chunk partitioning.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct UiPackOptions<'a> {
+    /// Strictly standalone on-demand modules (never packed into any chunk).
+    pub(crate) lazy_js: &'a [&'a str],
+    /// Secondary UI modules deferred into `@imp/components-extra` unless a shell
+    /// module transitively depends on them.
+    pub(crate) extra_js: &'a [&'a str],
+    /// Whether `ui/components-extra.css` exists for lazy stylesheet injection.
+    pub(crate) has_extra_css: bool,
+}
+
 /// Result of packing domain-free `ui/` ES modules into coarse hashed chunks.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackedUiPlan {
@@ -1328,6 +1525,9 @@ pub(crate) struct PackedUiPlan {
     pub(crate) chunks: BTreeMap<String, PackedChunk>,
     /// `original_logical_path -> target_logical_path` (chunk or standalone facade target).
     pub(crate) module_map: BTreeMap<String, String>,
+    /// Canonical bare entry aliases (`@imp/theme`, `@imp/core`, `@imp/components-shell`,
+    /// `@imp/components-extra`) mapped to their primary chunk logical path.
+    pub(crate) entry_aliases: BTreeMap<String, String>,
     /// Original logical paths inlined into a chunk or aliased away (omitted from precache).
     pub(crate) replaced_modules: BTreeSet<String>,
     /// Deterministic SHA-256 signature of the entire plan (for `GET /` ETag).
@@ -1458,9 +1658,10 @@ fn topo_sccs(nodes: &BTreeSet<String>, adj: &BTreeMap<String, Vec<String>>) -> V
 /// Unparseable or incompatible modules fall back cleanly to standalone serving.
 pub(crate) fn pack_ui_chunks(
     sources: &BTreeMap<String, String>,
-    lazy_js: &[&str],
+    opts: &UiPackOptions<'_>,
     existing_keys: &BTreeSet<String>,
 ) -> PackedUiPlan {
+    let lazy_js = opts.lazy_js;
     let mut plan = PackedUiPlan::default();
     let mut parsed: BTreeMap<String, ParsedModule> = BTreeMap::new();
     let mut standalone: BTreeSet<String> = BTreeSet::new();
@@ -1614,108 +1815,178 @@ pub(crate) fn pack_ui_chunks(
         );
         match global_graph {
             Ok(graph) => {
-                // Partition into coarse acyclic, collision-free layers:
-                // layer 0 = theme + core (+ minimal colliding component closures),
-                // layer 1+ = components (plus overflow if needed for collisions/size).
-                let sccs = topo_sccs(&candidates, &adj);
-                let mut layers: Vec<UiChunkLayer> = vec![
-                        (true, BTreeSet::new(), BTreeMap::new(), 0),
-                        (false, BTreeSet::new(), BTreeMap::new(), 0),
-                    ];
-                let mut node_layer: HashMap<String, usize> = HashMap::new();
-                let mut dropped: BTreeSet<String> = BTreeSet::new();
-                for scc in sccs {
-                    let Some(scc_exp) = set_exports_union(&scc, &graph.exports) else {
-                        dropped.extend(scc);
-                        continue;
-                    };
-                    if scc.iter().any(|u| {
-                        adj.get(u)
-                            .is_some_and(|ds| ds.iter().any(|d| dropped.contains(d)))
-                    }) {
-                        dropped.extend(scc);
+                // Compute `effective_extra`: only modules in `opts.extra_js` that NO
+                // non-extra candidate transitively imports, so shell chunks never depend
+                // on `@imp/components-extra`.
+                let mut shell_needed: BTreeSet<String> = BTreeSet::new();
+                let mut shell_q: VecDeque<String> = candidates
+                    .iter()
+                    .filter(|p| !opts.extra_js.contains(&p.as_str()))
+                    .cloned()
+                    .collect();
+                while let Some(cur) = shell_q.pop_front() {
+                    if !shell_needed.insert(cur.clone()) {
                         continue;
                     }
-                    let mut min_layer = 0usize;
-                    for u in &scc {
-                        if let Some(ds) = adj.get(u) {
-                            for d in ds {
-                                if let Some(&dl) = node_layer.get(d) {
-                                    min_layer = min_layer.max(dl);
-                                }
+                    if let Some(ds) = adj.get(&cur) {
+                        for d in ds {
+                            if candidates.contains(d) && !shell_needed.contains(d) {
+                                shell_q.push_back(d.clone());
                             }
                         }
                     }
-                    let is_comp = scc.iter().all(|u| u.starts_with("ui/components/"));
-                    let pref = if is_comp { min_layer.max(1) } else { min_layer };
-                    let raw_sz: usize = scc.iter().map(|u| parsed[u].src.len()).sum();
-                    let mut chosen = None;
-                    for (li, (_, _, lexp, lsz)) in layers.iter().enumerate().skip(pref) {
-                        if *lsz + raw_sz <= MAX_ESM_CHUNK_BYTES && !exports_collide(lexp, &scc_exp)
-                        {
-                            chosen = Some(li);
-                            break;
+                }
+                let effective_extra: BTreeSet<String> = candidates
+                    .iter()
+                    .filter(|p| !shell_needed.contains(*p))
+                    .cloned()
+                    .collect();
+
+                // Partition into 4 coarse acyclic, collision-free layers:
+                //   0 = @imp/theme (ui/theme/*)
+                //   1 = @imp/core (ui/core/* + minimal colliding shell component closures)
+                //   2 = @imp/components-shell (shell ui/components/* + overflow if needed)
+                //   extra_start+ = @imp/components-extra (deferred secondary UI modules)
+                let sccs = topo_sccs(&candidates, &adj);
+                let (extra_sccs, shell_sccs): (Vec<_>, Vec<_>) = sccs
+                    .into_iter()
+                    .partition(|scc| scc.iter().all(|u| effective_extra.contains(u)));
+                let mut layers: Vec<UiChunkLayer> = vec![
+                    (UiLayerKind::Theme, BTreeSet::new(), BTreeMap::new(), 0),
+                    (UiLayerKind::Core, BTreeSet::new(), BTreeMap::new(), 0),
+                    (UiLayerKind::ComponentsShell, BTreeSet::new(), BTreeMap::new(), 0),
+                ];
+                let mut node_layer: HashMap<String, usize> = HashMap::new();
+                let mut dropped: BTreeSet<String> = BTreeSet::new();
+                for (is_extra_phase, phase_sccs) in [(false, shell_sccs), (true, extra_sccs)] {
+                    let extra_start = if is_extra_phase {
+                        if phase_sccs.is_empty() {
+                            continue;
                         }
-                    }
-                    // Before opening a 3rd layer for a colliding component, try promoting
-                    // its smallest closed dependency slice into layer 0 if acyclic & safe.
-                    if chosen.is_none() && is_comp {
-                        let l1_set = &layers[1].1;
-                        let mut move_set = scc.clone();
-                        let mut ok_deps = true;
+                        let idx = layers.len();
+                        layers.push((
+                            UiLayerKind::ComponentsExtra,
+                            BTreeSet::new(),
+                            BTreeMap::new(),
+                            0,
+                        ));
+                        idx
+                    } else {
+                        0
+                    };
+                    for scc in phase_sccs {
+                        let Some(scc_exp) = set_exports_union(&scc, &graph.exports) else {
+                            dropped.extend(scc);
+                            continue;
+                        };
+                        if scc.iter().any(|u| {
+                            adj.get(u)
+                                .is_some_and(|ds| ds.iter().any(|d| dropped.contains(d)))
+                        }) {
+                            dropped.extend(scc);
+                            continue;
+                        }
+                        let mut min_layer = 0usize;
                         for u in &scc {
                             if let Some(ds) = adj.get(u) {
                                 for d in ds {
-                                    match node_layer.get(d).copied() {
-                                        None | Some(0) => {}
-                                        Some(1) => move_set.extend(closure_within(d, l1_set, &adj)),
-                                        Some(_) => ok_deps = false,
+                                    if let Some(&dl) = node_layer.get(d) {
+                                        min_layer = min_layer.max(dl);
                                     }
                                 }
                             }
                         }
-                        if ok_deps {
-                            let move_sz: usize =
-                                move_set.iter().map(|u| parsed[u].src.len()).sum();
-                            if layers[0].3 + move_sz <= MAX_ESM_CHUNK_BYTES {
-                                if let Some(mexp) = set_exports_union(&move_set, &graph.exports) {
-                                    if !exports_collide(&layers[0].2, &mexp) {
-                                        for m in &move_set {
-                                            if layers[1].1.remove(m) {
-                                                layers[1].3 =
-                                                    layers[1].3.saturating_sub(parsed[m].src.len());
+                        let is_theme = scc.iter().all(|u| u.starts_with("ui/theme/"));
+                        let is_comp = scc.iter().all(|u| u.starts_with("ui/components/"));
+                        let pref = if is_extra_phase {
+                            min_layer.max(extra_start)
+                        } else if is_theme {
+                            min_layer
+                        } else if is_comp {
+                            min_layer.max(2)
+                        } else {
+                            min_layer.max(1)
+                        };
+                        let raw_sz: usize = scc.iter().map(|u| parsed[u].src.len()).sum();
+                        let mut chosen = None;
+                        for (li, (_, _, lexp, lsz)) in layers.iter().enumerate().skip(pref) {
+                            if *lsz + raw_sz <= MAX_ESM_CHUNK_BYTES
+                                && !exports_collide(lexp, &scc_exp)
+                            {
+                                chosen = Some(li);
+                                break;
+                            }
+                        }
+                        // Before opening an overflow shell layer for a colliding component,
+                        // try promoting its smallest closed dependency slice from layer 2
+                        // (`ComponentsShell`) into layer 1 (`Core`) if acyclic & safe.
+                        if chosen.is_none() && !is_extra_phase && is_comp {
+                            let l2_set = &layers[2].1;
+                            let mut move_set = scc.clone();
+                            let mut ok_deps = true;
+                            for u in &scc {
+                                if let Some(ds) = adj.get(u) {
+                                    for d in ds {
+                                        match node_layer.get(d).copied() {
+                                            None | Some(0) | Some(1) => {}
+                                            Some(2) => {
+                                                move_set.extend(closure_within(d, l2_set, &adj));
                                             }
-                                            layers[0].1.insert(m.clone());
-                                            node_layer.insert(m.clone(), 0);
+                                            Some(_) => ok_deps = false,
                                         }
-                                        layers[0].3 += move_sz;
-                                        for (k, v) in mexp {
-                                            layers[0].2.entry(k).or_insert(v);
+                                    }
+                                }
+                            }
+                            if ok_deps {
+                                let move_sz: usize =
+                                    move_set.iter().map(|u| parsed[u].src.len()).sum();
+                                if layers[1].3 + move_sz <= MAX_ESM_CHUNK_BYTES {
+                                    if let Some(mexp) = set_exports_union(&move_set, &graph.exports)
+                                    {
+                                        if !exports_collide(&layers[1].2, &mexp) {
+                                            for m in &move_set {
+                                                if layers[2].1.remove(m) {
+                                                    layers[2].3 = layers[2]
+                                                        .3
+                                                        .saturating_sub(parsed[m].src.len());
+                                                }
+                                                layers[1].1.insert(m.clone());
+                                                node_layer.insert(m.clone(), 1);
+                                            }
+                                            layers[1].3 += move_sz;
+                                            for (k, v) in mexp {
+                                                layers[1].2.entry(k).or_insert(v);
+                                            }
+                                            if let Some(rebuilt) =
+                                                set_exports_union(&layers[2].1, &graph.exports)
+                                            {
+                                                layers[2].2 = rebuilt;
+                                            }
+                                            continue;
                                         }
-                                        if let Some(rebuilt) =
-                                            set_exports_union(&layers[1].1, &graph.exports)
-                                        {
-                                            layers[1].2 = rebuilt;
-                                        }
-                                        continue;
                                     }
                                 }
                             }
                         }
+                        let overflow_kind = if is_extra_phase {
+                            UiLayerKind::ComponentsExtra
+                        } else {
+                            UiLayerKind::ComponentsShell
+                        };
+                        let li = chosen.unwrap_or_else(|| {
+                            let idx = layers.len();
+                            layers.push((overflow_kind, BTreeSet::new(), BTreeMap::new(), 0));
+                            idx
+                        });
+                        for u in &scc {
+                            layers[li].1.insert(u.clone());
+                            node_layer.insert(u.clone(), li);
+                        }
+                        for (k, v) in scc_exp {
+                            layers[li].2.entry(k).or_insert(v);
+                        }
+                        layers[li].3 += raw_sz;
                     }
-                    let li = chosen.unwrap_or_else(|| {
-                        let idx = layers.len();
-                        layers.push((false, BTreeSet::new(), BTreeMap::new(), 0));
-                        idx
-                    });
-                    for u in &scc {
-                        layers[li].1.insert(u.clone());
-                        node_layer.insert(u.clone(), li);
-                    }
-                    for (k, v) in scc_exp {
-                        layers[li].2.entry(k).or_insert(v);
-                    }
-                    layers[li].3 += raw_sz;
                 }
 
                 // Pack layers in dependency order so later layers import earlier chunk paths.
@@ -1723,21 +1994,33 @@ pub(crate) fn pack_ui_chunks(
                 for (m, emap) in &graph.exports {
                     hints.exports.insert(m.clone(), emap.keys().cloned().collect());
                 }
-                let mut comp_seq = 0usize;
-                for (is_core, members, _, _) in layers {
+                let mut shell_seq = 0usize;
+                let mut extra_seq = 0usize;
+                for (kind, members, _, _) in layers {
                     if members.len() < 2 {
                         continue;
                     }
-                    let (dir, stem) = if is_core {
-                        ("ui/core/host", "chunk-core".to_string())
-                    } else if comp_seq == 0 {
-                        comp_seq += 1;
-                        ("ui/components", "chunk-components".to_string())
-                    } else {
-                        let s = format!("chunk-components-{comp_seq}");
-                        comp_seq += 1;
-                        ("ui/components", s)
+                    let next_comp = |seq: &mut usize, base: &str, alias: &'static str| {
+                        let n = *seq;
+                        *seq += 1;
+                        if n == 0 {
+                            ("ui/components", base.to_string(), Some(alias))
+                        } else {
+                            ("ui/components", format!("{base}-{n}"), None)
+                        }
                     };
+                    let (dir, stem, entry_alias) = match kind {
+                        UiLayerKind::Theme => ("ui/theme", "chunk-theme".into(), Some("@imp/theme")),
+                        UiLayerKind::Core => ("ui/core/host", "chunk-core".into(), Some("@imp/core")),
+                        UiLayerKind::ComponentsShell => {
+                            next_comp(&mut shell_seq, "chunk-components-shell", "@imp/components-shell")
+                        }
+                        UiLayerKind::ComponentsExtra => {
+                            next_comp(&mut extra_seq, "chunk-components-extra", "@imp/components-extra")
+                        }
+                    };
+                    let preamble = (kind == UiLayerKind::ComponentsExtra && opts.has_extra_css)
+                        .then_some(EXTRA_CSS_PREAMBLE);
                     let probe_path = format!("{dir}/{stem}.js");
                     let mod_refs: BTreeMap<String, &ParsedModule> =
                         members.iter().map(|m| (m.clone(), &parsed[m])).collect();
@@ -1749,6 +2032,7 @@ pub(crate) fn pack_ui_chunks(
                         export_mode: ChunkExportMode::AllMembers,
                         hints: &hints,
                         max_bytes: MAX_ESM_CHUNK_BYTES,
+                        preamble,
                     };
                     let packed = pack_chunk(&req, |from, spec| {
                         let t = resolve_ui_specifier(from, spec).ok_or_else(|| {
@@ -1785,7 +2069,14 @@ pub(crate) fn pack_ui_chunks(
                                     }
                                 }
                                 plan.module_map.insert(m.clone(), logical.clone());
-                                plan.replaced_modules.insert(m.clone());
+                                // Keep standalone `ui/core/sw.js` in offline precache for
+                                // direct service-worker fetches (which bypass importmaps).
+                                if m != "ui/core/sw.js" {
+                                    plan.replaced_modules.insert(m.clone());
+                                }
+                            }
+                            if let Some(alias) = entry_alias {
+                                plan.entry_aliases.insert(alias.to_string(), logical.clone());
                             }
                             plan.chunks.insert(logical, chunk);
                         }
@@ -2039,7 +2330,7 @@ pub(crate) fn pack_plugin_chunks(
             .insert((emod.clone(), remote.clone()), alias);
     }
 
-    let primary_chunk = pack_chunk(
+    let mut primary_chunk = pack_chunk(
         &PackChunkReq {
             chunk_path: primary,
             modules: &eager_refs,
@@ -2047,9 +2338,17 @@ pub(crate) fn pack_plugin_chunks(
             export_mode: ChunkExportMode::Entries { entries, extras },
             hints: &eager_hints,
             max_bytes: MAX_ESM_CHUNK_BYTES,
+            preamble: None,
         },
         resolve_eager,
     )?;
+    // Point plugin chunk source maps at the immutable unpacked `raw_tree_sha16` files so
+    // even `boot.js` / `index.js` resolve to their original member instead of the bundle.
+    primary_chunk.source_map_sources = primary_chunk
+        .members
+        .iter()
+        .map(|m| format!("../../../{raw_tree_sha16}/{m}"))
+        .collect();
     for (emod, remote) in &needed_shared {
         let emitted = lazy_hints
             .aliases
@@ -2094,6 +2393,8 @@ pub(crate) fn pack_plugin_chunks(
                 bytes,
                 members: vec!["ui/dist/index.js".to_string()],
                 external_imports: vec!["./boot.js".to_string()],
+                source_map_sources: vec![format!("../../../{raw_tree_sha16}/ui/dist/index.js")],
+                source_map_mappings: "AAAA".to_string(),
                 #[cfg(test)]
                 exports: idx_exports,
                 mutable_exports: BTreeSet::new(),
@@ -2104,7 +2405,7 @@ pub(crate) fn pack_plugin_chunks(
     for rel in &lazy_to_rewrite {
         let mut one = BTreeMap::new();
         one.insert(rel.clone(), &parsed[rel]);
-        let rewritten = pack_chunk(
+        let mut rewritten = pack_chunk(
             &PackChunkReq {
                 chunk_path: rel,
                 modules: &one,
@@ -2115,6 +2416,7 @@ pub(crate) fn pack_plugin_chunks(
                 },
                 hints: &lazy_hints,
                 max_bytes: MAX_ESM_CHUNK_BYTES,
+                preamble: None,
             },
             |from, spec| {
                 if spec.starts_with("./") || spec.starts_with("../") {
@@ -2140,6 +2442,12 @@ pub(crate) fn pack_plugin_chunks(
                 }
             },
         )?;
+        let up = "../".repeat(rel.matches('/').count() + 1);
+        rewritten.source_map_sources = rewritten
+            .members
+            .iter()
+            .map(|m| format!("{up}{raw_tree_sha16}/{m}"))
+            .collect();
         chunks.insert(rel.clone(), rewritten);
     }
 

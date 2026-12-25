@@ -1,7 +1,7 @@
 // plugins/flywheel/ui/index.ts — Async controller, fetch/SSE/rAF coordinator, M2.1–M2.3
 // control/triage mutation dispatcher (`<imp-confirm-gate>`, `client_op_id`, `ProofReceipt` undo
 // toasts), lazy right-drawer detail hydration, keyboard ergonomics, and Workbench registration for
-// the 4-band Flywheel Desktop Control Plane (`specs/flywheel.md` M2.2–M2.3).
+// the Flywheel page (`specs/flywheel.md`): triage, sources/executors, auto-fixing, and health.
 // Pure synchronous keyed DOM updates live in `./flywheel_render.ts` & `./flywheel_health_render.ts`.
 // Zero cross-plugin imports: depends only on `@imp/core/*` and `@imp/components/*`.
 
@@ -38,12 +38,15 @@ import { type ImpToast, createWorkingToasts } from '@imp/components/toast';
 import {
   FLYWHEEL_MOBILE_BREAKPOINT_PX,
   FLYWHEEL_MOBILE_SNOOZE_MS,
+  FLYWHEEL_PIPELINE_MOVED_MSG,
   FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD,
   IMP_FLYWHEEL_VIEW_TAG,
   computeFlywheelBadgeIndicator,
   computeProseMissingDeps,
   defineFlywheelView,
   isFlywheelExternalExecutor,
+  isFlywheelExternalExecutorInData,
+  isTasksViewAvailable,
   normalizeFlywheelFacet,
   parseFlywheelDrawerTarget,
   resolveFlywheelVerdict,
@@ -61,7 +64,6 @@ import {
   type FlywheelHealthFindingAction,
   type FlywheelResolvedTriageItem,
   type FlywheelSectionId,
-  type FlywheelStageTileId,
   type FlywheelTaskDetail,
   type FlywheelTaskEdgeEntry,
   type FlywheelTriageCounts,
@@ -256,6 +258,19 @@ export function parseFlywheelSlashArgs(raw: string): Readonly<Record<string, str
   if (lower === '6h' || lower === '24h' || lower === '4d' || lower === '7d') {
     return { window: lower };
   }
+  if (
+    lower === 'sources' ||
+    lower === 'health' ||
+    lower === 'attention' ||
+    lower === 'auto-fixing' ||
+    lower === 'pipeline' ||
+    lower === 'lanes' ||
+    lower === 'items' ||
+    lower === 'trends'
+  ) {
+    return { section: lower };
+  }
+  if (lower === 'triage') return { section: 'attention' };
   return { scope: arg };
 }
 
@@ -328,15 +343,23 @@ export function normalizeFlywheelWindow(raw: unknown): FlywheelWindowId {
 export function normalizeFlywheelSection(raw: unknown, legacyTab?: unknown): FlywheelSectionId {
   if (typeof raw === 'string') {
     const v = raw.trim().toLowerCase();
-    if (v === 'attention' || v === 'health' || v === 'items' || v === 'trends') return v;
+    if (v === 'attention' || v === 'sources' || v === 'auto-fixing' || v === 'health') return v;
+    if (v === 'triage') return 'attention';
   }
-  if (typeof legacyTab === 'string' && legacyTab.trim().toLowerCase() === 'triage') {
-    return 'attention';
+  if (typeof legacyTab === 'string') {
+    const t = legacyTab.trim().toLowerCase();
+    if (t === 'triage') return 'attention';
+    if (t === 'sources' || t === 'health' || t === 'auto-fixing') return t;
   }
   return '';
 }
 
-function parseStageScope(raw: unknown): FlywheelStageTileId | null {
+const LEGACY_PIPELINE_SECTIONS = new Set(['pipeline', 'lanes', 'items', 'trends']);
+const LEGACY_PIPELINE_LANES = new Set(['breaker', 'workers', 'submit', 'promote', 'train']);
+const LEGACY_PIPELINE_KPIS = new Set(['queued', 'in_flight', 'approved', 'promoting', 'landed', 'cycle']);
+const LEGACY_PIPELINE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$/;
+
+function parseStageScope(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const v = raw.trim().toLowerCase();
   if (v === 'queued' || v === 'in_flight' || v === 'approved' || v === 'promoting' || v === 'landed') {
@@ -345,6 +368,59 @@ function parseStageScope(raw: unknown): FlywheelStageTileId | null {
   if (v === 'submitted') return 'promoting';
   if (v === 'working' || v === 'in_review') return 'in_flight';
   return null;
+}
+
+function parseLegacyPipelineFocus(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (!clean || clean.length > 208 || clean.includes('..')) return null;
+  const sep = clean.indexOf(':');
+  if (sep <= 0) return null;
+  const prefix = clean.slice(0, sep).toLowerCase();
+  const id = clean.slice(sep + 1).trim();
+  if (!id || !LEGACY_PIPELINE_ID_RE.test(id)) return null;
+  const idLc = id.toLowerCase();
+  if (prefix === 'lane') return LEGACY_PIPELINE_LANES.has(idLc) ? `lane:${idLc}` : null;
+  if (prefix === 'batch') return `batch:${id}`;
+  if (prefix === 'kpi') return LEGACY_PIPELINE_KPIS.has(idLc) ? `kpi:${idLc}` : null;
+  return null;
+}
+
+/**
+ * Maps legacy pipeline-only `/?view=flywheel` deep links (`section=pipeline|lanes|items|trends`,
+ * `tab=pipeline|...`, `drawer|focus=lane:*|batch:*|kpi:<stage|cycle>`, or stage `scope=`) to
+ * canonical `/?view=tasks&tab=pipeline` route params, failing closed on invalid/traversal IDs.
+ */
+export function resolveFlywheelPipelineRedirect(
+  params: Readonly<Record<string, unknown>>,
+  legacyDrawer?: string,
+): Record<string, string> | null {
+  const view = trimStr(params['view']);
+  if (view && view !== 'flywheel') return null;
+  const rawSec = trimStr(params['section']).toLowerCase();
+  const rawTab = trimStr(params['tab']).toLowerCase();
+  const isPipeSec = LEGACY_PIPELINE_SECTIONS.has(rawSec);
+  const isPipeTab = LEGACY_PIPELINE_SECTIONS.has(rawTab);
+  const rawFocus = trimStr(params['focus']);
+  const rawDrawer = trimStr(params['drawer']) || trimStr(legacyDrawer);
+  const pipeFocus = parseLegacyPipelineFocus(rawFocus) ?? parseLegacyPipelineFocus(rawDrawer);
+  const stage = parseStageScope(params['scope']);
+  if (!isPipeSec && !isPipeTab && !pipeFocus && !stage) return null;
+  const out: Record<string, string> = { view: 'tasks', tab: 'pipeline' };
+  const rawWin = trimStr(params['window']).toLowerCase();
+  if (rawWin === '6h' || rawWin === '24h' || rawWin === '4d' || rawWin === '7d') {
+    out['window'] = rawWin;
+  }
+  const sec = isPipeSec ? rawSec : isPipeTab ? rawTab : '';
+  if (sec === 'items' || sec === 'trends') out['section'] = sec;
+  if (stage) out['stage'] = stage;
+  if (pipeFocus) {
+    out['focus'] = pipeFocus;
+  } else if (rawFocus) {
+    const parsed = parseFlywheelDrawerTarget(rawFocus);
+    if (parsed?.kind === 'task') out['task'] = parsed.id;
+  }
+  return out;
 }
 
 export function buildFlywheelDashboardUrl(
@@ -461,11 +537,12 @@ export function describeFlywheelControlConfirm(
 export function describeFlywheelTriageConfirm(
   req: FlywheelTriageMutation,
   detail?: FlywheelTriageDetail | null,
+  data?: FlywheelDashboardData | null,
 ): Omit<ConfirmGateOptions, 'host' | 'signal'> | null {
   if (req.action !== 'accept' && req.action !== 'reject') return null;
   const same = detail?.bindingId === req.bindingId ? detail : null;
   const exec = (req.executor ?? same?.executorName ?? '').trim();
-  if (!same?.externalExecutor && !isFlywheelExternalExecutor(exec)) return null;
+  if (!same?.externalExecutor && !isFlywheelExternalExecutorInData(exec, data)) return null;
   const subj = detail?.title ?? req.bindingId;
   if (req.action === 'reject') {
     const reason = req.reason ? ` (${req.reason.replace(/_/g, ' ')})` : '';
@@ -1158,7 +1235,7 @@ export const FLYWHEEL_DASHBOARD_MANIFEST: WidgetManifest = Object.freeze({
   schemaVersion: 1,
   kind: FLYWHEEL_DASHBOARD_WIDGET,
   title: 'Flywheel',
-  description: 'Action-first autonomous engineering control plane, pipeline lanes, and project health.',
+  description: 'Project health suites, stack-layered intake sources and executors, triaging, and auto-fixing.',
   icon: 'pinwheel',
   mode: 'module',
   slot: 'view',
@@ -1321,6 +1398,39 @@ interface OptimisticFindingEntry {
   readonly token: number;
 }
 
+interface OptimisticHealthRunEntry {
+  readonly pending: boolean;
+  readonly gen: number;
+  readonly token: number;
+  readonly healthGen?: number;
+  readonly clearedRunAtMs?: number;
+  readonly expiresAtMs?: number;
+  readonly dashSeen?: boolean;
+  readonly healthSeen?: boolean;
+}
+
+// Covers the server dashboard SWR full-resync window (60s) without ever holding a cleared entry indefinitely.
+const OPTIMISTIC_HEALTH_CLEAR_TTL_MS = 90_000;
+
+function isHealthAlertStatus(status: unknown, displayStatus?: unknown, gate?: unknown): boolean {
+  const st = trimStr(status).toLowerCase();
+  if (st === 'error' || st === 'run_error' || st === 'timeout') return true;
+  const ds = trimStr(displayStatus).toLowerCase();
+  if (ds === 'run_error' || ds === 'blocking_fail') return true;
+  return trimStr(gate).toLowerCase() === 'blocking' && (st === 'fail' || st === 'failed');
+}
+
+function isStaleSuiteAlert(data: FlywheelDashboardData, sid: string, clearedRunAtMs: number): boolean {
+  const alert = data.attention_items?.find((it) => it.primary_action === 'run_health_suite' && it.suite_id === sid);
+  if (!alert || !Number.isFinite(data.now_ms) || !Number.isFinite(alert.age_ms)) return false;
+  return data.now_ms - alert.age_ms < clearedRunAtMs;
+}
+
+function clearsKickTrain(it: FlywheelAttentionItem, submit: boolean, promoteOverride: boolean): boolean {
+  return (it.subject === 'lane:submit' && it.severity === 'action_needed' && submit)
+    || (it.subject === 'lane:promote' && promoteOverride);
+}
+
 const decCount = (raw: number | undefined, d: number): number =>
   Math.max(0, (typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : 0) - d);
 
@@ -1339,11 +1449,12 @@ function projectOptimisticTriage(
   data: FlywheelDashboardData,
   hidden: ReadonlyMap<string, OptimisticTriageEntry>,
   controls?: ReadonlyMap<string, OptimisticControlEntry>,
+  healthRuns?: ReadonlyMap<string, OptimisticHealthRunEntry>,
 ): FlywheelDashboardData {
-  const hc = Boolean(controls?.size);
-  if (!hidden.size && !hc) return data;
+  const hc = Boolean(controls?.size), hh = Boolean(healthRuns?.size);
+  if (!hidden.size && !hc && !hh) return data;
   const unp = new Set<string>(), lp: { submit?: boolean; promote?: boolean } = {};
-  let all = false, rst = false, dp: boolean | undefined;
+  let all = false, rst = false, ks = false, kp = false, dp: boolean | undefined;
   if (controls) for (const { req: r } of controls.values()) {
     const a = r.action;
     if (a === 'unpark_task' && r.task_id) unp.add(r.task_id);
@@ -1351,6 +1462,10 @@ function projectOptimisticTriage(
     else if (a === 'pause_dispatch' || a === 'resume_dispatch') dp = a === 'pause_dispatch';
     else if (a === 'reset_breaker') { rst = true; dp = false; }
     else if ((a === 'pause_train' || a === 'resume_train') && (r.lane === 'submit' || r.lane === 'promote')) lp[r.lane] = a === 'pause_train';
+    else if (a === 'kick_train') {
+      if (r.lane === 'submit' || r.lane === 'both') ks = true;
+      if ((r.lane === 'promote' || r.lane === 'both') && typeof r.override_culprit_rev === 'number') kp = true;
+    }
   }
   const kept: FlywheelAttentionItem[] = [], byKind = new Map<FlywheelAttentionKind, number>();
   const tc: Record<OptimisticTriageAction, number> = { accept: 0, defer: 0, reject: 0 };
@@ -1358,8 +1473,14 @@ function projectOptimisticTriage(
   for (const it of data.attention_items ?? []) {
     const pa = it.primary_action;
     const e = pa === 'accept_triage' && it.binding_id ? hidden.get(it.binding_id) : undefined;
-    const dc = !e && hc && ((pa === 'unpark_task' && (all || (!!it.task_id && unp.has(it.task_id)))) || (pa === 'resume_dispatch' && dp === false) || (pa === 'reset_breaker' && rst));
-    if (!e && !dc) { kept.push(it); continue; }
+    const dc = !e && hc && (
+      (pa === 'unpark_task' && (all || (!!it.task_id && unp.has(it.task_id)))) ||
+      (pa === 'resume_dispatch' && dp === false) ||
+      (pa === 'reset_breaker' && rst) ||
+      (pa === 'kick_train' && clearsKickTrain(it, ks, kp))
+    );
+    const dh = !e && !dc && hh && pa === 'run_health_suite' && !!it.suite_id && healthRuns?.has(it.suite_id) === true;
+    if (!e && !dc && !dh) { kept.push(it); continue; }
     rm++;
     if (it.severity === 'blocking') rb++; else ra++;
     if (e) { rt++; tc[e.action]++; }
@@ -1595,7 +1716,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       let executor = parseExecutor(initParams);
       let source = parseSource(initParams);
       let section: FlywheelSectionId = normalizeFlywheelSection(initParams['section'], initParams['tab']);
-      let stageFilter: FlywheelStageTileId | null = parseStageScope(initParams['scope']);
       const readLegacyDrawerParam = (p: Readonly<Record<string, unknown>>): string => {
         const fromParam = trimStr(p['drawer']);
         if (fromParam) return fromParam;
@@ -1613,9 +1733,14 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         win.history.replaceState(win.history.state ?? null, '', `${loc.pathname}${q ? `?${q}` : ''}${loc.hash ?? ''}`);
       };
       const rawInitFocus = trimStr(initParams['focus']);
-      const rawInitDrawer = rawInitFocus ? '' : readLegacyDrawerParam(initParams);
-      let activeDrawer: FlywheelDrawerTarget | null = parseFlywheelDrawerTarget(rawInitFocus || rawInitDrawer);
+      const rawInitDrawer = readLegacyDrawerParam(initParams);
+      const initRedirect = resolveFlywheelPipelineRedirect(initParams, rawInitDrawer);
+      let activeDrawer: FlywheelDrawerTarget | null =
+        initRedirect && isTasksViewAvailable(doc) && host?.navigate
+          ? null
+          : parseFlywheelDrawerTarget(rawInitFocus || rawInitDrawer);
       let focusParam = activeDrawer ? '' : rawInitFocus;
+      let lastRedirectSig = '';
       let activeTriageDetail: FlywheelTriageDetail | null = null;
       const computeDrawerDocked = (): boolean =>
         typeof win?.innerWidth === 'number' && win.innerWidth > 0
@@ -1674,21 +1799,26 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       let dashLoadingTimer: ReturnType<typeof setTimeout> | null = null;
       let healthLoadingTimer: ReturnType<typeof setTimeout> | null = null;
       const mutationsInFlight = new Map<string, number>();
+      const activeHealthRuns = new Map<string, number>();
       let mutationTokenSeq = 0;
       let triageMutationGen = 0;
       let healthMutationGen = 0;
       const hiddenTriage = new Map<string, OptimisticTriageEntry>();
       const pendingControls = new Map<string, OptimisticControlEntry>();
       const pendingFindings = new Map<string, OptimisticFindingEntry>();
+      const pendingHealthRuns = new Map<string, OptimisticHealthRunEntry>();
       const fwToasts = createWorkingToasts(doc, ctx.signal);
-      const latestBusyKey = (): string | null => {
+      const latestKey = (map: ReadonlyMap<string, number>): string | null => {
         let last: string | null = null;
-        for (const k of mutationsInFlight.keys()) last = k;
+        for (const k of map.keys()) last = k;
         return last;
       };
+      const latestBusyKey = (): string | null => latestKey(mutationsInFlight);
       const dismissAllWorkingToasts = fwToasts.clear;
 
-      const isHidden = (): boolean => doc.visibilityState === 'hidden';
+      const isHidden = (): boolean =>
+        doc.visibilityState === 'hidden'
+        || (typeof root.closest === 'function' && Boolean(root.closest('[hidden],[data-pane-inactive="true"]')));
       const getCache = (): ClientCache | null =>
         client ? getClientCache(client, activeScope.key) : null;
       if (lastAuthRequired) {
@@ -1725,6 +1855,58 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           if (!v.pending && (v.req.action === 'archive_retired_suite') === arch && v.gen <= gen) pendingControls.delete(k);
         }
       };
+      const reconcileHealthRunsOnDash = (raw: FlywheelDashboardData, startedGen: number): void => {
+        if (!pendingHealthRuns.size) return;
+        const now = Date.now();
+        for (const [sid, e] of [...pendingHealthRuns]) {
+          if (e.pending || e.gen > startedGen) continue;
+          const hasAlert = raw.attention_items?.some((it) => it.primary_action === 'run_health_suite' && it.suite_id === sid) === true;
+          if (e.healthGen === undefined || !hasAlert || (e.expiresAtMs !== undefined && now >= e.expiresAtMs)) {
+            pendingHealthRuns.delete(sid);
+          } else if (e.healthSeen) {
+            if (e.clearedRunAtMs === undefined || !isStaleSuiteAlert(raw, sid, e.clearedRunAtMs)) pendingHealthRuns.delete(sid);
+          } else if (!e.dashSeen) {
+            pendingHealthRuns.set(sid, { ...e, dashSeen: true });
+          }
+        }
+      };
+      const reconcileHealthRunsOnHealth = (raw: FlywheelHealthData | null, startedGen: number): void => {
+        if (!pendingHealthRuns.size) return;
+        const now = Date.now();
+        let changed = false;
+        for (const [sid, e] of [...pendingHealthRuns]) {
+          if (e.pending || e.healthGen === undefined || e.healthGen > startedGen) continue;
+          if (e.expiresAtMs !== undefined && now >= e.expiresAtMs) {
+            pendingHealthRuns.delete(sid);
+            changed = true;
+            continue;
+          }
+          const suite = raw?.suites?.find((s) => s.suite_id === sid);
+          const alerting = Boolean(
+            suite && suite.enabled !== false && suite.configured !== false
+            && isHealthAlertStatus(suite.last_status, suite.display_status, suite.gate),
+          );
+          if (alerting) {
+            pendingHealthRuns.delete(sid);
+            changed = true;
+            continue;
+          }
+          const runAt = suite && typeof suite.last_run_at_ms === 'number'
+            && Number.isFinite(suite.last_run_at_ms) && suite.last_run_at_ms > 0
+            ? suite.last_run_at_ms
+            : undefined;
+          if (runAt === undefined) {
+            if (e.dashSeen) { pendingHealthRuns.delete(sid); changed = true; }
+            else pendingHealthRuns.set(sid, { pending: false, gen: e.gen, token: e.token });
+          } else if (e.dashSeen && baseDashboardData && !isStaleSuiteAlert(baseDashboardData, sid, runAt)) {
+            pendingHealthRuns.delete(sid);
+            changed = true;
+          } else {
+            pendingHealthRuns.set(sid, { ...e, healthSeen: true, clearedRunAtMs: runAt });
+          }
+        }
+        if (changed) reprojectDashboard();
+      };
       const applyDashboardBase = (
         raw: FlywheelDashboardData,
         opts: { readonly isUnfiltered: boolean; readonly fromNetwork?: boolean; readonly startedGen?: number; readonly startedExtGen?: number },
@@ -1732,9 +1914,10 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (opts.fromNetwork && opts.startedGen !== undefined) {
           pruneSettled(hiddenTriage, opts.startedGen);
           pruneControls(opts.startedGen, false);
+          reconcileHealthRunsOnDash(raw, opts.startedGen);
         }
         baseDashboardData = raw;
-        const projected = projectOptimisticTriage(raw, hiddenTriage, pendingControls);
+        const projected = projectOptimisticTriage(raw, hiddenTriage, pendingControls, pendingHealthRuns);
         if (opts.isUnfiltered) updateSharedBadgeFromData(projected, opts.fromNetwork ? opts.startedExtGen : undefined);
         return projected;
       };
@@ -1745,6 +1928,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (opts.fromNetwork && opts.startedGen !== undefined) {
           pruneSettled(pendingFindings, opts.startedGen);
           pruneControls(opts.startedGen, true);
+          reconcileHealthRunsOnHealth(raw, opts.startedGen);
         }
         baseHealthData = raw;
         return projectOptimisticHealth(raw, pendingFindings, pendingControls);
@@ -1981,9 +2165,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         baseHealthData = null;
         lastDagPreview = null;
         mutationsInFlight.clear();
+        activeHealthRuns.clear();
         hiddenTriage.clear();
         pendingControls.clear();
         pendingFindings.clear();
+        pendingHealthRuns.clear();
         triageMutationGen += 1;
         healthMutationGen += 1;
         dismissAllWorkingToasts();
@@ -2016,6 +2202,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             health: null,
             healthUnavailable: false,
             healthError: null,
+            healthRunningSuite: null,
             healthLoadingVisible: false,
             healthDetailLoading: false,
             resolvedTriage: null,
@@ -2063,7 +2250,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         return { resp, body };
       };
       const catchMut = (err: unknown, ep: number, wt: ImpToast | null, failMsg: string, drop?: () => void): boolean => {
-        if (!liveEpoch(ep) || isAbortError(err)) { dismissWorkingToast(wt); return false; }
+        if (!liveEpoch(ep) || isAbortError(err)) { if (liveEpoch(ep)) drop?.(); dismissWorkingToast(wt); return false; }
         drop?.();
         settleToast(wt, { message: failMsg, description: errText(err), tone: 'danger', durationMs: 5000 });
         return true;
@@ -2119,6 +2306,41 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         if (next['executor'] === 'all') next['executor'] = '';
         if (next['source'] === 'all') next['source'] = '';
         host.navigate(next, replace ? { replace: true } : undefined);
+      };
+
+      const handlePipelineRedirect = (
+        p: Readonly<Record<string, unknown>>,
+        legacyDrawer: string,
+        syncNotice = false,
+      ): boolean => {
+        const target = resolveFlywheelPipelineRedirect(p, legacyDrawer);
+        if (!target) {
+          lastRedirectSig = '';
+          return false;
+        }
+        const sig = Object.entries(target).map(([k, v]) => `${k}=${v}`).join('&');
+        if (sig === lastRedirectSig) return false;
+        lastRedirectSig = sig;
+        if (isTasksViewAvailable(doc) && host?.navigate) {
+          clearLegacyDrawerUrl();
+          host.navigate(target, { replace: true });
+          return true;
+        }
+        clearLegacyDrawerUrl();
+        const clearPatch: Record<string, string> = {};
+        if (LEGACY_PIPELINE_SECTIONS.has(trimStr(p['section']).toLowerCase())) clearPatch['section'] = '';
+        if (LEGACY_PIPELINE_SECTIONS.has(trimStr(p['tab']).toLowerCase())) clearPatch['tab'] = '';
+        if (trimStr(p['drawer'])) clearPatch['drawer'] = '';
+        if (parseLegacyPipelineFocus(p['focus'])) clearPatch['focus'] = '';
+        if (parseStageScope(p['scope'])) clearPatch['scope'] = '';
+        if (Object.keys(clearPatch).length > 0) pushParams(clearPatch, true);
+        const patch: FlywheelViewStatePatch = {
+          actionError: FLYWHEEL_PIPELINE_MOVED_MSG,
+          actionErrorCode: null,
+        };
+        if (syncNotice) view.setState(patch);
+        else scheduleState(patch);
+        return false;
       };
 
       const loadHealth = async (
@@ -2204,6 +2426,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         });
         prevAc?.abort();
 
+        let healthReconciled = false;
         try {
           const resp = await reqPromise, st = resp.status;
           if (resp.ok || st === 304 || st === 401 || st === 404 || st === 501) networkSettled = true;
@@ -2216,6 +2439,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             if (hit) {
               setHC({ etag: resp.etag ?? hit.etag, fetchedAtMs: lastHealthFetchMs, data: hit.data, ...(hit.persistedInOc ? { persistedInOc: true } : {}) });
               healthLoaded = true;
+              healthReconciled = true;
               setH(applyHealthBase(hit.data, { fromNetwork: true, startedGen: startedHealthGen }));
               return;
             }
@@ -2232,6 +2456,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           }
           const hData = resp.body as FlywheelHealthData;
           const entry: EtagEntry<FlywheelHealthData> = { etag: resp.etag, fetchedAtMs: lastHealthFetchMs, data: hData };
+          healthReconciled = true;
           const projectedHealth = applyHealthBase(hData, { fromNetwork: true, startedGen: startedHealthGen });
           if (startedHealthGen >= healthMutationGen) {
             setHC(entry);
@@ -2257,6 +2482,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             healthDetailLoading: false,
           });
         } finally {
+          if (!healthReconciled && isCurrent()) reconcileHealthRunsOnHealth(null, startedHealthGen);
           if (seq === healthReqSeq && myEpoch === scopeEpoch) healthInFlight = false;
         }
       };
@@ -2809,19 +3035,22 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }
       };
 
-      const reprojectDashboard = (): void => {
+      function reprojectDashboard(): void {
         if (!baseDashboardData) return;
-        const projected = projectOptimisticTriage(baseDashboardData, hiddenTriage, pendingControls);
+        const projected = projectOptimisticTriage(baseDashboardData, hiddenTriage, pendingControls, pendingHealthRuns);
         if (executor === 'all' && source === 'all') updateSharedBadgeFromData(projected);
         scheduleState({ data: projected });
         flushState();
-      };
+      }
 
       const reprojectHealth = (): void => {
         if (!baseHealthData) return;
         scheduleState({ health: projectOptimisticHealth(baseHealthData, pendingFindings, pendingControls) });
         flushState();
       };
+
+      const isVisibleInView = (el: HTMLElement): boolean =>
+        !el.closest('[hidden]') && (typeof el.checkVisibility !== 'function' || el.checkVisibility());
 
       const captureAttentionFocus = (subject: string | undefined): string | null => {
         if (!subject || typeof HTMLElement !== 'function' || typeof view.querySelectorAll !== 'function') return null;
@@ -2830,15 +3059,22 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const rows = [...view.querySelectorAll<HTMLElement>('.fw-attention-row')];
         const idx = rows.findIndex((r) => r.dataset['subject'] === subject && r.contains(active));
         if (idx < 0) return null;
-        return (rows[idx + 1] ?? rows[idx - 1])?.dataset['subject'] ?? null;
+        return (rows[idx + 1] ?? rows[idx - 1])?.dataset['subject'] ?? '';
       };
 
       const restoreAttentionFocus = (fallbackSubject: string | null): void => {
-        if (!fallbackSubject || typeof view.querySelectorAll !== 'function') return;
-        const row = [...view.querySelectorAll<HTMLElement>('.fw-attention-row')]
-          .find((r) => r.dataset['subject'] === fallbackSubject);
-        const btn = row?.querySelector<HTMLElement>('button:not(:disabled)');
-        btn?.focus({ preventScroll: true });
+        if (fallbackSubject === null || typeof view.querySelectorAll !== 'function') return;
+        const rows = [...view.querySelectorAll<HTMLElement>('.fw-attention-row')].filter(isVisibleInView);
+        const row = (fallbackSubject ? rows.find((r) => r.dataset['subject'] === fallbackSubject) : undefined) ?? rows[0];
+        const target = row
+          ? ([...row.querySelectorAll<HTMLElement>('button:not(:disabled)')].find(isVisibleInView) ?? row)
+          : ([...view.querySelectorAll<HTMLElement>('[data-band="calm-status"], section.fw-card button:not(:disabled)')].find(isVisibleInView)
+            ?? [...view.querySelectorAll<HTMLElement>('.fw-verdict-headline')].find(isVisibleInView));
+        if (!target) return;
+        if (target.tabIndex < 0 && target.tagName !== 'BUTTON' && target.tagName !== 'A' && target.tagName !== 'INPUT') {
+          target.tabIndex = -1;
+        }
+        target.focus({ preventScroll: true });
       };
 
       const runReceiptPost = async (
@@ -2880,7 +3116,15 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
             const reproj = (): void => { if (isArch) reprojectHealth(); else reprojectDashboard(); flushState(); };
             if (!isDry) {
               const m = (baseDashboardData ?? lastDashboardData)?.attention_items?.find((it) =>
-                it.primary_action === a && (a === 'unpark_task' ? it.task_id === cr.task_id : a === 'resume_dispatch' || a === 'reset_breaker'));
+                it.primary_action === a && (
+                  a === 'unpark_task' ? it.task_id === cr.task_id
+                    : a === 'kick_train' ? clearsKickTrain(
+                      it,
+                      cr.lane === 'submit' || cr.lane === 'both',
+                      (cr.lane === 'promote' || cr.lane === 'both') && typeof cr.override_culprit_rev === 'number',
+                    )
+                    : a === 'resume_dispatch' || a === 'reset_breaker'
+                ));
               const fb = captureAttentionFocus(m?.subject);
               setBoundedEntry(pendingControls, ovKey, { req: cr, pending: true, gen: bump(), token });
               reproj();
@@ -2999,18 +3243,19 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       };
 
       const isExternalTriageSync = (req: FlywheelTriageMutation): boolean => {
-        if (isFlywheelExternalExecutor(req.executor)) return true;
+        const dash = baseDashboardData ?? lastDashboardData;
+        if (isFlywheelExternalExecutorInData(req.executor, dash)) return true;
         const bid = req.bindingId.trim();
         if (!bid) return false;
         if (
           activeTriageDetail?.bindingId === bid &&
           (activeTriageDetail.externalExecutor ||
-            isFlywheelExternalExecutor(activeTriageDetail.executorName))
+            isFlywheelExternalExecutorInData(activeTriageDetail.executorName, dash))
         ) {
           return true;
         }
-        for (const item of (baseDashboardData ?? lastDashboardData)?.attention_items ?? []) {
-          if (item.binding_id === bid && isFlywheelExternalExecutor(item.executor_id)) {
+        for (const item of dash?.attention_items ?? []) {
+          if (item.binding_id === bid && isFlywheelExternalExecutorInData(item.executor_id, dash)) {
             return true;
           }
         }
@@ -3087,7 +3332,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       const dispatchTriage = async (
         req: FlywheelTriageMutation,
       ): Promise<FlywheelTriageDispatchResult> => {
-        const gate = describeFlywheelTriageConfirm(req, activeTriageDetail);
+        const gate = describeFlywheelTriageConfirm(
+          req,
+          activeTriageDetail,
+          baseDashboardData ?? lastDashboardData,
+        );
         const external = Boolean(gate) || isExternalTriageSync(req);
         enforceOnlineGate({ kind: 'triage', action: req.action, external }, req.action);
         if (ctx.signal.aborted) return { queued: false };
@@ -3510,26 +3759,144 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
       ): Promise<void> => {
         enforceOnlineGate({ kind: 'health_run' }, 'health/run');
         if (!client || ctx.signal.aborted) return;
+        const sid = trimStr(opts.suiteId);
+        const marker = sid || (opts.onlyDue ? '__due__' : '__all__');
+        if (activeHealthRuns.has(marker)) return;
+        const label = sid || (opts.onlyDue ? 'due health checks' : 'health checks');
         const myEpoch = scopeEpoch;
-        const marker = opts.suiteId ?? (opts.onlyDue ? '__due__' : '__all__');
-        const label = opts.suiteId ?? (opts.onlyDue ? 'due health checks' : 'health checks');
+        const token = ++mutationTokenSeq;
+        activeHealthRuns.set(marker, token);
+        const attItems = (baseDashboardData ?? lastDashboardData)?.attention_items ?? [];
+        const targetSuites = opts.onlyDue && !opts.force
+          ? []
+          : sid
+            ? [sid]
+            : [...new Set(attItems
+              .filter((it) => it.primary_action === 'run_health_suite' && Boolean(it.suite_id))
+              .map((it) => it.suite_id as string))];
+        const ownedSuites = targetSuites.filter((id) => !pendingHealthRuns.get(id)?.pending);
+        const matched = sid
+          ? attItems.find((it) => it.primary_action === 'run_health_suite' && it.suite_id === sid)
+          : undefined;
+        const fb = ownedSuites.length ? captureAttentionFocus(matched?.subject) : null;
+        if (ownedSuites.length) {
+          const gen = ++triageMutationGen;
+          for (const id of ownedSuites) setBoundedEntry(pendingHealthRuns, id, { pending: true, gen, token });
+        }
+        const releaseRun = (): void => {
+          if (activeHealthRuns.get(marker) === token) activeHealthRuns.delete(marker);
+        };
+        const dropOwn = (): boolean => {
+          let any = false;
+          for (const id of ownedSuites) {
+            if (pendingHealthRuns.get(id)?.token === token) any = pendingHealthRuns.delete(id) || any;
+          }
+          return any;
+        };
+        const restore = (healthError: string | null): void => {
+          const dropped = dropOwn();
+          scheduleState({ healthRunningSuite: latestKey(activeHealthRuns), healthError });
+          if (dropped) reprojectDashboard();
+          flushState();
+        };
         scheduleState({ healthRunningSuite: marker, healthError: null });
-        flushState();
+        if (ownedSuites.length) {
+          reprojectDashboard();
+          flushState();
+          restoreAttentionFocus(fb);
+        } else {
+          flushState();
+        }
         const wt = openWorkingToast(`Running ${label}\u2026`);
+        let shouldReload = false;
         try {
           const r = await postMut(FLYWHEEL_HEALTH_RUN_PATH, {
-            ...(opts.suiteId ? { suite_id: opts.suiteId } : {}),
+            ...(sid ? { suite_id: sid } : {}),
             ...(opts.onlyDue ? { only_due: true } : {}),
             ...(opts.force ? { force: true } : {}),
           }, myEpoch, wt);
+          releaseRun();
           if (!r) return;
-          if (!r.resp.ok) throw new Error(readErrorMessage(r.body, `Health run HTTP ${r.resp.status}`));
-          scheduleState({ healthRunningSuite: null });
-          settleToast(wt, { message: `Finished ${label}`, tone: 'ok', durationMs: 3000 });
-          await invalidateAndReload();
+          if (!r.resp.ok) {
+            const msg = readErrorMessage(r.body, `Health run HTTP ${r.resp.status}`);
+            const conflict = r.resp.status === 409;
+            restore(msg);
+            settleToast(wt, {
+              message: conflict ? 'Health suite changed \u2014 refreshing' : 'Health run failed',
+              description: msg,
+              tone: conflict ? 'warn' : 'danger',
+              durationMs: 5000,
+            });
+            shouldReload = conflict;
+          } else {
+            const hasResults = Array.isArray(r.body['results']);
+            const seenResults = new Set<string>();
+            const alerting = new Map<string, string>();
+            if (hasResults) {
+              for (const raw of r.body['results'] as unknown[]) {
+                const rec = asRec(raw);
+                const id = trimStr(rec?.['suite_id']);
+                if (!rec || !id) continue;
+                seenResults.add(id);
+                const gate = baseHealthData?.suites?.find((s) => s.suite_id === id)?.gate;
+                if (isHealthAlertStatus(rec['status'], rec['display_status'], gate)) {
+                  const detail = trimStr(rec['error'])
+                    || (trimStr(rec['display_status']).toLowerCase() === 'blocking_fail'
+                      ? 'Blocking health gate failed'
+                      : `Status: ${trimStr(rec['status']) || 'error'}`);
+                  alerting.set(id, detail);
+                }
+              }
+            }
+            let dropped = false;
+            for (const id of alerting.keys()) {
+              const cur = pendingHealthRuns.get(id);
+              if (cur && !cur.pending) dropped = pendingHealthRuns.delete(id) || dropped;
+            }
+            if (ownedSuites.length) {
+              const gen = ++triageMutationGen;
+              const healthGen = ++healthMutationGen;
+              const expiresAtMs = Date.now() + OPTIMISTIC_HEALTH_CLEAR_TTL_MS;
+              for (const id of ownedSuites) {
+                if (pendingHealthRuns.get(id)?.token !== token) continue;
+                if (alerting.has(id)) {
+                  pendingHealthRuns.delete(id);
+                  dropped = true;
+                } else if (hasResults && seenResults.has(id)) {
+                  setBoundedEntry(pendingHealthRuns, id, { pending: false, gen, healthGen, expiresAtMs, token });
+                } else {
+                  setBoundedEntry(pendingHealthRuns, id, { pending: false, gen, token });
+                }
+              }
+            }
+            scheduleState({ healthRunningSuite: latestKey(activeHealthRuns) });
+            if (dropped) { reprojectDashboard(); flushState(); }
+            if (alerting.size > 0) {
+              const [firstId, firstDetail] = alerting.entries().next().value as [string, string];
+              settleToast(wt, {
+                message: alerting.size === 1
+                  ? `${firstId} needs attention`
+                  : `${alerting.size} health suites need attention`,
+                description: shortFlywheelToastLabel(
+                  alerting.size === 1 ? firstDetail : `${firstId}: ${firstDetail}`,
+                  120,
+                ),
+                tone: 'danger',
+                durationMs: 5000,
+              });
+            } else {
+              settleToast(wt, { message: `Finished ${label}`, tone: 'ok', durationMs: 3000 });
+            }
+            shouldReload = true;
+          }
         } catch (err: unknown) {
-          if (catchMut(err, myEpoch, wt, 'Health run failed')) scheduleState({ healthRunningSuite: null, healthError: errText(err) });
+          releaseRun();
+          catchMut(err, myEpoch, wt, 'Health run failed', () => restore(isAbortError(err) ? null : errText(err)));
+          return;
+        } finally {
+          releaseRun();
         }
+        if (shouldReload && liveEpoch(myEpoch)) await invalidateAndReload();
       };
 
       const sseScheduler = createCoalescedScheduler(
@@ -3675,6 +4042,10 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           qs.forEach((v, k) => {
             next[k] = v;
           });
+          if (next['view'] === 'tasks' && next['tab'] === 'pipeline' && (!isTasksViewAvailable(doc) || !host?.navigate)) {
+            scheduleState({ actionError: FLYWHEEL_PIPELINE_MOVED_MSG, actionErrorCode: null });
+            return;
+          }
           if (host?.navigate) host.navigate(next);
           else if (win) win.location.assign(url);
         },
@@ -3704,7 +4075,6 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         executor,
         source,
         section,
-        stageFilter,
         drawerDocked,
         mobileLayout,
         canQueueOfflineTriage,
@@ -3761,19 +4131,23 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         const scopeChanged = syncScopeIfChanged(ctx.state.sync?.peek(), currentViewer());
         if (typeof p['view'] === 'string' && p['view'] !== 'flywheel') {
           viewActive = false;
+          lastRedirectSig = '';
           if (scopeChanged) needsReloadOnActivate = true;
           view.closeFilters();
           return;
         }
         const wasInactive = !viewActive;
         viewActive = true;
+        const rawFoc = trimStr(p['focus']);
+        const rawDrw = readLegacyDrawerParam(p);
+        if (handlePipelineRedirect(p, rawDrw)) {
+          if (scopeChanged || (wasInactive && needsReloadOnActivate)) needsReloadOnActivate = true;
+          return;
+        }
         const nw = normalizeFlywheelWindow(p['window']);
         const ne = parseExecutor(p);
         const ns = parseSource(p);
         const nsec = normalizeFlywheelSection(p['section'], p['tab']);
-        const nstage = parseStageScope(p['scope']);
-        const rawFoc = trimStr(p['focus']);
-        const rawDrw = rawFoc ? '' : readLegacyDrawerParam(p);
         const ndrawer = parseFlywheelDrawerTarget(rawFoc || rawDrw);
         const nfoc = ndrawer ? '' : rawFoc;
         const drawerChanged = !sameFlywheelDrawerTarget(activeDrawer, ndrawer);
@@ -3781,13 +4155,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           activeDrawer = ndrawer;
           hydrateDrawerTarget(ndrawer, { skipSuiteIfFull: true });
         }
-        if (nsec !== section || nstage !== stageFilter || nfoc || drawerChanged) {
+        if (nsec !== section || nfoc || drawerChanged) {
           section = nsec;
-          stageFilter = nstage;
           if (nfoc) focusParam = nfoc;
           scheduleState({
             section,
-            stageFilter,
             ...(drawerChanged ? { drawerTarget: ndrawer } : {}),
             ...(nfoc ? { focusTarget: nfoc } : {}),
           });
@@ -4179,6 +4551,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         }
       };
       doc.addEventListener?.('visibilitychange', onVisibilityChange);
+      root.addEventListener?.('imp-wb-view-lifecycle', onVisibilityChange);
       doc.addEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onTriageSync);
 
       const controller: FlywheelActionController = Object.freeze({
@@ -4221,6 +4594,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           doc.removeEventListener?.('keydown', onEscapeCapture, true);
           doc.removeEventListener?.('keydown', onKeyDown);
           doc.removeEventListener?.('visibilitychange', onVisibilityChange);
+          root.removeEventListener?.('imp-wb-view-lifecycle', onVisibilityChange);
           doc.removeEventListener?.(FLYWHEEL_TRIAGE_SYNC_EVENT, onTriageSync);
           win?.removeEventListener?.('resize', onResize);
           sseScheduler.cancel();
@@ -4235,9 +4609,11 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
           baseHealthData = null;
           lastDagPreview = null;
           mutationsInFlight.clear();
+          activeHealthRuns.clear();
           hiddenTriage.clear();
           pendingControls.clear();
           pendingFindings.clear();
+          pendingHealthRuns.clear();
           dismissAllWorkingToasts();
           dashAc?.abort();
           healthAc?.abort();
@@ -4250,11 +4626,16 @@ export function registerWidgets(registry: WidgetRegistry, host?: FlywheelWidgetH
         { once: true },
       );
 
-      if (!lastAuthRequired && client) {
-        if (activeDrawer?.kind === 'suite') healthWantFull = true;
-        void load({ reason: 'init', includeHealth: true, alreadySeeded: true });
-        if (activeDrawer && activeDrawer.kind !== 'suite') {
-          hydrateDrawerTarget(activeDrawer);
+      const initForwarded = viewActive && handlePipelineRedirect(initParams, rawInitDrawer, true);
+      if (!lastAuthRequired && client && !ctx.signal.aborted) {
+        if (initForwarded && !viewActive) {
+          needsReloadOnActivate = true;
+        } else {
+          if (activeDrawer?.kind === 'suite') healthWantFull = true;
+          void load({ reason: 'init', includeHealth: true, alreadySeeded: true });
+          if (activeDrawer && activeDrawer.kind !== 'suite') {
+            hydrateDrawerTarget(activeDrawer);
+          }
         }
       }
     },

@@ -326,6 +326,7 @@ export function wrapInstanceUiState(raw: UiState, pfx: string, isOffline: () => 
     ...(raw.query && { query: (s: NodeQuerySpec, o?: { readonly signal?: AbortSignal }) => subQuery(raw.query!(s, o), o?.signal) }),
     ...(raw.queryTable && { queryTable: (s: TableQuerySpec, o?: { readonly signal?: AbortSignal }) => subQuery(raw.queryTable!(s, o), o?.signal) }),
     local: <T extends JsonValue>(sc: 'transient' | 'persisted' | 'url', k: string, fb: T) => raw.local(sc === 'url' ? 'transient' : sc, `${pfx}:${k}`, fb),
+    ...(raw.clearLocalPrefix && { clearLocalPrefix: (sc, p, x) => (p ? raw.clearLocalPrefix!(sc, `${pfx}:${p}`, x) : 0) }),
   });
 }
 

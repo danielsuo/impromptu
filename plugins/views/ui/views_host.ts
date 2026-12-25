@@ -464,7 +464,7 @@ export function createViewSurface(opts: {
       if (snap && inst) {
         const k = classifyDetachedSnapshot(snap);
         if (k.paradigm === 'imp.frame@1') {
-          const b = el(doc, 'div', 'vw-doc-mount'); b.appendChild(mkStateCard(doc, 'empty', snap.badge, 'Frame stripped on class deletion.'));
+          const b = el(doc, 'div', 'vw-doc-mount'); b.appendChild(mkStateCard(doc, 'empty', snap.badge, 'Frame stripped on view deletion.'));
           commitBox(b, new AbortController(), 'imp.frame@1', sig, target.offline); return;
         }
         if (k.paradigm === 'imp.doc@1') { await mountDoc(k.doc, 'imp.doc@1', target, true, true, mode, sig, gen); return; }
@@ -481,7 +481,7 @@ export function createViewSurface(opts: {
         else showFault('Snapshot unavailable', 'Unsupported snapshot.', undefined, sig);
         return;
       }
-      if (!cls) { showFault('View Class missing', 'Class not found.', undefined, sig); return; }
+      if (!cls) { showFault('View missing', 'View not found.', undefined, sig); return; }
       const c = cls.class, tainted = isClassTainted(c), cur = ver === c.class_version, isFrame = c.paradigm === 'imp.frame@1';
       const srcChk = cur ? checkViewSourcesLimit(c.paradigm, c.spec) : { ok: true as const, count: 0 };
       if (!srcChk.ok) { showFault('Source limit exceeded', srcChk.message, cls, sig); return; }

@@ -984,6 +984,7 @@ export function createChannelCrudController(
     menu.className = 'swarm-channel-menu swarm-channel-ui';
     menu.dataset['part'] = 'channel-row-menu';
     menu.placement = 'bottom-end';
+    menu.trigger = 'manual';
     menu.addEventListener('imp-close', () => { menu.anchor = null; }, { signal: sig });
 
     portal.append(fd, dd, menu);
@@ -1280,7 +1281,7 @@ export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBindin
   const crud = createChannelCrudController(doc, sig, {
     api,
     getExistingIds: () => visible.peek().map((c) => c.id),
-    getUnread: (channelId) => Math.max(list.getUnread(channelId), opts.getFeedUnread?.(channelId) ?? 0),
+    getUnread: (channelId) => Math.max(list.getRawUnread(channelId), opts.getFeedUnread?.(channelId) ?? 0),
     isMuted: (channelId) => mutes.isMuted(channelId),
     isOffline: () => isSwarmSyncOffline(ctx.state.sync?.peek()),
     canRenameOffline: (channelId) => isUnsentQueuedChannel(obState, channelId),

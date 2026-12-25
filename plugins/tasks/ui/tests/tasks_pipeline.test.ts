@@ -37,10 +37,11 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const [tasksMod, pipeMod, offlineMod] = await Promise.all([
+const [tasksMod, pipeMod, offlineMod, iconMod] = await Promise.all([
   import('../index.ts'),
   import('../tasks_pipeline.ts'),
   import('../tasks_offline.ts'),
+  import('@imp/components/icon'),
 ]);
 
 const {
@@ -266,21 +267,106 @@ describe('tasks pipeline routing, omnibox, and pure projection', () => {
     assert.equal(badStages[3]?.tone, 'danger');
     assert.equal(badStages[3]?.flagLabel, 'Blocked @777');
 
-    const acts = buildPipelineLaneActions({
-      data: unhealthy,
-      offline: false,
-      busyKey: null,
-      armedKey: null,
-      hasNavigate: true,
-      agentsAvailable: true,
-    });
-    assert.deepEqual(acts.breaker.map((a) => a.cmd), ['pause_dispatch', 'reset_breaker', 'unpark_parked']);
+    const mkActs = (
+      data: typeof healthy,
+      extra: { busyKey?: string | null; armedKey?: string | null; offline?: boolean } = {},
+    ) =>
+      buildPipelineLaneActions({
+        data,
+        offline: extra.offline ?? false,
+        busyKey: extra.busyKey ?? null,
+        armedKey: extra.armedKey ?? null,
+        hasNavigate: true,
+        agentsAvailable: true,
+      });
+    const iconOf = (a: { readonly icon?: string }): string => a.icon ?? '';
+
+    const healthyActs = mkActs(healthy);
+    assert.deepEqual(healthyActs.breaker.map((a) => [a.cmd, iconOf(a)]), [['pause_dispatch', 'pause']]);
+    assert.deepEqual(healthyActs.workers.map((a) => [a.cmd, iconOf(a)]), [['open_agents', 'bot']]);
+    assert.deepEqual(healthyActs.submit.map((a) => [a.cmd, iconOf(a)]), [
+      ['kick_submit', 'play'],
+      ['pause_submit', 'pause'],
+    ]);
+    assert.deepEqual(healthyActs.promote.map((a) => [a.cmd, iconOf(a)]), [
+      ['kick_promote', 'play'],
+      ['pause_promote', 'pause'],
+    ]);
+
+    const acts = mkActs(unhealthy);
+    // Reset uses shield-alert so tripped+parked Breaker keeps distinct glyphs from Unpark (refresh-cw).
+    assert.deepEqual(acts.breaker.map((a) => [a.cmd, iconOf(a)]), [
+      ['pause_dispatch', 'pause'],
+      ['reset_breaker', 'shield-alert'],
+      ['unpark_parked', 'refresh-cw'],
+    ]);
     assert.equal(acts.breaker[1]?.opensDialog, true);
-    assert.deepEqual(acts.workers.map((a) => a.cmd), ['open_agents']);
-    assert.deepEqual(acts.submit.map((a) => a.cmd), ['kick_submit', 'resume_submit']);
+    assert.deepEqual(acts.workers.map((a) => [a.cmd, iconOf(a)]), [['open_agents', 'bot']]);
+    assert.deepEqual(acts.submit.map((a) => [a.cmd, iconOf(a)]), [
+      ['kick_submit', 'play'],
+      ['resume_submit', 'play'],
+    ]);
     assert.equal(acts.submit[0]?.disabled, true);
-    assert.deepEqual(acts.promote.map((a) => a.cmd), ['kick_promote', 'pause_promote', 'override_promote']);
+    assert.equal(acts.submit[1]?.variant, 'primary');
+    assert.deepEqual(acts.promote.map((a) => [a.cmd, iconOf(a)]), [
+      ['kick_promote', 'play'],
+      ['pause_promote', 'pause'],
+      ['override_promote', 'shield-alert'],
+    ]);
     assert.equal(acts.promote[2]?.opensDialog, true);
+
+    const twoParkedBackoff = parseTasksPipelineResponse(
+      samplePayload({
+        lane_health: {
+          circuit_breaker: {
+            configured: true,
+            state: 'paused_breaker_open',
+            label: 'Paused (breaker open)',
+            parked_count: 2,
+            parked_items: [
+              { task_id: 'task-p1', title: 'Parked 1', priority: 1 },
+              { task_id: 'task-p2', title: 'Parked 2', priority: 2 },
+            ],
+            stopped_count: 0,
+            circuit_open: true,
+            external_pause_active: true,
+          },
+          submit_lane: { configured: true, controls_enabled: true, state: 'backoff', paused: false, queued: 1 },
+          promote_lane: { configured: true, controls_enabled: true, state: 'paused', paused: true, promoting: 0, blocked_culprit_rev: 777 },
+          merge_train: null,
+        },
+      }),
+    )!;
+    const backoffActs = mkActs(twoParkedBackoff);
+    assert.equal(iconOf(backoffActs.submit[0]!), 'refresh-cw');
+    const armedActs = mkActs(twoParkedBackoff, { armedKey: 'unpark_all' });
+    assert.equal(iconOf(armedActs.breaker[2]!), 'check');
+    assert.equal(armedActs.breaker[2]?.armed, true);
+    const busyDisp = mkActs(healthy, { busyKey: 'pause_dispatch' });
+    assert.equal(busyDisp.breaker[0]?.ariaLabel, 'Pausing dispatch\u2026');
+    assert.equal(busyDisp.breaker[0]?.title, 'Pausing dispatch\u2026');
+    const busySub = mkActs(twoParkedBackoff, { busyKey: 'kick_submit' });
+    assert.equal(iconOf(busySub.submit[0]!), 'refresh-cw');
+    assert.equal(busySub.submit[0]?.ariaLabel, 'Starting Submit\u2026');
+    const busyUnpark = mkActs(twoParkedBackoff, { busyKey: 'unpark_all' });
+    assert.equal(busyUnpark.breaker[2]?.ariaLabel, 'Unparking tasks\u2026');
+    assert.equal(busyUnpark.breaker[2]?.title, 'Unparking tasks\u2026');
+
+    for (const [name, set] of [['healthy', healthyActs], ['unhealthy', acts], ['backoff', backoffActs], ['armed', armedActs]] as const) {
+      for (const lane of ['breaker', 'workers', 'submit', 'promote'] as const) {
+        const list = set[lane];
+        for (const a of list) {
+          assert.equal(iconMod.hasIcon(iconOf(a)), true, `${name}.${lane}.${a.cmd} icon '${iconOf(a)}' registered`);
+        }
+        const enabledIcons = list.filter((a) => !a.disabled).map(iconOf);
+        assert.equal(new Set(enabledIcons).size, enabledIcons.length, `${name}.${lane} enabled icons distinct`);
+        const pairs = list.map((a) => `${iconOf(a)}:${a.variant}`);
+        assert.equal(new Set(pairs).size, pairs.length, `${name}.${lane} (icon,variant) distinct`);
+      }
+    }
+
+    const css = readFileSync(resolve(TASKS_UI, 'tasks.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.doesNotMatch(css, /\.tp-lane-bar\s*\{[^}]*grid-template-columns:\s*(?:minmax\(|repeat\([1234],)/s);
   });
 
   it('degrades calmly without fake 0s when flywheel is disabled', () => {

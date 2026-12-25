@@ -74,7 +74,7 @@
 - `<imp-kpi>` (`ui/components/kpi.js`)|attrs:label,value,format,unit,delta,delta-label,polarity,completeness,aria-label|slots:sparkline
 - `<imp-list>` (`ui/components/list.js`)|attrs:selection,estimate-size,completeness,total-known,disabled,loading|props:activeKey,itemKey,items,mountedCount,renderItem,selectedKeys,totalExact|events:imp-action,imp-activate,imp-change,imp-select|slots:empty|cmds:list.activate,list.scroll_to,list.select
 - `<imp-markdown>` (`ui/components/markdown.js`)|attrs:src,streaming,allow-embeds|events:imp-embed
-- `<imp-menu>` (`ui/components/menu.js`)|attrs:open,anchor,placement,disabled,loading|props:activeSubmenu,contextPoint,items,keyEngine|events:imp-action,imp-change,imp-close,imp-open-change|slots:default|cmds:menu.close,menu.invoke,menu.open
+- `<imp-menu>` (`ui/components/menu.js`)|attrs:open,anchor,placement,trigger,disabled,loading|props:activeSubmenu,contextPoint,items,keyEngine|events:imp-action,imp-change,imp-close,imp-open-change|slots:default|cmds:menu.close,menu.invoke,menu.open
 - `<imp-message>` (`ui/components/message.js`)|attrs:author,author-badge,author-interactive,avatar,timestamp,status,pending,tainted,reply-count,body|events:imp-action|slots:default,actions,attachments|cmds:message.reply,message.retry
 - `<imp-meter>` (`ui/components/meter.js`)|attrs:value,min,max,warn-at,danger-at,label,format,unit,tone,disabled,aria-invalid|props:status
 - `<imp-nav-stack>` (`ui/components/nav_stack.js`)|attrs:edge-width,keep-alive,history|props:activeId,canPop,onPop,stack|events:imp-pop|slots:default|cmds:nav_stack.pop

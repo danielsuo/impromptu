@@ -118,8 +118,7 @@ fn fetch_git_entry_stage(
     entry: &PluginRegistryEntry,
     url: &str,
 ) -> Result<(PathBuf, TempStageGuard), Box<SweepEntryOutcome>> {
-    let tmp_base = std::env::temp_dir().join("impromptu-compat");
-    let stage = TempStageGuard::new(&tmp_base, "compat").map_err(|e| {
+    let stage = TempStageGuard::new(&std::env::temp_dir(), "impromptu-compat").map_err(|e| {
         let (rep, patch) =
             registry_single_report(entry, CompatCode::RegistrySourceInvalid, Severity::Error, "source", e);
         Box::new((rep, patch, false))

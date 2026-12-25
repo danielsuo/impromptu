@@ -193,15 +193,67 @@ export interface WorkbenchPageRuntimeHook {
   readonly getContextPrefill?: (params: Readonly<Record<string, string>>) => string;
   /** Optional plugin-owned command ID dispatched when submitting an omnibox reply on an active `task` detail target. */
   readonly detailReplyCommandId?: string;
+  /** Optional lifecycle callback fired when the page moves between `active`, `warm-frozen`, and `hibernated`. */
+  readonly onViewStateChange?: (
+    state: WorkbenchViewLifecycleState,
+    info: WorkbenchViewLifecycleEventDetail,
+  ) => void;
+  /** Optional JSON-serializable UI-state snapshot captured before hibernating (clamped into the `< 64 KiB` budget). */
+  readonly captureSnapshot?: () => JsonValue | null;
+  /** Optional UI-state restore callback invoked after remounting a `hibernated` page. */
+  readonly restoreSnapshot?: (snapshot: JsonValue) => void;
+}
+
+export const DEFAULT_COMPOSER_CHANNEL = 'main' as const;
+export const MAX_CHANNEL_ID_LEN = 64;
+const CHANNEL_PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const CHANNEL_USER_RE = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$/;
+const CHANNEL_PLUGIN_RE = /^imp::[a-z0-9][a-z0-9_-]{0,58}$/;
+const CHANNEL_PREFIX_RE = /^(?:channel:|[>#])/;
+
+/** Returns true for a canonical lowercase bare channel ID (`main`, user slug, or `imp::<plugin>`). */
+export function isCanonicalChannelId(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || !raw || raw.length > MAX_CHANNEL_ID_LEN || CHANNEL_PROTO_KEYS.has(raw)) {
+    return false;
+  }
+  return raw === DEFAULT_COMPOSER_CHANNEL || CHANNEL_PLUGIN_RE.test(raw) || CHANNEL_USER_RE.test(raw);
+}
+
+/** Strips a single leading `channel:`, `>`, or `#` prefix, lowercases, and validates a channel ID. */
+export function normalizeChannelId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const stripped = trimmed.replace(CHANNEL_PREFIX_RE, '').trim();
+  return isCanonicalChannelId(stripped) ? stripped : null;
+}
+
+/** Validates an optional channel ID fail-closed (`undefined`, `null`, and blank strings pass through). */
+export function parseOptionalChannelId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new Error('Invalid channel: expected string');
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const norm = normalizeChannelId(trimmed);
+  if (!norm) throw new Error(`Invalid channel '${trimmed}'`);
+  return norm;
+}
+
+export interface WorkbenchComposerChannel {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
 }
 
 export interface WorkbenchComposerContribution {
   readonly commandId: string;
   readonly targetPageId: string;
   readonly detailParam?: string;
+  readonly scopeParam?: string;
   readonly placeholder?: string;
   readonly detailPlaceholder?: string;
   readonly supportsAttachments?: boolean;
+  readonly getChannels?: () => readonly WorkbenchComposerChannel[];
 }
 
 export interface ResolvedPageAliasTarget {
@@ -262,7 +314,7 @@ export const SETTINGS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
   builtin: true,
 });
 
-/** Workbench's built-in secondary Omnibox Drafts page (`nav = "none"`, lazy-loaded). */
+/** Workbench's built-in primary-nav Omnibox Drafts page (lazy-loaded, shell-secondary fallback). */
 export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
   id: DRAFTS_PAGE_ID,
   plugin: WORKBENCH_PLUGIN,
@@ -270,8 +322,8 @@ export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
   description: 'Browse, resume, or discard unsent Omnibox drafts.',
   icon: 'edit',
   ariaLabel: 'Drafts',
-  nav: 'none',
-  navOrder: 110,
+  nav: 'primary',
+  navOrder: 22,
   defaultPriority: 999,
   mode: 'module',
   layout: 'pane',
@@ -295,6 +347,14 @@ export const DRAFTS_PAGE_DESCRIPTOR: WorkbenchPageDescriptor = Object.freeze({
   pluginOmniboxEnabled: true,
   builtin: true,
 });
+
+/** Projects the local saved-draft count into the Drafts nav page-hook indicator (`null` when `< 1`). */
+export function formatDraftsNavIndicator(count: number): ChromeIndicator | null {
+  const n = Number.isFinite(count) && count >= 1 ? Math.floor(count) : 0;
+  if (n === 0) return null;
+  const label = `Drafts \u00b7 ${n} saved`;
+  return Object.freeze({ tone: 'accent', count: n, cap: 99, tooltip: label, ariaLabel: label });
+}
 
 const EMPTY_RECORD: Readonly<Record<string, string>> = Object.freeze({});
 const DEFAULT_SPLIT_RATIOS: readonly [number, number] = Object.freeze([0.6, 0.4]);
@@ -1112,7 +1172,7 @@ function compareAscii(a: string, b: string): number {
 }
 
 function isShellSecondary(p: WorkbenchPageDescriptor): boolean {
-  return p.plugin === WORKBENCH_PLUGIN && p.id !== SETTINGS_PAGE_ID && p.nav === 'none';
+  return p.plugin === WORKBENCH_PLUGIN && p.id !== SETTINGS_PAGE_ID;
 }
 
 function compareDefaultPriority(a: WorkbenchPageDescriptor, b: WorkbenchPageDescriptor): number {
@@ -1607,4 +1667,377 @@ export function isInNavOsEdge(clientX: number, viewportWidth: number): boolean {
     && Number.isFinite(viewportWidth)
     && viewportWidth > NAV_OS_EDGE_GUARD_PX * 2
     && (clientX <= NAV_OS_EDGE_GUARD_PX || clientX >= viewportWidth - NAV_OS_EDGE_GUARD_PX);
+}
+
+// ---------------------------------------------------------------------------
+// 3-state view lifecycle (`active` -> `warm-frozen` -> `hibernated`, M1.4)
+// ---------------------------------------------------------------------------
+
+/** Maximum number of inactive pages kept mounted in `warm-frozen` LRU state. */
+export const MAX_WARM_FROZEN_VIEWS = 2;
+/** Strict exclusive upper bound (`< 64 KiB`) on serialized UTF-8 bytes per hibernated L1 snapshot. */
+export const MAX_HIBERNATED_SNAPSHOT_BYTES = 64 * 1024;
+/** Maximum number of hibernated L1 snapshots retained simultaneously (LRU-evicted). */
+export const MAX_HIBERNATED_VIEWS = 32;
+/** Non-bubbling CustomEvent dispatched on a view container and its slot hosts on lifecycle transitions. */
+export const WORKBENCH_VIEW_LIFECYCLE_EVENT = 'imp-wb-view-lifecycle' as const;
+
+/** Lifecycle state of a tracked Workbench view. */
+export type WorkbenchViewLifecycleState = 'active' | 'warm-frozen' | 'hibernated';
+
+/** Viewport dimensions and resolved theme signature recorded when a view freezes. */
+export interface WorkbenchViewportStamp {
+  readonly width: number;
+  readonly height: number;
+  readonly themeKey: string;
+}
+
+/** Event payload emitted on `WORKBENCH_VIEW_LIFECYCLE_EVENT` and `onViewStateChange`. */
+export interface WorkbenchViewLifecycleEventDetail {
+  readonly pageId: string;
+  readonly state: WorkbenchViewLifecycleState;
+  readonly dirty: boolean;
+  readonly viewportChanged: boolean;
+  readonly themeChanged: boolean;
+  readonly needsLayoutSync: boolean;
+}
+
+/** Captured non-secret inline input or textarea draft value and selection range. */
+export interface WorkbenchFieldDraftSnapshot {
+  readonly key: string;
+  readonly value: string;
+  readonly selectionStart?: number;
+  readonly selectionEnd?: number;
+}
+
+/** Unclamped view state supplied to `clampWorkbenchViewSnapshot` before hibernation. */
+export interface WorkbenchViewSnapshotInput {
+  readonly pageId: string;
+  readonly streamKey: string;
+  readonly primaryScrollTop: number | null;
+  readonly detailScrollTop: number | null;
+  readonly detailValue: string;
+  readonly feedState?: JsonValue | null;
+  readonly openDetails?: readonly string[];
+  readonly fields?: readonly WorkbenchFieldDraftSnapshot[];
+  readonly focusKey?: string | null;
+  readonly extra?: JsonValue | null;
+  readonly params?: Readonly<Record<string, string>>;
+  readonly dirty?: boolean;
+  readonly viewport: WorkbenchViewportStamp;
+  readonly capturedAtMs?: number;
+}
+
+/** Frozen, UTF-8 byte-bounded L1 snapshot retained for a hibernated view. */
+export interface WorkbenchViewSnapshot {
+  readonly pageId: string;
+  readonly streamKey: string;
+  readonly primaryScrollTop: number | null;
+  readonly detailScrollTop: number | null;
+  readonly detailValue: string;
+  readonly feedState?: JsonValue;
+  readonly openDetails?: readonly string[];
+  readonly fields?: readonly WorkbenchFieldDraftSnapshot[];
+  readonly focusKey?: string;
+  readonly extra?: JsonValue;
+  readonly params?: Readonly<Record<string, string>>;
+  readonly dirty: boolean;
+  readonly viewport: WorkbenchViewportStamp;
+  readonly bytes: number;
+  readonly truncated: boolean;
+  readonly capturedAtMs: number;
+}
+
+/** Result returned by `WorkbenchViewLifecycle.activate` describing freeze/evict/resume work. */
+export interface WorkbenchViewTransition {
+  readonly active: string;
+  readonly previous: string | null;
+  readonly fromState: 'cold' | WorkbenchViewLifecycleState;
+  readonly freeze: string | null;
+  readonly evict: readonly string[];
+  readonly evictedDirty: ReadonlySet<string>;
+  readonly wasDirty: boolean;
+  readonly viewportChanged: boolean;
+  readonly themeChanged: boolean;
+  readonly needsLayoutSync: boolean;
+  readonly snapshot: WorkbenchViewSnapshot | null;
+}
+
+/** Read-only diagnostic summary of active, warm-frozen, and hibernated views. */
+export interface WorkbenchViewLifecycleSnapshot {
+  readonly active: string | null;
+  readonly warmFrozen: readonly string[];
+  readonly hibernated: readonly string[];
+  readonly dirty: readonly string[];
+  readonly snapshotBytes: Readonly<Record<string, number>>;
+  readonly totalSnapshotBytes: number;
+}
+
+/** Pure 3-state LRU lifecycle controller for Workbench views and L1 snapshots. */
+export interface WorkbenchViewLifecycle {
+  activate(
+    pageId: string,
+    viewport: WorkbenchViewportStamp,
+    opts?: { readonly prevCanWarm?: boolean },
+  ): WorkbenchViewTransition;
+  markDirty(pageId: string): boolean;
+  markHibernatedDirty(): void;
+  isWarmFrozen(pageId: string): boolean;
+  isDirty(pageId: string): boolean;
+  getState(pageId: string): WorkbenchViewLifecycleState | 'cold';
+  storeSnapshot(pageId: string, input: WorkbenchViewSnapshotInput): WorkbenchViewSnapshot | null;
+  getSnapshot(pageId: string): WorkbenchViewSnapshot | null;
+  clearSnapshots(): void;
+  remove(pageId: string): void;
+  clear(): void;
+  inspect(): WorkbenchViewLifecycleSnapshot;
+}
+
+const enc = new TextEncoder();
+const fz = Object.freeze;
+function jlen(v: unknown): number { return enc.encode(JSON.stringify(v)).byteLength; }
+function isHi(s: string, i: number): boolean { return (s.charCodeAt(i) & 0xfc00) === 0xd800; }
+
+function truncJson(s: string, max: number): string {
+  if (max <= 2 || !s) return '';
+  if (jlen(s) <= max) return s;
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    let m = (lo + hi + 1) >> 1;
+    if (isHi(s, m - 1)) m--;
+    if (m <= lo) {
+      const nx = Math.min(s.length, lo + 2);
+      if (jlen(s.slice(0, nx)) <= max) { lo = nx; continue; }
+      break;
+    }
+    if (jlen(s.slice(0, m)) <= max) lo = m; else hi = m - 1;
+  }
+  return s.slice(0, lo > 0 && isHi(s, lo - 1) ? lo - 1 : lo);
+}
+
+function normScr(v: number | null | undefined): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v * 100) / 100 : null;
+}
+function normDim(n: number): number { return Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0; }
+function normVp(v: WorkbenchViewportStamp): WorkbenchViewportStamp {
+  return fz({ width: normDim(v.width), height: normDim(v.height), themeKey: typeof v.themeKey === 'string' ? v.themeKey : '' });
+}
+function fitBytes(mk: (b: number) => WorkbenchViewSnapshot, b: number): WorkbenchViewSnapshot {
+  b = jlen(mk(b));
+  return fz(mk(jlen(mk(b))));
+}
+
+/**
+ * Clones and clamps a hibernated view snapshot strictly below `maxBytes` UTF-8
+ * bytes (default 64 KiB), dropping optional state in order: `extra` ->
+ * `openDetails` -> oversized `fields` -> `feedState` -> `params` -> `focusKey`.
+ */
+export function clampWorkbenchViewSnapshot(
+  inp: WorkbenchViewSnapshotInput,
+  maxBytes = MAX_HIBERNATED_SNAPSHOT_BYTES,
+): WorkbenchViewSnapshot {
+  const lim = Math.max(256, Math.trunc(Number.isFinite(maxBytes) ? maxBytes : MAX_HIBERNATED_SNAPSHOT_BYTES) - 1);
+  let truncated = false;
+  const clone = (v: JsonValue | null | undefined): JsonValue | undefined => {
+    if (v == null) return undefined;
+    try { const r = JSON.stringify(v); if (r !== undefined) return JSON.parse(r) as JsonValue; } catch { /* drop */ }
+    truncated = true;
+    return undefined;
+  };
+  const clampSel = (n: number | undefined, len: number): number | undefined =>
+    typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(len, Math.trunc(n))) : undefined;
+  const mkField = (key: string, value: string, s?: number, e?: number): WorkbenchFieldDraftSnapshot => {
+    const a = clampSel(s, value.length);
+    const b = clampSel(e, value.length);
+    return fz({ key, value, ...(a !== undefined ? { selectionStart: a } : {}), ...(b !== undefined ? { selectionEnd: b } : {}) });
+  };
+  let { pageId, streamKey, detailValue } = inp;
+  let viewport = normVp(inp.viewport);
+  let extra = clone(inp.extra);
+  let feedState = clone(inp.feedState);
+  let openDetails: string[] | undefined = inp.openDetails?.filter((k) => typeof k === 'string' && k.length > 0);
+  if (!openDetails?.length) openDetails = undefined;
+  let fields: WorkbenchFieldDraftSnapshot[] | undefined = inp.fields
+    ?.filter((f) => typeof f.key === 'string' && f.key.length > 0 && typeof f.value === 'string')
+    .map((f) => mkField(f.key, f.value, f.selectionStart, f.selectionEnd));
+  if (!fields?.length) fields = undefined;
+  let focusKey = typeof inp.focusKey === 'string' && inp.focusKey ? inp.focusKey : undefined;
+  let params: Record<string, string> | undefined;
+  if (inp.params) {
+    const c: Record<string, string> = {};
+    for (const [k, v] of Object.entries(inp.params)) {
+      if (typeof v === 'string' && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') c[k] = v;
+    }
+    if (Object.keys(c).length) params = fz(c);
+  }
+  const primaryScrollTop = normScr(inp.primaryScrollTop);
+  const detailScrollTop = normScr(inp.detailScrollTop);
+  const dirty = Boolean(inp.dirty);
+  const capturedAtMs = typeof inp.capturedAtMs === 'number' && Number.isFinite(inp.capturedAtMs) ? Math.trunc(inp.capturedAtMs) : 0;
+  const mk = (bytes: number): WorkbenchViewSnapshot => ({
+    pageId, streamKey, primaryScrollTop, detailScrollTop, detailValue,
+    ...(feedState !== undefined ? { feedState } : {}),
+    ...(openDetails ? { openDetails } : {}),
+    ...(fields ? { fields } : {}),
+    ...(focusKey ? { focusKey } : {}),
+    ...(extra !== undefined ? { extra } : {}),
+    ...(params ? { params } : {}),
+    dirty, viewport, bytes, truncated, capturedAtMs,
+  });
+  const meas = (): number => jlen(mk(lim));
+  let sz = meas();
+  const drop = (fn: () => void): void => { if (sz > lim) { fn(); truncated = true; sz = meas(); } };
+  if (extra !== undefined) drop(() => { extra = undefined; });
+  while (openDetails && sz > lim) {
+    drop(() => { openDetails!.length >>= 1; if (!openDetails!.length) openDetails = undefined; });
+  }
+  while (fields && sz > lim) {
+    let mi = 0;
+    let ml = -1;
+    fields.forEach((f, i) => { const l = f.value.length + f.key.length; if (l > ml) { ml = l; mi = i; } });
+    const t = fields[mi]!;
+    const allow = jlen(t.value) - (sz - lim) - 8;
+    const nv = allow > 2 && t.value ? truncJson(t.value, allow) : '';
+    drop(() => {
+      if (nv && nv.length < t.value.length) fields![mi] = mkField(t.key, nv, t.selectionStart, t.selectionEnd);
+      else { fields!.splice(mi, 1); if (!fields!.length) fields = undefined; }
+    });
+  }
+  if (feedState !== undefined) drop(() => { feedState = undefined; });
+  if (params) drop(() => { params = undefined; });
+  if (focusKey) drop(() => { focusKey = undefined; });
+  drop(() => {
+    streamKey = truncJson(streamKey, 64);
+    detailValue = truncJson(detailValue, 64);
+    viewport = fz({ ...viewport, themeKey: truncJson(viewport.themeKey, 64) });
+    pageId = truncJson(pageId, MAX_PAGE_ID_LEN + 2);
+  });
+  drop(() => { streamKey = ''; detailValue = ''; viewport = fz({ ...viewport, themeKey: '' }); });
+  if (openDetails) fz(openDetails);
+  if (fields) fz(fields);
+  return fitBytes(mk, sz);
+}
+
+/** Creates the bounded 3-state (`active` / `warm-frozen` / `hibernated`) view lifecycle tracker. */
+export function createWorkbenchViewLifecycle(opts?: {
+  readonly maxWarm?: number;
+  readonly maxSnapshotBytes?: number;
+  readonly maxHibernated?: number;
+}): WorkbenchViewLifecycle {
+  const maxW = Math.max(0, Math.trunc(opts?.maxWarm ?? MAX_WARM_FROZEN_VIEWS));
+  const maxB = Math.max(257, Math.trunc(opts?.maxSnapshotBytes ?? MAX_HIBERNATED_SNAPSHOT_BYTES));
+  const maxH = Math.max(1, Math.trunc(opts?.maxHibernated ?? MAX_HIBERNATED_VIEWS));
+  const empty: ReadonlySet<string> = new Set();
+  let active: string | null = null;
+  const warm: Array<{ id: string; vp: WorkbenchViewportStamp; dirty: boolean }> = [];
+  const hib = new Map<string, { snap: WorkbenchViewSnapshot | null; dirty: boolean }>();
+  const findW = (id: string): number => warm.findIndex((w) => w.id === id);
+  const takeW = (id: string) => { const i = findW(id); return i < 0 ? undefined : warm.splice(i, 1)[0]; };
+  const markH = (h: { snap: WorkbenchViewSnapshot | null; dirty: boolean }): void => {
+    h.dirty = true;
+    const s = h.snap;
+    if (s && !s.dirty) h.snap = fitBytes((bytes) => ({ ...s, dirty: true, bytes }), s.bytes);
+  };
+  const vpDiff = (a: WorkbenchViewportStamp, b: WorkbenchViewportStamp): [boolean, boolean] =>
+    [a.width !== b.width || a.height !== b.height, a.themeKey !== b.themeKey];
+
+  return {
+    activate(pageId, rawVp, o) {
+      const vp = normVp(rawVp);
+      if (active === pageId) {
+        return fz({
+          active: pageId, previous: pageId, fromState: 'active', freeze: null, evict: fz([]),
+          evictedDirty: empty, wasDirty: false, viewportChanged: false, themeChanged: false,
+          needsLayoutSync: false, snapshot: null,
+        });
+      }
+      let fromState: 'cold' | WorkbenchViewLifecycleState = 'cold';
+      let wasDirty = false;
+      let viewportChanged = false;
+      let themeChanged = false;
+      let needsLayoutSync = false;
+      let snapshot: WorkbenchViewSnapshot | null = null;
+      const pw = takeW(pageId);
+      const ph = pw ? undefined : hib.get(pageId);
+      if (pw) {
+        fromState = 'warm-frozen';
+        wasDirty = pw.dirty;
+        [viewportChanged, themeChanged] = vpDiff(pw.vp, vp);
+        needsLayoutSync = viewportChanged || themeChanged;
+      } else if (ph) {
+        hib.delete(pageId);
+        fromState = 'hibernated';
+        snapshot = ph.snap;
+        wasDirty = ph.dirty || Boolean(snapshot?.dirty);
+        if (snapshot) [viewportChanged, themeChanged] = vpDiff(snapshot.viewport, vp);
+      }
+      const previous = active;
+      let freeze: string | null = null;
+      const evict: string[] = [];
+      const ed = new Set<string>();
+      if (previous !== null) {
+        if (o?.prevCanWarm !== false && maxW > 0) {
+          freeze = previous;
+          takeW(previous);
+          warm.unshift({ id: previous, vp, dirty: false });
+          while (warm.length > maxW) {
+            const v = warm.pop()!;
+            hib.set(v.id, { snap: hib.get(v.id)?.snap ?? null, dirty: v.dirty });
+            if (v.dirty) ed.add(v.id);
+            evict.push(v.id);
+          }
+        } else {
+          hib.set(previous, { snap: hib.get(previous)?.snap ?? null, dirty: false });
+          evict.push(previous);
+        }
+      }
+      active = pageId;
+      return fz({
+        active: pageId, previous, fromState, freeze, evict: fz(evict),
+        evictedDirty: ed.size ? ed : empty, wasDirty, viewportChanged, themeChanged, needsLayoutSync, snapshot,
+      });
+    },
+    markDirty(id) {
+      const i = findW(id);
+      if (i >= 0) { warm[i]!.dirty = true; return true; }
+      const h = hib.get(id);
+      if (h) { markH(h); return true; }
+      return false;
+    },
+    markHibernatedDirty() {
+      for (const h of hib.values()) if (!h.dirty) markH(h);
+    },
+    isWarmFrozen: (id) => findW(id) >= 0,
+    isDirty: (id) => { const i = findW(id); return i >= 0 ? warm[i]!.dirty : Boolean(hib.get(id)?.dirty); },
+    getState: (id) => (active === id ? 'active' : findW(id) >= 0 ? 'warm-frozen' : hib.has(id) ? 'hibernated' : 'cold'),
+    storeSnapshot(id, inp) {
+      if (!id || id === active || findW(id) >= 0) return null;
+      const dirty = Boolean(inp.dirty || hib.get(id)?.dirty);
+      const snap = clampWorkbenchViewSnapshot({ ...inp, pageId: id, dirty }, maxB);
+      hib.delete(id);
+      hib.set(id, { snap, dirty });
+      const withSnap = [...hib].filter(([, h]) => h.snap !== null);
+      for (let i = 0; i < withSnap.length - maxH; i++) withSnap[i]![1].snap = null;
+      return snap;
+    },
+    getSnapshot: (id) => hib.get(id)?.snap ?? null,
+    clearSnapshots() { for (const h of hib.values()) { h.snap = null; h.dirty = false; } },
+    remove(id) { if (active === id) active = null; takeW(id); hib.delete(id); },
+    clear() { active = null; warm.length = 0; hib.clear(); },
+    inspect() {
+      const snapshotBytes: Record<string, number> = {};
+      let totalSnapshotBytes = 0;
+      const dirty: string[] = [];
+      for (const w of warm) if (w.dirty) dirty.push(w.id);
+      for (const [id, h] of hib) {
+        if (h.snap) { snapshotBytes[id] = h.snap.bytes; totalSnapshotBytes += h.snap.bytes; }
+        if (h.dirty) dirty.push(id);
+      }
+      return fz({
+        active, warmFrozen: fz(warm.map((w) => w.id)), hibernated: fz([...hib.keys()]),
+        dirty: fz(dirty), snapshotBytes: fz(snapshotBytes), totalSnapshotBytes,
+      });
+    },
+  };
 }

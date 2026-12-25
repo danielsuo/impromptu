@@ -684,19 +684,30 @@ impl ViewsEngine {
                 }
             }
             if class_gone || instance_gone {
-                let ops = vec![
-                    del_edge_op(&caller.principal, &edge.src, &tid, EDGE_KIND_OWNS_TRIGGER),
-                    CommitOp::DeleteNode {
-                        id: tid.clone(),
-                        actor: caller.principal.clone(),
-                    },
-                ];
+                let mut ops = vec![del_edge_op(
+                    &caller.principal,
+                    &edge.src,
+                    &tid,
+                    EDGE_KIND_OWNS_TRIGGER,
+                )];
+                let deleted = self.append_delete_or_strip_view_node_ops(caller, &tnode, &mut ops);
+                if !deleted {
+                    append_trigger_pause_ops(
+                        &caller.principal,
+                        &tnode,
+                        &meta.class_id,
+                        ViewTriggerSleepReason::ClassTrashed,
+                        &mut ops,
+                    );
+                }
                 let pre = [Precondition::NodeVersion {
                     id: tid.clone(),
                     expected: tnode.version,
                 }];
                 commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
-                reaped.push(tid);
+                if deleted {
+                    reaped.push(tid);
+                }
                 continue;
             }
 
@@ -765,16 +776,29 @@ impl ViewsEngine {
                         .is_none_or(|c| c.lifecycle == ViewClassLifecycle::Deleted),
                 };
                 if owner_dead {
-                    let pre = [Precondition::NodeVersion {
-                        id: tnode.id.clone(),
-                        expected: tnode.version,
-                    }];
-                    let ops = vec![CommitOp::DeleteNode {
-                        id: tnode.id.clone(),
-                        actor: caller.principal.clone(),
-                    }];
-                    commit_views_checked(&self.store, caller, &pre, ops).map_err(map_commit_err)?;
-                    reaped.push(tnode.id);
+                    let mut ops = Vec::new();
+                    let deleted =
+                        self.append_delete_or_strip_view_node_ops(caller, &tnode, &mut ops);
+                    if !deleted && !tnode.has_tag("status:paused") {
+                        append_trigger_pause_ops(
+                            &caller.principal,
+                            &tnode,
+                            &meta.class_id,
+                            ViewTriggerSleepReason::ClassTrashed,
+                            &mut ops,
+                        );
+                    }
+                    if !ops.is_empty() {
+                        let pre = [Precondition::NodeVersion {
+                            id: tnode.id.clone(),
+                            expected: tnode.version,
+                        }];
+                        commit_views_checked(&self.store, caller, &pre, ops)
+                            .map_err(map_commit_err)?;
+                    }
+                    if deleted {
+                        reaped.push(tnode.id);
+                    }
                 }
             }
         }

@@ -3836,7 +3836,7 @@ export function createWorkbenchFeedback(opts: WorkbenchFeedbackOptions): Workben
     zoomToggleLabel.textContent = '100%';
     zoomToggleBtn.append(zoomToggleIcon, zoomToggleLabel);
     zoomPopover.anchor = zoomToggleBtn;
-    zoomToggleBtn.addEventListener('click', () => {
+    zoomToggleBtn.addEventListener('imp-action', () => {
       if (!zoomToggleBtn.disabled) zoomPopover.toggle(zoomToggleBtn);
     });
     zoomPopover.addEventListener('imp-open-change', (ev: Event) => {

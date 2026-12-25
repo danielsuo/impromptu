@@ -475,6 +475,10 @@ export class ImpAgentsView extends ImpElement {
   }
 
   #updateCountdowns(): void {
+    if (
+      this.ownerDocument?.visibilityState === 'hidden'
+      || (typeof this.closest === 'function' && this.closest('[hidden],[data-pane-inactive="true"]'))
+    ) return;
     const now = this.#clock(), cdOf = (n: Element, a: string) => formatResetCountdown(Number(n.getAttribute(a)), now);
     for (const n of this.querySelectorAll('[data-reset-at-ms]')) {
       const cd = cdOf(n, 'data-reset-at-ms');

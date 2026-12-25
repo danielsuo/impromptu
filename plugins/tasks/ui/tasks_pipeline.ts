@@ -11,7 +11,7 @@ import type { JsonValue } from '@imp/core/state';
 import { confirmGate } from '@imp/components/confirm_gate';
 import '@imp/components/drawer';
 import type { ImpDrawer } from '@imp/components/drawer';
-import { defineIcon } from '@imp/components/icon';
+import { type IconName, defineIcon } from '@imp/components/icon';
 import type { PageSearchItem, PageSearchTag } from '@imp/components/omnibox_helpers';
 import { type ImpPlot, type PlotMark, type PlotTone, definePlot } from '@imp/components/plot';
 import { type ImpSelect, defineSelect } from '@imp/components/select';
@@ -317,6 +317,7 @@ export interface PipelineLaneDescription {
 export interface PipelineLaneActionSpec {
   readonly cmd: PipelineLaneCmd;
   readonly slot: string;
+  readonly icon: IconName;
   readonly label: string;
   readonly ariaLabel: string;
   readonly title: string;
@@ -451,6 +452,14 @@ function mkEl<K extends keyof HTMLElementTagNameMap>(
   if (cls) node.className = cls;
   if (text !== undefined) node.textContent = text;
   return node;
+}
+
+function mkIcon(doc: Document, name: IconName): HTMLElement {
+  const ic = doc.createElement('imp-icon');
+  ic.setAttribute('name', name);
+  ic.setAttribute('size', 'sm');
+  ic.setAttribute('aria-hidden', 'true');
+  return ic;
 }
 
 function setTxt(node: Element, next: string): void {
@@ -1253,11 +1262,18 @@ export function buildPipelineLaneActions(input: {
         : null;
   const canDisp = dispGate === null;
 
-  const dispBusy = busyKey === 'pause_dispatch' || busyKey === 'resume_dispatch';
+  const dispBusyText =
+    busyKey === 'pause_dispatch'
+      ? 'Pausing dispatch\u2026'
+      : busyKey === 'resume_dispatch'
+        ? 'Resuming dispatch\u2026'
+        : null;
+  const dispBusy = dispBusyText !== null;
   const breaker: PipelineLaneActionSpec[] = [
     {
       cmd: bf.paused ? 'resume_dispatch' : 'pause_dispatch',
       slot: 'breaker-toggle',
+      icon: bf.paused ? 'play' : 'pause',
       label:
         busyKey === 'pause_dispatch'
           ? 'Pausing\u2026'
@@ -1266,8 +1282,8 @@ export function buildPipelineLaneActions(input: {
             : bf.paused
               ? 'Resume'
               : 'Pause',
-      ariaLabel: bf.paused ? 'Resume task dispatch' : 'Pause task dispatch',
-      title: dispGate ?? (bf.paused ? 'Resume dispatching ready tasks' : 'Pause new task dispatches'),
+      ariaLabel: dispBusyText ?? (bf.paused ? 'Resume task dispatch' : 'Pause task dispatch'),
+      title: dispGate ?? dispBusyText ?? (bf.paused ? 'Resume dispatching ready tasks' : 'Pause new task dispatches'),
       disabled: !canDisp || dispBusy,
       busy: dispBusy,
       variant: bf.paused ? 'primary' : 'default',
@@ -1275,11 +1291,13 @@ export function buildPipelineLaneActions(input: {
   ];
   if (bf.open) {
     const resetBusy = busyKey === 'reset_breaker';
+    // Keeps danger Reset distinct from Unpark (refresh-cw) when both appear in Breaker.
     breaker.push({
       cmd: 'reset_breaker',
       slot: 'breaker-reset',
+      icon: 'shield-alert',
       label: resetBusy ? 'Resetting\u2026' : 'Reset\u2026',
-      ariaLabel: 'Reset circuit breaker',
+      ariaLabel: resetBusy ? 'Resetting circuit breaker\u2026' : 'Reset circuit breaker',
       title: dispGate ?? (resetBusy ? 'Resetting circuit breaker\u2026' : 'Confirm and clear the open circuit breaker'),
       disabled: !canDisp || resetBusy,
       busy: resetBusy,
@@ -1299,23 +1317,28 @@ export function buildPipelineLaneActions(input: {
     breaker.push({
       cmd: 'unpark_parked',
       slot: 'breaker-unpark',
+      icon: armed && !uBusy ? 'check' : 'refresh-cw',
       label: uBusy ? 'Unparking\u2026' : armed ? 'Confirm' : needsModal ? 'Unpark\u2026' : 'Unpark',
-      ariaLabel: armed
-        ? `Confirm unpark ${parkedIds.length} parked tasks`
-        : single
-          ? `Unpark and retry ${single}`
-          : `Unpark ${plural(bf.parked, 'parked task')}`,
+      ariaLabel: uBusy
+        ? 'Unparking tasks\u2026'
+        : armed
+          ? `Confirm unpark ${parkedIds.length} parked tasks`
+          : single
+            ? `Unpark and retry ${single}`
+            : `Unpark ${plural(bf.parked, 'parked task')}`,
       title:
         dispGate ??
-        (noIds
-          ? 'Open Breaker lane to inspect parked tasks'
-          : armed
-            ? `Click again to unpark ${parkedIds.length} parked tasks`
-            : needsModal
-              ? `Confirm and unpark ${parkedIds.length} parked tasks`
-              : single
-                ? `Unpark and retry ${single}`
-                : `Unpark ${parkedIds.length} parked tasks (click twice to confirm)`),
+        (uBusy
+          ? 'Unparking tasks\u2026'
+          : noIds
+            ? 'Open Breaker lane to inspect parked tasks'
+            : armed
+              ? `Click again to unpark ${parkedIds.length} parked tasks`
+              : needsModal
+                ? `Confirm and unpark ${parkedIds.length} parked tasks`
+                : single
+                  ? `Unpark and retry ${single}`
+                  : `Unpark ${parkedIds.length} parked tasks (click twice to confirm)`),
       disabled: !canDisp || uBusy || noIds,
       busy: uBusy,
       variant: 'default',
@@ -1328,6 +1351,7 @@ export function buildPipelineLaneActions(input: {
     {
       cmd: 'open_agents',
       slot: 'workers-agents',
+      icon: 'bot',
       label: 'Agents',
       ariaLabel: 'Open Agents view',
       title: !hasNavigate
@@ -1356,14 +1380,23 @@ export function buildPipelineLaneActions(input: {
   const subRetry = Boolean(sl?.baseline_red) || sl?.state === 'backoff';
   const subKickBusy = busyKey === 'kick_submit';
   const subTogBusy = busyKey === 'pause_submit' || busyKey === 'resume_submit';
+  const subBusyText = subKickBusy
+    ? 'Starting Submit\u2026'
+    : busyKey === 'pause_submit'
+      ? 'Pausing Submit\u2026'
+      : busyKey === 'resume_submit'
+        ? 'Resuming Submit\u2026'
+        : null;
   const submit: readonly PipelineLaneActionSpec[] = [
     {
       cmd: 'kick_submit',
       slot: 'submit-kick',
+      icon: subRetry ? 'refresh-cw' : 'play',
       label: subKickBusy ? 'Starting\u2026' : subRetry ? 'Retry' : 'Run',
-      ariaLabel: subRetry ? 'Retry Submit lane now' : 'Run Submit lane now',
+      ariaLabel: subKickBusy ? 'Starting Submit\u2026' : subRetry ? 'Retry Submit lane now' : 'Run Submit lane now',
       title:
         subGate ??
+        subBusyText ??
         (subPaused
           ? 'Resume Submit lane before running'
           : subRetry
@@ -1376,6 +1409,7 @@ export function buildPipelineLaneActions(input: {
     {
       cmd: subPaused ? 'resume_submit' : 'pause_submit',
       slot: 'submit-toggle',
+      icon: subPaused ? 'play' : 'pause',
       label:
         busyKey === 'pause_submit'
           ? 'Pausing\u2026'
@@ -1384,8 +1418,8 @@ export function buildPipelineLaneActions(input: {
             : subPaused
               ? 'Resume'
               : 'Pause',
-      ariaLabel: subPaused ? 'Resume Submit lane' : 'Pause Submit lane',
-      title: subGate ?? (subPaused ? 'Resume automated Submit lane' : 'Pause automated Submit lane'),
+      ariaLabel: subTogBusy && subBusyText ? subBusyText : subPaused ? 'Resume Submit lane' : 'Pause Submit lane',
+      title: subGate ?? subBusyText ?? (subPaused ? 'Resume automated Submit lane' : 'Pause automated Submit lane'),
       disabled: subGate !== null || subKickBusy || subTogBusy,
       busy: subTogBusy,
       variant: subPaused ? 'primary' : 'default',
@@ -1406,14 +1440,23 @@ export function buildPipelineLaneActions(input: {
   const promPaused = Boolean(pl?.paused);
   const promKickBusy = busyKey === 'kick_promote';
   const promTogBusy = busyKey === 'pause_promote' || busyKey === 'resume_promote';
+  const promBusyText = promKickBusy
+    ? 'Starting Promote\u2026'
+    : busyKey === 'pause_promote'
+      ? 'Pausing Promote\u2026'
+      : busyKey === 'resume_promote'
+        ? 'Resuming Promote\u2026'
+        : null;
   const promote: PipelineLaneActionSpec[] = [
     {
       cmd: 'kick_promote',
       slot: 'promote-kick',
+      icon: 'play',
       label: promKickBusy ? 'Starting\u2026' : 'Run',
-      ariaLabel: 'Run Promote lane now',
+      ariaLabel: promKickBusy ? 'Starting Promote\u2026' : 'Run Promote lane now',
       title:
         promGate ??
+        promBusyText ??
         (promPaused ? 'Resume Promote lane before running' : 'Wake Promote lane to roll out submitted changes'),
       disabled: promGate !== null || promPaused || promKickBusy || promTogBusy,
       busy: promKickBusy,
@@ -1422,6 +1465,7 @@ export function buildPipelineLaneActions(input: {
     {
       cmd: promPaused ? 'resume_promote' : 'pause_promote',
       slot: 'promote-toggle',
+      icon: promPaused ? 'play' : 'pause',
       label:
         busyKey === 'pause_promote'
           ? 'Pausing\u2026'
@@ -1430,8 +1474,8 @@ export function buildPipelineLaneActions(input: {
             : promPaused
               ? 'Resume'
               : 'Pause',
-      ariaLabel: promPaused ? 'Resume Promote lane' : 'Pause Promote lane',
-      title: promGate ?? (promPaused ? 'Resume automated Promote lane' : 'Pause automated Promote lane'),
+      ariaLabel: promTogBusy && promBusyText ? promBusyText : promPaused ? 'Resume Promote lane' : 'Pause Promote lane',
+      title: promGate ?? promBusyText ?? (promPaused ? 'Resume automated Promote lane' : 'Pause automated Promote lane'),
       disabled: promGate !== null || promKickBusy || promTogBusy,
       busy: promTogBusy,
       variant: promPaused ? 'primary' : 'default',
@@ -1442,10 +1486,12 @@ export function buildPipelineLaneActions(input: {
     promote.push({
       cmd: 'override_promote',
       slot: 'promote-override',
+      icon: 'shield-alert',
       label: 'Override\u2026',
       ariaLabel: `Override blocked promote culprit @${c}`,
       title:
         promGate ??
+        promBusyText ??
         (promPaused
           ? `Resume Promote before overriding @${c}`
           : `Open Promote lane to override @${c} with a reason`),
@@ -1996,6 +2042,17 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
   );
 
   root.append(toolbar, stateSlot, mainStack, drawer, sheet);
+  doc.defaultView?.addEventListener(
+    'resize',
+    () => {
+      if (!active) return;
+      const next = opts.isMobile();
+      if (next === mobile) return;
+      mobile = next;
+      render();
+    },
+    { signal: sig },
+  );
 
   function getViewData(): TasksPipelineData | null {
     return baseData ? applyOptimisticOverlay(baseData, optimistic) : null;
@@ -2377,10 +2434,24 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     }
   }
 
+  let pendingLaneFocus: { lane: PipelineActiveLaneId; slot: string } | null = null;
+
   function syncLaneActions(
+    lane: PipelineActiveLaneId,
     ref: LaneDomRef,
     specs: readonly PipelineLaneActionSpec[],
   ): void {
+    const focused = doc.activeElement;
+    const focusedSlot =
+      focused instanceof HTMLElement && ref.actions.contains(focused) ? (focused.dataset['laneSlot'] ?? null) : null;
+    const pendingSlot =
+      pendingLaneFocus?.lane === lane &&
+      (!focused || focused === doc.body || focused === doc.documentElement || focused === root)
+        ? pendingLaneFocus.slot
+        : null;
+    if (pendingLaneFocus?.lane === lane) pendingLaneFocus = null;
+    const wantSlot = focusedSlot ?? pendingSlot;
+
     const nodes: HTMLButtonElement[] = [];
     const seen = new Set<string>();
     for (const sp of specs) {
@@ -2390,6 +2461,7 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
         b = mkEl(doc, 'button', 'tp-btn tp-lane-btn');
         b.type = 'button';
         b.dataset['laneSlot'] = sp.slot;
+        b.append(mkIcon(doc, sp.icon));
         const btnRef = b;
         btnRef.addEventListener(
           'click',
@@ -2413,7 +2485,8 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       else if (b.hasAttribute('aria-busy')) b.removeAttribute('aria-busy');
       if (sp.opensDialog) b.setAttribute('aria-haspopup', 'dialog');
       else if (b.hasAttribute('aria-haspopup')) b.removeAttribute('aria-haspopup');
-      setTxt(b, sp.label);
+      const ic = b.firstElementChild;
+      if (ic && ic.getAttribute('name') !== sp.icon) ic.setAttribute('name', sp.icon);
       nodes.push(b);
     }
     for (const slot of [...ref.actionBtns.keys()]) {
@@ -2421,6 +2494,16 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
     }
     setData(ref.cell, 'actionCount', String(nodes.length));
     syncKids(ref.actions, nodes);
+
+    if (!wantSlot) return;
+    const match = ref.actionBtns.get(wantSlot);
+    if (match?.disabled) {
+      pendingLaneFocus = { lane, slot: wantSlot };
+    } else if (match) {
+      if (doc.activeElement !== match) match.focus({ preventScroll: true });
+    } else {
+      ref.btn.focus({ preventScroll: true });
+    }
   }
 
   function kvList(rows: ReadonlyArray<readonly [string, string] | null>): HTMLElement {
@@ -3076,18 +3159,18 @@ export function mountTasksPipeline(opts: TasksPipelineMountOptions): TasksPipeli
       if (ref.btn.title !== info.detail) ref.btn.title = info.detail;
       setTxt(ref.name, label);
       setTxt(ref.val, mobile ? info.shortVal : info.fullVal);
-      syncLaneActions(ref, laneActions[id]);
+      syncLaneActions(id, ref, laneActions[id]);
     }
     const cycHead = `Cycle (${d.window})`;
-    const cycText =
+    const cycFull =
       d.summary.cycle_sample_count > 0
-        ? mobile
-          ? fmtDur(d.summary.median_cycle_ms)
-          : `${fmtDur(d.summary.median_cycle_ms)} \u00b7 p90 ${fmtDur(d.summary.p90_cycle_ms)}`
+        ? `${fmtDur(d.summary.median_cycle_ms)} \u00b7 p90 ${fmtDur(d.summary.p90_cycle_ms)}`
         : '\u2014';
-    setTxt(cycleName, cycHead);
+    const cycText =
+      mobile && d.summary.cycle_sample_count > 0 ? fmtDur(d.summary.median_cycle_ms) : cycFull;
+    setTxt(cycleName, mobile ? 'Cycle' : cycHead);
     setTxt(cycleVal, cycText);
-    const cycAria = `${cycHead}: ${cycText}`;
+    const cycAria = `${cycHead}: ${cycFull}`;
     if (cycleBtn.getAttribute('aria-label') !== cycAria) {
       cycleBtn.setAttribute('aria-label', cycAria);
       cycleBtn.title = cycAria;

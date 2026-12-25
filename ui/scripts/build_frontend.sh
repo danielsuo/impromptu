@@ -246,7 +246,9 @@ resolve_ts_toolchain() {
     fi
   fi
 
+  RESOLVED_TSC=""
   if [[ -n "${tsc_path}" ]]; then
+    RESOLVED_TSC="$(resolve_abs_path "${tsc_path}")"
     set_tsc_cmd "${tsc_label}" "${tsc_path}" || return "$?"
   elif tsc_path="$(command -v npx 2>/dev/null)" && [[ -f "${tsc_path}" ]]; then
     set_tsc_cmd "npx" "${tsc_path}" --no-install tsc || return "$?"
@@ -387,6 +389,14 @@ elif [[ -f "${ROOT}/ui/theme/tokens.css" ]]; then
   exit 1
 fi
 
+HAS_JS_MANGLE=0
+if [[ -f "${ROOT}/ui/scripts/mangle_js.ts" ]]; then
+  HAS_JS_MANGLE=1
+elif [[ -f "${ROOT}/ui/theme/tokens.css" ]]; then
+  echo "  ✗ Missing ui/scripts/mangle_js.ts required to mangle frontend dist/*.js" >&2
+  exit 1
+fi
+
 EXPECTED_SRCS="|"
 DRIFT=0
 STAGE_ROOT="${TMP_OUT}/stage_js"
@@ -465,6 +475,17 @@ done
 # line-based ESM scanners stay exact), and `export const <id> =` / object
 # `<id>: ` spacing expected by compiled-asset substring assertions.
 if [[ "${HAS_JS_MINIFY}" == "1" ]]; then
+  if [[ "${HAS_JS_MANGLE}" == "1" ]]; then
+    if [[ -z "${RESOLVED_NODE}" ]]; then
+      echo '  ✗ Missing Node.js runtime for ui/scripts/mangle_js.ts (set NODE_BIN to an executable node binary or add node to PATH)' >&2
+      exit 127
+    fi
+    MANGLE_ARGS=(--tsc "${RESOLVED_TSC:-}" --manifest "${STAGE_MANIFEST}")
+    if [[ -f "${TMP_OUT}/shell_boot/shell_boot.js" ]]; then
+      MANGLE_ARGS+=(--file "${TMP_OUT}/shell_boot/shell_boot.js")
+    fi
+    "${RESOLVED_NODE}" --experimental-strip-types --no-warnings "${ROOT}/ui/scripts/mangle_js.ts" "${MANGLE_ARGS[@]}"
+  fi
   MIN_RC=0
   PYTHONDONTWRITEBYTECODE=1 python3 - "${ROOT}" "${CHECK_ONLY}" "${STAGE_MANIFEST}" <<'PY' || MIN_RC=$?
 import multiprocessing
@@ -635,6 +656,31 @@ def format_dist_js(src: str) -> str:
             out.append("/")
             if e < len(minified) and minified[e] not in (" ", "\n"):
                 out.append(" ")
+        elif (
+            k == "punct"
+            and v == ","
+            and i + 1 < n
+            and (
+                toks[i + 1][:2] == ("punct", "}")
+                or (
+                    toks[i + 1][:2] == ("punct", "]")
+                    and i > 0
+                    and toks[i - 1][:2] not in (("punct", ","), ("punct", "["))
+                )
+            )
+        ):
+            pass
+        elif (
+            depth > 0
+            and stack
+            and stack[-1] == "{"
+            and k == "punct"
+            and v == ";"
+            and 0 < i < n - 1
+            and toks[i + 1][:2] == ("punct", "}")
+            and toks[i - 1][:2] not in (("punct", ")"), ("punct", ":"), ("id", "else"), ("id", "do"))
+        ):
+            pass
         elif depth == 0 and k == "punct" and v == ";":
             out.append(";\n")
         else:
@@ -1278,17 +1324,33 @@ def build_boot_js(theme_mods: dict[str, pathlib.Path], core_mods: dict[str, path
 
 def extract_theme_bootstrap(theme_js_path: pathlib.Path) -> str:
     src = theme_js_path.read_text(encoding="utf-8")
-    m_key = re.search(r"export const THEME_STORAGE_KEY\s*=\s*('[^']+'|\"[^\"]+\")\s*;", src)
+
+    def _export_local(exported: str) -> str:
+        m_alias = re.search(
+            rf"\bexport\s*\{{[^}}]*?(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+{re.escape(exported)}(?![A-Za-z0-9_$])",
+            src,
+        )
+        return m_alias.group(1) if m_alias else exported
+
+    key_local = re.escape(_export_local("THEME_STORAGE_KEY"))
+    fn_local = re.escape(_export_local("getThemeBootstrapScript"))
+    m_key = re.search(
+        rf"^(?:export\s+)?const\s+{key_local}\s*=\s*('[^']+'|\"[^\"]+\")\s*;",
+        src,
+        re.M,
+    )
     if not m_key:
         raise SystemExit("  ✗ Missing THEME_STORAGE_KEY in ui/theme/dist/theme.js")
     storage_key = ast.literal_eval(m_key.group(1))
     m_fn = re.search(
-        r"export function getThemeBootstrapScript\b[\s\S]*?return\s*\[([\s\S]*?)\]\.join\(('\\n'|\"\\n\")\)\s*;",
+        rf"(?:^|(?<=[;}}]))(?:export\s+)?function\s+{fn_local}\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)(?![A-Za-z0-9_$])[\s\S]*?return\s*\[([\s\S]*?)\]\.join\(('\\n'|\"\\n\")\)\s*;",
         src,
+        re.M,
     )
     if not m_fn:
         raise SystemExit("  ✗ Missing getThemeBootstrapScript() array in ui/theme/dist/theme.js")
-    arr_src = m_fn.group(1).replace("JSON.stringify(storageKey)", repr(json.dumps(storage_key)))
+    param_name = m_fn.group(1)
+    arr_src = m_fn.group(2).replace(f"JSON.stringify({param_name})", repr(json.dumps(storage_key)))
     toks = tokenize_js(arr_src)
     lines: list[str] = []
     cur: list[str] = []

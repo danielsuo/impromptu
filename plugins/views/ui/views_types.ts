@@ -356,6 +356,14 @@ export interface OwnedDataSummary {
   readonly disk_mirror_path?: string;
 }
 
+export interface CrossAppImpactSummary {
+  readonly tagged_node_count: number;
+  readonly tag_attachment_count: number;
+  readonly affected_tags?: readonly string[];
+  readonly sibling_link_count: number;
+  readonly overlay_instance_ref_count: number;
+}
+
 export interface ClassDeletionPlan {
   readonly class_id: string;
   readonly slug: string;
@@ -370,6 +378,7 @@ export interface ClassDeletionPlan {
   readonly live_instances: readonly LiveInstanceImpact[];
   readonly owned_triggers: readonly string[];
   readonly owned_data_summary: OwnedDataSummary;
+  readonly cross_app_impact?: CrossAppImpactSummary;
   readonly shared_reads_untouched: readonly SharedSourceRef[];
   readonly registered_surfaces: readonly string[];
   readonly trash_path?: string;
@@ -505,6 +514,8 @@ export interface ViewClassDeleteResp {
   readonly trashed_owned_node_ids: readonly string[];
   readonly purged_owned_node_ids: readonly string[];
   readonly reaped_trigger_ids: readonly string[];
+  readonly cleaned_tag_node_ids?: readonly string[];
+  readonly pruned_link_instance_ids?: readonly string[];
   readonly deregistered_surfaces: readonly string[];
   readonly shared_reads_untouched: readonly SharedSourceRef[];
   readonly trash_path?: string;
@@ -515,6 +526,7 @@ export interface ViewClassDeleteResp {
 export interface ViewClassRestoreResp {
   readonly record: ViewClassRecord;
   readonly restored_owned_node_ids: readonly string[];
+  readonly restored_tag_node_ids?: readonly string[];
   readonly restored_files: readonly string[];
 }
 
@@ -912,6 +924,11 @@ export interface ViewInstanceDeleteResp {
   readonly paused_trigger_ids: readonly string[];
   readonly reaped_trigger_ids: readonly string[];
   readonly deregistered_page_slug?: string;
+  readonly cleaned_tag_node_ids?: readonly string[];
+  readonly pruned_link_instance_ids?: readonly string[];
+  readonly detached_overlay_ids?: readonly string[];
+  readonly restored_tag_node_ids?: readonly string[];
+  readonly restored_link_instance_ids?: readonly string[];
 }
 
 export interface ViewClassRequestReq {

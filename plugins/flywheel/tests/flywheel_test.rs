@@ -14407,9 +14407,9 @@ fn embedded_ui_assets_include_offline_bundle_and_glanceable_view_spec() {
         vec![
             "verdict",
             "needs_you_count",
-            "in_flight",
-            "landed_24h",
-            "breaker_state",
+            "auto_fixing_count",
+            "health_suites",
+            "sources_count",
             "live_promoted_rev",
             "attention_items",
         ]

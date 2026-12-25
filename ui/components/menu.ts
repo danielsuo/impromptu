@@ -1,7 +1,7 @@
 // <imp-menu> — Top-Layer dropdown & context menu w/ roving focus, typeahead, check/radio, submenus & chords (ui/SPEC.md §7.3 #95).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { type Placement, attachFloating, computeFloatingPosition, resolveSafeWorkRect } from '../core/floating';
-import { attachRovingFocus, getResponderChain, isElementInert, pushFocusScope, setAnchorOwner } from '../core/focus';
+import { attachRovingFocus, getResponderChain, isEditableElement, isElementInert, isElementVisible, pushFocusScope, setAnchorOwner } from '../core/focus';
 import { type KeyEngine, formatChord } from '../core/key';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
@@ -13,6 +13,7 @@ export interface MenuSubmenuItem { readonly kind: 'submenu'; readonly id: string
 export interface MenuSeparatorItem { readonly kind: 'separator'; readonly id?: string; }
 export type MenuItem = MenuActionItem | MenuCheckboxItem | MenuRadioItem | MenuSubmenuItem | MenuSeparatorItem;
 export interface ContextPoint { readonly x: number; readonly y: number; }
+export type MenuTrigger = 'click' | 'manual';
 type LeafItem = MenuActionItem | MenuCheckboxItem | MenuRadioItem;
 
 const SEL = ':scope > [role="menuitem"],:scope > [role="menuitemcheckbox"],:scope > [role="menuitemradio"]';
@@ -46,7 +47,7 @@ const swallowClick = (doc: Document, pid: number, sig: AbortSignal | null): void
 };
 
 export class ImpMenu extends HTMLElement {
-  static readonly observedAttributes = ['open', 'anchor', 'placement', 'disabled', 'loading'] as const;
+  static readonly observedAttributes = ['open', 'anchor', 'placement', 'trigger', 'disabled', 'loading'] as const;
   private _items: readonly MenuItem[] = [];
   private _anchorEl: HTMLElement | null = null; private _pt: ContextPoint | null = null; private _keys: KeyEngine | null = null;
   private _ac: AbortController | null = null; private _itemAc: AbortController | null = null; private _trigAc: AbortController | null = null;
@@ -69,6 +70,7 @@ export class ImpMenu extends HTMLElement {
   set contextPoint(v: ContextPoint | null) { this._pt = v; if (this._ac && this.open) this._place(); }
   get placement(): Placement { return (this.getAttribute('placement') as Placement | null) ?? 'bottom-start'; }
   set placement(v: Placement) { this.setAttribute('placement', v); }
+  get trigger(): MenuTrigger { return this.getAttribute('trigger') === 'manual' ? 'manual' : 'click'; } set trigger(v: MenuTrigger) { this.setAttribute('trigger', v); }
   get disabled(): boolean { return this.hasAttribute('disabled'); }
   set disabled(v: boolean) { this.toggleAttribute('disabled', Boolean(v)); }
   get loading(): boolean { return this.hasAttribute('loading'); }
@@ -78,7 +80,7 @@ export class ImpMenu extends HTMLElement {
   get activeSubmenu(): ImpMenu | null { return this._sub?.el ?? null; }
 
   connectedCallback(): void {
-    upgrade(this, ['items', 'anchor', 'contextPoint', 'keyEngine', 'placement', 'disabled', 'loading', 'open']);
+    upgrade(this, ['items', 'anchor', 'contextPoint', 'keyEngine', 'placement', 'trigger', 'disabled', 'loading', 'open']);
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this.setAttribute('popover', 'manual'); this.setAttribute('role', 'menu'); uid(this, 'menu');
     if (this.loading) this.setAttribute('aria-busy', 'true');
@@ -110,19 +112,20 @@ export class ImpMenu extends HTMLElement {
   attributeChangedCallback(n: string, o: string | null, v: string | null): void {
     if (o === v || !this._ac || this._sync) return;
     if (n === 'open') { if (!this.open) this._deactivate(); else if (!this.disabled) this._activate(); else { this._sync = true; this.removeAttribute('open'); this._sync = false; } }
-    else if (n === 'anchor') { this._bindTrigger(); if (this.open) this._place(); }
+    else if (n === 'anchor' || n === 'trigger') { this._bindTrigger(); if (this.open) this._place(); }
     else if (n === 'placement' && this.open) this._place();
     else if (n === 'loading') { if (this.loading) this.setAttribute('aria-busy', 'true'); else this.removeAttribute('aria-busy'); this._drv?.bumpEpoch(); }
     else if (n === 'disabled' && this.disabled && this.open) this.hide();
   }
 
   show(anchor?: HTMLElement | null): void {
-    if (anchor !== undefined) { const p = this._resolveAnchor(); if (p && !this._parent) p.setAttribute('aria-expanded', 'false'); this._pt = null; this._anchorEl = anchor; if (anchor === null) setAnchorOwner(this, null); if (this._ac) this._bindTrigger(); }
-    if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); }
+    const p = anchor !== undefined ? this._resolveAnchor() : null;
+    if (anchor !== undefined) { if (p && p !== anchor && !this._parent) p.setAttribute('aria-expanded', 'false'); this._pt = null; this._anchorEl = anchor; if (anchor === null) setAnchorOwner(this, null); if (this._ac) this._bindTrigger(); }
+    if (!this.disabled) { if (this.open) { if (this._ac) { if (anchor !== undefined && p !== anchor) this._activate(Boolean(anchor)); else this._place(); } } else this._setOpen(true, true, Boolean(anchor)); }
   }
   showAt(x: number, y: number): void { this._pt = { x, y }; if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); } }
   hide(): void { this._setOpen(false, true); }
-  toggle(anchor?: HTMLElement | null): void { if (this.open) this.hide(); else this.show(anchor); }
+  toggle(anchor?: HTMLElement | null): void { if (this.open && (anchor === undefined || anchor === this._resolveAnchor())) this.hide(); else this.show(anchor); }
   invokeItem(id: string): boolean {
     if (this.disabled) return false;
     const hit = this._apply(this._items, id); if (!hit) return false;
@@ -145,9 +148,11 @@ export class ImpMenu extends HTMLElement {
     this._trigAc?.abort(); this._trigAc = null;
     const anc = this._parent ? null : this._resolveAnchor(); if (!anc) return;
     anc.setAttribute('aria-haspopup', 'menu'); anc.setAttribute('aria-controls', this.id); anc.setAttribute('aria-expanded', String(this.open));
-    const sig = (this._trigAc = new AbortController()).signal;
-    attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() });
-    anc.addEventListener('keydown', (e) => { if (!this.open && !this.disabled && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); this.show(); } }, { signal: sig });
+    if (this.trigger === 'manual') return;
+    const sig = (this._trigAc = new AbortController()).signal, flip = (): void => { if (this.open) this.hide(); else this._setOpen(true, true, true); };
+    if (anc.tagName === 'IMP-BUTTON' && typeof customElements !== 'undefined' && customElements.get('imp-button')) anc.addEventListener('imp-action', (e) => { if (e.target === anc && !this.disabled) flip(); }, { signal: sig });
+    else attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: flip });
+    anc.addEventListener('keydown', (e) => { if (!this.open && !this.disabled && !e.defaultPrevented && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !anc.hasAttribute('disabled') && anc.getAttribute('aria-disabled') !== 'true' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); this._setOpen(true, true, true); } }, { signal: sig });
   }
   private _render(): void {
     this._closeSub(); this._itemAc?.abort(); const isig = this._ac ? (this._itemAc = new AbortController()).signal : null;
@@ -206,7 +211,9 @@ export class ImpMenu extends HTMLElement {
     if (now || !el.open) { topOff(el); el.remove(); } else el.hide();
   }
   private _onKey(e: KeyboardEvent): void {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.key === 'Tab') { this._root().hide(); return; }
+    if (e.defaultPrevented) return;
     const [ok, ck] = isRtl(this) ? ['ArrowLeft', 'ArrowRight'] : ['ArrowRight', 'ArrowLeft'];
     if (e.key === ok) {
       const raw = e.target instanceof HTMLButtonElement ? e.target : this.ownerDocument.activeElement;
@@ -214,7 +221,6 @@ export class ImpMenu extends HTMLElement {
       const it = btn ? this._items.find((x): x is MenuSubmenuItem => x.kind === 'submenu' && x.id === btn.dataset['itemId'] && !x.disabled) : undefined;
       if (it && btn) { e.preventDefault(); e.stopPropagation(); this._openSub(it, btn); }
     } else if (e.key === ck && this._parent) { e.preventDefault(); e.stopPropagation(); this._parent._closeSub(); }
-    else if (e.key === 'Tab') this._root().hide();
   }
   private _place(): void {
     this._floatAc?.abort(); const [ac, anc] = [(this._floatAc = new AbortController()), this._resolveAnchor()];
@@ -233,18 +239,20 @@ export class ImpMenu extends HTMLElement {
       attachFloating(anc, this, { placement: this.placement, offset: this._parent ? 4 : 6, flip: true, shift: true, signal: ac.signal });
     }
   }
-  private _setOpen(next: boolean, emit: boolean): void {
+  private _setOpen(next: boolean, emit: boolean, focusAnc = false): void {
     if ((next && this.disabled) || next === this.open) return;
     this._sync = true; this.toggleAttribute('open', next); this._sync = false;
-    if (this._ac) { if (next) this._activate(); else this._deactivate(); }
+    if (this._ac) { if (next) this._activate(focusAnc); else this._deactivate(); }
     this._drv?.bumpEpoch();
     if (emit) { this.dispatchEvent(new CustomEvent('imp-open-change', { detail: { open: next }, bubbles: true, composed: true })); if (!next) this.dispatchEvent(new CustomEvent('imp-close', { bubbles: true, composed: true })); }
   }
-  private _activate(): void {
+  private _activate(focusAnc = false): void {
     this._scopeAc?.abort(); const sc = (this._scopeAc = new AbortController());
     this.hidden = false; this.inert = false; topOn(this); this._place(); this._sig.set(true); this.style.pointerEvents = '';
     const shut = (): void => { if (this._parent) this._parent._closeSub(); else this.hide(); };
     // Menus anchored inside a modal <dialog> remain Top-Layer & Esc-dismissible even when portaled to <body>; mount inside dialog[open] for native focus/pointer.
+    const anc = focusAnc && !this._parent && !this._pt ? this._resolveAnchor() : null;
+    if (anc && anc.tabIndex >= 0 && !anc.hasAttribute('disabled') && this.ownerDocument.activeElement !== anc && !isElementInert(anc) && !isEditableElement(anc) && isElementVisible(anc)) anc.focus({ preventScroll: true });
     pushFocusScope(this, { layer: 'popover', trap: false, modal: false, restoreFocus: true, initialFocus: () => this.querySelector<HTMLElement>(EN) ?? this, onDismiss: shut, signal: sc.signal });
     stampEsc(this);
     this.ownerDocument.addEventListener('keydown', (e) => { if (isEsc(e) && this.open && !this._sub?.el.open && isTopEsc(this)) { e.preventDefault(); e.stopImmediatePropagation(); shut(); } }, { signal: sc.signal });

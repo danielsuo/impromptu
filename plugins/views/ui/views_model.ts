@@ -83,6 +83,53 @@ export const describeNavPinOverride = (n: PageNavMode | undefined, pinned: boole
 };
 export const pageDefaultsStorageKey = (classId: string): string => `views:page_defaults:${classId}`;
 
+/** Boundary-safe `state.local(...)` prefixes and exact keys owned by a deleted class/instance. */
+export function deletedViewLocalTargets(opts: {
+  readonly classId?: string;
+  readonly slug?: string;
+  readonly instanceIds?: readonly string[];
+}): { readonly prefixes: string[]; readonly exact: string[] } {
+  const prefixes = new Set<string>(), exact = new Set<string>();
+  const addPageDef = (id: string): void => {
+    for (const k of [pageDefaultsStorageKey(id), `views:page-defaults:${id}`]) {
+      exact.add(k);
+      prefixes.add(`${k}:`);
+    }
+  };
+  const cid = opts.classId?.trim() ?? '', slug = opts.slug?.trim() ?? '';
+  if (cid) { prefixes.add(`view:${cid}:`); addPageDef(cid); }
+  if (slug) {
+    prefixes.add(`block:views.${slug}:`);
+    prefixes.add(`widget:views.${slug}:`);
+    addPageDef(`views.${slug}`);
+    addPageDef(slug);
+  }
+  for (const raw of opts.instanceIds ?? []) {
+    const iid = raw.trim();
+    if (iid) prefixes.add(`block:${iid}:`);
+  }
+  return { prefixes: [...prefixes], exact: [...exact] };
+}
+
+/** Formats the `CrossAppImpactSummary` line for the Phase-1 Delete View Class impact preview. */
+export function formatCrossAppImpact(ca?: {
+  readonly tagged_node_count: number;
+  readonly tag_attachment_count: number;
+  readonly affected_tags?: readonly string[];
+  readonly sibling_link_count: number;
+  readonly overlay_instance_ref_count: number;
+}): string {
+  if (!ca) return 'None';
+  const parts: string[] = [];
+  if (ca.tagged_node_count > 0) {
+    const tags = ca.affected_tags?.length ? ` (${ca.affected_tags.join(', ')})` : '';
+    parts.push(`${ca.tagged_node_count} tagged node${ca.tagged_node_count === 1 ? '' : 's'}${tags}`);
+  }
+  if (ca.sibling_link_count > 0) parts.push(`${ca.sibling_link_count} sibling link${ca.sibling_link_count === 1 ? '' : 's'}`);
+  if (ca.overlay_instance_ref_count > 0) parts.push(`${ca.overlay_instance_ref_count} overlay ref${ca.overlay_instance_ref_count === 1 ? '' : 's'}`);
+  return parts.join(' · ') || 'None';
+}
+
 const isSelfBlockedParam = (cls: Pick<ViewClassBody, 'page'>, id: string, k: string): boolean =>
   id === 'views' && (k === 'view_id' || k === cls.page?.detail_param || Boolean(cls.page?.unwind_params?.includes(k)));
 
@@ -671,7 +718,7 @@ export function buildViewClassRequest(input: {
   const rawSlug = oneLine(input.slug);
   const slugHint = (rawSlug && isValidSlug(rawSlug) ? rawSlug : '') || deriveViewSlug(rawSlug || titleHint);
   const body = [
-    'Create a new View Class using the `views` skill, `ui_construct`, and `view_class_save`.',
+    'Create a new view using the `views` skill, `ui_construct`, and `view_class_save`.',
     `Workspace: ${workspaceId}`,
     ...(titleHint ? [`Title: ${titleHint}`] : []),
     ...(slugHint ? [`Slug: ${slugHint}`] : []),

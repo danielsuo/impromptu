@@ -4004,7 +4004,7 @@ describe(
       };
       const feedIdsExpr = `(document.querySelector('.swarm-feed imp-feed')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id).sort()`;
       const expectedMentions = ['msg-main-1', 'msg-u-root-m'];
-      const expectedUnread = ['msg-main-1', 'msg-read-ment', 'msg-u-root-m', 'msg-u-root-plain'];
+      const expectedUnread = ['msg-read-ment', 'msg-u-root-plain'];
       const expectedAll = ['msg-legacy-gen', 'msg-main-1', 'msg-read-ment', 'msg-u-root-m', 'msg-u-root-plain', 'msg-unknown-ns'];
       const pressKey = async (key: string, code: string, vk: number, text?: string): Promise<void> => {
         await cdp!.send('Input.dispatchKeyEvent', {
@@ -4115,7 +4115,7 @@ describe(
         assert.equal(await cdp.eval<boolean>(`document.querySelector('${mentSel}') === window.__t305M && document.querySelector('${unSel}') === window.__t305U`), true, 'badge buttons preserve DOM identity');
         await maybeShot(cdp, 'task305_mentions_443x862');
 
-        // 2. Switch directly from @2 to unread 2 -> ?filter=unread (all 4 unread roots, including unread thread replies).
+        // 2. Switch directly from @2 to unread 2 -> ?filter=unread (2 disjoint plain-unread roots matching mail 2).
         await clickCenter(cdp, unSel);
         await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread' && document.querySelector('${unSel}')?.getAttribute('aria-pressed') === 'true'`, 'tap 2 switches to unread filter');
         await waitFrames(cdp, 2);
@@ -4604,8 +4604,8 @@ describe(
         await cdp.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
         await waitFor(cdp, `document.querySelector('#workbench-omnibox [data-shortcut-id="waiting"]')?.getAttribute('aria-pressed') === 'true' && document.querySelector('#workbench-omnibox [data-shortcut-id="waiting"] .imp-wb-page-search-chip-count')?.textContent === '3'`, 'omnibox ? Waiting on me chip synced');
         assert.deepEqual(
-          await cdp.eval<string[]>(`(() => { const sc = document.querySelector('#pane-chat .swarm-feed-filter')?.shortcuts ?? []; return ['mentions', 'unread', 'waiting'].map((id) => sc.find((s) => s.id === id)?.icon ?? ''); })()`),
-          ['at-sign', 'mail', 'hourglass'],
+          await cdp.eval<string[]>(`(() => { const sc = document.querySelector('#pane-chat .swarm-feed-filter')?.shortcuts ?? []; return sc.map((s) => s.id + ':' + (s.icon ?? '')); })()`),
+          ['waiting:hourglass', 'mentions:at-sign', 'unread:mail', 'working:bot'],
         );
         await clickCenter(cdp, '#workbench-omnibox [data-shortcut-id="waiting"]');
         await waitFor(cdp, `document.querySelector('${btnSel}')?.getAttribute('aria-pressed') === 'false' && !new URLSearchParams(window.location.search).get('filter')`, 'omnibox ? toggle clears topbar chip');
@@ -5273,7 +5273,7 @@ describe(
             assert.ok(g.topOv <= 0 && g.docOv <= 0 && g.topH <= 52.5, `${w}x${h} ${dir} overflow/h: ${JSON.stringify(g)}`);
             assert.deepEqual(g.overlaps, [], `${w}x${h} ${dir} topbar overlaps: ${JSON.stringify(g.btns)}`);
             assert.deepEqual(g.btns.filter((b) => b.clipped), [], `${w}x${h} ${dir} clipped topbar btns: ${JSON.stringify(g)}`);
-            const expectedOrder = ['nav-back', 'breadcrumb-parent', 'breadcrumb-current', 'breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge', 'reload-ui', 'feedback-trigger'];
+            const expectedOrder = ['nav-back', 'breadcrumb-parent', 'breadcrumb-current', 'breadcrumb-waiting-badge', 'breadcrumb-mention-badge', 'breadcrumb-badge', 'reload-ui', 'feedback-trigger'];
             assert.deepEqual(g.order, dir === 'ltr' ? expectedOrder : [...expectedOrder].reverse(), `${w}x${h} ${dir} order`);
             if (coarse) {
               for (const b of g.btns) {
@@ -5316,11 +5316,12 @@ describe(
           const tr = document.querySelector('#pane-topbar [data-part="context-title"]').getBoundingClientRect();
           const cur = document.querySelector('${curSel}');
           const wr = document.querySelector('${waitSel}').getBoundingClientRect();
+          const ur = document.querySelector('${unSel}').getBoundingClientRect();
           return {
             ov: bar.scrollWidth - bar.clientWidth,
             curW: cur.getBoundingClientRect().width,
             ellipsized: getComputedStyle(cur).textOverflow === 'ellipsis' && cur.scrollWidth > cur.clientWidth,
-            waitClipped: wr.right > tr.right + 0.5,
+            waitClipped: wr.right > tr.right + 0.5 || ur.right > tr.right + 0.5,
             topH: bar.getBoundingClientRect().height,
           };
         })()`);
@@ -5426,10 +5427,10 @@ describe(
       const waitSel = '#pane-topbar [data-part="breadcrumb-waiting-badge"]';
       const expectedOrder = [
         'nav-back', 'breadcrumb-parent', 'breadcrumb-current',
-        'breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge',
+        'breadcrumb-waiting-badge', 'breadcrumb-mention-badge', 'breadcrumb-badge',
         'reload-ui', 'feedback-trigger',
       ];
-      const expectedIcons = ['at-sign', 'mail', 'hourglass'] as const;
+      const expectedIcons = ['hourglass', 'at-sign', 'mail'] as const;
 
       try {
         await setViewport(cdp, 375, 812, true);
@@ -5482,7 +5483,7 @@ describe(
               for (let i = 1; i < sorted.length; i++) {
                 if (sorted[i].l < sorted[i - 1].r - 0.5) overlaps.push(sorted[i - 1].part + '/' + sorted[i].part);
               }
-              const els = ['${mentSel}', '${unSel}', '${waitSel}'].map((s) => document.querySelector(s));
+              const els = ['${waitSel}', '${mentSel}', '${unSel}'].map((s) => document.querySelector(s));
               const isRtl = document.documentElement.dir === 'rtl';
               const chips = els.map((btn) => {
                 const br = btn.getBoundingClientRect();
@@ -5548,7 +5549,7 @@ describe(
                 assert.ok(b.w + 0.5 >= 44 && b.h + 0.5 >= 44, `${w}x${h} ${dir} ${b.part} hit ${b.w}x${b.h} < 44x44`);
               }
             }
-            const [m, u, wt] = snap.chips as [typeof snap.chips[number], typeof snap.chips[number], typeof snap.chips[number]];
+            const [wt, m, u] = snap.chips as [typeof snap.chips[number], typeof snap.chips[number], typeof snap.chips[number]];
             snap.chips.forEach((c, i) => {
               assert.deepEqual(c.tags, ['IMP-ICON', 'SPAN'], `${w}x${h} ${dir} ${c.part} anatomy: ${JSON.stringify(c)}`);
               assert.equal(c.icon, expectedIcons[i], `${w}x${h} ${dir} ${c.part} icon`);
@@ -5801,7 +5802,7 @@ describe(
               for (let i = 1; i < btns.length; i++) {
                 if (btns[i].l < btns[i - 1].r - 0.5) overlaps.push(btns[i - 1].part + '/' + btns[i].part);
               }
-              const pills = ['breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge'].map((p) => host.querySelector('[data-part="' + p + '"] imp-badge').getBoundingClientRect());
+              const pills = ['breadcrumb-waiting-badge', 'breadcrumb-mention-badge', 'breadcrumb-badge'].map((p) => host.querySelector('[data-part="' + p + '"] imp-badge').getBoundingClientRect());
               const res = {
                 ov: bar.scrollWidth - bar.clientWidth,
                 topH: bar.getBoundingClientRect().height,
@@ -5851,19 +5852,549 @@ describe(
           }
         }
 
-        // 4. Solo-channel root (depth 1) renders the same [at-sign, mail, hourglass] triad, incl. mail 0 while pressed.
+        // 4. Solo-channel root (depth 1) renders the same [hourglass, at-sign, mail] triad in priority order.
         await cdp.eval(`document.documentElement.dir = 'ltr'`);
         await setViewport(cdp, 443, 862, true);
         await loadPage('/?seed_show=0');
         await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset.depth === '1' && Boolean(document.querySelector('${waitSel}:not([hidden])'))`, 'solo root triad visible');
-        const soloIcons = await cdp.eval<string[]>(`['${mentSel}', '${unSel}', '${waitSel}'].map((s) => document.querySelector(s + ' imp-badge > imp-icon')?.getAttribute('name') || '')`);
-        assert.deepEqual(soloIcons, ['at-sign', 'mail', 'hourglass']);
+        const soloIcons = await cdp.eval<string[]>(`[...document.querySelectorAll('#pane-topbar .imp-wb-breadcrumb-badge-btn:not([hidden]) imp-badge > imp-icon')].map((ic) => ic.getAttribute('name') || '')`);
+        assert.deepEqual(soloIcons, ['hourglass', 'at-sign', 'mail']);
 
         assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
         assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
       } finally {
         await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
         await cdp.eval(`['t6346_seed_waiting', 't6346_seed_unread', 't6346_seed_tasks'].forEach((k) => window.sessionStorage.removeItem(k)); document.documentElement.dir = 'ltr';`).catch(() => {});
+      }
+    });
+
+    it('closes Chat channel three-dot menu on 2nd tap/key, reopens on 3rd & supports ArrowDown/Tab/retarget (task-fw-4f60ea782c3c85ed)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      const menuSel = 'imp-menu[data-part="channel-row-menu"]';
+      const mainSel = '[data-channel-menu="main"]';
+      const fwSel = '[data-channel-menu="imp::flywheel"]';
+      const tapOrClick = async (selector: string, touch: boolean, xf = 0.5, yf = 0.5): Promise<void> => {
+        const pt = await cdp!.eval<{ x: number; y: number } | null>(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 ? { x: r.left + r.width * ${xf}, y: r.top + r.height * ${yf} } : null;
+        })()`);
+        assert.ok(pt, `target not visible: ${selector}`);
+        if (touch) {
+          await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y }] });
+          await new Promise((r) => setTimeout(r, 25));
+          await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        } else {
+          await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+          await cdp!.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        }
+        await waitFrames(cdp!, 2);
+      };
+      const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+        const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+        await cdp!.send('Input.dispatchKeyEvent', {
+          type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+          ...(text ? { text, unmodifiedText: text } : {}),
+        });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+      };
+      const snap = () => cdp!.eval<{
+        open: boolean; trigger: string | null; label: string | null; mainExp: string | null; fwExp: string | null;
+        focus: string; menuInert: boolean; menuPe: string; drawerOpen: boolean; ch: string;
+      }>(`(() => {
+        const m = document.querySelector('${menuSel}');
+        const mb = document.querySelector('${mainSel}');
+        const fb = document.querySelector('${fwSel}');
+        const d = document.querySelector('.swarm-channel-drawer');
+        const ae = document.activeElement;
+        return {
+          open: Boolean(m?.open),
+          trigger: m?.getAttribute('trigger') ?? null,
+          label: m?.getAttribute('aria-label') ?? null,
+          mainExp: mb?.getAttribute('aria-expanded') ?? null,
+          fwExp: fb?.getAttribute('aria-expanded') ?? null,
+          focus: ae === fb ? 'fw' : ae === mb ? 'main' : (m?.contains(ae) ? 'menu' : (d?.contains(ae) ? 'drawer' : (ae?.tagName || 'none'))),
+          menuInert: Boolean(m?.inert),
+          menuPe: m?.style.pointerEvents ?? '',
+          drawerOpen: Boolean(d?.hasAttribute('open')),
+          ch: window.__t6346.wb.params.peek().channel || 'main',
+        };
+      })()`);
+
+      await setViewport(cdp, 443, 862, true);
+      await loadPage('/');
+      await waitFor(cdp, `Boolean(document.querySelector('${fwSel}'))`, 'channel rows ready');
+      await tapOrClick(trigSel, true);
+      await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open][data-state=\\"open\\"]"))', 'drawer open');
+
+      for (const [w, h, touch] of [[443, 862, true], [375, 812, true], [1440, 900, false]] as const) {
+        const tag = `${w}x${h}`;
+        await setViewport(cdp, w, h, touch);
+        await waitFrames(cdp, 2);
+
+        // Open imp::flywheel menu (below main so main's `⋯` stays unobstructed above it).
+        await tapOrClick(`${fwSel} imp-icon`, touch);
+        await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, `${tag}: fw menu open`);
+        let st = await snap();
+        assert.equal(st.trigger, 'manual', `${tag}: channel-row-menu uses trigger="manual"`);
+        assert.equal(st.fwExp, 'true');
+        assert.equal(st.menuInert, false);
+        assert.equal(st.menuPe, '');
+
+        // 2nd tap on inner <imp-icon> closes immediately & stays closed; 3rd tap on padded edge reopens.
+        await tapOrClick(`${fwSel} imp-icon`, touch);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: 2nd tap closes channel menu`);
+        assert.equal(st.fwExp, 'false');
+        assert.equal(st.focus, 'fw', `${tag}: focus restored to channel trigger`);
+        assert.equal(st.drawerOpen, true);
+        assert.equal(st.ch, 'main');
+        await new Promise((r) => setTimeout(r, 180));
+        assert.equal((await snap()).open, false, `${tag}: stays closed`);
+
+        await tapOrClick(fwSel, touch, 0.12, 0.15);
+        st = await snap();
+        assert.equal(st.open, true, `${tag}: 3rd tap on padded edge reopens`);
+        assert.equal(st.menuInert, false);
+        assert.equal(st.menuPe, '');
+
+        // Outside tap on sibling main `⋯` dismisses only (task-135); next tap opens main menu.
+        await tapOrClick(mainSel, touch);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: 1st tap on main dismisses fw menu`);
+        assert.equal(st.fwExp, 'false');
+        assert.equal(st.mainExp, 'false');
+        await tapOrClick(mainSel, touch);
+        st = await snap();
+        assert.equal(st.open, true, `${tag}: 2nd tap opens main menu`);
+        assert.equal(st.mainExp, 'true');
+        assert.ok(st.label?.includes('main'));
+
+        // Outside tap on drawer scrim dismisses menu only (drawer stays open).
+        await tapOrClick('.imp-drawer-scrim', touch, 0.9, 0.5);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: scrim tap closes menu`);
+        assert.equal(st.mainExp, 'false');
+        assert.equal(st.drawerOpen, true);
+      }
+
+      // Keyboard at 1440x900: ArrowDown open, 2nd Enter/Space close, 1-step retarget, Tab inside modal drawer, Escape.
+      await cdp.eval(`document.querySelector('${fwSel}').focus()`);
+      await pressKey('ArrowDown', 'ArrowDown', 40);
+      await waitFor(cdp, `Boolean(document.querySelector('${menuSel}[open]'))`, 'ArrowDown opens channel menu');
+      await cdp.eval(`document.querySelector('${fwSel}').focus()`);
+      await pressKey('Enter', 'Enter', 13);
+      assert.equal((await snap()).open, false, 'Enter closes open channel menu');
+      await pressKey(' ', 'Space', 32);
+      assert.equal((await snap()).open, true, 'Space reopens channel menu');
+      await cdp.eval(`document.querySelector('${fwSel}').focus()`);
+      await pressKey(' ', 'Space', 32);
+      assert.equal((await snap()).open, false, '2nd Space closes channel menu');
+
+      await pressKey('Enter', 'Enter', 13);
+      await cdp.eval(`document.querySelector('${mainSel}').focus()`);
+      await pressKey('Enter', 'Enter', 13);
+      let st = await snap();
+      assert.equal(st.open, true);
+      assert.equal(st.fwExp, 'false');
+      assert.equal(st.mainExp, 'true');
+      assert.ok(st.label?.includes('main'));
+      await pressKey('Tab', 'Tab', 9);
+      st = await snap();
+      assert.equal(st.open, false, 'Tab closes channel menu inside modal drawer');
+      assert.equal(st.mainExp, 'false');
+      assert.equal(st.drawerOpen, true);
+      assert.notEqual(st.focus, 'menu');
+
+      await cdp.eval(`document.querySelector('${mainSel}').focus()`);
+      await pressKey('Enter', 'Enter', 13);
+      await pressKey('Escape', 'Escape', 27);
+      st = await snap();
+      assert.equal(st.open, false, 'Escape closes channel menu');
+      assert.equal(st.focus, 'main');
+      assert.equal(st.drawerOpen, true);
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('enforces disjoint waiting > mention > unread priority & unified 3-sigil parity across roots, topbar, drawer, ? & thread (task-414)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const waitSel = '#pane-topbar [data-part="breadcrumb-waiting-badge"]';
+      const mentSel = '#pane-topbar [data-part="breadcrumb-mention-badge"]';
+      const unSel = '#pane-topbar [data-part="breadcrumb-badge"]';
+      const feedIds = () => cdp!.eval<string[]>(
+        `(document.querySelector('#pane-chat imp-feed.swarm-feed-stream')?.items ?? []).filter((r) => r.kind === 'message').map((r) => r.message.id).sort()`,
+      );
+      const readTop = () => cdp!.eval<string[]>(
+        `[...document.querySelectorAll('#pane-topbar .imp-wb-breadcrumb-badge-btn:not([hidden]) imp-badge')].map((b) => (b.querySelector('imp-icon')?.getAttribute('name') || '') + ':' + (b.textContent || '').trim())`,
+      );
+      const readRowSigils = (id: string) => cdp!.eval<{
+        tokens: string[]; countText: string; countHidden: boolean; hasReplies: boolean; hasBar: boolean;
+        opacity: number; unreadMention: boolean; actionBtn: boolean; textNodes: number;
+      } | null>(`(() => {
+        const f = document.querySelector('#pane-chat imp-feed.swarm-feed-stream');
+        f?.scrollToItem(${JSON.stringify(id)}, { align: 'center' });
+        const art = document.querySelector('#pane-chat article.swarm-entry[data-message-id=' + ${JSON.stringify(JSON.stringify(id))} + ']');
+        if (!art) return null;
+        const act = art.querySelector('.swarm-entry-actions');
+        const bar = act?.querySelector(':scope > .swarm-reply-bar');
+        const cnt = bar?.querySelector(':scope > .swarm-reply-count');
+        const tokens = bar
+          ? [...bar.children].filter((el) => el.tagName === 'IMP-BADGE' && !el.hidden).map((b) => [
+              b.querySelector('imp-icon')?.getAttribute('name') || '',
+              (b.textContent || '').trim(),
+              b.dataset.tone || '',
+              b.dataset.variant || '',
+            ].join(':'))
+          : [];
+        return {
+          tokens,
+          countText: cnt ? (cnt.textContent || '').trim() : '',
+          countHidden: cnt ? Boolean(cnt.hidden) : true,
+          hasReplies: art.hasAttribute('data-has-replies'),
+          hasBar: art.hasAttribute('data-has-bar'),
+          opacity: act ? parseFloat(getComputedStyle(act).opacity) : -1,
+          unreadMention: art.hasAttribute('data-unread-mention'),
+          actionBtn: Boolean(act?.querySelector(':scope > .swarm-reply-action')),
+          textNodes: bar ? [...bar.childNodes].filter((n) => n.nodeType === 3).length : 0,
+        };
+      })()`);
+
+      try {
+        await setViewport(cdp, 1440, 900, false);
+        await loadPage('/');
+        await cdp.eval(`['t6346_seed_waiting', 't6346_seed_unread', 't6346_seed_tasks'].forEach((k) => window.sessionStorage.removeItem(k));`);
+        await loadPage('/');
+        // Mark baseline read, navigate away so new roots stay unread, and seed all overlap + distinct cases.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'settings' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'settings'`, 'on settings');
+        await cdp.eval(`(async () => {
+          const base = Date.UTC(2026, 11, 24, 12, 0, 0);
+          let seq = 500;
+          const ops = [];
+          const msg = (id, author, text, extra = {}) => {
+            seq += 1;
+            const ch = extra.channel || 'main';
+            ops.push({ PutNode: { id, tags: ['message', 'channel:' + ch], body: { author, text, seq, created_at: base + seq * 600_000, channel: ch, ...(extra.replyTo ? { thread_id: extra.replyTo, reply_to: extra.replyTo } : {}) } } });
+            if (extra.replyTo) ops.push({ PutEdge: { src: id, kind: 'replies_to', dst: 'node:' + extra.replyTo } });
+          };
+          // 0-reply overlap & single-bucket roots:
+          msg('p-wmu', 'agent:lead', 'Overlap @alex approve?');
+          msg('p-wu', 'agent:worker1', 'Waiting plain confirm?');
+          msg('p-mu', 'agent:lead', 'Direct @alex ping');
+          msg('p-u', 'agent:worker1', 'Plain unread note');
+          msg('p-other', 'agent:lead', 'Non-viewer wait @alex');
+          // Distinct 3-bucket thread (self root + 3 distinct replies):
+          msg('p-mix', 'human:alex', 'Three bucket thread');
+          msg('p-mix-r1', 'agent:lead', 'Wait @alex r1', { replyTo: 'p-mix' });
+          msg('p-mix-r2', 'agent:lead', 'Mention @alex r2', { replyTo: 'p-mix' });
+          msg('p-mix-r3', 'agent:worker1', 'Plain r3', { replyTo: 'p-mix' });
+          // Read waiting root (msg-main-1) + unread mention reply:
+          msg('p-rw-m', 'agent:lead', 'Fresh @alex on waiting root', { replyTo: 'msg-main-1' });
+          // Task-linked wait on unread root + unrelated unread plain reply:
+          msg('p-task', 'agent:lead', 'Task origin @alex');
+          msg('p-task-r1', 'agent:worker1', 'Unrelated follow-up', { replyTo: 'p-task' });
+          // Cross-channel unread waiting-only message on imp::flywheel:
+          msg('p-fw-wmu', 'agent:lead', 'Ops wait @alex', { channel: 'imp::flywheel' });
+          ops.push({ PutNode: { id: 'tk-p-1', tags: ['task', 'status:in_progress'], body: { title: 'Review p-task', status: 'in_progress', origin_message_id: 'p-task' } } });
+          ops.push({ PutNode: { id: 'tk-p-done', tags: ['task', 'status:done'], body: { title: 'Done', status: 'done', origin_message_id: 'p-other' } } });
+          const res = await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't414-seed', preconditions: [], ops }, new AbortController().signal);
+          if (!res.ok) throw new Error('t414 seed failed: ' + JSON.stringify(res));
+          window.__t414Clears = [];
+          let ver = 1;
+          window.__t6346.waitingStore.configure({
+            api: {
+              listActive: async () => null,
+              clearNode: async ({ nodeId }) => { window.__t414Clears.push(nodeId); return { nodeId, version: ++ver, changed: true, waitingOn: [] }; },
+            },
+          });
+          const wt = (kind, id) => ({ kind, id, wait_target: kind + ':' + id });
+          window.__t6346.waitingStore.applySnapshot({
+            asOfSeq: 20,
+            items: [
+              { nodeId: 'p-wmu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex'), wt('human', 'owner')] },
+              { nodeId: 'p-wu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('role', 'human')] },
+              { nodeId: 'p-other', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('agent', 'alex'), wt('human', 'bob')] },
+              { nodeId: 'p-mix-r1', version: 1, kind: 'message', threadId: 'p-mix', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+              { nodeId: 'msg-main-1', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+              { nodeId: 'tk-p-1', version: 1, kind: 'task', linkedMessageIds: ['p-task'], waitingOn: [wt('human', 'alex')] },
+              { nodeId: 'tk-p-done', version: 1, kind: 'task', linkedMessageIds: ['p-other'], waitingOn: [wt('human', 'alex')] },
+              { nodeId: 'p-fw-wmu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+            ],
+          });
+        })()`);
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat' })`);
+        await waitFor(
+          cdp,
+          `JSON.stringify([...document.querySelectorAll('#pane-topbar .imp-wb-breadcrumb-badge-btn:not([hidden]) imp-badge')].map((b) => (b.querySelector('imp-icon')?.getAttribute('name') || '') + ':' + (b.textContent || '').trim())) === '["hourglass:5","at-sign:4","mail:3"]'`,
+          'disjoint topbar triad [hourglass:5, at-sign:4, mail:3]',
+        );
+        await waitFrames(cdp, 3);
+
+        // 1. Nav badge, cross-channel indicator (p-fw-wmu is waiting-only -> 0 mention/unread), drawer rows & ? shortcuts.
+        const chrome = await cdp.eval<{
+          navText: string; navAria: string; indCount: string; indMent: string;
+          mainRow: string[]; fwRow: string[]; fwTrailHidden: boolean;
+        }>(`(() => {
+          const rowBadges = (ch) => [...document.querySelectorAll('.swarm-channel-row[data-channel="' + ch + '"] [data-slot="trailing"] > imp-badge:not([hidden])')]
+            .map((b) => (b.querySelector('imp-icon')?.getAttribute('name') || '') + ':' + (b.textContent || '').trim());
+          const nav = document.getElementById('imp-wb-nav-chat');
+          const trig = document.querySelector('#pane-topbar button[data-view-action="true"]');
+          return {
+            navText: nav?.querySelector('[data-part="count"]')?.textContent || '',
+            navAria: nav?.getAttribute('aria-label') || '',
+            indCount: trig?.dataset.indicatorCount || '0',
+            indMent: trig?.dataset.indicatorMentions || '0',
+            mainRow: rowBadges('main'),
+            fwRow: rowBadges('imp::flywheel'),
+            fwTrailHidden: Boolean(document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"] [data-slot="trailing"]')?.hidden),
+          };
+        })()`);
+        assert.deepEqual(chrome, {
+          navText: '@4',
+          navAria: 'Chat \u00b7 4 unread mentions, 3 other unread messages',
+          indCount: '0',
+          indMent: '0',
+          mainRow: ['hourglass:5', 'at-sign:4', 'mail:3'],
+          fwRow: ['hourglass:1'],
+          fwTrailHidden: false,
+        });
+
+        await cdp.eval(`window.__t6346.wb.omnibox.element.openBrowse('?', '')`);
+        await waitFor(cdp, `Boolean(document.querySelector('#workbench-omnibox [data-shortcut-id="waiting"]'))`, '? shortcuts open');
+        const scOrder = await cdp.eval<string[]>(
+          `[...document.querySelectorAll('#workbench-omnibox [data-shortcut-id]')].map((el) => el.dataset.shortcutId + ':' + (el.querySelector('.imp-wb-page-search-chip-count')?.textContent || '0'))`,
+        );
+        assert.deepEqual(scOrder, ['waiting:5', 'mentions:4', 'unread:3', 'working:1']);
+        await cdp.eval(`window.__t6346.wb.omnibox.element.close?.()`);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+
+        // 2. Per-root 3-sigil parity (0-reply & multi-reply; filter=waiting keeps scroll from passively marking roots read).
+        await clickCenter(cdp, waitSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting'`, 'filter=waiting');
+        assert.deepEqual(await feedIds(), ['msg-main-1', 'p-mix', 'p-task', 'p-wmu', 'p-wu']);
+        assert.deepEqual(await readRowSigils('p-wmu'), {
+          tokens: ['hourglass:1:warn:soft'], countText: '', countHidden: true, hasReplies: false, hasBar: true,
+          opacity: 1, unreadMention: false, actionBtn: false, textNodes: 0,
+        });
+        assert.deepEqual(await readRowSigils('p-wu'), {
+          tokens: ['hourglass:1:warn:soft'], countText: '', countHidden: true, hasReplies: false, hasBar: true,
+          opacity: 1, unreadMention: false, actionBtn: false, textNodes: 0,
+        });
+        assert.deepEqual(await readRowSigils('p-mix'), {
+          tokens: ['hourglass:1:warn:soft', 'at-sign:1:warn:solid', 'mail:1:accent:soft'],
+          countText: '3 replies', countHidden: false, hasReplies: true, hasBar: true,
+          opacity: 1, unreadMention: false, actionBtn: false, textNodes: 0,
+        });
+        assert.deepEqual(await readRowSigils('msg-main-1'), {
+          tokens: ['hourglass:1:warn:soft', 'at-sign:1:warn:solid'],
+          countText: '1 reply', countHidden: false, hasReplies: true, hasBar: true,
+          opacity: 1, unreadMention: false, actionBtn: false, textNodes: 0,
+        });
+        assert.deepEqual(await readRowSigils('p-task'), {
+          tokens: ['hourglass:1:warn:soft', 'mail:1:accent:soft'],
+          countText: '1 reply', countHidden: false, hasReplies: true, hasBar: true,
+          opacity: 1, unreadMention: false, actionBtn: false, textNodes: 0,
+        });
+
+        // 3. Disjoint filter=mentions & filter=unread + 0-reply mention/unread sigils.
+        await clickCenter(cdp, waitSel);
+        await clickCenter(cdp, mentSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions'`, 'filter=mentions');
+        assert.deepEqual(await feedIds(), ['msg-main-1', 'p-mix', 'p-mu', 'p-other']);
+        assert.deepEqual((await readRowSigils('p-mu'))?.tokens, ['at-sign:1:warn:solid']);
+        assert.equal((await readRowSigils('p-mu'))?.opacity, 1);
+        assert.equal((await readRowSigils('p-mu'))?.hasReplies, false);
+        assert.deepEqual((await readRowSigils('p-other'))?.tokens, ['at-sign:1:warn:solid']);
+        await clickCenter(cdp, unSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'unread'`, 'filter=unread');
+        assert.deepEqual(await feedIds(), ['p-mix', 'p-task', 'p-u']);
+        assert.deepEqual((await readRowSigils('p-u'))?.tokens, ['mail:1:accent:soft']);
+        assert.equal((await readRowSigils('p-u'))?.opacity, 1);
+        assert.equal((await readRowSigils('p-u'))?.hasReplies, false);
+        await clickCenter(cdp, unSel);
+        await clickCenter(cdp, waitSel);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'waiting'`, 'back to filter=waiting for viewport sweep');
+
+        // 4. Viewport x LTR/RTL sweep (375x812, 443x862, 1024x768, 1440x900): order, >=44px hit boxes, 0px overflow, CLS <= 0.01.
+        for (const [w, h, coarse] of [[375, 812, true], [443, 862, true], [1024, 768, false], [1440, 900, false]] as const) {
+          await setViewport(cdp, w, h, coarse);
+          for (const dir of ['ltr', 'rtl'] as const) {
+            await cdp.eval(`document.documentElement.dir = ${JSON.stringify(dir)}`);
+            await waitFrames(cdp, 2);
+            const g = await cdp.eval<{
+              docOv: number; topOv: number; topOrder: string[];
+              mixOrder: string[]; mixOv: number; mixW: number; mixH: number; mixHeadOv: boolean; mixPillOv: boolean;
+              zW: number; zH: number; zOv: number; zPillOv: boolean; zPadEq: boolean;
+            }>(`(() => {
+              const f = document.querySelector('#pane-chat imp-feed.swarm-feed-stream');
+              const top = document.querySelector('#pane-topbar .imp-wb-topbar');
+              const topOrder = [...top.querySelectorAll('.imp-wb-breadcrumb-badge-btn:not([hidden])')]
+                .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+                .map((b) => b.querySelector('imp-icon')?.getAttribute('name') || '');
+              const ov = (a, b) => a.right > b.left + 0.5 && a.left < b.right - 0.5 && a.bottom > b.top + 0.5 && a.top < b.bottom - 0.5;
+              f.scrollToItem('p-mix', { align: 'center' });
+              const mArt = document.querySelector('#pane-chat article[data-message-id="p-mix"]');
+              const mAct = mArt.querySelector('.swarm-entry-actions');
+              const mBar = mAct.querySelector('.swarm-reply-bar');
+              const mBr = mBar.getBoundingClientRect();
+              const mHr = mArt.querySelector('.imp-message-header').getBoundingClientRect();
+              const mPr = mArt.querySelector('.swarm-wait-pill[data-wait-key="me"]').getBoundingClientRect();
+              const mixOrder = [...mBar.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden)
+                .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+                .map((el) => el.tagName === 'IMP-BADGE'
+                  ? (el.querySelector('imp-icon')?.getAttribute('name') || '')
+                  : (el.classList.contains('swarm-reply-count') ? 'count' : el.tagName));
+              f.scrollToItem('p-wmu', { align: 'center' });
+              const zArt = document.querySelector('#pane-chat article[data-message-id="p-wmu"]');
+              const zBar = zArt.querySelector('.swarm-reply-bar');
+              const zBr = zBar.getBoundingClientRect();
+              const zBadgeR = zBar.querySelector('.swarm-reply-waiting').getBoundingClientRect();
+              const zPr = zArt.querySelector('.swarm-wait-pill[data-wait-key="me"]').getBoundingClientRect();
+              return {
+                docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                topOv: top.scrollWidth - top.clientWidth,
+                topOrder,
+                mixOrder,
+                mixOv: Math.max(mArt.scrollWidth - mArt.clientWidth, mAct.scrollWidth - mAct.clientWidth, mBar.scrollWidth - mBar.clientWidth),
+                mixW: mBr.width, mixH: mBr.height,
+                mixHeadOv: mHr.width > 0 && ov(mHr, mAct.getBoundingClientRect()),
+                mixPillOv: ov(mBr, mPr),
+                zW: zBr.width, zH: zBr.height,
+                zOv: Math.max(zArt.scrollWidth - zArt.clientWidth, zBar.scrollWidth - zBar.clientWidth),
+                zPillOv: ov(zBr, zPr),
+                zPadEq: Math.abs((zBadgeR.left - zBr.left) - (zBr.right - zBadgeR.right)) <= 1.5,
+              };
+            })()`);
+            const wantTop = dir === 'ltr' ? ['hourglass', 'at-sign', 'mail'] : ['mail', 'at-sign', 'hourglass'];
+            const wantMix = dir === 'ltr' ? ['hourglass', 'at-sign', 'mail', 'count'] : ['count', 'mail', 'at-sign', 'hourglass'];
+            assert.equal(g.docOv <= 0 && g.topOv <= 0 && g.mixOv <= 0 && g.zOv <= 0, true, `${w}x${h} ${dir} overflow: ${JSON.stringify(g)}`);
+            assert.deepEqual(g.topOrder, wantTop, `${w}x${h} ${dir} top order`);
+            assert.deepEqual(g.mixOrder, wantMix, `${w}x${h} ${dir} root order`);
+            assert.equal(g.mixHeadOv || g.mixPillOv || g.zPillOv, false, `${w}x${h} ${dir} overlap: ${JSON.stringify(g)}`);
+            assert.equal(g.zPadEq, true, `${w}x${h} ${dir} 0-reply zero phantom gap`);
+            if (coarse) {
+              assert.ok(g.mixW + 0.5 >= 44 && g.mixH + 0.5 >= 44 && g.zW + 0.5 >= 44 && g.zH + 0.5 >= 44, `${w}x${h} ${dir} hit: ${JSON.stringify(g)}`);
+            }
+            if ((dir === 'ltr' && (w === 375 || w === 443 || w === 1440)) || (dir === 'rtl' && (w === 375 || w === 1440))) {
+              await maybeShot(cdp, `task414_waiting_${w}x${h}_${dir}`);
+            }
+          }
+          await cdp.eval(`document.documentElement.dir = 'ltr'`);
+        }
+
+        // 5. Wait-clear downgrade (W+M+U -> M via x clear with preserveDom; W+U -> U) & CLS <= 0.01.
+        await clickCenter(cdp, mentSel); // mentions,waiting keeps p-wmu mounted across downgrade without passive read!
+        await waitFor(cdp, `window.__t6346.wb.params.peek().filter === 'mentions,waiting'`, 'mentions,waiting');
+        await cdp.eval(`(() => {
+          document.querySelector('#pane-chat imp-feed.swarm-feed-stream').scrollToItem('p-wmu', { align: 'center' });
+          const art = document.querySelector('#pane-chat article[data-message-id="p-wmu"]');
+          window.__pWmuBar = art.querySelector('.swarm-reply-bar');
+          window.__pWmuWIc = art.querySelector('.swarm-reply-waiting > imp-icon');
+        })()`);
+        await waitFrames(cdp, 2);
+        await resetDensityCls(cdp);
+        await clickCenter(cdp, '#pane-chat article[data-message-id="p-wmu"] .swarm-wait-pill[data-wait-key="me"] > button.swarm-wait-clear');
+        await waitFor(
+          cdp,
+          `window.__t414Clears.includes('p-wmu') && Boolean(document.querySelector('#pane-chat article[data-message-id="p-wmu"] .swarm-reply-mention:not([hidden])'))`,
+          'p-wmu downgraded waiting -> mention',
+        );
+        assert.equal(await cdp.eval<string>(`window.__t6346.wb.params.peek().thread || ''`), '', 'x clear does not open thread');
+        assert.deepEqual(await readTop(), ['hourglass:4', 'at-sign:5', 'mail:3']);
+        assert.equal(await cdp.eval<boolean>(`(() => {
+          const art = document.querySelector('#pane-chat article[data-message-id="p-wmu"]');
+          return art.querySelector('.swarm-reply-bar') === window.__pWmuBar
+            && art.querySelector('.swarm-reply-waiting')?.hidden === true
+            && art.querySelector('.swarm-reply-waiting > imp-icon') === window.__pWmuWIc
+            && art.hasAttribute('data-unread-mention');
+        })()`), true, 'p-wmu preserveDom & data-unread-mention restored');
+        assert.ok((await cdp.eval<number>('window.__impDensityCls?.sinceReset ?? 0')) <= 0.01, 'wait-clear CLS <= 0.01');
+
+        await cdp.eval(`window.__t6346.waitingStore.ingestEvent({ kind: 'wait.resolved', seq: 21, target: 'p-wu', payload: { node_id: 'p-wu', wait_target: 'role:human' } })`);
+        await waitFor(cdp, `document.querySelector('${unSel}:not([hidden])')?.textContent === '4'`, 'p-wu downgraded waiting -> unread');
+        assert.deepEqual(await readTop(), ['hourglass:3', 'at-sign:5', 'mail:4']);
+
+        // 6. Mark as read reachable on waiting-only unread channel (imp::flywheel) + Undo + clear after read -> 0.
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel', filter: '' })`);
+        await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent === 'imp::flywheel'`, 'on imp::flywheel');
+        await waitFrames(cdp, 2);
+        assert.deepEqual(await readTop(), ['hourglass:1']);
+        assert.equal(await cdp.eval<boolean>(`!document.querySelector('#pane-chat [data-action="mark-read"]')?.hidden`), true, 'mark-read button active for unread waiting msg');
+        await clickCenter(cdp, '#pane-topbar button[data-view-action="true"]');
+        await waitFor(cdp, `Boolean(document.querySelector('.swarm-channel-drawer[open]'))`, 'drawer open');
+        await maybeShot(cdp, 'task414_drawer_1440x900');
+        assert.deepEqual(await cdp.eval<number[]>(`
+          [...document.querySelectorAll('.swarm-channel-drawer .swarm-channel-row [data-slot="trailing"]:not([hidden])')]
+            .map((t) => Math.max(0, t.scrollWidth - t.clientWidth))
+        `), [0, 0], 'drawer 3-sigil trailing has 0px overflow');
+        await clickCenter(cdp, '[data-channel-menu="imp::flywheel"]');
+        await waitFor(cdp, `Boolean(document.querySelector('imp-menu[data-part="channel-row-menu"][open] [data-item-id="mark-read"]'))`, 'row menu open');
+        assert.equal(await cdp.eval<boolean>(`(() => {
+          const it = document.querySelector('imp-menu[data-part="channel-row-menu"][open] [data-item-id="mark-read"]');
+          return Boolean(it && !it.disabled && it.getAttribute('aria-disabled') !== 'true');
+        })()`), true, 'drawer row Mark as read enabled for unread waiting-only channel');
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await waitFor(cdp, `!document.querySelector('.swarm-channel-drawer[open]')`, 'drawer closed');
+
+        await cdp.eval(`document.querySelector('#pane-chat [data-action="mark-read"]').click()`);
+        await waitFor(
+          cdp,
+          `Boolean(document.querySelector('#pane-chat [data-action="mark-read"]')?.hidden) && Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => /marked as read/i.test(t.textContent || '') && t.querySelector('button[data-kind="undo"]:not([hidden])')))`,
+          'marked read with Undo toast',
+        );
+        assert.deepEqual(await readTop(), ['hourglass:1'], 'mark read keeps waiting visible');
+        await cdp.eval(`(() => {
+          const t = [...document.querySelectorAll('imp-toast[undo]')].find((el) => /marked as read/i.test(el.textContent || ''));
+          const btn = t?.querySelector('button[data-kind="undo"]:not([hidden])');
+          if (!btn) throw new Error('missing visible Undo button on Marked as read toast');
+          btn.click();
+        })()`);
+        await waitFor(cdp, `!document.querySelector('#pane-chat [data-action="mark-read"]')?.hidden`, 'Undo restores underlying unread');
+        await cdp.eval(`document.querySelector('#pane-chat [data-action="mark-read"]').click()`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-chat [data-action="mark-read"]')?.hidden)`, 're-marked read');
+
+        // 7. Clicking 0-reply waiting sigil opens thread & focuses omnibox; thread header shows hourglass, then clears to 0.
+        await clickCenter(cdp, '#pane-chat article[data-message-id="p-fw-wmu"] .swarm-reply-waiting');
+        await waitFor(
+          cdp,
+          `window.__t6346.wb.params.peek().thread === 'p-fw-wmu' && Boolean(document.querySelector('#pane-chat-detail .swarm-thread-header .swarm-thread-waiting:not([hidden])')) && Boolean(document.activeElement?.closest('imp-omnibox'))`,
+          '0-reply waiting sigil opens thread, focuses omnibox, shows header hourglass',
+        );
+        const thHdr = await cdp.eval<{ tokens: string[]; ov: number }>(`(() => {
+          const h = document.querySelector('#pane-chat-detail .swarm-thread-header');
+          return {
+            tokens: [...h.querySelectorAll(':scope > imp-badge:not([hidden])')].map((b) => (b.querySelector('imp-icon')?.getAttribute('name') || '') + ':' + (b.textContent || '').trim()),
+            ov: h.scrollWidth - h.clientWidth,
+          };
+        })()`);
+        assert.deepEqual(thHdr.tokens, ['hourglass:1']);
+        assert.ok(thHdr.ov <= 0, `thread header overflow: ${thHdr.ov}`);
+        await cdp.eval(`document.querySelectorAll('imp-toast').forEach((t) => t.dismiss?.('programmatic'));`);
+        await waitFrames(cdp, 2);
+        await maybeShot(cdp, 'task414_thread_1440x900');
+        await cdp.eval(`window.__t6346.waitingStore.ingestEvent({ kind: 'wait.resolved', seq: 22, target: 'p-fw-wmu', payload: { node_id: 'p-fw-wmu', wait_target: 'human:alex' } })`);
+        await waitFor(cdp, `!document.querySelector('#pane-chat-detail .swarm-thread-header .swarm-thread-waiting:not([hidden])')`, 'thread header hourglass hides');
+        await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'imp::flywheel', thread: '' })`);
+        await waitFor(cdp, `window.__t6346.wb.params.peek().thread === ''`, 'thread closed');
+        assert.deepEqual(await readTop(), [], 'clearing already-read waiting msg goes to 0 (no stale unread)');
+        assert.equal((await readRowSigils('p-fw-wmu'))?.actionBtn, true);
+
+        assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+        assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+      } finally {
+        await cdp.eval(`document.documentElement.dir = 'ltr';`).catch(() => {});
       }
     });
   },

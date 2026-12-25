@@ -327,7 +327,7 @@ fn fails_closed_on_unsupported_syntax_and_eager_cycle_reads() {
     ui.insert("ui/core/a.js".into(), "export const a = 1;\n".into());
     ui.insert("ui/core/b.js".into(), "import { a } from './a.js'; export const b = a + 1;\n".into());
     ui.insert("ui/core/bad.js".into(), "export const z = await Promise.resolve(3);\n".into());
-    let plan = pack_ui_chunks(&ui, &[], &BTreeSet::new());
+    let plan = pack_ui_chunks(&ui, &UiPackOptions::default(), &BTreeSet::new());
     assert_eq!(plan.chunks.len(), 1);
     assert!(plan.module_map.contains_key("ui/core/a.js"));
     assert!(plan.module_map.contains_key("ui/core/b.js"));
@@ -362,7 +362,11 @@ fn packs_all_workspace_plugin_ui_dirs_when_present() {
         }
         let plan = pack_ui_chunks(
             &sources,
-            &["ui/components/canvas_annotator.js", "ui/components/diff_view.js"],
+            &UiPackOptions {
+                lazy_js: crate::asset_pack::LAZY_UI_JS,
+                extra_js: crate::asset_pack::EXTRA_UI_JS,
+                has_extra_css: true,
+            },
             &keys,
         );
         assert!(plan.fallbacks.is_empty(), "UI fallbacks: {:?}", plan.fallbacks);
@@ -424,4 +428,111 @@ fn packs_all_workspace_plugin_ui_dirs_when_present() {
             None => println!("plugin {name}: standalone (eager < 2 of {})", owned.len()),
         }
     }
+}
+
+fn decode_vlq_mappings(mappings: &str) -> Vec<SourceMapSegment> {
+    const ALPHA: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    let mut src_idx = 0i64;
+    let mut src_line = 0i64;
+    let mut src_col = 0i64;
+    for (gen_line, line) in mappings.split(';').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut gen_col = 0i64;
+        for seg in line.split(',') {
+            let bytes = seg.as_bytes();
+            let mut i = 0usize;
+            let mut vals = Vec::new();
+            while i < bytes.len() {
+                let mut vlq = 0u64;
+                let mut shift = 0u32;
+                loop {
+                    let d = ALPHA.iter().position(|&c| c == bytes[i]).unwrap() as u64;
+                    i += 1;
+                    vlq |= (d & 0x1f) << shift;
+                    shift += 5;
+                    if (d & 0x20) == 0 {
+                        break;
+                    }
+                }
+                let neg = (vlq & 1) != 0;
+                let mag = (vlq >> 1) as i64;
+                vals.push(if neg { -mag } else { mag });
+            }
+            assert_eq!(vals.len(), 4, "expected 4-field VLQ segment in {seg:?}");
+            gen_col += vals[0];
+            src_idx += vals[1];
+            src_line += vals[2];
+            src_col += vals[3];
+            out.push(SourceMapSegment {
+                gen_line,
+                gen_col: usize::try_from(gen_col).unwrap(),
+                src_idx: usize::try_from(src_idx).unwrap(),
+                src_line: usize::try_from(src_line).unwrap(),
+                src_col: usize::try_from(src_col).unwrap(),
+            });
+        }
+    }
+    out
+}
+
+#[test]
+fn sourcemap_v3_vlq_roundtrips_and_extra_reverse_dep_stays_in_shell() {
+    let segs = vec![
+        SourceMapSegment { gen_line: 0, gen_col: 0, src_idx: 0, src_line: 0, src_col: 0 },
+        SourceMapSegment { gen_line: 0, gen_col: 42, src_idx: 0, src_line: 17, src_col: 4 },
+        SourceMapSegment { gen_line: 3, gen_col: 2, src_idx: 2, src_line: 1, src_col: 0 },
+        SourceMapSegment { gen_line: 3, gen_col: 1200, src_idx: 1, src_line: 500, src_col: 19 },
+    ];
+    let encoded = encode_sourcemap_mappings(&segs);
+    assert_eq!(decode_vlq_mappings(&encoded), segs);
+    let sources = vec!["a.js".to_string(), "b.js".to_string(), "c.js".to_string()];
+    let raw1 = render_sourcemap_v3("bundle.js", &sources, &encoded);
+    let raw2 = render_sourcemap_v3("bundle.js", &sources, &encoded);
+    assert_eq!(raw1, raw2);
+    let parsed: serde_json::Value = serde_json::from_slice(&raw1).unwrap();
+    assert_eq!(parsed["version"], 3);
+    assert_eq!(parsed["file"], "bundle.js");
+    assert_eq!(parsed["mappings"], encoded);
+
+    // If a shell component statically imports a module listed in `extra_js`,
+    // `effective_extra` must promote it back into the shell chunk so shell never
+    // depends on `@imp/components-extra`.
+    let mut srcs = BTreeMap::new();
+    srcs.insert("ui/components/shared.js".into(), "export const SHARED = 1;\n".into());
+    srcs.insert(
+        "ui/components/shell_btn.js".into(),
+        "import { SHARED } from './shared.js';\nexport const BTN = SHARED + 1;\n".into(),
+    );
+    srcs.insert("ui/components/extra_a.js".into(), "export const EA = 10;\n".into());
+    srcs.insert("ui/components/extra_b.js".into(), "export const EB = 20;\n".into());
+    let existing: BTreeSet<String> = srcs.keys().cloned().collect();
+    let plan = pack_ui_chunks(
+        &srcs,
+        &UiPackOptions {
+            lazy_js: &[],
+            extra_js: &[
+                "ui/components/shared.js",
+                "ui/components/extra_a.js",
+                "ui/components/extra_b.js",
+            ],
+            has_extra_css: true,
+        },
+        &existing,
+    );
+    assert!(plan.fallbacks.is_empty(), "fallbacks: {:?}", plan.fallbacks);
+    let shell_lp = plan.entry_aliases.get("@imp/components-shell").expect("shell alias");
+    let extra_lp = plan.entry_aliases.get("@imp/components-extra").expect("extra alias");
+    assert_eq!(plan.module_map.get("ui/components/shared.js"), Some(shell_lp));
+    assert_eq!(plan.module_map.get("ui/components/shell_btn.js"), Some(shell_lp));
+    assert_eq!(plan.module_map.get("ui/components/extra_a.js"), Some(extra_lp));
+    assert_eq!(plan.module_map.get("ui/components/extra_b.js"), Some(extra_lp));
+    let extra_code = std::str::from_utf8(&plan.chunks[extra_lp].bytes).unwrap();
+    assert!(extra_code.contains("data-imp-ui-extra-bundle"));
+    let shell_code = std::str::from_utf8(&plan.chunks[shell_lp].bytes).unwrap();
+    assert!(!shell_code.contains("data-imp-ui-extra-bundle"));
+    assert!(!plan.chunks[shell_lp].external_imports.contains(extra_lp));
 }

@@ -55,6 +55,7 @@ import {
   formatErrorMessage,
   formatParamValue,
   formatSharedSource,
+  formatCrossAppImpact,
   isAbortError,
   isValidPageSlug,
   isValidSlug,
@@ -172,7 +173,7 @@ export function openClassEditorDialog(opts: ClassEditorDialogOpts): void {
   const { doc, hub, existing } = opts;
   const cls = existing?.class;
   const modal = mountModal(doc, opts.signal, {
-    title: cls ? `Edit ${cls.title}` : 'New View Class',
+    title: cls ? `Edit ${cls.title}` : 'New View',
     description: cls ? `Save a revision of ${cls.slug} (v${cls.class_version}, LKG v${cls.lkg_version}).` : '',
     part: 'views-editor-dialog',
     size: cls ? 'lg' : 'md',
@@ -387,14 +388,14 @@ export function openForkClassDialog(opts: {
 }): void {
   const { doc, hub, source, instance } = opts;
   const modal = mountModal(doc, opts.signal, {
-    title: `Fork ${source.class.title}`, description: `Create a v1 View Class from ${source.class.slug}.`, part: 'views-fork-dialog', size: 'sm',
+    title: `Fork ${source.class.title}`, description: `Create a v1 view from ${source.class.slug}.`, part: 'views-fork-dialog', size: 'sm',
   });
   const slugInp = mkInput(doc, { label: 'New slug', part: 'fork-slug', value: `${source.class.slug.slice(0, 42)}-fork`, spellcheck: false });
   const titleInp = mkInput(doc, { label: 'New title', part: 'fork-title', value: `${source.class.title} (Fork)` });
   const rebindCb = instance ? mkCheckbox(doc, 'Rebind instance to fork', 'fork-rebind', true) : null;
   const errEl = mkErrorLine(doc);
   modal.body.append(mkLabeled(doc, 'New slug', slugInp), mkLabeled(doc, 'Title', titleInp), ...(rebindCb ? [rebindCb] : []), errEl);
-  const forkBtn = mkButton(doc, 'Fork class', {
+  const forkBtn = mkButton(doc, 'Fork view', {
     variant: 'primary', size: 'md', action: 'confirm-fork',
     onAction: async () => {
       showErr(errEl, null);
@@ -641,7 +642,7 @@ export function openDeleteClassDialog(opts: {
   const { doc, hub, target } = opts;
   const cls = target.class;
   const modal = mountModal(doc, opts.signal, {
-    title: `Delete class · ${cls.title}`, description: 'Select policies and confirm. Shared Store data is never deleted.', part: 'views-delete-dialog', size: 'lg',
+    title: `Delete view · ${cls.title}`, description: 'Select policies and confirm. Shared Store data is never deleted.', part: 'views-delete-dialog', size: 'lg',
   });
 
   let instancePolicy: InstanceDeletionPolicy = 'block_if_active';
@@ -651,7 +652,7 @@ export function openDeleteClassDialog(opts: {
   let planGen = 0;
 
   const offNote = Object.assign(doc.createElement('imp-callout'), {
-    title: `Offline (${ERR_OFFLINE_ONE_WAY})`, textContent: 'Class deletion is blocked while offline.', hidden: true,
+    title: `Offline (${ERR_OFFLINE_ONE_WAY})`, textContent: 'View deletion is blocked while offline.', hidden: true,
   });
   offNote.setAttribute('tone', 'warn');
   offNote.dataset['part'] = 'delete-offline-note';
@@ -695,6 +696,10 @@ export function openDeleteClassDialog(opts: {
         message: resp.lifecycle === 'trashed' ? `Moved ${cls.slug} to trash` : `Deleted ${cls.slug}`,
       });
       wt = null;
+      hub.purgeDeletedArtifacts?.({
+        ...(resp.lifecycle === 'deleted' ? { classId: cls.id, slug: cls.slug } : { evictClassId: cls.id }),
+        instanceIds: resp.cascaded_instance_ids,
+      });
       await hub.refresh({ force: true });
       modal.close();
       opts.onDeleted?.(cls.id);
@@ -741,7 +746,8 @@ export function openDeleteClassDialog(opts: {
     kv('Disk mirror', od.disk_mirror_path ?? 'None', Boolean(od.disk_mirror_path));
     kv('Owned Markdown', od.markdown_paths.join(', ') || 'None');
     kv('Shared reads (untouched)', plan.shared_reads_untouched.map(formatSharedSource).join(', ') || 'None');
-    kv('Surfaces removed', plan.registered_surfaces.join(', ') || 'None');
+    kv('Cross-app refs cleaned', formatCrossAppImpact(plan.cross_app_impact));
+    kv('Surfaces removed', plan.registered_surfaces.length ? `${formatCount(plan.registered_surfaces.length)} (${plan.registered_surfaces.join(', ')})` : 'None');
     kv('Plan hash', plan.plan_hash.slice(0, 16), true);
     const nodes: Node[] = [dl];
     if (plan.live_instances.length) {
@@ -768,7 +774,7 @@ export function openDeleteClassDialog(opts: {
     if (blocked || planLoading) { gate.open = false; gate.hidden = true; return; }
     Object.assign(gate, {
       hidden: false, title: plan.confirm.title, description: `${plan.confirm.summary} ${plan.confirm.blast_radius}`.trim(),
-      confirmLabel: plan.confirm.confirm_label || 'Delete class', cancelLabel: plan.confirm.cancel_label || 'Cancel',
+      confirmLabel: plan.confirm.confirm_label || 'Delete view', cancelLabel: plan.confirm.cancel_label || 'Cancel',
       tone: plan.confirm.tone === 'warn' ? 'warn' : 'danger',
       requireMatch: plan.confirm.require_match ?? (dataPolicy === 'purge_now' ? cls.slug : ''),
     });
@@ -837,7 +843,7 @@ export function appendInspectDetails(
   if (c.description) wrap.appendChild(el(doc, 'p', 'vw-muted', c.description));
   const dl = el(doc, 'dl', 'vw-kv'), pg = c.page;
   const kv = (k: string, v: string, mono = false): void => addKvRow(doc, dl, k, v, mono);
-  kv('Class ID', c.id, true);
+  kv('View ID', c.id, true);
   if (c.plugin) kv('Plugin', c.plugin, true);
   kv('Slug', c.slug, true);
   kv('Paradigm', c.paradigm, true);

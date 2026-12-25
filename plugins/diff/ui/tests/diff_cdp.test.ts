@@ -1289,6 +1289,29 @@ describe('plugins/diff/ui CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
       `);
       assert.deepEqual(afterEsc2, { popOpen: false, aria: 'false', change: 'review:acme:long' });
 
+      // Second click and Enter/Space on upgraded <imp-button> more-btn toggle more-popover cleanly (task-fw-4f60ea782c3c85ed).
+      await evalJs(cdp, `document.querySelector('[data-part="more-btn"]').focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      await waitFor(cdp, `document.querySelector('[data-part="more-popover"][open]')`, 'Enter opens more popover');
+      const moreIconPt = await evalJs<{ x: number; y: number }>(cdp, `
+        const el = document.querySelector('[data-part="more-btn"] svg, [data-part="more-btn"] imp-icon');
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      `);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: moreIconPt.x, y: moreIconPt.y });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: moreIconPt.x, y: moreIconPt.y, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: moreIconPt.x, y: moreIconPt.y, button: 'left', clickCount: 1 });
+      assert.equal(await evalJs<boolean>(cdp, `return Boolean(document.querySelector('[data-part="more-popover"][open]'));`), false, '2nd click on more-btn icon closes more popover');
+      await evalJs(cdp, `document.querySelector('[data-part="more-btn"]').focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 });
+      await waitFor(cdp, `document.querySelector('[data-part="more-popover"][open]')`, 'Space opens more popover');
+      await evalJs(cdp, `document.querySelector('[data-part="more-btn"]').focus();`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      assert.equal(await evalJs<boolean>(cdp, `return Boolean(document.querySelector('[data-part="more-popover"][open]'));`), false, '2nd Enter closes more popover');
+
       // Active interdiff-badge stays visible even when header is collapsed.
       await evalJs(cdp, `
         document.querySelector('[data-action="toggle-header"]').click();

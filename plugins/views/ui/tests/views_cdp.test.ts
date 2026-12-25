@@ -216,6 +216,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
   let chrTmp = '';
   let cdp!: Cdp;
   let browserWsUrl = '';
+  let chromePort = 0;
   const requests: Array<{ method: string; pathname: string; url: string }> = [];
   const httpErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -392,6 +393,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     });
 
     const cPort = await allocPort();
+    chromePort = cPort;
     chrTmp = mkdtempSync(join(resolveTmpParent(), 'imp-vw-chr-'));
     chr = spawn(
       CHROME,
@@ -465,6 +467,12 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.equal(pg['widget'], 'views.catalog');
     assert.equal(pg['detailWidget'], 'views.host');
     assert.equal(pg['detailParam'], 'view_id');
+    assert.equal(pg['description'], 'Browse views, compose multi-view dashboards, inspect revisions, and manage view lifecycles.');
+    for (const key of ['pages', 'blocks', 'commands', 'layouts'] as const) {
+      for (const item of (vp[key] as Array<Record<string, unknown>> | undefined) ?? []) {
+        assert.doesNotMatch(String(item['description'] ?? ''), /\bclass(?:es)?\b/i, `views ${key} description leaks class wording`);
+      }
+    }
 
     const listRes = await apiRaw(srv.baseUrl, 'GET', '/api/views/classes');
     assert.equal(listRes.status, 200);
@@ -656,7 +664,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.equal(navSlot.active, 'true');
     assert.equal(navSlot.current, 'page');
     assert.deepEqual(navSlot.activeSlots, ['views']);
-    assert.deepEqual(navSlot.slots, ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings']);
+    assert.deepEqual(navSlot.slots, ['chat', 'drafts', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings']);
 
     // Open New view dialog, expand collapsed Advanced spec form, verify 2 sources fail MAX_VIEW_SOURCES = 1, then save valid 1-source imp.view@1.
     await trustedClick('[data-action="new-class"]');
@@ -776,6 +784,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
     await waitFor(`document.querySelector('[data-part="views-dashboard"]')?.dataset.tier === 'wide'`, 'wide tier');
     await waitFor(`document.querySelectorAll('.vw-tile').length === 3`, '3 dashboard tiles');
+    assert.equal(await ev<string | null>(`return document.querySelector('[data-part="dash-add-select"]')?.getAttribute('aria-label') ?? null;`), 'View');
     assert.ok(await ev<boolean>(`return (document.querySelector('.vw-tile[data-instance-id="${pulseId}"] [data-part="tile-sources"]')?.textContent || '') === '1/1 src';`));
 
     // Resize pulseId to 3x2 on wide tier.
@@ -839,20 +848,36 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     const v1Sha = ((beforeEdit['record'] as Record<string, unknown>)['class'] as Record<string, unknown>)['spec_sha256'];
     await clickTab('[data-part="host-tabs"]', 'Inspect');
     await waitFor(`Boolean(document.querySelector('[data-action="edit-class"]')) && (document.querySelector('[data-part="host-inspect"]')?.textContent || '').includes('Revisions (1)')`, 'inspect tab settled');
+    assert.deepEqual(
+      await ev<{ edit: string | null; fork: string | null; del: string | null; hasViewId: boolean; hasClassId: boolean }>(`
+        const p = document.querySelector('[data-part="host-inspect"]');
+        const dts = [...(p?.querySelectorAll('dt') ?? [])].map((d) => (d.textContent || '').trim());
+        return {
+          edit: p?.querySelector('[data-action="edit-class"]')?.getAttribute('aria-label') ?? null,
+          fork: p?.querySelector('[data-action="fork-class"]')?.getAttribute('aria-label') ?? null,
+          del: p?.querySelector('[data-action="delete-class"]')?.getAttribute('aria-label') ?? null,
+          hasViewId: dts.includes('View ID'),
+          hasClassId: dts.includes('Class ID'),
+        };
+      `),
+      { edit: 'Edit view', fork: 'Fork view', del: 'Delete view', hasViewId: true, hasClassId: false },
+      'inspect pane uses view terminology',
+    );
     await trustedClick('[data-action="edit-class"]');
     await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'edit dialog');
     assert.deepEqual(
-      await ev<{ hasPrompt: boolean; hasAdv: boolean; specVisible: boolean }>(`
+      await ev<{ title: string; hasPrompt: boolean; hasAdv: boolean; specVisible: boolean }>(`
         const dlg = document.querySelector('[data-part="views-editor-dialog"]');
         const r = dlg?.querySelector('[data-part="class-spec"]')?.getBoundingClientRect();
         return {
+          title: dlg?.querySelector('.imp-dialog-title')?.textContent?.trim() || '',
           hasPrompt: Boolean(dlg?.querySelector('[data-part="class-prompt"]')),
           hasAdv: Boolean(dlg?.querySelector('[data-part="class-advanced"]')),
           specVisible: Boolean(r && r.width > 0 && r.height > 0),
         };
       `),
-      { hasPrompt: false, hasAdv: false, specVisible: true },
-      'edit mode keeps manual spec fields directly visible without create prompt',
+      { title: 'Edit Doc Card', hasPrompt: false, hasAdv: false, specVisible: true },
+      'edit mode keeps Edit <title> and manual spec fields directly visible without create prompt',
     );
     const curSpec = await ev<string>(`return document.querySelector('[data-part="class-spec"] textarea')?.value || '';`);
     await setInputValue('[data-part="class-spec"]', curSpec.replace('Declarative Doc Ready', 'Declarative Doc v2'));
@@ -869,6 +894,27 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
 
     await trustedClick('[data-action="fork-class"]');
     await waitFor(`Boolean(document.querySelector('[data-part="views-fork-dialog"][open]'))`, 'fork dialog');
+    assert.deepEqual(
+      await ev<{ title: string; desc: string; cta: string; ov: number }>(`
+        const dlg = document.querySelector('[data-part="views-fork-dialog"]');
+        const de = document.documentElement;
+        return {
+          title: dlg?.querySelector('.imp-dialog-title')?.textContent?.trim() || '',
+          desc: dlg?.querySelector('.imp-dialog-desc')?.textContent?.trim() || '',
+          cta: dlg?.querySelector('[data-action="confirm-fork"]')?.textContent?.trim() || '',
+          ov: Math.max(0, de.scrollWidth - de.clientWidth),
+        };
+      `),
+      { title: 'Fork Doc Card', desc: 'Create a v1 view from doc-card.', cta: 'Fork view', ov: 0 },
+      'fork dialog uses view terminology with 0px overflow at 1440x900',
+    );
+    await setViewport(443, 862, true);
+    assert.equal(
+      await ev<number>(`await new Promise((r) => requestAnimationFrame(r)); return Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);`),
+      0,
+      'fork dialog 0px overflow at 443x862',
+    );
+    await setViewport(1440, 900, false);
     await setInputValue('[data-part="fork-slug"]', 'doc-fork');
     await trustedClick('[data-action="confirm-fork"]');
     await waitFor(`!document.querySelector('[data-part="views-fork-dialog"]')`, 'fork dialog closed');
@@ -902,6 +948,10 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await waitFor(`Boolean(document.querySelector('[data-class-id="vc_doc-card"] [data-action="delete-class"]'))`, 'doc-card delete btn');
     await trustedClick('[data-class-id="vc_doc-card"] [data-action="delete-class"]');
     await waitFor(`(document.querySelector('[data-part="delete-blocked-note"]')?.textContent || '').includes('E_VIEW_CLASS_IN_USE')`, 'block_if_active notice');
+    assert.equal(
+      await ev<string>(`return document.querySelector('[data-part="views-delete-dialog"] .imp-dialog-title')?.textContent?.trim() || '';`),
+      'Delete view · Doc Card',
+    );
     const impactText = await ev<string>(`return document.querySelector('[data-part="delete-impact"]')?.textContent || '';`);
     assert.match(impactText, /Shared reads \(untouched\)/);
     assert.match(impactText, /nodes \(task\)/);
@@ -911,6 +961,14 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open) && !document.querySelector('[data-action="refresh-delete-plan"]')?.hasAttribute('disabled'); })()`, 'detach_snapshot plan settled');
     await pickSelect('[data-part="delete-data-policy"]', 'trash_then_purge');
     await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open && !g.guarded); })()`, 'confirm gate armed');
+    assert.deepEqual(
+      await ev<{ title: string; confirmLabel: string }>(`
+        const g = document.querySelector('[data-part="delete-confirm-gate"]');
+        return { title: g?.title || '', confirmLabel: g?.confirmLabel || '' };
+      `),
+      { title: "Delete view 'Doc Card'", confirmLabel: 'Delete view' },
+      'delete confirm gate uses view terminology',
+    );
 
     // Synthetic click must be rejected by requireTrusted.
     await ev(`document.querySelector('[data-part="delete-confirm-gate"] [data-part="confirm"]')?.click();`);
@@ -959,6 +1017,10 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       await cdp.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
       await ev(`window.dispatchEvent(new Event('offline'));`);
       await waitFor(`!document.querySelector('[data-part="delete-offline-note"]')?.hidden`, 'delete offline note');
+      assert.match(
+        await ev<string>(`return document.querySelector('[data-part="delete-offline-note"]')?.textContent || '';`),
+        /View deletion is blocked while offline\./,
+      );
       await trustedClick('[data-part="delete-confirm-gate"] [data-part="confirm"]');
       await waitFor(`(document.querySelector('[data-part="delete-confirm-gate"] .imp-cg-error')?.textContent || '').includes('E_OFFLINE_ONE_WAY')`, 'E_OFFLINE_ONE_WAY on confirm');
       const delReqs = requests.slice(reqStart).filter((r) => r.pathname.includes('/delete'));
@@ -1178,12 +1240,13 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       } else {
         assert.equal(res.viewsLabelVis, false, `${label}: mobile nav stays icon-only`);
       }
+      const afterQuota = opts.expectSlots[(opts.expectSlots.indexOf('quota') + 1) % opts.expectSlots.length]!;
       assert.deepEqual(
         res.roving,
         {
           fromAgents: 'views',
           fromViews: 'quota',
-          fromQuota: 'settings',
+          fromQuota: afterQuota,
           backToQuota: 'quota',
           backToViews: 'views',
           toAgents: 'agents',
@@ -1194,10 +1257,11 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       );
     };
 
-    const allSlots = ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'] as const;
+    const allSlots = ['chat', 'drafts', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'] as const;
+    const mobileSlots = allSlots.slice(0, 7);
     for (const [w, h] of [[375, 812], [443, 862]] as const) {
       await setViewport(w, h, true);
-      await auditNav(`bottom ${w}x${h}`, { mobile: true, expectSlots: allSlots });
+      await auditNav(`bottom ${w}x${h}`, { mobile: true, expectSlots: mobileSlots });
       assert.equal(
         await ev<boolean>(`
           const b = document.getElementById('imp-wb-btn-back');
@@ -1236,7 +1300,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     await clickTab('[data-part="catalog-tabs"]', 'Catalog');
     await trustedClick('[data-class-id="vc_task-pulse"] [data-action="select-class"]');
     await waitFor(`new URLSearchParams(location.search).get('view_id') === 'vc_task-pulse' && document.getElementById('imp-wb-btn-back')?.disabled === false`, 'detail open with back enabled');
-    await auditNav('bottom 443x862 (sub-route, back enabled)', { mobile: true, expectSlots: allSlots });
+    await auditNav('bottom 443x862 (sub-route, back enabled)', { mobile: true, expectSlots: mobileSlots });
     await trustedClick('#imp-wb-btn-back');
     await waitFor(`new URLSearchParams(location.search).get('view') === 'views' && !new URLSearchParams(location.search).get('view_id')`, 'back unwound view_id');
     await trustedClick('#imp-wb-btn-back');
@@ -1416,7 +1480,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     }
   });
 
-  it('8b. agentic New View Class dialog: minimal default form, responsive/a11y/VK fit, keyboard/IME/Escape, offline, 0ms toast + 500/403 draft recovery, /api/reply, and Advanced/edit widening', async () => {
+  it('8b. agentic New View dialog: minimal default form, responsive/a11y/VK fit, keyboard/IME/Escape, offline, 0ms toast + 500/403 draft recovery, /api/reply, and Advanced/edit widening', async () => {
     const pBefore = pageErrors.length;
     const cBefore = consoleErrors.length;
     const hBefore = httpErrors.length;
@@ -1492,7 +1556,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         iconWordBtns,
       };
     `);
-    assert.equal(init.title, 'New View Class');
+    assert.equal(init.title, 'New View');
     assert.equal(init.descHidden, true, 'no verbose subtitle in create mode');
     assert.equal(init.focused, true, 'prompt textarea focused on open');
     for (const term of ['layout', 'data model', 'behaviors', 'inputs']) {
@@ -1677,8 +1741,11 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       await waitFor(`navigator.onLine === false`, 'browser offline');
       await trustedClick('[data-action="request-class"]');
       await waitFor(`!document.querySelector('[data-part="dialog-error"]')?.hidden && /offline/i.test(document.querySelector('[data-part="dialog-error"]')?.textContent || '')`, 'offline inline error');
+      const offErrText = await ev<string>(`return document.querySelector('[data-part="dialog-error"]')?.textContent || '';`);
+      assert.match(offErrText, /view request/i);
+      assert.doesNotMatch(offErrText, /\bclass(?:es)?\b/i);
       assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), xssPrompt);
-      assert.equal(await ev<boolean>(`return [...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && t.tone === 'warn');`), true, 'offline warn toast');
+      assert.equal(await ev<boolean>(`return [...document.querySelectorAll('imp-toast')].some((t) => !t.dismissed && t.tone === 'warn' && /view request/i.test(t.description || '') && !/\\bclass(?:es)?\\b/i.test((t.message || '') + ' ' + (t.description || '')));`), true, 'offline warn toast uses view copy');
       assert.equal(requests.filter((r) => r.pathname === '/api/reply').length, replyBeforeOff, '0 /api/reply POSTs offline');
     } finally {
       await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
@@ -1728,8 +1795,10 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       const h500 = await nextHeld();
       await fulfill(h500.id, 500, { ok: false, error: 'reply boom' });
       await waitFor(`window.__vwReqT?.tone === 'danger' && window.__vwReqT?.action === 'Reopen' && (window.__vwReqT?.description || '').includes('reply boom')`, '500 morphed same toast to danger + Reopen');
+      assert.equal(await ev<string>(`return window.__vwReqT?.message || '';`), 'Could not send view request');
       await trustedClick('imp-toast[tone="danger"] [data-kind="action"]');
       await waitFor(`Boolean(document.querySelector('[data-part="views-editor-dialog"][open]'))`, 'Reopen restored dialog');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="views-editor-dialog"] .imp-dialog-title')?.textContent?.trim() || '';`), 'New View');
       assert.equal(await ev<string>(`return document.querySelector('[data-part="class-prompt"] textarea')?.value || '';`), xssPrompt);
       assert.match(await ev<string>(`return document.querySelector('[data-part="dialog-error"]')?.textContent || '';`), /reply boom/);
 
@@ -1743,6 +1812,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       const h403 = await nextHeld();
       await fulfill(h403.id, 403, { ok: false, error: 'permission denied: read_only device scope cannot mutate' });
       await waitFor(`window.__vwReq403?.tone === 'danger' && (window.__vwReq403?.description || '').includes('read_only')`, '403 ReadOnly morphed toast');
+      assert.equal(await ev<string>(`return window.__vwReq403?.message || '';`), 'Could not send view request');
 
       // Switch active channel via Workbench cross-page scope preservation, then reopen via New view.
       await ev(`window.__impWorkbench.setParams({ view: 'views', channel: 'design', workspace: 'ops' });`);
@@ -1775,6 +1845,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       const msgs = ((readRes['Nodes'] ?? readRes['nodes'] ?? readRes['items']) as Array<{ body?: { body?: string; channel?: string }; tags?: string[] }>) ?? [];
       const found = msgs.find((n) => (n.body?.body ?? '').includes(xssPrompt));
       assert.ok(found, 'agentic request persisted in Store channel:design');
+      assert.match(found.body?.body ?? '', /^Create a new view using /);
       assert.match(found.body?.body ?? '', /Workspace: ops/);
       assert.match(found.body?.body ?? '', /Title: Release Board/);
       assert.match(found.body?.body ?? '', /Slug: release-board/);
@@ -1817,6 +1888,87 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
       await cdp.send('Fetch.disable').catch(() => {});
       allowNetworkErrors = false;
       await ev(`document.documentElement.style.colorScheme = ''; document.documentElement.dir = 'ltr'; document.documentElement.dataset.theme = 'default';`).catch(() => {});
+    }
+
+    // Empty dashboard (workspace=ops) & standalone empty catalog copy + 0px overflow at 1440x900 and 443x862.
+    await clickTab('[data-part="catalog-tabs"]', 'Dashboard');
+    await waitFor(`Boolean(document.querySelector('[data-part="views-dashboard"] [data-part="dash-add-select"]')) && Boolean(document.querySelector('[data-part="views-dashboard"] imp-state-card'))`, 'empty ops dashboard');
+    for (const [w, h, mobile] of [[1440, 900, false], [443, 862, true]] as const) {
+      await setViewport(w, h, mobile);
+      assert.deepEqual(
+        await ev<{ selLabel: string | null; title: string; desc: string; ov: number }>(`
+          await new Promise((r) => requestAnimationFrame(r));
+          const d = document.querySelector('[data-part="views-dashboard"]');
+          const c = d?.querySelector('imp-state-card');
+          const de = document.documentElement;
+          return {
+            selLabel: d?.querySelector('[data-part="dash-add-select"]')?.getAttribute('aria-label') ?? null,
+            title: c?.querySelector('.imp-state-card-title')?.textContent?.trim() || c?.title || '',
+            desc: c?.querySelector('.imp-state-card-desc')?.textContent?.trim() || c?.description || '',
+            ov: Math.max(0, de.scrollWidth - de.clientWidth),
+          };
+        `),
+        { selLabel: 'View', title: 'No placed views', desc: 'Add a view to build a dashboard.', ov: 0 },
+        `empty dashboard copy & 0px overflow at ${w}x${h}`,
+      );
+    }
+    const catUrl = requests.find((r) => r.pathname.endsWith('/views_catalog.js'))?.url ?? '';
+    for (const [w, h, mobile] of [[443, 862, true], [1440, 900, false]] as const) {
+      await setViewport(w, h, mobile);
+      assert.deepEqual(
+        await ev<{ title: string; desc: string; cta: string; dlgTitle: string; ov: number }>(`
+          const href = ${JSON.stringify(catUrl)}
+            || [...document.querySelectorAll('link[rel="modulepreload"]')].map((l) => l.href).find((u) => u.includes('/plugin-assets/views/') && u.endsWith('/index.js'))?.replace(/\\/index\\.js$/, '/views_catalog.js')
+            || '';
+          if (!href) throw new Error('missing views_catalog.js URL');
+          const mod = await import(href);
+          const host = document.createElement('div');
+          host.style.cssText = 'position:fixed;inset:0;z-index:9999;background:var(--imp-surface-1);';
+          document.body.appendChild(host);
+          const ac = new AbortController();
+          try {
+            const emptyClient = {
+              baseUrl: location.origin,
+              resolveUrl: (u) => u,
+              fetch: async () => new Response('{}', { status: 200 }),
+              json: async () => ({ classes: [], instances: [] }),
+            };
+            const soloParams = { view: 'views' };
+            mod.mountViewsCatalog(host, {
+              paneId: 'solo-empty-8b-${w}',
+              state: window.__impWorkbench.state,
+              params: { value: soloParams, peek: () => soloParams, subscribe: () => () => {} },
+              signal: ac.signal,
+              dispatch: async () => ({ ok: true }),
+            }, { client: emptyClient, offlineCache: null, getStoreId: () => 'solo-empty-8b-${w}' });
+            const end = Date.now() + 4000;
+            while (Date.now() < end && !host.querySelector('[data-action="empty-new-class"]')) {
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            await new Promise((r) => requestAnimationFrame(r));
+            const card = host.querySelector('imp-state-card');
+            const btn = host.querySelector('[data-action="empty-new-class"]');
+            const ov = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth, host.scrollWidth - host.clientWidth);
+            btn?.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
+            const dEnd = Date.now() + 3000;
+            while (Date.now() < dEnd && !document.querySelector('[data-part="views-editor-dialog"][open]')) {
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            return {
+              title: card?.querySelector('.imp-state-card-title')?.textContent?.trim() || card?.title || '',
+              desc: card?.querySelector('.imp-state-card-desc')?.textContent?.trim() || card?.description || '',
+              cta: btn?.textContent?.trim() || '',
+              dlgTitle: document.querySelector('[data-part="views-editor-dialog"] .imp-dialog-title')?.textContent?.trim() || '',
+              ov,
+            };
+          } finally {
+            ac.abort();
+            host.remove();
+          }
+        `),
+        { title: 'No views yet', desc: 'Create a view to get started.', cta: 'New view', dlgTitle: 'New View', ov: 0 },
+        `empty catalog copy & 0px overflow at ${w}x${h}`,
+      );
     }
 
     assert.deepEqual(pageErrors.slice(pBefore), [], 'zero test 8b page errors');
@@ -2464,7 +2616,7 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
           hasFork: Boolean(p?.querySelector('[data-action="fork-class"]')),
         };
       `);
-      for (const needle of ['swarm.chat', 'imp.module@1', 'ring1a (first-party)', 'swarm.thread', 'Capabilities', 'Shared reads', 'E_VIEW_CLASS_BUILTIN']) {
+      for (const needle of ['swarm.chat', 'imp.module@1', 'ring1a (first-party)', 'swarm.thread', 'Capabilities', 'Shared reads', 'Compiled builtin views cannot be deleted (E_VIEW_CLASS_BUILTIN)']) {
         assert.ok(insp.text.includes(needle), `inspect missing ${needle}`);
       }
       assert.equal(insp.hasDel, false);
@@ -2495,6 +2647,8 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         };
       `);
       assert.ok(vvInsp.text.includes('E_VIEW_CLASS_BUILTIN'));
+      assert.ok(vvInsp.text.includes('Views catalog, multi-instance dashboard, inspector, and lifecycle controls.'), `views.views inspect description: ${vvInsp.text}`);
+      assert.doesNotMatch(vvInsp.text, /\bclass(?:es)?\b/i, `views.views inspect leaked class wording: ${vvInsp.text}`);
       assert.equal(vvInsp.hasDel || vvInsp.hasEdit || vvInsp.hasFork, false);
       await clickTab('[data-part="host-tabs"]', 'Configure');
       await waitFor(`Boolean(document.querySelector('[data-part="page-config-form"] [data-part="param-workspace"]'))`, 'views.views config form');
@@ -3009,6 +3163,12 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     // Open LKG-pinned dstInst -> see migration banner -> one-click upgrade to v2.
     await openViews(`?view=views&view_id=${encodeURIComponent(dstId)}`);
     await waitFor(`Boolean(document.querySelector('[data-part="migration-banner"] [data-action="upgrade-instance-lkg"]'))`, 'LKG migration banner visible');
+    const migBanner = await ev<{ title: string; text: string }>(`
+      const b = document.querySelector('[data-part="migration-banner"]');
+      return { title: b?.title || '', text: b?.textContent || '' };
+    `);
+    assert.equal(migBanner.title, 'View v2: parameter migration');
+    assert.match(migBanner.text, /View updated to v2: parameter changes needed/);
     await trustedClick(`[data-part="migration-banner"] [data-action="upgrade-instance-lkg"]`);
     await waitFor(
       `document.querySelector('[data-widget="views.host"] [data-part="view-surface"]')?.getAttribute('data-effective-version') === '2' && !document.querySelector('[data-part="migration-banner"]')`,
@@ -3562,8 +3722,14 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         if (mode === 'empty' && holdEmpty && isCls) held.push(reply);
         else reply();
       });
+      let noSwScriptId = '';
       try {
         await ev(`await globalThis[Symbol.for('imp.offlineCache.v1')]?.deletePage?.('snap:views_catalog');`);
+        // Route mocked cold-catalog GETs through the page so CDP Fetch intercepts them even once
+        // the ServiceWorker controls the SharedWorker; restored in finally for subsequent tests.
+        const added = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: 'delete window.SharedWorker;' });
+        noSwScriptId = String(added['identifier'] ?? '');
+        await cdp.send('Network.setBypassServiceWorker', { bypass: true });
         await fCdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/views/classes*' }, { urlPattern: '*/api/views/instances*' }] });
         await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
         await waitFor(`Boolean(document.querySelector('.vw-catalog .vw-empty-slot imp-skeleton'))`, 'cold loading skeleton');
@@ -3571,6 +3737,17 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         for (const fn of held) fn();
         held = [];
         await waitFor(`Boolean(document.querySelector('[data-action="empty-new-class"]'))`, 'empty state card');
+        assert.deepEqual(
+          await ev<{ title: string; desc: string; cta: string }>(`
+            const c = document.querySelector('.vw-catalog .vw-empty-slot imp-state-card');
+            return {
+              title: c?.querySelector('.imp-state-card-title')?.textContent?.trim() || c?.title || '',
+              desc: c?.querySelector('.imp-state-card-desc')?.textContent?.trim() || c?.description || '',
+              cta: c?.querySelector('[data-action="empty-new-class"]')?.textContent?.trim() || '',
+            };
+          `),
+          { title: 'No views yet', desc: 'Create a view to get started.', cta: 'New view' },
+        );
         await assertNoIconWordButtons('empty catalog 375');
 
         mode = 'error';
@@ -3582,6 +3759,8 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
         for (const fn of held) fn();
         offFetch();
         await fCdp.send('Fetch.disable').catch(() => {});
+        if (noSwScriptId) await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: noSwScriptId }).catch(() => {});
+        await cdp.send('Network.setBypassServiceWorker', { bypass: false }).catch(() => {});
         bCdp?.close();
         allowNetworkErrors = false;
       }
@@ -3599,5 +3778,214 @@ describe('Views M2a real-server CDP suite (plugins/views/ui)', { skip: SKIP }, (
     assert.deepEqual(pageErrors.slice(pBefore), [], 'zero density-test page errors');
     assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero density-test console errors');
     assert.deepEqual(httpErrors.slice(hBefore), [], 'zero density-test HTTP >= 400 errors');
+  });
+
+  it('13. task-395: deletes promoted view with zero /api/tags residue, cross-tab redirect/nav/omnibox cleanup, and ephemeral key sweep', async () => {
+    const pBefore = pageErrors.length;
+    const cBefore = consoleErrors.length;
+    const hBefore = httpErrors.length;
+    await setViewport(1440, 900, false);
+
+    // 1. Create target `ops` (promoted & pinned to primary nav) and lookalike `ops-2` sibling.
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'ops', title: 'Ops Sweep', paradigm: 'imp.markdown@1', spec: { title: 'Ops Sweep', content: '# Ops Sweep' },
+    });
+    await apiJson('POST', '/api/views/classes', {
+      slug: 'ops-2', title: 'Ops Two', paradigm: 'imp.markdown@1', spec: { title: 'Ops Two', content: '# Ops Two' },
+      params_schema: { status_filter: { type: 'string', default: 'open' } },
+    });
+    const opsInstResp = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_ops', workspace_id: 'default', surface: 'page', page_slug: 'v_ops', page_nav: 'primary',
+    });
+    const opsInstId = String((opsInstResp['instance'] as Record<string, unknown>)['id']);
+    const sibInstResp = await apiJson('POST', '/api/views/instances', {
+      class_id: 'vc_ops-2', workspace_id: 'default', surface: 'grid',
+      follows_selection_of: opsInstId,
+      link_bindings: [{ from_instance: opsInstId, source_key: 'status', target_param: 'status_filter' }],
+    });
+    const sibInstId = String((sibInstResp['instance'] as Record<string, unknown>)['id']);
+
+    // 2. Tag shared task, message, and doc with ops + lookalike ops-2 tags.
+    await apiJson('POST', '/api/commit', {
+      client_op_id: 'vw-395-seed',
+      preconditions: [],
+      ops: [
+        { PutNode: { id: 'task-395-s', tags: ['task', 'status:todo', 'view:ops', 'view:slug:ops', 'view:class:vc_ops', `view:instance:${opsInstId}`, 'view:ops-2', 'view:slug:ops-2'], body: { title: 'Keep task', status: 'todo' } } },
+        { PutNode: { id: 'msg-395-s', tags: ['message', 'channel:main', 'view:ops'], body: { text: 'Keep msg' } } },
+        { PutNode: { id: 'msg-395-p', tags: ['message', 'channel:main', 'view:v_ops'], body: { text: 'Keep page msg' } } },
+        { PutNode: { id: 'doc-395-s', tags: ['note', 'doc', 'view:slug:ops', 'view:class:vc_ops-2'], body: { message: 'Keep doc' } } },
+      ],
+    });
+
+    // 3. Open acting tab on /?view=views, refresh SW-cached manifest after API seed, and seed persisted ephemeral keys + unsent omnibox draft.
+    await cdp.send('Page.navigate', { url: `${srv.baseUrl}/?view=views&tab=catalog` });
+    await waitFor(`Boolean(window.__impWorkbench) && Boolean(document.querySelector('[data-class-id="vc_ops"] [data-action="delete-class"]'))`, 'acting tab booted with vc_ops');
+    await ev(`await window.__impWorkbench.refreshPluginManifest();`);
+    await waitFor(`Boolean(document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]'))`, 'acting tab ready with v_ops pinned');
+    await ev(`
+      const wb = window.__impWorkbench, st = wb.state;
+      for (const k of [
+        ${JSON.stringify(`block:${opsInstId}:sort`)},
+        'view:vc_ops:filter',
+        'block:views.ops:tab',
+        'widget:views.ops:tab',
+        'views:page_defaults:vc_ops',
+        'views:page-defaults:vc_ops',
+        'views:page-defaults:ops:extra',
+        'widget:views.host:views:page_defaults:vc_ops',
+        'view:vc_ops-2:filter',
+        'views:page_defaults:vc_ops-2',
+        'block:views.ops-2:tab',
+        'widget:views.ops-2:tab',
+      ]) st.local('persisted', k, null).value = { seeded: k };
+      wb.nav?.move('v_ops', 0, { silent: true });
+      wb.drafts.set('omni', { text: 'keep unsent draft 395', attachments: [], selectionStart: 0, selectionEnd: 0, updatedMs: Date.now() });
+      wb.drafts.flush?.();
+    `);
+
+    // 4. Open sibling tab 2 directly on /?view=v_ops and sibling tab 3 on /?view=settings (no views widget mounted).
+    const openTab = async (url: string) => {
+      const info = (await (await fetch(`http://127.0.0.1:${chromePort}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' })).json()) as { id: string; webSocketDebuggerUrl: string };
+      const tc = await openCdp(info.webSocketDebuggerUrl);
+      await tc.send('Runtime.enable');
+      const run = async <T>(body: string): Promise<T> => {
+        const out = await tc.send('Runtime.evaluate', { expression: `(async () => {\n${body}\n})()`, awaitPromise: true, returnByValue: true });
+        return (out['result'] as { value?: T } | undefined)?.value as T;
+      };
+      const wait = async (expr: string, label: string, ms = 15_000) => {
+        const ok = await run<boolean>(`const e = Date.now() + ${ms}; while (Date.now() < e) { try { if (${expr}) return true; } catch {} await new Promise((r) => setTimeout(r, 50)); } return false;`);
+        assert.equal(ok, true, `timeout waiting for ${label}`);
+      };
+      return { id: info.id, tc, run, wait };
+    };
+    const tab2 = await openTab(`${srv.baseUrl}/?view=v_ops`);
+    const tab3 = await openTab(`${srv.baseUrl}/?view=settings`);
+    try {
+      await tab2.wait(`Boolean(window.__impWorkbench)`, 'tab2 booted');
+      await tab2.run(`await window.__impWorkbench.refreshPluginManifest(); if (new URLSearchParams(location.search).get('view') !== 'v_ops') window.__impWorkbench.setParams({ view: 'v_ops' }, { history: 'replace' });`);
+      await tab2.wait(`new URLSearchParams(location.search).get('view') === 'v_ops' && window.__impWorkbench.inspect().pages.includes('v_ops')`, 'tab2 on v_ops');
+      await tab3.wait(`Boolean(window.__impWorkbench)`, 'tab3 booted');
+      await tab3.run(`await window.__impWorkbench.refreshPluginManifest();`);
+      await tab3.wait(`window.__impWorkbench.inspect().pages.includes('v_ops') && Boolean(document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]'))`, 'tab3 sees v_ops nav');
+
+      // 5. Inspect Delete View Class impact preview (cross-app tag/link/surface counts) and purge_now via UI.
+      await cdp.send('Page.bringToFront');
+      await trustedClick('[data-class-id="vc_ops"] [data-action="delete-class"]');
+      await waitFor(`Boolean(document.querySelector('[data-part="views-delete-dialog"][open]')) && (document.querySelector('[data-part="delete-impact"]')?.textContent || '').includes('4 tagged nodes')`, 'delete impact preview shows cross-app tags');
+      const impact = await ev<string>(`return document.querySelector('[data-part="delete-impact"]')?.textContent || '';`);
+      assert.match(impact, /Cross-app refs cleaned/);
+      assert.match(impact, /4 tagged nodes/);
+      assert.match(impact, /2 sibling links/);
+      assert.match(impact, /Surfaces removed\s*\d+\s*\(/);
+
+      await pickSelect('[data-part="delete-instance-policy"]', 'cascade_remove');
+      await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open) && !document.querySelector('[data-action="refresh-delete-plan"]')?.hasAttribute('disabled'); })()`, 'cascade plan ready');
+      await pickSelect('[data-part="delete-data-policy"]', 'purge_now');
+      await waitFor(`(() => { const g = document.querySelector('[data-part="delete-confirm-gate"]'); return Boolean(g && !g.hidden && g.open && !g.guarded && g.requireMatch === 'ops'); })()`, 'purge_now gate armed');
+      await setInputValue('[data-part="delete-confirm-gate"] [data-part="match-input"]', 'ops');
+      await trustedClick('[data-part="delete-confirm-gate"] [data-part="confirm"]');
+      await waitFor(`!document.querySelector('[data-part="views-delete-dialog"]')`, 'delete dialog closed');
+
+      // 6. Verify acting tab + sibling tabs drop v_ops from pages, nav, /slash, and omnibox; tab2 redirects to views.
+      const checkGone = `
+        const wb = window.__impWorkbench;
+        const providers = wb.omnibox.element.providers || [];
+        const ac = new AbortController();
+        const sp = providers.find((p) => p.id === 'workbench.omnibox.slash');
+        const gp = providers.find((p) => p.id === 'workbench.omnibox.go');
+        const si = sp ? await sp.query({ trigger: '/', query: 'v_ops', target: null, signal: ac.signal }) : [];
+        const gi = gp ? await gp.query({ trigger: '>', query: 'Ops Sweep', target: null, signal: ac.signal }) : [];
+        const hit = (arr, n) => (Array.isArray(arr) ? arr : []).some((it) => JSON.stringify(it).includes(n));
+        return {
+          inPages: wb.inspect().pages.includes('v_ops'),
+          hasNav: Boolean(document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')),
+          inNavLayout: Boolean(wb.nav?.layout.peek()?.pinned.includes('v_ops') || wb.nav?.layout.peek()?.unpinned.includes('v_ops')),
+          inSlash: hit(si, 'v_ops'),
+          inGo: hit(gi, 'v_ops') || hit(gi, 'Ops Sweep'),
+          hasCmd: Boolean(wb.dispatcher.resolveCommand('workbench.view.v_ops')),
+        };
+      `;
+      await waitFor(`!window.__impWorkbench.inspect().pages.includes('v_ops') && !document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'acting tab dropped v_ops');
+      await tab2.wait(`new URLSearchParams(location.search).get('view') === 'views' && !window.__impWorkbench.inspect().pages.includes('v_ops')`, 'tab2 redirected from v_ops to views');
+      await tab3.wait(`!window.__impWorkbench.inspect().pages.includes('v_ops') && !document.querySelector('[data-widget="workbench.nav"] [data-slot-id="v_ops"]')`, 'tab3 dropped v_ops nav');
+      const expectedGone = { inPages: false, hasNav: false, inNavLayout: false, inSlash: false, inGo: false, hasCmd: false };
+      assert.deepEqual(await ev(checkGone), expectedGone, 'acting tab surfaces cleared');
+      assert.deepEqual(await tab2.run(checkGone), expectedGone, 'tab2 surfaces cleared');
+      assert.deepEqual(await tab3.run(checkGone), expectedGone, 'tab3 surfaces cleared');
+
+      // 7. Verify persisted ephemeral keys purged (including across reload) while lookalikes & draft stay.
+      const readLocal = `
+        const wb = window.__impWorkbench, st = wb.state;
+        const get = (k) => st.local('persisted', k, null).peek();
+        return {
+          cleared: [
+            ${JSON.stringify(`block:${opsInstId}:sort`)},
+            'view:vc_ops:filter',
+            'block:views.ops:tab',
+            'widget:views.ops:tab',
+            'views:page_defaults:vc_ops',
+            'views:page-defaults:vc_ops',
+            'views:page-defaults:ops:extra',
+            'widget:views.host:views:page_defaults:vc_ops',
+          ].map(get),
+          kept: ['view:vc_ops-2:filter', 'views:page_defaults:vc_ops-2', 'block:views.ops-2:tab', 'widget:views.ops-2:tab'].map((k) => Boolean(get(k))),
+          draft: wb.drafts.get('omni').text,
+        };
+      `;
+      const localNow = await ev<{ cleared: unknown[]; kept: boolean[]; draft: string }>(readLocal);
+      assert.deepEqual(localNow.cleared, [null, null, null, null, null, null, null, null]);
+      assert.deepEqual(localNow.kept, [true, true, true, true]);
+      assert.equal(localNow.draft, 'keep unsent draft 395');
+      await new Promise((r) => setTimeout(r, 200));
+      await ev(`window.__vwOld13 = 1;`);
+      await cdp.send('Page.reload', { ignoreCache: false });
+      await waitFor(`!window.__vwOld13 && Boolean(window.__impWorkbench) && window.__impWorkbench.state.local('persisted', 'view:vc_ops-2:filter', null).peek() !== null && window.__impWorkbench.drafts.get('omni').text === 'keep unsent draft 395'`, 'acting tab reloaded with IDB local state');
+      const localAfterReload = await ev<{ cleared: unknown[]; kept: boolean[]; draft: string }>(readLocal);
+      assert.deepEqual(localAfterReload.cleared, [null, null, null, null, null, null, null, null]);
+      assert.deepEqual(localAfterReload.kept, [true, true, true, true]);
+      assert.equal(localAfterReload.draft, 'keep unsent draft 395');
+      assert.deepEqual(await ev(checkGone), expectedGone, 'acting tab surfaces stay cleared after reload');
+
+      // 8. Verify /api/tags has zero ops residue, shared nodes survive untouched, and sibling links are pruned.
+      const tagsResp = await apiJson('GET', '/api/tags?prefix=view:');
+      const tagNames = ((tagsResp['tags'] as Array<{ name: string }>) ?? []).map((t) => t.name);
+      for (const gone of ['view:ops', 'view:v_ops', 'view:slug:ops', 'view:class:vc_ops', `view:instance:${opsInstId}`]) {
+        assert.equal(tagNames.includes(gone), false, `stale /api/tags entry: ${gone}`);
+      }
+      for (const kept of ['view:ops-2', 'view:slug:ops-2', 'view:class:vc_ops-2']) {
+        assert.equal(tagNames.includes(kept), true, `missing preserved /api/tags entry: ${kept}`);
+      }
+      const readNode = async (id: string) => {
+        const r = await apiJson('POST', '/api/read', { Node: { id } });
+        return (r['Node'] ?? r['node']) as { tags: string[]; body: Record<string, unknown> };
+      };
+      const tNode = await readNode('task-395-s');
+      assert.deepEqual(tNode.body, { title: 'Keep task', status: 'todo' });
+      assert.deepEqual([...tNode.tags].sort(), ['status:todo', 'task', 'view:ops-2', 'view:slug:ops-2']);
+      const mNode = await readNode('msg-395-s');
+      assert.deepEqual(mNode.body, { text: 'Keep msg' });
+      assert.deepEqual([...mNode.tags].sort(), ['channel:main', 'message']);
+      const mpNode = await readNode('msg-395-p');
+      assert.deepEqual(mpNode.body, { text: 'Keep page msg' });
+      assert.deepEqual([...mpNode.tags].sort(), ['channel:main', 'message']);
+      const dNode = await readNode('doc-395-s');
+      assert.deepEqual(dNode.body, { message: 'Keep doc' });
+      assert.deepEqual([...dNode.tags].sort(), ['doc', 'note', 'view:class:vc_ops-2']);
+
+      const insts = ((await apiJson('GET', '/api/views/instances?class_id=vc_ops-2'))['instances'] as Array<{ instance: Record<string, unknown>; follows_selection_of?: string }>) ?? [];
+      const sib = insts.find((x) => x.instance['id'] === sibInstId);
+      assert.ok(sib, 'sibling instance survives');
+      assert.equal(sib.instance['link_bindings'] ?? null, null, 'sibling link_bindings pruned');
+      assert.equal(sib.follows_selection_of ?? null, null, 'sibling follows_selection pruned');
+    } finally {
+      tab2.tc.close();
+      tab3.tc.close();
+      await fetch(`http://127.0.0.1:${chromePort}/json/close/${tab2.id}`).catch(() => {});
+      await fetch(`http://127.0.0.1:${chromePort}/json/close/${tab3.id}`).catch(() => {});
+    }
+
+    assert.deepEqual(pageErrors.slice(pBefore), [], 'zero task-395 page errors');
+    assert.deepEqual(consoleErrors.slice(cBefore), [], 'zero task-395 console errors');
+    assert.deepEqual(httpErrors.slice(hBefore), [], 'zero task-395 HTTP >= 400 errors');
   });
 });

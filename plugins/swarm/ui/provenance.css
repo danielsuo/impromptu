@@ -1,31 +1,14 @@
 /* Bidirectional message <-> task/goal provenance pills, thread strip & popover (100% --imp-* tokens). */
 @layer widgets {
-  @scope (.swarm-entry) to (imp-frame, imp-markdown) {
-    .swarm-entry-provenance,
-    .swarm-entry-waiting {
-      display: flex;
-      flex-wrap: wrap;
-      gap: var(--imp-space-1);
-      min-inline-size: 0;
-      margin-inline: calc(var(--imp-space-3)*2 + 1.5rem) var(--imp-space-3);
-      margin-block-end: var(--imp-space-1);
-    }
-
-    :scope[data-compact='true'] > :is(.swarm-entry-provenance, .swarm-entry-waiting) {
-      grid-column: 2/-1;
-      margin-inline: 0;
-    }
-  }
-
   @scope (.swarm-thread-provenance) {
     :scope {
       flex: none;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: var(--imp-space-2);
+      gap: var(--imp-space-1);
       min-inline-size: 0;
-      padding: var(--imp-space-1) var(--imp-space-4);
+      padding: var(--imp-space-1) var(--imp-space-3);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
@@ -60,7 +43,7 @@
       min-inline-size: 0;
       max-inline-size: 100%;
       min-block-size: 1.5rem;
-      padding-inline: var(--imp-space-2);
+      padding: 0 var(--imp-space-2);
       border-color: var(--imp-border-subtle);
       border-radius: var(--imp-radius-full);
       background: none;
@@ -249,6 +232,19 @@
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
       overflow: hidden;
+    }
+  }
+
+  @scope (.swarm-prov-pill) {
+    @media (any-pointer: coarse) {
+      :scope,
+      a { position: relative; }
+
+      :scope::before {
+        content: '';
+        position: absolute;
+        inset: calc((100% - var(--imp-touch-min)) / 2) 0;
+      }
     }
   }
 

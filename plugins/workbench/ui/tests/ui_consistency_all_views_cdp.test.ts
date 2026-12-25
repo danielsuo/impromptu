@@ -15,9 +15,15 @@
  *      `data-slide-state`, or overlay scroll-lock on every openable split-detail
  *      pane and overlay surface (aux popovers, omnibox palette, feedback sheet/dialog,
  *      and sync popover).
- *   4. `0 ms` lateral primary view switching (synchronous active-view swap with
+ *   4. Trusted-input interaction round-trips via `ui/tests/interaction_roundtrip.ts`
+ *      on discovered popup triggers (preferring inner `<imp-icon>` hits: open ->
+ *      re-tap close -> reopen -> outside/backdrop tap -> `Tab` on menus ->
+ *      `Escape` -> `Enter`/`Space` + `Escape`, `aria-expanded`, focus restore,
+ *      zero residue), disclosures, filter `Escape` clear, and split-detail
+ *      `Escape` + `Back` unwind.
+ *   5. `0 ms` lateral primary view switching (synchronous active-view swap with
  *      zero pane slide state or stray slide animations).
- *   5. `0` console errors, `0` uncaught page errors, and `0` HTTP `>= 500` responses.
+ *   6. `0` console errors, `0` uncaught page errors, and `0` HTTP `>= 500` responses.
  */
 
 import assert from 'node:assert/strict';
@@ -29,6 +35,15 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { findChromeBin, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+import {
+  type PointerModality,
+  type RoundtripReport,
+  auditDetailUnwindRoundtrip,
+  auditDisclosureRoundtrip,
+  auditFilterEscapeRoundtrip,
+  auditOverlayRoundtrip,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const WORKBENCH_PLUGIN = 'workbench';
@@ -179,6 +194,7 @@ interface ManifestPage {
   readonly detailParam?: string;
   readonly frameUrl?: string;
   readonly params: readonly string[];
+  readonly filterParams: readonly string[];
   readonly unwindParams: readonly string[];
   readonly aliases: ReadonlyArray<{ readonly id: string; readonly params?: Readonly<Record<string, string>> }>;
 }
@@ -198,6 +214,7 @@ interface WirePluginEntry {
     readonly detailParam?: string;
     readonly frameUrl?: string;
     readonly params?: readonly string[];
+    readonly filterParams?: readonly string[];
     readonly unwindParams?: readonly string[];
     readonly aliases?: ReadonlyArray<{ readonly id: string; readonly params?: Readonly<Record<string, string>> }>;
   }>;
@@ -226,10 +243,60 @@ function extractManifestPages(manifest: WirePluginManifest): ManifestPage[] {
         ...(pg.detailParam ? { detailParam: pg.detailParam } : {}),
         ...(pg.frameUrl ? { frameUrl: pg.frameUrl } : {}),
         params: pg.params ?? [],
+        filterParams: pg.filterParams ?? [],
         unwindParams: pg.unwindParams ?? [],
         aliases: pg.aliases ?? [],
       });
     }
+  }
+  return out;
+}
+
+interface WirePluginGroupDetail {
+  readonly name?: string;
+  readonly scope?: string;
+  readonly pinned?: boolean;
+}
+
+interface WirePluginCatalogRow {
+  readonly name?: string;
+  readonly details?: {
+    readonly scope?: string;
+    readonly pinned?: boolean;
+    readonly groups?: readonly WirePluginGroupDetail[];
+  };
+}
+
+interface DiscoveredControl {
+  readonly selector: string;
+  readonly key: string;
+  readonly hasPopup: string;
+  readonly tagged: boolean;
+}
+
+interface DiscoveredViewControls {
+  readonly popups: readonly DiscoveredControl[];
+  readonly disclosures: readonly DiscoveredControl[];
+  readonly filterInputSelector: string | null;
+}
+
+function buildDisableKeysByPlugin(
+  rows: readonly WirePluginCatalogRow[],
+): Map<string, { readonly pinned: boolean; readonly keys: readonly string[] }> {
+  const out = new Map<string, { readonly pinned: boolean; readonly keys: readonly string[] }>();
+  for (const row of rows) {
+    const name = row.name?.trim();
+    if (!name) continue;
+    const det = row.details;
+    const scope = det?.scope ?? '';
+    const groups = det?.groups ?? [];
+    const inScope = groups.filter((g) => !scope || !g.scope || g.scope === scope);
+    const pinned = Boolean(det?.pinned) || inScope.some((g) => Boolean(g.pinned));
+    const keys = new Set<string>([name]);
+    for (const g of inScope) {
+      if (!g.pinned && g.name) keys.add(g.name);
+    }
+    out.set(name, { pinned, keys: [...keys].sort() });
   }
   return out;
 }
@@ -1130,10 +1197,303 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     assertZeroErrors(`${label} [${vp.name}] lateral primary switching`);
   };
 
+  const discoverControls = async (
+    scopeSelectors: readonly string[],
+    opts: { readonly excludeFeedback?: boolean; readonly includeFilter?: boolean } = {},
+  ): Promise<DiscoveredViewControls> =>
+    ev<DiscoveredViewControls>(`
+      for (const old of document.querySelectorAll('[data-imp-rt-id]')) old.removeAttribute('data-imp-rt-id');
+      const isVis = (el) => {
+        if (!(el instanceof HTMLElement) || el.hidden || el.inert || el.closest('[hidden], [inert]')) return false;
+        if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const isEditable = (el) =>
+        el.matches('input, textarea, select, [contenteditable="true"], [role="combobox"], [role="textbox"]');
+      const isNavSlot = (el) =>
+        Boolean(el.dataset.slotId || el.closest('[data-nav-widget]'));
+      const firstVis = (sel) =>
+        [...document.querySelectorAll(sel)].find((n) => isVis(n)) ?? null;
+      let tagSeq = 0;
+      const makeSelector = (scopeSel, el, extraAttr) => {
+        const tag = el.tagName.toLowerCase();
+        const act = el.dataset.action ? '[data-action=' + JSON.stringify(el.dataset.action) + ']' : '';
+        const part = el.dataset.part ? '[data-part=' + JSON.stringify(el.dataset.part) + ']' : '';
+        const classes = typeof el.className === 'string'
+          ? el.className.trim().split(/\\s+/).filter(Boolean).map((c) => '.' + CSS.escape(c)).join('')
+          : '';
+        const candidates = [];
+        if (act || part || classes) candidates.push(scopeSel + ' ' + tag + classes + act + part + extraAttr);
+        if (el.id) candidates.push('#' + CSS.escape(el.id));
+        for (const cand of candidates) {
+          if (firstVis(cand) === el) return { selector: cand, tagged: false };
+        }
+        const id = 'rt-' + (++tagSeq);
+        el.setAttribute('data-imp-rt-id', id);
+        return { selector: '[data-imp-rt-id="' + id + '"]', tagged: true };
+      };
+      const sigOf = (el, hp) => {
+        const cls = typeof el.className === 'string'
+          ? el.className.trim().split(/\\s+/).filter(Boolean).sort().join('.')
+          : '';
+        return [el.tagName.toLowerCase(), el.dataset.action ?? '', el.dataset.part ?? '', cls, hp].join('|');
+      };
+      const seenPop = new Set();
+      const seenDisc = new Set();
+      const popups = [];
+      const disclosures = [];
+      let filterInputSelector = null;
+      const excludeFb = ${JSON.stringify(Boolean(opts.excludeFeedback))};
+      const includeFilter = ${JSON.stringify(Boolean(opts.includeFilter))};
+      for (const scopeSel of ${JSON.stringify(scopeSelectors)}) {
+        const scope = document.querySelector(scopeSel);
+        if (!(scope instanceof HTMLElement)) continue;
+        for (const el of scope.querySelectorAll('[aria-haspopup], [aria-expanded], summary')) {
+          if (!isVis(el) || isEditable(el) || isNavSlot(el)) continue;
+          if (excludeFb && el.id === 'imp-wb-feedback-btn') continue;
+          const hp = (el.getAttribute('aria-haspopup') ?? '').trim();
+          if (hp && hp !== 'false') {
+            const sig = scopeSel + '::' + sigOf(el, hp);
+            if (seenPop.has(sig)) continue;
+            seenPop.add(sig);
+            const built = makeSelector(scopeSel, el, '[aria-haspopup=' + JSON.stringify(hp) + ']');
+            popups.push({ selector: built.selector, key: sigOf(el, hp), hasPopup: hp, tagged: built.tagged });
+            continue;
+          }
+          const exp = el.tagName === 'SUMMARY'
+            ? String(Boolean(el.parentElement?.hasAttribute('open')))
+            : el.getAttribute('aria-expanded');
+          if (exp === 'true' || exp === 'false') {
+            const sig = scopeSel + '::' + sigOf(el, '');
+            if (seenDisc.has(sig)) continue;
+            seenDisc.add(sig);
+            const built = makeSelector(scopeSel, el, el.tagName === 'SUMMARY' ? '' : '[aria-expanded]');
+            disclosures.push({ selector: built.selector, key: sigOf(el, ''), hasPopup: '', tagged: built.tagged });
+          }
+        }
+        if (includeFilter && !filterInputSelector && scopeSel !== '#pane-topbar') {
+          const inpSel = scopeSel + ' imp-filter-box input, '
+            + scopeSel + ' imp-input[type="search"] input, '
+            + scopeSel + ' input[type="search"], '
+            + scopeSel + ' input[data-imp-filter-input]';
+          const inp = [...document.querySelectorAll(inpSel)].find((n) => n instanceof HTMLInputElement && isVis(n));
+          if (inp) filterInputSelector = inpSel;
+        }
+      }
+      return { popups, disclosures, filterInputSelector };
+    `);
+
+  const auditInteractionRoundtrips = async (
+    label: string,
+    pages: readonly ManifestPage[],
+    splitPages: readonly ManifestPage[],
+    vp: ViewportSpec,
+    seeded: SeededIds,
+    anchorPage: ManifestPage,
+    opts: { readonly includeShell: boolean; readonly requirePopulated: boolean },
+  ): Promise<readonly string[]> => {
+    const modality: PointerModality = vp.mobile ? 'touch' : 'mouse';
+    const failures: string[] = [];
+    let popupCount = 0;
+    let disclosureCount = 0;
+    let filterCount = 0;
+    let detailCount = 0;
+    let iconHitCount = 0;
+    const record = (rep: RoundtripReport): void => {
+      if (rep.hitInnerIcon) iconHitCount++;
+      if (!rep.ok) failures.push(formatRoundtripReport(rep));
+    };
+    // Clear prior :focus-visible tooltips between independent controls so a
+    // previous trigger's hint is neither preserved by feedback nor consumes
+    // the next control's Escape key.
+    const settleBetweenControls = async (): Promise<void> => {
+      await ev(`
+        if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        for (const tip of document.querySelectorAll('imp-tooltip[open]')) {
+          if (typeof tip.hide === 'function') tip.hide();
+          else tip.removeAttribute('open');
+        }
+        const dl = performance.now() + 350;
+        while (document.querySelector('imp-tooltip:popover-open') && performance.now() < dl) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+      `);
+    };
+
+    if (opts.includeShell) {
+      await openAndWaitView(anchorPage);
+      const shellCtrls = await discoverControls([
+        '#pane-rail',
+        '#pane-bottombar',
+        '[data-widget="workbench.nav"]',
+      ]);
+      const seenShellKeys = new Set<string>();
+      for (const ctrl of shellCtrls.popups) {
+        if (seenShellKeys.has(ctrl.key)) continue;
+        seenShellKeys.add(ctrl.key);
+        await settleBetweenControls();
+        popupCount++;
+        record(await auditOverlayRoundtrip(cdp, {
+          label: `${label}[${vp.name}] shell:${ctrl.key}`,
+          triggerSelector: ctrl.selector,
+          modality,
+          tabDismiss: ctrl.hasPopup === 'menu',
+        }));
+      }
+      const hasFb = await ev<boolean>(`
+        const b = document.querySelector('#imp-wb-feedback-btn');
+        return b instanceof HTMLElement && !b.hidden && !b.hasAttribute('disabled') && b.getBoundingClientRect().width > 0;
+      `);
+      if (hasFb) {
+        await settleBetweenControls();
+        popupCount++;
+        record(await auditOverlayRoundtrip(cdp, {
+          label: `${label}[${vp.name}] shell:feedback`,
+          triggerSelector: '#imp-wb-feedback-btn',
+          modality,
+          timeoutMs: 5000,
+        }));
+      }
+      for (const ctrl of shellCtrls.disclosures) {
+        if (seenShellKeys.has(ctrl.key)) continue;
+        seenShellKeys.add(ctrl.key);
+        await settleBetweenControls();
+        disclosureCount++;
+        record(await auditDisclosureRoundtrip(cdp, {
+          label: `${label}[${vp.name}] shell-disc:${ctrl.key}`,
+          triggerSelector: ctrl.selector,
+          modality,
+        }));
+      }
+      await settleBetweenControls();
+      await ev(`for (const old of document.querySelectorAll('[data-imp-rt-id]')) old.removeAttribute('data-imp-rt-id');`);
+    }
+
+    for (const pg of pages) {
+      await openAndWaitView(pg);
+      const viewSel = `[data-wb-view=${JSON.stringify(pg.id)}]`;
+      // Give async view widgets a brief settle window so skeletons resolve to real controls.
+      await ev(`
+        const dl = performance.now() + 500;
+        const root = document.querySelector(${JSON.stringify(viewSel)});
+        while (root && performance.now() < dl) {
+          const skel = [...root.querySelectorAll('imp-skeleton')].some((s) => s instanceof HTMLElement && !s.hidden && s.getBoundingClientRect().width > 0);
+          if (!skel) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      `);
+      if (pg.mode === 'module') {
+        const ctrls = await discoverControls(['#pane-topbar', viewSel], {
+          excludeFeedback: true,
+          includeFilter: true,
+        });
+        for (const ctrl of ctrls.popups) {
+          await settleBetweenControls();
+          popupCount++;
+          record(await auditOverlayRoundtrip(cdp, {
+            label: `${label}[${vp.name}] ${pg.id}:${ctrl.key}`,
+            triggerSelector: ctrl.selector,
+            modality,
+            tabDismiss: ctrl.hasPopup === 'menu',
+            timeoutMs: 2500,
+          }));
+        }
+        for (const ctrl of ctrls.disclosures) {
+          await settleBetweenControls();
+          disclosureCount++;
+          record(await auditDisclosureRoundtrip(cdp, {
+            label: `${label}[${vp.name}] ${pg.id}:disc:${ctrl.key}`,
+            triggerSelector: ctrl.selector,
+            modality,
+          }));
+        }
+        if (ctrls.filterInputSelector) {
+          await settleBetweenControls();
+          filterCount++;
+          record(await auditFilterEscapeRoundtrip(cdp, {
+            label: `${label}[${vp.name}] ${pg.id}:filter-input`,
+            modality,
+            inputSelector: ctrls.filterInputSelector,
+            ...(pg.filterParams.includes('q')
+              ? { readValueExpr: `window.__impWorkbench.params.peek().q ?? ''` }
+              : {}),
+          }));
+          if (pg.filterParams.includes('q')) {
+            await ev(`window.__impWorkbench.setParams({ q: '' }, { history: 'replace' });`);
+          }
+        }
+        await ev(`for (const old of document.querySelectorAll('[data-imp-rt-id]')) old.removeAttribute('data-imp-rt-id');`);
+      }
+      if (pg.filterParams.includes('q')) {
+        await settleBetweenControls();
+        filterCount++;
+        record(await auditFilterEscapeRoundtrip(cdp, {
+          label: `${label}[${vp.name}] ${pg.id}:filter-param-q`,
+          modality,
+          seedExpr: `
+            window.__impWorkbench.setParams({ q: 'zzz-roundtrip' }, { history: 'replace' });
+            if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          `,
+          readValueExpr: `window.__impWorkbench.params.peek().q ?? ''`,
+        }));
+        await ev(`window.__impWorkbench.setParams({ q: '' }, { history: 'replace' });`);
+      }
+    }
+
+    for (const pg of splitPages) {
+      await openAndWaitView(pg);
+      await settleBetweenControls();
+      const dpKey = JSON.stringify(pg.detailParam!);
+      const seedVal = JSON.stringify(detailSeedValue(pg, seeded));
+      const pgId = JSON.stringify(pg.id);
+      detailCount++;
+      record(await auditDetailUnwindRoundtrip(cdp, {
+        label: `${label}[${vp.name}] ${pg.id}:detail`,
+        modality,
+        openExpr: `
+          const wb = window.__impWorkbench;
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+          wb.openDetail(${seedVal}, { pageId: ${pgId}, focusOmnibox: false });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const ae = document.activeElement;
+          if (ae instanceof HTMLElement && ae.matches('input, textarea, [contenteditable="true"]')) ae.blur();
+        `,
+        isOpenExpr: `Boolean(window.__impWorkbench.params.peek()[${dpKey}])`,
+        readViewExpr: `window.__impWorkbench.view.peek()`,
+        backSelector: '#pane-topbar [data-action="nav-back"]',
+        requireBackButton: true,
+        timeoutMs: 2500,
+      }));
+      await ev(`window.__impWorkbench.closeDetail();`);
+    }
+
+    if (opts.requirePopulated) {
+      assert.ok(popupCount >= 1, `${label} [${vp.name}]: expected >= 1 popup round-trip`);
+      assert.ok(disclosureCount >= 1, `${label} [${vp.name}]: expected >= 1 disclosure round-trip`);
+      assert.ok(filterCount >= 1, `${label} [${vp.name}]: expected >= 1 filter Escape round-trip`);
+      assert.ok(iconHitCount >= 1, `${label} [${vp.name}]: expected >= 1 inner-icon hit`);
+      assert.equal(detailCount, splitPages.length, `${label} [${vp.name}]: expected every split page audited`);
+    }
+    process.stdout.write(
+      `ROUNDTRIP_AUDIT ${label}[${vp.name}] popups=${popupCount} disc=${disclosureCount} filters=${filterCount} details=${detailCount} icons=${iconHitCount} failures=${failures.length}\n`,
+    );
+    for (const f of failures) process.stdout.write(`  ${f}\n`);
+    return failures;
+  };
+
   const runManifestDrivenAudit = async (
     label: string,
     srv: StartedServer,
-    opts: { readonly expectMinPlugins: number; readonly expectCustomPageId?: string },
+    opts: {
+      readonly expectMinPlugins: number;
+      readonly expectCustomPageId?: string;
+      readonly fullRoundtrips?: boolean;
+      readonly roundtripFailures?: string[];
+    },
   ): Promise<readonly ManifestPage[]> => {
     clearErrors();
     const mvpRes = await srv.apiJson('GET', '/api/mvp/plugins');
@@ -1195,7 +1555,7 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     const hiddenNavPages = pages.filter((p) => p.nav === 'none');
     const splitPages = pages.filter((p) => p.layout === 'split' && Boolean(p.detailParam));
 
-    // Must cover `nav = "actions"` (settings) and `nav = "none"` (drafts + any plugin-owned non-rail views).
+    // Must cover `nav = "actions"` (settings) and `nav = "none"` (plugin-owned non-rail views).
     assert.ok(actionPages.length >= 1, `${label}: expected >= 1 nav="actions" page`);
     assert.ok(hiddenNavPages.length >= 1, `${label}: expected >= 1 nav="none" page`);
     for (const pg of primaryPages) {
@@ -1205,7 +1565,7 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
       assert.ok(!discovered.navSlotIds.includes(pg.id), `${label}: nav="none" page "${pg.id}" leaked into nav rail`);
     }
 
-    // Seed a local omnibox draft so discoverable draft-listing `nav = "none"` surfaces render populated rows too.
+    // Seed a local omnibox draft so discoverable draft-listing surfaces render populated rows too.
     await ev(`
       const wb = window.__impWorkbench;
       wb.drafts?.set?.('omni:audit-target', {
@@ -1257,6 +1617,16 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
       // Clean Escape dismiss + zero off-screen bleed on openable shell/aux overlays.
       const anchorPage = primaryPages[0] ?? actionPages[0] ?? pages[0]!;
       await auditOpenableOverlays(label, vp, anchorPage);
+
+      // Trusted-input interaction round-trips across all discovered views.
+      if (opts.fullRoundtrips || !vp.mobile) {
+        const rtFails = await auditInteractionRoundtrips(label, pages, splitPages, vp, seeded, anchorPage, {
+          includeShell: Boolean(opts.fullRoundtrips),
+          requirePopulated: Boolean(opts.fullRoundtrips),
+        });
+        if (opts.roundtripFailures) opts.roundtripFailures.push(...rtFails);
+        else assert.deepEqual(rtFails, [], `${label} [${vp.name}] interaction round-trip failures:\n${rtFails.join('\n')}`);
+      }
 
       // 0 ms lateral primary view switching across all enabled primary pages.
       await auditZeroMsLateralPrimarySwitching(label, primaryPages, vp);
@@ -1334,8 +1704,19 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     // Pass 1: Default full live-server manifest (all enabled built-in plugins & views).
     const fullSrv = await startServer();
     let fullPages: readonly ManifestPage[] = [];
+    let disableCatalog = new Map<string, { readonly pinned: boolean; readonly keys: readonly string[] }>();
+    const roundtripFailures: string[] = [];
     try {
-      fullPages = await runManifestDrivenAudit('full-manifest', fullSrv, { expectMinPlugins: 2 });
+      const catRes = await fullSrv.apiJson('GET', '/api/plugins?scope=all');
+      assert.equal(catRes.status, 200, 'GET /api/plugins?scope=all failed');
+      disableCatalog = buildDisableKeysByPlugin(
+        (catRes.data['plugins'] as readonly WirePluginCatalogRow[] | undefined) ?? [],
+      );
+      fullPages = await runManifestDrivenAudit('full-manifest', fullSrv, {
+        expectMinPlugins: 2,
+        fullRoundtrips: true,
+        roundtripFailures,
+      });
       const navKinds = new Set(fullPages.map((p) => p.nav));
       assert.equal(navKinds.has('primary'), true, 'expected nav="primary" views in full manifest');
       assert.equal(navKinds.has('actions'), true, 'expected nav="actions" views in full manifest');
@@ -1348,10 +1729,15 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     // AND register a brand-new sandboxed `mode = "frame"` plugin page, confirming zero hardcoded
     // page assumptions and automatic coverage of newly added plugin pages.
     const optionalPlugins = [...new Set(
-      fullPages.map((p) => p.plugin).filter((name) => name !== WORKBENCH_PLUGIN),
+      fullPages
+        .map((p) => p.plugin)
+        .filter((name) => name !== WORKBENCH_PLUGIN && !disableCatalog.get(name)?.pinned),
     )].sort();
     const toDisable = optionalPlugins.filter((_, idx) => idx % 2 === 1);
-    const disableToml = toDisable.map((name) => `[plugins.${name}]\nenabled = false\n`).join('\n');
+    const disableKeys = [...new Set(
+      toDisable.flatMap((name) => disableCatalog.get(name)?.keys ?? [name]),
+    )].sort();
+    const disableToml = disableKeys.map((name) => `[plugins.${name}]\nenabled = false\n`).join('\n');
 
     const dynamicSrv = await startServer({
       extraToml: disableToml,
@@ -1411,6 +1797,7 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
       const reducedPages = await runManifestDrivenAudit('reduced+ext-manifest', dynamicSrv, {
         expectMinPlugins: 2,
         expectCustomPageId: 'ext_board',
+        roundtripFailures,
       });
       for (const disabled of toDisable) {
         assert.equal(
@@ -1422,5 +1809,10 @@ describe('dynamic all-view UI consistency contract CDP (task-384)', { skip: SKIP
     } finally {
       await dynamicSrv.stop();
     }
+    assert.deepEqual(
+      roundtripFailures,
+      [],
+      `interaction round-trip failures (${roundtripFailures.length}):\n${roundtripFailures.join('\n')}`,
+    );
   });
 });

@@ -20,6 +20,10 @@ name = "views_m3_test"
 path = "tests/views_m3_test.rs"
 
 [[test]]
+name = "views_cleanup_test"
+path = "tests/views_cleanup_test.rs"
+
+[[test]]
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 

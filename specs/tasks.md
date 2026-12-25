@@ -382,7 +382,7 @@ multiple predicates match one item, deterministic precedence is
 | `decision` | `Decision` | Task (leaf or container) or provenance-linked question message carrying viewer `WaitTarget` (`waiting:human:<id>`) that does not match `review` or `triage` (including `blocked_kind == "owner"` scope/trade-off holds, or `blocked_kind == "owner"` when `swarm` is absent); plus `plugins/services` `input_request` (`get_input`), `tool_access_request`, and `elevation_request` nodes carrying viewer `waiting:human:<id>`. | 1-line ask (wait reason / question / `blocked_reason`), **blast radius** (`unblocks N tasks` from exact transitive non-terminal dependents when `N > 0`), `TaskStatus` badge, workstream/parent chip, and wait age. | `Decide` (inline 1-line reply or option/approve/deny clearing viewer `waiting:human:<id>` via `PATCH /api/tasks/{id}` / `POST /api/inbox/{id}/respond`; `one-way` approvals keep `<imp-confirm-gate>`) and `Defer`. |
 | `review` | `Review` | Task carrying viewer `WaitTarget` (`waiting:human:<id>`) with explicit human sign-off intent — `status == "in_review"`, a typed `review_by -> human:<id>` edge, or `wait.opened` reason `"review_requested"` (covering code/PR `pending_change`, spec, and UX deliverables, while an `in_progress` task with an early draft `pending_change` asking a scope question stays in `decision`); plus `plugins/services` `review_request` nodes carrying viewer `waiting:human:<id>`. | 1-line review ask, deliverable chip (spec path, UX surface, or change/PR ref + compact diffstat), blast radius (`unblocks N tasks` when `N > 0`), round, and wait age. | `Approve` (records human sign-off via `task_review` / `POST /api/inbox/{id}/respond` and clears viewer `waiting:human:<id>`), `Decide` (request changes with 1-line note), and `Defer`. |
 | `triage` | `Triage` | Pending `task_proposal` nodes (`group \| depends_on \| merge`); untrusted/external or feedback intake `todo` tasks tagged `triage` (carrying viewer `waiting:human:<id>` when `swarm` is active); plus optional decoupled `tasks.attention` peer intake items (when `plugins/flywheel` is enabled and in scope: pending external issues, PRs, health findings, and `shift_left` recurring-defect proposals from `GET /api/flywheel/triage?status=pending`). | 1-line intake summary, source & trust badge (`issue`, `pr`, `shift-left`, `proposal`, author/trust), target area/scope, priority, and age. | `Accept`, `Reject` (or `Dismiss` for proposals), and `Defer` (routing to `POST /api/tasks/proposals/{id}/resolve`, `PATCH /api/tasks/{id}`, or peer `POST /api/flywheel/triage/{binding_id}`). |
-| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask: (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Resume` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Defer <dur>` promoted primary when the assigned agent is still running; `Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks; `Resume` returns a `blocked` task to `in_progress`; when `swarm` is enabled, `Unblock` posts an idempotent, 5-minute-cooldown structured `[unblock]` nudge to `role:lead` via `POST /api/tasks/{id}/nudge` on the task's canonical `activity_thread_id` — never a human-authored origin thread — without resetting `last_progress_ms`, also shown on blocked rows and the task detail drawer). |
+| `stalled` | `Stalled / Failed` | Non-`parked` task hitting any failure/SLA ceiling without an open `decision`/`review`/`triage` ask and **not** actively handled by automation (`auto_handling == null`): (a) `retry_capped` (`circuit-open`, `blocked_kind == "external"`, `dispatch_attempts >= max_attempts` / `max_consecutive_failures`, or `submit_consecutive_failures >= max_consecutive_failures`), (b) `conflict_peeled` (`peel_count >= [plugins.tasks.sla].peel_threshold`, default `2`), or (c) `idle_past_sla` (`in_progress`, `in_review`, or `approved` — including autonomous agent/role/merge-train waits — with `now_ms - last_progress_ms >= stage_sla_ms`, where `last_progress_ms = max(updated_at_ms, active_form_at_ms, stage_entered_ms)` and no healthy `waiting:external:*` wait is active). | Plain-English diagnosis via `attention.stall` (headline + attempt/SLA threshold, summarized failure cause or conflicting paths while keeping raw `last_*_error` stripped from lists, host-supplied worker/reviewer liveness when `swarm` is enabled, step progress, and 1-line decision guidance), blast radius (`unblocks N tasks` when `N > 0`), `TaskStatus`, and stall age. | Direct contextual 1-tap `Retry` / `Resume` / `Unblock` / `Details` / `Park` / `Defer <dur>` (`Retry` omitted on already-submitted changes and idle `in_review`/`approved` tasks; `Resume` returns a `blocked` task to `in_progress`; when `swarm` is enabled, `Unblock` posts an idempotent, 5-minute-cooldown structured `[unblock]` nudge to `role:lead` via `POST /api/tasks/{id}/nudge` on the task's canonical `activity_thread_id` — never a human-authored origin thread — without resetting `last_progress_ms`, also shown on blocked rows and the task detail drawer). |
 
 <!-- mdformat on -->
 
@@ -395,7 +395,21 @@ multiple predicates match one item, deterministic precedence is
     `in_review` tasks awaiting an agent reviewer, and `approved` tasks queued or
     verifying in `MergeTrain` / `PromoteTrain` — **MUST NOT** appear in
     `Needs You` unless they cross a `stalled` threshold (`retry_capped`,
-    `conflict_peeled`, or `idle_past_sla`).
+    `conflict_peeled`, or `idle_past_sla`) and automation is no longer actively
+    handling them.
+-   **Disjoint `auto_handling` projection (no action needed):** Non-`blocked`,
+    non-`parked`, non-`circuit-open`, non-external tasks that cross a `stalled`
+    threshold while automation is still active are partitioned out of
+    `attention` (`attention_reason = null`, excluded from `needs_you_counts`,
+    nav badges, `?view=needs_you`, `#reason:stalled`, and Explore
+    `critical_blocker`) into `auto_handling` (`kind`: `long_running`,
+    `auto_retrying`, `auto_rebasing`, or `auto_landing`). This covers live
+    `actor_state == "working"` workers/reviewers, below-cap queued redispatches
+    or `todo` conflict-peel requeues while dispatch is active, and `approved`
+    tasks queued/retrying on an active unpaused, unblocked submit or promote
+    lane. When `swarm` is disabled, an actor stops/goes stale without queued
+    recovery, `circuit-open` or `blocked` trips, or the lane pauses/blocks, the
+    task promotes immediately back into `stalled` with full `stall` diagnostics.
 -   Ordinary `blocked_kind == "dependency"` tasks (whose upstream prerequisite
     is moving normally), intentionally `parked` tasks, items snoozed via
     `deferred_until_ms > now_ms` (until expiry or a newer `wait.opened` /
@@ -1063,18 +1077,30 @@ Pinned directly under the topbar and partitioned strictly by `attention_reason`
     and per-card inline **`Accept`** / **`Reject`** (or `Dismiss`) /
     **`Defer <dur>`** actions (`!trusted` items render escaped plain text with
     `https://`-only source URLs and no auto-linked prose task IDs).
-4.  **`Stalled / Failed` (`attention_reason = "stalled"`):** Retry-capped,
-    `circuit-open`, repeatedly conflict-peeled (`peel_count >= peel_threshold`),
-    or idle-past-SLA tasks. Displays a structured, tone-coded diagnosis block
-    (`danger` for failures/conflicts, `warn` for quiet/idle) with a
+4.  **`Stalled / Failed` (`attention_reason = "stalled"`, `· Action needed`):**
+    Halted retry-capped, `circuit-open`, repeatedly conflict-peeled
+    (`peel_count >= peel_threshold`), or idle-past-SLA tasks where automation is
+    no longer handling recovery. Displays a structured, tone-coded diagnosis
+    block (`danger` for failures/conflicts, `warn` for quiet/idle) with a
     plain-English headline, summarized failure cause or conflicting paths,
     worker/reviewer liveness (when `swarm` is enabled), step progress (never
     showing stale `active_form` on `status == "blocked"`), and a 1-line decision
     prompt, alongside optional blast-radius badge, age, and direct contextual
-    1-tap actions (**`Retry`** / **`Unblock`** / **`Details`** / **`Park`** /
-    **`Defer <dur>`** — no intermediate `Decide` toggle; **`Defer <dur>`** is
-    primary while an agent is still running, and **`Retry`** is omitted on
-    submitted changes and idle `in_review`/`approved` tasks).
+    1-tap actions (**`Retry`** / **`Resume`** / **`Unblock`** / **`Details`** /
+    **`Park`** / **`Defer <dur>`** — no intermediate `Decide` toggle;
+    **`Retry`** is omitted on submitted changes and idle `in_review`/`approved`
+    tasks).
+
+-   **`Auto-handling` disclosure (`auto_handling != null`, outside
+    `Needs You`):** Renders as a compact, collapsed-by-default `Auto-handling`
+    section (`info` soft count badge, `· No action needed`, `#auto_handling`
+    search tag) when `>= 1` task is passively monitored. Tasks stay in their
+    lifecycle stages with calm `info` soft badges (`Long-running`,
+    `Long-running review`, `Auto-retrying`, `Auto-rebasing`, `Auto-landing`).
+    Expanded cards and the detail drawer show an `info` banner
+    ("`<label>` — no action needed"), explicit `No action needed` guidance, and
+    non-primary manual override controls (`Details`, `Unblock`, `Retry`, `Park`,
+    `Defer <dur>`).
 
 -   **Ordering, bucket compaction & empty strip:** Hide any sub-bucket with `0`
     items (never render four empty headers). Within each bucket, sort by

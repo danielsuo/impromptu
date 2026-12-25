@@ -308,13 +308,37 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
         raw_http(u.addr, "GET", &format!("/plugin-assets/swarm/{swarm_sha}/ui/dist/graph.js"), &[], None)
             .await;
     assert_eq!(graph_js.status, 200);
+    let resolve_import_local = |src: &str, remote: &str| -> String {
+        let needle = format!("{remote} as ");
+        for line in src.lines().filter(|l| l.starts_with("import ")) {
+            if let Some(pos) = line.find(&needle) {
+                let prev_ok = pos == 0
+                    || !matches!(
+                        line.as_bytes()[pos - 1],
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$'
+                    );
+                if prev_ok {
+                    let rest = &line[pos + needle.len()..];
+                    let end = rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                        .unwrap_or(rest.len());
+                    if end > 0 {
+                        return rest[..end].to_string();
+                    }
+                }
+            }
+        }
+        remote.to_string()
+    };
+    let put_local = resolve_import_local(graph_js.body(), "putRepliesToEdge");
     assert!(
-        graph_js.body().contains("putRepliesToEdge("),
+        graph_js.body().contains(&format!("{put_local}(")),
         "served graph.js must emit typed putRepliesToEdge(...) on reply writes"
     );
     assert!(
         !graph_js.body().contains("kind: EDGE_REPLY_TO")
-            && !graph_js.body().contains("export const EDGE_REPLY_TO"),
+            && !graph_js.body().contains("export const EDGE_REPLY_TO")
+            && !graph_js.body().contains("as EDGE_REPLY_TO"),
         "served graph.js must not emit or export retired EDGE_REPLY_TO"
     );
     let msg_body_js = raw_http(
@@ -344,8 +368,10 @@ async fn chat_ui_thread_replies_commit_replies_to_and_wake_agents_with_live_swar
         )
         .await;
         assert_eq!(js.status, 200);
+        let writes_local = resolve_import_local(js.body(), "SWARM_CHAT_WRITES");
         assert!(
-            js.body().contains("writes: SWARM_CHAT_WRITES") && !js.body().contains("'reply_to'"),
+            js.body().contains(&format!("writes: {writes_local}"))
+                && !js.body().contains("'reply_to'"),
             "served {bundle} capabilities.writes must bind SWARM_CHAT_WRITES"
         );
     }
@@ -601,11 +627,39 @@ async fn ts_canonical_write_edge_kinds_match_rust_graph_schema_registry() {
     .await;
     assert_eq!(idb_js.status, 200);
     let idb_src = idb_js.body();
-    let marker = "export const CANONICAL_WRITE_EDGE_KINDS = Object.freeze([";
-    let start = idb_src
-        .find(marker)
-        .expect("ui/core/idb.js must export CANONICAL_WRITE_EDGE_KINDS")
-        + marker.len();
+    let resolve_export_local = |src: &str, exported: &str| -> String {
+        let needle = format!(" as {exported}");
+        for line in src.lines().filter(|l| l.contains("export{") || l.contains("export {")) {
+            if let Some(pos) = line.find(&needle) {
+                let after = pos + needle.len();
+                let next_ok = after == line.len()
+                    || !matches!(
+                        line.as_bytes()[after],
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'$'
+                    );
+                if next_ok {
+                    let before = &line[..pos];
+                    let start = before
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                        .map_or(0, |i| i + 1);
+                    if start < pos {
+                        return before[start..].to_string();
+                    }
+                }
+            }
+        }
+        exported.to_string()
+    };
+    let kinds_local = resolve_export_local(idb_src, "CANONICAL_WRITE_EDGE_KINDS");
+    let start = [
+        format!("export const {kinds_local} = Object.freeze(["),
+        format!("\nconst {kinds_local}=Object.freeze(["),
+        format!("}}const {kinds_local}=Object.freeze(["),
+        format!("\nconst {kinds_local} = Object.freeze(["),
+    ]
+    .into_iter()
+    .find_map(|m| idb_src.find(&m).map(|p| p + m.len()))
+    .expect("ui/core/idb.js must export CANONICAL_WRITE_EDGE_KINDS");
     let end = idb_src[start..]
         .find("]);")
         .expect("CANONICAL_WRITE_EDGE_KINDS must close with ]);")
@@ -635,8 +689,11 @@ async fn ts_canonical_write_edge_kinds_match_rust_graph_schema_registry() {
         ts_kinds, rust_kinds,
         "TS CanonicalWriteEdgeKind drifted from Rust GraphSchemaRegistry"
     );
+    let put_local = resolve_export_local(idb_src, "putRepliesToEdge");
     assert!(
-        idb_src.contains("export function putRepliesToEdge(")
+        (idb_src.contains(&format!("export function {put_local}("))
+            || idb_src.contains(&format!("\nfunction {put_local}("))
+            || idb_src.contains(&format!("}}function {put_local}(")))
             && idb_src.contains("kind: 'replies_to'"),
         "ui/core/idb.js must export typed putRepliesToEdge emitting canonical 'replies_to'"
     );

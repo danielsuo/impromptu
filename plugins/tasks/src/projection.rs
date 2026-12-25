@@ -488,6 +488,51 @@ pub struct TaskAttention {
     pub inline_actions: Vec<String>,
 }
 
+/// Typed classification for a task that crossed a stall/SLA threshold while
+/// automation is still actively handling it (no human action required).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoHandlingKind {
+    LongRunning,
+    AutoRetrying,
+    AutoRebasing,
+    AutoLanding,
+}
+
+impl AutoHandlingKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LongRunning => "long_running",
+            Self::AutoRetrying => "auto_retrying",
+            Self::AutoRebasing => "auto_rebasing",
+            Self::AutoLanding => "auto_landing",
+        }
+    }
+}
+
+/// Passive monitoring projection disjoint from human-action [`TaskAttention`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskAutoHandling {
+    pub kind: AutoHandlingKind,
+    pub label: String,
+    pub summary: String,
+    pub unblocks_count: usize,
+    pub since_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_kind: Option<StallKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<TaskStallInfo>,
+    pub inline_actions: Vec<String>,
+}
+
+/// Host-supplied liveness snapshot for background dispatch and landing lanes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskAutomationState {
+    pub dispatch_active: bool,
+    pub submit_active: bool,
+    pub promote_active: bool,
+}
+
 /// Pre-projected principal-wait facts supplied by the caller (e.g. from `WaitTarget`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskWaitSignals {
@@ -988,30 +1033,15 @@ pub fn classify_task_attention(inp: AttentionInput<'_>) -> Option<TaskAttention>
         return None;
     }
 
-    let has_submitted_change = body
-        .get("submitted_change")
-        .or_else(|| body.get("submitted_cl"))
-        .and_then(value_as_ref_str)
-        .is_some();
+    let has_submitted_change = has_submitted_change_of(body);
 
     // (a) retry_capped
-    let max_fail = max_consecutive_failures.max(1);
     let last_prog = last_progress_ms_of(node);
     let has_circuit_tag = has_tag(&node.tags, TAG_CIRCUIT_OPEN);
     let body_circuit_open = body.get("circuit_open").and_then(Value::as_bool).unwrap_or(false);
     let is_external_block = status == TaskStatus::Blocked && bk == Some(BlockedKind::External);
-    let max_attempts = body
-        .get("max_attempts")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .map(|n| n.min(u32::MAX as u64) as u32)
-        .unwrap_or(max_fail);
-    let dispatch_attempts =
-        body.get("dispatch_attempts").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let consec_fail =
-        body.get("consecutive_failures").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let submit_fail =
-        body.get("submit_consecutive_failures").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let (max_fail, max_attempts, dispatch_attempts, consec_fail, submit_fail) =
+        retry_counters_of(body, max_consecutive_failures);
     let retry_counter = if dispatch_attempts > 0 && dispatch_attempts >= max_attempts {
         Some((dispatch_attempts, max_attempts, "dispatch"))
     } else if submit_fail >= max_fail {
@@ -1213,6 +1243,271 @@ pub fn classify_task_attention(inp: AttentionInput<'_>) -> Option<TaskAttention>
         });
     }
     None
+}
+
+fn has_submitted_change_of(body: &Value) -> bool {
+    body.get("submitted_change")
+        .or_else(|| body.get("submitted_cl"))
+        .and_then(value_as_ref_str)
+        .is_some()
+}
+
+fn retry_counters_of(body: &Value, max_consecutive_failures: u32) -> (u32, u32, u32, u32, u32) {
+    let max_fail = max_consecutive_failures.max(1);
+    let max_attempts = body
+        .get("max_attempts")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(max_fail);
+    let u32_of = |k: &str| body.get(k).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
+    (max_fail, max_attempts, u32_of("dispatch_attempts"), u32_of("consecutive_failures"), u32_of("submit_consecutive_failures"))
+}
+
+fn attempt_word(n: u32) -> &'static str {
+    if n == 1 { "attempt" } else { "attempts" }
+}
+
+fn format_idle_suffix(elapsed_ms: i64, sla_ms: Option<i64>) -> String {
+    let mut out = String::new();
+    if elapsed_ms > 0 {
+        out.push_str(" for ");
+        out.push_str(&format_compact_duration(elapsed_ms));
+    }
+    if let Some(sla) = sla_ms.filter(|&v| v > 0) {
+        out.push_str(" (");
+        out.push_str(&format_compact_duration(sla));
+        out.push_str(" threshold)");
+    }
+    out
+}
+
+fn format_landing_summary(batch: Option<(&str, &str)>, submitted: bool, dur: &str) -> String {
+    if let Some((bid, phase)) = batch {
+        format!("In merge train batch #{bid} ({phase})")
+    } else if submitted {
+        format!("Submitted — awaiting automatic promotion{dur}")
+    } else {
+        format!("Queued for automatic merge-train landing{dur}")
+    }
+}
+
+/// Reclassifies a `stalled` [`TaskAttention`] into [`TaskAutoHandling`] when
+/// automation is still actively running or queued to recover the task.
+///
+/// Returns `None` for non-stalled attentions and for genuinely halted tasks
+/// (`blocked`, `parked`, `circuit-open`, external stage, exhausted retries with
+/// no running actor, or paused/absent recovery lanes).
+pub fn classify_auto_handling(
+    node: &Node,
+    att: &TaskAttention,
+    automation: TaskAutomationState,
+    batch: Option<(&str, &str)>,
+    max_consecutive_failures: u32,
+    now_ms: i64,
+) -> Option<TaskAutoHandling> {
+    if att.reason != AttentionReason::Stalled {
+        return None;
+    }
+    let status = status_of_node(node);
+    if status.is_terminal() || status == TaskStatus::Blocked || is_parked_task(node) {
+        return None;
+    }
+    let body = &node.body;
+    let stall_ref = att.stall.as_ref();
+    let circuit_open = has_tag(&node.tags, TAG_CIRCUIT_OPEN)
+        || body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+        || stall_ref.is_some_and(|s| s.circuit_open);
+    if circuit_open || stall_ref.and_then(|s| s.stage.as_deref()) == Some("external") {
+        return None;
+    }
+
+    let actor_working = stall_ref.and_then(|s| s.actor_state) == Some(StallActorState::Working);
+    let (max_fail, max_attempts, dispatch_attempts, consec_fail, submit_fail) =
+        retry_counters_of(body, max_consecutive_failures);
+    let below_cap = (dispatch_attempts == 0 || dispatch_attempts < max_attempts)
+        && consec_fail < max_fail
+        && submit_fail < max_fail;
+    let has_submitted = has_submitted_change_of(body);
+    let no_worker = non_empty_str(body, "dispatched_worker").is_none();
+    let needs_redispatch = no_worker
+        && body.get("auto_dispatched").and_then(Value::as_bool) == Some(true)
+        && body.get("needs_redispatch").and_then(Value::as_bool) == Some(true);
+    let queued_dispatch = automation.dispatch_active
+        && below_cap
+        && ((status == TaskStatus::InProgress && needs_redispatch)
+            || (status == TaskStatus::Todo && no_worker));
+    let landing_active = if has_submitted {
+        automation.promote_active
+    } else {
+        automation.submit_active
+    };
+    let prior_fail = if submit_fail > 0 && submit_fail < max_fail {
+        Some((submit_fail, max_fail, "submit"))
+    } else if consec_fail > 0 && consec_fail < max_fail {
+        Some((consec_fail, max_fail, "dispatch"))
+    } else {
+        None
+    };
+    let elapsed = if att.since_ms > 0 { now_ms.saturating_sub(att.since_ms) } else { 0 };
+    let dur = format_idle_suffix(elapsed, stall_ref.and_then(|s| s.sla_ms));
+    let mut counter_override: Option<(u32, u32, &'static str)> = None;
+
+    let (kind, label, summary) = match att.stall_kind? {
+        StallKind::RetryCapped if actor_working => {
+            if status == TaskStatus::InReview {
+                (
+                    AutoHandlingKind::LongRunning,
+                    "Long-running review",
+                    format!("Still in review — no task update{dur}"),
+                )
+            } else {
+                let summary = match (stall_ref.and_then(|s| s.count), stall_ref.and_then(|s| s.limit)) {
+                    (Some(c), Some(l)) => {
+                        format!("Retry in progress — worker is still running ({c} of {l} {})", attempt_word(l))
+                    }
+                    _ => "Retry in progress — worker is still running".to_string(),
+                };
+                (AutoHandlingKind::AutoRetrying, "Auto-retrying", summary)
+            }
+        }
+        StallKind::ConflictPeeled => {
+            let peels = stall_ref.and_then(|s| s.count).unwrap_or_else(|| peel_count_of(body));
+            let after = if peels > 0 {
+                let w = if peels == 1 { "conflict" } else { "conflicts" };
+                format!(" after {peels} merge-train {w}")
+            } else {
+                " after merge-train conflict".to_string()
+            };
+            if actor_working {
+                let verb = if status == TaskStatus::InReview { "Reviewing" } else { "Rebasing" };
+                (AutoHandlingKind::AutoRebasing, "Auto-rebasing", format!("{verb} automatically{after}"))
+            } else if queued_dispatch {
+                (AutoHandlingKind::AutoRebasing, "Auto-rebasing", format!("Queued for automatic rebase{after}"))
+            } else if status == TaskStatus::Approved && landing_active && below_cap {
+                (
+                    AutoHandlingKind::AutoLanding,
+                    "Auto-landing",
+                    format_landing_summary(batch, has_submitted, &dur),
+                )
+            } else {
+                return None;
+            }
+        }
+        StallKind::IdlePastSla => match status {
+            TaskStatus::InProgress if actor_working => {
+                if let Some((c, l, stage)) = prior_fail {
+                    counter_override = Some((c, l, stage));
+                    (
+                        AutoHandlingKind::AutoRetrying,
+                        "Auto-retrying",
+                        format!("Retrying automatically ({c} of {l} {} failed) — no task update{dur}", attempt_word(l)),
+                    )
+                } else {
+                    (
+                        AutoHandlingKind::LongRunning,
+                        "Long-running",
+                        format!("Still running — no task update{dur}"),
+                    )
+                }
+            }
+            TaskStatus::InProgress if queued_dispatch => {
+                let summary = if let Some((c, l, stage)) = prior_fail {
+                    counter_override = Some((c, l, stage));
+                    format!("Queued for automatic retry ({c} of {l} {} failed)", attempt_word(l))
+                } else {
+                    "Queued for automatic redispatch".to_string()
+                };
+                (AutoHandlingKind::AutoRetrying, "Auto-retrying", summary)
+            }
+            TaskStatus::InReview if actor_working => (
+                AutoHandlingKind::LongRunning,
+                "Long-running review",
+                format!("Still in review — no task update{dur}"),
+            ),
+            TaskStatus::Approved if landing_active && below_cap => {
+                let submit_retry = !has_submitted
+                    && (pos_i64(body, "submit_next_retry_at_ms").is_some() || submit_fail > 0);
+                let canary_retry = has_submitted && pos_i64(body, "next_canary_retry_at_ms").is_some();
+                if canary_retry {
+                    (AutoHandlingKind::AutoRetrying, "Auto-retrying", "Queued for automatic promote retry".to_string())
+                } else if submit_retry {
+                    let summary = if submit_fail > 0 {
+                        counter_override = Some((submit_fail, max_fail, "submit"));
+                        format!(
+                            "Queued for automatic submit retry ({submit_fail} of {max_fail} {} failed)",
+                            attempt_word(max_fail)
+                        )
+                    } else {
+                        "Queued for automatic submit retry".to_string()
+                    };
+                    (AutoHandlingKind::AutoRetrying, "Auto-retrying", summary)
+                } else {
+                    (
+                        AutoHandlingKind::AutoLanding,
+                        "Auto-landing",
+                        format_landing_summary(batch, has_submitted, &dur),
+                    )
+                }
+            }
+            TaskStatus::Approved if actor_working => (
+                AutoHandlingKind::LongRunning,
+                "Long-running",
+                format!("Still running — no task update{dur}"),
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let mut stall = att.stall.clone();
+    if let Some(ref mut s) = stall {
+        s.label = Some(label.to_string());
+        if let Some((c, l, stage)) = counter_override {
+            s.stage = Some(stage.to_string());
+            s.count = Some(c);
+            s.limit = Some(l);
+        }
+    }
+    Some(TaskAutoHandling {
+        kind,
+        label: label.to_string(),
+        summary,
+        unblocks_count: att.unblocks_count,
+        since_ms: att.since_ms,
+        stall_kind: att.stall_kind,
+        stall,
+        inline_actions: att.inline_actions.clone(),
+    })
+}
+
+/// Moves every automatically handled `stalled` entry out of `attentions` into a
+/// disjoint [`TaskAutoHandling`] map so `Needs You` counts, filters, badges,
+/// and workstream critical blockers only reflect tasks needing human action.
+pub fn partition_auto_handled_tasks<'a>(
+    tasks: &[Node],
+    attentions: &mut BTreeMap<String, TaskAttention>,
+    automation: TaskAutomationState,
+    batch_for: impl Fn(&str) -> Option<(&'a str, &'a str)>,
+    max_consecutive_failures: u32,
+    now_ms: i64,
+) -> BTreeMap<String, TaskAutoHandling> {
+    let mut out = BTreeMap::new();
+    for node in tasks {
+        let Some(att) = attentions.get(&node.id) else { continue };
+        if let Some(ah) = classify_auto_handling(
+            node,
+            att,
+            automation,
+            batch_for(&node.id),
+            max_consecutive_failures,
+            now_ms,
+        ) {
+            attentions.remove(&node.id);
+            out.insert(node.id.clone(), ah);
+        }
+    }
+    out
 }
 
 fn stall_inline_actions(

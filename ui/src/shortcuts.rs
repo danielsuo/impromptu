@@ -9,7 +9,7 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutsConfig {
-    /// Active v2 keymap preset (`minimal` binds only `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
+    /// Active v2 keymap preset (`minimal` binds `Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
     pub preset: String,
     /// User-defined v2 command-to-chord map (`WORKBENCH.md` §2.5):
     /// `<command_id> = "<1..4-stroke chord>"` (`""` unbinds).
@@ -488,6 +488,23 @@ mod tests {
             "bindings": {
                 "workbench.view.chat": "mod+,",
                 "workbench.view.settings": "Mod+,"
+            }
+        }))
+        .is_err());
+        assert!(validate_shortcuts_value(&json!({
+            "preset": "minimal",
+            "bindings": {
+                "workbench.view.settings": "Mod+1",
+                "layout.switch_view": "",
+                "layout.switch_view_2": "",
+                "layout.switch_view_3": "Alt+3"
+            }
+        }))
+        .is_ok());
+        assert!(validate_shortcuts_value(&json!({
+            "bindings": {
+                "layout.switch_view_1": "Mod+2",
+                "workbench.view.settings": "mod+2"
             }
         }))
         .is_err());

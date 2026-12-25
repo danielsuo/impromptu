@@ -22,7 +22,7 @@ use impromptu_services::inbox::{
     INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
     REVIEW_REQUESTED_EVENT,
 };
-use impromptu_store::backend::{StoreRead, StoreReadResult, DEFAULT_HUMAN_PRINCIPAL};
+use impromptu_store::backend::DEFAULT_HUMAN_PRINCIPAL;
 use impromptu_store::{Caller, Node, Store};
 use impromptu_swarm::{
     canonical_actor_id, eval_actor_liveness, is_projected_untagged_waiting_goal,
@@ -33,24 +33,27 @@ use impromptu_swarm::{
     SetWaitingOnReq, WaitTarget, WaitTargetKind, WaitTargetView, WaitingMessageAsks,
     DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES,
     EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_WORKING_ON, EVENT_WAIT_OPENED, MAX_WAIT_REASON_LEN,
-    TAG_ACTOR, WAITING_TAG_PREFIX, WAIT_REASON_GOAL_WAITING, WAIT_REASON_REPLIED,
-    WAIT_REASON_REVIEWED, WAIT_REASON_REVIEW_REQUESTED, WAIT_REASON_THREAD_ASK,
+    STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE, TAG_ACTOR, WAITING_TAG_PREFIX,
+    WAIT_REASON_GOAL_WAITING, WAIT_REASON_REPLIED, WAIT_REASON_REVIEWED,
+    WAIT_REASON_REVIEW_REQUESTED, WAIT_REASON_THREAD_ASK,
 };
 use impromptu_tasks::query::{
-    build_enriched_task_json, build_task_unblock_nudge_body, flatten_single_line_bytes,
-    read_pending_triage_items, record_future_expiry, resolve_live_discussion_target,
-    scan_recent_task_event_hints, stall_actor_candidate, PendingTriageReadOpts,
-    RecentTaskEventHints, TaskEnrichInput, TaskListQuery, TaskMatchCtx, TaskNudgeBodyInput,
-    ViewerHandles, TASK_NUDGE_TARGET,
+    build_enriched_task_json, build_task_unblock_nudge_body, collect_stall_actor_candidates,
+    flatten_single_line_bytes, index_merge_train_batches, load_task_aux_edges,
+    read_pending_triage_items, read_task_automation_state, record_future_expiry,
+    resolve_live_discussion_target, scan_recent_task_event_hints, AutomationStateKeys,
+    PendingTriageReadOpts, RecentTaskEventHints, TaskAuxEdges, TaskEnrichInput, TaskListQuery,
+    TaskMatchCtx, TaskNudgeBodyInput, ViewerHandles, TASK_NUDGE_TARGET,
 };
 use impromptu_tasks::{
     bind_reply_discussion_thread_in_store, check_not_self_approver, classify_task_attention,
-    deferred_until_ms_of, has_tag, is_snoozed, parse_node_handle, prepare_task_nudge_in_store,
-    project_task_change, project_task_review, review_task_in_store, snapshot_nodes_map,
-    snippet_chars, status_of_node, AttentionInput, AttentionReason, BlockerWaitRef,
-    MergeTrainSummary, ReviewVerdict, StallActorState, TaskAttention, TaskChangeView,
-    TaskEdgeGraph, TaskNudgeError, TaskNudgePreflight, TaskReviewReq, TaskReviewView, TaskStatus,
-    TaskTriageItem, TaskWaitSignals, TasksConfig, TAG_SUPERSEDED, TAG_TASK,
+    deferred_until_ms_of, has_tag, is_snoozed, parse_node_handle, partition_auto_handled_tasks,
+    prepare_task_nudge_in_store, project_task_change, project_task_review, review_task_in_store,
+    snapshot_nodes_map, snippet_chars, status_of_node, AttentionInput, AttentionReason,
+    BlockerWaitRef, MergeTrainSummary, ReviewVerdict, StallActorState, TaskAttention,
+    TaskAutoHandling, TaskAutomationState, TaskChangeView, TaskEdgeGraph, TaskNudgeError,
+    TaskNudgePreflight, TaskReviewReq, TaskReviewView, TaskStatus, TaskTriageItem,
+    TaskWaitSignals, TasksConfig, TAG_SUPERSEDED, TAG_TASK,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -157,6 +160,7 @@ pub(crate) struct TaskProjectionCtx {
     pub unblocks_map: BTreeMap<String, usize>,
     pub waits_by_node: HashMap<String, Vec<WaitTargetView>>,
     pub attentions: BTreeMap<String, TaskAttention>,
+    pub auto_handling: BTreeMap<String, TaskAutoHandling>,
     pub merge_train: Option<MergeTrainSummary>,
     pub batch_by_task: HashMap<String, (String, String, Option<String>)>,
     pub triage_items: Vec<TaskTriageItem>,
@@ -208,51 +212,16 @@ impl TaskProjectionCtx {
         let mut cacheable = true;
 
         let mut graph = TaskEdgeGraph::load(store)?;
-        let mut approves_by_task: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let mut changes_by_task: HashMap<String, BTreeSet<String>> = HashMap::new();
-        let mut working_on_by_actor: HashMap<String, (i64, Option<String>)> = HashMap::new();
-        if include_reviews {
-            let reads = [EDGE_KIND_WORKING_ON, EDGE_KIND_APPROVES, EDGE_KIND_REQUESTS_CHANGES]
-                .into_iter()
-                .map(|k| StoreRead::Edges { src: None, dst: None, kind: Some(k.to_string()) })
-                .collect();
-            if let StoreReadResult::Snapshot(snap) = store.read(StoreRead::Snapshot { reads })? {
-                for (i, res) in snap.results.into_iter().enumerate() {
-                    let StoreReadResult::Edges(edges) = res else { continue };
-                    match i {
-                        0 => {
-                            for e in &edges {
-                                if e.kind != EDGE_KIND_WORKING_ON {
-                                    continue;
-                                }
-                                let replace = working_on_by_actor
-                                    .get(&e.src)
-                                    .is_none_or(|(ts, _)| e.created_at >= *ts);
-                                if replace {
-                                    working_on_by_actor.insert(
-                                        e.src.clone(),
-                                        (
-                                            e.created_at,
-                                            e.dst.strip_prefix("node:").map(str::to_string),
-                                        ),
-                                    );
-                                }
-                            }
-                            graph.ingest_working_on(edges);
-                        }
-                        1 | 2 => {
-                            let map = if i == 1 { &mut approves_by_task } else { &mut changes_by_task };
-                            for e in edges {
-                                if let Some(tid) = parse_node_handle(&e.dst) {
-                                    map.entry(tid.to_string()).or_default().insert(e.src);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let mut aux = if include_reviews {
+            load_task_aux_edges(
+                store,
+                &mut graph,
+                EDGE_KIND_WORKING_ON,
+                Some((EDGE_KIND_APPROVES, EDGE_KIND_REQUESTS_CHANGES)),
+            )?
+        } else {
+            TaskAuxEdges::default()
+        };
 
         let mut live_ids = BTreeSet::new();
         let mut non_terminal_ids = BTreeSet::new();
@@ -456,7 +425,7 @@ impl TaskProjectionCtx {
 
         let hints = scan_recent_event_hints(store);
         let mut attentions = BTreeMap::new();
-        let mut stall_candidates = Vec::new();
+        let mut has_stalled = false;
         for n in tasks {
             if !non_terminal_ids.contains(&n.id) {
                 continue;
@@ -585,31 +554,22 @@ impl TaskProjectionCtx {
                 }
             }
             if let Some(att) = att {
-                if swarm_active && include_reviews && att.reason == AttentionReason::Stalled {
-                    if let Some(ref stall) = att.stall {
-                        if let Some(agent_id) = stall_actor_candidate(n, &graph, stall) {
-                            let canon = canonical_actor_id(&agent_id).ok();
-                            watched_node_ids.insert(agent_id.clone());
-                            if let Some(ref cid) = canon {
-                                watched_node_ids.insert(cid.clone());
-                            }
-                            stall_candidates.push((n.id.clone(), agent_id, canon));
-                        }
-                    }
-                }
+                has_stalled |= att.reason == AttentionReason::Stalled;
                 attentions.insert(n.id.clone(), att);
             }
         }
-        if !stall_candidates.is_empty()
-            && !attach_stall_actor_states(
-                store,
-                &stall_candidates,
-                &working_on_by_actor,
-                &mut attentions,
-                now_ms,
-            )
-        {
-            cacheable = false;
+        if swarm_active && has_stalled {
+            if !include_reviews {
+                aux = load_task_aux_edges(store, &mut graph, EDGE_KIND_WORKING_ON, None)?;
+            }
+            let cands = collect_stall_actor_candidates(
+                tasks, &graph, &attentions, |id| canonical_actor_id(id).ok(), &mut watched_node_ids,
+            );
+            if !cands.is_empty()
+                && !attach_stall_actor_states(store, &cands, &aux.working_on_by_actor, &mut attentions, now_ms)
+            {
+                cacheable = false;
+            }
         }
         for ap in &pending_approvals {
             let attached = non_empty_str(ap, "task_id")
@@ -631,17 +591,25 @@ impl TaskProjectionCtx {
         } else {
             None
         };
-        let mut batch_by_task = HashMap::new();
-        if let Some(ref mt) = merge_train {
-            for b in &mt.batches {
-                for tid in &b.task_ids {
-                    batch_by_task.insert(
-                        tid.clone(),
-                        (b.batch_id.clone(), b.phase.clone(), b.tier.clone()),
-                    );
-                }
-            }
-        }
+        let batch_by_task = index_merge_train_batches(merge_train.as_ref());
+        let auto_handling = if has_stalled {
+            let keys = AutomationStateKeys {
+                dispatch_state_key: swarm_active.then_some(STATE_TASK_DISPATCH_STATE),
+                dispatch_pause_key: swarm_active.then_some(STATE_TASK_DISPATCH_PAUSE),
+                submit_state_key: flywheel_active.then_some("flywheel.merge_train.state"),
+                promote_state_key: flywheel_active.then_some("flywheel.promote_train.state"),
+                default_owners: &[DEFAULT_HUMAN_PRINCIPAL, "agent:lead", "store"],
+            };
+            let automation = read_task_automation_state(store, &keys, &mut watched_node_ids)
+                .unwrap_or_else(|_| { cacheable = false; TaskAutomationState::default() });
+            partition_auto_handled_tasks(
+                tasks, &mut attentions, automation,
+                |id| batch_by_task.get(id).map(|(b, p, _)| (b.as_str(), p.as_str())),
+                DEFAULT_MAX_CONSECUTIVE_FAILURES, now_ms,
+            )
+        } else {
+            BTreeMap::new()
+        };
         let triage_items = if flywheel_active && include_peers {
             match read_pending_triage_items(
                 store,
@@ -680,6 +648,7 @@ impl TaskProjectionCtx {
             unblocks_map,
             waits_by_node,
             attentions,
+            auto_handling,
             merge_train,
             batch_by_task,
             triage_items,
@@ -689,8 +658,8 @@ impl TaskProjectionCtx {
             inbox_decision_count,
             inbox_review_count,
             reviews_by_task,
-            approves_by_task,
-            changes_by_task,
+            approves_by_task: aux.approves_by_task,
+            changes_by_task: aux.changes_by_task,
             peel_counts: hints.peel_counts,
             swarm_active,
             disabled_plugins: disabled,
@@ -771,6 +740,7 @@ impl TaskProjectionCtx {
             graph: &self.graph,
             nodes_map,
             attention: self.attentions.get(&node.id),
+            auto_handling: self.auto_handling.get(&node.id),
             review,
             change: self.change_for(node),
             unblocks_count: self.unblocks_map.get(&node.id).copied().unwrap_or(0),

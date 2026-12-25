@@ -317,6 +317,12 @@ pub fn binding_matches_source_filter(
         Some("health") => {
             has_suite_id || source_id.is_some_and(|s| s == "health" || s.starts_with("health:"))
         }
+        Some("self") => {
+            has_suite_id
+                || source_id.is_some_and(|s| {
+                    matches!(s, "self" | "health" | "shift_left") || s.starts_with("health:")
+                })
+        }
         Some(sf) => source_id == Some(sf),
     }
 }

@@ -423,9 +423,14 @@ pub fn view_deletion_journal_node_schema() -> NodeSchema {
         .with_field_type("phase", FieldType::NonEmptyString)
         .with_field_type("include_other_principals", FieldType::Boolean)
         .with_field_type("target_instance_ids", FieldType::Array)
+        .with_field_type("target_page_slugs", FieldType::Array)
         .with_field_type("target_owned_node_ids", FieldType::Array)
         .with_field_type("target_revision_ids", FieldType::Array)
         .with_field_type("target_trigger_ids", FieldType::Array)
+        .with_field_type("stashed_tag_refs", FieldType::Array)
+        .with_field_type("stashed_link_bindings", FieldType::Array)
+        .with_field_type("stashed_follow_edges", FieldType::Array)
+        .with_field_type("stashed_overlay_ids", FieldType::Array)
         .with_field_type("disk_mirror_path", FieldType::NonEmptyString)
         .with_field_type("owned_markdown_paths", FieldType::Array)
         .with_field_type("trashed_files", FieldType::Array)
@@ -448,10 +453,17 @@ impl TypedNode for ViewClassBody {
     }
 
     fn extra_tags(&self) -> Vec<String> {
-        vec![
-            self.lifecycle.status_tag(),
-            format!("{TAG_PREFIX_VIEW_SLUG}{}", self.slug),
-        ]
+        if matches!(
+            self.lifecycle,
+            crate::model::ViewClassLifecycle::Trashed | crate::model::ViewClassLifecycle::Deleted
+        ) {
+            vec![self.lifecycle.status_tag()]
+        } else {
+            vec![
+                self.lifecycle.status_tag(),
+                format!("{TAG_PREFIX_VIEW_SLUG}{}", self.slug),
+            ]
+        }
     }
 }
 
@@ -475,12 +487,18 @@ impl TypedNode for ViewInstanceBody {
     }
 
     fn extra_tags(&self) -> Vec<String> {
-        vec![
+        if self.lifecycle == crate::model::ViewInstanceLifecycle::Closed {
+            return vec![self.lifecycle.status_tag()];
+        }
+        let mut tags = vec![
             self.lifecycle.status_tag(),
-            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
             format!("{TAG_PREFIX_VIEW_SURFACE}{}", self.surface.as_str()),
             format!("{TAG_PREFIX_VIEW_WORKSPACE}{}", self.placement.workspace_id),
-        ]
+        ];
+        if self.detached_snapshot.is_none() {
+            tags.insert(1, format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id));
+        }
+        tags
     }
 }
 
@@ -568,10 +586,14 @@ impl TypedNode for ViewDeletionJournalBody {
     }
 
     fn extra_tags(&self) -> Vec<String> {
-        vec![
-            self.phase.status_tag(),
-            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
-        ]
+        if self.phase == crate::model::DeletionJournalPhase::Completed {
+            vec![self.phase.status_tag()]
+        } else {
+            vec![
+                self.phase.status_tag(),
+                format!("{TAG_PREFIX_VIEW_CLASS}{}", self.class_id),
+            ]
+        }
     }
 }
 
@@ -665,6 +687,13 @@ pub fn register_views_schemas_on_store(store: &Store) -> Result<(), String> {
     if !store.hooks().is_some_and(|h| h.has_schema_registry()) {
         return Ok(());
     }
+    store.update_protected_writes(|pw| {
+        for prefix in [crate::model::TAG_PREFIX_VIEW, crate::model::TAG_PREFIX_VIEW_ORPHANED] {
+            if !pw.store_mutable_tag_prefixes.iter().any(|p| p == prefix) {
+                pw.store_mutable_tag_prefixes.push(prefix.to_string());
+            }
+        }
+    })?;
     store.register_schema_provider(&ViewsSchemaProvider)
 }
 
@@ -950,10 +979,53 @@ fn check_view_class_transition(
             next.origin.as_str()
         ));
     }
+    let check_fresh_non_human = || -> Result<(), String> {
+        if next.ring.is_first_party() {
+            return Err(format!(
+                "views_policy: permission denied: non-human caller cannot create first-party ring '{}' view_class '{id}'",
+                next.ring.as_str()
+            ));
+        }
+        let has_privileged_grant = next
+            .granted_manifest
+            .capabilities
+            .iter()
+            .any(|c| is_mutating_capability(c))
+            || next
+                .granted_manifest
+                .writes
+                .as_ref()
+                .is_some_and(|w| !w.is_empty());
+        if has_privileged_grant {
+            return Err(format!(
+                "views_policy: permission denied: non-human caller cannot self-grant write/action capabilities on view_class '{id}'"
+            ));
+        }
+        Ok(())
+    };
     if let Some(prev_node) = prior {
         let prev: ViewClassBody = serde_json::from_value(prev_node.body.clone())
             .map_err(|e| format!("views_policy: prior view_class '{id}': {e}"))?;
-        if !privileged {
+        let is_deleted_recreate = prev.lifecycle == ViewClassLifecycle::Deleted
+            && next.lifecycle != ViewClassLifecycle::Deleted;
+        if is_deleted_recreate {
+            if next.lifecycle != ViewClassLifecycle::Active
+                || next.class_version != 1
+                || next.lkg_version != 1
+                || next.prev_version.is_some()
+                || next.staged_version.is_some()
+                || next.deletion_journal_id.is_some()
+                || next.trash_expires_ms.is_some()
+            {
+                return Err(format!(
+                    "views_policy: deleted view_class '{id}' cannot transition back to '{}' without a clean v1 re-creation",
+                    next.lifecycle.as_str()
+                ));
+            }
+            if !privileged {
+                check_fresh_non_human()?;
+            }
+        } else if !privileged {
             if next.ring != prev.ring {
                 return Err(format!(
                     "views_policy: permission denied: non-human caller cannot mutate view_class '{id}' ring ('{}' -> '{}')",
@@ -977,36 +1049,8 @@ fn check_view_class_transition(
                 ));
             }
         }
-        if prev.lifecycle == ViewClassLifecycle::Deleted
-            && next.lifecycle != ViewClassLifecycle::Deleted
-        {
-            return Err(format!(
-                "views_policy: deleted view_class '{id}' cannot transition back to '{}'",
-                next.lifecycle.as_str()
-            ));
-        }
     } else if !privileged {
-        if next.ring.is_first_party() {
-            return Err(format!(
-                "views_policy: permission denied: non-human caller cannot create first-party ring '{}' view_class '{id}'",
-                next.ring.as_str()
-            ));
-        }
-        let has_privileged_grant = next
-            .granted_manifest
-            .capabilities
-            .iter()
-            .any(|c| is_mutating_capability(c))
-            || next
-                .granted_manifest
-                .writes
-                .as_ref()
-                .is_some_and(|w| !w.is_empty());
-        if has_privileged_grant {
-            return Err(format!(
-                "views_policy: permission denied: non-human caller cannot self-grant write/action capabilities on view_class '{id}'"
-            ));
-        }
+        check_fresh_non_human()?;
     }
     Ok(())
 }

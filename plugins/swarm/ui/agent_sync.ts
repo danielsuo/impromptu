@@ -56,6 +56,9 @@ import {
   type ChannelUnreadToggle,
   MENTION_BADGE_ICON,
   UNREAD_BADGE_ICON,
+  WAITING_BADGE_ICON,
+  clampUnreadCount,
+  classifyAttentionBucket,
   getUnreadMentions,
   isDirectSelfMention,
 } from './mentions.js';
@@ -75,6 +78,7 @@ import {
 } from './search_tags.js';
 import {
   type RolledWait,
+  type WaitingProjection,
   WORK_LINK_EDGE_KINDS,
   WORK_LINK_KEYS,
   acquireWaitingStore,
@@ -84,6 +88,7 @@ import {
   matchesWaitingToken,
   projectWaiting,
   splitWaitingQuery,
+  waitingProjectionOf,
 } from './waiting.js';
 
 export { isActiveWorkNode };
@@ -829,6 +834,34 @@ export function isRootMessageUnread(
   return msg.author.toLowerCase() !== selfLower && msg.seq > watermark;
 }
 
+/** Disjoint `waiting > mention > unread` message counts for a root message and its thread. */
+export interface RootAttentionCounts {
+  readonly waiting: number;
+  readonly mention: number;
+  readonly unread: number;
+}
+
+/** Computes disjoint `waiting > mention > unread` message counts for one root and its thread replies. */
+export function countRootAttention(
+  msg: GraphMessage,
+  watermark: number | null,
+  selfId: string,
+  unreadReplies?: ReadonlyMap<string, number>,
+  channelCursor?: ThreadReadCursor | null,
+  threadStore?: ThreadReadStore | null,
+  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
+): RootAttentionCounts {
+  const repTotal = clampUnreadCount(unreadReplies?.get(msg.id));
+  let mention = clampUnreadCount(getUnreadMentions(unreadReplies).get(msg.id), repTotal);
+  let unread = repTotal - mention;
+  const rootW = Boolean(msg.id && waiting?.viewerIds.has(msg.id));
+  const rootU = !rootW && isRootMessageUnread(msg, watermark, selfId, undefined, channelCursor, threadStore);
+  const b = classifyAttentionBucket(rootW, rootU, rootU && isDirectSelfMention(msg, selfId));
+  if (b === 'mention') mention++;
+  else if (b === 'unread') unread++;
+  return { waiting: waiting?.viewerByThread.get(msg.id)?.size ?? (rootW ? 1 : 0), mention, unread };
+}
+
 /** Returns true when a root message is an unread direct viewer mention or has unread mention replies. */
 export function isRootMessageMentionUnread(
   msg: GraphMessage,
@@ -837,10 +870,9 @@ export function isRootMessageMentionUnread(
   unreadReplies?: ReadonlyMap<string, number>,
   channelCursor?: ThreadReadCursor | null,
   threadStore?: ThreadReadStore | null,
+  waiting?: Pick<WaitingProjection, 'viewerIds' | 'viewerByThread'> | null,
 ): boolean {
-  if ((getUnreadMentions(unreadReplies).get(msg.id) ?? 0) > 0) return true;
-  return isRootMessageUnread(msg, watermark, selfId, undefined, channelCursor, threadStore)
-    && isDirectSelfMention(msg, selfId);
+  return countRootAttention(msg, watermark, selfId, unreadReplies, channelCursor, threadStore, waiting).mention > 0;
 }
 
 /** Composes Chat shortcut toggles (OR) AND `waiting:*` + text query over channel root messages. */
@@ -931,11 +963,16 @@ function countViewerWaiting(
   waitingByThread: ReadonlyMap<string, readonly RolledWait[]>,
 ): number {
   if (waitingByThread.size === 0 || messages.length === 0) return 0;
+  const vbt = waitingProjectionOf(waitingByThread)?.viewerByThread;
   const seen = new Set<string>();
+  let total = 0;
   for (const m of messages) {
-    if (!seen.has(m.id) && hasViewerWait(waitingByThread.get(m.id))) seen.add(m.id);
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    if (vbt) total += vbt.get(m.id)?.size ?? 0;
+    else if (hasViewerWait(waitingByThread.get(m.id))) total += 1;
   }
-  return seen.size;
+  return total;
 }
 
 /** Creates the compact single-row `Waiting on me` `<imp-chip>` strip synced to `?filter=waiting`. */
@@ -1016,18 +1053,20 @@ export function createWaitingFilterChip(
   return { strip, chip, sync };
 }
 
-/** Builds the `<imp-filter-box>` shortcut descriptors for Chat. */
+/** Builds the `<imp-filter-box>` shortcut descriptors for Chat in `waiting > mention > unread` order. */
 export function buildChatFilterShortcuts(
   active: ChatFilterShortcuts,
   counts?: { readonly unread?: number; readonly mentions?: number; readonly working?: number; readonly waiting?: number },
 ): readonly FilterBoxShortcut[] {
-  const u = counts?.unread ?? 0, m = counts?.mentions ?? 0, w = counts?.working ?? 0, wt = counts?.waiting ?? 0;
-  return [
-    { id: 'unread', label: 'Unread', icon: UNREAD_BADGE_ICON, active: active.unread, ...(u > 0 ? { count: u } : {}) },
-    { id: 'mentions', label: 'Mentions', icon: MENTION_BADGE_ICON, active: active.mentions, ...(m > 0 ? { count: m } : {}) },
-    { id: 'working', label: 'Working', icon: 'bot', active: active.working, ...(w > 0 ? { count: w } : {}) },
-    { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: active.waiting, ...(wt > 0 ? { count: wt } : {}) },
-  ];
+  return ([
+    ['waiting', 'Waiting on me', WAITING_BADGE_ICON],
+    ['mentions', 'Mentions', MENTION_BADGE_ICON],
+    ['unread', 'Unread', UNREAD_BADGE_ICON],
+    ['working', 'Working', 'bot'],
+  ] as const).map(([id, label, icon]) => {
+    const count = counts?.[id] ?? 0;
+    return { id, label, icon, active: active[id], ...(count > 0 ? { count } : {}) };
+  });
 }
 
 /** Keeps `swarm.feed`'s docked `<imp-filter-box>` collapsed in `workbench.shell` (omnibox `?` owns search/filter UI). */
@@ -1254,6 +1293,7 @@ export function createFeedFilterController(opts: {
     const edges = opts.getEdges?.();
     return projectWaiting({
       messagesById: graph.messagesById,
+      ...(graph.replySummaries ? { replySummaries: graph.replySummaries } : {}),
       workNodes: readWorkNodes(),
       ...(edges ? { edges } : {}),
       ...(derivedByThread ? { derivedByThread } : {}),
@@ -1292,21 +1332,21 @@ export function createFeedFilterController(opts: {
     readonly selfId: string;
     readonly activeChannel: string;
     readonly unreadReplies?: ReadonlySignal<ReadonlyMap<string, number>>;
-  }) => {
+  }, waitingByThread?: ReadonlyMap<string, readonly RolledWait[]>) => {
     const replies = input.unreadReplies?.value;
-    const replyMentions = getUnreadMentions(replies);
     const chCursor = readChannelCursor(input.activeChannel, input.wm);
     void threadStore.state.value;
-    const unreadIds = new Set<string>(), mentionIds = new Set<string>();
+    const wp = waitingProjectionOf(waitingByThread);
+    const unreadIds = new Set<string>(), mentionIds = new Set<string>(), seen = new Set<string>();
+    let unreadCount = 0, mentionCount = 0;
     for (const m of input.messages) {
-      const hasRep = (replies?.get(m.id) ?? 0) > 0;
-      const hasRepM = (replyMentions.get(m.id) ?? 0) > 0;
-      const rootUn = (!hasRep || !hasRepM)
-        && isRootMessageUnread(m, input.wm, input.selfId, undefined, chCursor, threadStore);
-      if (hasRep || rootUn) unreadIds.add(m.id);
-      if (hasRepM || (rootUn && isDirectSelfMention(m, input.selfId))) mentionIds.add(m.id);
+      if (seen.has(m.id)) continue;
+      seen.add(m.id);
+      const a = countRootAttention(m, input.wm, input.selfId, replies, chCursor, threadStore, wp);
+      if (a.unread > 0) { unreadIds.add(m.id); unreadCount += a.unread; }
+      if (a.mention > 0) { mentionIds.add(m.id); mentionCount += a.mention; }
     }
-    return { unreadIds, mentionIds };
+    return { unreadIds, mentionIds, unreadCount, mentionCount };
   };
   const toggleWaiting = (force?: boolean): boolean => {
     const next = typeof force === 'boolean' ? force : !shortcutsSig.peek().waiting;
@@ -1363,12 +1403,15 @@ export function createFeedFilterController(opts: {
       const q = qSig.value;
       const shortcuts = shortcutsSig.value;
       const hasFilter = q.trim().length > 0 || hasShortcut(shortcuts);
-      const unread = needsUnreadSig.value ? collectUnreadSets(input) : undefined;
+      const needUn = needsUnreadSig.value;
+      const waitingByThread = needUn || shortcuts.waiting || needsWaitQ(q)
+        ? readWaitingByThread(input.graph, input.selfId)
+        : undefined;
+      const unread = needUn ? collectUnreadSets(input, waitingByThread) : undefined;
       const workingIds = shortcuts.working || needsWorkQ(q) ? computeWorkingIds(input.messages, input.graph) : undefined;
-      const waitingByThread = shortcuts.waiting || needsWaitQ(q) ? readWaitingByThread(input.graph, input.selfId) : undefined;
       const filtered = filterChatMessages(input.messages, q, shortcuts, {
         repliesByRoot: input.graph.repliesByRoot,
-        ...unread,
+        ...(unread ? { unreadIds: unread.unreadIds, mentionIds: unread.mentionIds } : {}),
         ...(workingIds ? { workingIds } : {}),
         ...(waitingByThread ? { waitingByThread } : {}),
         selfId: input.selfId,
@@ -1396,9 +1439,9 @@ export function createFeedFilterController(opts: {
         onOpen: ensureGoals,
         readState: () => {
           const snap = readSnapshot(true);
-          const { unreadIds, mentionIds } = collectUnreadSets(snap);
-          const workingIds = computeWorkingIds(snap.messages, snap.graph);
           const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
+          const { unreadIds, mentionIds } = collectUnreadSets(snap, waitingByThread);
+          const workingIds = computeWorkingIds(snap.messages, snap.graph);
           const messages = filterChatMessages(snap.messages, qSig.value, shortcutsSig.value, {
             repliesByRoot: snap.graph.repliesByRoot, unreadIds, mentionIds, workingIds, waitingByThread, selfId: snap.selfId,
           });
@@ -1432,17 +1475,18 @@ export function createFeedFilterController(opts: {
         }
         if (needFull || !opts.getWaitingByThread) ensureGoals();
         const snap = readSnapshot(needFull);
-        const waiting = countViewerWaiting(snap.messages, readWaitingByThread(snap.graph, snap.selfId));
+        const waitingByThread = readWaitingByThread(snap.graph, snap.selfId);
+        const waiting = countViewerWaiting(snap.messages, waitingByThread);
         setWaiting(waiting, uiShortcuts.waiting, snap.activeChannel);
         if (!needFull) {
           box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { waiting });
           return;
         }
-        const { unreadIds, mentionIds } = collectUnreadSets(snap);
+        const { unreadCount, mentionCount } = collectUnreadSets(snap, waitingByThread);
         const workingSet = computeWorkingIds(snap.messages, snap.graph);
         let working = 0;
         for (const m of snap.messages) if (workingSet.has(m.id)) working++;
-        box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { unread: unreadIds.size, mentions: mentionIds.size, working, waiting });
+        box.shortcuts = buildChatFilterShortcuts(uiShortcuts, { unread: unreadCount, mentions: mentionCount, working, waiting });
       }, { signal: sig, owner: ctx.owner });
     },
   };

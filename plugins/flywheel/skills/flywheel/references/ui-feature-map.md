@@ -91,7 +91,7 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
 
 -   `plugins/workbench/ui/` (`boot.ts`, `index.ts`, `pages.ts`, `frame_host.ts`,
     `shell.{ts,css}`, `topbar.{ts,css}`, `bottombar.{ts,css}`,
-    `omnibox.{ts,css}`, `feedback.{ts,css}`, `settings.{ts,css}`,
+    `omnibox.{ts,css}`, `drafts.ts`, `feedback.{ts,css}`, `settings.{ts,css}`,
     `layouts/default.layout.json`) — Canonical Workbench shell at `/`: owns only
     shell chrome and the fallback `settings` pane in `default.layout.json`,
     mounting enabled peer-plugin `[[ui.pages]]` dynamically (Ring 1
@@ -103,6 +103,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     / `workbench.nav.toggle_rail` / `/layout rail`, icon-only bottom grid at
     `< 600 px`), topbar status/action slots (zero per-page search buttons),
     dynamic `[[ui.pages]]` nav + shell-owned `back`/`feedback`/`settings` and
+    lazy primary `drafts` (`nav_order = 22`, `icon = "edit"`, live page-hook
+    saved-draft count badge, no topbar trigger), plus
     omnibox strip (centered floating pass-through omnibox capsule at `> 768 px`
     backed by live `<imp-shell>` `--imp-reserve-bottom` overlap clearance,
     docked safe-area/VK bar at `<= 768 px`; including `?`/`>`/`#`/`/`/`@`
@@ -137,28 +139,39 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     3-phase class deletion, offline IDB hydration (`E_OFFLINE_ONE_WAY`), backed
     by `ui/src/views_rpc.rs` (`/api/views/*`).
 -   `plugins/flywheel/ui/` (`index.ts`, `flywheel_render.ts`,
-    `flywheel_health_render.ts`, `flywheel.css`, `tests/flywheel.test.ts`,
-    `tests/flywheel_health.test.ts`, `tests/flywheel_cdp.test.ts`) — Flywheel
-    bottom-nav/rail slot (`order: 35`, `icon: 'pinwheel'`) and
-    `flywheel.dashboard` (`/?view=flywheel`): async fetch/SSE controller
-    (`index.ts`) paired with pure synchronous keyed DOM renderers
-    (`flywheel_render.ts`, `flywheel_health_render.ts`), backed by SWR hot-path
-    handlers `ui/src/api_flywheel_hot.rs` and
+    `flywheel_health_render.ts`, `flywheel_glance_render.ts`,
+    `flywheel_offline.ts`, `glance.view.json`, `flywheel.css`,
+    `tests/flywheel.test.ts`, `tests/flywheel_health.test.ts`,
+    `tests/flywheel_cdp.test.ts`) — Flywheel bottom-nav/rail slot (`order: 35`,
+    `icon: 'pinwheel'`) and `flywheel.dashboard` (`/?view=flywheel`, plus
+    `imp.view@1` `glance.view.json`): async fetch/SSE controller (`index.ts`)
+    paired with pure synchronous keyed DOM renderers (`flywheel_render.ts`,
+    `flywheel_health_render.ts`, `flywheel_glance_render.ts`), backed by SWR
+    hot-path handlers `ui/src/api_flywheel_hot.rs` and
     `ui/src/api_flywheel_health_hot.rs`, plus background indexer
-    `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs` (5-stage Pipeline
-    Status, executor/source/window filters, synced `<imp-plot>` queueing
-    pressure & landing throughput charts, stage dwell funnel, Project Health
-    Scorecard `/api/flywheel/health` & `/api/flywheel/health/run`, lane health,
-    and queue items; pending human triage bindings stay backed by
-    `plugins/flywheel/src/triage.rs` / `plugins/flywheel/src/triage_hot.rs` and
-    surface in `Tasks` `Needs You -> Triage`).
--   `plugins/tasks/ui/` (`index.ts`) — Tasks bottom-nav/rail slot (`order: 30`,
-    `icon: 'target'`), `[plugins.tasks.badge]` 6-preset (`needs_decision` /
-    `attention` / `active` / `open` / `custom` / `none`) numeric
-    `ChromeIndicator.count` + `cap` watcher consuming `GET /api/tasks/summary`
-    (`TaskBadgeSummary`, `?store_id=`-aware) with graceful `404` pre-M1.4
-    fallback, plus opt-in `tasks.omnibox.go` (`>`) slices and top-level
-    container workstreams.
+    `ui/src/flywheel_index.rs` + `ui/src/flywheel_snapshot.rs`. Refocused
+    strictly on managing Impromptu: calm verdict header + Triaging (pending
+    intake with `0 ms` optimistic accept/snooze/dismiss/reopen + `Undo`,
+    source/executor attribution, snoozed/dismissed history, backed by
+    `plugins/flywheel/src/triage.rs` / `plugins/flywheel/src/triage_hot.rs`),
+    compact Sources & Executors disclosure (`[[stack]]` `stack_layer`
+    provenance `<imp-badge>`, triage policy, target executor, pending/active
+    counts, source/executor filters), Auto-Fixing (linking to
+    `/?view=tasks&task=<id>` and diff changes), and Project Health (suites,
+    ratchets, findings, `/api/flywheel/health`, `/api/flywheel/health/run`,
+    `/api/flywheel/health/findings`). Legacy pipeline/lane/items/trends deep
+    links forward to `/?view=tasks&tab=pipeline` (with graceful fallback when
+    `tasks` is unregistered).
+-   `plugins/tasks/ui/` (`index.ts`, `tasks_pipeline.ts`) — Tasks
+    bottom-nav/rail slot (`order: 30`, `icon: 'target'`),
+    `[plugins.tasks.badge]` 6-preset (`needs_decision` / `attention` /
+    `active` / `open` / `custom` / `none`) numeric `ChromeIndicator.count` +
+    `cap` watcher consuming `GET /api/tasks/summary` (`TaskBadgeSummary`,
+    `?store_id=`-aware) with graceful `404` pre-M1.4 fallback, lazy-loaded
+    Pipeline tab (`/?view=tasks&tab=pipeline`: 5-stage pipeline, 1:1 lanes &
+    controls, Pipeline Items, and Trends & Dwell via `/api/tasks/pipeline`),
+    plus opt-in `tasks.omnibox.go` (`>`) slices and top-level container
+    workstreams.
 -   `plugins/models/ui/` (`index.ts`, `quota.{ts,css}`, `quota_drawer.ts`,
     `quota_guardrails.ts`, `quota_model.ts`, `quota_pill.ts`, `quota_query.ts`,
     `quota_schema.ts`, `quota_slots.ts`) — Model catalog, live quota buckets,

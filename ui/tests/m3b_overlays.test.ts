@@ -452,4 +452,283 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
     }
   });
+
+  it('task-fw-4f60ea782c3c85ed: <imp-menu> trigger="manual", toggle(anchor) retarget, modal Tab & upgraded <imp-button> imp-action binding', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = new Map<string, unknown>();
+    const keys = ['Node', 'Element', 'HTMLElement', 'HTMLButtonElement', 'CustomEvent', 'customElements'] as const;
+    for (const k of keys) saved.set(k, g[k]);
+
+    type EvLike = {
+      type: string; target?: unknown; bubbles?: boolean; detail?: unknown; key?: string;
+      keyCode?: number; isComposing?: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean;
+      defaultPrevented: boolean; _stop: boolean; _stopImm: boolean;
+      preventDefault(): void; stopPropagation(): void; stopImmediatePropagation(): void;
+    };
+    const mkEv = (type: string, init: Partial<EvLike> = {}): EvLike => {
+      const ev: EvLike = {
+        type, bubbles: true, detail: 1, defaultPrevented: false, _stop: false, _stopImm: false,
+        ...init,
+        preventDefault() { ev.defaultPrevented = true; },
+        stopPropagation() { ev._stop = true; },
+        stopImmediatePropagation() { ev._stop = true; ev._stopImm = true; },
+      };
+      return ev;
+    };
+    type Fn = (ev: EvLike) => void;
+    const byId = new Map<string, FakeEl>();
+    class FakeEl {
+      readonly nodeType = 1;
+      tagName: string; private _id = ''; className = ''; type = ''; textContent = '';
+      hidden = false; disabled = false; inert = false; tabIndex = -1; isConnected = true;
+      offsetWidth = 120; offsetHeight = 40;
+      dataset: Record<string, string> = {};
+      style: Record<string, unknown> = { setProperty() {}, removeProperty() {}, getPropertyValue: () => '', pointerEvents: '' };
+      attrs = new Map<string, string>(); children: FakeEl[] = []; parentElement: FakeEl | null = null;
+      ownerDocument: typeof doc;
+      readonly ls = new Map<string, Set<Fn>>();
+      constructor(tag = 'DIV') { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get id(): string { return this._id; }
+      set id(v: string) { if (this._id) byId.delete(this._id); this._id = v; if (v) byId.set(v, this); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void {
+        const o = this.attrs.get(k) ?? null, nv = String(v);
+        this.attrs.set(k, nv);
+        if (k === 'id') this.id = nv;
+        (this as unknown as { attributeChangedCallback?: (n: string, o: string | null, v: string | null) => void }).attributeChangedCallback?.(k, o, nv);
+      }
+      removeAttribute(k: string): void {
+        const o = this.attrs.get(k) ?? null;
+        this.attrs.delete(k);
+        (this as unknown as { attributeChangedCallback?: (n: string, o: string | null, v: string | null) => void }).attributeChangedCallback?.(k, o, null);
+      }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      toggleAttribute(k: string, on?: boolean): boolean {
+        const n = on ?? !this.attrs.has(k);
+        if (n) this.setAttribute(k, ''); else this.removeAttribute(k);
+        return n;
+      }
+      append(...ns: FakeEl[]): void { for (const n of ns) { n.parentElement = this; this.children.push(n); } }
+      prepend(...ns: FakeEl[]): void { for (const n of ns) { n.parentElement = this; this.children.unshift(n); } }
+      replaceChildren(...ns: FakeEl[]): void { for (const c of this.children) c.parentElement = null; this.children = []; this.append(...ns); }
+      remove(): void {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+      contains(n: unknown): boolean { return n === this || this.children.some((c) => c.contains(n)); }
+      matches(sel: string): boolean {
+        if (sel === ':popover-open') return false;
+        if (sel.includes('button:not([disabled])')) return (this.tagName === 'BUTTON' && !this.disabled) || this.tabIndex >= 0;
+        return false;
+      }
+      closest(sel: string): FakeEl | null {
+        if (sel === '[data-menu-btn]') {
+          for (let c: FakeEl | null = this; c; c = c.parentElement) if (c.dataset['menuBtn']) return c;
+        }
+        return null;
+      }
+      querySelector(sel: string): FakeEl | null {
+        if (sel.includes('menuitem')) return this.children.find((c) => c.attrs.get('role') === 'menuitem' && !c.disabled) ?? null;
+        return null;
+      }
+      querySelectorAll(): FakeEl[] { return []; }
+      getBoundingClientRect() { return { x: 10, y: 10, left: 10, top: 10, right: 54, bottom: 54, width: 44, height: 44 }; }
+      getClientRects() { return this.hidden ? [] : [this.getBoundingClientRect()]; }
+      getAnimations(): unknown[] { return []; }
+      focus(): void { doc.activeElement = this; }
+      blur(): void { if (doc.activeElement === this) doc.activeElement = doc.body; }
+      addEventListener(type: string, fn: Fn, opts?: { signal?: AbortSignal } | boolean): void {
+        const sig = typeof opts === 'object' ? opts?.signal : undefined;
+        if (sig?.aborted) return;
+        let s = this.ls.get(type); if (!s) this.ls.set(type, s = new Set());
+        s.add(fn);
+        sig?.addEventListener('abort', () => this.removeEventListener(type, fn), { once: true });
+      }
+      removeEventListener(type: string, fn: Fn): void {
+        const s = this.ls.get(type);
+        if (s) { s.delete(fn); if (!s.size) this.ls.delete(type); }
+      }
+      listenerCount(type?: string): number {
+        if (type) return this.ls.get(type)?.size ?? 0;
+        let n = 0; for (const s of this.ls.values()) n += s.size; return n;
+      }
+      dispatchEvent(ev: EvLike): boolean {
+        if (!ev.target) ev.target = this;
+        for (let cur: FakeEl | null = this; cur; cur = ev.bubbles && !ev._stop ? cur.parentElement : null) {
+          const set = cur.ls.get(ev.type);
+          if (!set) continue;
+          for (const fn of [...set]) {
+            if (!set.has(fn)) continue;
+            fn(ev);
+            if (ev._stopImm) break;
+          }
+        }
+        return !ev.defaultPrevented;
+      }
+    }
+    class FakeBtn extends FakeEl { constructor() { super('BUTTON'); this.tabIndex = 0; } }
+    const doc = {
+      activeElement: null as FakeEl | null,
+      body: null as unknown as FakeEl,
+      documentElement: null as unknown as FakeEl,
+      defaultView: null,
+      getElementById: (id: string) => byId.get(id) ?? null,
+      createElement: (t: string) => (t.toLowerCase() === 'button' ? new FakeBtn() : new FakeEl(t)),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    doc.documentElement = new FakeEl('HTML');
+    doc.body = new FakeEl('BODY');
+    doc.activeElement = doc.body;
+    const registry = new Map<string, unknown>();
+    g['Node'] = FakeEl;
+    g['Element'] = FakeEl;
+    g['HTMLElement'] = FakeEl;
+    g['HTMLButtonElement'] = FakeBtn;
+    g['CustomEvent'] = class {
+      type: string; detail?: unknown; bubbles: boolean; defaultPrevented = false; _stop = false; _stopImm = false;
+      constructor(type: string, init?: { detail?: unknown; bubbles?: boolean }) { this.type = type; this.detail = init?.detail; this.bubbles = Boolean(init?.bubbles); }
+      preventDefault() { this.defaultPrevented = true; }
+      stopPropagation() { this._stop = true; }
+      stopImmediatePropagation() { this._stop = true; this._stopImm = true; }
+    };
+    g['customElements'] = { get: (n: string) => registry.get(n), define: (n: string, c: unknown) => { registry.set(n, c); } };
+
+    try {
+      type MenuInst = FakeEl & {
+        open: boolean; trigger: 'click' | 'manual'; anchor: FakeEl | string | null; items: unknown[]; disabled: boolean;
+        connectedCallback(): void; disconnectedCallback(): void;
+        show(a?: FakeEl | null): void; hide(): void; toggle(a?: FakeEl | null): void;
+      };
+      type PopInst = FakeEl & {
+        open: boolean; trigger: 'click' | 'hover' | 'manual'; anchor: FakeEl | string | null; disabled: boolean;
+        connectedCallback(): void; disconnectedCallback(): void;
+        show(a?: FakeEl | null): void; hide(): void; toggle(a?: FakeEl | null): void;
+      };
+      const { ImpMenu } = (await import(`${pathToFileURL(resolve(COMP_DIST, 'menu.js')).href}?tfw4f60=1`)) as {
+        ImpMenu: (new () => MenuInst) & { observedAttributes: readonly string[] };
+      };
+      const { ImpPopover } = (await import(`${pathToFileURL(resolve(COMP_DIST, 'popover.js')).href}?tfw4f60=1`)) as {
+        ImpPopover: new () => PopInst;
+      };
+
+      assert.ok(ImpMenu.observedAttributes.includes('trigger'), 'ImpMenu observes trigger');
+      const list = new FakeEl('DIV');
+      const btnA = new FakeEl('IMP-BUTTON'); btnA.tabIndex = 0; btnA.dataset['menuBtn'] = 'a';
+      const iconA = new FakeEl('IMP-ICON'); btnA.append(iconA);
+      const btnB = new FakeEl('IMP-BUTTON'); btnB.tabIndex = 0; btnB.dataset['menuBtn'] = 'b';
+      list.append(btnA, btnB);
+      doc.body.append(list);
+
+      // (a) Shared trigger="manual" menu with delegated click handler & imp-close anchor clear: zero double-toggle.
+      const menu = new ImpMenu(); menu.tagName = 'IMP-MENU';
+      assert.equal(menu.trigger, 'click');
+      menu.trigger = 'manual';
+      assert.equal(menu.trigger, 'manual');
+      menu.addEventListener('imp-close', () => { menu.anchor = null; });
+      const openLog: boolean[] = [];
+      menu.addEventListener('imp-open-change', (e) => openLog.push(Boolean((e.detail as { open?: boolean })?.open)));
+      doc.body.append(menu);
+      menu.connectedCallback();
+      list.addEventListener('click', (ev) => {
+        const b = (ev.target as FakeEl).closest('[data-menu-btn]');
+        if (!b) return;
+        if (menu.open && menu.anchor === b) { menu.hide(); return; }
+        menu.items = [{ id: `act-${b.dataset['menuBtn']}`, label: `Act ${b.dataset['menuBtn']}` }];
+        menu.show(b);
+      });
+
+      iconA.dispatchEvent(mkEv('click'));
+      assert.equal(menu.open, true, '1st click opens manual menu');
+      assert.equal(btnA.listenerCount(), 0, 'trigger="manual" attaches zero competing listeners on anchor');
+      assert.equal(btnA.getAttribute('aria-haspopup'), 'menu');
+      assert.equal(btnA.getAttribute('aria-controls'), menu.id);
+      assert.equal(btnA.getAttribute('aria-expanded'), 'true');
+
+      iconA.dispatchEvent(mkEv('click'));
+      assert.equal(menu.open, false, '2nd click on inner icon closes manual menu without reopening');
+      assert.equal(btnA.getAttribute('aria-expanded'), 'false');
+      assert.equal(menu.anchor, null);
+      assert.equal(doc.activeElement, btnA, 'focus restored to anchor');
+
+      iconA.dispatchEvent(mkEv('click'));
+      assert.equal(menu.open, true, '3rd click reopens manual menu');
+      assert.equal(btnA.getAttribute('aria-expanded'), 'true');
+      assert.deepEqual(openLog, [true, false, true]);
+
+      // (b) toggle(btnB) retargets in one step, clears btnA aria-expanded, and restores focus to btnB on close.
+      menu.items = [{ id: 'act-b', label: 'Act b' }];
+      menu.toggle(btnB);
+      assert.equal(menu.open, true);
+      assert.equal(menu.anchor, btnB);
+      assert.equal(btnA.getAttribute('aria-expanded'), 'false');
+      assert.equal(btnB.getAttribute('aria-expanded'), 'true');
+      assert.equal(doc.activeElement?.dataset['itemId'], 'act-b');
+      menu.toggle(btnB);
+      assert.equal(menu.open, false);
+      assert.equal(btnB.getAttribute('aria-expanded'), 'false');
+      assert.equal(doc.activeElement, btnB);
+
+      // (c) Tab closes menu even when an enclosing modal focus trap already called preventDefault().
+      menu.show(btnA);
+      assert.equal(menu.open, true);
+      menu.dispatchEvent(mkEv('keydown', { key: 'Tab', defaultPrevented: true }));
+      assert.equal(menu.open, false, 'Tab closes menu inside modal focus trap');
+      menu.disconnectedCallback();
+
+      // (d) Declarative trigger="click" on native <button> toggles and dynamically detaches on trigger="manual".
+      const natBtn = new FakeBtn(); natBtn.id = 'nat-trig'; doc.body.append(natBtn);
+      const decl = new ImpMenu(); decl.tagName = 'IMP-MENU'; decl.anchor = natBtn;
+      decl.items = [{ id: 'one', label: 'One' }];
+      doc.body.append(decl); decl.connectedCallback();
+      assert.ok(natBtn.listenerCount('click') > 0);
+      natBtn.dispatchEvent(mkEv('click')); assert.equal(decl.open, true);
+      natBtn.dispatchEvent(mkEv('click')); assert.equal(decl.open, false);
+      natBtn.dispatchEvent(mkEv('keydown', { key: 'ArrowDown' })); assert.equal(decl.open, true);
+      decl.trigger = 'manual';
+      assert.equal(natBtn.listenerCount(), 0, 'switching to manual detaches trigger listeners');
+      assert.equal(natBtn.getAttribute('aria-expanded'), 'true');
+      decl.trigger = 'click';
+      assert.ok(natBtn.listenerCount('click') > 0);
+      decl.disconnectedCallback();
+      assert.equal(natBtn.listenerCount(), 0);
+
+      // (e) Upgraded <imp-button> anchors bind imp-action (not a duplicate click attachPress) on menu & popover.
+      registry.set('imp-button', class FakeImpButton extends FakeEl {});
+      const ib1 = new FakeEl('IMP-BUTTON'); ib1.tabIndex = 0;
+      const ib1Child = new FakeEl('SPAN'); ib1.append(ib1Child);
+      const ib2 = new FakeEl('IMP-BUTTON'); ib2.tabIndex = 0;
+      doc.body.append(ib1, ib2);
+      const ibMenu = new ImpMenu(); ibMenu.tagName = 'IMP-MENU'; ibMenu.anchor = ib1;
+      ibMenu.items = [{ id: 'x', label: 'X' }];
+      doc.body.append(ibMenu); ibMenu.connectedCallback();
+      assert.equal(ib1.listenerCount('click'), 0, 'ImpMenu skips duplicate attachPress on upgraded imp-button');
+      assert.equal(ib1.listenerCount('imp-action'), 1);
+      ib1Child.dispatchEvent(mkEv('imp-action')); assert.equal(ibMenu.open, false, 'ignores child imp-action');
+      ib1.dispatchEvent(mkEv('imp-action')); assert.equal(ibMenu.open, true);
+      ib1.dispatchEvent(mkEv('imp-action')); assert.equal(ibMenu.open, false);
+      ibMenu.disabled = true;
+      ib1.dispatchEvent(mkEv('imp-action')); assert.equal(ibMenu.open, false);
+      ibMenu.disconnectedCallback();
+      assert.equal(ib1.listenerCount(), 0);
+
+      const ibPop = new ImpPopover(); ibPop.tagName = 'IMP-POPOVER'; ibPop.anchor = ib1;
+      doc.body.append(ibPop); ibPop.connectedCallback();
+      assert.equal(ib1.listenerCount('click'), 0, 'ImpPopover skips duplicate attachPress on upgraded imp-button');
+      assert.equal(ib1.listenerCount('imp-action'), 1);
+      ib1.dispatchEvent(mkEv('imp-action')); assert.equal(ibPop.open, true);
+      ibPop.toggle(ib2);
+      assert.equal(ibPop.open, true, 'ImpPopover.toggle(other) retargets');
+      assert.equal(ib1.getAttribute('aria-expanded'), 'false');
+      assert.equal(ib2.getAttribute('aria-expanded'), 'true');
+      ib2.dispatchEvent(mkEv('imp-action')); assert.equal(ibPop.open, false);
+      ibPop.disconnectedCallback();
+      assert.equal(ib2.listenerCount(), 0);
+    } finally {
+      for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
+    }
+  });
 });

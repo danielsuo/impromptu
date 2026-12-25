@@ -3669,18 +3669,39 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.deepEqual(retryBtns.map((b) => b.textContent), ['Retry', 'Unblock', 'Details', 'Park', 'Defer 4h']);
     assert.equal((retryBtns[0] as unknown as { variant: string }).variant, 'primary');
 
-    // Live-worker idle card: warn tone, Prior error label, Defer 4h is primary ahead of Retry.
-    const liveCard = hostEl.querySelector('[data-task-id="t-st-live"]')!;
+    // Live-worker idle card (even from a cached stalled payload with actor_state=working)
+    // is excluded from Stalled / Failed and placed inside the collapsed Auto-handling disclosure.
+    const stalledBucket = hostEl.querySelector('[data-bucket="stalled"]')!;
+    assert.ok(stalledBucket, 'keeps Stalled / Failed bucket for halted tasks');
+    assert.ok(stalledBucket.textContent.includes('Action needed'));
+    assert.equal(stalledBucket.querySelector('[data-task-id="t-st-live"]'), null, 'excludes live worker from Stalled / Failed');
+    assert.equal(stalledBucket.querySelectorAll('[data-task-id]').length, 4, 'only 4 halted tasks remain in Stalled / Failed');
+    const autoSec = hostEl.querySelector('[data-part="auto-handling"]')!;
+    assert.ok(autoSec, 'renders calm Auto-handling disclosure');
+    assert.equal(autoSec.getAttribute('data-bucket'), null, 'Auto-handling is not a Needs You bucket');
+    assert.equal(hostEl.querySelector('[data-part="needs-you"]')?.querySelector('[data-part="auto-handling"]'), null);
+    const autoToggle = autoSec.querySelector('[data-part="auto-handling-toggle"]')!;
+    assert.equal(autoToggle.getAttribute('aria-expanded'), 'false', 'collapsed by default');
+    assert.ok(autoToggle.textContent.includes('Auto-handling'));
+    assert.ok(autoToggle.textContent.includes('No action needed'));
+    assert.equal(autoSec.querySelector('[data-task-id="t-st-live"]'), null, 'hidden while collapsed');
+    autoToggle.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(autoSec.querySelector('[data-part="auto-handling-toggle"]')?.getAttribute('aria-expanded'), 'true');
+    const liveCard = autoSec.querySelector('[data-task-id="t-st-live"]')!;
     const liveBox = liveCard.querySelector('.imp-tasks-stall')!;
-    assert.equal(liveBox.getAttribute('data-tone'), 'warn');
+    assert.equal(liveBox.getAttribute('data-tone'), 'info');
+    assert.ok(liveCard.textContent.includes('Long-running'));
+    assert.ok(liveBox.textContent.includes('No action needed'));
     assert.ok(liveBox.textContent.includes('30m threshold'));
     assert.ok(liveBox.textContent.includes('still running (edit_file)'));
     assert.ok(liveBox.textContent.includes('Prior error'));
     assert.ok(liveBox.textContent.includes('1/2 steps done'));
     const liveBtns = actionBtns(liveCard);
-    assert.deepEqual(liveBtns.map((b) => b.textContent), ['Defer 4h', 'Details', 'Unblock', 'Retry', 'Park']);
-    assert.equal((liveBtns[0] as unknown as { variant: string }).variant, 'primary');
-    assert.notEqual((liveBtns[3] as unknown as { variant: string }).variant, 'primary');
+    assert.deepEqual(liveBtns.map((b) => b.textContent), ['Details', 'Unblock', 'Retry', 'Park', 'Defer 4h']);
+    for (const b of liveBtns) {
+      assert.notEqual((b as unknown as { variant: string }).variant, 'primary', 'no nagging primary CTA on auto-handled card');
+    }
 
     // Idle in_review card: ignores stale dispatch error, exposes Unblock lead-nudge, omits Retry -> todo.
     const revStallCard = hostEl.querySelector('[data-task-id="t-st-rev"]')!;
@@ -5292,51 +5313,28 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       assert.equal(badRe.test(src), false, `${file}: hygiene clean`);
     }
 
-    // Structural guard: every tracked interface field in tasks_model.ts is checked by its comparator.
+    // Structural guard: every tracked interface stays plain-data (no non-enumerable
+    // container/object types) so recursive O(1)-allocation `sameTaskValue` covers
+    // every field automatically, and every declared field is mutated at runtime below.
     const modelSrc = readFileSync(resolve(TASKS_UI, 'tasks_model.ts'), 'utf8');
-    const coverage: ReadonlyArray<readonly [string, readonly string[]]> = [
-      ['TaskRow', ['sameTaskRow', 'sameTaskRowNested']],
-      ['TaskWaitingEntry', ['sameWaitingList']],
-      ['TaskOriginEntry', ['sameOriginEntry']],
-      ['TaskPrereqEntry', ['samePrereqEntry']],
-      ['TaskFrontierItem', ['sameFrontierItem']],
-      ['TaskRollup', ['sameRollup']],
-      ['TaskBlocker', ['sameBlocker']],
-      ['TaskDecision', ['sameDecision']],
-      ['TaskDecisionRecord', ['sameDecisionRecord']],
-      ['TaskStallInfo', ['sameStallInfo']],
-      ['TaskAttention', ['sameAttention']],
-      ['TaskReviewView', ['sameReviewView']],
-      ['TaskDiffStat', ['sameDiffStat']],
-      ['TaskChangeView', ['sameChangeView']],
-      ['TaskEdgesView', ['sameEdgesView']],
-      ['TaskProposalMember', ['sameProposalMember']],
-      ['TaskProposal', ['sameTaskProposal']],
-      ['TaskTriageFinding', ['sameTriageFinding']],
-      ['TaskTriageRelatedTask', ['sameTriageRelatedTask']],
-      ['TaskTriageLink', ['sameTriageLink']],
-      ['TaskTriageContext', ['sameTriageContext']],
-      ['TaskTriageItem', ['sameTaskTriageItem']],
-      ['TaskInboxItem', ['sameTaskInboxItem']],
-      ['TaskPendingApproval', ['sameTaskPendingApproval']],
-      ['CriticalBlockerView', ['sameCriticalBlocker']],
-      ['WorkstreamOriginThread', ['sameOriginThread']],
-      ['WorkstreamView', ['sameWorkstreamView']],
-      ['ResolvedTaskPrincipals', ['sameTaskPrincipalsMap']],
-    ];
-    for (const [iface, fns] of coverage) {
+    const nonPlainRe = /\b(?:Map|Set|ReadonlyMap|ReadonlySet|WeakMap|WeakSet|Date|RegExp|Function|Promise|ArrayBuffer|Uint8Array)\b|=>/;
+    const trackedIfaces = [
+      'TaskRow', 'TaskWaitingEntry', 'TaskOriginEntry', 'TaskPrereqEntry', 'TaskFrontierItem',
+      'TaskRollup', 'TaskBlocker', 'TaskDecision', 'TaskDecisionRecord', 'TaskStallInfo',
+      'TaskAttention', 'TaskAutoHandling', 'TaskReviewView', 'TaskDiffStat', 'TaskChangeView',
+      'TaskEdgesView', 'TaskProposalMember', 'TaskProposal', 'TaskTriageFinding',
+      'TaskTriageRelatedTask', 'TaskTriageLink', 'TaskTriageContext', 'TaskTriageItem',
+      'TaskInboxItem', 'TaskPendingApproval', 'CriticalBlockerView', 'WorkstreamOriginThread',
+      'WorkstreamView', 'ResolvedTaskPrincipals',
+    ] as const;
+    const ifaceFields = new Map<string, readonly string[]>();
+    for (const iface of trackedIfaces) {
       const im = new RegExp(`export interface ${iface} \\{([\\s\\S]*?)\\n\\}`).exec(modelSrc);
       assert.ok(im, `missing interface ${iface}`);
+      assert.equal(nonPlainRe.test(im[1]!), false, `${iface} must stay plain-data for sameTaskValue`);
       const fields = [...im[1]!.matchAll(/^\s*readonly ([a-zA-Z0-9_]+)\??:/gm)].map((m) => m[1]!);
       assert.ok(fields.length > 0, `${iface} has fields`);
-      const body = fns.map((fn) => {
-        const fm = new RegExp(`(?:export )?function ${fn}\\b[\\s\\S]*?\\n\\}`).exec(modelSrc);
-        assert.ok(fm, `missing comparator ${fn}`);
-        return fm[0];
-      }).join('\n');
-      for (const f of fields) {
-        assert.ok(new RegExp(`\\.${f}\\b`).test(body), `${iface}.${f} missing from ${fns.join('/')}`);
-      }
+      ifaceFields.set(iface, fields);
     }
 
     const ts = 1_798_000_000_000;
@@ -5534,6 +5532,77 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
       const pm3 = new Map([['t-1', { primary: 'a', owner: 'a', worker: 'a', reviewer: 'r', assignee: '', reviewers: ['r', 'r2'] }]]);
       assert.equal(tasksMod.sameTaskPrincipalsMap(pm1, pm2), true);
       assert.equal(tasksMod.sameTaskPrincipalsMap(pm1, pm3), false);
+
+      // Runtime field-coverage check across every declared field of all 29 tracked interfaces.
+      const baseTaskWithAuto = {
+        ...baseIn.tasks[0]!,
+        auto_handling: {
+          kind: 'long_running' as const, label: 'Long-running', summary: 'Still running',
+          unblocks_count: 1, since_ms: ts, stall_kind: 'idle_past_sla' as const,
+          stall: baseIn.tasks[0]!.attention!.stall!, inline_actions: ['defer'],
+        },
+      };
+      const checkIface = <T>(
+        iface: (typeof trackedIfaces)[number],
+        root: T,
+        path: readonly (string | number)[],
+        eq: (a: T, b: T) => boolean,
+      ) => {
+        assert.equal(eq(root, structuredClone(root)), true, `${iface} clone must match`);
+        for (const f of ifaceFields.get(iface)!) {
+          const clone = structuredClone(root);
+          let cur: unknown = clone;
+          for (const seg of path) cur = (cur as Record<string | number, unknown>)[seg];
+          const rec = cur as Record<string, unknown>;
+          assert.ok(rec && typeof rec === 'object', `${iface} target missing at ${path.join('.')}`);
+          const prev = rec[f];
+          rec[f] = typeof prev === 'number' ? prev + 1
+            : typeof prev === 'boolean' ? !prev
+              : Array.isArray(prev) ? [...prev, '__s6b_mut__']
+                : prev && typeof prev === 'object' ? { ...prev, __s6b_mut__: 1 }
+                  : prev === '__s6b_mut__' ? '__s6b_mut_2__' : '__s6b_mut__';
+          assert.equal(eq(root, clone), false, `${iface}.${f} mutation must be detected`);
+        }
+      };
+      const taskPaths: ReadonlyArray<readonly [(typeof trackedIfaces)[number], readonly (string | number)[]]> = [
+        ['TaskRow', []],
+        ['TaskWaitingEntry', ['waiting_on', 0]],
+        ['TaskOriginEntry', ['origins', 0]],
+        ['TaskPrereqEntry', ['prerequisites', 0]],
+        ['TaskFrontierItem', ['rollup', 'frontier', 0]],
+        ['TaskRollup', ['rollup']],
+        ['TaskBlocker', ['blocker']],
+        ['TaskDecision', ['decision']],
+        ['TaskDecisionRecord', ['decision_history', 0]],
+        ['TaskStallInfo', ['attention', 'stall']],
+        ['TaskAttention', ['attention']],
+        ['TaskAutoHandling', ['auto_handling']],
+        ['TaskReviewView', ['review']],
+        ['TaskDiffStat', ['change', 'diff_stat']],
+        ['TaskChangeView', ['change']],
+        ['TaskEdgesView', ['edges']],
+      ];
+      for (const [iface, path] of taskPaths) checkIface(iface, baseTaskWithAuto, path, tasksMod.sameTaskRow);
+      checkIface('TaskProposal', baseIn.proposals[0]!, [], tasksMod.sameTaskProposal);
+      checkIface('TaskProposalMember', baseIn.proposals[0]!, ['members', 0], tasksMod.sameTaskProposal);
+      checkIface('TaskTriageItem', baseIn.triageItems[0]!, [], tasksMod.sameTaskTriageItem);
+      checkIface('TaskTriageContext', baseIn.triageItems[0]!, ['context'], tasksMod.sameTaskTriageItem);
+      checkIface('TaskTriageFinding', baseIn.triageItems[0]!, ['context', 'findings', 0], tasksMod.sameTaskTriageItem);
+      checkIface('TaskTriageRelatedTask', baseIn.triageItems[0]!, ['context', 'related_tasks', 0], tasksMod.sameTaskTriageItem);
+      checkIface('TaskTriageLink', baseIn.triageItems[0]!, ['context', 'related_links', 0], tasksMod.sameTaskTriageItem);
+      checkIface('TaskInboxItem', baseIn.inboxItems[0]!, [], tasksMod.sameTaskInboxItem);
+      checkIface('TaskPendingApproval', baseIn.pendingApprovals[0]!, [], tasksMod.sameTaskPendingApproval);
+      checkIface('WorkstreamView', baseIn.workstreams![0]!, [], tasksMod.sameWorkstreamView);
+      checkIface('CriticalBlockerView', baseIn.workstreams![0]!, ['critical_blocker'], tasksMod.sameWorkstreamView);
+      checkIface('WorkstreamOriginThread', baseIn.workstreams![0]!, ['origin_thread'], tasksMod.sameWorkstreamView);
+      checkIface('ResolvedTaskPrincipals', pm1.get('t-1')!, [], (a, b) =>
+        tasksMod.sameTaskPrincipalsMap(new Map([['t-1', a]]), new Map([['t-1', b]])));
+      assert.equal(tasksMod.sameTaskValue(Object.assign(Object.create(null), { a: 1 }), Object.assign(Object.create(null), { a: 1 })), true);
+      assert.equal(tasksMod.sameTaskValue(Object.assign(Object.create(null), { a: 1 }), Object.assign(Object.create(null), { a: 2 })), false);
+      assert.equal(tasksMod.sameTaskValue({ a: null }, {}), false);
+      assert.equal(tasksMod.sameTaskValue({ a: undefined }, {}), false);
+      assert.equal(tasksMod.sameTaskValue(Number.NaN, Number.NaN), true);
+      assert.equal(tasksMod.sameTaskValue({ toString: Object.prototype.toString }, {}), false);
 
       // 1,000-task fresh-parsed diff allocates zero JSON strings and detects last-row/reorder changes.
       const mk1k = () => Array.from({ length: 1000 }, (_, i) => mkTask({
@@ -7284,5 +7353,184 @@ describe('plugins/tasks/ui M2.2 board & detail', () => {
     assert.equal((captured!['tables'] as string[]).includes('tool_access_requests'), true);
     assert.equal((captured!['eventKinds'] as string[]).includes('task.'), true);
     ac.abort();
+  });
+
+  it('task-fw-e7dc8830aaba34c7: separates auto-handled tasks from Stalled / Failed across counts, filters, stages, and detail banner', async () => {
+    const now = Date.now();
+    const {
+      TASK_SEARCH_TAGS,
+      collectTaskSearchTags,
+      matchesTaskFilter,
+      parseTaskRow,
+      resolveTaskAttention,
+      resolveTaskAutoHandling,
+      sameTaskRow,
+    } = await import('../tasks_model.ts');
+    const { buildNeedsYou, buildTaskFilterShortcuts, projectGlobalView } = await import('../tasks_views.ts');
+
+    const stalledTag = TASK_SEARCH_TAGS.find((t) => t.tag === 'reason:stalled');
+    const autoTag = TASK_SEARCH_TAGS.find((t) => t.tag === 'auto_handling');
+    assert.ok(stalledTag?.description.toLowerCase().includes('action needed'));
+    assert.ok(autoTag?.description.toLowerCase().includes('no action needed'));
+
+    const rawAuto = [
+      {
+        id: 't-ah-run', title: 'Long build', status: 'in_progress', priority: 1, version: 2,
+        updated_at: now - 2_400_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'long_running', label: 'Long-running',
+          summary: 'Still running — no task update for 40m (30m threshold)',
+          unblocks_count: 1, since_ms: now - 2_400_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_progress', label: 'Long-running', sla_ms: 1_800_000, actor: 'agent:w-1', actor_state: 'working', actor_tool: 'run_shell_command' },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-rev', title: 'Deep review', status: 'in_review', priority: 1, version: 3,
+        updated_at: now - 2_400_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'long_running', label: 'Long-running review',
+          summary: 'Still in review — no task update for 40m (30m threshold)',
+          unblocks_count: 0, since_ms: now - 2_400_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_review', label: 'Long-running review', sla_ms: 1_800_000, actor: 'agent:r-1', actor_state: 'working', actor_tool: 'read_file' },
+          inline_actions: ['defer', 'park'],
+        },
+      },
+      {
+        id: 't-ah-retry', title: 'Queued retry', status: 'in_progress', priority: 2, version: 4,
+        updated_at: now - 2_400_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'auto_retrying', label: 'Auto-retrying',
+          summary: 'Queued for automatic retry (1 of 2 attempts failed)',
+          unblocks_count: 0, since_ms: now - 2_400_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'dispatch', label: 'Auto-retrying', cause: 'transient exit 1', count: 1, limit: 2 },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-rebase', title: 'Rebasing peel', status: 'in_progress', priority: 1, version: 5,
+        updated_at: now - 600_000, attention_reason: null, attention: null,
+        change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['ui/src/api.rs'] },
+        auto_handling: {
+          kind: 'auto_rebasing', label: 'Auto-rebasing',
+          summary: 'Rebasing automatically after 2 merge-train conflicts',
+          unblocks_count: 0, since_ms: now - 600_000, stall_kind: 'conflict_peeled',
+          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['ui/src/api.rs'], actor: 'agent:w-2', actor_state: 'working' },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-land', title: 'Awaiting train', status: 'approved', priority: 2, version: 6,
+        updated_at: now - 1_500_000, attention_reason: null, attention: null,
+        change: { pending_change: 'chg-77', batch_id: '83', batch_phase: 'verifying', conflict_files: [] },
+        auto_handling: {
+          kind: 'auto_landing', label: 'Auto-landing',
+          summary: 'In merge train batch #83 (verifying)',
+          unblocks_count: 0, since_ms: now - 1_500_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'approved', label: 'Auto-landing', sla_ms: 900_000 },
+          inline_actions: ['defer', 'park'],
+        },
+      },
+    ];
+    const rawHalted = {
+      id: 't-halt-co', title: 'Circuit open halt', status: 'todo', priority: 1, version: 7,
+      tags: ['task', 'status:todo', 'circuit-open'], circuit_open: true,
+      updated_at: now - 300_000, attention_reason: 'stalled', auto_handling: null,
+      attention: {
+        reason: 'stalled', ask: 'Stopped after 2 of 2 worker attempts: boom',
+        unblocks_count: 0, since_ms: now - 300_000, stall_kind: 'retry_capped',
+        stall: { stage: 'dispatch', label: 'Dispatch failed', cause: 'boom', count: 2, limit: 2, circuit_open: true, actor: 'agent:w-dead', actor_state: 'offline' },
+        inline_actions: ['retry', 'park', 'defer'],
+      },
+    };
+    // Cached payload with circuit_open + working actor must still stay stalled.
+    const legacyCircuit = parseTaskRow({
+      id: 't-leg-co', title: 'Legacy circuit open', status: 'in_progress', priority: 1, version: 1,
+      tags: ['task', 'circuit-open'], updated_at: now - 300_000, attention_reason: 'stalled',
+      attention: {
+        reason: 'stalled', ask: 'Stopped after 2 of 2 worker attempts', unblocks_count: 0, since_ms: now - 300_000,
+        stall_kind: 'retry_capped', stall: { stage: 'dispatch', circuit_open: true, actor: 'agent:w-9', actor_state: 'working' },
+        inline_actions: ['retry', 'park', 'defer'],
+      },
+    })!;
+    assert.equal(resolveTaskAttention(legacyCircuit)?.reason, 'stalled');
+    assert.equal(resolveTaskAutoHandling(legacyCircuit), null);
+
+    // Explicit server `auto_handling: null` is respected without client override.
+    const explicitNull = parseTaskRow({
+      id: 't-exp-null', title: 'Server halted', status: 'in_progress', priority: 1, version: 1,
+      updated_at: now - 2_400_000, attention_reason: 'stalled', auto_handling: null,
+      attention: {
+        reason: 'stalled', ask: 'No task update for 40m', unblocks_count: 0, since_ms: now - 2_400_000,
+        stall_kind: 'idle_past_sla', stall: { stage: 'in_progress', actor: 'agent:w-9', actor_state: 'working' },
+        inline_actions: ['retry', 'park', 'defer'],
+      },
+    })!;
+    assert.equal(resolveTaskAttention(explicitNull)?.reason, 'stalled');
+    assert.equal(resolveTaskAutoHandling(explicitNull), null);
+
+    const rows = [...rawAuto, rawHalted].map((r) => parseTaskRow(r)!);
+    assert.equal(sameTaskRow(rows[0]!, parseTaskRow(rawAuto[0]!)!), true);
+    assert.equal(sameTaskRow(rows[0]!, parseTaskRow({ ...rawAuto[0]!, auto_handling: { ...rawAuto[0]!.auto_handling, label: 'Changed' } })!), false);
+
+    const ny = buildNeedsYou(rows, { nowMs: now });
+    assert.equal(ny.counts.stalled, 1);
+    assert.equal(ny.counts.total, 1);
+    assert.deepEqual(ny.stalled.map((e) => e.key), ['task:t-halt-co']);
+    const shortcuts = buildTaskFilterShortcuts(rows, ny, { tab: 'global', scope: '', status: 'all', filter: '', q: '' });
+    assert.equal(shortcuts.find((s) => s.id === 'needs_you')?.count, 1);
+    assert.equal(shortcuts.find((s) => s.id === 'reason:stalled')?.count, 1);
+
+    for (const r of rows.slice(0, 5)) {
+      const tags = collectTaskSearchTags(r);
+      assert.ok(tags.includes('auto_handling'), `${r.id} has #auto_handling`);
+      assert.ok(!tags.includes('needs_you') && !tags.includes('reason:stalled'), `${r.id} excluded from needs_you/stalled tags`);
+      assert.equal(matchesTaskFilter(r, { scope: '', status: 'all', filter: 'needs_you', q: '' }), false);
+      assert.equal(matchesTaskFilter(r, { scope: '', status: 'all', filter: '', q: '#reason:stalled' }), false);
+      assert.equal(matchesTaskFilter(r, { scope: '', status: 'all', filter: '', q: '#auto_handling' }), true);
+    }
+
+    const gp = projectGlobalView(rows, { filter: { scope: '', status: 'all', filter: '', q: '' }, nowMs: now });
+    assert.equal(gp.autoHandling.length, 5);
+    assert.equal(gp.inProgress.rows.length, 3, 'auto-handled tasks remain visible in lifecycle stages');
+    assert.equal(gp.inReview.rows.length, 1);
+    assert.equal(gp.approved.rows.length, 1);
+    const gpNy = projectGlobalView(rows, { filter: { scope: '', status: 'all', filter: 'needs_you', q: '' }, nowMs: now });
+    assert.equal(gpNy.autoHandling.length, 0);
+    assert.equal(gpNy.needsYou.total, 1);
+
+    // Detail drawer for auto-rebasing task: calm info banner, no attention-badge, no danger peel badge, no primary CTA.
+    const detHost = currentFakeDoc.createElement('div');
+    const detCtx = makeCtx({ view: 'tasks', task: 't-ah-rebase' });
+    const det = tasksMod.mountTasksDetail(detHost as unknown as HTMLElement, detCtx.ctx, {
+      client: {
+        fetch: async () => new Response(JSON.stringify({
+          ok: true, store_id: 'default', task: rawAuto[3],
+          ancestors: [], children: [], origins: [], prerequisites: [],
+          readiness: { ready: true, unblocks_count: 0 }, timeline: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(detHost.querySelector('[data-part="attention-badge"]'), null);
+    assert.equal(detHost.querySelector('.imp-tasks-detail-decision'), null);
+    const ahBadge = detHost.querySelector('[data-part="auto-handling-badge"]')!;
+    assert.ok(ahBadge);
+    assert.equal(ahBadge.textContent, 'Auto-rebasing');
+    assert.equal((ahBadge as unknown as { tone: string }).tone, 'info');
+    const banner = detHost.querySelector('[data-part="auto-handling-banner"]')!;
+    assert.ok(banner);
+    assert.equal(banner.getAttribute('data-tone'), 'info');
+    assert.ok(banner.textContent.includes('Auto-rebasing \u2014 no action needed'));
+    assert.ok(banner.textContent.includes('No action needed'));
+    assert.equal(banner.querySelector('[data-part="decision-reply"]'), null);
+    for (const b of banner.querySelectorAll('imp-button')) {
+      assert.notEqual((b as unknown as { variant: string }).variant, 'primary');
+    }
+    const peelBadge = detHost.querySelector('[data-part="change-card"]')?.querySelectorAll('imp-badge').find((b) => b.textContent.includes('peeled 2x'));
+    assert.ok(peelBadge);
+    assert.equal((peelBadge as unknown as { tone: string }).tone, 'info', 'no danger peel badge on auto-rebasing task');
+    det.dispose();
+    detCtx.ac.abort();
   });
 });

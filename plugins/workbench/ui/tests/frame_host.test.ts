@@ -587,7 +587,8 @@ describe('plugins/workbench/ui/frame_host — provenance/block gate & frame host
     mw.setParams({ q: 'updated' });
     assert.deepEqual(frame.sentParams.map((p) => ({ ...(p as Record<string, unknown>) })), [{ q: 'init' }, { q: 'updated' }]);
     frame.dispatchFake('imp-frame-chord', { frameId: 'f1', chord: 'Mod+Shift+p', dir: 'prev' });
-    assert.deepEqual(chords, ['Mod+Shift+p']);
+    frame.dispatchFake('imp-frame-chord', { frameId: 'f1', chord: 'Mod+2', dir: 'prev' });
+    assert.deepEqual(chords, ['Mod+Shift+p', 'Mod+2']);
 
     // Transient `live -> offline` keeps the already-mounted `<imp-frame>` intact, while a new cold offline mount renders `<imp-state-card kind="offline">`.
     offline = true;

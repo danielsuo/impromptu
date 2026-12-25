@@ -714,9 +714,9 @@ export * as ns from './sub.js';
 export {x,y} from './other.js';
 export const TAGS = Object.freeze(['one','two']);
 const PREFIX='Unread mention from ';
-export function run(v,b){const sum=a+c+v+(b / 1048576);const hit=`${/[ ]/.test(' ')}:${PREFIX}`;if(sum>0){return{kind: 'ok',writes: TAGS,hit,lazy: ()=>import('./lazy.js')};}
+export function run(v,b){const sum=a+c+v+(b / 1048576);const hit=`${/[ ]/.test(' ')}:${PREFIX}`;if(sum>0){return{kind: 'ok',writes: TAGS,hit,lazy: ()=>import('./lazy.js')}}
 return
-sum;}
+sum}
 EOF
   WANT_CORE="${TMP_ROOT}/want_core.js"
   cat > "${WANT_CORE}" <<'EOF'
@@ -725,7 +725,7 @@ EOF
 import {z} from './dep.js';
 export const ok = true;
 const local=z+1;
-export function get(){return local;}
+export function get(){return local}
 EOF
   MIN_OK=1
   if [[ "${MIN_RC}" -ne 0 ]] \

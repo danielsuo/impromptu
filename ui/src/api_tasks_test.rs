@@ -538,13 +538,17 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(header_val(&r_list.headers, "cache-control"), Some("private, no-cache"));
     let list_etag = header_val(&r_list.headers, "etag").expect("list etag").to_string();
     let list_json: Value = serde_json::from_str(r_list.body()).unwrap();
-    assert_eq!(list_json["tasks"][0]["attention"]["stall"]["actor_state"], "working");
-    assert_eq!(list_json["tasks"][0]["attention"]["stall"]["actor_tool"], "read_file");
+    assert_eq!(list_json["tasks"][0]["attention"], Value::Null);
+    assert_eq!(list_json["tasks"][0]["auto_handling"]["kind"], "long_running");
+    assert_eq!(list_json["tasks"][0]["auto_handling"]["stall"]["actor_state"], "working");
+    assert_eq!(list_json["tasks"][0]["auto_handling"]["stall"]["actor_tool"], "read_file");
 
     let r_sum = raw_http(addr, "GET", sum_url, &[], None).await;
     assert_eq!(r_sum.status, 200, "{}", r_sum.body());
     assert_eq!(header_val(&r_sum.headers, "cache-control"), Some("private, no-cache"));
     let sum_etag = header_val(&r_sum.headers, "etag").expect("summary etag").to_string();
+    let sum_json: Value = serde_json::from_str(r_sum.body()).unwrap();
+    assert_eq!(sum_json["needs_you_counts"]["stalled"], 0);
 
     // Unchanged db_file_stamp -> fast hit (0 rebuilds) and 304 on If-None-Match.
     let s0 = stats_for_store(&db_path);
@@ -668,7 +672,8 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     assert_eq!(s3.builds, 2, "silent same-head_seq write must not rebuild: {s3:?}");
     assert!(s3.event_hits > s2.event_hits);
 
-    // Stalled task's watched actor heartbeat rebuilds `/api/tasks` (not `/api/tasks/summary`).
+    // Watched stall-candidate actor heartbeat rebuilds both `/api/tasks/summary` (304 while
+    // still working so `needs_you_counts.stalled` stays consistent) and `/api/tasks` (200).
     put_node(
         &store,
         "agent:worker-stalled",
@@ -680,13 +685,13 @@ async fn tasks_cache_handles_heartbeats_after_cursor_mutations_and_prune() {
     );
     let r_sum_st = raw_http(addr, "GET", sum_url, &[("If-None-Match", &sum_etag)], None).await;
     assert_eq!(r_sum_st.status, 304);
-    assert_eq!(stats_for_store(&db_path).builds, 2);
+    assert_eq!(stats_for_store(&db_path).builds, 3);
     let r_list_st = raw_http(addr, "GET", list_url, &[("If-None-Match", &list_etag)], None).await;
     assert_eq!(r_list_st.status, 200);
     let st_json: Value = serde_json::from_str(r_list_st.body()).unwrap();
-    assert_eq!(st_json["tasks"][0]["attention"]["stall"]["actor_tool"], "edit_file");
+    assert_eq!(st_json["tasks"][0]["auto_handling"]["stall"]["actor_tool"], "edit_file");
     let mut builds = stats_for_store(&db_path).builds;
-    assert_eq!(builds, 3);
+    assert_eq!(builds, 4);
 
     // Every task-relevant mutation class immediately invalidates `/api/tasks`.
     type MutationCase<'a> = (&'a str, Box<dyn FnOnce() + 'a>);
@@ -955,6 +960,9 @@ async fn tasks_cache_invalidates_on_config_silent_plugins_and_manifest_edits() {
     assert_eq!(raw_http(addr, "GET", "/api/tasks", &[], None).await.status, 200);
 
     // Silent `plugins` table write (no event emitted, head_seq unchanged) invalidates immediately.
+    // PluginHost's periodic reconcile tick may emit `plugin.status` during an `.await` once the
+    // `source = "config"` row exists (ignored by TasksReadCache), so re-sample `head_seq` on the
+    // same `current_thread` tick and assert only `plugin.status` events appeared across the window.
     let seq_before = store.head_seq().unwrap();
     store
         .table_put(&human_caller(), &make_plugin_record("tasks", &plug_dir_s, false), None, true)
@@ -962,11 +970,22 @@ async fn tasks_cache_invalidates_on_config_silent_plugins_and_manifest_edits() {
     assert_eq!(store.head_seq().unwrap(), seq_before);
     assert_eq!(raw_http(addr, "GET", "/api/tasks", &[], None).await.status, 404);
 
+    let seq_before_enable = store.head_seq().unwrap();
     store
         .table_put(&human_caller(), &make_plugin_record("tasks", &plug_dir_s, true), None, true)
         .unwrap();
-    assert_eq!(store.head_seq().unwrap(), seq_before);
+    assert_eq!(store.head_seq().unwrap(), seq_before_enable);
     assert_eq!(raw_http(addr, "GET", "/api/tasks", &[], None).await.status, 200);
+    let unexpected: Vec<_> = store
+        .events_since(seq_before, None)
+        .unwrap()
+        .into_iter()
+        .filter(|ev| ev.kind != impromptu_services::plugin_bridge::PLUGIN_STATUS_EVENT_KIND)
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "silent plugins writes must emit no non-plugin.status events: {unexpected:?}"
+    );
 
     // Multi-group `plugin.toml`: disabling primary group `tasks` while sibling `tasks_aux` stays
     // enabled keeps `/api/tasks` serving 200; editing `plugin.toml` to drop `tasks_aux` invalidates

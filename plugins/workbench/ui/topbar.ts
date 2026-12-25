@@ -22,6 +22,7 @@ import type { ImpMenu, MenuItem } from '@imp/components/menu';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
+import { ATTENTION_SIGILS, syncIconCountBadge } from '@imp/components/message_helpers';
 import { type ImpPopover, WHICH_KEY_DELAY_MS, isCoarseOnlyTouch, resolveAuxOpenKey } from '@imp/components/popover';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
 import '@imp/components/tooltip';
@@ -672,7 +673,7 @@ export interface BreadcrumbAction {
   readonly badgeIcon?: string;
   /** Optional direct unread mention count pill paired with `badgeCount` at depth 1. */
   readonly mentionBadgeCount?: number;
-  /** Optional orthogonal waiting-on-viewer count pill at depth 1 (never clamped to `badgeCount`). */
+  /** Optional disjoint waiting-on-viewer count pill at depth 1 (never clamped to or subtracted from `badgeCount`). */
   readonly waitingBadgeCount?: number;
   /** Optional toggle action bound to the paired unread count pill (stays visible as `0` while `pressed`). */
   readonly badgeAction?: BreadcrumbBadgeAction;
@@ -2848,31 +2849,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   };
 
   const setCrumbPillText = (pill: HTMLElement | undefined, text: string, iconName?: string): void => {
-    if (!pill) return;
-    if (iconName && hasIcon(iconName)) {
-      let ic = pill.children[0] as HTMLElement | undefined;
-      let cnt = pill.children[1] as HTMLElement | undefined;
-      if (!ic || ic.tagName !== 'IMP-ICON' || !cnt) {
-        if (!text) {
-          if (pill.children.length > 0) pill.replaceChildren();
-          if (pill.textContent !== '') pill.textContent = '';
-          return;
-        }
-        defineIcon();
-        ic = doc.createElement('imp-icon') as ImpIcon;
-        ic.setAttribute('name', iconName);
-        ic.setAttribute('size', '12');
-        ic.setAttribute('aria-hidden', 'true');
-        cnt = doc.createElement('span');
-        pill.replaceChildren(ic, cnt);
-      } else if (ic.getAttribute('name') !== iconName) {
-        ic.setAttribute('name', iconName);
-      }
-      if (cnt.textContent !== text) cnt.textContent = text;
-      return;
-    }
-    if (pill.children.length > 0) pill.replaceChildren();
-    if (pill.textContent !== text) pill.textContent = text;
+    syncIconCountBadge(pill, text, iconName && hasIcon(iconName) ? iconName : undefined, { doc, onCreateIcon: defineIcon });
   };
 
   const applyCrumbBadge = (
@@ -2993,29 +2970,30 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
       else if (part === 'breadcrumb-waiting-badge') waitingBadge = ch;
       else if (!beforeEl && (part === 'breadcrumb-meta' || ch.className === 'imp-wb-breadcrumb-sep')) beforeEl = ch;
     }
+    const { waiting: ws, mention: ms, unread: us } = ATTENTION_SIGILS;
+    const wPressed = waitingBadgeAction?.pressed === true;
+    const wText = waiting > 0 ? formatNavBadgeCount(waiting) : (wPressed ? '0' : '');
+    const wAria = `${waiting} waiting on you`;
+    applyCrumbBadge(
+      li, waitingBadge, mentionBadge ?? badge ?? beforeEl,
+      'breadcrumb-waiting-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-waiting',
+      ws.tone, wPressed ? 'solid' : ws.variant, wText, wAria, waitingBadgeAction, ws.icon,
+    );
     const mPressed = mentionBadgeAction?.pressed === true;
     const mText = mentions > 0 ? formatNavBadgeCount(mentions) : (mPressed ? '0' : '');
     const mAria = `${mentions} unread ${mentions === 1 ? 'mention' : 'mentions'}`;
     applyCrumbBadge(
-      li, mentionBadge, badge ?? waitingBadge ?? beforeEl,
+      li, mentionBadge, badge ?? beforeEl,
       'breadcrumb-mention-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-mention',
-      'warn', 'solid', mText, mAria, mentionBadgeAction, 'at-sign',
+      ms.tone, ms.variant, mText, mAria, mentionBadgeAction, ms.icon,
     );
     const uPressed = badgeAction?.pressed === true;
     const uText = other > 0 ? formatNavBadgeCount(other) : (uPressed ? '0' : '');
     const uAria = `${other}${mentions > 0 ? ' other' : ''} unread`;
     applyCrumbBadge(
-      li, badge, waitingBadge ?? beforeEl,
+      li, badge, beforeEl,
       'breadcrumb-badge', 'imp-wb-breadcrumb-badge',
-      'accent', uPressed ? 'solid' : 'soft', uText, uAria, badgeAction, badgeIcon,
-    );
-    const wPressed = waitingBadgeAction?.pressed === true;
-    const wText = waiting > 0 ? formatNavBadgeCount(waiting) : (wPressed ? '0' : '');
-    const wAria = `${waiting} waiting on you`;
-    applyCrumbBadge(
-      li, waitingBadge, beforeEl,
-      'breadcrumb-waiting-badge', 'imp-wb-breadcrumb-badge imp-wb-breadcrumb-waiting',
-      'warn', wPressed ? 'solid' : 'soft', wText, wAria, waitingBadgeAction, 'hourglass',
+      us.tone, uPressed ? 'solid' : us.variant, uText, uAria, badgeAction, badgeIcon,
     );
   };
 

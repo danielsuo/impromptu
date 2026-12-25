@@ -10,6 +10,7 @@ export interface QueueHost {
   cancelAnimationFrame(id: number): void;
   requestIdleCallback?: ((cb: (d: IdleDeadlineLike) => void, opts?: { readonly timeout: number }) => number) | undefined;
   cancelIdleCallback?: ((id: number) => void) | undefined;
+  yieldMacrotask?: ((cb: () => void) => () => void) | undefined;
   setTimeout(cb: () => void, ms: number): number;
   clearTimeout(id: number): void;
   isHidden(): boolean;
@@ -28,7 +29,7 @@ export interface Ingestor<T = unknown> {
   push(tx: TxEnvelope<T>): number; reset(txSeq: number): void; dispose(): void;
 }
 export interface ScheduleOptions {
-  readonly paneId?: string; readonly key?: string; readonly signal?: AbortSignal;
+  readonly paneId?: string | undefined; readonly key?: string; readonly signal?: AbortSignal;
   readonly maxDepth?: number; readonly droppable?: boolean;
 }
 export interface QueueOptions {
@@ -70,6 +71,9 @@ function mkHost(o?: Partial<QueueHost>): QueueHost {
     cancelAnimationFrame: o?.cancelAnimationFrame ?? (g.cancelAnimationFrame ? (id) => g.cancelAnimationFrame(id) : cT),
     requestIdleCallback: o && 'requestIdleCallback' in o ? o.requestIdleCallback : g.requestIdleCallback?.bind(g),
     cancelIdleCallback: o && 'cancelIdleCallback' in o ? o.cancelIdleCallback : g.cancelIdleCallback?.bind(g),
+    yieldMacrotask: o && 'yieldMacrotask' in o ? o.yieldMacrotask : !o?.setTimeout && typeof MessageChannel === 'function'
+      ? (cb) => { const c = new MessageChannel(); const k = () => c.port1.close(); c.port1.onmessage = () => { k(); cb(); }; c.port2.postMessage(0); return k; }
+      : undefined,
     isHidden: o?.isHidden ?? (() => doc?.visibilityState === 'hidden'),
     onVisibilityChange: o?.onVisibilityChange ?? ((cb) => (doc ? (doc.addEventListener('visibilitychange', cb), () => doc.removeEventListener('visibilitychange', cb)) : () => {})),
     isInputPending: o?.isInputPending ?? (() => { try { return Boolean(g.navigator?.scheduling?.isInputPending?.()); } catch { return false; } }),
@@ -95,10 +99,10 @@ export function createIngestor<T>(o: IngestorOptions<T>): Ingestor<T> {
       let n = 0;
       batch(() => {
         for (let c: TxEnvelope<T> | undefined = tx; c && !x; c = buf.get(last + 1), c && buf.delete(last + 1)) {
-          last = c.txSeq; if (last > hi) hi = last; n++; o.onApply(c);
+          last = c.txSeq; n++; o.onApply(c);
         }
       });
-      if (n) fired = false;
+      fired = false;
       if (!buf.size) { stop(); hi = last; } else arm();
       return n;
     },
@@ -112,13 +116,13 @@ interface Bucket { m: Map<number, Task>; km: Map<string, Task>; sk: number; }
 
 export function createQueue(opts?: QueueOptions): Queue {
   const h = mkHost(opts?.host), bud = Math.max(0, opts?.frameBudgetMs ?? 6), stv = Math.max(1, opts?.starvationFrames ?? 3);
-  const fb = Math.max(0, opts?.idleFallbackMs ?? 250), slc = Math.max(1, opts?.idleSliceMs ?? 12);
+  const fb = Math.max(0, opts?.idleFallbackMs ?? 250); const slc = Math.max(1, opts?.idleSliceMs ?? 8);
   const ito = Math.max(fb, opts?.idleTimeoutMs ?? 1000), cap = Math.max(1, opts?.maxLaneDepth ?? 4096), hidMs = Math.max(0, opts?.hiddenFlushIntervalMs ?? 0);
   const mkB = (): Bucket => ({ m: new Map(), km: new Map(), sk: 0 });
-  const p0 = mkB(), p2 = mkB(), ps = new Map<string, Bucket>(), ord: string[] = [], dets = new Set<() => void>();
-  let id = 0, rr = 0, p1n = 0, drop = 0, frm = 0, pro = 0, yld = 0;
-  let x = false, mt = false, b0 = false, b1 = false, b2 = false;
-  let fId: number | null = null, iId: number | null = null, iRic = false, hId: number | null = null;
+  const p0 = mkB(); const p2 = mkB(); const ps = new Map<string, Bucket>(); const ord: Bucket[] = []; const dets = new Set<() => void>();
+  let id = 0; let rr = 0; let p1n = 0; let p0s = 0; let drop = 0; let frm = 0; let pro = 0; let yld = 0;
+  let x = false; let b0 = false; let b1 = false; let b2 = false;
+  let fId: number | null = null; let hId: number | null = null; let iStop: (() => void) | null = null;
 
   const fail = (e: unknown, l: QueueLane, p?: string): void => {
     if (opts?.onError) { try { opts.onError(e, l, p === DEF ? undefined : p); } catch { /* ignore */ } }
@@ -133,20 +137,18 @@ export function createQueue(opts?: QueueOptions): Queue {
     return true;
   };
   const run = (b: Bucket, l: QueueLane, p1: boolean): void => {
-    const t = b.m.values().next().value;
-    if (!t) return;
-    const f = t.fn;
-    if (del(t, b, p1) && f) { try { f(); } catch (e) { fail(e, l, t.p); } }
+    const t = b.m.values().next().value; const f = t?.fn;
+    if (t && del(t, b, p1) && f) { try { f(); } catch (e) { fail(e, l, t.p); } }
   };
   const stop = (): void => {
     if (fId !== null) { h.cancelAnimationFrame(fId); fId = null; }
     if (hId !== null) { h.clearTimeout(hId); hId = null; }
-    if (iId !== null) { (iRic && h.cancelIdleCallback ? h.cancelIdleCallback : h.clearTimeout)(iId); iId = null; }
+    iStop?.(); iStop = null;
   };
 
   const d0 = (): void => {
     if (x || b0 || !p0.m.size) return;
-    b0 = true; try { runInFlushEpoch(() => { while (!x && p0.m.size) run(p0, 'P0', false); }); } finally { b0 = false; }
+    b0 = true; p0s++; try { runInFlushEpoch(() => { while (!x && p0.m.size) run(p0, 'P0', false); }); } finally { b0 = false; }
   };
   const d1 = (all: boolean): void => {
     if (x || b1 || !p1n) return;
@@ -154,45 +156,51 @@ export function createQueue(opts?: QueueOptions): Queue {
     const t0 = h.now(), ran = new Set<Bucket>(); let did = false;
     try {
       runInFlushEpoch(() => {
-        if (!all) for (const b of ord.map((k) => ps.get(k)!).filter((p) => p.m.size && p.sk >= stv).sort((a, c) => c.sk - a.sk)) {
-          if (x || (did && h.now() - t0 >= bud)) break;
-          if (!b.m.size) continue;
-          b.sk = 0; pro++; ran.add(b); did = true; run(b, 'P1', true);
+        if (!all) {
+          for (const b of ord.filter((p) => p.m.size && p.sk >= stv).sort((a, c) => c.sk - a.sk)) {
+            if (x || (did && h.now() - t0 >= bud)) break;
+            if (!b.m.size) continue;
+            b.sk = 0; pro++; ran.add(b); did = true; run(b, 'P1', true);
+          }
         }
         while (!x && p1n && (all || !did || h.now() - t0 < bud)) {
           for (let i = 0; i < ord.length; i++) {
-            const j = (rr + i) % ord.length, b = ps.get(ord[j]!)!;
+            const j = (rr + i) % ord.length; const b = ord[j]!;
             if (b.m.size) { rr = (j + 1) % ord.length; b.sk = 0; ran.add(b); did = true; run(b, 'P1', true); break; }
           }
         }
-        if (!all) for (const b of ps.values()) if (b.m.size && !ran.has(b)) b.sk++;
+        if (!all) for (const b of ord) if (b.m.size && !ran.has(b)) b.sk++;
       });
     } finally { b1 = false; }
   };
-  const d2 = (dl: IdleDeadlineLike | null): void => {
-    if (x || b2 || !p2.m.size) return;
+  const d2 = (dl: IdleDeadlineLike | null): boolean => {
+    if (x || b2 || !p2.m.size) return false;
     b2 = true;
+    const t0 = h.now(); const s0 = p0s; let did = false;
     try {
       while (!x && p2.m.size) {
-        if (dl && (h.isInputPending() || (!dl.didTimeout && dl.timeRemaining() <= 1))) { yld++; break; }
-        run(p2, 'P2', false);
+        if (dl && (h.isInputPending() || (did && (p0s !== s0 || h.now() - t0 >= slc)) || (!dl.didTimeout && dl.timeRemaining() <= 1))) { yld++; break; }
+        run(p2, 'P2', false); did = true;
         if (dl?.didTimeout && dl.timeRemaining() <= 0) { yld++; break; }
       }
     } finally { b2 = false; }
+    return did && (!dl || (!dl.didTimeout && dl.timeRemaining() > 1));
   };
 
-  const a0 = (): void => { if (!x && !mt && !b0 && p0.m.size) { mt = true; queueMicrotask(() => { mt = false; d0(); a0(); }); } };
   const a1 = (): void => {
     if (x || b1 || !p1n) return;
     if (h.isHidden()) { if (hidMs > 0 && hId === null) hId = h.setTimeout(() => { hId = null; d0(); d1(false); a1(); }, hidMs); }
     else if (fId === null) fId = h.requestAnimationFrame(() => { fId = null; if (!x && !h.isHidden()) { d0(); d1(false); a1(); a2(); } });
   };
-  const a2 = (): void => {
-    if (x || b2 || iId !== null || !p2.m.size || h.isHidden()) return;
-    iRic = Boolean(h.requestIdleCallback);
-    iId = h.requestIdleCallback
-      ? h.requestIdleCallback((dl) => { iId = null; if (!x && !h.isHidden()) { d2(dl); a2(); } }, { timeout: ito })
-      : h.setTimeout(() => { iId = null; if (!x && !h.isHidden()) { const t0 = h.now(); d2({ didTimeout: false, timeRemaining: () => Math.max(0, slc - (h.now() - t0)) }); a2(); } }, fb);
+  const go2 = (dl?: IdleDeadlineLike): void => {
+    iStop = null;
+    if (!x && !h.isHidden()) a2(d2(dl ?? { didTimeout: false, timeRemaining: () => 2 }));
+  };
+  const a2 = (cont?: boolean): void => {
+    if (x || b2 || iStop || !p2.m.size || h.isHidden()) return;
+    if (cont && !p1n && h.yieldMacrotask && !h.isInputPending()) iStop = h.yieldMacrotask(go2);
+    else if (h.requestIdleCallback) { const n = h.requestIdleCallback(go2, { timeout: ito }); iStop = () => h.cancelIdleCallback?.(n); }
+    else { const n = h.setTimeout(go2, fb); iStop = () => h.clearTimeout(n); }
   };
   const unVis = h.onVisibilityChange(() => { if (!x) { stop(); if (!h.isHidden()) { d0(); d1(false); a1(); a2(); } else a1(); } });
 
@@ -222,14 +230,14 @@ export function createQueue(opts?: QueueOptions): Queue {
   const q: Queue = {
     schedule(lane, fn, o) {
       const p = o?.paneId ?? DEF;
-      if (lane === 'P0') return add(p0, p, fn, o, false, a0);
+      if (lane === 'P0') return add(p0, p, fn, o, false, d0);
       if (lane === 'P2') return add(p2, p, fn, o, false, a2);
-      let b = ps.get(p); if (!b) { ps.set(p, (b = mkB())); ord.push(p); }
+      let b = ps.get(p); if (!b) { ps.set(p, (b = mkB())); ord.push(b); }
       return add(b, p, fn, o, true, a1);
     },
     cancelPane(p) {
-      for (const b of [p0, p2]) for (const t of [...b.m.values()]) if (t.p === p) del(t, b, false);
-      const b = ps.get(p); if (b) { for (const t of [...b.m.values()]) del(t, b, true); b.sk = 0; }
+      for (const b of [p0, p2]) for (const t of b.m.values()) if (t.p === p) del(t, b, false);
+      const b = ps.get(p); if (b) { for (const t of b.m.values()) del(t, b, true); b.sk = 0; }
     },
     flushP0: d0,
     flushSync() {
@@ -242,7 +250,7 @@ export function createQueue(opts?: QueueOptions): Queue {
           if (c0) d0(); if (c1) d1(true); if (c2) d2(null);
         }
       });
-      if (!x) { a0(); a1(); a2(); }
+      if (!x) { d0(); a1(); a2(); }
     },
     createEffectScheduler(o) {
       let prev: EffectScheduler | null = null, ek = 0;
@@ -250,10 +258,10 @@ export function createQueue(opts?: QueueOptions): Queue {
       const s: EffectScheduler & { detach(): void } = {
         schedule(e: RunnableEffect) {
           if (x || e.disposed) return;
-          let key = keys.get(e);
-          if (!key) keys.set(e, (key = `\0e${++ek}`));
+          let key = e.key ?? keys.get(e);
+          if (key === undefined) keys.set(e, (key = `\0e${++ek}`));
           const w = new WeakRef(e);
-          q.schedule(e.lane, () => { const c = w.deref(); if (c && !c.disposed) c.run(); }, e.paneId !== undefined ? { paneId: e.paneId, key } : { key });
+          q.schedule(e.lane, () => { const c = w.deref(); if (c && !c.disposed) c.run(); }, { paneId: e.paneId, key });
         },
         detach() { if (dets.delete(s.detach)) { const c = setEffectScheduler(prev); if (c !== s) setEffectScheduler(c); } },
       };
@@ -266,8 +274,8 @@ export function createQueue(opts?: QueueOptions): Queue {
       if (x) return;
       x = true; stop(); unVis();
       for (const d of [...dets]) d();
-      for (const b of [p0, p2]) for (const t of [...b.m.values()]) del(t, b, false);
-      for (const b of ps.values()) for (const t of [...b.m.values()]) del(t, b, true);
+      for (const b of [p0, p2]) for (const t of b.m.values()) del(t, b, false);
+      for (const b of ord) for (const t of b.m.values()) del(t, b, true);
       ps.clear(); ord.length = 0;
     },
   };

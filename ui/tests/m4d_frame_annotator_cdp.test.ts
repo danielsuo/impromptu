@@ -2519,7 +2519,9 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
         });
         await b.registerTools([{ name: 'spoof', description: 'spoof', door: 'read', run: () => {
           b.send({ v: 1, type: 'frame.escape_focus', dir: 'prev', chord: 'Mod+Shift+p', nonce: '0'.repeat(32) });
+          b.send({ v: 1, type: 'frame.escape_focus', dir: 'prev', chord: 'Mod+2', nonce: '0'.repeat(32) });
           window.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', ctrlKey: true, bubbles: true }));
           return true;
         } }]);
         b.notifyReady();
@@ -2538,8 +2540,17 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
     };
     await focusGuest();
     await cdp!.eval(`document.getElementById('c-frame').callTool('spoof', {})`);
+    const isMacHost = await cdp!.eval<boolean>(`/mac|iphone|ipad|ipod/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''))`);
+    const pMod = isMacHost ? 4 : 2;
+    const wrongMod = isMacHost ? 2 : 4;
     await cdp!.pressKey('Escape', 'Escape', 229); // IME keyCode 229 ignored
     await cdp!.pressKey('P', 'KeyP', 229, 10); // IME keyCode 229 ignored
+    await cdp!.pressKey('2', 'Digit2', 229, pMod); // IME keyCode 229 ignored
+    await cdp!.pressKey('0', 'Digit0', 48, pMod); // sacred Mod+0 ignored
+    await cdp!.pressKey('@', 'Digit2', 50, pMod | 8); // Mod+Shift+2 ignored
+    await cdp!.pressKey('2', 'Digit2', 50, pMod | 1); // Mod+Alt+2 ignored
+    await cdp!.pressKey('2', 'Digit2', 50, 6); // Ctrl+Meta+2 ignored
+    await cdp!.pressKey('2', 'Digit2', 50, wrongMod); // wrong-platform modifier ignored
     await cdp!.pressKey('Escape', 'Escape', 27); // first Escape handled by guest
     await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
     assert.equal(await active(), 'iframe');
@@ -2553,22 +2564,25 @@ describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotat
       ['F6', 'F6', 117, 8],
       ['P', 'KeyP', 80, 10],
       ['F', 'KeyF', 70, 10],
+      ['1', 'Digit1', 49, pMod],
+      ['9', 'Digit9', 57, pMod],
     ] as const) {
       await focusGuest();
       await cdp!.pressKey(key, code, vk, mod);
       await cdp!.eval(`new Promise((r) => setTimeout(r, 30))`);
       assert.notEqual(await active(), 'iframe', `chord ${key} mod=${mod} must escape iframe`);
     }
-    assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f']);
+    assert.deepEqual(await cdp!.eval('window.__m1bChords'), ['Escape', 'F6', 'Shift+F6', 'Mod+Shift+p', 'Mod+Shift+f', 'Mod+1', 'Mod+9']);
     // Host-level isComposing guard when iframe itself holds focus.
     await cdp!.eval(`(() => {
       const fr = document.getElementById('c-frame').iframeElement;
       fr.focus();
       fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
       fr.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, isComposing: true, bubbles: true, cancelable: true }));
+      fr.dispatchEvent(new KeyboardEvent('keydown', { key: '2', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true }));
     })()`);
     assert.equal(await active(), 'iframe');
-    assert.equal((await cdp!.eval<string[]>('window.__m1bChords')).length, 5);
+    assert.equal((await cdp!.eval<string[]>('window.__m1bChords')).length, 7);
     await cdp!.eval(`document.getElementById('app').replaceChildren(); delete window.__m1bChords;`);
   });
 });

@@ -13,6 +13,7 @@ import {
   acquireChannelReadStore,
   countThreadUnread,
   getBusChannelMentions,
+  getBusChannelRawUnread,
   getBusChannelUnread,
   getBusReplySummary,
   isRootReadByThread,
@@ -22,12 +23,17 @@ import {
 import {
   EMPTY_MENTION_IDS,
   addUnreadReplies,
+  classifyAttentionBucket,
+  getRawUnreadCount,
   getUnreadMentions,
+  hasCountData,
   isDirectSelfMention,
+  sameIdSet,
   syncMarkReadControl,
   syncMountedUnreadMentions,
   syncThreadUnreadBadge,
 } from './mentions.js';
+import { readBusWaiting } from './waiting.js';
 export { syncMarkReadControl, syncThreadUnreadBadge };
 import {
   type PersistedThreadReadState,
@@ -70,7 +76,7 @@ export function watchBusThreadRead(bus: object, abortSignal: AbortSignal, onChan
   }, { signal: abortSignal });
 }
 
-/** Sums unread thread replies for the given channel root messages, optionally floored by bus rollup. */
+/** Sums genuinely unread thread replies (incl. unread waiting) for channel roots, floored by bus rollup. */
 export function countFeedChannelUnread(
   rootCount: number,
   channelMsgs: readonly Pick<GraphMessage, 'id'>[],
@@ -79,10 +85,10 @@ export function countFeedChannelUnread(
   channelId?: string,
 ): number {
   let n = rootCount;
-  if (threadCounts && threadCounts.size > 0) {
-    for (const m of channelMsgs) n += threadCounts.get(m.id) ?? 0;
+  if (threadCounts && hasCountData(threadCounts)) {
+    for (const m of channelMsgs) n += getRawUnreadCount(threadCounts, m.id);
   }
-  return bus && channelId ? Math.max(n, getBusChannelUnread(bus, channelId)) : n;
+  return bus && channelId ? Math.max(n, getBusChannelRawUnread(bus, channelId)) : n;
 }
 
 /** Sums unread direct mentions for the given channel roots + threads, floored by bus rollup. */
@@ -445,7 +451,7 @@ export function createThreadOpenRead(bus: object, store: ThreadReadStore): Threa
   };
 }
 
-/** Computes the per-root unread reply map for `swarm.feed` using the shared `countThreadUnread` rule. */
+/** Computes the per-root disjoint unread reply map for `swarm.feed` using the shared `countThreadUnread` rule. */
 export function computeFeedThreadUnread(
   graph: Pick<StoreGraphProjection, 'messagesById' | 'repliesByRoot' | 'replySummaries'>,
   store: ThreadReadStore,
@@ -454,6 +460,7 @@ export function computeFeedThreadUnread(
   selfId: string,
   filterReplies: (replies: readonly GraphMessage[]) => readonly GraphMessage[],
   channelId?: string,
+  waitingIds?: ReadonlySet<string>,
 ): ReadonlyMap<string, number> {
   const sums = graph.replySummaries;
   if (graph.repliesByRoot.size === 0 && (!sums || sums.size === 0)) return EMPTY_FEED_UNREAD;
@@ -461,7 +468,7 @@ export function computeFeedThreadUnread(
   const add = (rootId: string, replies: readonly ThreadReadMessage[], sum?: ReplySummary): void => {
     const cur = store.cursorFor(rootId, seedWm, channelId);
     const n = countThreadUnread(replies, cur, selfId, sum, graph.messagesById.get(rootId)?.seq);
-    if (n > 0) addUnreadReplies(next ??= new Map(), rootId, n, replies, cur, selfId, sum);
+    if (n > 0) addUnreadReplies(next ??= new Map(), rootId, n, replies, cur, selfId, sum, waitingIds);
   };
   for (const [rootId, raw] of graph.repliesByRoot) {
     const sum = sums?.get(rootId);
@@ -639,6 +646,7 @@ function countRootUnreads(
   cur: ThreadReadCursor | null,
   selfId: string,
   threadRead?: ThreadReadStore | null,
+  waitingIds?: ReadonlySet<string>,
 ): [number, number, ReadonlySet<string>] {
   if (!cur || !msgs.length) return [0, 0, EMPTY_MENTION_IDS];
   let count = 0;
@@ -654,7 +662,8 @@ function countRootUnreads(
       seen.add(m.id);
     }
     count++;
-    if (isDirectSelfMention(m, selfId)) {
+    const isW = Boolean(m.id && waitingIds?.has(m.id));
+    if (classifyAttentionBucket(isW, true, !isW && isDirectSelfMention(m, selfId)) === 'mention') {
       mentions++;
       if (m.id) (ids ??= new Set()).add(m.id);
     }
@@ -829,7 +838,8 @@ export function attachFeedChannelRead(opts: {
   };
 
   const recompute = (): void => {
-    [liveCount, liveMentions, liveMentionIds] = countRootUnreads(msgs, visitCh ? curFor(visitCh) : null, selfId, threadRead);
+    const vids = readBusWaiting(opts.bus, false)?.viewerIds;
+    [liveCount, liveMentions, liveMentionIds] = countRootUnreads(msgs, visitCh ? curFor(visitCh) : null, selfId, threadRead, vids);
     pendingUnread = liveCount > 0;
     if (!pendingUnread && divCur) divRead = true;
   };
@@ -1063,10 +1073,19 @@ export function attachFeedChannelRead(opts: {
   // Re-sync `onUnreadUi` once the sibling channel tracker publishes its updated bus rollup
   // (e.g. opening a 0-reply unread root where `threadUnread.counts` does not change).
   let initBus = false;
+  let prevVids: ReadonlySet<string> = EMPTY_MENTION_IDS;
   effect(() => {
     getBusChannelUnread(opts.bus, visitCh, true);
+    const vids = readBusWaiting(opts.bus, true)?.viewerIds ?? EMPTY_MENTION_IDS;
+    const waitChanged = !sameIdSet(prevVids, vids);
+    prevVids = vids;
     if (!initBus) { initBus = true; return; }
-    if (!inRender && visitCh && !sig.aborted) untrack(() => opts.onUnreadUi(liveCount));
+    if (!inRender && visitCh && !sig.aborted) {
+      untrack(() => {
+        if (waitChanged) { recompute(); syncMentionRows(); }
+        opts.onUnreadUi(liveCount);
+      });
+    }
   }, { signal: sig, owner: ctx.owner });
 
   const probeAcs = new Map<string, AbortController>();

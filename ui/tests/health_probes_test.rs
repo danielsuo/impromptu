@@ -157,7 +157,7 @@ async fn healthz_readyz_probes_and_sw_versioning() {
         "imp-sw-v2:",
         "imp-sw-v1:",
         "createSwController",
-        "IMM_RE",
+        r"assets\/[0-9a-f]{16}|(plugin-assets)\/",
         "widget_frame",
         "healthz",
         "readyz",
@@ -984,7 +984,7 @@ async fn ui_assets_overlay_live_updates_css_js_plugin_and_sse_without_restart() 
     assert_eq!(css1_304.status, 304);
     let bundle1 = raw_http(addr, "GET", &format!("/assets/{h1}/ui/bundle.css"), &[], None).await;
     assert_eq!(bundle1.status, 200);
-    assert!(bundle1.body().contains("--imp-overlay-marker: 111"));
+    assert!(bundle1.body().contains("--imp-overlay-marker:111"));
     for retired_wf in ["/widget_frame", "/widget_frame/foo"] {
         let wf = raw_http(addr, "GET", retired_wf, &[], None).await;
         assert_eq!(wf.status, 404, "retired {retired_wf} must return 404");

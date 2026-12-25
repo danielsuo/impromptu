@@ -148,14 +148,14 @@ additionalProperties = false
 "x-section" = "plugins.views"
 "x-category" = "plugins"
 "x-title" = "Views"
-"x-description" = "View Class & View Instance registry, local widgets/<slug>.view.json mirror sync, soft-close undo window, and .trash/ retention TTL."
+"x-description" = "View and instance registry, local widgets/<slug>.view.json mirror sync, soft-close undo window, and .trash/ retention TTL."
 "x-order" = 47
 "x-reload" = "hot"
 
 [groups.config_schema.properties]
 store_id = { type = ["string", "null"], minLength = 1, title = "Bound store ID", description = "Optional Store ID bound to view_* tools and views/* RPCs.", "x-reload" = "hot" }
 ui_dir = { type = ["string", "null"], minLength = 1, title = "UI assets directory", description = "Optional UI directory for confined widgets/<slug>.view.json mirrors, exports/, and .trash/ recovery.", "x-reload" = "hot" }
-trash_ttl_ms = { type = "integer", minimum = 1000, maximum = 7776000000, default = 604800000, title = "Trash retention TTL (ms)", description = "Retention window in milliseconds before trashed View Classes and view-owned data are purged (default 7 days).", "x-reload" = "hot" }
+trash_ttl_ms = { type = "integer", minimum = 1000, maximum = 7776000000, default = 604800000, title = "Trash retention TTL (ms)", description = "Retention window in milliseconds before trashed views and view-owned data are purged (default 7 days).", "x-reload" = "hot" }
 soft_close_ttl_ms = { type = "integer", minimum = 1000, maximum = 300000, default = 30000, title = "Instance soft-close undo TTL (ms)", description = "Undo window in milliseconds for soft-closed View Instances before final cleanup (default 30 seconds).", "x-reload" = "hot" }
 mirror_user_specs = { type = "boolean", default = true, title = "Mirror user ViewSpecs to disk", description = "Atomically mirror untainted Ring 3a user imp.view@1 specs to <ui_dir>/widgets/<slug>.view.json by spec_sha256.", "x-reload" = "hot" }
 
@@ -805,7 +805,7 @@ enabled = true
 [[ui.blocks]]
 kind = "views.catalog"
 title = "Views"
-description = "View Class catalog, multi-instance dashboard, inspector, and lifecycle controls."
+description = "Views catalog, multi-instance dashboard, inspector, and lifecycle controls."
 icon = "eye"
 cardinality = "singleton"
 
@@ -830,7 +830,7 @@ entry = "ui/dist/index.js"
 [[ui.blocks]]
 kind = "views.host"
 title = "View"
-description = "Runtime host, parameter/filter editor, and class inspector for a View Class or Instance."
+description = "Runtime host, parameter/filter editor, and inspector for a view or instance."
 icon = "eye"
 cardinality = "multi"
 
@@ -915,7 +915,7 @@ writes = ["views"]
 [[ui.pages]]
 id = "views"
 title = "Views"
-description = "Browse View Classes, compose multi-view dashboards, inspect revisions, and manage view lifecycles."
+description = "Browse views, compose multi-view dashboards, inspect revisions, and manage view lifecycles."
 icon = "eye"
 aria_label = "Views"
 nav = "primary"

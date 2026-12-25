@@ -7,7 +7,7 @@ import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { hasOpenOverlay, isEditableElement } from '@imp/core/focus.js';
 import { movePaneElement } from '@imp/core/layout.js';
-import { computed, effect, signal } from '@imp/core/reactive.js';
+import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
 import type { ImpBadge } from '@imp/components/badge.js';
@@ -95,6 +95,7 @@ import {
   positionThreadOnOpen,
 } from './feed_read.js';
 import { EMPTY_MENTION_IDS, syncThreadUnreadView } from './mentions.js';
+import { readThreadWaitingProj } from './waiting.js';
 import {
   TAG_SWARM_WAKE,
   type ThreadActivity,
@@ -487,8 +488,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       cur?: ThreadReadCursor | null,
       selfId?: string,
       msgs?: ReadonlyMap<string, GraphMessage>,
+      rootId = '',
     ): number => {
-      unreadMentionIds = syncThreadUnreadView(unreadBadge, wrap, feed, count, unreadMentionIds, replies, cur, selfId, msgs);
+      const wp = rootId ? untrack(() => readThreadWaitingProj(feed)) : undefined;
+      const waiting = rootId && wp ? (wp.viewerByThread.get(rootId)?.size ?? 0) : 0;
+      unreadMentionIds = syncThreadUnreadView(
+        unreadBadge, wrap, feed, count, unreadMentionIds, replies, cur, selfId, msgs, wp?.viewerIds, waiting,
+      );
       return unreadMentionIds.size;
     };
 
@@ -868,7 +874,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       readStore.setPinnedOpen(pinOwner, atBottom ? vm.rootId : '');
       if (openRead.sync(vm, override, openVis, atBottom) || atBottom) {
         if (atBottom && dividerCursor !== null) dividerWasRead = true;
-        syncHeaderUnread(0);
+        syncHeaderUnread(0, undefined, undefined, undefined, undefined, vm.rootId);
         syncThreadCrumb(vm);
       } else {
         const cur = readStore.cursorFor(vm.rootId, override, vm.rootChannel);
@@ -878,7 +884,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
           dividerWasRead = false;
           setUnreadDivider(findThreadUnreadBoundary(vm.rows, dividerCursor, vm.selfId)?.unreadAfterKey ?? null);
         }
-        syncThreadCrumb(vm, syncHeaderUnread(unread, vm.replies, cur, vm.selfId, vm.messagesById));
+        syncThreadCrumb(vm, syncHeaderUnread(unread, vm.replies, cur, vm.selfId, vm.messagesById, vm.rootId));
       }
     };
 
@@ -1099,8 +1105,13 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     effect(() => {
       const st = readStore.state.value;
       const override = bus.readOverride.value;
+      void readThreadWaitingProj(feed);
       const vm = viewModel.peek();
-      if (!vm.open || vm.missing || !vm.rootId || (st === null && override === null)) return;
+      if (!vm.open || vm.missing || !vm.rootId) return;
+      if (st === null && override === null) {
+        if (!vm.hydrating) syncHeaderUnread(0, undefined, undefined, undefined, undefined, vm.rootId);
+        return;
+      }
       if (!vm.hydrating && !entryCursorCaptured) {
         const cur = openRead.entryCursor(vm, override);
         if (cur !== null) {

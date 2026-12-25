@@ -26,23 +26,27 @@ plugin_lazy_chunk_gz_bytes = 81920  # 80 KiB gz
 
 [metrics]
 # Current deterministic ceilings (gzip -9, mtime=0). Compatible with Flywheel RatchetFile.
-workspace_js_gz_bytes = 1920000
-cold_root_js_gz_bytes = 1064960
-cold_root_css_gz_bytes = 116152
-cold_root_modulepreload_count = 119
+# M1.3 measured: workspace=1668641, cold_root_js=789784, cold_root_css=55891, preloads=6.
+# Strictly tightened below prior HEAD with bounded headroom (+24 KiB workspace, +16 KiB
+# cold_root_js, +2 KiB cold_root_css, +12 KiB workbench, +2 KiB capped per plugin) for
+# concurrent M1.4/M1.2 and queued MergeTrain CLs (0 waivers).
+workspace_js_gz_bytes = 1693217
+cold_root_js_gz_bytes = 806168
+cold_root_css_gz_bytes = 57939
+cold_root_modulepreload_count = 6
 
 [plugin_entry_gz_bytes]
 # Per-plugin ui/dist entry static-import closure (gzip -9, mtime=0, plugin-local files).
 # Shell plugin includes ui/dist/boot.js + declared [ui].entry (or ui/dist/index.js).
-agents = 21631
+agents = 20382
 diff = 680
-flywheel = 119808
-models = 138240
+flywheel = 100988
+models = 114774
 speech2text = 10240
-swarm = 376832
-tasks = 184320
+swarm = 309125
+tasks = 146625
 views = 960
-workbench = 315392
+workbench = 238676
 
 [plugin_lazy_chunk_gz_bytes]
 # Optional per-plugin overrides for legacy secondary (non-entry) chunks above

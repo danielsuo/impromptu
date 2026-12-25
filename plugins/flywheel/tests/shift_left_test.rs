@@ -4342,3 +4342,490 @@ pub fn class_restore(cls: &mut ViewClassBody) {
         assert!(!out.contains("class_restore"), "unexpected class_restore hit:\n{out}");
     }
 }
+
+#[test]
+fn doctor_plugin_host_head_seq_race_guard_rejects_racy_assertions() {
+    let Some(py_bin) = resolve_doctor_python_bin("#11t") else {
+        return;
+    };
+    let doctor_sh = find_doctor_sh_for_probe_guard()
+        .expect("could not locate verifiers/doctor.sh for #11t self-test");
+    let tmp = tempfile::tempdir().unwrap();
+    let (staged_doctor, ws, path_env) = stage_minimal_doctor_ws(tmp.path(), &doctor_sh, &["demo"]);
+
+    // 1. Clean baseline: safe patterns, comments/literals, non-PluginHost spawn_loop,
+    //    hot_reload=false unseeded config write, settle/shutdown boundaries,
+    //    <stack>/eval/tasks, and symlinks.
+    write_doctor_fixture_file(
+        &ws,
+        "ui/src/clean_head_seq_test.rs",
+        r#"
+fn make_plugin_record(name: &str, path: &str, enabled: bool) -> PluginRecord {
+    PluginRecord { name: name.into(), path: path.into(), enabled }
+}
+
+async fn start_inspector_ui() -> (TempDir, Store, Ui) {
+    Ui::start_seeded("inspector.db", |_, _| {}, |cfg| cfg).await
+}
+
+#[tokio::test]
+async fn same_tick_sync_and_resampled_after_await() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let seq_before = store.head_seq().unwrap();
+    store.table_put(&caller, &make_plugin_record("tasks", "/p", false), None, true).unwrap();
+    assert_eq!(store.head_seq().unwrap(), seq_before);
+    assert_eq!(raw_http(addr, "GET", "/api/tasks", &[], None).await.status, 404);
+
+    // Re-sampled after .await, no intervening .await before assertion (current_thread).
+    let seq_after_http = store.head_seq().unwrap();
+    store.table_put(&caller, &make_plugin_record("tasks", "/p", true), None, true).unwrap();
+    assert_eq!(store.head_seq().unwrap(), seq_after_http);
+    assert!(store.head_seq().unwrap() >= seq_before);
+    assert!(store.head_seq().unwrap() > 0);
+    let alias = seq_before;
+    assert_eq!(alias, seq_before);
+
+    // Filtered events_since and non-empty/lower-bound checks are safe.
+    let evs = store.events_since(seq_before, None).unwrap();
+    assert!(evs.iter().all(|e| e.kind == PLUGIN_STATUS_EVENT_KIND));
+    assert_eq!(evs.iter().filter(|e| e.kind != PLUGIN_STATUS_EVENT_KIND).count(), 0);
+    assert!(evs.iter().filter(|e| e.kind != "plugin.status").collect::<Vec<_>>().is_empty());
+    assert_eq!(evs.iter().filter(|e| e.kind.starts_with("table.")).count(), 0);
+    assert!(evs.iter().all(|e| !e.kind.starts_with("table.")));
+    assert!(evs.len() >= 0);
+    let mut kept = store.events_since(seq_before, None).unwrap();
+    kept.retain(|e| e.kind != PLUGIN_STATUS_EVENT_KIND);
+    assert!(kept.is_empty());
+    let filtered: Vec<_> = store
+        .events_since(seq_before, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "table.put")
+        .collect();
+    assert_eq!(filtered.len(), 0);
+
+    // Unawaited async block does not suspend caller on current_thread.
+    let seq_unawaited = store.head_seq().unwrap();
+    let _fut = async move { raw_http(addr, "GET", "/api/tasks", &[], None).await };
+    assert_eq!(store.head_seq().unwrap(), seq_unawaited);
+
+    // Shutdown clears live host; sampling afterwards is safe.
+    srv.shutdown().await;
+    let seq_post_stop = store.head_seq().unwrap();
+    store.table_put(&caller, &make_plugin_record("tasks", "/p", false), None, true).unwrap();
+    tokio::time::sleep(dur).await;
+    assert_eq!(store.head_seq().unwrap(), seq_post_stop);
+}
+
+#[tokio::test]
+async fn non_plugins_table_and_no_live_host() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let head = store.head_seq().unwrap();
+    store.table_put(&caller, &UiReadMarker { id: "m1".into() }, None, true).unwrap();
+    store.commit(&[], &[CommitOp::TablePut {
+        table: "misc_cache_notes".into(),
+        pk: "k".into(),
+        row: json!({}),
+        silent: true,
+    }]).unwrap();
+    raw_http(addr, "GET", "/api/tasks", &[], None).await;
+    assert_eq!(store.head_seq().unwrap(), head);
+    srv.shutdown().await;
+
+    // Without a live server/PluginHost, silent PluginRecord writes never race.
+    let s0 = store.head_seq().unwrap();
+    let rec = PluginRecord { name: "views".into(), path: "/v".into(), enabled: false };
+    store.table_put(&caller, &rec, None, true).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+}
+
+#[tokio::test]
+async fn non_plugin_host_spawn_loop_and_hot_reload_false() {
+    let train = PromoteTrain::new(store.clone());
+    train.clone().spawn_loop(stop.clone());
+    let s0 = store.head_seq().unwrap();
+    store.table_put(&caller, &make_plugin_record("tasks", "/p", false), None, true).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+
+    let (tmp, store, ui) = start_inspector_ui().await;
+    let head_before = store.head_seq().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let updated_cfg = "[plugins.unseeded_probe]\nenabled = true\npaths = []\n";
+    std::fs::write(&cfg_path, updated_cfg).unwrap();
+    std::fs::write(tmp.path().join("plugin.toml"), "name = \"unseeded_probe\"\n").unwrap();
+    ui.req("GET", "/api/inspect", None, 200).await;
+    let head_after = store.head_seq().unwrap();
+    assert_eq!(head_after, head_before);
+    ui.end().await;
+}
+
+#[tokio::test]
+async fn settled_via_reconcile_status_loop_end_and_cancel() {
+    let host = PluginHost::new(store.clone());
+    host.clone().spawn_loop(stop.clone());
+    store.table_put(&caller, &make_plugin_record("a", "/a", false), None, true).unwrap();
+    host.reconcile_once().await;
+    let s1 = store.head_seq().unwrap();
+    tokio::time::sleep(dur).await;
+    assert_eq!(store.head_seq().unwrap(), s1);
+
+    set_plugin_enabled(&store, &caller, "a", Some(true)).unwrap();
+    for _ in 0..20 {
+        if host.statuses().get("a").is_some_and(|st| st.state == PluginRunState::Stopped) {
+            break;
+        }
+        tokio::time::sleep(dur).await;
+    }
+    let s2 = store.head_seq().unwrap();
+    tokio::time::sleep(dur).await;
+    assert_eq!(store.head_seq().unwrap(), s2);
+
+    store.table_put(&caller, &make_plugin_record("b", "/b", false), None, true).unwrap();
+    stop.cancel();
+    let s3 = store.head_seq().unwrap();
+    tokio::time::sleep(dur).await;
+    assert_eq!(store.head_seq().unwrap(), s3);
+
+    let (_tmp, store2, ui) = start_inspector_ui().await;
+    set_plugin_enabled(&store2, &caller, "a", Some(false)).unwrap();
+    ui.end().await;
+    let s4 = store2.head_seq().unwrap();
+    tokio::time::sleep(dur).await;
+    assert_eq!(store2.head_seq().unwrap(), s4);
+}
+
+#[tokio::test]
+async fn comments_and_literals_ignored() {
+    // let srv = crate::start_server(cfg).await.unwrap();
+    // let s0 = store.head_seq().unwrap();
+    // set_plugin_enabled(&store, &caller, "x", Some(false)).unwrap();
+    // tick().await;
+    // assert_eq!(store.head_seq().unwrap(), s0);
+    let _snippet = "let srv = start_server(cfg).await; let s0 = store.head_seq().unwrap(); \
+        set_plugin_enabled(&store, &caller, \"x\", Some(false)); tick().await; \
+        assert_eq!(store.head_seq().unwrap(), s0);";
+}
+"#,
+    );
+
+    let bad_snippet = r#"
+#[tokio::test]
+async fn racy_external() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    set_plugin_enabled(&store, &caller, "x", Some(false)).unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+"#;
+    std::fs::create_dir_all(ws.join("acme/plugins")).unwrap();
+    write_doctor_fixture_file(&ws, "acme/eval/tasks/t1/tests/ignored_test.rs", bad_snippet);
+    #[cfg(unix)]
+    {
+        let ext = tmp.path().join("outside");
+        write_doctor_fixture_file(&ext, "bad_test.rs", bad_snippet);
+        std::fs::create_dir_all(ws.join("ui/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("acme/core/tests")).unwrap();
+        std::os::unix::fs::symlink(ext.join("bad_test.rs"), ws.join("ui/tests/sym_test.rs"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            ext.join("bad_test.rs"),
+            ws.join("acme/core/tests/sym_test.rs"),
+        )
+        .unwrap();
+    }
+
+    for ui_only in [false, true] {
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, ui_only, true);
+        assert!(ok, "clean #11t fixture must pass (ui_only={ui_only}):\n{out}");
+        assert!(
+            !out.contains("plugin-host-head-seq-race"),
+            "clean #11t fixture must emit no #11t finding/warning (ui_only={ui_only}):\n{out}"
+        );
+    }
+
+    // 2. Positive (racy) cases (zero legacy baseline): exact pre-fix api_tasks_test.rs shape
+    //    (only the post-.await assertion fails, not the same-tick one), sibling fn with
+    //    mutation before seq_before, aliases, indirect mutator helper + match arm,
+    //    multi_thread without .await, CommitOp::Table*, plugin_bridge mutators,
+    //    sync_meta().head_seq, seq + N, debug_assert_eq!, assert!(==),
+    //    unfiltered events_since, hot_reload=true config/manifest write, pre-reconcile seq,
+    //    inline #[cfg(test)], and downstream <stack> test file.
+    write_doctor_fixture_file(
+        &ws,
+        "ui/src/api_tasks_test.rs",
+        r#"
+fn make_plugin_record(name: &str, path: &str, enabled: bool) -> PluginRecord {
+    PluginRecord { name: name.into(), path: path.into(), enabled }
+}
+
+fn disable_via_helper(store: &Store, caller: &Caller) {
+    let rec = make_plugin_record("tasks", "/p", false);
+    store.table_put(caller, &rec, None, true).unwrap();
+}
+
+#[tokio::test]
+async fn tasks_cache_invalidates_on_config_silent_plugins_and_manifest_edits() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let seq_before = store.head_seq().unwrap();
+    store
+        .table_put(&human_caller(), &make_plugin_record("tasks", &plug_dir_s, false), None, true)
+        .unwrap();
+    assert_eq!(store.head_seq().unwrap(), seq_before);
+    assert_eq!(raw_http(addr, "GET", "/api/tasks", &[], None).await.status, 404);
+    store
+        .table_put(&human_caller(), &make_plugin_record("tasks", &plug_dir_s, true), None, true)
+        .unwrap();
+    assert_eq!(store.head_seq().unwrap(), seq_before);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn sibling_unbaselined_fn() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let rec = make_plugin_record("tasks", "/p", false);
+    store.table_put(&caller, &rec, None, true).unwrap();
+    // Mutation occurred BEFORE seq_before, still unsettled across .await.
+    let seq_before = store.head_seq().unwrap();
+    raw_http(addr, "GET", "/api/tasks", &[], None).await;
+    let seq_after = store.head_seq().unwrap();
+    assert_eq!(seq_after, seq_before);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn b_match_and_indirect_helper() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    match flag {
+        true => {
+            disable_via_helper(&store, &caller);
+        }
+        false => {}
+    }
+    raw_http(addr, "GET", "/api/tasks", &[], None).await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+"#,
+    );
+
+    write_doctor_fixture_file(
+        &ws,
+        "ui/tests/b_races_test.rs",
+        r#"
+async fn boot_ui() -> (Store, Ui) {
+    Ui::start_seeded("t.db", |_, _| {}, |cfg| cfg).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b_multi_thread_no_await() {
+    let srv = crate::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    let rec = PluginRecord { name: "p".into(), path: "/p".into(), enabled: false };
+    store.table_put(&caller, &rec, None, true).unwrap();
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn b_commit_op_table_put_and_sync_meta() {
+    let (store, ui) = boot_ui().await;
+    let m0 = store.sync_meta().unwrap();
+    store.commit(&[], &[CommitOp::TablePut {
+        table: "plugins".into(),
+        pk: "p".into(),
+        row: json!({}),
+        silent: true,
+    }]).unwrap();
+    ui.req("GET", "/api/tasks", None, 200).await;
+    debug_assert_eq!(store.sync_meta().unwrap().head_seq, m0.head_seq);
+    ui.end().await;
+}
+
+#[tokio::test]
+async fn b_commit_op_schema_patch_and_offset() {
+    let (store, ui) = boot_ui().await;
+    let s0 = store.head_seq().unwrap();
+    store.commit(&[], &[CommitOp::TablePatch {
+        table: PluginRecord::SCHEMA.name.into(),
+        pk: "p".into(),
+        patch: json!({"enabled": false}),
+    }]).unwrap();
+    ui.req("GET", "/api/tasks", None, 200).await;
+    assert!(store.head_seq().unwrap() == s0 + 1);
+    ui.end().await;
+}
+
+#[tokio::test]
+async fn b_commit_op_delete_and_events_since() {
+    let (store, ui) = boot_ui().await;
+    let s0 = store.head_seq().unwrap();
+    store.commit(&[], &[CommitOp::TableDelete {
+        table: "plugins".to_string(),
+        pk: "p".into(),
+    }]).unwrap();
+    ui.req("GET", "/api/tasks", None, 200).await;
+    let evs = store.events_since(s0, None).unwrap();
+    assert!(evs.is_empty());
+    assert_eq!(evs.len(), 0);
+    ui.end().await;
+}
+
+#[tokio::test]
+async fn b_bridge_mutators_and_pre_reconcile() {
+    let host = PluginHost::new(store.clone());
+    host.clone().spawn_loop(stop.clone());
+    let s0 = store.head_seq().unwrap();
+    upsert_plugin_spec(&store, &caller, &spec, false, "config").unwrap();
+    host.reconcile_once().await;
+    assert_eq!(store.head_seq().unwrap(), s0 + 1);
+
+    let s1 = store.head_seq().unwrap();
+    seed_plugins_into_store(&store, &caller, &specs).unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s1);
+
+    host.reconcile_once().await;
+    let s2 = store.head_seq().unwrap();
+    remove_plugin(&store, &caller, "p").unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s2 + 1);
+
+    host.reconcile_once().await;
+    let s3 = store.head_seq().unwrap();
+    prune_retired_builtin_plugins(&store, &caller, &[]).unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s3);
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn b_hot_reload_config_write() {
+    let mut cfg = ServerConfig::new(&db_path);
+    cfg.hot_reload = true;
+    let cfg_path = tmp.path().join("config.toml");
+    cfg.config_path = Some(cfg_path.clone());
+    let srv = crate::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    std::fs::write(&cfg_path, "[plugins.extra]\nenabled = false\npaths = []\n").unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn b_hot_reload_manifest_write() {
+    let mut cfg = ServerConfig::new(&db_path);
+    cfg.hot_reload = true;
+    let srv = crate::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    std::fs::write(tmp.path().join("plugin.toml"), "name = \"extra\"\n").unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+"#,
+    );
+
+    write_doctor_fixture_file(
+        &ws,
+        "plugins/demo/src/b_inline_cfg.rs",
+        r#"
+pub fn helper() {}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn b_inline_cfg_test_race() {
+        let host = PluginHost::new(store.clone());
+        host.spawn_loop(stop.clone());
+        let s0 = store.head_seq().unwrap();
+        set_plugin_enabled(&store, &caller, "demo", Some(false)).unwrap();
+        tick().await;
+        assert_eq!(store.head_seq().unwrap(), s0 + 1);
+    }
+}
+"#,
+    );
+
+    write_doctor_fixture_file(
+        &ws,
+        "acme/core/tests/b_stack_race_test.rs",
+        r#"
+#[tokio::test]
+async fn b_stack_race() {
+    let srv = impromptu_ui::start_server(cfg).await.unwrap();
+    let s0 = store.head_seq().unwrap();
+    set_plugin_enabled(&store, &caller, "ext", Some(false)).unwrap();
+    tick().await;
+    assert_eq!(store.head_seq().unwrap(), s0);
+    srv.shutdown().await;
+}
+"#,
+    );
+
+    let ui_needles = [
+        "[plugin-host-head-seq-race]",
+        "tasks_cache_invalidates_on_config_silent_plugins_and_manifest_edits",
+        "sibling_unbaselined_fn",
+        "b_match_and_indirect_helper",
+        "b_multi_thread_no_await",
+        "b_commit_op_table_put_and_sync_meta",
+        "b_commit_op_schema_patch_and_offset",
+        "b_commit_op_delete_and_events_since",
+        "b_bridge_mutators_and_pre_reconcile",
+        "b_hot_reload_config_write",
+        "b_hot_reload_manifest_write",
+    ];
+    for strict in [true, false] {
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, true, strict);
+        assert!(!ok, "racy #11t UI fixture must fail in --ui-only (strict={strict}):\n{out}");
+        for needle in ui_needles {
+            assert!(
+                out.contains(needle),
+                "expected --ui-only (strict={strict}) to report {needle:?}:\n{out}"
+            );
+        }
+        assert_eq!(
+            out.matches("tasks_cache_invalidates_on_config_silent_plugins_and_manifest_edits")
+                .count(),
+            1,
+            "expected only the post-.await assertion reported (strict={strict}):\n{out}"
+        );
+        assert_eq!(
+            out.matches("b_bridge_mutators_and_pre_reconcile").count(),
+            4,
+            "expected all 4 bridge-mutator assertions reported (strict={strict}):\n{out}"
+        );
+        assert_eq!(
+            out.matches("b_commit_op_delete_and_events_since").count(),
+            2,
+            "expected both unfiltered events_since assertions reported (strict={strict}):\n{out}"
+        );
+        for absent in ["clean_head_seq_test.rs", "ignored_test.rs", "sym_test.rs"] {
+            assert!(!out.contains(absent), "unexpected hit on {absent} (ui_only):\n{out}");
+        }
+
+        let (ok, out) = run_doctor_cmd(&staged_doctor, &ws, &py_bin, &path_env, false, strict);
+        assert!(!ok, "racy #11t fixture must fail in full mode (strict={strict}):\n{out}");
+        for needle in ui_needles {
+            assert!(
+                out.contains(needle),
+                "expected full mode (strict={strict}) to report {needle:?}:\n{out}"
+            );
+        }
+        for needle in ["b_inline_cfg_test_race", "b_stack_race_test.rs", "b_stack_race"] {
+            assert!(
+                out.contains(needle),
+                "expected full mode (strict={strict}) to report {needle:?}:\n{out}"
+            );
+        }
+        for absent in ["clean_head_seq_test.rs", "ignored_test.rs", "sym_test.rs"] {
+            assert!(!out.contains(absent), "unexpected hit on {absent} (full):\n{out}");
+        }
+    }
+}

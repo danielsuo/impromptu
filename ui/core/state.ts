@@ -158,6 +158,7 @@ export interface UiState {
   dismissOp(clientOpId: string): void;
   readonly outbox: ReadonlySignal<readonly OutboxEntry[]>;
   local<T extends JsonValue>(scope: 'transient' | 'persisted' | 'url', key: string, fallback: T): Signal<T>;
+  clearLocalPrefix?(scope: 'transient' | 'persisted', prefix: string, exact?: boolean): number;
 }
 export interface StateController extends UiState {
   readonly ready: Promise<void>;
@@ -562,6 +563,7 @@ export function createState(cfg: StateOptions): StateController {
       safe(tLk(async () => { r = !0; s = await drain(a); })).finally(() => (tt = !1, r ? ((s || !live()) && hP() && post({ tab: y }), eh && kick(eh > 1)) : live() && (hP() || t) && armR(100, t)));
     },
     setL = (n: string, e?: JsonValue, r?: boolean) => { e === U && !r ? delete k[n] : k[n] = e!; let t = eb.get('p' + n); t && (t[0].value = e === U ? t[1] : e); },
+    pL = (e: string, n?: JsonValue) => (setL(e, n, !b), !t && (safe(o?.saveLocal(e, n)).then(() => !t && pub()), post({ tab: y, key: e, val: n }))),
     wipe = (s?: boolean) => {
       s && !t && (t = 1); es && (es.onmessage = N, s && post({ tab: y, purge: s }), es.close(), es = N);
       n++; ev++; sep++; ex?.abort(); ex = g = clr(g); j = clr(j); eu = clr(eu);
@@ -799,10 +801,16 @@ export function createState(cfg: StateOptions): StateController {
           get value() { return a.value as T; },
           set value(c: T) {
             let s = SC(c), n = eq(s, i) ? U : s; a.value = s;
-            r === 'p' ? (setL(e, n, !b), !t && (safe(o?.saveLocal(e, n)).then(() => !t && pub()), post({ tab: y, key: e, val: n }))) : r === 'u' && !t && ec?.write(e, n === U ? N : isS(i) && isS(n) ? n : JSON.stringify(n));
+            r === 'p' ? pL(e, n) : r === 'u' && !t && ec?.write(e, n === U ? N : isS(i) && isS(n) ? n : JSON.stringify(n));
           },
           peek: () => a.peek() as T,
         };
+      },
+      clearLocalPrefix(s, p, x) {
+        let r = s[0]!, n = 0, m = (e: string) => p && (x ? e === p : e.startsWith(p));
+        if (r === 'p') for (let e of K(k)) k[e] !== U && m(e) && (pL(e), n++);
+        for (let [e, [a, i]] of eb) if (e[0] === r && m(e.slice(1)) && !eq(a.peek(), i)) { r === 'p' ? pL(e.slice(1)) : (a.value = SC(i)); n++; }
+        return n;
       },
       flushCheckpoint: fCp,
       async purgeAll() { batch(() => (wipe(!0), setP('offline'))); try { G.sessionStorage?.clear(); } catch {} await safe(o?.purge()); await safe(cfg.onPurge?.()); },

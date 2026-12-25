@@ -330,7 +330,10 @@ const HARNESS_HTML = `<!doctype html>
         }));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       },
-      refreshSummary: () => tasksHandle.watcher.refresh(true),
+      refreshSummary: async () => {
+        await tasksHandle.watcher.refresh(true);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      },
       tasksSummaryPath,
       registerDetailForScrollTest: () => {
         const syncSig = reactiveMod.signal({ state: 'live', lastSeq: 1, pendingOps: 0, storeId: 'default', lastError: null });
@@ -912,6 +915,7 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
       await evalJs(cdp, `window.__tasksM21.setViewsSlot(${JSON.stringify(hasViews)})`);
       const expectedSlots = [
         'chat',
+        'drafts',
         'tasks',
         ...(hasFlywheel ? ['flywheel'] : []),
         'agents',
@@ -1015,7 +1019,8 @@ describe('Tasks M2.1 CDP 4-viewport (6 & 7 slots) & badge geometry', { skip: !CH
 
           const tag = `${slotCount}-slot ${vp.w}x${vp.h} (${counts.label})`;
           assert.equal(audit.mode, vp.expectMode, `${tag} mode`);
-          assert.deepEqual(audit.slotIds, expectedSlots, `${tag} nav slot order`);
+          const expectedVisible = vp.expectMode === 'bottom' ? expectedSlots.slice(0, 7) : expectedSlots;
+          assert.deepEqual(audit.slotIds, expectedVisible, `${tag} nav slot order`);
           assert.ok(audit.overflowX <= 0, `${tag} overflowX=${audit.overflowX}`);
           const expectedMinTap = vp.w < 1024 ? 44 : 34;
           assert.ok(

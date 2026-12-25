@@ -180,6 +180,7 @@ function mountFakeController(
       signal?: AbortSignal,
     ) => () => void;
     chromeSummary?: { readonly value: unknown; peek(): unknown };
+    registeredViews?: readonly string[];
   } = {},
 ) {
   let cbs: Callbacks = {};
@@ -210,6 +211,15 @@ function mountFakeController(
     defaultView: fakeWin,
     visibilityState: 'visible',
     createElement() { return fakeView; },
+    ...(extra.registeredViews
+      ? {
+          querySelector(sel: string) {
+            if (sel === '[data-wb-view]') return extra.registeredViews!.length > 0 ? {} : null;
+            const m = /^\[data-wb-view="([^"]+)"\]/.exec(sel);
+            return m && extra.registeredViews!.includes(m[1]!) ? {} : null;
+          },
+        }
+      : {}),
     addEventListener(type: string, fn: (ev: Event) => void) {
       let s = docListeners.get(type);
       if (!s) docListeners.set(type, (s = new Set()));
@@ -311,8 +321,14 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
 
     assert.equal(fwMod.normalizeFlywheelWindow('7D'), '7d');
     assert.equal(fwMod.normalizeFlywheelWindow('bogus'), '24h');
-    assert.equal(fwMod.normalizeFlywheelSection('trends'), 'trends');
+    assert.equal(fwMod.normalizeFlywheelSection('sources'), 'sources');
+    assert.equal(fwMod.normalizeFlywheelSection('auto-fixing'), 'auto-fixing');
+    assert.equal(fwMod.normalizeFlywheelSection('health'), 'health');
+    assert.equal(fwMod.normalizeFlywheelSection('triage'), 'attention');
     assert.equal(fwMod.normalizeFlywheelSection('', 'triage'), 'attention');
+    assert.equal(fwMod.normalizeFlywheelSection('trends'), '');
+    assert.equal(fwMod.normalizeFlywheelSection('items'), '');
+    assert.equal(fwMod.normalizeFlywheelSection('pipeline'), '');
     assert.equal(fwMod.normalizeFlywheelSection('bogus'), '');
     for (const ok of [
       '/api/flywheel/control',
@@ -348,6 +364,9 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
         assert.equal(c.plugin, 'flywheel');
         assert.equal(c.pageHooks[0].id, 'flywheel');
         assert.deepEqual(c.pageHooks[0].parseSlashArgs?.('4d'), { window: '4d' });
+        assert.deepEqual(c.pageHooks[0].parseSlashArgs?.('sources'), { section: 'sources' });
+        assert.deepEqual(c.pageHooks[0].parseSlashArgs?.('triage'), { section: 'attention' });
+        assert.deepEqual(c.pageHooks[0].parseSlashArgs?.('pipeline'), { section: 'pipeline' });
         assert.deepEqual(c.pageHooks[0].parseSlashArgs?.('ui'), { scope: 'ui' });
         assert.deepEqual(c.pageHooks[0].parseSlashArgs?.(''), {});
         return () => {};
@@ -427,286 +446,25 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(danger.count, 2);
   });
 
-  it('reconciles queued partition algebraically and builds exact KPI explain content for every tile + @rev', () => {
-    const dash = mkDash();
-    const part = fwMod.reconcileQueuedPartition(dash.summary);
-    assert.deepEqual(part, { ready: 2, dagWaiting: 3, attentionBlocked: 1, stopped: 0, total: 6 });
-    assert.equal(part.ready + part.dagWaiting + part.attentionBlocked + part.stopped, part.total);
-
-    const qInfo = fwMod.buildKpiExplainContent(dash, 'queued', null);
-    assert.equal(qInfo.title, 'Queued');
-    assert.ok(qInfo.rows.some((r) => /ready/i.test(r.label) && r.value.includes('2')));
-    assert.ok(qInfo.rows.some((r) => /dep|dag/i.test(r.label) && r.value.includes('3')));
-    assert.ok(qInfo.rows.some((r) => /attention|blocked/i.test(r.label) && r.value.includes('1')));
-    assert.match(qInfo.scope, /24h/);
-
-    for (const id of ['in_flight', 'approved', 'promoting', 'landed', 'cycle', 'revision'] as const) {
-      const info = fwMod.buildKpiExplainContent(dash, id, null);
-      assert.ok(info.title.length > 0);
-      assert.ok(info.headline.length > 0);
-      assert.ok(info.definition.length > 0);
-      assert.ok(info.rows.length >= 2, `KPI ${id} must explain its components`);
-    }
-    const revInfo = fwMod.buildKpiExplainContent(dash, 'revision', null);
+  it('builds exact live revision KPI explain content including fast-path delta', () => {
+    const dash = mkDash({
+      summary: {
+        ...mkDash().summary,
+        live_promoted_rev: 412,
+        last_promoted_binary_rev: 408,
+        promoting_target_tip: 415,
+      },
+    });
+    const revInfo = fwMod.buildKpiExplainContent(dash, 'revision');
+    assert.equal(revInfo.title, 'Live Revision');
     assert.match(revInfo.headline, /412/);
+    assert.equal(revInfo.scope, 'Live runtime provenance');
+    assert.equal(revInfo.rows.find((r) => r.label === 'Live compiled binary')?.value, '@408');
+    assert.equal(revInfo.rows.find((r) => r.label === 'Next promoting tip')?.value, '@415');
+    assert.match(revInfo.rows.find((r) => r.label === 'Fast-path delta')?.value ?? '', /@412 ahead of binary @408/);
   });
 
-  it('describes every lane and cycle KPI with role, current-state meaning, and honest — when missing', () => {
-    const describeLane = (fwMod as Record<string, unknown>)['describeFlywheelLane'] as
-      | ((d: ReturnType<typeof mkDash>, id: 'breaker' | 'workers' | 'submit' | 'promote' | 'train') => {
-          id: string;
-          tone: string;
-          shortVal: string;
-          fullVal: string;
-          statusLabel: string;
-          description: string;
-        })
-      | undefined;
-    assert.equal(typeof describeLane, 'function', 'describeFlywheelLane is exported');
-
-    const now = 1_700_000_000_000;
-    const active = mkDash({
-      window: '6h',
-      now_ms: now,
-      summary: {
-        ...mkDash().summary,
-        workers_active: 3,
-        workers_max: 6,
-        reviewers_active: 1,
-        approved: 1,
-        submitted: 4,
-        live_promoted_rev: 1000000412,
-        promoting_target_tip: 1000000419,
-        cycle_sample_count: 12,
-        median_cycle_ms: 8_160_000,
-        p90_cycle_ms: 25_440_000,
-      },
-      lane_health: {
-        submit_lane: {
-          state: 'running',
-          paused: false,
-          queued: 1,
-          active_prep: { batch_id: '1647', phase: 'verifying' },
-        },
-        promote_lane: {
-          state: 'promoting',
-          paused: false,
-          promoting: 4,
-          live_promoted_rev: 1000000412,
-          target_tip: 1000000419,
-        },
-        circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0, circuit_open: false },
-        merge_train: {
-          window: '6h',
-          batches_assembled: 14,
-          batches_submitted: 6,
-          batches_promoted: 11,
-          pass_pct: 42.9,
-        },
-      },
-    });
-
-    const wrk = describeLane!(active, 'workers');
-    assert.equal(wrk.tone, 'accent');
-    assert.equal(wrk.shortVal, '3/6 · 1 rev');
-    assert.equal(wrk.fullVal, '3/6 · 1 rev');
-    assert.equal(wrk.statusLabel, '3/6 active');
-    assert.match(wrk.description, /workers and reviewers.*3 of 6 workers active.*1 reviewer active/i);
-
-    const sub = describeLane!(active, 'submit');
-    assert.equal(sub.tone, 'warn', 'low folded merge-train pass rate (<70%) surfaces warn on Submit');
-    assert.equal(sub.shortVal, '#1647 · 43%');
-    assert.equal(sub.fullVal, '#1647 verifying · 43% clean');
-    assert.equal(sub.statusLabel, 'running');
-    assert.match(sub.description, /Batches, verifies, and lands approved changes\..*#1647.*verifying.*1 queued.*43% clean \(6\/14\)/);
-
-    const subHealthy = describeLane!(
-      mkDash({
-        ...active,
-        lane_health: {
-          ...active.lane_health,
-          merge_train: { window: '6h', batches_assembled: 10, batches_submitted: 9, batches_promoted: 9, pass_pct: 90 },
-        },
-      }),
-      'submit',
-    );
-    assert.equal(subHealthy.tone, 'accent');
-    assert.equal(subHealthy.fullVal, '#1647 verifying · 90% clean');
-
-    const subNoTrain = describeLane!(
-      mkDash({
-        ...active,
-        lane_health: { submit_lane: active.lane_health!.submit_lane },
-      }),
-      'submit',
-    );
-    assert.equal(subNoTrain.tone, 'accent');
-    assert.equal(subNoTrain.shortVal, '#1647');
-    assert.equal(subNoTrain.fullVal, '#1647 verifying · 1 queued');
-
-    const prom = describeLane!(active, 'promote');
-    assert.equal(prom.tone, 'accent');
-    assert.equal(prom.shortVal, '4 active');
-    assert.equal(prom.fullVal, 'live @1000000412 → @1000000419');
-    assert.match(prom.description, /Canary-checks landed changes and rolls them out live\..*4 changes.*@1000000419/);
-
-    const brk = describeLane!(active, 'breaker');
-    assert.equal(brk.tone, 'ok');
-    assert.equal(brk.shortVal, 'OK');
-    assert.match(brk.description, /dispatch.*repeated failures\..*Closed \(OK\)/i);
-
-    const trn = describeLane!(active, 'train');
-    assert.equal(trn.tone, 'warn');
-    assert.equal(trn.shortVal, '11 · 43%');
-    assert.equal(trn.fullVal, '11 promoted · 43% clean');
-    assert.match(trn.statusLabel, /43%.*Low/);
-    assert.match(trn.description, /batch.*43%.*6\/14.*70%/i);
-
-    // Fault, backoff, manual-pause (circuit_open + state='paused'), tripped, and null pass_pct states.
-    const degraded = mkDash({
-      window: '6h',
-      now_ms: now,
-      lane_health: {
-        submit_lane: { state: 'baseline_red', queued: 2, baseline_red: { rev: 500 } },
-        promote_lane: { state: 'blocked', promoting: 1, blocked_culprit_rev: 991 },
-        circuit_breaker: { state: 'paused', label: 'Paused', parked_count: 0, circuit_open: true, external_pause_active: true },
-        merge_train: { batches_assembled: 3, batches_submitted: 0, batches_promoted: 2, pass_pct: null },
-      },
-    });
-    assert.equal(describeLane!(degraded, 'submit').tone, 'danger');
-    assert.match(describeLane!(degraded, 'submit').description, /Baseline checks are failing/);
-    assert.equal(describeLane!(degraded, 'promote').tone, 'danger');
-    assert.equal(describeLane!(degraded, 'promote').shortVal, 'Blocked');
-    assert.match(describeLane!(degraded, 'promote').description, /@991.*override/i);
-    assert.equal(describeLane!(degraded, 'breaker').tone, 'warn', 'manual pause is warn, not tripped danger');
-    assert.equal(describeLane!(degraded, 'breaker').shortVal, 'Paused');
-    const nullPct = describeLane!(degraded, 'train');
-    assert.equal(nullPct.fullVal, '2 promoted · — clean', 'null pass_pct never fabricates 0%');
-    assert.match(nullPct.description, /pass rate —/);
-
-    const tripped = mkDash({
-      now_ms: now,
-      lane_health: {
-        submit_lane: { state: 'backoff', queued: 1, backoff_until_ms: now + 90_000 },
-        circuit_breaker: { state: 'open', label: 'Open', parked_count: 2, circuit_open: true },
-        merge_train: { batches_assembled: 0, batches_submitted: 0, batches_promoted: 0, pass_pct: null },
-      },
-    });
-    assert.match(describeLane!(tripped, 'submit').description, /Backoff.*1m 30s/);
-    assert.equal(describeLane!(tripped, 'breaker').tone, 'danger');
-    assert.match(describeLane!(tripped, 'breaker').description, /P0.*2 parked/);
-    const pausedOpen = mkDash({
-      lane_health: {
-        circuit_breaker: { state: 'paused_breaker_open', label: 'Paused (breaker open)', parked_count: 1, circuit_open: true, external_pause_active: true },
-      },
-    });
-    assert.equal(describeLane!(pausedOpen, 'breaker').tone, 'danger');
-    assert.match(describeLane!(pausedOpen, 'breaker').description, /Paused and open.*held until reset.*1 parked/);
-    assert.equal(describeLane!(tripped, 'train').shortVal, '—');
-    assert.match(describeLane!(tripped, 'train').description, /No batches assembled.*—/);
-
-    // Missing lane_health & missing cycle samples report '—' honestly (never fake ok/0%).
-    const missing = mkDash({
-      window: '6h',
-      summary: {
-        ...mkDash().summary,
-        submitted: 0,
-        live_promoted_rev: null,
-        promoting_target_tip: null,
-        cycle_sample_count: 0,
-        median_cycle_ms: null,
-        p90_cycle_ms: null,
-      },
-      lane_health: undefined,
-    });
-    for (const id of ['breaker', 'workers', 'submit', 'promote', 'train'] as const) {
-      const info = describeLane!(missing, id);
-      assert.equal(info.tone, 'neutral', `${id} missing tone is neutral`);
-      assert.equal(info.shortVal, '—', `${id} missing shortVal is —`);
-      assert.equal(info.fullVal, '—', `${id} missing fullVal is —`);
-      assert.equal(info.statusLabel, '—', `${id} missing statusLabel is —`);
-      assert.match(info.description, /—/, `${id} missing description notes —`);
-    }
-
-    // Partial/unconfigured/NaN/full/idle/stale worker pool telemetry never fabricates 0.
-    const wrkNoMax = describeLane!(
-      mkDash({ summary: { ...mkDash().summary, workers_active: 2, workers_max: 0, reviewers_active: undefined } }),
-      'workers',
-    );
-    assert.equal(wrkNoMax.tone, 'accent');
-    assert.equal(wrkNoMax.fullVal, '2/— · — rev');
-    assert.doesNotMatch(wrkNoMax.fullVal, /\/0|0 rev/);
-    const wrkMaxOnly = describeLane!(
-      mkDash({ summary: { ...mkDash().summary, workers_active: Number.NaN, workers_max: 4, reviewers_active: -1 } }),
-      'workers',
-    );
-    assert.equal(wrkMaxOnly.tone, 'neutral');
-    assert.equal(wrkMaxOnly.fullVal, '—/4 · — rev');
-    const wrkIdle = describeLane!(
-      mkDash({ summary: { ...mkDash().summary, workers_active: 0, workers_max: 4, reviewers_active: 0 } }),
-      'workers',
-    );
-    assert.equal(wrkIdle.tone, 'ok');
-    assert.equal(wrkIdle.fullVal, '0/4 · 0 rev');
-    assert.equal(wrkIdle.statusLabel, 'Idle');
-    const wrkFull = describeLane!(
-      mkDash({ summary: { ...mkDash().summary, workers_active: 4, workers_max: 4, reviewers_active: 2 } }),
-      'workers',
-    );
-    assert.equal(wrkFull.tone, 'warn');
-    assert.equal(wrkFull.statusLabel, '4/4 full');
-    const wrkStale = describeLane!(
-      mkDash({
-        summary: { ...mkDash().summary, workers_active: 1, workers_max: 4, reviewers_active: 0 },
-        executors: [{ id: 'ext', label: 'Ext', available: true, stale: true, active_count: 1, landed_count: 0, changes_per_hr: 0 }],
-      }),
-      'workers',
-    );
-    assert.equal(wrkStale.tone, 'warn');
-    assert.match(wrkStale.description, /stale/i);
-
-    const cycActive = fwMod.buildKpiExplainContent(active, 'cycle', null);
-    assert.match(cycActive.definition, /task creation to landed promotion.*12.*2h 16m.*7h 4m/);
-    const cycMissing = fwMod.buildKpiExplainContent(missing, 'cycle', null);
-    assert.match(cycMissing.headline, /—/);
-    assert.match(cycMissing.definition, /—/);
-    assert.equal(cycMissing.rows[0]?.value, '—');
-    assert.equal(cycMissing.rows[1]?.value, '—');
-    const cycNaN = fwMod.buildKpiExplainContent(
-      mkDash({
-        window: '6h',
-        summary: { ...mkDash().summary, cycle_sample_count: 2, median_cycle_ms: Number.NaN, p90_cycle_ms: 1000 },
-      }),
-      'cycle',
-      null,
-    );
-    assert.match(cycNaN.headline, /— · No completed cycles in window/);
-    assert.match(cycNaN.definition, /No completed cycles recorded yet \(—\)/);
-    assert.equal(cycNaN.rows[0]?.value, '—');
-    assert.equal(cycNaN.rows[1]?.value, '—');
-
-    // Lane bar CSS uses 5 exact columns on desktop/tablet and 1-col rows on mobile (no 2/3-col wrap,
-    // no physical left/right, and zero hover/focus-within-only reveal on inline lane actions).
-    const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.doesNotMatch(css, /\.fw-lane-bar\s*\{[^}]*repeat\([23],/s);
-    assert.doesNotMatch(css, /\.fw-cycle-pill\s*\{[^}]*grid-column:\s*(?:1|2)\s*\/\s*-1/s);
-    assert.doesNotMatch(css, /\.fw-lane-[^{]*\{[^}]*\b(?:border|padding|margin|inset)-(?:left|right)\b/s);
-    assert.doesNotMatch(css, /\.fw-lane-(?:actions|btn)\s*\{[^}]*(?:opacity:\s*0\b|visibility:\s*hidden|display:\s*none)/s);
-    assert.doesNotMatch(css, /\.fw-lane-cell:(?:hover|focus-within)[^{]*\.fw-lane-(?:actions|btn)/s);
-  });
-
-  it('computes honest chart domains/ticks, coalesces SSE bursts, and exposes # search tags', () => {
-    assert.deepEqual(fwMod.computeFlywheelYDomain(0, 'count'), [0, 4]);
-    const [yLo, yHi] = fwMod.computeFlywheelYDomain(13, 'count');
-    assert.equal(yLo, 0);
-    assert.ok(yHi >= 13);
-    const [x0, x1] = fwMod.computeFlywheelXDomain('24h', 1_700_000_000_000);
-    assert.equal(x1 - x0, 86_400_000);
-    assert.equal(fwMod.formatFlywheelCountTick(4), '4');
-    assert.equal(fwMod.formatFlywheelCountTick(1_500), '1500');
-    assert.match(fwMod.formatFlywheelRateTick(2.5), /2\.5/);
-    assert.ok(fwMod.formatFlywheelTimeTick(1_700_000_000_000, '24h').length > 0);
-
+  it('coalesces SSE bursts and exposes refocused # search tags', () => {
     let now = 0;
     const timers: Array<{ at: number; fn: () => void }> = [];
     let runs = 0;
@@ -731,43 +489,7 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
 
     assert.deepEqual(
       fwMod.FLYWHEEL_SEARCH_TAGS.map((t) => t.tag),
-      [
-        'queued',
-        'in_flight',
-        'approved',
-        'promoting',
-        'landed',
-        'blocked',
-        'on_deps',
-        'needs_you',
-        'triage',
-        'suite',
-        'lane',
-        'kpi',
-        'command',
-      ],
-    );
-    assert.deepEqual(
-      fwMod.collectFlywheelItemSearchTags({
-        id: 'task-9',
-        title: 'DAG item',
-        executor_id: 'Impromptu',
-        executor_label: 'Impromptu',
-        source_id: 'local',
-        source_label: 'Local',
-        stage: 'queued',
-        stage_label: 'Queued',
-        queued_bucket: 'dag_waiting',
-        is_active: true,
-        raw_status: 'todo',
-        priority: 1,
-        stage_age_ms: 100,
-        total_age_ms: 200,
-        batch_tier: 'ui',
-        change_ref: null,
-        url: null,
-      }),
-      ['queued', 'on_deps', 'executor:impromptu', 'source:local'],
+      ['needs_you', 'triage', 'source', 'executor', 'auto_fixing', 'suite', 'command'],
     );
   });
 
@@ -1124,20 +846,12 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     h.abort();
   });
 
-  it('round-trips all M2.3 drawer focus= targets, projects mini-DAG/prose deps, and enforces DoorClass & undo allowlist', () => {
+  it('round-trips Flywheel drawer focus= targets, projects mini-DAG/prose deps, and enforces DoorClass & undo allowlist', () => {
     const cases: ReadonlyArray<readonly [string, string, string]> = [
       ['triage:flywheel_binding:abc123', 'triage', 'triage:flywheel_binding:abc123'],
+      ['binding:abc123', 'triage', 'triage:abc123'],
       ['suite:coordination-axioms', 'suite', 'suite:coordination-axioms'],
-      ['lane:breaker', 'lane', 'lane:breaker'],
-      ['lane:workers', 'lane', 'lane:workers'],
-      ['lane:submit', 'lane', 'lane:submit'],
-      ['lane:promote', 'lane', 'lane:promote'],
-      ['lane:train', 'lane', 'lane:train'],
-      ['batch:1426', 'lane', 'batch:1426'],
       ['task:task-312', 'task', 'task:task-312'],
-      ['kpi:queued', 'kpi', 'kpi:queued'],
-      ['kpi:landed', 'kpi', 'kpi:landed'],
-      ['kpi:cycle', 'kpi', 'kpi:cycle'],
       ['kpi:revision', 'kpi', 'kpi:revision'],
     ];
     for (const [raw, expectedKind, canonical] of cases) {
@@ -1147,7 +861,10 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
       assert.equal(fwMod.serializeFlywheelDrawerTarget(parsed), canonical);
       assert.equal(fwMod.sameFlywheelDrawerTarget(parsed, fwMod.parseFlywheelDrawerTarget(canonical)), true);
     }
-    for (const bad of ['', 'unknown:1', 'lane:bogus', 'kpi:bogus', 'task:', 'suite:  ']) {
+    for (const bad of [
+      '', 'unknown:1', 'lane:breaker', 'lane:workers', 'lane:submit', 'lane:promote', 'lane:train',
+      'lane:bogus', 'batch:1426', 'kpi:queued', 'kpi:landed', 'kpi:cycle', 'kpi:bogus', 'task:', 'suite:  ',
+    ]) {
       assert.equal(fwMod.parseFlywheelDrawerTarget(bad), null, `expected ${JSON.stringify(bad)} -> null`);
     }
 
@@ -1558,51 +1275,55 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
       'Healthy',
     );
 
-    // Calm mobile summary when needs_you == 0 (active, landed-only, and idle states).
+    // Calm mobile summary when needs_you == 0 (auto-fixing + suites, suites-only, and idle states).
     const calmActive = mkDash({
-      summary: {
-        ...mkDash().summary,
-        working: 2,
-        in_review: 1,
-        in_flight: 3,
-        approved: 1,
-        submitted: 0,
-        changes_per_hr: 2.5,
+      verdict: {
+        state: 'swarm_working',
+        severity: 'none',
+        needs_you_count: 0,
+        blocking_count: 0,
+        action_needed_count: 0,
+        auto_fixing_count: 2,
+        active_suites_count: 5,
+        clean_suites_count: 4,
+        headline: 'Swarm working',
       },
-      auto_fixing: [],
       attention_items: [],
     });
     assert.equal(
       fwMod.formatMobileCalmSummary(calmActive),
-      'Nothing needs you · 2 working, 1 in review, 1 approved (2.5/hr)',
+      'Nothing needs you · 2 auto-fixing · 4/5 suites clean',
     );
-    const calmLanded = mkDash({
-      window: '24h',
-      summary: {
-        ...mkDash().summary,
-        working: 0,
-        in_review: 0,
-        in_flight: 0,
-        approved: 0,
-        submitted: 0,
-        landed_in_window: 5,
-        changes_per_hr: 0,
+    const calmSuites = mkDash({
+      verdict: {
+        state: 'healthy_idle',
+        severity: 'none',
+        needs_you_count: 0,
+        blocking_count: 0,
+        action_needed_count: 0,
+        auto_fixing_count: 0,
+        active_suites_count: 5,
+        clean_suites_count: 5,
+        headline: 'All clear',
       },
+      auto_fixing_total: 0,
     });
-    assert.equal(fwMod.formatMobileCalmSummary(calmLanded), 'Nothing needs you · 5 landed (24h)');
+    assert.equal(fwMod.formatMobileCalmSummary(calmSuites), 'Nothing needs you · 5/5 suites clean');
     const calmIdle = mkDash({
-      summary: {
-        ...mkDash().summary,
-        working: 0,
-        in_review: 0,
-        in_flight: 0,
-        approved: 0,
-        submitted: 0,
-        landed_in_window: 0,
-        changes_per_hr: 0,
+      verdict: {
+        state: 'healthy_idle',
+        severity: 'none',
+        needs_you_count: 0,
+        blocking_count: 0,
+        action_needed_count: 0,
+        auto_fixing_count: 0,
+        active_suites_count: 0,
+        clean_suites_count: 0,
+        headline: 'All clear',
       },
+      auto_fixing_total: 0,
     });
-    assert.equal(fwMod.formatMobileCalmSummary(calmIdle), 'Nothing needs you · pipeline idle');
+    assert.equal(fwMod.formatMobileCalmSummary(calmIdle), 'Healthy · nothing needs you');
 
     const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8');
     assert.match(css, /env\(safe-area-inset-bottom/);
@@ -2654,7 +2375,7 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(longSummary.atoms.find((a) => a.id === 'attention_item_0')?.label, 'Item');
     const longSpec = fwMod.buildFlywheelGlanceViewSpec(longSummary);
     assert.ok(longSpec.atoms.find((a) => a.id === 'verdict')!.template.length < 300);
-    assert.ok(longSpec.atoms.find((a) => a.id === 'breaker_state')!.template.length < 260);
+    assert.ok(longSpec.atoms.find((a) => a.id === 'health_suites')!.template.length < 260);
   });
 
   it('M3.3: projects 0-token glanceable imp.view@1 (sm/md), enforces redact_locked, validates manifest & coalesces Zone B resume', async () => {
@@ -2670,7 +2391,9 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
         severity: 'blocking',
         needs_you_count: 2,
         blocking_count: 1,
-        auto_fixing_count: 0,
+        auto_fixing_count: 3,
+        active_suites_count: 5,
+        clean_suites_count: 4,
         headline: secretHeadline,
       },
       lane_health: {
@@ -2720,9 +2443,9 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(mdOpen.paradigm, 'imp.view@1');
     assert.equal(mdOpen.offline, 'snapshot');
     assert.equal(mdOpen.needs_you_count, 2);
-    assert.equal(mdOpen.in_flight, 3);
-    assert.equal(mdOpen.landed_24h, 8);
-    assert.equal(mdOpen.breaker_state, 'open');
+    assert.equal(mdOpen.auto_fixing_count, 3);
+    assert.equal(mdOpen.health_suites, '4/5 clean');
+    assert.equal(mdOpen.sources_count, 1);
     assert.equal(mdOpen.live_promoted_rev, 412);
     assert.equal(mdOpen.items.length, 2);
     assert.equal(mdOpen.items[0]!.privacy, 'redact_locked');
@@ -2746,7 +2469,8 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
       }
       assert.equal(locked.verdictHeadline, 'Blocked');
       assert.equal(locked.needs_you_count, 2);
-      assert.equal(locked.in_flight, 3);
+      assert.equal(locked.auto_fixing_count, 3);
+      assert.equal(locked.health_suites, '4/5 clean');
       assert.equal(spec.params['item_title_privacy']?.default, 'redact_locked');
       assert.equal(spec.params['locked']?.default, true);
       if (sizeSlot === 'sm') {
@@ -2768,6 +2492,10 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     const glanceJson = JSON.parse(readFileSync(resolve(FW_UI, 'glance.view.json'), 'utf8')) as Record<string, unknown>;
     assert.equal(glanceJson['v'], 1);
     assert.equal(glanceJson['id'], fwMod.FLYWHEEL_GLANCE_SPEC_ID);
+    assert.deepEqual(
+      (glanceJson['atoms'] as Array<{ id: string }>).map((a) => a.id),
+      ['verdict', 'needs_you_count', 'auto_fixing_count', 'health_suites', 'sources_count', 'live_promoted_rev', 'attention_items'],
+    );
     const toml = readFileSync(resolve(FW_UI, '../plugin.toml'), 'utf8');
     assert.match(toml, /offline = "interactive"/);
     assert.match(toml, /paradigm = "imp\.view@1"/);
@@ -2897,32 +2625,6 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(renderMod.formatFlywheelStageLabel('in_review'), 'In review');
     assert.equal(renderMod.formatFlywheelStageLabel('working', 'Working'), 'Working');
 
-    const promArr = fwMod.buildKpiExplainContent(
-      mkDash({
-        summary: {
-          ...mkDash().summary,
-          submitted: 2,
-          promoting_targets: ['1052092532', '1052096187', '1052092532', ''],
-          promoting_target_tip: '1052096187',
-        },
-      }),
-      'promoting',
-      null,
-    );
-    assert.equal(
-      promArr.rows.find((r) => r.label === 'Distinct target revisions')?.value,
-      '2',
-    );
-    const promNum = fwMod.buildKpiExplainContent(
-      mkDash({ summary: { ...mkDash().summary, submitted: 3, promoting_targets: 3 } }),
-      'promoting',
-      null,
-    );
-    assert.equal(
-      promNum.rows.find((r) => r.label === 'Distinct target revisions')?.value,
-      '3',
-    );
-
     assert.deepEqual(renderMod.splitInlineCodeSpans('Plain title'), [{ code: false, text: 'Plain title' }]);
     assert.deepEqual(renderMod.splitInlineCodeSpans('Fix `plugins/tasks` and `<script>x</script>` now'), [
       { code: false, text: 'Fix ' },
@@ -2948,19 +2650,18 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.match(css, /\.fw-inline-notice\[data-tone='info'\]/);
     assert.match(css, /\.fw-detail-drawer\[pin='docked'\][^}]*z-index:\s*var\(--imp-z-sticky\)/s);
     assert.doesNotMatch(css, /\.fw-scroll\s*\{[^}]*scrollbar-gutter:\s*auto/s);
-    assert.match(css, /imp-plot\.fw-plot\s*>\s*\.st\s*\{[^}]*order:\s*-1/s);
+    assert.match(css, /\.fw-stack-row\[data-active='true'\]/);
   });
 
   it('resolves strict 4-way load/empty states and gates active filter detection on non-empty filters', () => {
     assert.equal(fwMod.FLYWHEEL_LOADING_DELAY_MS, 120);
     assert.equal(fwMod.hasActiveFlywheelFilter({}), false);
     assert.equal(
-      fwMod.hasActiveFlywheelFilter({ executor: 'all', source: '*', stageFilter: null, searchText: '   ' }),
+      fwMod.hasActiveFlywheelFilter({ executor: 'all', source: '*', searchText: '   ' }),
       false,
     );
     assert.equal(fwMod.hasActiveFlywheelFilter({ executor: 'swarm' }), true);
     assert.equal(fwMod.hasActiveFlywheelFilter({ source: 'health' }), true);
-    assert.equal(fwMod.hasActiveFlywheelFilter({ stageFilter: 'queued' }), true);
     assert.equal(fwMod.hasActiveFlywheelFilter({ searchText: 'sse' }), true);
 
     assert.equal(
@@ -3481,245 +3182,6 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     }
   });
 
-  it('builds grouped Operator Controls model across healthy, paused, breaker, backoff, blocked, null, offline & busy states', () => {
-    const build = fwRenderMod.buildFlywheelControlsModel;
-    assert.equal(typeof build, 'function', 'buildFlywheelControlsModel is exported from flywheel_render.ts');
-    const now = 1_700_000_000_000;
-    const baseOpts = {
-      health: {
-        enabled: true,
-        now_ms: now,
-        ratchet_warn_pct: 80,
-        open_triage_count: 0,
-        suites: [
-          {
-            suite_id: 'arch-oss',
-            enabled: true,
-            configured: true,
-            freshness: { state: 'current', label: 'Current', fix_promoted_since_run: false },
-          },
-          {
-            suite_id: 'eff',
-            enabled: true,
-            configured: true,
-            freshness: { state: 'stale', label: 'Stale', fix_promoted_since_run: false },
-          },
-          {
-            suite_id: 'old-suite',
-            enabled: false,
-            configured: false,
-            freshness: { state: 'retired', label: 'Retired', fix_promoted_since_run: false },
-          },
-        ],
-      } as unknown as import('../index.ts').FlywheelHealthData,
-      healthUnavailable: false,
-      healthRunningSuite: null,
-      hasControl: true,
-      hasRunHealth: true,
-      hasOpenResolved: true,
-      offline: false,
-      busyKey: null,
-      actionError: null,
-      loading: false,
-      revalidating: false,
-      fetchedAtMs: now - 3_000,
-      nowMs: now,
-      includeView: true,
-      executor: 'all',
-      source: 'all',
-    };
-
-    // 1. Healthy active pipeline in execution order (1 Dispatch, 2 Submit, 3 Promote), zero Kick jargon.
-    const healthyDash = mkDash({
-      summary: {
-        ...mkDash().summary,
-        working: 13,
-        ready: 2,
-        approved: 0,
-        submitted: 2,
-        live_promoted_rev: 1000000412,
-        promoting_target_tip: 1000000419,
-      },
-      lane_health: {
-        circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0, circuit_open: false, external_pause_active: false },
-        submit_lane: { state: 'idle', paused: false, queued: 0 },
-        promote_lane: { state: 'promoting', paused: false, promoting: 2, target_tip: 1000000419, live_promoted_rev: 1000000412 },
-      },
-    });
-    const healthy = build({ ...baseOpts, data: healthyDash });
-    assert.deepEqual(healthy.notices, []);
-    assert.equal(healthy.breaker, null);
-    assert.deepEqual(
-      healthy.stages.map((s) => [s.step, s.id, s.title, s.statusLabel, s.statusTone]),
-      [
-        [1, 'dispatch', 'Dispatch', '13 working', 'ok'],
-        [2, 'submit', 'Submit', 'Idle', 'ok'],
-        [3, 'promote', 'Promote', 'To @1000000419', 'accent'],
-      ],
-    );
-    assert.deepEqual(
-      healthy.stages.map((s) => s.actions.map((a) => [a.cmd, a.label, a.disabled, a.variant])),
-      [
-        [['pause_dispatch', 'Pause', false, 'default']],
-        [
-          ['kick_submit', 'Run now', false, 'default'],
-          ['pause_submit', 'Pause', false, 'default'],
-        ],
-        [
-          ['kick_promote', 'Run now', false, 'default'],
-          ['pause_promote', 'Pause', false, 'default'],
-        ],
-      ],
-    );
-    assert.equal(/\bkick\b/i.test(healthy.pipelineNote), false);
-    assert.equal(healthy.checks.length, 2);
-    assert.equal(healthy.checks[0]?.action.cmd, 'run_due_health');
-    assert.equal(healthy.checks[0]?.action.label, 'Run due');
-    assert.match(healthy.checks[0]?.description ?? '', /1 of 2/);
-    assert.equal(healthy.checks[1]?.action.cmd, 'open_resolved');
-    assert.equal(healthy.checks[1]?.action.label, 'View (2)');
-    assert.match(healthy.checks[1]?.description ?? '', /1 snoozed · 1 dismissed/);
-    assert.equal(healthy.refresh?.action.cmd, 'refresh');
-    assert.equal(healthy.refresh?.description, 'Updated just now.');
-    // Age bucketing keeps dirty-gate sig stable across sub-15s ticks.
-    assert.equal(build({ ...baseOpts, data: healthyDash, nowMs: now + 5_000 }).sig, healthy.sig);
-    // Desktop popover omits mobile refresh row.
-    assert.equal(build({ ...baseOpts, data: healthyDash, includeView: false }).refresh, null);
-
-    // 2. Manual pause sets circuit_open=true + state='paused' on the backend: MUST NOT show Reset breaker.
-    const manualPause = build({
-      ...baseOpts,
-      data: mkDash({
-        lane_health: {
-          circuit_breaker: { state: 'paused', label: 'Paused', parked_count: 0, circuit_open: true, external_pause_active: true },
-          submit_lane: { state: 'paused', paused: true, queued: 3 },
-          promote_lane: { state: 'paused', paused: true, promoting: 1 },
-        },
-      }),
-    });
-    assert.equal(manualPause.breaker, null, 'manual pause must not surface a false breaker-reset callout');
-    assert.equal(manualPause.stages[0]?.statusLabel, 'Paused');
-    assert.equal(manualPause.stages[0]?.statusTone, 'warn');
-    assert.equal(manualPause.stages[0]?.actions[0]?.cmd, 'resume_dispatch');
-    assert.equal(manualPause.stages[0]?.actions[0]?.variant, 'primary');
-    assert.equal(manualPause.stages[1]?.actions[0]?.disabled, true, 'paused submit disables Run now');
-    assert.match(manualPause.stages[1]?.description ?? '', /3 waiting.*Resume to enable Run now/);
-    assert.equal(manualPause.stages[1]?.actions[1]?.cmd, 'resume_submit');
-    assert.equal(manualPause.stages[1]?.actions[1]?.variant, 'primary');
-    assert.equal(manualPause.stages[2]?.actions[0]?.disabled, true, 'paused promote disables Run now');
-    assert.match(manualPause.stages[2]?.description ?? '', /1 waiting.*Resume to enable Run now/);
-
-    // 3. Truly tripped breaker (open & paused_breaker_open) pins danger callout.
-    for (const [state, paused, expectedStatus] of [
-      ['open', false, 'Breaker open'],
-      ['paused_breaker_open', true, 'Paused · Open'],
-    ] as const) {
-      const tripped = build({
-        ...baseOpts,
-        data: mkDash({
-          lane_health: {
-            circuit_breaker: { state, label: 'Open', parked_count: 2, circuit_open: true, external_pause_active: paused },
-            submit_lane: { state: 'idle', paused: false, queued: 0 },
-            promote_lane: { state: 'idle', paused: false, promoting: 0 },
-          },
-        }),
-      });
-      assert.equal(tripped.breaker?.action.cmd, 'reset_breaker');
-      assert.equal(tripped.breaker?.action.variant, 'danger');
-      assert.match(tripped.breaker?.description ?? '', /2 parked/);
-      assert.equal(tripped.stages[0]?.statusLabel, expectedStatus);
-      assert.equal(tripped.stages[0]?.statusTone, 'danger');
-    }
-
-    // 4. Backoff, baseline red, and blocked culprit states.
-    const backoff = build({
-      ...baseOpts,
-      data: mkDash({
-        lane_health: {
-          circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0 },
-          submit_lane: { state: 'backoff', paused: false, queued: 1, backoff_until_ms: now + 125_000 },
-          promote_lane: { state: 'blocked', paused: false, promoting: 1, blocked_culprit_rev: 991 },
-        },
-      }),
-    });
-    assert.equal(backoff.stages[1]?.statusLabel, 'Backoff');
-    assert.equal(backoff.stages[1]?.actions[0]?.label, 'Retry now');
-    assert.equal(backoff.stages[1]?.actions[0]?.variant, 'primary');
-    assert.match(backoff.stages[1]?.description ?? '', /2m 5s/);
-    assert.equal(backoff.stages[2]?.statusLabel, 'Blocked');
-    assert.equal(backoff.stages[2]?.statusTone, 'danger');
-    assert.match(backoff.stages[2]?.description ?? '', /@991.*Promote lane.*override/i);
-
-    const red = build({
-      ...baseOpts,
-      data: mkDash({
-        lane_health: {
-          submit_lane: { state: 'baseline_red', paused: false, queued: 2, baseline_red: { rev: 500 } },
-        },
-      }),
-    });
-    assert.equal(red.stages[1]?.statusLabel, 'Baseline red');
-    assert.equal(red.stages[1]?.statusTone, 'danger');
-
-    // 5. Null data reports Unknown honestly (never fake Active/Idle).
-    const empty = build({ ...baseOpts, data: null, health: null, fetchedAtMs: null });
-    assert.deepEqual(
-      empty.stages.map((s) => [s.statusLabel, s.statusTone]),
-      [
-        ['Unknown', 'neutral'],
-        ['Unknown', 'neutral'],
-        ['Unknown', 'neutral'],
-      ],
-    );
-    assert.equal(empty.checks.length, 1);
-    assert.equal(empty.checks[0]?.action.disabled, false);
-
-    // 6. Offline, read-only, error notice & busy labels.
-    const offline = build({ ...baseOpts, data: healthyDash, offline: true, actionError: 'Control HTTP 409' });
-    assert.deepEqual(offline.notices.map((n) => n.kind), ['offline', 'error']);
-    assert.match(offline.notices[0]?.text ?? '', /Needs connection/);
-    assert.equal(offline.stages.every((s) => s.actions.every((a) => a.disabled)), true);
-    assert.equal(offline.checks[0]?.action.disabled, true);
-    assert.equal(offline.checks[1]?.action.disabled, false, 'resolved triage remains inspectable offline');
-    assert.equal(offline.refresh?.action.disabled, false, 'refresh remains enabled offline to retry');
-
-    const readonly = build({ ...baseOpts, data: healthyDash, hasControl: false, healthUnavailable: true });
-    assert.deepEqual(readonly.notices.map((n) => n.kind), ['readonly']);
-    assert.equal(readonly.stages.every((s) => s.actions.every((a) => a.disabled)), true);
-    assert.equal(readonly.checks[0]?.action.disabled, true);
-
-    const busy = build({
-      ...baseOpts,
-      data: healthyDash,
-      busyKey: 'control:pause_train:submit',
-      healthRunningSuite: '__due__',
-      revalidating: true,
-    });
-    assert.equal(busy.stages[1]?.actions[0]?.disabled, true, 'Run now disabled while pause is in flight');
-    assert.equal(busy.stages[1]?.actions[1]?.label, 'Pausing…');
-    assert.equal(busy.stages[1]?.actions[1]?.disabled, true);
-    assert.equal(busy.checks[0]?.action.label, 'Running…');
-    assert.equal(busy.checks[0]?.action.disabled, true);
-    assert.equal(busy.refresh?.description, 'Syncing…');
-    assert.equal(busy.refresh?.action.label, 'Refresh');
-    assert.equal(busy.refresh?.action.busy, true);
-    assert.equal(busy.refresh?.action.disabled, true);
-    const quietBusy = build({ ...baseOpts, data: healthyDash, revalidating: true, revalidatingVisible: false });
-    assert.equal(quietBusy.refresh?.description, 'Updated just now.');
-    assert.equal(quietBusy.refresh?.action.label, 'Refresh');
-    assert.equal(quietBusy.refresh?.action.busy, false);
-    assert.equal(quietBusy.refresh?.action.disabled, true);
-
-    // 7. Zero resolved triage hides the Snoozed & dismissed row.
-    const noResolved = build({
-      ...baseOpts,
-      data: mkDash({
-        triage_counts: { pending: 0, fixing: 0, snoozed: 0, dismissed: 0 },
-      }),
-    });
-    assert.deepEqual(noResolved.checks.map((c) => c.action.cmd), ['run_due_health']);
-  });
-
   it('debounces revalidatingVisible on fast SSE/manual revalidations and preserves live fromCache on same snapshot', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
     let deltaListener: ((ev: unknown) => void) | null = null;
@@ -3900,6 +3362,387 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     h.abort();
   });
 
+  it('optimistically removes run_health_suite Needs You rows at 0ms, preserves health suites, reconciles pass/stale-SWR/still-red/errors/abort/offline/scope, and aligns deterministic kick_train clears', async () => {
+    const now = 1_700_000_000_000;
+    const mkSuiteAlert = (suiteId: string, label: string, detail: string, ageMs = 16_500_000) => ({
+      subject: `suite:${suiteId}`,
+      kind: 'gate' as const,
+      severity: 'blocking' as const,
+      priority: 0,
+      title: `Health suite '${label}' needs attention`,
+      detail,
+      blocks_count: 0,
+      age_ms: ageMs,
+      primary_action: 'run_health_suite',
+      suite_id: suiteId,
+      source_id: `health:${suiteId}`,
+    });
+    const triageItem = {
+      subject: 'binding:b-1',
+      kind: 'triage' as const,
+      severity: 'action_needed' as const,
+      priority: 1,
+      title: 'Add deterministic verifier guard',
+      detail: 'Awaiting triage from shift_left',
+      blocks_count: 0,
+      age_ms: 3_480_000,
+      primary_action: 'accept_triage',
+      binding_id: 'b-1',
+      expected_revision: 'r1',
+    };
+    const submitBackoffItem = {
+      subject: 'lane:submit',
+      kind: 'train' as const,
+      severity: 'action_needed' as const,
+      priority: 1,
+      title: 'Submit lane backing off after 1 consecutive error(s)',
+      detail: 'Transient error',
+      blocks_count: 1,
+      age_ms: 60_000,
+      primary_action: 'kick_train',
+    };
+    const promoteCulpritItem = {
+      subject: 'lane:promote',
+      kind: 'train' as const,
+      severity: 'blocking' as const,
+      priority: 0,
+      title: 'Promote lane halted on culprit @512',
+      detail: 'Canary probe timed out',
+      blocks_count: 1,
+      age_ms: 120_000,
+      primary_action: 'kick_train',
+    };
+    type Att = import('../flywheel_render.ts').FlywheelAttentionItem;
+    let dashNow = now;
+    let serverItems: Att[] = [
+      mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', "health suite 'runtime-efficiency' timed out after 60s"),
+      triageItem,
+    ];
+    let serverSuites = [
+      {
+        suite_id: 'runtime-efficiency',
+        label: 'Runtime Efficiency',
+        kind: 'runtime',
+        gate: 'triage',
+        enabled: true,
+        configured: true,
+        last_run_at_ms: now - 16_500_000,
+        last_status: 'error',
+        display_status: 'run_error',
+        last_error: "health suite 'runtime-efficiency' timed out after 60s",
+        ratchet_ok: true,
+        metrics: [],
+        open_violations: [],
+        history: [],
+      },
+      {
+        suite_id: 'verify-fast',
+        label: 'Fast Verifier',
+        kind: 'static',
+        gate: 'blocking',
+        enabled: true,
+        configured: true,
+        last_run_at_ms: now - 600_000,
+        last_status: 'pass',
+        display_status: 'passing',
+        last_error: null as string | null,
+        ratchet_ok: true,
+        metrics: [],
+        open_violations: [],
+        history: [],
+      },
+    ];
+    const buildDash = (items = serverItems) => {
+      const blocking = items.filter((i) => i.severity === 'blocking').length;
+      const actionNeeded = items.length - blocking;
+      const pendingTriage = items.filter((i) => i.kind === 'triage').length;
+      const byKind = {
+        gate: items.filter((i) => i.kind === 'gate').length,
+        triage: pendingTriage,
+        train: items.filter((i) => i.kind === 'train').length,
+      };
+      return mkDash({
+        now_ms: dashNow,
+        attention_items: items,
+        attention_items_total: items.length,
+        triage_counts: { pending: pendingTriage, fixing: 0, snoozed: 0, dismissed: 0 },
+        summary: {
+          ...mkDash().summary,
+          needs_you_count: items.length,
+          blocking_count: blocking,
+          action_needed_count: actionNeeded,
+          pending_triage_count: pendingTriage,
+          triage_counts: { pending: pendingTriage, fixing: 0, snoozed: 0, dismissed: 0 },
+        },
+        verdict: {
+          state: items.length > 0 ? 'needs_you' : 'swarm_working',
+          severity: blocking > 0 ? 'blocking' : items.length > 0 ? 'action_needed' : 'none',
+          needs_you_count: items.length,
+          blocking_count: blocking,
+          action_needed_count: actionNeeded,
+          auto_fixing_count: 0,
+          by_kind: byKind,
+          headline: items.length > 0 ? `${items.length} need you` : 'Swarm working',
+        },
+      });
+    };
+
+    const heldPosts: Array<{
+      url: string;
+      body: Record<string, unknown>;
+      resolve: (r: Response) => void;
+      reject: (e: unknown) => void;
+    }> = [];
+    const heldDashGets: Array<(r: Response) => void> = [];
+    const heldHealthGets: Array<(r: Response) => void> = [];
+    let holdDash = false;
+    let holdHealth = false;
+    let dashGets = 0;
+    let badgeSig: { peek(): import('../flywheel_render.ts').FlywheelBadgeIndicator | null } | null = null;
+    const unregBadge = fwMod.registerWorkbenchPlugin({
+      getStoreId: () => 's',
+      registerPlugin(c) {
+        badgeSig = c.pageHooks[0].indicator;
+        return () => {};
+      },
+    });
+    const h = mountFakeController(async (url, init) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        return await new Promise<Response>((resolve, reject) => heldPosts.push({ url, body, resolve, reject }));
+      }
+      if (url.startsWith('/api/flywheel/health')) {
+        if (holdHealth) return await new Promise<Response>((resolve) => heldHealthGets.push(resolve));
+        return jsonResp({ enabled: true, now_ms: dashNow, ratchet_warn_pct: 85, open_triage_count: 0, suites: serverSuites });
+      }
+      dashGets += 1;
+      if (holdDash) return await new Promise<Response>((resolve) => heldDashGets.push(resolve));
+      return jsonResp(buildDash());
+    }, { view: 'flywheel', window: '6h' });
+    await h.flush();
+
+    const curData = () => h.patches.findLast((p) => p.data !== undefined)?.data ?? null;
+    const curHealth = () => h.patches.findLast((p) => p.health !== undefined)?.health ?? null;
+    const curRunning = () => h.patches.findLast((p) => p.healthRunningSuite !== undefined)?.healthRunningSuite ?? null;
+    const curHealthErr = () => h.patches.findLast((p) => p.healthError !== undefined)?.healthError ?? null;
+    const subjects = () => (curData()?.attention_items ?? []).map((i) => i.subject);
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1']);
+    assert.equal(badgeSig?.peek()?.count, 2);
+    assert.equal(badgeSig?.peek()?.tone, 'danger');
+
+    // 1. Offline rejects without hiding the row or firing a POST.
+    h.sync.value = { ...h.sync.peek(), phase: 'offline' };
+    await h.flush();
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1']);
+    assert.equal(heldPosts.length, 0);
+    assert.equal(curRunning(), null);
+    h.sync.value = { ...h.sync.peek(), phase: 'live' };
+    await new Promise((r) => setTimeout(r, 40));
+    await h.flush();
+
+    // 2. onlyDue does not optimistically hide suites whose due status is server-computed.
+    h.cbs.onRunHealth?.({ onlyDue: true });
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1']);
+    heldPosts.shift()!.resolve(jsonResp({ suites_run: 0, failures: 0, results: [] }));
+    await h.flush();
+
+    // 3. 0ms removal (before rAF/flush), count/verdict/badge sync, Project Health suite preserved, double-tap deduped.
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.equal(heldPosts.length, 1, 'double-tap on same suite is deduplicated');
+    assert.deepEqual(subjects(), ['binding:b-1'], 'Needs You row removed synchronously at 0ms');
+    assert.equal(curRunning(), 'runtime-efficiency');
+    assert.equal(curData()?.attention_items_total, 1);
+    assert.equal(curData()?.summary.needs_you_count, 1);
+    assert.equal(curData()?.summary.blocking_count, 0);
+    assert.equal(curData()?.summary.action_needed_count, 1);
+    assert.equal(curData()?.summary.pending_triage_count, 1, 'triage count untouched');
+    assert.equal(curData()?.verdict?.needs_you_count, 1);
+    assert.equal(curData()?.verdict?.blocking_count, 0);
+    assert.equal(curData()?.verdict?.severity, 'action_needed');
+    assert.equal(curData()?.verdict?.by_kind?.gate, 0);
+    assert.equal(badgeSig?.peek()?.count, 1);
+    assert.equal(badgeSig?.peek()?.tone, 'warn');
+    assert.deepEqual(curHealth()?.suites.map((s) => s.suite_id), ['runtime-efficiency', 'verify-fast']);
+
+    // 4. Mid-flight refresh updates base without resurrecting the running row; 403 read-only restores latest base.
+    serverItems = [
+      mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', 'timed out after 60s (v2)'),
+      triageItem,
+    ];
+    h.cbs.onRefresh?.();
+    await h.flush();
+    assert.deepEqual(subjects(), ['binding:b-1'], 'mid-flight GET must not resurrect running suite row');
+    const dgBefore403 = dashGets;
+    heldPosts.shift()!.resolve(jsonResp({ error: 'read-only device scope' }, 403));
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1']);
+    assert.equal(curData()?.attention_items?.[0]?.detail, 'timed out after 60s (v2)');
+    assert.equal(curRunning(), null);
+    assert.equal(curHealthErr(), 'read-only device scope');
+    assert.equal(badgeSig?.peek()?.count, 2);
+    assert.equal(badgeSig?.peek()?.tone, 'danger');
+    assert.equal(dashGets, dgBefore403, '403 does not force reload');
+
+    // 5. Live-epoch AbortError clears suppression and healthRunningSuite; 409 restores and reloads.
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), ['binding:b-1']);
+    heldPosts.shift()!.reject(new DOMException('aborted', 'AbortError'));
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1'], 'abort restores row');
+    assert.equal(curRunning(), null);
+
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), ['binding:b-1']);
+    const dgBefore409 = dashGets;
+    heldPosts.shift()!.resolve(jsonResp({ error: 'suite config changed' }, 409));
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1'], '409 restores row');
+    assert.equal(curRunning(), null);
+    assert.ok(dashGets > dgBefore409, '409 triggers fresh reload');
+
+    // 6. HTTP 200 with still-failing/timed-out HealthRunReport restores row immediately (even before reload finishes)
+    //    and refreshes updated detail once reload settles.
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), ['binding:b-1']);
+    holdDash = true;
+    serverItems = [
+      mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', 'timed out after 60s (v3)', 1_000),
+      triageItem,
+    ];
+    heldPosts.shift()!.resolve(jsonResp({
+      suites_run: 1,
+      failures: 1,
+      results: [{
+        suite_id: 'runtime-efficiency',
+        status: 'error',
+        display_status: 'run_error',
+        error: 'timed out after 60s (v3)',
+      }],
+    }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'binding:b-1'], 'still-red 200 restores row immediately');
+    assert.equal(curRunning(), null);
+    heldDashGets.shift()!(jsonResp(buildDash()));
+    await h.flush();
+    assert.equal(curData()?.attention_items?.[0]?.detail, 'timed out after 60s (v3)');
+    holdDash = false;
+
+    // 7. HTTP 200 pass stays hidden across a stale pre-refresh dashboard SWR snapshot while fresh /health
+    //    confirms a newer clean run, then surfaces a subsequent newer failure immediately (never permanently hidden).
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), ['binding:b-1']);
+    holdDash = true;
+    holdHealth = true;
+    dashNow = now + 5_000;
+    const staleAlert = mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', 'timed out after 60s (v3)', 6_000);
+    serverSuites = serverSuites.map((s) => (
+      s.suite_id === 'runtime-efficiency'
+        ? { ...s, last_run_at_ms: now + 5_000, last_status: 'pass', display_status: 'passing', last_error: null }
+        : s
+    ));
+    heldPosts.shift()!.resolve(jsonResp({
+      suites_run: 1,
+      failures: 0,
+      results: [{ suite_id: 'runtime-efficiency', status: 'pass', display_status: 'passing' }],
+    }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['binding:b-1'], 'stays hidden while post-200 reloads are in flight');
+    // Dashboard returns stale cached alert before /health finishes.
+    heldDashGets.shift()!(jsonResp(buildDash([staleAlert, triageItem])));
+    await h.flush();
+    assert.deepEqual(subjects(), ['binding:b-1'], 'stale dashboard waits for fresh /health');
+    heldHealthGets.shift()!(jsonResp({ enabled: true, now_ms: dashNow, ratchet_warn_pct: 85, open_triage_count: 0, suites: serverSuites }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['binding:b-1'], 'newer clean /health keeps stale dashboard alert suppressed');
+    holdDash = false;
+    holdHealth = false;
+
+    // A subsequent newer failure at now + 60_000 immediately breaks suppression even before /health updates.
+    dashNow = now + 61_000;
+    serverItems = [mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', 'timed out after 60s (new)', 1_000)];
+    h.cbs.onSelectWindow?.('24h');
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency'], 'newer failure is never suppressed');
+    assert.equal(badgeSig?.peek()?.count, 1);
+
+    // 8. Last-row transition (1 -> 0) clears verdict & nav badge to null; clean pass reconciles cleanly,
+    //    and a non-blocking triage-gate fail (needs_triage) also clears the run_health_suite alert.
+    h.cbs.onRunHealth?.({ suiteId: 'runtime-efficiency' });
+    assert.deepEqual(subjects(), []);
+    assert.equal(curData()?.verdict?.needs_you_count, 0);
+    assert.equal(curData()?.verdict?.severity, 'none');
+    assert.equal(curData()?.verdict?.state, 'swarm_working');
+    assert.equal(badgeSig?.peek(), null);
+    serverItems = [];
+    serverSuites = serverSuites.map((s) => (
+      s.suite_id === 'runtime-efficiency'
+        ? { ...s, last_run_at_ms: now + 62_000, last_status: 'fail', display_status: 'needs_triage', last_error: null }
+        : s
+    ));
+    heldPosts.shift()!.resolve(jsonResp({
+      suites_run: 1,
+      failures: 1,
+      results: [{ suite_id: 'runtime-efficiency', status: 'fail', display_status: 'needs_triage' }],
+    }));
+    await h.flush();
+    assert.deepEqual(subjects(), []);
+    assert.equal(badgeSig?.peek(), null);
+
+    // 9. Run All hides both alerting suites; blocking_fail restores only the failing suite.
+    dashNow = now + 120_000;
+    serverItems = [
+      mkSuiteAlert('runtime-efficiency', 'Runtime Efficiency', 'err a', 10_000),
+      mkSuiteAlert('verify-fast', 'Fast Verifier', 'blocking gate failed', 10_000),
+    ];
+    h.cbs.onRefresh?.();
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:runtime-efficiency', 'suite:verify-fast']);
+    h.cbs.onRunHealth?.({ force: true });
+    assert.deepEqual(subjects(), []);
+    serverItems = [mkSuiteAlert('verify-fast', 'Fast Verifier', 'blocking gate still failed', 500)];
+    heldPosts.shift()!.resolve(jsonResp({
+      suites_run: 2,
+      failures: 1,
+      results: [
+        { suite_id: 'runtime-efficiency', status: 'pass', display_status: 'passing' },
+        { suite_id: 'verify-fast', status: 'fail', display_status: 'blocking_fail' },
+      ],
+    }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['suite:verify-fast']);
+
+    // 10. Sibling kick_train: submit backoff (action_needed) hides at 0ms and rolls back on 500;
+    //     bare promote kick without override_culprit_rev stays mounted (does not clear culprit block).
+    serverItems = [submitBackoffItem, promoteCulpritItem, mkSuiteAlert('verify-fast', 'Fast Verifier', 'err', 500)];
+    h.cbs.onRefresh?.();
+    await h.flush();
+    h.cbs.onControl?.({ action: 'kick_train', lane: 'submit' });
+    h.cbs.onControl?.({ action: 'kick_train', lane: 'promote' });
+    assert.deepEqual(subjects(), ['lane:promote', 'suite:verify-fast']);
+    heldPosts.shift()!.resolve(jsonResp({ error: 'kick failed' }, 500));
+    heldPosts.shift()!.resolve(jsonResp({ ok: true }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['lane:submit', 'lane:promote', 'suite:verify-fast']);
+
+    // 11. Store switch clears pendingHealthRuns and healthRunningSuite, ignoring stale completion.
+    h.cbs.onRunHealth?.({ suiteId: 'verify-fast' });
+    assert.deepEqual(subjects(), ['lane:submit', 'lane:promote']);
+    assert.equal(curRunning(), 'verify-fast');
+    const staleRun = heldPosts.shift()!;
+    h.sync.value = { ...h.sync.peek(), storeId: 'store-b', lastSeq: 0 };
+    await h.flush();
+    assert.deepEqual(subjects(), ['lane:submit', 'lane:promote', 'suite:verify-fast']);
+    assert.equal(curRunning(), null, 'scope switch resets healthRunningSuite');
+    staleRun.resolve(jsonResp({ suites_run: 1, failures: 0, results: [{ suite_id: 'verify-fast', status: 'pass', display_status: 'passing' }] }));
+    await h.flush();
+    assert.deepEqual(subjects(), ['lane:submit', 'lane:promote', 'suite:verify-fast']);
+
+    unregBadge();
+    h.abort();
+  });
+
   it('uses subscribeScopedDelta + storeEpoch + chromeSummary.seq (ignoring raw lastSeq) and preserves offline lastSyncedAt', async (t) => {
     let dashGets = 0;
     let capturedFilter: ScopedDeltaFilter | null = null;
@@ -4008,497 +3851,244 @@ describe('plugins/flywheel/ui — M2.2 4-band control plane, M2.1 inline actions
     assert.equal(unsubCalls, 1, 'abort unsubscribes scoped delta listener');
   });
 
-  it('builds ordered 5-stage pipeline model with problem-only health tones, KPI explain & 1x5 chevron CSS', async () => {
-    const renderMod = await import('../flywheel_render.ts');
-    assert.equal(typeof renderMod.buildFlywheelPipelineStages, 'function');
-
-    const rich = renderMod.buildFlywheelPipelineStages(
-      mkDash({
-        window: '6h',
-        summary: {
-          ...mkDash().summary,
-          queued: 9_999,
-          ready: 9_990,
-          dag_waiting: 5,
-          attention_blocked: 3,
-          stopped: 1,
-          working: 9,
-          in_review: 2,
-          in_flight: 11,
-          approved: 0,
-          approved_in_batch: 0,
-          approved_waiting_batch: 0,
-          submitted: 4,
-          promoting_target_tip: 520,
-          live_promoted_rev: 512,
-          landed_in_window: 1_234,
-          landed_today_local: 39,
-          changes_per_hr: 2,
-          closed_no_change_in_window: 3,
-          bottleneck_stage: 'in_review',
-          bottleneck_reason: 'review queue depth',
-        },
-      }),
-    );
-    assert.deepEqual(
-      rich.map((s) => [s.step, s.id, s.label, s.countText, s.state, s.bottleneck, s.tone, s.statusLabel]),
-      [
-        [1, 'queued', 'Queued', '9,999', 'active', false, 'danger', '3 blocked'],
-        [2, 'in_flight', 'In Flight', '11', 'active', true, 'warn', 'Bottleneck'],
-        [3, 'approved', 'Approved', '0', 'idle', false, 'neutral', null],
-        [4, 'promoting', 'Promoting', '4', 'active', false, 'neutral', null],
-        [5, 'landed', 'Landed (6h)', '1,234', 'active', false, 'neutral', null],
-      ],
-    );
-    assert.equal(rich[0]?.sub, '9990 ready · 5 on deps · 3 blocked · 1 stopped');
-    assert.equal(
-      rich[0]?.ariaLabel,
-      'Stage 1 of 5, Queued: 9,999 (9990 ready · 5 on deps · 3 blocked · 1 stopped) · 3 queued tasks blocked or parked',
-    );
-    assert.equal(rich[1]?.ariaLabel, 'Stage 2 of 5, In Flight: 11 (9 working · 2 review) · Bottleneck: review queue depth');
-    assert.equal(rich[2]?.ariaLabel, 'Stage 3 of 5, Approved: 0 (None waiting)');
-    assert.equal(rich[3]?.sub, 'to @520');
-    assert.equal(rich[3]?.ariaLabel, 'Stage 4 of 5, Promoting: 4 (to @520 · live @512)');
-    assert.equal(rich[4]?.ariaLabel, 'Stage 5 of 5, Landed (6h): 1,234 (2/hr · 39 today · +3 no-change)');
-
-    // Healthy active (incl. dag_waiting, stopped, active submit/promote, landed) and idle stages stay calm neutral.
-    const healthyDash = mkDash({
-      summary: {
-        ...mkDash().summary,
-        queued: 8,
-        ready: 0,
-        dag_waiting: 7,
-        attention_blocked: 0,
-        stopped: 1,
-        working: 4,
-        in_review: 1,
-        in_flight: 5,
-        approved: 1,
-        approved_in_batch: 1,
-        submitted: 3,
-        promoting_target_tip: 520,
-        live_promoted_rev: 512,
-        landed_in_window: 86,
-        bottleneck_stage: null,
-        bottleneck_reason: null,
-      },
-      lane_health: {
-        circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0, parked_items: [], circuit_open: false },
-        submit_lane: { state: 'verifying', paused: false, queued: 1, consecutive_errors: 0, last_error: null },
-        promote_lane: { state: 'promoting', paused: false, promoting: 3, live_promoted_rev: 512, target_tip: 520, last_error: null },
-        merge_train: { batches_assembled: 10, batches_submitted: 4, batches_promoted: 4, pass_pct: 40 },
-      },
-    });
-    const healthy = renderMod.buildFlywheelPipelineStages(healthyDash);
-    assert.deepEqual(healthy.map((s) => [s.tone, s.statusLabel, s.statusDetail]), [
-      ['neutral', null, null],
-      ['neutral', null, null],
-      ['neutral', null, null],
-      ['neutral', null, null],
-      ['neutral', null, null],
-    ]);
-    const healthyExplain = renderMod.buildKpiExplainContent(healthyDash, 'landed', null);
-    assert.equal(healthyExplain.status?.tone, 'neutral');
-    assert.ok(healthyExplain.rows.some((r) => r.label === 'Stage health' && /Healthy/i.test(r.value)));
-
-    // Warn signals: manual dispatch pause (circuit_open + state=paused is NOT tripped), stale executor,
-    // submit backoff/pause/1-2 errors, promote pause & active transient error, and >45m ready stall.
-    const now = 1_700_000_000_000;
-    const warnDash = mkDash({
-      now_ms: now,
-      summary: {
-        ...healthyDash.summary,
-        queued: 2,
-        ready: 2,
-        dag_waiting: 0,
-        stopped: 0,
-        oldest_ready_age_ms: 50 * 60_000,
-        approved: 0,
-        approved_in_batch: 0,
-        submitted: 2,
-      },
-      executors: [{ id: 'ext', label: 'Ext', available: true, stale: true, active_count: 1, landed_count: 0, changes_per_hr: 0 }],
-      lane_health: {
-        circuit_breaker: { state: 'paused', label: 'Paused', parked_count: 0, circuit_open: true, external_pause_active: true },
-        submit_lane: { state: 'backoff', paused: false, queued: 0, backoff_until_ms: now + 120_000, consecutive_errors: 2, last_error: 'rpc timeout' },
-        promote_lane: { state: 'paused', paused: true, pause_reason: 'maintenance', promoting: 2, last_error: 'stage lock busy' },
-      },
-    });
-    const warned = renderMod.buildFlywheelPipelineStages(warnDash);
-    assert.deepEqual(warned.map((s) => [s.id, s.tone, s.statusLabel]), [
-      ['queued', 'warn', 'Paused'],
-      ['in_flight', 'warn', 'Stale'],
-      ['approved', 'warn', 'Backoff'],
-      ['promoting', 'warn', 'Paused'],
-      ['landed', 'neutral', null],
-    ]);
-    assert.match(warned[0]!.statusDetail!, /Dispatch paused.*50m/);
-    assert.match(warned[2]!.statusDetail!, /backoff \(2m left\).*2 consecutive errors/i);
-    assert.match(warned[3]!.statusDetail!, /Promote lane paused: maintenance.*stage lock busy/);
-    assert.equal(renderMod.buildKpiExplainContent(warnDash, 'approved', null).status?.tone, 'warn');
-
-    // Ready stall alone (unpaused), submit pause, and idle stale promote last_error (no ghost warning).
-    const stallStages = renderMod.buildFlywheelPipelineStages(
-      mkDash({
-        now_ms: now,
-        summary: { ...warnDash.summary, submitted: 0 },
-        lane_health: {
-          circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0 },
-          submit_lane: { state: 'paused', paused: true, queued: 0 },
-          promote_lane: { state: 'idle', paused: false, promoting: 0, last_error: 'old transient error' },
-        },
-      }),
-    );
-    assert.deepEqual(
-      [stallStages[0], stallStages[2], stallStages[3]].map((s) => [s!.tone, s!.statusLabel]),
-      [['warn', 'Stalled'], ['warn', 'Paused'], ['neutral', null]],
-    );
-
-    // Danger signals (never masked by pause): open breaker, in-flight blocked/parked (deduped, ignoring dep waits),
-    // baseline_red, >=3 consecutive submit errors, promote blocked culprit & rollback state; long errors clipped.
-    const longErr = `canary\nfailed ${'x'.repeat(200)}`;
-    const dangerDash = mkDash({
-      now_ms: now,
-      summary: { ...healthyDash.summary, queued: 2, attention_blocked: 2, dag_waiting: 0, stopped: 0, approved: 0, approved_in_batch: 0, submitted: 1 },
-      items: [
-        { id: 't-1', title: 'A', executor_id: 'impromptu', executor_label: 'I', source_id: 's', source_label: 'S', stage: 'working', stage_label: 'Working', is_active: true, raw_status: 'in_progress', priority: 1, stage_age_ms: 1, total_age_ms: 1, change_ref: null, url: null, updated_at_ms: now, blocker: { category: 'failure', summary: 'step cap' } },
-        { id: 't-2', title: 'B', executor_id: 'impromptu', executor_label: 'I', source_id: 's', source_label: 'S', stage: 'in_review', stage_label: 'In Review', is_active: true, raw_status: 'in_review', priority: 1, stage_age_ms: 1, total_age_ms: 1, change_ref: null, url: null, updated_at_ms: now, blocker: { category: 'dependency', summary: 'waiting on t-0' } },
-      ],
-      lane_health: {
-        circuit_breaker: {
-          state: 'paused_breaker_open',
-          label: 'Open',
-          parked_count: 2,
-          circuit_open: true,
-          external_pause_active: true,
-          parked_items: [
-            { task_id: 't-1', title: 'A', priority: 1, parked_stage: 'working' },
-            { task_id: 't-3', title: 'C', priority: 1, parked_stage: 'in_review' },
-          ],
-        },
-        submit_lane: { state: 'paused', paused: true, queued: 0, baseline_red: { reason: 'lint' }, consecutive_errors: 0 },
-        promote_lane: { state: 'paused', paused: true, promoting: 1, blocked_culprit_rev: 519, last_error: longErr },
-      },
-    });
-    const danger = renderMod.buildFlywheelPipelineStages(dangerDash);
-    assert.deepEqual(danger.map((s) => [s.id, s.tone, s.statusLabel]), [
-      ['queued', 'danger', 'Breaker open'],
-      ['in_flight', 'danger', '2 blocked'],
-      ['approved', 'danger', 'Baseline red'],
-      ['promoting', 'danger', 'Blocked @519'],
-      ['landed', 'neutral', null],
-    ]);
-    assert.match(danger[0]!.statusDetail!, /Circuit breaker open.*2 queued tasks blocked or parked/);
-    assert.doesNotMatch(danger[3]!.statusDetail!, /\n/);
-    assert.ok(danger[3]!.statusDetail!.includes('…') && danger[3]!.statusDetail!.length < 200);
-    const promExplain = renderMod.buildKpiExplainContent(dangerDash, 'promoting', null);
-    assert.equal(promExplain.status?.tone, 'danger');
-    assert.equal(promExplain.status?.label, 'Blocked @519');
-    assert.ok(promExplain.rows.some((r) => r.label === 'Stage health' && r.value.startsWith('Error — Promote blocked on @519')));
-    assert.equal(renderMod.buildKpiExplainContent(dangerDash, 'cycle', null).status, undefined);
-
-    const errStages = renderMod.buildFlywheelPipelineStages(
-      mkDash({
-        summary: { ...healthyDash.summary, submitted: 0 },
-        lane_health: {
-          submit_lane: { state: 'backoff', paused: false, queued: 1, consecutive_errors: 3, last_error: 'merge conflict' },
-          promote_lane: { state: 'rollback', paused: false, promoting: 0, last_error: 'readyz failed' },
-        },
-      }),
-    );
-    assert.deepEqual(
-      [errStages[2], errStages[3]].map((s) => [s!.tone, s!.statusLabel]),
-      [['danger', 'Train error'], ['danger', 'Promote error']],
-    );
-
-    // Bottleneck mapping covers every upstream stage, fallback reason, and never marks landed.
-    for (const [raw, expected] of [
-      ['queued', 'queued'],
-      ['working', 'in_flight'],
-      ['approved', 'approved'],
-      ['submitted', 'promoting'],
-      ['landed', null],
-      [null, null],
-    ] as const) {
-      const stages = renderMod.buildFlywheelPipelineStages(
-        mkDash({
-          summary: {
-            ...mkDash().summary,
-            queued: 0,
-            ready: 0,
-            dag_waiting: 0,
-            attention_blocked: 0,
-            stopped: 0,
-            working: 0,
-            in_review: 0,
-            in_flight: 0,
-            approved: 2,
-            approved_in_batch: 1,
-            submitted: 0,
-            live_promoted_rev: null,
-            landed_in_window: 0,
-            bottleneck_stage: raw,
-            bottleneck_reason: null,
-          },
-        }),
-      );
-      const hit = stages.filter((s) => s.bottleneck);
-      assert.deepEqual(hit.map((s) => s.id), expected ? [expected] : []);
-      if (hit[0]) {
-        assert.equal(hit[0].tone, 'warn');
-        assert.equal(hit[0].statusLabel, 'Bottleneck');
-        assert.match(hit[0].ariaLabel, /Bottleneck: highest stage load$/);
-      }
-      assert.equal(stages[0]?.sub, '0 ready');
-      assert.equal(stages[0]?.state, 'idle');
-      assert.equal(stages[1]?.sub, 'Idle');
-      assert.equal(stages[2]?.sub, '1 in batch · 1 waiting');
-      assert.equal(stages[3]?.sub, 'Idle');
-      assert.equal(stages[4]?.state, 'idle');
-      assert.equal(stages[4]?.tone, 'neutral');
+  it('task-404: subtracts pipeline bands/drawers, projects stack-layered sources/executors & forwards legacy pipeline links', () => {
+    const mod = fwMod as Record<string, unknown>;
+    for (const removed of [
+      'buildFlywheelPipelineStages',
+      'buildFlywheelControlsModel',
+      'buildFlywheelLaneActions',
+      'describeFlywheelLane',
+      'FLYWHEEL_LANE_SPECS',
+      'resolveFlywheelLaneId',
+      'reconcileQueuedPartition',
+      'computeFlywheelXDomain',
+      'computeFlywheelYDomain',
+      'collectFlywheelItemSearchTags',
+      'FLYWHEEL_ITEMS_PAGE_SIZE',
+    ]) {
+      assert.equal(mod[removed], undefined, `expected ${removed} to be deleted`);
     }
 
-    // 1x5 logical chevron CSS: no 3+2 wrap, no top dot-and-arrow rail, no decorative --imp-ok on stages,
-    // clip-path strictly on pseudo-elements (never clipping tile/button focus rings), and RTL scaleX(-1).
-    const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    assert.doesNotMatch(css, /\.fw-stage-grid\s*\{[^}]*repeat\(6/s);
-    assert.doesNotMatch(css, /\.fw-stage-tile[^{]*\{[^}]*grid-column:\s*span/s);
-    assert.doesNotMatch(css, /\.fw-stage-[^{]*\{[^}]*\b(?:border|padding|margin|inset)-(?:left|right)\b/s);
-    assert.doesNotMatch(css, /\.fw-stage-btn::before/);
-    assert.doesNotMatch(css, /\.fw-stage-tile:not\(:last-child\)::after\s*\{[^}]*rotate\(45deg\)/s);
-    assert.doesNotMatch(css, /\.fw-stage-tile:last-child\s*\{[^}]*--imp-ok/s);
-    assert.doesNotMatch(css, /\.fw-stage-(?:tile|btn)\s*\{[^}]*clip-path:/s);
-    assert.match(css, /\.fw-stage-tile::before,\s*\.fw-stage-tile::after\s*\{[^}]*clip-path:\s*polygon\(/s);
-    assert.match(css, /\.fw-stage-tile:dir\(rtl\)::before,\s*\.fw-stage-tile:dir\(rtl\)::after\s*\{[^}]*scaleX\(-1\)/s);
-    assert.match(css, /\.fw-stage-tile\[data-tone='warn'\]\s*\{[^}]*--imp-warn/s);
-    assert.match(css, /\.fw-stage-tile\[data-tone='danger'\]\s*\{[^}]*--imp-danger/s);
-    assert.match(css, /@media\s*\(forced-colors:\s*active\)/);
+    const renderTs = readFileSync(resolve(FW_UI, 'flywheel_render.ts'), 'utf8');
+    const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8');
+    assert.equal(/@imp\/components\/plot|imp-plot|fw-plot/.test(`${renderTs}\n${css}`), false, 'plot/trends removed');
+    assert.equal(/dataset\['band'\]\s*=\s*'(?:pipeline|items|trends)'/.test(renderTs), false, 'migrated bands removed');
+    assert.equal(/fw-stage-grid|fw-stage-tile|fw-lane-bar|fw-lane-pill|fw-lane-btn|fw-cycle-pill|fw-item-row|fw-trends-body|_renderLaneDrawer/.test(`${renderTs}\n${css}`), false, 'migrated pipeline/lane/items/trends code & CSS removed');
+
+    // Legacy pipeline deep-link resolution (fail-closed on bogus/traversal IDs; keeps kpi:revision & s1 local).
+    const resolveRedirect = mod['resolveFlywheelPipelineRedirect'] as (
+      p: Readonly<Record<string, unknown>>,
+      legacyDrawer?: string,
+    ) => Record<string, string> | null;
+    assert.equal(typeof resolveRedirect, 'function');
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', section: 'pipeline' }), { view: 'tasks', tab: 'pipeline' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', section: 'items', window: '6h' }), { view: 'tasks', tab: 'pipeline', window: '6h', section: 'items' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', section: 'trends', window: '4d' }), { view: 'tasks', tab: 'pipeline', window: '4d', section: 'trends' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', section: 'items', focus: 'task:task-9' }), { view: 'tasks', tab: 'pipeline', section: 'items', task: 'task-9' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', drawer: 'lane:train' }), { view: 'tasks', tab: 'pipeline', focus: 'lane:train' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel' }, 'lane:promote'), { view: 'tasks', tab: 'pipeline', focus: 'lane:promote' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', focus: 'batch:1426' }), { view: 'tasks', tab: 'pipeline', focus: 'batch:1426' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', focus: 'kpi:cycle' }), { view: 'tasks', tab: 'pipeline', focus: 'kpi:cycle' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', scope: 'submitted' }), { view: 'tasks', tab: 'pipeline', stage: 'promoting' });
+    assert.deepEqual(resolveRedirect({ view: 'flywheel', tab: 'pipeline' }), { view: 'tasks', tab: 'pipeline' });
+    assert.equal(resolveRedirect({ view: 'flywheel', focus: 'kpi:revision' }), null);
+    assert.equal(resolveRedirect({ view: 'flywheel', focus: 's1', window: '4d', executor: 'local', source: 'ci' }), null);
+    assert.equal(resolveRedirect({ view: 'flywheel', section: 'sources' }), null);
+    assert.equal(resolveRedirect({ view: 'flywheel', drawer: 'lane:../evil' }), null);
+    assert.equal(resolveRedirect({ view: 'flywheel', focus: 'lane:bogus' }), null);
+
+    // Controller forwards legacy deep links when tasks is registered, and falls back gracefully when absent.
+    const okFetch = async (url: string) =>
+      jsonResp(url.includes('/health') ? { enabled: true, now_ms: 1_700_000_000_000, suites: [] } : mkDash());
+    const navs: Array<{ p: Record<string, string>; opts?: { replace?: boolean } }> = [];
+    const hFwd = mountFakeController(
+      okFetch,
+      { view: 'flywheel', drawer: 'lane:train', window: '6h' },
+      ((p: Record<string, string>, opts?: { replace?: boolean }) => navs.push({ p, opts })) as (p: Record<string, string>) => void,
+    );
+    assert.deepEqual(navs[0], {
+      p: { view: 'tasks', tab: 'pipeline', window: '6h', focus: 'lane:train' },
+      opts: { replace: true },
+    });
+    assert.equal(hFwd.patches[0]?.drawerTarget, undefined);
+    hFwd.abort();
+
+    const noTasksNavs: Array<{ p: Record<string, string>; opts?: { replace?: boolean } }> = [];
+    const hNoTasks = mountFakeController(
+      okFetch,
+      { view: 'flywheel', section: 'trends', drawer: 'lane:promote' },
+      ((p: Record<string, string>, opts?: { replace?: boolean }) => noTasksNavs.push({ p, opts })) as (p: Record<string, string>) => void,
+      { registeredViews: ['settings', 'flywheel'] },
+    );
+    assert.ok(noTasksNavs.every((n) => n.p['view'] !== 'tasks'), 'must not navigate to unregistered tasks page');
+    assert.match(
+      String(hNoTasks.patches.find((p) => p.actionError)?.actionError ?? ''),
+      /Pipeline moved to Tasks/i,
+    );
+    hNoTasks.abort();
+
+    // Stock single-source vs multi-source [[stack]] projection with stack_layer provenance & counts.
+    const projectStack = mod['projectFlywheelStackModel'] as (d: Dash) => {
+      sources: Array<{
+        id: string;
+        kind: string;
+        triage: string;
+        executor: string;
+        executorLabel: string;
+        enabled: boolean;
+        stackLayer: string | null;
+        shadowedLayers: readonly string[];
+        pendingCount: number | null;
+        activeCount: number;
+      }>;
+      executors: Array<{
+        id: string;
+        kind: string;
+        enabled: boolean;
+        stackLayer: string | null;
+        shadowedLayers: readonly string[];
+        pendingCount: number | null;
+        activeCount: number;
+      }>;
+      enabledSourceCount: number;
+      enabledExecutorCount: number;
+      disabledCount: number;
+    };
+    assert.equal(typeof projectStack, 'function');
+
+    const stockDash = mkDash({
+      verdict: { state: 'healthy_idle', severity: 'none', needs_you_count: 0, blocking_count: 0, action_needed_count: 0, auto_fixing_count: 1, headline: 'All clear' },
+      attention_items: [],
+      auto_fixing: [{ subject: 'binding:fb-1', kind: 'triage_fix', title: 'Fix typo', source_id: 'feedback', task_id: 'task-10', age_ms: 5_000 }],
+      sources: [{ id: 'feedback', label: 'Feedback', active_count: 0, landed_count: 2 }],
+      executors: [{ id: 'impromptu', label: 'Impromptu', kind: 'impromptu', available: true, active_count: 1, landed_count: 2, changes_per_hr: 0.1 }],
+      configured_sources: [
+        { id: 'feedback', label: 'Feedback', kind: 'store_channel', triage: 'trusted_owners', executor: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+      ],
+      configured_executors: [
+        { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+      ],
+    } as never);
+    const stock = projectStack(stockDash);
+    assert.equal(stock.enabledSourceCount, 1);
+    assert.equal(stock.enabledExecutorCount, 1);
+    assert.equal(stock.disabledCount, 0);
+    assert.equal(stock.sources[0]?.stackLayer, 'base');
+    assert.equal(stock.sources[0]?.triage, 'trusted_owners');
+    assert.equal(stock.sources[0]?.pendingCount, 0);
+    assert.equal(stock.sources[0]?.activeCount, 1);
+    assert.equal(fwMod.computeFlywheelBadgeIndicator(stockDash), null);
+    assert.match(fwMod.resolveFlywheelVerdict(stockDash).headline, /^Healthy · nothing needs you/);
+
+    const multiDash = mkDash({
+      source: 'all',
+      attention_items: [
+        { subject: 'binding:gh-1', kind: 'triage', severity: 'action_needed', priority: 2, title: 'Issue 1', detail: 'd', blocks_count: 0, age_ms: 1000, primary_action: 'accept_triage', binding_id: 'gh-1', source_id: 'gh_issues', executor_id: 'ext_exec' },
+        { subject: 'binding:h-1', kind: 'triage', severity: 'action_needed', priority: 1, title: 'Health 1', detail: 'd', blocks_count: 0, age_ms: 1000, primary_action: 'accept_triage', binding_id: 'h-1', source_id: 'health:arch-oss', suite_id: 'arch-oss' },
+        { subject: 'binding:sl-1', kind: 'triage', severity: 'action_needed', priority: 2, title: 'Shift left', detail: 'd', blocks_count: 0, age_ms: 1000, primary_action: 'accept_triage', binding_id: 'sl-1', source_id: 'shift_left' },
+      ],
+      sources: [
+        { id: 'feedback', label: 'Feedback', active_count: 1, landed_count: 3 },
+        { id: 'gh_issues', label: 'Issues', active_count: 2, landed_count: 1 },
+        { id: 'health:arch-oss', label: 'Health: Arch', active_count: 1, landed_count: 0 },
+      ],
+      executors: [
+        { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', available: true, active_count: 2, landed_count: 3, changes_per_hr: 0.1 },
+        { id: 'ext_exec', label: 'External Runner', kind: 'external', available: true, active_count: 2, landed_count: 1, changes_per_hr: 0.1 },
+      ],
+      configured_sources: [
+        { id: 'feedback', label: 'Feedback', kind: 'store_channel', triage: 'auto', executor: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+        { id: 'gh_issues', label: 'Issues', kind: 'github_issues', triage: 'manual', executor: 'ext_exec', enabled: true, stack_layer: 'user', shadowed_layers: ['org'] },
+        { id: 'self', label: 'Self', kind: 'self', triage: 'manual', executor: 'impromptu', enabled: true, stack_layer: 'user', shadowed_layers: [] },
+        { id: 'retired', label: 'Retired', kind: 'external', triage: 'manual', executor: 'impromptu', enabled: false, stack_layer: 'user', shadowed_layers: ['base'] },
+      ],
+      configured_executors: [
+        { id: 'impromptu', label: 'Impromptu', kind: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+        { id: 'ext_exec', label: 'External Runner', kind: 'external', enabled: true, stack_layer: 'user', shadowed_layers: [] },
+      ],
+    } as never);
+    const multi = projectStack(multiDash);
+    assert.equal(multi.enabledSourceCount, 3);
+    assert.equal(multi.enabledExecutorCount, 2);
+    assert.equal(multi.disabledCount, 1);
+    assert.deepEqual(
+      multi.sources.map((s) => [s.id, s.stackLayer, [...s.shadowedLayers], s.pendingCount, s.activeCount, s.enabled]),
+      [
+        ['feedback', 'base', [], 0, 1, true],
+        ['gh_issues', 'user', ['org'], 1, 2, true],
+        ['self', 'user', [], 2, 1, true],
+        ['retired', 'user', ['base'], 0, 0, false],
+      ],
+    );
+    assert.equal(multi.executors.find((e) => e.id === 'impromptu')?.pendingCount, 2);
+    assert.equal(multi.executors.find((e) => e.id === 'ext_exec')?.pendingCount, 1);
+
+    // Filtered dashboard never fabricates 0 pending for unselected sources without explicit pending_count.
+    const filtered = projectStack({ ...multiDash, source: 'gh_issues', attention_items: [multiDash.attention_items![0]!] });
+    assert.equal(filtered.sources.find((s) => s.id === 'gh_issues')?.pendingCount, 1);
+    assert.equal(filtered.sources.find((s) => s.id === 'feedback')?.pendingCount, null);
+
+    // External executor configured via kind === 'external' triggers one-way confirm gate even without prefix.
+    const extGate = fwMod.describeFlywheelTriageConfirm(
+      { bindingId: 'gh-1', action: 'accept', executor: 'ext_exec' },
+      null,
+      multiDash,
+    );
+    assert.equal(extGate?.reversibility, 'one-way');
+    assert.equal(
+      fwMod.describeFlywheelTriageConfirm({ bindingId: 'gh-1', action: 'accept', executor: 'impromptu' }, null, multiDash),
+      null,
+    );
   });
 
-  it('aligns 1:1 lane specs, derives inline lane actions from buildFlywheelControlsModel, and aliases lane:train', async () => {
-    const mod = fwMod as Record<string, unknown>;
-    assert.deepEqual(mod['FLYWHEEL_LANE_SPECS'], [
-      ['breaker', 'Breaker', 'queued'],
-      ['workers', 'Workers', 'in_flight'],
-      ['submit', 'Submit', 'approved'],
-      ['promote', 'Promote', 'promoting'],
-    ]);
-    const resolveLane = mod['resolveFlywheelLaneId'] as (id: string) => string;
-    assert.equal(typeof resolveLane, 'function');
-    assert.equal(resolveLane('train'), 'submit');
-    assert.equal(resolveLane('workers'), 'workers');
-    assert.deepEqual(fwMod.parseFlywheelDrawerTarget('lane:train'), {
-      kind: 'lane',
-      id: 'submit',
-      section: 'batches',
-    });
-    assert.equal(
-      fwMod.sameFlywheelDrawerTarget(
-        { kind: 'lane', id: 'train' },
-        fwMod.parseFlywheelDrawerTarget('lane:train'),
-      ),
-      true,
-    );
+  it('removes redundant Controls overlay UI/CSS and keeps Filters, Refresh, resolved-triage label & shared icons intact', () => {
+    const renderSrc = readFileSync(resolve(FW_UI, 'flywheel_render.ts'), 'utf8');
+    const css = readFileSync(resolve(FW_UI, 'flywheel.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
-    const buildActions = mod['buildFlywheelLaneActions'] as (input: Record<string, unknown>) => Record<
-      'breaker' | 'workers' | 'submit' | 'promote',
-      ReadonlyArray<{
-        cmd: string;
-        slot: string;
-        label: string;
-        ariaLabel: string;
-        title: string;
-        disabled: boolean;
-        busy: boolean;
-        variant: string;
-        onlineOnly: boolean;
-        armed?: boolean;
-      }>
-    >;
-    assert.equal(typeof buildActions, 'function');
-    const now = 1_700_000_000_000;
-    const mk = (
-      data: ReturnType<typeof mkDash>,
-      opts: {
-        hasControl?: boolean;
-        hasNavigate?: boolean;
-        agentsAvailable?: boolean;
-        offline?: boolean;
-        busyKey?: string | null;
-        armedKey?: string | null;
-      } = {},
-    ) => {
-      const hasControl = opts.hasControl ?? true;
-      const offline = opts.offline ?? false;
-      const busyKey = opts.busyKey ?? null;
-      const controls = fwRenderMod.buildFlywheelControlsModel({
-        data,
-        health: null,
-        healthUnavailable: false,
-        healthRunningSuite: null,
-        hasControl,
-        hasRunHealth: false,
-        hasOpenResolved: false,
-        offline,
-        busyKey,
-        actionError: null,
-        loading: false,
-        revalidating: false,
-        fetchedAtMs: now,
-        nowMs: now,
-        includeView: false,
-        executor: 'all',
-        source: 'all',
-      });
-      return buildActions({
-        data,
-        controls,
-        hasControl,
-        hasNavigate: opts.hasNavigate ?? true,
-        ...(opts.agentsAvailable !== undefined ? { agentsAvailable: opts.agentsAvailable } : {}),
-        offline,
-        busyKey,
-        armedKey: opts.armedKey ?? null,
-      });
-    };
-
-    // Healthy: Pause, Agents, Run+Pause, Run+Pause (no Reset/Unpark/Override).
-    const healthy = mk(
-      mkDash({
-        lane_health: {
-          circuit_breaker: { state: 'closed', label: 'OK', parked_count: 0, circuit_open: false },
-          submit_lane: { state: 'idle', paused: false, queued: 0 },
-          promote_lane: { state: 'idle', paused: false, promoting: 0 },
-        },
-      }),
-    );
-    assert.deepEqual(healthy.breaker.map((a) => [a.cmd, a.label, a.disabled]), [['pause_dispatch', 'Pause', false]]);
-    assert.deepEqual(healthy.workers.map((a) => [a.cmd, a.label, a.disabled, a.onlineOnly]), [['open_agents', 'Agents', false, false]]);
-    assert.deepEqual(healthy.submit.map((a) => [a.cmd, a.label, a.disabled]), [
-      ['kick_submit', 'Run', false],
-      ['pause_submit', 'Pause', false],
-    ]);
-    assert.deepEqual(healthy.promote.map((a) => [a.cmd, a.label, a.disabled]), [
-      ['kick_promote', 'Run', false],
-      ['pause_promote', 'Pause', false],
-    ]);
-
-    // Incident: tripped breaker + 2 parked (unarmed -> armed), submit backoff (Retry), promote blocked (Override…).
-    const incidentDash = mkDash({
-      now_ms: now,
-      lane_health: {
-        circuit_breaker: {
-          state: 'open',
-          label: 'Open',
-          circuit_open: true,
-          parked_count: 2,
-          parked_items: [
-            { task_id: 'task-1', title: 'One', priority: 1 },
-            { task_id: 'task-2', title: 'Two', priority: 2 },
-          ],
-        },
-        submit_lane: { state: 'backoff', paused: false, queued: 1, backoff_until_ms: now + 60_000 },
-        promote_lane: { state: 'blocked', paused: false, promoting: 1, blocked_culprit_rev: 512 },
-      },
-    });
-    const inc = mk(incidentDash);
-    assert.deepEqual(inc.breaker.map((a) => [a.cmd, a.label, a.variant, a.disabled]), [
-      ['pause_dispatch', 'Pause', 'default', false],
-      ['reset_breaker', 'Reset…', 'danger', false],
-      ['unpark_parked', 'Unpark', 'default', false],
-    ]);
-    assert.equal(inc.submit[0]?.label, 'Retry');
-    assert.equal(inc.submit[0]?.variant, 'primary');
-    assert.deepEqual(inc.promote.map((a) => [a.cmd, a.label, a.variant, a.disabled]), [
-      ['kick_promote', 'Run', 'default', false],
-      ['pause_promote', 'Pause', 'default', false],
-      ['override_promote', 'Override…', 'danger', false],
-    ]);
-    const armed = mk(incidentDash, { armedKey: 'unpark_all' });
-    assert.equal(armed.breaker[2]?.label, 'Confirm');
-    assert.equal(armed.breaker[2]?.armed, true);
-
-    // >3 parked shows Unpark… (modal confirm); parked_count>0 without items disables honestly.
-    const manyParked = mk(
-      mkDash({
-        lane_health: {
-          circuit_breaker: {
-            state: 'partial',
-            label: '4 parked',
-            parked_count: 4,
-            parked_items: [1, 2, 3, 4].map((i) => ({ task_id: `task-${i}`, title: `T${i}`, priority: 1 })),
-          },
-        },
-      }),
-    );
-    assert.equal(manyParked.breaker[1]?.label, 'Unpark…');
-    const noItems = mk(
-      mkDash({ lane_health: { circuit_breaker: { state: 'partial', label: '1 parked', parked_count: 1 } } }),
-    );
-    assert.equal(noItems.breaker[1]?.disabled, true);
-    assert.match(noItems.breaker[1]?.title ?? '', /unavailable/i);
-
-    // Manual pause (circuit_open + state='paused') omits Reset…; paused lanes disable Run & Override… with resume titles.
-    const paused = mk(
-      mkDash({
-        lane_health: {
-          circuit_breaker: { state: 'paused', label: 'Paused', circuit_open: true, external_pause_active: true, parked_count: 0 },
-          submit_lane: { state: 'paused', paused: true, queued: 2 },
-          promote_lane: { state: 'paused', paused: true, promoting: 1, blocked_culprit_rev: 512 },
-        },
-      }),
-    );
-    assert.deepEqual(paused.breaker.map((a) => a.cmd), ['resume_dispatch']);
-    assert.equal(paused.submit[0]?.disabled, true);
-    assert.match(paused.submit[0]?.title ?? '', /Resume Submit/i);
-    assert.equal(paused.submit[1]?.cmd, 'resume_submit');
-    assert.equal(paused.promote[0]?.disabled, true);
-    assert.match(paused.promote[0]?.title ?? '', /Resume Promote/i);
-    assert.equal(paused.promote[2]?.disabled, true);
-    assert.match(paused.promote[2]?.title ?? '', /Resume Promote.*@512/i);
-
-    // Offline, read-only, busy, and unavailable Agents view keep buttons visible with honest titles.
-    for (const [opts, expectedTitle] of [
-      [{ offline: true }, 'Needs connection'],
-      [{ hasControl: false }, 'Read-only view'],
-    ] as const) {
-      const gated = mk(incidentDash, opts);
-      for (const lane of ['breaker', 'submit', 'promote'] as const) {
-        assert.equal(gated[lane].length, inc[lane].length, `${lane} keeps all actions visible when gated`);
-        for (const a of gated[lane]) {
-          assert.equal(a.disabled, true, `${lane}.${a.cmd} disabled`);
-          assert.equal(a.title, expectedTitle, `${lane}.${a.cmd} honest title`);
-        }
-      }
-      assert.equal(gated.workers[0]?.disabled, false, 'read-only Agents jump stays usable');
+    for (const forbidden of [
+      /Operator Controls/,
+      /dataset\['action'\]\s*=\s*'controls'/,
+      /type:\s*'controls'/,
+      /\baux\s*===\s*'controls'/,
+      /\b_controlsBtn\b/,
+      /\b_buildControlsNodes\b/,
+      /\b_popControlsSig\b/,
+      /\b_sheetControlsSig\b/,
+      /\b_pendingControlFocusSlot\b/,
+      /\b_replaceControlsBody\b/,
+      /\b_controlsModel\b/,
+      /\b_runControlCmd\b/,
+      /\bfw-ctrl-/,
+      /data-control-cmd/,
+      /data-control-slot/,
+    ]) {
+      assert.doesNotMatch(renderSrc, forbidden, `flywheel_render.ts must drop ${forbidden}`);
     }
-    const busy = mk(incidentDash, { busyKey: 'control:pause_train:submit' });
-    assert.equal(busy.submit[0]?.disabled, true);
-    assert.match(busy.submit[0]?.title ?? '', /Pausing Submit/i);
-    assert.equal(busy.submit[1]?.busy, true);
-    assert.equal(busy.submit[1]?.label, 'Pausing…');
-    assert.equal(mk(incidentDash, { agentsAvailable: false }).workers[0]?.disabled, true);
-    assert.match(mk(incidentDash, { agentsAvailable: false }).workers[0]?.title ?? '', /Agents view unavailable/i);
-    assert.equal(mk(incidentDash, { hasNavigate: false }).workers[0]?.disabled, true);
-    assert.match(mk(incidentDash, { hasNavigate: false }).workers[0]?.title ?? '', /Navigation unavailable/i);
+    assert.match(renderSrc, /flywheel:cmd:open_resolved/, 'page search exposes open_resolved command');
 
-    // Controller resolves legacy ?drawer=lane:train and canonical ?focus=lane:train to Submit batch history,
-    // and clears cleanly on close.
-    const navs: Array<Record<string, string>> = [];
-    const okFetch = async (url: string) =>
-      new Response(JSON.stringify(url.includes('/health') ? { enabled: true, now_ms: now, suites: [] } : mkDash()), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    const h = mountFakeController(okFetch, { view: 'flywheel', drawer: 'lane:train' }, (p) => navs.push(p));
-    assert.deepEqual(h.patches[0]?.drawerTarget, { kind: 'lane', id: 'submit', section: 'batches' });
-    h.cbs.onDrawerChange?.(null);
-    assert.equal(navs.at(-1)?.['focus'], '');
-    assert.equal(navs.at(-1)?.['drawer'], '');
-    h.abort();
-    const hf = mountFakeController(okFetch, { view: 'flywheel', focus: 'lane:train' }, () => {});
-    assert.deepEqual(hf.patches[0]?.drawerTarget, { kind: 'lane', id: 'submit', section: 'batches' });
-    hf.abort();
+    for (const forbidden of [
+      /\.fw-ctrl-/,
+      /data-pop-kind=['"]controls['"]/,
+      /data-control-cmd/,
+      /data-control-group/,
+      /\.fw-band0-end\s*>\s*\[data-action=['"](?:filters|refresh)['"]\][^{]*\{[^}]*display:\s*none/s,
+      /\.(?:fw-band0|fw-calm-card|fw-filter-pill)[^{]*\{[^}]*\b(?:border|padding|margin|inset)-(?:left|right)\b/s,
+    ]) {
+      assert.doesNotMatch(css, forbidden, `flywheel.css must drop ${forbidden}`);
+    }
+
+    assert.equal(iconMod.hasIcon('filter'), true);
+    assert.equal(iconMod.hasIcon('inbox'), true);
+    const fmt = (fwRenderMod as Record<string, unknown>)['formatResolvedTriageLabel'] as
+      | ((counts: { snoozed: number; dismissed: number }) => string)
+      | undefined;
+    assert.equal(typeof fmt, 'function', 'formatResolvedTriageLabel is exported from flywheel_render.ts');
+    assert.equal(fmt!({ snoozed: 0, dismissed: 0 }), '');
+    assert.equal(fmt!({ snoozed: 1, dismissed: 0 }), '1 snoozed');
+    assert.equal(fmt!({ snoozed: 0, dismissed: 3 }), '3 dismissed');
+    assert.equal(fmt!({ snoozed: 2, dismissed: 4 }), '2 snoozed · 4 dismissed');
+    assert.equal((fwRenderMod as Record<string, unknown>)['buildFlywheelControlsModel'], undefined);
+    assert.equal((fwRenderMod as Record<string, unknown>)['buildFlywheelLaneActions'], undefined);
   });
 });
 

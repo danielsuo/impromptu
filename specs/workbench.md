@@ -17,7 +17,7 @@ runtime widget work precedes `ui/` core completion. \
 (`plugins/workbench/ui/layouts/default.layout.json`), three decoupled v0 plugin
 families (`plugins/workbench`, consolidated `plugins/models`, and
 `plugins/swarm`), a 22-component flagship exemplar subset of `ui/components/`, a
-strict 3-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`),
+strict default keymap (`Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`),
 icon-only
 eyes-top / hands-bottom chrome (passive top-right Quota + animated cat pet
 indicators; active bottom `←` Back · Chat · context-targeted Omnibox · Feedback
@@ -55,7 +55,7 @@ back one plugin at a time without modifying `ui/` or adding chrome clutter.
 | **Per-pane titlebars** | `6` controls + drag grip on every pane (`18` extra buttons across 3-pane Chat, clipped titles, duplicate per-pane bug buttons) | **`0` permanent titlebars** (`chrome: "none"` on bars, `chrome: "quiet"` on content panes: `1 px` hairline resize with `12 px` grab zone, drag-to-collapse + `8 px` edge-peek, and hover/focus-reveal grab pill to split/swap/float/re-dock) |
 | **Idle thread column** | Permanent empty `No thread selected` pane consuming `170–300 px` | **`0 px` when closed**; slides open on optional reply/thread selection on a message, `Escape` or `×` closes and restores focus |
 | **Conversation & state model** | Multi-channel sidebar + tag-blacklist scan (`ui/widgets/channels/channels_index.ts`) leaking internal tags as fake `#channels` and fragmenting conversation across container silos | **Single Omni-Chat (`0` channels, `0` channel sidebar/drawer in MVP):** all messages live in the shared Store graph with typed edges; Omni-Chat is the single chronological **time view** (with optional reply thread on a message), while `Quota`, `Agents`, and future `Work` surfaces are pure **projection views** cross-linking back to exact Omni-Chat messages |
-| **Default global shortcuts** | `9` global chords (`ui/src/shortcuts.rs`) | **Exact `3`:** `Mod+Shift+f` (Feedback), `Mod+Shift+p` (Omnibox `?` palette / focus), and `Mod+p` (plain Omnibox input focus without `?`), plus standard component-local keys |
+| **Default global shortcuts** | `9` global chords (`ui/src/shortcuts.rs`) | **Exact `12`:** `Mod+1..9` (live pinned nav view slots), `Mod+Shift+f` (Feedback), `Mod+Shift+p` (Omnibox `?` palette / focus), and `Mod+p` (plain Omnibox input focus without `?`), plus standard component-local keys |
 | **Settings persistence** | `POST /api/config` (`ui/src/api_config.rs` + `core/src/config.rs`) re-serializes merged defaults via `toml::to_string_pretty`, stripping comments and baking untouched defaults | **Rolled-up core + plugin schema** with per-field provenance (`default`/`user`/`role`/`env`/`cli`) and **comment-preserving sparse `toml_edit` patches** to user `config.toml` |
 | **OSS model plugins** | `2` separate crates (`plugins/models` + `plugins/gemini`) + `2` disjoint widgets (`ui/widgets/models` + `ui/widgets/usage`) | **`1` `plugins/models`** (`[[groups]]`: `models`, `gemini`, decoupled `quota_guard`) + unified `models.quota_pill` & `models.quota` (`Models` + `Slots & Pools`); downstream provider bundles plug into the same normalized Store tables |
 | **Core components needed** | `122`-component full superset | **Exact `22` flagship `ui/components/`** (+ `1` lazy Feedback-only `<imp-canvas-annotator>`), zero duplicate widget primitives |
@@ -134,8 +134,8 @@ unified `flywheel` skill (`plugins/flywheel/skills/flywheel/SKILL.md`):
         mis-taps and maximum reading space.
     -   **Minimal default keymap:** `ui/core/key.ts` ships the full 1–4 stroke
         prefix-trie engine and `WhenExpr` evaluator, while `plugins/workbench`
-        ships only `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p` in the built-in
-        default layer
+        ships only `Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p` in the
+        built-in default layer
         (`<imp-which-key>` stays unmounted until a user configures a
         multi-stroke chord in `config.toml`).
     -   **Bottom-bar feedback trigger:**
@@ -821,23 +821,48 @@ export function targetKey(t: OmniboxTarget): string {
 
 #### Deterministic Target Resolution (`resolveOmniboxTarget`)
 
-Evaluated reactively from `(urlParams.thread, localState.chipDismissedToOmni)`
-with **strict total ordering** (zero channels in MVP):
+Workbench first scopes `detailParam` and `scopeParam` generically to
+`view === activeComposer.targetPageId` (`resolveComposerRouteScope`, zero
+hardcoded sibling page IDs), then resolves the target and outbound route with
+**strict total ordering**:
 
-1.  **Explicit chip dismissal (`chipDismissedToOmni === true`):** Set when the
-    user clicks `×` on the `Thread #<shortId> ×` chip or presses `Backspace` in
-    an empty omnibox (`value === '' && selectionStart === 0 && selectionEnd ===
-    0 && attachments.length === 0`); resolves to `{ kind: 'omni' }` (no
-    removable chip, clean placeholder `Message, @agent, or / for commands…`).
-    Cleared automatically whenever the user opens a message reply thread in
-    `swarm.feed`.
-2.  **Open reply thread (`param.thread !== ''`):** Resolves to
-    `{ kind: 'thread', threadId: param.thread, shortId }`; renders removable
-    chip `Thread #<shortId> ×` and placeholder
-    `Reply in thread, @agent, or / for commands…`.
-3.  **Default (`omni` — single Omni-Chat stream):** Resolves to
-    `{ kind: 'omni' }`; sends directly to the single chronological Omni-Chat
-    Store graph stream from any view (`Chat`, `Quota`, `Agents`, or `Settings`).
+1.  **Explicit channel override (any view, stays on current view):** Leading
+    `><channel> <message>` (no space after `>`) or `channel:<name> <message>`
+    (also right after an active `getContextPrefill` such as `@agent `),
+    case-insensitive across `main`, user, and visible `imp::*` plugin channels
+    from `composer.getChannels()`, strips the directive and promotes a known
+    channel into `<imp-omnibox>`'s removable `> <channel> ×` target chip (also
+    via `Tab` on a `>` channel row or clicking the query-scoped
+    `Post to > <channel>` row). Overrides open threads, open tasks, and
+    secondary channels (including `>main <msg>` and attachment-only sends),
+    persists `channelOverride` across `DraftStore` / `/?view=drafts` resume,
+    deferred uploads (`pendingSendByKey`), `swarm.message.send`, and fallback
+    `reply.send` (`POST /api/reply` `channel`), and clears via `×`,
+    `clear-target`, or `Backspace` at caret `0` without losing typed text.
+    Unknown/hidden channels fail closed with an inline hint (keeping the draft
+    intact; `resolveSendChannel` throws instead of falling back to `main`).
+    Bare `><channel>` + `Enter` (no trailing message or attachments) still
+    navigates; `> ` queries/Markdown blockquotes and matching multi-word `>`
+    destinations stay in `>` Go mode.
+2.  **Explicit target dismissal (`chipDismissedToOmni === true`):** Set via
+    `clear-target` when no channel override chip is active; resolves to
+    `{ kind: 'omni' }` (active channel on `composer.targetPageId`, explicit
+    `channel: 'main'` on all other views). Cleared automatically when opening a
+    detail thread or task.
+3.  **Visibly open task detail (`detailParam === 'task'` on active page):**
+    Resolves to `{ kind: 'task', taskId, threadId, shortId }` and dispatches to
+    `detailReplyCommandId` (or fallback `reply.send`); task-list or dismissed
+    sends post to `main`.
+4.  **Visibly open reply thread (`view === composer.targetPageId` and
+    `detailParam !== ''`):** Resolves to `{ kind: 'thread', threadId, shortId }`
+    with the inline thread chip kept hidden and `Reply · …` placeholder.
+5.  **Default (`omni`):** On `composer.targetPageId`, posts to the currently
+    viewed channel (`drafts['omni']` for `main`, `drafts['channel:<id>']` for a
+    secondary channel). On every other view (including `getContextPrefill`
+    `@agent ` panes and promoted `v_<slug>` pages), ignores any hidden
+    in-session `thread` or `scopeParam`/`activeChannel`, loads `drafts['omni']`,
+    and sends with explicit `channel: 'main'` and `replyTo` omitted (preserving
+    `view:<slug>`).
 
 #### Transition & Edge-Case Matrix (Normative)
 
@@ -847,14 +872,15 @@ with **strict total ordering** (zero channels in MVP):
 
 | User Action | Before (`view`, `target`) | After (`view`, `target`) | Draft Behavior |
 |---|---|---|---|
-| Cold boot (single Omni-Chat, no thread) | — | `chat`, `omni` | Restores `drafts['omni']` from IDB in `0` RTT |
-| Click reply on `msg-42` in Omni-Chat | `chat`, `omni` | `chat`, `Thread #42 ×` | Flushes `drafts['omni']`; loads `drafts['thread:msg-42']` |
-| Press `Esc` or `←` Back (closes thread) | `chat`, `Thread #42 ×` | `chat`, `omni` | Flushes `drafts['thread:msg-42']`; restores `drafts['omni']` |
-| Switch `Chat` → `Quota` → `Agents` → `Settings` | `chat`, `Thread #42 ×` | `quota`/`agents`/`settings`, `Thread #42 ×` | **Target & draft preserved intact** across all view switches |
-| Click target chip `Thread #42` while on `Quota` (not the `×`) | `quota`, `Thread #42 ×` | `chat`, `Thread #42 ×` | Jumps back to that exact reply thread; preserves draft & omnibox focus |
-| Click `×` on `Thread #42 ×` (or `Backspace` on empty input) | any view, `Thread #42 ×` | same view, `omni` (`chipDismissedToOmni = true`) | Preserves `drafts['thread:msg-42']` untouched; loads `drafts['omni']` |
-| Open reply on `msg-99` after `×` dismissal | `chat`, `omni` | `chat`, `Thread #99 ×` (`chipDismissedToOmni = false`) | Flushes `drafts['omni']`; loads `drafts['thread:msg-99']` |
-| Target root message deleted remotely | any, `Thread #42 ×` | same, `omni` + quiet toast `Thread removed — switched to Chat` | Unsent `drafts['thread:msg-42']` retained in IDB + 1-tap `Copy draft` in toast |
+| Cold boot (main, no thread) | — | `chat`, `omni` (`main`) | Restores `drafts['omni']` from IDB in `0` RTT |
+| Click reply on `msg-42` in Chat | `chat`, `omni` | `chat`, `thread` (`msg-42`) | Flushes `drafts['omni']` (or `drafts['channel:<id>']`); loads `drafts['thread:msg-42']` |
+| Press `Esc` or `←` Back (closes thread) | `chat`, `thread` (`msg-42`) | `chat`, `omni` (active channel) | Flushes `drafts['thread:msg-42']`; restores `drafts['omni']` (or `drafts['channel:<id>']`) |
+| Switch `Chat` → any non-Chat view (`Quota`, `Agents`, `Settings`, `v_<slug>`, …) | `chat` (`channel=ops`, `thread=msg-42`) | other view, `omni` (`channel: 'main'`) | Flushes & preserves `drafts['thread:msg-42']` and `drafts['channel:ops']`; loads `drafts['omni']` |
+| Type `><ch> ` / `channel:<ch> `, `Tab` on `>` channel, or pick `Post to > <ch>` | any view, any target | same view, removable `> <ch> ×` override | Strips prefix; saves `channelOverride` on active non-empty draft (restored on `/?view=drafts` resume) |
+| Click `×` on `> <ch> ×` (or `Backspace` at caret `0`) | any view, `> <ch> ×` override | same view, view's default target | Clears `channelOverride` only; preserves typed message text and attachments |
+| Dispatch `clear-target` without channel override | `chat` `thread` or `tasks` `task` | same view, `omni` (`chipDismissedToOmni = true`) | Preserves `drafts['thread:*']` / `drafts['task:*']`; loads active channel or `main` (`drafts['omni']`) |
+| Open reply on `msg-99` after dismissal | `chat`, `omni` | `chat`, `thread` (`chipDismissedToOmni = false`) | Flushes `drafts['omni']`; loads `drafts['thread:msg-99']` |
+| Target root message deleted remotely | any, `thread` (`msg-42`) | same, `omni` + quiet toast `Thread removed — switched to Chat` | Unsent `drafts['thread:msg-42']` retained in IDB + 1-tap `Copy draft` in toast |
 
 <!-- mdformat on -->
 
@@ -986,8 +1012,9 @@ with **strict total ordering** (zero channels in MVP):
     -   In the same frame (`<= 16 ms`): clears `drafts[key]`, keeps omnibox
         editable and focused for immediate follow-up messages, and appends an
         optimistic record to `state.pending` (persisted in IDB `outbox`). If
-        sent while viewing `Quota`/`Agents`/`Settings`, shows a quiet 2.5s
-        `<imp-toast>` (`Sent to Chat · View` or `Sent to Thread #42 · View`)
+        sent off `composer.targetPageId` (or redirected via an explicit channel
+        override), shows a quiet 2.5s `<imp-toast>` (`Sent to <Page> · View` or
+        `Sent to > <channel> · View`, jumping to the exact target channel)
         without yanking the user off their current page.
     -   Offline / flaky network: mutations queue in FIFO order in
         `state.pending` (omnibox trailing badge shows `Offline · N queued`),
@@ -1063,9 +1090,9 @@ LOC):
         exact prior focus/scroll/omnibox state, and fires `<imp-toast>`
         (`Feedback submitted · <id>`).
 
-### 2.5 Strict Default Keymap (Only `Mod+Shift+f`, `Mod+Shift+p` & `Mod+p`)
+### 2.5 Default Keymap (`Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p` & `Mod+p`)
 
-#### Built-In Global Bindings (Complete Set — Exact `3`)
+#### Built-In Global Bindings (Complete Set — Exact `12`)
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -1073,6 +1100,7 @@ LOC):
 
 | Canonical Chord | Apple Display | Linux / Win / ChromeOS | Dispatched Command | `allowInEditable` | Behavior |
 |---|---|---|---|---|---|
+| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `layout.switch_view_1`..`9` | `true` *(except focus-capture / modal)* | Navigates immediately (`0 ms`, `preventDefault()`) to the 1-based Nth view in live `resolvedNav.pinned` order (tracking reorder, pin/unpin, promoted views, and enabled plugins; `0` hardcoded page IDs). Closes transient `?`/omnibox popups while preserving unsent drafts; no-ops when `N > pinned.length`, already on view `N`, or blocked by a modal/`<imp-confirm-gate>`/inert shell/focus-capture input. |
 | `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | `true` | Captures viewport silently & opens Feedback dialog (if already open, focuses its `Summary` input) |
 | `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | `true` | Opens the `?` browse palette on an empty draft; otherwise focuses `workbench.omnibox` input at saved caret (if already focused, selects input text) |
 | `Mod+p` | `⌘P` | `Ctrl+P` | `omnibox.focus` | `true` | Focuses `workbench.omnibox` input directly without prefilling `?` (suppresses browser Print; closes open page-search/popup, clears a transient `?` page-search/browse prompt back to the saved draft, preserves non-empty drafts, non-`?` transient input, and caret, and no-ops when the omnibox is `inert` behind a modal) |
@@ -1087,12 +1115,16 @@ LOC):
     `focus_omni = "Mod+Shift+p"`, `open_feedback = "Mod+Shift+f"`, and
     `bindings: BTreeMap<String, String> = {}` (empty; `Mod+p` → `omnibox.focus`
     is rebound or unbound via `bindings["omnibox.focus"]`, e.g. `""` to restore
-    native browser Print). Legacy default chords
-    `Mod+Shift+a`, `Mod+;`, `Mod+Shift+r`, `Mod+,`, `Mod+]`, `Mod+[`, `Mod+k`,
-    `Mod+1..9`, `Mod+Backslash`, `?`, bare `/`, `g *`, and `Space w *` are
-    **not** bound in v0 (preserving every native browser shortcut including
-    `Mod+Shift+r` reload, `Mod+f` find-in-page, `Mod+c/v/x/a/z`, and `Space`
-    page scroll).
+    native browser Print; `Mod+1..9` are rebound or unbound individually via
+    `bindings["layout.switch_view_1"]`..`["layout.switch_view_9"]`, unbound
+    wholesale via `bindings["layout.switch_view"] = ""`, or displaced cleanly
+    when any user binding claims `Mod+N`, and Reset restores defaults). Active
+    slot chords surface only in nav `<imp-tooltip chord>`, `aria-keyshortcuts`,
+    and expanded-rail `title` (zero visible numeric badges). Legacy default
+    chords `Mod+Shift+a`, `Mod+;`, `Mod+Shift+r`, `Mod+,`, `Mod+]`, `Mod+[`,
+    `Mod+k`, `Mod+Backslash`, `?`, bare `/`, `g *`, and `Space w *` are **not**
+    bound in v0 (preserving sacred `Mod+0` zoom reset, `Mod+Shift+r` reload,
+    `Mod+f` find-in-page, `Mod+c/v/x/a/z`, and `Space` page scroll).
 -   Standard component-local WAI-ARIA keys remain active strictly inside their
     focused component or active focus scope (never as global hotkeys):
     -   `Escape`: dismisses the single topmost transient layer via
@@ -1113,10 +1145,11 @@ LOC):
     -   `Backspace`: when `omnibox` input is focused, empty (`""`),
         non-composing, and has a removable target chip (`Thread #<shortId>`),
         dismisses chip to `omni`.
--   **`<imp-frame>` keyboard escape hatch:** Focused sandboxed frames bubble
-    unconsumed `focus_omni` (`Mod+Shift+p`), `open_feedback` (`Mod+Shift+f`),
-    and root-level `Escape` via `frame.key_bubble` so embedded widgets never
-    trap keyboard focus (WCAG 2.1.2).
+-   **`<imp-frame>` keyboard escape hatch:** Focused sandboxed frames forward
+    trusted `F6`/`Shift+F6`, `Mod+Shift+p`, `Mod+Shift+f`, platform-gated
+    `Mod+1..9`, and unhandled `Escape` via nonced `frame.escape_focus`
+    (`imp-frame-chord`) so embedded widgets never trap keyboard focus (WCAG
+    2.1.2).
 -   **Zero-code extensibility via user `config.toml`:** Because `ui/core/key.ts`
     runs the full 1–4 stroke prefix-trie engine underneath, users can rebind or
     unbind (`""`) any default key or add any single-stroke or multi-stroke
@@ -1874,17 +1907,28 @@ plugins/swarm/ui/
     omitted so `<imp-scroll>` sits flush-top with no duplicate chip row;
     instead, `#pane-topbar` renders a parallel `[icon + count]` badge triad
     (`12 px` `<imp-icon>` + `tabular-nums` count, shared `gap`, padding, and
-    height): mentions (`data-part="breadcrumb-mention-badge"`, `at-sign`,
-    `warn` `solid`), unread (`data-part="breadcrumb-badge"`, `mail` via
-    optional `badgeIcon`, `accent` `soft`/`solid`), and waiting-on
+    height, via `ATTENTION_SIGILS` / `syncIconCountBadge` in
+    `ui/components/message_helpers.ts`) in strict priority order: waiting-on
     (`data-part="breadcrumb-waiting-badge"`, `hourglass`, channel-scoped
-    viewer-wait count, `warn` `soft`/`solid`) via the generic
-    `BreadcrumbSegment` / `BreadcrumbAction` `badgeIcon`, `waitingBadge`,
-    `waitingBadgeCount`, and `waitingBadgeAction` fields (callers omitting
-    `badgeIcon` keep plain numeric count badges; waiting is orthogonal to
-    unread — never clamped or subtracted; hidden at `0` when inactive, kept
-    visible as `0` with `aria-pressed="true"` while `?filter=waiting` is
-    active, synced 1:1 with `?` search and `swarm.feed.filter`). Standalone
+    viewer-wait count, `warn` `soft`/`solid`), mentions
+    (`data-part="breadcrumb-mention-badge"`, `at-sign`, `warn` `solid`), and
+    unread (`data-part="breadcrumb-badge"`, `mail` via optional `badgeIcon`,
+    `accent` `soft`/`solid`) via the generic `BreadcrumbSegment` /
+    `BreadcrumbAction` `badgeIcon`, `waitingBadge`, `waitingBadgeCount`, and
+    `waitingBadgeAction` fields (callers omitting `badgeIcon` keep plain numeric
+    count badges; `topbar.ts` keeps `other = total - mentions` and never clamps
+    or subtracts `waitingBadge` from `badge`; hidden at `0` when inactive, kept
+    visible as `0` with `aria-pressed="true"` while pressed, synced 1:1 with `?`
+    search and `swarm.feed.filter`). Chat classifies every message ID (root,
+    live reply, `reply_summaries` entry, and active task wait linked to a
+    message, ignoring terminal and non-viewer waits) into at most one disjoint
+    bucket via `classifyAttentionBucket` (`waiting > mention > unread`), so one
+    overlapping message counts once while distinct messages count independently;
+    `?filter=waiting|mentions|unread` and `?` shortcuts (`[waiting, mentions,
+    unread, working]`) match roots with bucket count `> 0`, clearing a wait
+    re-evaluates an unread message into `mention`/`unread`, and `Mark as read`
+    (with Undo) stays reachable for any genuinely unread message (including
+    unread waiting messages) without clearing `waiting:*` tags. Standalone
     mounts outside `workbench.shell` retain the single-row `.swarm-feed-strip`
     `Waiting on me` `<imp-chip size="sm" data-quiet>` with the `hourglass` icon
     and a `solid` count badge.
@@ -1930,18 +1974,21 @@ plugins/swarm/ui/
             with intrinsic aspect-ratio reservation (`0` CLS) and click-to-zoom
             `<imp-dialog>`.
     -   **Optional reply thread affordance:** Root messages with
-        `replyCount > 0` (inbound `reply_to` edges) display a compact reply bar
+        `replyCount > 0` (inbound `reply_to` edges) or any active disjoint
+        waiting/mention/unread bucket display a compact reply/sigil bar
         (`.swarm-reply-bar`) ordering visible non-zero `12 px` `[icon + count]`
         badges inline-start of the reply count to match `#pane-topbar`
-        (`at-sign` mentions `warn` `solid`, `mail` other unread `accent`
-        `soft`, then `K reply` / `K replies`, capped at `99+`, with the same
-        `at-sign` / `mail` pills on `swarm.thread` headers and channel drawer
-        rows and the `at-sign` / `mail` / `hourglass` icons on Chat `?` filter
-        shortcuts and search tags; authors and relative last-reply time live in
-        `aria-label` and `title`); unreplied messages expose an icon-only
-        `Reply` action (`aria-label="Reply in thread"`) on hover, keyboard
-        focus, and mobile tap/menu (zero hover-only trap). Activating opens
-        `swarm.thread` (`param.thread = msg.id`).
+        (`hourglass` waiting `warn` `soft`, `at-sign` mentions `warn` `solid`,
+        `mail` unread `accent` `soft`, then `K reply` / `K replies` hidden at
+        `0` replies, capped at `99+`, with the same 3-sigil order on
+        `swarm.thread` headers (`data-part="thread-waiting-badge"`), channel
+        drawer rows, and Chat `?` filter shortcuts; authors and relative
+        last-reply time live in `aria-label` and `title`, and
+        `.swarm-entry-waiting` preserves clickable `Waiting on you` + `×` clear
+        controls); quiet unreplied messages expose an icon-only `Reply` action
+        (`aria-label="Reply in thread"`) on hover, keyboard focus, and mobile
+        tap/menu (zero hover-only trap). Activating opens `swarm.thread`
+        (`param.thread = msg.id`).
     -   **Optimistic rows & smart tail-pin:** Unacked `state.pending` sends for
         `omni` render at the tail at `0.82` opacity (`Queued` badge if offline,
         `Failed · Retry · Restore` on rejection) and reconcile in place with `0`
@@ -2122,7 +2169,7 @@ final stabilization.
 | # | Must-Handle Invariant | Deterministic Test Oracle |
 |---:|---|---|
 | 1 | **Icon-only eyes-top/hands-bottom chrome, mobile `repeat(4, 1fr)` & direct manipulation** | CDP asserts `<= 2` passive icon-only status controls in top-right (`quota`, `agents` cat pet, each with non-empty `aria-label` + tooltip, `0` visible label text), exact `4` icon-only controls in `pane-bottombar` (`←` Back [disabled at root, `0 px` icon shift on enable/disable], Chat [`message-circle`], Feedback [`message-square-warning` `!`], Settings [`settings` gear]), `repeat(4, 1fr)` equal-width `>= 44×44 px` mobile slots below Omnibox with `env(safe-area-inset-bottom)` (hidden/`inert` when `--imp-inset-kb > 0`), `0` channel sidebars/drawers, `0` visible per-pane titlebars at rest, `0 px` thread pane width when `param.thread === ''`, `<= 1 px` horizontal overflow at `1440`, `1280`, `1024`, `768`, `390`, and `320 px` across light & dark themes, plus working hairline resize, drag-collapse + `8 px` edge-peek, and `chrome="quiet"` grab-to-split/swap/float + `/undo` & `/layout reset` with `0` draft/scroll loss. |
-| 2 | **Strict 3-shortcut default keymap** | Unit + CDP assert `key.activeBindings('builtin')` equals `{ 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p' }` only; pressing `Mod+,`, `Mod+k`, `Mod+[`, `Mod+]`, `Mod+Shift+a`, `Mod+Shift+r`, `?`, `/`, `g c`, `Space` outside inputs triggers `0` workbench commands; `Mod+p` focuses the omnibox without `?` (calling `preventDefault()`); adding or unbinding a chord in `[ui.shortcuts].bindings` activates live via `config.updated`. |
+| 2 | **Strict default keymap** | Unit + CDP assert `key.activeBindings('builtin')` equals `{ 'Mod+1'..'Mod+9', 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p' }` only; pressing `Mod+0`, `Mod+,`, `Mod+k`, `Mod+[`, `Mod+]`, `Mod+Shift+a`, `Mod+Shift+r`, `?`, `/`, `g c`, `Space` outside inputs triggers `0` workbench commands; `Mod+1..9` switches to the 1-based Nth live `resolvedNav.pinned` view (`0 ms`, `preventDefault()`, preserving unsent drafts, closing transient `?`/omnibox popups, tracking reorder/pin/unpin/plugin disable, no-oping when out of range, already active, or blocked by a modal/focus-capture input); `Mod+p` focuses the omnibox without `?` (calling `preventDefault()`); adding, overriding, or unbinding a chord in `[ui.shortcuts].bindings` activates live via `config.updated` and restores on Reset. |
 | 3 | **Omnibox target & draft determinism** | Unit + CDP walk Omni-Chat (type `"A"`) → open reply on `msg-42` (type `"B"`) → switch `Chat → Quota → Agents → Settings` (assert chip `Thread #42 ×` and value `"B"`) → press `×` (assert `omni` target, value `"A"`, append `"+"`) → return `Chat` & press `Esc`/`←` on thread (assert `omni`, value `"A+"`) → reopen `msg-42` (assert `"B"`) → reload `F5` (assert `"B"` restored in `<= 50 ms`) → kill server, send 2 messages, restart server (assert exact 2 committed in order, `0` duplicates). |
 | 4 | **Sparse user `config.toml` safety** | Integration + CDP start with commented `config.toml` containing unknown 3P section + secret `api_key = "sk-test-..."` + `--ui-port 7799` CLI flag: (a) edit `ui.theme = "warm-paper"` → diff shows ONLY `[ui]\ntheme = "warm-paper"` added, all comments & secret byte-identical; (b) `Reset` `ui.theme` → original file restored byte-for-byte; (c) set `swarm.count` to its default `3` → `0` diff; (d) `ui.port` shows `7799` locked `Set by --ui-port`, `PATCH` rejected `409`; (e) edit hot field → live `config/reload` with `0` restart; edit restart field → `Restart required` badge/banner clears on revert; (f) concurrent external edit triggers `409 E_CONFIG_CHANGED`; (g) `sk-test` appears `0` times in HTTP JSON, DOM, `ui.inspect()` WebMCP output, and captured Feedback PNG/context. |
 | 5 | **Quota danger signal-to-noise** | Unit + CDP verify: (a) `no_limit`, `unknown`, disabled-provider, `hidden`, and zero-agent/zero-usage/unconfigured `0%` buckets render a calm neutral icon with `0` alert overlay; (b) active `22%` pool or steep burn projecting `< 5%` at reset renders icon-only `warn` `▲` + `aria-label`/tooltip; (c) active `8%` pool, active `429` circuit-open, or tripped shared-slot guardrail renders icon-only `danger` `●` + `aria-label`/tooltip; (d) idle overloaded shared slot (`0` user reqs) keeps top-right quiet; (e) sample older than `staleAfterMs` renders `stale` `◌` (and post-reset stale `3%` does NOT show false red); (f) hysteresis prevents oscillation across `9.5% ↔ 10.5%`; (g) clicking the icon opens `view=quota`. |
@@ -2193,9 +2240,10 @@ single contract with zero legacy alias keys:
     sibling `[[ui.layouts]]` entries carrying `requires_plugin` (`chat`,
     `tasks`, `flywheel`, `quota`, `slots`, `models`, `guardrails`, `agents`),
     and the built-in `chat` `[[ui.chrome]]` entry. `plugins/workbench` declares
-    only shell-owned `settings` and lazy secondary `drafts` (`nav = "none"`)
-    under `[[ui.pages]]`, its own `default` layout reset entry,
-    and shell-only chrome (`back`, `feedback`).
+    only shell-owned `settings` and lazy `drafts` (`nav = "primary"`,
+    `nav_order = 22`, shell-secondary fallback after `settings`) under
+    `[[ui.pages]]`, its own `default` layout reset entry, and shell-only chrome
+    (`back`, `feedback`).
 -   **`plugins/workbench/ui/` (`layouts/default.layout.json`, `shell.ts`,
     `bottombar.ts`, `topbar.ts`, `omnibox.ts`, `offline_cache.ts`, and
     `index.ts`):** Deletes hardcoded `WORKBENCH_VIEW_IDS` (positional slot jumps
@@ -2351,13 +2399,21 @@ export interface WorkbenchPageRuntimeHook {
   ) => Readonly<Record<string, string>> | null;
 }
 
+export interface WorkbenchComposerChannel {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
 export interface WorkbenchComposerContribution {
   readonly commandId: string;        // e.g. 'swarm.message.send'
   readonly targetPageId: string;     // e.g. 'chat'
   readonly detailParam?: string;     // e.g. 'thread'
+  readonly scopeParam?: string;      // e.g. 'channel'
   readonly placeholder?: string;
   readonly detailPlaceholder?: string;
   readonly supportsAttachments?: boolean;
+  readonly getChannels?: () => readonly WorkbenchComposerChannel[];
 }
 ```
 
@@ -2389,7 +2445,7 @@ union on `ChromeSlotContribution.id` with validated lowercase slugs.
 | `plugins/flywheel` | `flywheel` | `primary` · `35` (`pinwheel`) | `30` | `pane`: `flywheel.dashboard` | `params = ["tab", "window", "scope", "executor", "source", "focus"]`, `filter_params = ["window", "executor", "source"]`, `unwind_params = ["focus", "scope", "executor", "source"]`, `slash = "flywheel"`, `slash_arg_param = "scope"`; runtime `indicator` (`sharedBadgeIndicator` health/bottleneck badge) & `parseSlashArgs` (`6h\|24h\|4d\|7d` -> `window`, else `scope`). Retained as `plugins/flywheel`'s first-class page for repo-generic Project Health suites, monotonic ratchets, triage, and merge/promote-train telemetry |
 | `plugins/models` | `quota` | `primary` · `50` (`gauge`, `nav_widget = "models.quota_pill"`) | `50` | `split` (`[0.60, 0.40]`, `[360, 320]`, `persist_key = "models.quota.split"`): `models.quota` + `models.quota_detail` on `detail_param = "focus"` (also docks `pool` via `isDetailOpen`) | `params = ["tab", "window", "scope", "focus", "pool", "model", "q"]`, `filter_params = ["window"]`, `unwind_params = ["focus", "pool", "model"]`, `slash = "quota"`, `slash_arg_param = "tab"`, `offline` (`row_budget_pct = 75`, `edge_budget_pct = 5`, `models`/`quota_buckets`/`quota_samples`/`usage` tier 0); `aliases`: `guardrails` (`{ tab = "guardrails" }`, `slash = "guardrails"`, `slash_arg_param = "focus"`, `icon = "shield-alert"`), `slots` (`{ tab = "slots" }`, `slash = "slots"`, `slash_arg_param = "focus"`), `models` (`{ tab = "models" }`, `slash = "models"`); owns `models.set_default` (`/model`) & `models.refresh` |
 | `plugins/workbench` | `settings` | `actions` · `100` (`settings`) | `1000` | `pane`: `workbench.settings` | `params = ["section", "q", "modified"]`, `filter_params = ["q", "modified"]`, `keep_inactive_filters = false`, `unwind_params = ["section"]`, `slash = "settings"`, `slash_arg_param = "section"`, `search.placeholder = "Search settings, keys, values…"`; shell also owns non-page `back` (`order = 10`), `feedback` (`order = 90`, gated on `plugins/feedback`), topbar, rail/bottombar, omnibox, and calm empty-state fallback |
-| `plugins/workbench` | `drafts` | `none` · `110` (`edit`) | `999` *(ranked after `settings` as shell-secondary fallback)* | `pane`: `workbench.drafts` *(lazy `ui/dist/drafts.js`)* | `params = ["q"]`, `filter_params = ["q"]`, `keep_inactive_filters = false`, `slash = "drafts"`, `slash_arg_param = "q"`, `search.placeholder = "Search drafts…"`; local-first Omnibox drafts list (most-recent-first, `<= 40px` desktop / `<= 56px` mobile rows, click/`Enter` flushes active draft and resumes exact sanitized originating view/params + `chipDismissedToOmni` + text/attachments/caret, or falls back to the default view with a warning toast when unavailable; `0 ms` reversible `Discard` + `Undo`; compact topbar/omnibox affordance when `>= 1` draft exists; excluded from `default.layout.json` and `hasOnlySettingsPage` empty-workspace counting) |
+| `plugins/workbench` | `drafts` | `primary` · `22` (`edit`) | `999` *(ranked after `settings` as shell-secondary fallback)* | `pane`: `workbench.drafts` *(lazy `ui/dist/drafts.js`)* | `params = ["q"]`, `filter_params = ["q"]`, `keep_inactive_filters = false`, `slash = "drafts"`, `slash_arg_param = "q"`, `search.placeholder = "Search drafts…"`; local-first Omnibox drafts list (most-recent-first, `<= 40px` desktop / `<= 56px` mobile rows, click/`Enter` flushes active draft and resumes exact sanitized originating view/params + `chipDismissedToOmni` + text/attachments/caret, or falls back to the default view with a warning toast when unavailable; `0 ms` reversible `Discard` + `Undo`; shell-owned runtime `indicator` page hook rendering a live tabular saved-draft corner count badge capped at `99+`, hidden at `0`, hydrated on cold boot when saved drafts exist, and cleared on sign-out/principal/store switch, with no topbar or omnibox trigger; excluded from `default.layout.json` and `hasOnlySettingsPage` empty-workspace counting) |
 | `plugins/speech2text` *(and other non-page plugins)* | *(none)* | — | — | `speech2text.mic` omnibox control only | Zero `[[ui.pages]]`, zero panes, zero nav slots, zero `workbench.view.*` routes |
 | OOP / 3P plugin in `plugin_roots` | `<slug>` (`1..=8` pages) | `primary` \| `actions` \| `none` at declared `nav_order` | Declared `default_priority` (default `500` / `900`) | `mode = "module"` (`<prefix>.<kind>`) or `mode = "frame"` (`ui/dist/<page>.js`), `pane` or `split` | Full page container, rail/bottombar icon, `/?view=<id>` + aliases, breadcrumb & `←` Back/`Escape` unwind, `workbench.view.<id>`, `/<slash>`, `?` layout & `/focus`, page search, and optional `offline` ranking — zero `workbench`/`ui` edits |
 
@@ -2472,6 +2528,19 @@ first activation, honoring `keepAlive` up to `maxKeepAlive`) and merge their
     commands, active pages, and settings instead of dispatching
     `swarm.message.send` (zero failed-send toasts, zero queued outbox items).
     Registering or aborting `composer` switches modes reactively in place.
+    When an enabled, unsettled first-party plugin declares composer-capable
+    `[[ui.pages]]` module metadata (`layout = "split"` with
+    `detail_param = "thread"`, or `scope_param = "channel"`), cold non-composer
+    routes keep that plugin unimported at boot/idle while holding the dock in
+    `data-composer-mode="compose"` with `data-composer-pending="true"` (no
+    `data-bare-query` hijack). First omnibox interaction, focus, `@`/`>` query,
+    `insertMention`, or draft restore/resume promotes it once via the
+    single-flight loader (non-empty `>` queries also promote unsettled
+    `[ui.omnibox].enabled = true` first-party plugins), preserving draft text,
+    caret, buffered pasted/dropped files, and at most one queued submit; if the
+    plugin fails to load or registers no `composer`, the dock degrades cleanly
+    to `data-composer-mode="commands"` without retrying until its `entryUrl`
+    rotates.
 5.  **Live Settings hot-toggle:** When `PATCH /api/settings` or a
     `config.updated` Store event mutates plugin or group enablement, Workbench
     re-fetches `GET /api/mvp/plugins`, persists updated `snap:mvp_plugins`

@@ -12,6 +12,7 @@ import {
   ERR_OFFLINE_ONE_WAY,
   MAX_CACHED_DETAILS,
   MAX_CACHED_RENDERED,
+  deletedViewLocalTargets,
   formatErrorMessage,
   isAbortError,
   isLiveInstance,
@@ -277,6 +278,12 @@ export interface ViewsHub {
     fn: (cur: ViewInstanceRecord | null) => ViewInstanceRecord | null,
   ): ViewInstanceOverlayHandle;
   waitInstance(id: string): Promise<void>;
+  purgeDeletedArtifacts?(opts: {
+    readonly classId?: string;
+    readonly slug?: string;
+    readonly evictClassId?: string;
+    readonly instanceIds?: readonly string[];
+  }): number;
   getCachedRender(key: string): ViewRenderResp | undefined;
   fetchRender(req: ViewRenderReq, key: string, sig: AbortSignal, opts?: { readonly force?: boolean }): Promise<ViewRenderResp>;
   getCachedDetail(classId: string): ViewClassGetResp | undefined;
@@ -615,6 +622,47 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
   const waitInstance = async (id: string): Promise<void> => {
     for (let ov = instOverlays.get(id); ov && !ac.signal.aborted; ov = instOverlays.get(id)) await ov.done;
   };
+  const purgeDeletedArtifacts = (p: {
+    readonly classId?: string;
+    readonly slug?: string;
+    readonly evictClassId?: string;
+    readonly instanceIds?: readonly string[];
+  }): number => {
+    const cid = p.classId?.trim() || '', ecid = p.evictClassId?.trim() || cid;
+    const iids = (p.instanceIds ?? []).map((x) => x.trim()).filter(Boolean);
+    let dirtyCache = false;
+    if (ecid && ecid in details) { const nd = { ...details }; delete nd[ecid]; details = nd; dirtyCache = true; }
+    if (ecid || iids.length) {
+      const nr = { ...rendered };
+      for (const rk of Object.keys(nr)) {
+        if ((ecid && rk.startsWith(`c:${ecid}:`)) || iids.some((id) => rk.startsWith(`i:${id}:`))) {
+          delete nr[rk]; dirtyCache = true;
+        }
+      }
+      if (dirtyCache) rendered = nr;
+    }
+    if (dirtyCache) persist();
+    let cleared = 0;
+    const { prefixes, exact } = deletedViewLocalTargets({
+      ...(cid && { classId: cid }),
+      ...(p.slug && { slug: p.slug }),
+      ...(iids.length && { instanceIds: iids }),
+    });
+    const ownNs = ['', 'widget:views.catalog:', 'widget:views.host:', 'widget:views.dashboard:', 'widget:views.page:'];
+    const rootState = host?.state ?? state;
+    const targets = new Set<UiState>([rootState, state]);
+    for (const target of targets) {
+      const sweep = target.clearLocalPrefix;
+      if (typeof sweep !== 'function') continue;
+      for (const ns of target === rootState ? ownNs : ['']) {
+        for (const sc of ['persisted', 'transient'] as const) {
+          for (const pfx of prefixes) cleared += sweep.call(target, sc, ns + pfx);
+          for (const key of exact) cleared += sweep.call(target, sc, ns + key, true);
+        }
+      }
+    }
+    return cleared;
+  };
   const offlineMiss = (): ViewsApiError => new ViewsApiError('E_OFFLINE_CACHE_MISS', 'Offline cache miss.');
   const fetchRender = async (req: ViewRenderReq, key: string, sig: AbortSignal, o?: { readonly force?: boolean }): Promise<ViewRenderResp> => {
     const hit = rendered[key];
@@ -657,7 +705,32 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     if (off !== seenOff) { seenOff = off; patch({ offline: off, stale: off ? snap.peek().hydrated : snap.peek().stale }); if (!off) kick(); }
   };
   const onDelta = (ev: ViewsStoreDeltaEvent | import('@imp/core/widgets').ScopedDeltaEvent): void => {
-    if (!ac.signal.aborted && !(ev.kind === 'delta' && ev.storeId && ev.storeId !== getStoreId()) && isViewsRelevantDelta(ev, knownIds())) kick();
+    if (!ac.signal.aborted && !(ev.kind === 'delta' && ev.storeId && ev.storeId !== getStoreId()) && isViewsRelevantDelta(ev, knownIds())) {
+      if (ev.kind === 'delta') {
+        let dirtyPages = false;
+        for (const op of ev.ops) {
+          if (op.kind !== 'emit_event') continue;
+          const p = op.payload;
+          if (op.eventKind === 'view.class.deleted') {
+            dirtyPages = true;
+            const cid = typeof p?.['class_id'] === 'string' ? p['class_id'] : '';
+            const slug = typeof p?.['slug'] === 'string' ? p['slug'] : '';
+            const casc = Array.isArray(p?.['cascaded_instance_ids']) ? p['cascaded_instance_ids'].filter((x): x is string => typeof x === 'string') : [];
+            const perm = p?.['lifecycle'] === 'deleted';
+            purgeDeletedArtifacts({ ...(perm ? { classId: cid, slug } : { evictClassId: cid }), instanceIds: casc });
+          } else if (op.eventKind === 'view.instance.deleted') {
+            dirtyPages = true;
+            if (p?.['lifecycle'] === 'closed' && typeof p['instance_id'] === 'string') {
+              purgeDeletedArtifacts({ instanceIds: [p['instance_id']] });
+            }
+          } else if (op.eventKind === 'view.class.restored' || op.eventKind === 'view.instance.restored' || op.eventKind === 'view.instance.moved' || op.eventKind === 'view.journal.recovered') {
+            dirtyPages = true;
+          }
+        }
+        if (dirtyPages && !isOffline()) void host?.refreshPages?.().catch(() => {});
+      }
+      kick();
+    }
   };
   const stopDelta = hasDelta
     ? host!.subscribeStoreDelta!(onDelta, ac.signal)
@@ -704,7 +777,7 @@ function createHubEntry(doc: Document, state: UiState, host: ViewsWidgetHost | u
     hub: {
       api, snapshot: snap, getStoreId, isOffline, scopeEpoch: () => epoch,
       getCreateDraft: () => createDraft, setCreateDraft: (t) => { createDraft = t; },
-      refresh, upsertClass, upsertInstance, overlayInstance, waitInstance,
+      refresh, upsertClass, upsertInstance, overlayInstance, waitInstance, purgeDeletedArtifacts,
       getCachedRender: (k) => rendered[k], fetchRender, getCachedDetail: (id) => details[id], fetchDetail, persist,
     },
     refs: 0,

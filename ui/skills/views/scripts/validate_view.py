@@ -4608,6 +4608,7 @@ def _validate_delete_plan(
           "live_instances",
           "owned_triggers",
           "owned_data_summary",
+          "cross_app_impact",
           "purge_targets",
           "shared_reads_untouched",
           "registered_surfaces",
@@ -4847,6 +4848,15 @@ def _validate_delete_plan(
           "export_then_purge requires confined 'exports/<slug>-<ts>'"
           " export_path",
       )
+
+  if "cross_app_impact" in plan and not isinstance(
+      plan.get("cross_app_impact"), dict
+  ):
+    col.err(
+        f"{path}.cross_app_impact",
+        "invalid_type",
+        "cross_app_impact must be an object",
+    )
 
   if not isinstance(plan.get("registered_surfaces"), list):
     col.err(

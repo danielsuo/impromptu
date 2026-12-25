@@ -1392,6 +1392,31 @@ pub struct TrashedFileEntry {
     pub trash_file_name: String,
 }
 
+/// External Store node `view:*` tag attachment stripped on reversible deletion so
+/// `view_class_restore` (or soft-close instance undo) restores it losslessly before TTL expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StashedTagAttachment {
+    pub node_id: String,
+    pub tags: Vec<String>,
+}
+
+/// Sibling `ViewInstance` `link_bindings` entries paused during a reversible soft-close window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StashedLinkBinding {
+    pub instance_id: String,
+    pub bindings: Vec<ParamLinkBinding>,
+}
+
+/// Cross-instance `follows_selection` edge paused during a reversible soft-close window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StashedFollowEdge {
+    pub follower_id: String,
+    pub target_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewDeletionJournalBody {
@@ -1405,9 +1430,19 @@ pub struct ViewDeletionJournalBody {
     pub phase: DeletionJournalPhase,
     pub include_other_principals: bool,
     pub target_instance_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_page_slugs: Vec<String>,
     pub target_owned_node_ids: Vec<String>,
     pub target_revision_ids: Vec<String>,
     pub target_trigger_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stashed_tag_refs: Vec<StashedTagAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stashed_link_bindings: Vec<StashedLinkBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stashed_follow_edges: Vec<StashedFollowEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stashed_overlay_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_mirror_path: Option<String>,
     #[serde(default)]
@@ -1538,6 +1573,19 @@ impl OwnedDataSummary {
     }
 }
 
+/// Summary of cross-app `view:*` tag references, sibling instance links, and instance-scoped
+/// overlay bindings cleaned when a `ViewClass` is deleted (shared node bodies and non-`view:` tags
+/// are never modified or deleted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrossAppImpactSummary {
+    pub tagged_node_count: usize,
+    pub tag_attachment_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tags: Vec<String>,
+    pub sibling_link_count: usize,
+    pub overlay_instance_ref_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClassDeletionPlan {
     pub class_id: String,
@@ -1553,6 +1601,8 @@ pub struct ClassDeletionPlan {
     pub live_instances: Vec<LiveInstanceImpact>,
     pub owned_triggers: Vec<String>,
     pub owned_data_summary: OwnedDataSummary,
+    #[serde(default)]
+    pub cross_app_impact: CrossAppImpactSummary,
     pub shared_reads_untouched: Vec<SharedSourceRef>,
     pub registered_surfaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1786,6 +1836,10 @@ pub struct ViewClassDeleteResp {
     pub trashed_owned_node_ids: Vec<String>,
     pub purged_owned_node_ids: Vec<String>,
     pub reaped_trigger_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleaned_tag_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_link_instance_ids: Vec<String>,
     pub deregistered_surfaces: Vec<String>,
     pub shared_reads_untouched: Vec<SharedSourceRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1810,6 +1864,8 @@ pub struct ViewClassRestoreReq {
 pub struct ViewClassRestoreResp {
     pub record: ViewClassRecord,
     pub restored_owned_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_tag_node_ids: Vec<String>,
     pub restored_files: Vec<String>,
 }
 
@@ -1989,6 +2045,16 @@ pub struct ViewInstanceDeleteResp {
     pub reaped_trigger_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deregistered_page_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleaned_tag_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_link_instance_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_overlay_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_tag_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_link_instance_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2073,6 +2139,12 @@ pub struct ViewRecoverResp {
     pub woke_trigger_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaped_trigger_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleaned_tag_node_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_link_instance_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached_overlay_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

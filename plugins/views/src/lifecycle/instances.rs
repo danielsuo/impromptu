@@ -70,8 +70,19 @@ impl ViewsEngine {
             }
         });
         let nodes = if let Some(ref resolved) = resolved_filter {
-            let class_tag = format!("{TAG_PREFIX_VIEW_CLASS}{resolved}");
-            self.load_all_nodes_with_tags(&[&class_tag, NODE_KIND_VIEW_INSTANCE], &[])?
+            if req.include_closed.unwrap_or(false)
+                || req.lifecycle == Some(ViewInstanceLifecycle::Closed)
+            {
+                self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_INSTANCE], &[])?
+                    .into_iter()
+                    .filter(|n| {
+                        n.body.get("class_id").and_then(Value::as_str) == Some(resolved.as_str())
+                    })
+                    .collect()
+            } else {
+                let class_tag = format!("{TAG_PREFIX_VIEW_CLASS}{resolved}");
+                self.load_all_nodes_with_tags(&[&class_tag, NODE_KIND_VIEW_INSTANCE], &[])?
+            }
         } else {
             self.load_all_nodes_with_tags(&[NODE_KIND_VIEW_INSTANCE], &[])?
         };
@@ -180,7 +191,7 @@ impl ViewsEngine {
         instance_record_from_node_with_follow(node, follow)
     }
 
-    fn validate_link_graph_with(
+    pub(super) fn validate_link_acyclic(
         &self,
         instance_id: &str,
         candidate_bindings: Option<&[ParamLinkBinding]>,
@@ -432,7 +443,7 @@ impl ViewsEngine {
         let now_ms = now_unix_ms();
         let instance_id = fresh_id("vi_", now_ms);
         if req.link_bindings.is_some() || req.follows_selection_of.is_some() {
-            self.validate_link_graph_with(
+            self.validate_link_acyclic(
                 &instance_id,
                 req.link_bindings.as_deref(),
                 req.follows_selection_of.as_deref().map(Some),
@@ -720,7 +731,7 @@ impl ViewsEngine {
             None
         };
         if req.link_bindings.is_some() || follow_change.is_some() {
-            self.validate_link_graph_with(
+            self.validate_link_acyclic(
                 &inst.id,
                 req.link_bindings.as_deref(),
                 follow_change,
@@ -1195,6 +1206,12 @@ impl ViewsEngine {
         let mut paused_trigger_ids = Vec::new();
         let mut reaped_trigger_ids = Vec::new();
         let mut deregistered_page_slug = None;
+        let mut cleaned_tag_node_ids = Vec::new();
+        let mut pruned_link_instance_ids = Vec::new();
+        let mut detached_overlay_ids = Vec::new();
+        let mut restored_tag_node_ids = Vec::new();
+        let mut restored_link_instance_ids = Vec::new();
+        let sc_jid = Self::soft_close_journal_id(&inst.id);
 
         if req.restore.unwrap_or(false) {
             if inst.lifecycle != ViewInstanceLifecycle::SoftClosed {
@@ -1229,7 +1246,39 @@ impl ViewsEngine {
             }
             inst.lifecycle = ViewInstanceLifecycle::Active;
             inst.soft_close_expires_ms = None;
-            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?);
+            let keep_tags = self.unremovable_view_tags(caller, &node);
+            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &keep_tags)?);
+            if let Some(jn) = self
+                .store
+                .node_get(&sc_jid)
+                .map_err(ViewsError::Internal)?
+                .filter(|n| n.has_tag(NODE_KIND_VIEW_DELETION_JOURNAL))
+            {
+                let parsed_sc = ViewDeletionJournalBody::from_node(&jn).ok();
+                if let Some(ref sc_journal) = parsed_sc {
+                    let (rt, rl) = self.append_restore_instance_stash_ops(
+                        caller,
+                        privileged,
+                        &inst,
+                        sc_journal,
+                        &mut ops,
+                    )?;
+                    restored_tag_node_ids = rt;
+                    restored_link_instance_ids = rl;
+                }
+                if (privileged || jn.owner == caller.principal)
+                    && !self.append_delete_or_strip_view_node_ops(caller, &jn, &mut ops)
+                {
+                    if let Some(mut cleared) = parsed_sc {
+                        cleared.stashed_tag_refs.clear();
+                        cleared.stashed_link_bindings.clear();
+                        cleared.stashed_follow_edges.clear();
+                        cleared.stashed_overlay_ids.clear();
+                        let jkeep = self.unremovable_view_tags(caller, &jn);
+                        ops.push(typed_put_op(&jn.owner, cleared.id.clone(), &cleared, &jkeep)?);
+                    }
+                }
+            }
             for tid in &trigger_ids {
                 if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
                     if privileged || tn.owner == caller.principal {
@@ -1251,17 +1300,47 @@ impl ViewsEngine {
         } else if req.force_close.unwrap_or(false) {
             deregistered_page_slug = inst.placement.page_slug.take();
             inst.placement.page_nav = None;
+            inst.link_bindings = None;
             inst.lifecycle = ViewInstanceLifecycle::Closed;
             inst.soft_close_expires_ms = None;
-            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?);
-            self.append_instance_close_cleanup_ops(
-                &caller.principal,
-                privileged,
-                &inst,
-                &trigger_ids,
+            let keep_tags = self.unremovable_view_tags(caller, &node);
+            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &keep_tags)?);
+            if !inst.class_id.is_empty() {
+                ops.push(del_edge_op(
+                    &caller.principal,
+                    &inst.id,
+                    &inst.class_id,
+                    EDGE_KIND_INSTANCE_OF,
+                ));
+            }
+            let empty_skip = BTreeSet::new();
+            let io = self.append_instance_close_cleanup_ops(
+                InstanceCloseCtx {
+                    caller,
+                    privileged,
+                    inst: &inst,
+                    page_slug: deregistered_page_slug.as_deref(),
+                    trigger_ids: &trigger_ids,
+                    skip_instance_ids: &empty_skip,
+                    skip_overlay_ids: &empty_skip,
+                    defer_links_and_tags: false,
+                },
                 &mut reaped_trigger_ids,
                 &mut ops,
             )?;
+            cleaned_tag_node_ids = io.cleaned_tag_node_ids;
+            pruned_link_instance_ids = io.pruned_link_instance_ids;
+            detached_overlay_ids = io.detached_overlay_ids;
+            if let Some(jn) = self
+                .store
+                .node_get(&sc_jid)
+                .map_err(ViewsError::Internal)?
+                .filter(|n| n.has_tag(NODE_KIND_VIEW_DELETION_JOURNAL))
+            {
+                if privileged || jn.owner == caller.principal {
+                    self.append_delete_or_strip_view_node_ops(caller, &jn, &mut ops);
+                }
+            }
             ops.push(emit_event_op(
                 &caller.principal,
                 EVENT_VIEW_INSTANCE_DELETED,
@@ -1288,9 +1367,133 @@ impl ViewsEngine {
                     "out_of_range: undoable_ttl_ms {ttl} must be in 1..={MAX_SOFT_CLOSE_TTL_MS}"
                 )));
             }
+            let expires_ms = now_ms.saturating_add(ttl);
+            let was_soft_closed = inst.lifecycle == ViewInstanceLifecycle::SoftClosed;
             inst.lifecycle = ViewInstanceLifecycle::SoftClosed;
-            inst.soft_close_expires_ms = Some(now_ms.saturating_add(ttl));
-            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &[])?);
+            inst.soft_close_expires_ms = Some(expires_ms);
+            let keep_tags = self.unremovable_view_tags(caller, &node);
+            ops.push(typed_put_op(&node.owner, inst.id.clone(), &inst, &keep_tags)?);
+            let empty_skip = BTreeSet::new();
+            let io = self.append_instance_cross_app_cleanup_ops(
+                &InstanceCloseCtx {
+                    caller,
+                    privileged,
+                    inst: &inst,
+                    page_slug: inst.placement.page_slug.as_deref(),
+                    trigger_ids: &trigger_ids,
+                    skip_instance_ids: &empty_skip,
+                    skip_overlay_ids: &empty_skip,
+                    defer_links_and_tags: false,
+                },
+                &mut ops,
+            )?;
+            let mut stashed_tags = io.stashed_tags;
+            let mut stashed_links = io.stashed_links;
+            let mut stashed_follows = io.stashed_follows;
+            let mut stashed_overlay_ids = io.stashed_overlay_ids;
+            let has_new_stash = !stashed_tags.is_empty()
+                || !stashed_links.is_empty()
+                || !stashed_follows.is_empty()
+                || !stashed_overlay_ids.is_empty();
+            let prior_sc = self
+                .store
+                .node_get(&sc_jid)
+                .map_err(ViewsError::Internal)?
+                .filter(|n| n.has_tag(NODE_KIND_VIEW_DELETION_JOURNAL));
+            if has_new_stash {
+                let mut sc_owner = caller.principal.clone();
+                if let Some(ref pn) = prior_sc {
+                    if !privileged && pn.owner != caller.principal {
+                        sc_owner = pn.owner.clone();
+                    }
+                    if let Some(pj) = was_soft_closed
+                        .then(|| ViewDeletionJournalBody::from_node(pn).ok())
+                        .flatten()
+                    {
+                        for att in pj.stashed_tag_refs {
+                            if let Some(cur) =
+                                stashed_tags.iter_mut().find(|a| a.node_id == att.node_id)
+                            {
+                                for t in att.tags {
+                                    if !cur.tags.contains(&t) {
+                                        cur.tags.push(t);
+                                    }
+                                }
+                                cur.tags.sort();
+                            } else {
+                                stashed_tags.push(att);
+                            }
+                        }
+                        for sl in pj.stashed_link_bindings {
+                            if let Some(cur) = stashed_links
+                                .iter_mut()
+                                .find(|l| l.instance_id == sl.instance_id)
+                            {
+                                for b in sl.bindings {
+                                    if !cur.bindings.contains(&b) {
+                                        cur.bindings.push(b);
+                                    }
+                                }
+                            } else {
+                                stashed_links.push(sl);
+                            }
+                        }
+                        for sf in pj.stashed_follow_edges {
+                            if !stashed_follows.contains(&sf) {
+                                stashed_follows.push(sf);
+                            }
+                        }
+                        for oid in pj.stashed_overlay_ids {
+                            if !stashed_overlay_ids.contains(&oid) {
+                                stashed_overlay_ids.push(oid);
+                            }
+                        }
+                    }
+                }
+                let slug = self
+                    .resolve_class_node(&inst.class_id)?
+                    .and_then(|cn| ViewClassBody::from_node(&cn).ok())
+                    .map(|c| c.slug)
+                    .unwrap_or_else(|| {
+                        inst.class_id
+                            .strip_prefix("vc_")
+                            .unwrap_or(&inst.class_id)
+                            .to_string()
+                    });
+                let sc_journal = ViewDeletionJournalBody {
+                    id: sc_jid.clone(),
+                    class_id: inst.class_id.clone(),
+                    slug,
+                    class_version: inst.pinned_class_version.unwrap_or(1),
+                    plan_hash: format!("soft_close:{}", inst.id),
+                    instance_policy: InstanceDeletionPolicy::CascadeRemove,
+                    data_policy: DataDeletionPolicy::TrashThenPurge,
+                    phase: DeletionJournalPhase::Completed,
+                    include_other_principals: false,
+                    target_instance_ids: vec![inst.id.clone()],
+                    target_page_slugs: inst.placement.page_slug.iter().cloned().collect(),
+                    target_owned_node_ids: Vec::new(),
+                    target_revision_ids: Vec::new(),
+                    target_trigger_ids: trigger_ids.clone(),
+                    stashed_tag_refs: stashed_tags,
+                    stashed_link_bindings: stashed_links,
+                    stashed_follow_edges: stashed_follows,
+                    stashed_overlay_ids,
+                    disk_mirror_path: None,
+                    owned_markdown_paths: Vec::new(),
+                    trashed_files: Vec::new(),
+                    trash_rel_path: None,
+                    trash_expires_ms: Some(expires_ms),
+                    export_rel_path: None,
+                    requested_by: caller.principal.clone(),
+                    created_at_ms: now_ms,
+                    completed_at_ms: Some(now_ms),
+                };
+                ops.push(typed_put_op(&sc_owner, sc_jid, &sc_journal, &[])?);
+            }
+            cleaned_tag_node_ids = io.cleaned_tag_node_ids;
+            pruned_link_instance_ids = io.pruned_link_instance_ids;
+            detached_overlay_ids = io.detached_overlay_ids;
             for tid in &trigger_ids {
                 if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
                     if privileged || tn.owner == caller.principal {
@@ -1344,56 +1547,47 @@ impl ViewsEngine {
             paused_trigger_ids,
             reaped_trigger_ids,
             deregistered_page_slug,
+            cleaned_tag_node_ids,
+            pruned_link_instance_ids,
+            detached_overlay_ids,
+            restored_tag_node_ids,
+            restored_link_instance_ids,
         })
     }
 
     pub(super) fn append_instance_close_cleanup_ops(
         &self,
-        actor: &str,
-        privileged: bool,
-        inst: &ViewInstanceBody,
-        trigger_ids: &[String],
+        ctx: InstanceCloseCtx<'_>,
         reaped_trigger_ids: &mut Vec<String>,
         ops: &mut Vec<CommitOp>,
-    ) -> Result<(), ViewsError> {
+    ) -> Result<cleanup::InstanceCleanupOutcome, ViewsError> {
+        let actor = ctx.caller.principal.as_str();
         ops.push(del_edge_op(
             actor,
-            &inst.id,
-            &inst.placement.workspace_id,
+            &ctx.inst.id,
+            &ctx.inst.placement.workspace_id,
             EDGE_KIND_PLACED_IN,
         ));
-        for edge in self
-            .store
-            .edge_list_kind(Some(&inst.id), None, Some(EDGE_KIND_FOLLOWS_SELECTION))
-            .map_err(ViewsError::Internal)?
-        {
-            if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
-                ops.push(del_edge_op(actor, &inst.id, &dst, EDGE_KIND_FOLLOWS_SELECTION));
-            }
-        }
-        let self_handle = Handle::Node(inst.id.clone()).to_string();
-        for edge in self
-            .store
-            .edge_list_kind(None, Some(&self_handle), Some(EDGE_KIND_FOLLOWS_SELECTION))
-            .map_err(ViewsError::Internal)?
-        {
-            if privileged || edge.src == inst.id {
-                ops.push(del_edge_op(actor, &edge.src, &inst.id, EDGE_KIND_FOLLOWS_SELECTION));
-            }
-        }
-        for tid in trigger_ids {
-            ops.push(del_edge_op(actor, &inst.id, tid, EDGE_KIND_OWNS_TRIGGER));
+        let io = self.append_instance_cross_app_cleanup_ops(&ctx, ops)?;
+        for tid in ctx.trigger_ids {
+            ops.push(del_edge_op(actor, &ctx.inst.id, tid, EDGE_KIND_OWNS_TRIGGER));
             if let Some(tn) = self.store.node_get(tid).map_err(ViewsError::Internal)? {
-                if privileged || tn.owner == actor {
-                    ops.push(CommitOp::DeleteNode {
-                        id: tid.clone(),
-                        actor: actor.to_string(),
-                    });
-                    reaped_trigger_ids.push(tid.clone());
+                if ctx.privileged || tn.owner == actor {
+                    if self.append_delete_or_strip_view_node_ops(ctx.caller, &tn, ops) {
+                        reaped_trigger_ids.push(tid.clone());
+                    } else {
+                        super::triggers::append_trigger_pause_ops(
+                            actor,
+                            &tn,
+                            &ctx.inst.class_id,
+                            ViewTriggerSleepReason::SoftClosed,
+                            ops,
+                        );
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(io)
     }
 
     // -----------------------------------------------------------------------

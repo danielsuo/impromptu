@@ -56,22 +56,78 @@ const MAX_SHELL_STORE_CACHE_ENTRIES: usize = 32;
 const SHELL_PRIVATE_REVALIDATE_CC: &str = "private, max-age=0, must-revalidate";
 const GZIP_MIN_BYTES: usize = 512;
 const GZIP_MAX_BYTES: usize = 32 * 1024 * 1024;
-/// Concatenated domain-free UI stylesheet (`ui/theme.css` + `ui/boot.css` + all non-lazy
+/// Concatenated, minified domain-free shell UI stylesheet (`ui/theme.css` + `ui/boot.css` + shell
 /// `ui/components/*.css`) served under immutable `/assets/<manifest_hash>/ui/bundle.css`.
 const UI_CSS_BUNDLE_LOGICAL: &str = "ui/bundle.css";
-/// Concatenated full UI stylesheet (including lazy `LAZY_UI_CSS` sheets) served under immutable
-/// `/assets/<manifest_hash>/ui/all.css` so `/__gallery` paints every component styled on frame 1.
+/// Concatenated, minified secondary UI component stylesheet (`EXTRA_UI_CSS`) served under
+/// immutable `/assets/<manifest_hash>/ui/components-extra.css` (SSR-linked on routes that use
+/// `@imp/components-extra`, and lazily attached on first `chunk-components-extra-*.js` import).
+const UI_CSS_EXTRA_LOGICAL: &str = "ui/components-extra.css";
+/// Concatenated full UI stylesheet (including `EXTRA_UI_CSS` and lazy `LAZY_UI_CSS` sheets) served
+/// under immutable `/assets/<manifest_hash>/ui/all.css` so `/__gallery` paints every component
+/// styled on frame 1.
 const UI_CSS_ALL_LOGICAL: &str = "ui/all.css";
 /// Strictly on-demand UI component assets (never pre-bundled or modulepreloaded on MVP shell).
 const LAZY_ANNOTATOR_CSS: &str = "ui/components/canvas_annotator.css";
 const LAZY_ANNOTATOR_JS: &str = "ui/components/canvas_annotator.js";
 const LAZY_DIFF_VIEW_CSS: &str = "ui/components/diff_view.css";
 const LAZY_DIFF_VIEW_JS: &str = "ui/components/diff_view.js";
+const LAZY_WEBMCP_SERVER_JS: &str = "ui/core/host/webmcp_server.js";
 const LAZY_UI_CSS: &[&str] = &[LAZY_ANNOTATOR_CSS, LAZY_DIFF_VIEW_CSS];
-const LAZY_UI_JS: &[&str] = &[LAZY_ANNOTATOR_JS, LAZY_DIFF_VIEW_JS];
-/// Concatenated per-plugin v2 stylesheet (`ui/*.css` + `ui/dist/*.css`) served under authenticated
-/// immutable `/plugin-assets/<plugin>/<sha16>/ui/bundle.css`.
+pub(crate) const LAZY_UI_JS: &[&str] =
+    &[LAZY_ANNOTATOR_JS, LAZY_DIFF_VIEW_JS, LAZY_WEBMCP_SERVER_JS];
+/// Secondary UI components and core helpers kept off the cold `/` shell path and packed into
+/// `@imp/components-extra` + `ui/components-extra.css` (`skeleton` stays in shell so slow-feed
+/// loading placeholders never pull the extra bundle).
+const EXTRA_UI_CSS: &[&str] = &[
+    "ui/components/composer.css",
+    "ui/components/error_boundary.css",
+    "ui/components/form.css",
+    "ui/components/grid.css",
+    "ui/components/kpi.css",
+    "ui/components/meter.css",
+    "ui/components/plot.css",
+    "ui/components/progress.css",
+    "ui/components/section.css",
+    "ui/components/sheet.css",
+    "ui/components/sparkline.css",
+    "ui/components/spinner.css",
+    "ui/components/statusbar.css",
+    "ui/components/switch.css",
+    "ui/components/table.css",
+    "ui/components/tabs.css",
+    "ui/components/toolbar.css",
+];
+pub(crate) const EXTRA_UI_JS: &[&str] = &[
+    "ui/components/composer.js",
+    "ui/components/error_boundary.js",
+    "ui/components/form.js",
+    "ui/components/grid.js",
+    "ui/components/kpi.js",
+    "ui/components/meter.js",
+    "ui/components/plot.js",
+    "ui/components/progress.js",
+    "ui/components/section.js",
+    "ui/components/sheet.js",
+    "ui/components/sparkline.js",
+    "ui/components/spinner.js",
+    "ui/components/statusbar.js",
+    "ui/components/switch.js",
+    "ui/components/table.js",
+    "ui/components/tabs.js",
+    "ui/components/toolbar.js",
+    "ui/core/plot_math.js",
+    "ui/core/transports/memory.js",
+    "ui/core/webmcp/browser.js",
+];
+/// Concatenated, minified per-plugin v2 stylesheet (`ui/*.css` + `ui/dist/*.css`) served under
+/// authenticated immutable `/plugin-assets/<plugin>/<sha16>/ui/bundle.css` (and aliased at
+/// `ui/style.bundle.css`).
 const PLUGIN_CSS_BUNDLE_REL: &str = "ui/bundle.css";
+const PLUGIN_CSS_BUNDLE_ALIAS_REL: &str = "ui/style.bundle.css";
+/// Canonical hashed per-plugin primary JS entry alias (`ui/dist/boot.js` or `ui/dist/index.js`).
+const PLUGIN_ENTRY_BUNDLE_ALIAS_REL: &str = "ui/dist/entry.bundle.js";
+const SOURCEMAP_MIME: &str = "application/json; charset=utf-8";
 const IMMUTABLE_PUBLIC_CC: &str = "public, max-age=31536000, immutable";
 pub(crate) const IMMUTABLE_PRIVATE_CC: &str = "private, max-age=31536000, immutable";
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
@@ -1024,7 +1080,9 @@ fn cached_gzip_for_digest(content_sha256: [u8; 32], raw: &[u8]) -> Option<Bytes>
             guard.misses += 1;
         }
     }
-    let compressed = gzip_bytes(raw, Compression::default());
+    // Immutable assets are compressed once per content SHA-256 digest; use level 9 to
+    // minimize cold-boot wire bytes (matching `verifiers/perf_ratchet.toml` gzip-9).
+    let compressed = gzip_bytes(raw, Compression::best());
     if let Ok(mut guard) = content_gzip_cache().lock() {
         guard.insert(content_sha256, compressed.clone());
     }
@@ -1036,6 +1094,7 @@ pub(crate) struct CachedAsset {
     etag_sha16: String,
     raw: Bytes,
     gzip: Option<Bytes>,
+    source_map: Option<Arc<str>>,
 }
 
 impl CachedAsset {
@@ -1059,7 +1118,13 @@ impl CachedAsset {
             etag_sha16,
             raw: Bytes::from(raw),
             gzip,
+            source_map: None,
         }
+    }
+
+    fn with_source_map(mut self, url: impl Into<Arc<str>>) -> Self {
+        self.source_map = Some(url.into());
+        self
     }
 
     fn approx_bytes(&self) -> usize {
@@ -1248,6 +1313,9 @@ fn collect_ui_precache_urls(
     let mut urls = BTreeSet::new();
     if ui_css_bundled {
         urls.insert(format!("{base_path}/assets/{hash}/{UI_CSS_BUNDLE_LOGICAL}"));
+        if !ordered_ui_css_keys(manifest, UiCssBundleKind::Extra).is_empty() {
+            urls.insert(format!("{base_path}/assets/{hash}/{UI_CSS_EXTRA_LOGICAL}"));
+        }
     }
     if let Some(pack) = ui_esm {
         for chunk_lp in pack.chunks.keys() {
@@ -1303,6 +1371,12 @@ fn build_importmap_json(
         format!("{base_path}/assets/{hash}/ui/components/"),
     );
     if let Some(pack) = ui_esm {
+        for (alias, target) in &pack.entry_aliases {
+            imports.insert(
+                alias.clone(),
+                format!("{base_path}/assets/{hash}/{target}"),
+            );
+        }
         for (orig, target) in &pack.module_map {
             let target_url = format!("{base_path}/assets/{hash}/{target}");
             // Map both bare `@imp/*` specifiers and canonical root-relative URLs so
@@ -1369,7 +1443,7 @@ pub(crate) fn render_static_shell_html(
             "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">\n"
         ));
     } else {
-        for key in ordered_ui_css_keys(manifest, false) {
+        for key in ordered_ui_css_keys(manifest, UiCssBundleKind::NonLazy) {
             head_links.push_str(&format!(
                 "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{key}\">\n"
             ));
@@ -1457,17 +1531,42 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
     let pfx = |p: &str| crate::settings::prefix_base_path(base_path, p);
     let importmap_json = build_importmap_json(base_path, hash, ui_esm)?;
 
-    // Single immutable domain-free stylesheet bundle (`ui/theme.css` + optional non-inlined theme
-    // overrides + `ui/boot.css` + sorted non-lazy `ui/components/*.css`) plus one immutable bundle
-    // per enabled plugin (`@layer widgets`), falling back to individual `<link>` tags if any sheet
-    // contains top-level `@import`/`url()`/`@namespace`.
+    // Link only the shell plugin, the active route's 1P plugin (zero-FOUC deep-links like
+    // `/?view=tasks`), and pure CSS-only 1P plugins without a JS `entry_url`; inactive Ring 1
+    // plugins attach their stylesheets lazily via `ensurePluginStyles` alongside `import(entryUrl)`.
+    let shell_name = shell_plugin
+        .filter(|b| b.is_first_party())
+        .map(|b| b.name.as_str());
+    let active_plugin_bundle = resolve_active_route_preload_plugin(
+        enabled_plugins,
+        requested_view,
+        configured_default_view,
+    )
+    .and_then(|idx| enabled_plugins.get(idx))
+    .filter(|b| b.is_first_party() && Some(b.name.as_str()) != shell_name);
+    let active_plugin = active_plugin_bundle.map(|b| b.name.as_str());
+
+    // Single immutable domain-free shell stylesheet bundle (`ui/theme.css` + optional non-inlined
+    // theme overrides + `ui/boot.css` + sorted shell `ui/components/*.css`), optional
+    // `ui/components-extra.css` when the active route imports `@imp/components-extra`, plus one
+    // immutable bundle per active plugin (`@layer widgets`), falling back to individual `<link>`
+    // tags if any sheet contains top-level `@import`/`url()`/`@namespace`.
     let mut head_links = String::new();
     if ui_css_bundled {
         head_links.push_str(&format!(
             "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">\n"
         ));
+        let needs_extra_css = modulepreloads
+            .iter()
+            .any(|u| u.contains("/ui/components/chunk-components-extra-"))
+            || active_plugin_bundle.is_some_and(plugin_uses_extra_ui);
+        if needs_extra_css && !ordered_ui_css_keys(manifest, UiCssBundleKind::Extra).is_empty() {
+            head_links.push_str(&format!(
+                "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{UI_CSS_EXTRA_LOGICAL}\" data-imp-ui-extra-bundle=\"1\">\n"
+            ));
+        }
     } else {
-        for key in ordered_ui_css_keys(manifest, false) {
+        for key in ordered_ui_css_keys(manifest, UiCssBundleKind::NonLazy) {
             head_links.push_str(&format!(
                 "  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/{key}\">\n"
             ));
@@ -1493,25 +1592,11 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
     if let Some(bundle) = shell_plugin.filter(|b| b.is_first_party()) {
         append_plugin_css(&mut head_links, bundle);
     }
-    let shell_name = shell_plugin
-        .filter(|b| b.is_first_party())
-        .map(|b| b.name.as_str());
-    // Link only the shell plugin, the active route's 1P plugin (zero-FOUC deep-links like
-    // `/?view=tasks`), and pure CSS-only 1P plugins without a JS `entry_url`; inactive Ring 1
-    // plugins attach their stylesheets lazily via `ensurePluginStyles` alongside `import(entryUrl)`.
-    let active_css_plugin = resolve_active_route_preload_plugin(
-        enabled_plugins,
-        requested_view,
-        configured_default_view,
-    )
-    .and_then(|idx| enabled_plugins.get(idx))
-    .filter(|b| b.is_first_party() && Some(b.name.as_str()) != shell_name)
-    .map(|b| b.name.as_str());
     for bundle in enabled_plugins {
         if !bundle.is_first_party() || Some(bundle.name.as_str()) == shell_name {
             continue;
         }
-        let is_active = active_css_plugin == Some(bundle.name.as_str());
+        let is_active = active_plugin == Some(bundle.name.as_str());
         let is_css_only = bundle.entry_url.is_none() && bundle.boot_url.is_none();
         if is_active || is_css_only {
             append_plugin_css(&mut head_links, bundle);
@@ -3106,7 +3191,7 @@ fn render_dev_gallery_html(
             "  <link rel=\"stylesheet\" href=\"/assets/{hash}/{UI_CSS_ALL_LOGICAL}\" data-imp-gallery-bundle=\"1\">\n"
         ));
     } else {
-        for key in ordered_ui_css_keys(manifest, true) {
+        for key in ordered_ui_css_keys(manifest, UiCssBundleKind::All) {
             head_links.push_str(&format!(
                 "  <link rel=\"stylesheet\" href=\"/assets/{hash}/{key}\">\n"
             ));
@@ -3706,12 +3791,17 @@ pub(crate) async fn handle_immutable_ui_asset(
     }
     let sha16 = segs[0].clone();
     let logical_path = segs[1..].join("/");
-    let Some(mime) = strict_asset_mime(&logical_path) else {
+    let Some(mime) = strict_asset_mime(&logical_path)
+        .or_else(|| is_synthetic_ui_sourcemap(&logical_path).then_some(SOURCEMAP_MIME))
+    else {
         return asset_not_found();
     };
 
     let frame_excluded = crate::frame::is_frame_excluded_core_asset(&logical_path)
-        || crate::esm_bundle::is_ui_esm_chunk_path(&logical_path);
+        || crate::esm_bundle::is_ui_esm_chunk_path(&logical_path)
+        || logical_path
+            .strip_suffix(".map")
+            .is_some_and(crate::esm_bundle::is_ui_esm_chunk_path);
     let overlay = s.cfg.ui_asset_overlay();
     let resolved = if let Some(hit) = lookup_embedded_ui_asset_cached(&overlay, &sha16, &logical_path)
     {
@@ -3792,12 +3882,14 @@ pub(crate) async fn handle_immutable_plugin_asset(
     if segs.len() < 3 || !is_valid_plugin_ident(&segs[0]) || !is_sha16(&segs[1]) {
         return asset_not_found();
     }
-    let Some(mime) = strict_asset_mime(segs.last().map(String::as_str).unwrap_or("")) else {
-        return asset_not_found();
-    };
     let plugin = segs[0].clone();
     let sha16 = segs[1].clone();
     let rel_segs = segs[2..].to_vec();
+    let Some(mime) = strict_asset_mime(rel_segs.last().map(String::as_str).unwrap_or(""))
+        .or_else(|| is_synthetic_plugin_sourcemap(&rel_segs.join("/")).then_some(SOURCEMAP_MIME))
+    else {
+        return asset_not_found();
+    };
 
     let Some(asset) = lookup_plugin_asset(&s, plugin, sha16, rel_segs).await else {
         return asset_not_found();
@@ -3920,6 +4012,11 @@ pub(crate) fn build_cached_asset_response(
         h.insert(header::CONTENT_LENGTH, HeaderValue::from(byte_len));
         if use_gzip {
             h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        if let Some(sm) = asset.source_map.as_deref() {
+            if let Ok(v) = HeaderValue::from_str(sm) {
+                h.insert(HeaderName::from_static("sourcemap"), v);
+            }
         }
     }
     if compressible {
@@ -4368,9 +4465,11 @@ fn ui_asset_cache() -> &'static Mutex<BoundedUiAssetCache> {
 #[derive(Clone, Default)]
 pub(crate) struct CachedUiEsmPack {
     chunks: BTreeMap<String, CachedAsset>,
+    source_maps: BTreeMap<String, CachedAsset>,
     chunk_members: BTreeMap<String, Vec<String>>,
     chunk_imports: BTreeMap<String, Vec<String>>,
     module_map: BTreeMap<String, String>,
+    entry_aliases: BTreeMap<String, String>,
     replaced_modules: BTreeSet<String>,
     signature: String,
     approx_bytes: usize,
@@ -4496,31 +4595,52 @@ fn load_ui_esm_pack_cached(
             _ => complete = false,
         }
     }
-    let plan = crate::esm_bundle::pack_ui_chunks(&sources, LAZY_UI_JS, &existing_keys);
+    let has_extra_css = !ordered_ui_css_keys(manifest, UiCssBundleKind::Extra).is_empty();
+    let plan = crate::esm_bundle::pack_ui_chunks(
+        &sources,
+        &crate::esm_bundle::UiPackOptions {
+            lazy_js: LAZY_UI_JS,
+            extra_js: EXTRA_UI_JS,
+            has_extra_css,
+        },
+        &existing_keys,
+    );
     for err in &plan.fallbacks {
         eprintln!("[impromptu-ui] ui esm chunk fallback: {err}");
     }
     let mut chunks = BTreeMap::new();
+    let mut source_maps = BTreeMap::new();
     let mut chunk_members = BTreeMap::new();
     let mut chunk_imports = BTreeMap::new();
     let mut approx_bytes = 0usize;
     for (lp, ch) in plan.chunks {
+        let file_name = lp.rsplit('/').next().unwrap_or(&lp);
+        let map_name = format!("{file_name}.map");
+        let map_bytes = ch.source_map_bytes(file_name);
+        let map_sha16 = sha256_hex(&map_bytes)[..16].to_string();
+        let map_asset = CachedAsset::from_vec(map_sha16, SOURCEMAP_MIME, map_bytes);
         let asset = CachedAsset::from_vec_with_digest(
             ch.sha256,
             ch.sha16,
             "text/javascript; charset=utf-8",
             ch.bytes,
-        );
-        approx_bytes = approx_bytes.saturating_add(asset.approx_bytes());
+        )
+        .with_source_map(map_name);
+        approx_bytes = approx_bytes
+            .saturating_add(asset.approx_bytes())
+            .saturating_add(map_asset.approx_bytes());
+        source_maps.insert(format!("{lp}.map"), map_asset);
         chunks.insert(lp.clone(), asset);
         chunk_members.insert(lp.clone(), ch.members);
         chunk_imports.insert(lp, ch.external_imports);
     }
     let pack = Arc::new(CachedUiEsmPack {
         chunks,
+        source_maps,
         chunk_members,
         chunk_imports,
         module_map: plan.module_map,
+        entry_aliases: plan.entry_aliases,
         replaced_modules: plan.replaced_modules,
         signature: plan.signature,
         approx_bytes,
@@ -4572,8 +4692,18 @@ fn resolve_ui_asset_for_overlay(
     if requested_sha16 != manifest.asset_manifest_hash {
         return Ok(None);
     }
-    let is_esm_chunk = crate::esm_bundle::is_ui_esm_chunk_path(logical_path)
-        && !manifest.assets.contains_key(logical_path);
+    let css_bundle_req = parse_ui_css_bundle_path(logical_path)
+        .filter(|_| !manifest.assets.contains_key(logical_path));
+    let esm_chunk_req: Option<(&str, bool)> = if manifest.assets.contains_key(logical_path) {
+        None
+    } else if crate::esm_bundle::is_ui_esm_chunk_path(logical_path) {
+        Some((logical_path, false))
+    } else {
+        logical_path
+            .strip_suffix(".map")
+            .filter(|base| crate::esm_bundle::is_ui_esm_chunk_path(base))
+            .map(|base| (base, true))
+    };
     let cached = ui_asset_cache()
         .lock()
         .ok()
@@ -4585,17 +4715,14 @@ fn resolve_ui_asset_for_overlay(
             if overlay.root.is_some() {
                 return true;
             }
-            if (logical_path == UI_CSS_BUNDLE_LOGICAL || logical_path == UI_CSS_ALL_LOGICAL)
-                && !manifest.assets.contains_key(logical_path)
-            {
-                let include_lazy = logical_path == UI_CSS_ALL_LOGICAL;
-                return ordered_ui_css_keys(&manifest, include_lazy)
+            if let Some((kind, _)) = css_bundle_req {
+                return ordered_ui_css_keys(&manifest, kind)
                     .into_iter()
                     .all(|key| ui_entry_matches_cached_hash(dir, &manifest, key));
             }
-            if is_esm_chunk {
+            if let Some((chunk_lp, _)) = esm_chunk_req {
                 let pack = load_ui_esm_pack_cached(Some(dir), false, &manifest);
-                return pack.chunk_members.get(logical_path).is_some_and(|members| {
+                return pack.chunk_members.get(chunk_lp).is_some_and(|members| {
                     members
                         .iter()
                         .all(|key| ui_entry_matches_cached_hash(dir, &manifest, key))
@@ -4608,17 +4735,21 @@ fn resolve_ui_asset_for_overlay(
         }
     }
 
-    let built = if (logical_path == UI_CSS_BUNDLE_LOGICAL || logical_path == UI_CSS_ALL_LOGICAL)
-        && !manifest.assets.contains_key(logical_path)
-    {
-        let include_lazy = logical_path == UI_CSS_ALL_LOGICAL;
-        build_ui_css_bundle(frontend_dir, &manifest, include_lazy)?
-    } else if is_esm_chunk {
+    let built = if let Some((kind, want_map)) = css_bundle_req {
+        build_ui_css_bundle(frontend_dir, &manifest, kind)?
+            .map(|(css, map)| if want_map { map } else { css })
+    } else if let Some((_, want_map)) = esm_chunk_req {
         let pack = load_ui_esm_pack_cached(frontend_dir, overlay.root.is_some(), &manifest);
-        pack.chunks.get(logical_path).cloned()
-    } else {
+        if want_map {
+            pack.source_maps.get(logical_path).cloned()
+        } else {
+            pack.chunks.get(logical_path).cloned()
+        }
+    } else if strict_asset_mime(logical_path).is_some() {
         resolve_ui_manifest_entry_bytes(frontend_dir, &manifest, logical_path)?
             .map(|(sha16, bytes)| CachedAsset::from_vec(sha16, mime, bytes))
+    } else {
+        None
     };
 
     if let Some(ref asset) = built {
@@ -4669,19 +4800,270 @@ fn ui_entry_matches_cached_hash(
         .is_some_and(|e| e.sha256 == entry.sha256)
 }
 
-fn append_css_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
-    // Strip any leading UTF-8 BOM so concatenating chunks never corrupts mid-sheet selectors.
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if body.is_empty() {
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiCssBundleKind {
+    Shell,
+    Extra,
+    All,
+    NonLazy,
+}
+
+impl UiCssBundleKind {
+    fn file_name(self) -> &'static str {
+        match self {
+            Self::Shell | Self::NonLazy => "bundle.css",
+            Self::Extra => "components-extra.css",
+            Self::All => "all.css",
+        }
     }
+}
+
+fn parse_ui_css_bundle_path(logical_path: &str) -> Option<(UiCssBundleKind, bool)> {
+    let (base, is_map) = match logical_path.strip_suffix(".map") {
+        Some(b) => (b, true),
+        None => (logical_path, false),
+    };
+    let kind = match base {
+        UI_CSS_BUNDLE_LOGICAL => UiCssBundleKind::Shell,
+        UI_CSS_EXTRA_LOGICAL => UiCssBundleKind::Extra,
+        UI_CSS_ALL_LOGICAL => UiCssBundleKind::All,
+        _ => return None,
+    };
+    Some((kind, is_map))
+}
+
+fn is_synthetic_ui_sourcemap(logical_path: &str) -> bool {
+    parse_ui_css_bundle_path(logical_path).is_some_and(|(_, is_map)| is_map)
+        || logical_path
+            .strip_suffix(".map")
+            .is_some_and(crate::esm_bundle::is_ui_esm_chunk_path)
+}
+
+fn is_synthetic_plugin_sourcemap(rel: &str) -> bool {
+    let Some(base) = rel.strip_suffix(".map") else {
+        return false;
+    };
+    base == PLUGIN_CSS_BUNDLE_REL
+        || base == PLUGIN_CSS_BUNDLE_ALIAS_REL
+        || base == PLUGIN_ENTRY_BUNDLE_ALIAS_REL
+        || (base.starts_with("ui/dist/") && (base.ends_with(".js") || base.ends_with(".mjs")))
+}
+
+fn plugin_uses_extra_ui(bundle: &MvpPluginBundle) -> bool {
+    let Some(tree) = bundle.tree.as_deref() else {
+        return false;
+    };
+    tree.module_imports.values().any(|specs| {
+        specs.iter().any(|spec| {
+            crate::esm_bundle::resolve_ui_specifier("", spec)
+                .is_some_and(|lp| EXTRA_UI_JS.contains(&lp.as_str()))
+        })
+    })
+}
+
+fn is_css_ident_like(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%') || b >= 0x80
+}
+
+fn is_css_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn css_drop_space(prev: u8, next: u8) -> bool {
+    // Preserve `--x: ;` (single-space custom property value) and `var(--x, )`.
+    if prev == b':' && matches!(next, b';' | b'}' | b')') {
+        return false;
+    }
+    if prev == b',' && next == b')' {
+        return false;
+    }
+    // Never strip around `+`/`-` (required by `calc()`/`min()`/`max()`/`clamp()`),
+    // before `:` (`div :hover`), before `(` (`and (`), or after `)` (`:not(.a) .b`).
+    matches!(prev, b'{' | b'}' | b';' | b',' | b'>' | b'~' | b':' | b'(')
+        || matches!(next, b'{' | b'}' | b';' | b',' | b'>' | b'~' | b')')
+}
+
+/// Appends a single UTF-8 CSS sheet minified onto one line (preserving strings, `url(...)`,
+/// `calc()` operator spacing, selector descendant whitespace, and `--x: ;`), recording
+/// deterministic Source Map v3 segments at the start of each non-empty source line.
+fn append_minified_css_chunk(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    src_idx: usize,
+    gen_line: &mut usize,
+    segments: &mut Vec<crate::esm_bundle::SourceMapSegment>,
+) {
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let Ok(src) = std::str::from_utf8(body) else {
+        return;
+    };
     if !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
+        *gen_line += 1;
     }
-    out.extend_from_slice(body);
-    if !out.ends_with(b"\n") {
+    let start_len = out.len();
+    let raw = src.as_bytes();
+    let n = raw.len();
+    let mut i = 0usize;
+    let mut src_line = 0usize;
+    let mut src_col = 0usize;
+    let mut gen_col = 0usize;
+    let mut pending_ws = false;
+    let mut last_mapped_src_line: Option<usize> = None;
+
+    let step_src = |ch: char, sl: &mut usize, sc: &mut usize| {
+        if ch == '\n' {
+            *sl += 1;
+            *sc = 0;
+        } else {
+            *sc += ch.len_utf16();
+        }
+    };
+    let push_char = |out: &mut Vec<u8>, ch: char, gl: &mut usize, gc: &mut usize| {
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        if ch == '\n' {
+            *gl += 1;
+            *gc = 0;
+        } else {
+            *gc += ch.len_utf16();
+        }
+    };
+
+    while i < n {
+        let b = raw[i];
+        if is_css_ws(b) {
+            pending_ws = true;
+            step_src(b as char, &mut src_line, &mut src_col);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && raw[i + 1] == b'*' {
+            let prev_ident = out.len() > start_len && out.last().is_some_and(|&p| is_css_ident_like(p));
+            src_col += 2;
+            i += 2;
+            while i < n {
+                if raw[i] == b'*' && i + 1 < n && raw[i + 1] == b'/' {
+                    src_col += 2;
+                    i += 2;
+                    break;
+                }
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                step_src(ch, &mut src_line, &mut src_col);
+                i += ch.len_utf8();
+            }
+            if prev_ident && i < n && is_css_ident_like(raw[i]) {
+                pending_ws = true;
+            }
+            continue;
+        }
+        if pending_ws {
+            if out.len() > start_len && out.last().is_some_and(|&prev| !css_drop_space(prev, b)) {
+                out.push(b' ');
+                gen_col += 1;
+            }
+            pending_ws = false;
+        }
+        if b == b'}' && out.len() > start_len && out.last() == Some(&b';') {
+            out.pop();
+            gen_col = gen_col.saturating_sub(1);
+        }
+        if last_mapped_src_line != Some(src_line) {
+            segments.push(crate::esm_bundle::SourceMapSegment {
+                gen_line: *gen_line,
+                gen_col,
+                src_idx,
+                src_line,
+                src_col,
+            });
+            last_mapped_src_line = Some(src_line);
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            push_char(out, quote as char, gen_line, &mut gen_col);
+            src_col += 1;
+            i += 1;
+            while i < n {
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                push_char(out, ch, gen_line, &mut gen_col);
+                step_src(ch, &mut src_line, &mut src_col);
+                i += ch.len_utf8();
+                if ch == '\\' && i < n {
+                    let esc = src[i..].chars().next().unwrap_or('\0');
+                    push_char(out, esc, gen_line, &mut gen_col);
+                    step_src(esc, &mut src_line, &mut src_col);
+                    i += esc.len_utf8();
+                } else if ch as u32 == quote as u32 {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'\\' {
+            push_char(out, '\\', gen_line, &mut gen_col);
+            src_col += 1;
+            i += 1;
+            if i < n {
+                let esc = src[i..].chars().next().unwrap_or('\0');
+                push_char(out, esc, gen_line, &mut gen_col);
+                step_src(esc, &mut src_line, &mut src_col);
+                i += esc.len_utf8();
+            }
+            continue;
+        }
+        // Preserve unquoted `url(...)` payloads verbatim (quoted ones fall through above).
+        if i + 4 <= n
+            && raw[i..i + 4].eq_ignore_ascii_case(b"url(")
+            && !(out.len() > start_len && out.last().is_some_and(|&p| is_css_ident_like(p)))
+        {
+            let mut j = i + 4;
+            while j < n && is_css_ws(raw[j]) {
+                j += 1;
+            }
+            if j < n && raw[j] != b'"' && raw[j] != b'\'' {
+                while i < n {
+                    let ch = src[i..].chars().next().unwrap_or('\0');
+                    push_char(out, ch, gen_line, &mut gen_col);
+                    step_src(ch, &mut src_line, &mut src_col);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < n {
+                        let esc = src[i..].chars().next().unwrap_or('\0');
+                        push_char(out, esc, gen_line, &mut gen_col);
+                        step_src(esc, &mut src_line, &mut src_col);
+                        i += esc.len_utf8();
+                    } else if ch == ')' {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        push_char(out, ch, gen_line, &mut gen_col);
+        step_src(ch, &mut src_line, &mut src_col);
+        i += ch.len_utf8();
+    }
+    if out.len() > start_len && !out.ends_with(b"\n") {
         out.push(b'\n');
+        *gen_line += 1;
     }
+}
+
+fn finalize_css_bundle(
+    file_name: &str,
+    combined: Vec<u8>,
+    sources: &[String],
+    segments: &[crate::esm_bundle::SourceMapSegment],
+) -> (CachedAsset, CachedAsset) {
+    let map_name = format!("{file_name}.map");
+    let mappings = crate::esm_bundle::encode_sourcemap_mappings(segments);
+    let map_bytes = crate::esm_bundle::render_sourcemap_v3(file_name, sources, &mappings);
+    let map_sha16 = sha256_hex(&map_bytes)[..16].to_string();
+    let map_asset = CachedAsset::from_vec(map_sha16, SOURCEMAP_MIME, map_bytes);
+    let sha16 = sha256_hex(&combined)[..16].to_string();
+    let css_asset = CachedAsset::from_vec(sha16, "text/css; charset=utf-8", combined)
+        .with_source_map(map_name);
+    (css_asset, map_asset)
 }
 
 fn css_chunk_is_bundle_safe(bytes: &[u8]) -> bool {
@@ -4710,59 +5092,86 @@ fn css_chunk_is_bundle_safe(bytes: &[u8]) -> bool {
     true
 }
 
-fn ordered_ui_css_keys(manifest: &AssetManifest, include_lazy: bool) -> Vec<&str> {
+fn ordered_ui_css_keys(manifest: &AssetManifest, kind: UiCssBundleKind) -> Vec<&str> {
     let mut keys: Vec<&str> = Vec::with_capacity(manifest.assets.len());
     if !manifest.assets.contains_key("ui/theme.css") {
         return keys;
     }
-    keys.push("ui/theme.css");
-    for extra in [
-        "ui/theme/themes/warm-paper.css",
-        "ui/theme/themes/terminal.css",
-        "ui/theme/themes/terminal-one-dark.css",
-        "ui/boot.css",
-    ] {
-        if manifest.assets.contains_key(extra) {
-            keys.push(extra);
+    if kind != UiCssBundleKind::Extra {
+        keys.push("ui/theme.css");
+        for extra in [
+            "ui/theme/themes/warm-paper.css",
+            "ui/theme/themes/terminal.css",
+            "ui/theme/themes/terminal-one-dark.css",
+            "ui/boot.css",
+        ] {
+            if manifest.assets.contains_key(extra) {
+                keys.push(extra);
+            }
         }
     }
     for key in manifest.assets.keys() {
-        if key.starts_with("ui/components/")
-            && key.ends_with(".css")
-            && (include_lazy || !LAZY_UI_CSS.contains(&key.as_str()))
-        {
-            keys.push(key.as_str());
+        if !(key.starts_with("ui/components/") && key.ends_with(".css")) {
+            continue;
+        }
+        let k = key.as_str();
+        let include = match kind {
+            UiCssBundleKind::Shell => !LAZY_UI_CSS.contains(&k) && !EXTRA_UI_CSS.contains(&k),
+            UiCssBundleKind::Extra => EXTRA_UI_CSS.contains(&k),
+            UiCssBundleKind::All => true,
+            UiCssBundleKind::NonLazy => !LAZY_UI_CSS.contains(&k),
+        };
+        if include {
+            keys.push(k);
         }
     }
     keys
 }
 
-/// Builds the exact cascade-ordered domain-free UI stylesheet bundle:
-/// `ui/theme.css` -> optional `warm-paper`/`terminal`/`terminal-one-dark` -> `ui/boot.css` -> sorted `ui/components/*.css`.
+/// Builds the exact cascade-ordered, minified domain-free UI stylesheet bundle and its
+/// deterministic v3 source map.
 fn build_ui_css_bundle(
     frontend_dir: Option<&Path>,
     manifest: &AssetManifest,
-    include_lazy: bool,
-) -> Result<Option<CachedAsset>, String> {
-    let ordered_keys = ordered_ui_css_keys(manifest, include_lazy);
+    kind: UiCssBundleKind,
+) -> Result<Option<(CachedAsset, CachedAsset)>, String> {
+    let ordered_keys = ordered_ui_css_keys(manifest, kind);
     if ordered_keys.is_empty() {
         return Ok(None);
     }
-    let mut combined = Vec::with_capacity(384 * 1024);
-    for key in ordered_keys {
+    // When building `ui/bundle.css`, also verify every `EXTRA_UI_CSS` entry is bundle-safe so
+    // `ui/components-extra.css` can never 404 while `data-imp-ui-bundle="1"` is active.
+    if kind == UiCssBundleKind::Shell {
+        for key in ordered_ui_css_keys(manifest, UiCssBundleKind::Extra) {
+            let Some((_, bytes)) = resolve_ui_manifest_entry_bytes(frontend_dir, manifest, key)?
+            else {
+                return Ok(None);
+            };
+            if !css_chunk_is_bundle_safe(&bytes) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut combined = Vec::with_capacity(256 * 1024);
+    let mut sources = Vec::with_capacity(ordered_keys.len());
+    let mut segments = Vec::new();
+    let mut gen_line = 0usize;
+    for (src_idx, key) in ordered_keys.into_iter().enumerate() {
         let Some((_, bytes)) = resolve_ui_manifest_entry_bytes(frontend_dir, manifest, key)? else {
             return Ok(None);
         };
         if !css_chunk_is_bundle_safe(&bytes) {
             return Ok(None);
         }
-        append_css_chunk(&mut combined, &bytes);
+        let rel = key.strip_prefix("ui/").unwrap_or(key);
+        sources.push(format!("./{rel}"));
+        append_minified_css_chunk(&mut combined, &bytes, src_idx, &mut gen_line, &mut segments);
     }
-    let sha16 = sha256_hex(&combined)[..16].to_string();
-    Ok(Some(CachedAsset::from_vec(
-        sha16,
-        "text/css; charset=utf-8",
+    Ok(Some(finalize_css_bundle(
+        kind.file_name(),
         combined,
+        &sources,
+        &segments,
     )))
 }
 
@@ -4845,6 +5254,7 @@ fn map_logical_ui_path_to_disk(logical_path: &str) -> Vec<Vec<String>> {
 struct CachedPluginEsmPack {
     packed_sha16: String,
     chunks: BTreeMap<String, CachedAsset>,
+    source_maps: BTreeMap<String, CachedAsset>,
     chunk_imports: BTreeMap<String, Vec<String>>,
     inlined: BTreeSet<String>,
 }
@@ -4854,17 +5264,34 @@ struct CachedPluginTree {
     keys: Vec<String>,
     files: HashMap<String, CachedAsset>,
     style_bundle: Option<CachedAsset>,
+    style_bundle_map: Option<CachedAsset>,
     module_imports: HashMap<String, Vec<String>>,
     esm_pack: OnceLock<Option<Arc<CachedPluginEsmPack>>>,
 }
 
 impl CachedPluginTree {
+    fn primary_entry_rel(&self) -> Option<&'static str> {
+        if self.files.contains_key("ui/dist/boot.js") {
+            Some("ui/dist/boot.js")
+        } else if self.files.contains_key("ui/dist/index.js") {
+            Some("ui/dist/index.js")
+        } else {
+            None
+        }
+    }
+
     fn get_asset(&self, rel: &str) -> Option<CachedAsset> {
         if let Some(hit) = self.files.get(rel) {
             return Some(hit.clone());
         }
         if rel == PLUGIN_CSS_BUNDLE_REL {
             return self.style_bundle.clone();
+        }
+        if rel == PLUGIN_CSS_BUNDLE_ALIAS_REL {
+            return self
+                .style_bundle
+                .clone()
+                .map(|a| a.with_source_map("style.bundle.css.map"));
         }
         None
     }
@@ -4891,8 +5318,17 @@ impl CachedPluginTree {
                     }
                 };
                 let mut chunks = BTreeMap::new();
+                let mut source_maps = BTreeMap::new();
                 let mut chunk_imports = BTreeMap::new();
                 for (rel, ch) in plan.chunks {
+                    let file_name = rel.rsplit('/').next().unwrap_or(&rel);
+                    let map_name = format!("{file_name}.map");
+                    let map_bytes = ch.source_map_bytes(file_name);
+                    let map_sha16 = sha256_hex(&map_bytes)[..16].to_string();
+                    source_maps.insert(
+                        format!("{rel}.map"),
+                        CachedAsset::from_vec(map_sha16, SOURCEMAP_MIME, map_bytes),
+                    );
                     chunks.insert(
                         rel.clone(),
                         CachedAsset::from_vec_with_digest(
@@ -4900,13 +5336,15 @@ impl CachedPluginTree {
                             ch.sha16,
                             "text/javascript; charset=utf-8",
                             ch.bytes,
-                        ),
+                        )
+                        .with_source_map(map_name),
                     );
                     chunk_imports.insert(rel, ch.external_imports);
                 }
                 Some(Arc::new(CachedPluginEsmPack {
                     packed_sha16: plan.packed_sha16,
                     chunks,
+                    source_maps,
                     chunk_imports,
                     inlined: plan.inlined,
                 }))
@@ -4931,22 +5369,71 @@ impl CachedPluginTree {
         is_first_party: bool,
         for_frame: bool,
     ) -> Option<CachedAsset> {
-        if self.tree_sha16 == requested_sha16 {
-            return self.get_asset(rel);
-        }
-        if !is_first_party {
-            return None;
-        }
-        let pack = self.first_party_esm_pack()?;
-        if pack.packed_sha16 != requested_sha16 {
-            return None;
-        }
+        let pack = if self.tree_sha16 == requested_sha16 {
+            None
+        } else {
+            if !is_first_party {
+                return None;
+            }
+            let p = self.first_party_esm_pack()?;
+            if p.packed_sha16 != requested_sha16 {
+                return None;
+            }
+            Some(p)
+        };
         if !for_frame {
-            if let Some(chunk) = pack.chunks.get(rel) {
-                return Some(chunk.clone());
+            if rel == "ui/bundle.css.map"
+                || (rel == "ui/style.bundle.css.map"
+                    && !self.files.contains_key(PLUGIN_CSS_BUNDLE_ALIAS_REL))
+            {
+                return self.style_bundle_map.clone();
+            }
+            if let Some(ref p) = pack {
+                if let Some(chunk) = p.chunks.get(rel) {
+                    return Some(chunk.clone());
+                }
+                if let Some(map) = p.source_maps.get(rel) {
+                    return Some(map.clone());
+                }
+            }
+            if is_first_party
+                && rel == PLUGIN_ENTRY_BUNDLE_ALIAS_REL
+                && !self.files.contains_key(rel)
+            {
+                let primary = self.primary_entry_rel()?;
+                let entry = pack
+                    .as_ref()
+                    .and_then(|p| p.chunks.get(primary))
+                    .or_else(|| self.files.get(primary))?
+                    .clone();
+                return Some(entry.with_source_map("entry.bundle.js.map"));
+            }
+            if is_first_party
+                && rel == "ui/dist/entry.bundle.js.map"
+                && !self.files.contains_key(PLUGIN_ENTRY_BUNDLE_ALIAS_REL)
+            {
+                let primary = self.primary_entry_rel()?;
+                if let Some(map) = pack
+                    .as_ref()
+                    .and_then(|p| p.source_maps.get(&format!("{primary}.map")))
+                {
+                    return Some(map.clone());
+                }
+                let src_name = primary.rsplit('/').next().unwrap_or(primary);
+                let map_bytes = crate::esm_bundle::render_sourcemap_v3(
+                    "entry.bundle.js",
+                    &[format!("./{src_name}")],
+                    "AAAA",
+                );
+                let map_sha16 = sha256_hex(&map_bytes)[..16].to_string();
+                return Some(CachedAsset::from_vec(map_sha16, SOURCEMAP_MIME, map_bytes));
             }
         }
-        self.get_asset(rel)
+        let mut asset = self.get_asset(rel)?;
+        if for_frame {
+            asset.source_map = None;
+        }
+        Some(asset)
     }
 }
 
@@ -5798,7 +6285,7 @@ fn finalize_cached_plugin_tree(raw_files: BTreeMap<String, Vec<u8>>) -> Option<C
         files.insert(rel, asset);
     }
     let style_keys = canonical_plugin_style_keys(&keys);
-    let style_bundle = if style_keys.len() > 1
+    let (style_bundle, style_bundle_map) = if !style_keys.is_empty()
         && !files.contains_key(PLUGIN_CSS_BUNDLE_REL)
         && style_keys.iter().all(|k| {
             files
@@ -5806,19 +6293,27 @@ fn finalize_cached_plugin_tree(raw_files: BTreeMap<String, Vec<u8>>) -> Option<C
                 .is_some_and(|a| css_chunk_is_bundle_safe(&a.raw))
         }) {
         let mut combined = Vec::new();
+        let mut sources = Vec::with_capacity(style_keys.len());
+        let mut segments = Vec::new();
+        let mut gen_line = 0usize;
         for k in &style_keys {
             if let Some(a) = files.get(*k) {
-                append_css_chunk(&mut combined, &a.raw);
+                let src_idx = sources.len();
+                let rel = k.strip_prefix("ui/").unwrap_or(k);
+                sources.push(format!("./{rel}"));
+                append_minified_css_chunk(
+                    &mut combined,
+                    &a.raw,
+                    src_idx,
+                    &mut gen_line,
+                    &mut segments,
+                );
             }
         }
-        let sha16 = sha256_hex(&combined)[..16].to_string();
-        Some(CachedAsset::from_vec(
-            sha16,
-            "text/css; charset=utf-8",
-            combined,
-        ))
+        let (css, map) = finalize_css_bundle("bundle.css", combined, &sources, &segments);
+        (Some(css), Some(map))
     } else {
-        None
+        (None, None)
     };
     let digest = hasher.finalize();
     Some(CachedPluginTree {
@@ -5826,6 +6321,7 @@ fn finalize_cached_plugin_tree(raw_files: BTreeMap<String, Vec<u8>>) -> Option<C
         keys,
         files,
         style_bundle,
+        style_bundle_map,
         module_imports,
         esm_pack: OnceLock::new(),
     })
@@ -5983,9 +6479,7 @@ fn resolve_active_route_preload_plugin(
                 .flat_map(|(idx, b)| b.pages.iter().map(move |p| (idx, b, p)))
                 .min_by(|(_, ba, pa), (_, bb, pb)| {
                     let sec = |b: &MvpPluginBundle, p: &crate::mvp_pages::MvpPluginPageDecl| {
-                        b.name == "workbench"
-                            && p.id != "settings"
-                            && p.nav == impromptu_services::contracts::arch_pages::MvpPageNav::None
+                        b.name == "workbench" && p.id != "settings"
                     };
                     (
                         sec(ba, pa),
@@ -7269,20 +7763,28 @@ mod tests {
         let (_, btn_raw) = resolve_ui_manifest_entry_bytes(None, m, "ui/components/button.css")
             .unwrap()
             .unwrap();
+        let min_css = |bytes: &[u8]| -> String {
+            let mut out = Vec::new();
+            let mut gl = 0usize;
+            let mut segs = Vec::new();
+            append_minified_css_chunk(&mut out, bytes, 0, &mut gl, &mut segs);
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
         let t_pos = all_css
-            .find(std::str::from_utf8(&theme_raw).unwrap().trim())
+            .find(&min_css(&theme_raw))
             .expect("theme in all.css");
         let b_pos = all_css
-            .find(std::str::from_utf8(&boot_raw).unwrap().trim())
+            .find(&min_css(&boot_raw))
             .expect("boot in all.css");
         let c_pos = all_css
-            .find(std::str::from_utf8(&btn_raw).unwrap().trim())
+            .find(&min_css(&btn_raw))
             .expect("button in all.css");
         assert!(t_pos < b_pos && b_pos < c_pos);
         assert!(all_asset
             .gzip
             .as_ref()
             .is_some_and(|gz| gz.len() * 3 < all_asset.raw.len()));
+        assert_eq!(all_asset.source_map.as_deref(), Some("all.css.map"));
 
         let mvp_bundle = resolve_ui_asset_for_overlay(
             &UiAssetOverlay::default(),
@@ -7293,6 +7795,20 @@ mod tests {
         .expect("resolve ui/bundle.css")
         .expect("ui/bundle.css present");
         let mvp_css = std::str::from_utf8(&mvp_bundle.raw).expect("utf-8 css");
+        assert_eq!(mvp_bundle.source_map.as_deref(), Some("bundle.css.map"));
+        let extra_bundle = resolve_ui_asset_for_overlay(
+            &UiAssetOverlay::default(),
+            &m.asset_manifest_hash,
+            UI_CSS_EXTRA_LOGICAL,
+            "text/css; charset=utf-8",
+        )
+        .expect("resolve ui/components-extra.css")
+        .expect("ui/components-extra.css present");
+        let extra_css = std::str::from_utf8(&extra_bundle.raw).expect("utf-8 extra css");
+        assert_eq!(
+            extra_bundle.source_map.as_deref(),
+            Some("components-extra.css.map")
+        );
         let precache = collect_ui_precache_urls(m, true, None, &default_ssr, "");
         assert!(
             !precache.contains(&format!(
@@ -7301,15 +7817,41 @@ mod tests {
             )),
             "bundled button.css should not be duplicated in offline precache"
         );
+        assert!(
+            precache.contains(&format!(
+                "/assets/{}/{UI_CSS_EXTRA_LOGICAL}",
+                m.asset_manifest_hash
+            )),
+            "offline precache must retain ui/components-extra.css"
+        );
+        for extra_key in EXTRA_UI_CSS {
+            let (_, raw) = resolve_ui_manifest_entry_bytes(None, m, extra_key)
+                .unwrap()
+                .unwrap();
+            let snippet = min_css(&raw);
+            assert!(all_css.contains(&snippet), "ui/all.css must include {extra_key}");
+            assert!(
+                extra_css.contains(&snippet),
+                "ui/components-extra.css must include {extra_key}"
+            );
+            assert!(
+                !mvp_css.contains(&snippet),
+                "ui/bundle.css must defer {extra_key} to ui/components-extra.css"
+            );
+        }
         for lazy_css in LAZY_UI_CSS {
             let (_, raw) = resolve_ui_manifest_entry_bytes(None, m, lazy_css)
                 .unwrap()
                 .unwrap();
-            let snippet = std::str::from_utf8(&raw).unwrap().trim();
-            assert!(all_css.contains(snippet), "ui/all.css must include {lazy_css}");
+            let snippet = min_css(&raw);
+            assert!(all_css.contains(&snippet), "ui/all.css must include {lazy_css}");
             assert!(
-                !mvp_css.contains(snippet),
+                !mvp_css.contains(&snippet),
                 "ui/bundle.css must keep {lazy_css} strictly lazy"
+            );
+            assert!(
+                !extra_css.contains(&snippet),
+                "ui/components-extra.css must keep {lazy_css} strictly lazy"
             );
             assert!(
                 precache.contains(&format!("/assets/{}/{lazy_css}", m.asset_manifest_hash)),
@@ -7374,6 +7916,7 @@ mod tests {
                 keys: vec!["ui/dist/index.js".to_string()],
                 files,
                 style_bundle: None,
+                style_bundle_map: None,
                 module_imports,
                 esm_pack: OnceLock::new(),
             })),
@@ -7540,6 +8083,7 @@ mod tests {
                     keys: files.keys().cloned().collect(),
                     files,
                     style_bundle: None,
+                style_bundle_map: None,
                     module_imports: imports,
                     esm_pack: OnceLock::new(),
                 })),
@@ -7568,11 +8112,18 @@ mod tests {
             "1111111111111111",
             r1a,
             true,
-            vec![serde_json::json!({
-                "id": "settings", "title": "Settings", "description": "Settings",
-                "icon": "settings", "aria_label": "Settings", "nav": "actions",
-                "default_priority": 1000, "widget": "workbench.settings",
-            })],
+            vec![
+                serde_json::json!({
+                    "id": "settings", "title": "Settings", "description": "Settings",
+                    "icon": "settings", "aria_label": "Settings", "nav": "actions",
+                    "default_priority": 1000, "widget": "workbench.settings",
+                }),
+                serde_json::json!({
+                    "id": "drafts", "title": "Drafts", "description": "Drafts",
+                    "icon": "edit", "aria_label": "Drafts", "nav": "primary",
+                    "nav_order": 22, "default_priority": 999, "widget": "workbench.drafts",
+                }),
+            ],
         );
         let swarm = mk_plugin(
             "swarm",
@@ -7652,6 +8203,25 @@ mod tests {
         let p_settings =
             collect_mvp_modulepreloads_for_route(None, m, None, sh, &all, Some("settings"), None);
         assert!(p_settings.iter().all(|u| u.contains("/workbench/") || u.starts_with("/assets/")));
+
+        // Primary `workbench.drafts` (priority 999, nav_order 22) stays ranked behind a peer at 999.
+        let low_peer = mk_plugin(
+            "notes",
+            "7777777777777777",
+            r1a,
+            false,
+            vec![serde_json::json!({
+                "id": "notes", "title": "Notes", "description": "Notes",
+                "icon": "file", "aria_label": "Notes", "nav": "none",
+                "nav_order": 90, "default_priority": 999, "widget": "notes.main",
+            })],
+        );
+        let wb_and_peer = vec![all[0].clone(), low_peer];
+        assert_eq!(
+            resolve_active_route_preload_plugin(&wb_and_peer, None, None),
+            Some(1),
+            "workbench.drafts must remain a shell-secondary fallback behind peer priority 999"
+        );
 
         // Alias `GET /?view=guardrails`: shell + owning `models` plugin only.
         let p_alias = collect_mvp_modulepreloads_for_route(
@@ -8058,7 +8628,8 @@ icon = "eye"
         assert_eq!(wb.pages[0].nav, MvpPageNav::Actions);
         assert_eq!(wb.pages[0].nav_order, 100);
         assert_eq!(wb.pages[0].default_priority, 1000);
-        assert_eq!(wb.pages[1].nav, MvpPageNav::None);
+        assert_eq!(wb.pages[1].nav, MvpPageNav::Primary);
+        assert_eq!(wb.pages[1].nav_order, 22);
         assert_eq!(wb.pages[1].default_priority, 999);
         assert_eq!(wb.pages[1].widget.as_deref(), Some("workbench.drafts"));
 
@@ -8917,10 +9488,23 @@ door = "two_way"
         );
         assert_eq!(
             pack.chunks.len(),
-            2,
-            "expected 2 coarse UI ESM chunks, got: {:?}",
+            4,
+            "expected 4 coarse UI ESM chunks (theme, core, components-shell, components-extra), got: {:?}",
             pack.chunks.keys().collect::<Vec<_>>()
         );
+        for alias in [
+            "@imp/theme",
+            "@imp/core",
+            "@imp/components-shell",
+            "@imp/components-extra",
+        ] {
+            assert!(
+                pack.entry_aliases.contains_key(alias),
+                "missing entry alias {alias}: {:?}",
+                pack.entry_aliases
+            );
+        }
+        let extra_lp = &pack.entry_aliases["@imp/components-extra"];
         for (lp, asset) in &pack.chunks {
             assert!(crate::esm_bundle::is_ui_esm_chunk_path(lp), "{lp}");
             assert!(
@@ -8929,13 +9513,23 @@ door = "two_way"
                 asset.raw.len()
             );
             assert!(asset.gzip.is_some(), "{lp} must be pre-gzipped");
+            assert!(asset.source_map.is_some(), "{lp} must advertise SourceMap");
+            let sm = pack
+                .source_maps
+                .get(&format!("{lp}.map"))
+                .expect("chunk source map present");
+            let sm_json: serde_json::Value =
+                serde_json::from_slice(&sm.raw).expect("valid source map json");
+            assert_eq!(sm_json["version"], 3);
+            assert_eq!(
+                sm_json["file"].as_str(),
+                Some(lp.rsplit('/').next().unwrap())
+            );
             let members = &pack.chunk_members[lp];
             for forbidden in [
                 "ui/boot.js",
                 "ui/shell_boot.js",
-                "ui/core/sw.js",
                 "ui/core/host/sse_worker.js",
-                "ui/core/host/sw.js",
                 LAZY_ANNOTATOR_JS,
                 LAZY_DIFF_VIEW_JS,
             ] {
@@ -8944,15 +9538,40 @@ door = "two_way"
                     "{forbidden} leaked into {lp}"
                 );
             }
+            if lp != extra_lp {
+                for extra in EXTRA_UI_JS {
+                    assert!(
+                        !members.iter().any(|k| k == extra),
+                        "extra module {extra} leaked into shell chunk {lp}"
+                    );
+                }
+            }
         }
+        for extra in EXTRA_UI_JS {
+            if *extra == "ui/components/plot.js" {
+                // `plot.js` locally re-binds `createPlotRingBuffer`/`isPlotRingBuffer` from
+                // `plot_math.js`, so it stays a standalone leaf off cold `/` (and imports
+                // `plot_math.js` from `@imp/components-extra`, which attaches `components-extra.css`).
+                assert_eq!(pack.module_map.get(*extra), None);
+            } else {
+                assert_eq!(
+                    pack.module_map.get(*extra),
+                    Some(extra_lp),
+                    "{extra} must map to @imp/components-extra"
+                );
+            }
+        }
+        // `ui/core/sw.js` and its facade share main-thread `chunk-core` while the
+        // standalone `/assets/<h>/ui/core/sw.js` remains verbatim and precached.
         assert_eq!(
-            pack.module_map.get("ui/core/host/sw.js").map(String::as_str),
-            Some("ui/core/sw.js")
+            pack.module_map.get("ui/core/host/sw.js"),
+            pack.module_map.get("ui/core/sw.js")
         );
+        assert!(!pack.replaced_modules.contains("ui/core/sw.js"));
         assert!(!pack.module_map.contains_key("ui/core/host/sse_worker.js"));
-        assert!(!pack.module_map.contains_key("ui/core/sw.js"));
         assert!(!pack.module_map.contains_key(LAZY_ANNOTATOR_JS));
         assert!(!pack.module_map.contains_key(LAZY_DIFF_VIEW_JS));
+        assert!(!pack.module_map.contains_key(LAZY_WEBMCP_SERVER_JS));
 
         // Colliding export origins stay in distinct chunks.
         assert_ne!(
@@ -9204,5 +9823,40 @@ door = "two_way"
         read_cache.invalidate_mvp_plugins();
         let s5 = load_shell_store_state_cached(&lookup, "default", &shell_assets, 0);
         assert!(!Arc::ptr_eq(&s4, &s5), "in-process mvp_epoch bump must invalidate immediately");
+    }
+
+    #[test]
+    fn css_minifier_preserves_spec_sensitive_whitespace_and_emits_sourcemap() {
+        let input = concat!(
+            "\u{feff}/* header */\n",
+            ":root { --on: ; --pad: calc(100% - 2px); --fb: var(--x, ); }\n",
+            "div :hover, a:not(.b) .c > span ~ em { content: \"a /* b */  c\"; background: url(data:image/svg+xml,a b); }\n",
+            "@media (min-width: 600px) and (max-width: 900px) { .x { width: 10px/*sep*/20px; } }\n",
+        );
+        let mut out = Vec::new();
+        let mut gen_line = 0usize;
+        let mut segs = Vec::new();
+        append_minified_css_chunk(&mut out, input.as_bytes(), 0, &mut gen_line, &mut segs);
+        let got = std::str::from_utf8(&out).unwrap().trim_end_matches('\n');
+        assert_eq!(
+            got,
+            concat!(
+                ":root{--on: ;--pad:calc(100% - 2px);--fb:var(--x, )}",
+                "div :hover,a:not(.b) .c>span~em{content:\"a /* b */  c\";background:url(data:image/svg+xml,a b)}",
+                "@media (min-width:600px) and (max-width:900px){.x{width:10px 20px}}",
+            )
+        );
+        assert_eq!(segs.len(), 3, "one segment per non-empty source line: {segs:?}");
+        assert_eq!(segs[0].src_line, 1);
+        assert_eq!(segs[1].src_line, 2);
+        assert_eq!(segs[2].src_line, 3);
+        assert!(segs[0].gen_col < segs[1].gen_col && segs[1].gen_col < segs[2].gen_col);
+
+        // Trailing `--on: ;}` keeps its single-space custom-property value after popping `;`.
+        let mut out2 = Vec::new();
+        let mut gl2 = 0usize;
+        let mut segs2 = Vec::new();
+        append_minified_css_chunk(&mut out2, b":root { --on: ; }", 0, &mut gl2, &mut segs2);
+        assert_eq!(std::str::from_utf8(&out2).unwrap().trim_end_matches('\n'), ":root{--on: }");
     }
 }

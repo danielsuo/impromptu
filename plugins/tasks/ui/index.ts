@@ -1307,7 +1307,7 @@ const TASK_GO_SLICES: readonly {
   { id: 'global', label: 'Global', description: 'Needs You and lifecycle stages', icon: 'check-square', badge: 'View', tab: 'global', status: 'all', filter: '' },
   { id: 'explore', label: 'Explore', description: 'Workstream containers and task DAG', icon: 'folder', badge: 'View', tab: 'explore', status: 'all', filter: '' },
   { id: 'pipeline', label: 'Pipeline', description: 'Pipeline stages, lanes, items, and trends & dwell', icon: 'activity', badge: 'View', tab: 'pipeline', status: 'all', filter: '' },
-  { id: 'needs_you', label: 'Needs You', description: 'Decisions, reviews, triage, and stalled', icon: 'alert-circle', badge: 'Queue', tab: 'global', status: 'all', filter: 'needs_you' },
+  { id: 'needs_you', label: 'Needs You', description: 'Decisions, reviews, triage, and halted stalls', icon: 'alert-circle', badge: 'Queue', tab: 'global', status: 'all', filter: 'needs_you' },
   { id: 'triage', label: 'Triage', description: 'Pending triage items', icon: 'inbox', badge: 'Queue', tab: 'global', status: 'all', filter: 'reason:triage' },
   { id: 'blocked', label: 'Blocked', description: 'Blocked tasks waiting to resume', icon: 'alert-triangle', badge: 'Queue', tab: 'global', status: 'blocked', filter: '' },
   { id: 'in_review', label: 'In Review', description: 'Tasks awaiting review', icon: 'eye', badge: 'Queue', tab: 'global', status: 'in_review', filter: '' },

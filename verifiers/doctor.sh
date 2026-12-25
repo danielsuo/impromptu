@@ -2982,10 +2982,14 @@ def _pd_lower_same_len(s: str) -> str:
     return low if len(low) == len(s) else s.translate(_PD_ASCII_LOWER)
 
 
+_pd_raw_cache: dict[str, str] = {}
+_pd_strip_cache: dict[str, tuple[str, str, list[tuple[int, int]]]] = {}
+
 for _pd_ts, _pd_rel in _plugin_ui_ts_prod:
     if _pd_rel.endswith(".d.ts") or "/__tests__/" in f"/{_pd_rel}" or "/node_modules/" in f"/{_pd_rel}":
         continue
     _pd_raw = _pd_ts.read_text(encoding="utf-8", errors="ignore")
+    _pd_raw_cache[_pd_rel] = _pd_raw
     _pd_low = _pd_raw.lower()
     _c_sel = (
         ("select" in _pd_low or "option" in _pd_low or "optgroup" in _pd_low)
@@ -3015,6 +3019,7 @@ for _pd_ts, _pd_rel in _plugin_ui_ts_prod:
     if not (_c_sel or _c_dlg or _c_mod or _c_role or _c_fix or _c_mot):
         continue
     _pd_nc, _pd_ns, _pd_sr = _pd_strip_ts(_pd_raw)
+    _pd_strip_cache[_pd_rel] = (_pd_nc, _pd_ns, _pd_sr)
     _pd_nc_len = len(_pd_nc)
     _pd_nc_low = _pd_lower_same_len(_pd_nc) if (_c_sel or _c_dlg) else ""
     if _c_sel:
@@ -3260,6 +3265,352 @@ if (root / "specs" / "visual-style.md").is_file():
                 _pd_rel,
                 f"stale legacy allowlist entry (`{_pd_rule}`: {_pd_cap}) references missing file `{_pd_rel}`; delete it from `_UI_PRIMITIVE_DRIFT_LEGACY`",
             )
+
+# 10d-interaction: ui-interaction-contract (deterministic <1s static guard for
+# overlay trigger/toggle anti-patterns in plugins/*/ui/ production TS; mirrors
+# ui/skills/ui-interactions/SKILL.md section 7 and ui/tests/interaction_roundtrip.ts;
+# zero legacy baseline).
+_IC_REF_PAT = r"(?:this\.#?[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)"
+_IC_CREATE_OV_RE = re.compile(
+    rf"""(?:(?:const|let|var)\s+)?({_IC_REF_PAT})\s*=\s*(?:\(\s*({_IC_REF_PAT})\s*=\s*)?"""
+    r"""[^;\n=]*?\bcreateElement\(\s*['"](imp-menu|imp-popover)['"]\s*\)""",
+    re.A,
+)
+_IC_CREATE_BTN_RE = re.compile(
+    rf"""(?:(?:const|let|var)\s+)?({_IC_REF_PAT})\s*=\s*"""
+    r"""[^;\n=]*?\bcreateElement\(\s*['"]imp-button['"]\s*\)""",
+    re.A,
+)
+_IC_ASSIGN_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])(?:(?:const|let|var)\s+)?({_IC_REF_PAT})"""
+    rf"""(?:\s*:\s*[^=;\n]+?)?\s*=(?![=>])\s*({_IC_REF_PAT})!?\s*(?:[;,)\n]|$)""",
+    re.A,
+)
+_IC_TRIGGER_SET_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])({_IC_REF_PAT})\s*(?:\?\.|\.)\s*"""
+    r"""(?:trigger\s*=(?![=>])\s*['"](manual|hover|click)['"]"""
+    r"""|setAttribute\(\s*['"]trigger['"]\s*,\s*['"](manual|hover|click)['"]\s*\))"""
+    rf"""|\b(?:setAttr|syncAttr)\(\s*({_IC_REF_PAT})\s*,\s*['"]trigger['"]\s*,\s*['"](manual|hover|click)['"]\s*\)""",
+    re.A,
+)
+_IC_ANCHOR_SET_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])({_IC_REF_PAT})\s*(?:\?\.|\.)\s*"""
+    r"""(?:anchor\s*=(?![=>])\s*(?!null\b|undefined\b)"""
+    r"""|setAttribute\(\s*['"]anchor['"]\s*,)"""
+    rf"""|\b(?:setAttr|syncAttr)\(\s*({_IC_REF_PAT})\s*,\s*['"]anchor['"]\s*,""",
+    re.A,
+)
+_IC_OV_CALL_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])({_IC_REF_PAT})\s*(?:\?\.|\.)\s*"""
+    r"""(?:(show|toggle)\(\s*([^)]*)\)|(open)\s*=(?![=>])\s*true\b)""",
+    re.A,
+)
+_IC_CLICK_LISTENER_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])({_IC_REF_PAT})\s*(?:\?\.|\.)\s*"""
+    r"""addEventListener\(\s*['"](click|imp-action)['"]\s*,""",
+    re.A,
+)
+_IC_STOP_ONLY_RE = re.compile(
+    r"""^\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*"""
+    r"""\{?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\.(?:stopPropagation|stopImmediatePropagation|preventDefault)\(\)\s*;?\s*)+\}?"""
+    r"""\s*(?:,|\))""",
+    re.A,
+)
+_IC_CLOSE_CALL_RE = re.compile(
+    r"""(?:\.(?:hide|close)\s*\(|\.open\s*=(?![=>])\s*false\b|\b_?(?:close|hide)[A-Z_][A-Za-z0-9_$]*\s*\()""",
+    re.A,
+)
+_IC_ARIA_EXP_SET_RE = re.compile(
+    r"""\b(?:setAttribute|setAttr|syncAttr)\(\s*"""
+    r"""(?:[^,()]+,\s*)?['"]aria-expanded['"]\s*,\s*([^)]+)\)""",
+    re.A,
+)
+_IC_ARIA_EXP_RM_RE = re.compile(
+    r"""\bremoveAttribute\(\s*['"]aria-expanded['"]\s*\)""",
+    re.A,
+)
+_IC_BTN_POPUP_RE = re.compile(
+    rf"""(?<![A-Za-z0-9_$.])({_IC_REF_PAT})\s*(?:\?\.|\.)\s*setAttribute\(\s*"""
+    r"""['"](aria-haspopup|aria-expanded)['"]\s*,\s*([^)]+)\)"""
+    rf"""|\b(?:setAttr|syncAttr)\(\s*({_IC_REF_PAT})\s*,\s*"""
+    r"""['"](aria-haspopup|aria-expanded)['"]\s*,\s*([^)]+)\)""",
+    re.A,
+)
+
+
+def _ic_extract_callback(nc: str, sr: list[tuple[int, int]], start: int) -> tuple[int, int]:
+    """Return [start, end) of the listener callback argument inside addEventListener."""
+    n = len(nc)
+    i = start
+    depth_p = 0
+    depth_b = 0
+    depth_k = 0
+    limit = min(n, start + 4000)
+    while i < limit:
+        ch = nc[i]
+        if ch in "()[]{},":
+            if not _pd_in_str(sr, i):
+                if ch == "(":
+                    depth_p += 1
+                elif ch == ")":
+                    if depth_p == 0 and depth_b == 0 and depth_k == 0:
+                        return start, i
+                    depth_p = max(0, depth_p - 1)
+                elif ch == "{":
+                    depth_b += 1
+                elif ch == "}":
+                    depth_b = max(0, depth_b - 1)
+                elif ch == "[":
+                    depth_k += 1
+                elif ch == "]":
+                    depth_k = max(0, depth_k - 1)
+                elif ch == "," and depth_p == 0 and depth_b == 0 and depth_k == 0:
+                    return start, i
+        i += 1
+    return start, limit
+
+
+def _ic_has_toggle_guard(nc: str, names: set[str], lo: int, hi: int) -> bool:
+    seg = nc[lo:hi]
+    alt = "|".join(re.escape(nm) for nm in sorted(names, key=len, reverse=True))
+    open_re = re.compile(rf"""(?<![A-Za-z0-9_$.])(?:{alt})\s*(?:\?\.|\.)\s*open\b""", re.A)
+    for om in open_re.finditer(seg):
+        tail = seg[om.end():min(len(seg), om.end() + 260)]
+        if _IC_CLOSE_CALL_RE.search(tail):
+            return True
+    return False
+
+
+_ic_hits: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
+
+def _ic_record(rel_p: str, rule: str, lineno: int, msg: str) -> None:
+    _ic_hits.setdefault((rel_p, rule), []).append((lineno, msg))
+
+
+_IC_OV_QUICK_RE = re.compile(r"""createElement\(\s*['"]imp-(?:menu|popover)['"]\s*\)""", re.A)
+_IC_BTN_QUICK_RE = re.compile(r"""createElement\(\s*['"]imp-button['"]\s*\)""", re.A)
+_IC_EXP_TRUE_QUICK_RE = re.compile(r"""['"]aria-expanded['"]\s*,\s*['"]true['"]\s*\)""", re.A)
+
+
+def _ic_finditer_windows(
+    pat: re.Pattern[str],
+    nc: str,
+    needles: tuple[str, ...],
+    before: int,
+    after: int,
+):
+    spans = _pd_find_needles(nc, needles)
+    if not spans:
+        return
+    for lo, hi in _pd_merge_windows(spans, len(nc), before, after):
+        yield from pat.finditer(nc, lo, hi)
+
+
+for _ic_ts, _ic_rel in _plugin_ui_ts_prod:
+    if _ic_rel.endswith(".d.ts") or "/__tests__/" in f"/{_ic_rel}" or "/node_modules/" in f"/{_ic_rel}":
+        continue
+    _ic_raw = _pd_raw_cache.get(_ic_rel)
+    if _ic_raw is None:
+        _ic_raw = _ic_ts.read_text(encoding="utf-8", errors="ignore")
+    _has_ov = (
+        ("imp-menu" in _ic_raw or "imp-popover" in _ic_raw)
+        and "createElement" in _ic_raw
+        and bool(_IC_OV_QUICK_RE.search(_ic_raw))
+    )
+    _has_exp = "aria-expanded" in _ic_raw and bool(_IC_EXP_TRUE_QUICK_RE.search(_ic_raw))
+    _has_btn = (
+        "imp-button" in _ic_raw
+        and "createElement" in _ic_raw
+        and "addEventListener" in _ic_raw
+        and ("aria-expanded" in _ic_raw or "aria-haspopup" in _ic_raw)
+        and bool(_IC_BTN_QUICK_RE.search(_ic_raw))
+    )
+    if not (_has_ov or _has_exp or _has_btn):
+        continue
+    _ic_cached = _pd_strip_cache.get(_ic_rel)
+    if _ic_cached is None:
+        _ic_cached = _pd_strip_ts(_ic_raw)
+    _ic_nc, _ic_ns, _ic_sr = _ic_cached
+
+    _ic_listeners: list[tuple[str, str, int, int, int]] | None = None
+
+    def _ic_get_listeners() -> list[tuple[str, str, int, int, int]]:
+        global _ic_listeners
+        if _ic_listeners is None:
+            _ic_listeners = []
+            for _lm in _ic_finditer_windows(_IC_CLICK_LISTENER_RE, _ic_nc, ("addEventListener",), 64, 48):
+                if _pd_in_str(_ic_sr, _lm.start()):
+                    continue
+                _cs, _ce = _ic_extract_callback(_ic_nc, _ic_sr, _lm.end())
+                _ic_listeners.append((_lm.group(1), _lm.group(2), _lm.start(), _cs, _ce))
+        return _ic_listeners
+
+    if _has_ov:
+        _ov_groups: list[tuple[str, set[str]]] = []
+        for _cm in _ic_finditer_windows(_IC_CREATE_OV_RE, _ic_nc, ("imp-menu", "imp-popover"), 160, 16):
+            if _pd_in_str(_ic_sr, _cm.start()):
+                continue
+            _names = {_cm.group(1)}
+            if _cm.group(2):
+                _names.add(_cm.group(2))
+            _ov_groups.append((_cm.group(3), _names))
+        if _ov_groups:
+            for _kind, _names in _ov_groups:
+                _frontier = set(_names)
+                for _ in range(3):
+                    if not _frontier:
+                        break
+                    _next_f: set[str] = set()
+                    for _am in _ic_finditer_windows(_IC_ASSIGN_RE, _ic_nc, tuple(_frontier), 120, 64):
+                        if _pd_in_str(_ic_sr, _am.start()):
+                            continue
+                        _lhs, _rhs = _am.group(1), _am.group(2)
+                        if _lhs == _rhs or _rhs in ("null", "undefined", "true", "false"):
+                            continue
+                        if _rhs in _names and _lhs not in _names:
+                            _names.add(_lhs)
+                            _next_f.add(_lhs)
+                        elif _lhs in _names and _rhs not in _names and _rhs.startswith("this."):
+                            _names.add(_rhs)
+                            _next_f.add(_rhs)
+                    _frontier = _next_f
+            _trig_by_name: dict[str, set[str]] = {}
+            for _tm in _ic_finditer_windows(_IC_TRIGGER_SET_RE, _ic_nc, ("trigger",), 96, 48):
+                if _pd_in_str(_ic_sr, _tm.start()):
+                    continue
+                _tn = _tm.group(1) or _tm.group(4)
+                _tv = _tm.group(2) or _tm.group(3) or _tm.group(5)
+                if _tn and _tv:
+                    _trig_by_name.setdefault(_tn, set()).add(_tv)
+            _anchored_names: set[str] = set()
+            for _anm in _ic_finditer_windows(_IC_ANCHOR_SET_RE, _ic_nc, ("anchor",), 96, 32):
+                if _pd_in_str(_ic_sr, _anm.start()):
+                    continue
+                _an = _anm.group(1) or _anm.group(2)
+                if _an:
+                    _anchored_names.add(_an)
+            _name_to_group: dict[str, tuple[str, set[str], set[str], bool]] = {}
+            for _kind, _names in _ov_groups:
+                _modes: set[str] = set()
+                for _nm in _names:
+                    _modes.update(_trig_by_name.get(_nm, ()))
+                _is_anc = any(_nm in _anchored_names for _nm in _names)
+                for _nm in _names:
+                    _name_to_group[_nm] = (_kind, _names, _modes, _is_anc)
+            for _om in _ic_finditer_windows(_IC_OV_CALL_RE, _ic_nc, ("show(", "toggle(", ".open"), 64, 160):
+                if _pd_in_str(_ic_sr, _om.start()):
+                    continue
+                _ref = _om.group(1)
+                _grp = _name_to_group.get(_ref)
+                if _grp is None:
+                    continue
+                _kind, _names, _modes, _is_anc = _grp
+                _method = _om.group(2)
+                _arg = (_om.group(3) or "").strip()
+                _is_open_assign = _om.group(4) is not None
+                _has_arg = bool(_method and _arg)
+                _is_manual = "manual" in _modes
+                _is_hover = _kind == "imp-popover" and "hover" in _modes
+                _ln = _ic_nc.count("\n", 0, _om.start()) + 1
+                if not (_is_manual or _is_hover):
+                    if _has_arg or (_is_anc and (_method == "show" or _is_open_assign)):
+                        _op = f"{_ref}.{_method}({_arg})" if _method else f"{_ref}.open = true"
+                        _ic_record(
+                            _ic_rel,
+                            "missing-manual-trigger",
+                            _ln,
+                            f"imperative `{_op}` on `<{_kind}>` without `trigger=\"manual\"` "
+                            f"risks double-toggling against the built-in anchor press listener "
+                            f"(set `trigger = 'manual'` or use a declarative anchor only)",
+                        )
+                if _method == "toggle" or _is_hover:
+                    continue
+                _pos = _om.start()
+                _in_cb = next(
+                    ((_cs, _ce) for _, _, _, _cs, _ce in _ic_get_listeners() if _cs <= _pos < _ce),
+                    None,
+                )
+                if _in_cb is not None:
+                    if not _ic_has_toggle_guard(_ic_nc, _names, _in_cb[0], _in_cb[1]):
+                        _ic_record(
+                            _ic_rel,
+                            "unguarded-overlay-show",
+                            _ln,
+                            f"click/imp-action handler opens `<{_kind}>` (`{_ref}`) without an "
+                            f"`.open` + hide/close toggle guard (use `.toggle()` or close when already open)",
+                        )
+                elif _is_manual and _method == "show" and _has_arg:
+                    _wlo = max(0, _pos - 3500)
+                    _whi = min(len(_ic_nc), _pos + 1500)
+                    if not _ic_has_toggle_guard(_ic_nc, _names, _wlo, _whi):
+                        _ic_record(
+                            _ic_rel,
+                            "unguarded-overlay-show",
+                            _ln,
+                            f"manual `<{_kind}>` `{_ref}.show({_arg})` without an `.open` + "
+                            f"hide/close toggle guard (use `.toggle(anchor)` or guard same-anchor close)",
+                        )
+
+    if _has_btn:
+        _btn_names = {
+            _bm.group(1)
+            for _bm in _ic_finditer_windows(_IC_CREATE_BTN_RE, _ic_nc, ("imp-button",), 160, 16)
+            if not _pd_in_str(_ic_sr, _bm.start())
+        }
+        if _btn_names:
+            _popup_btns: set[str] = set()
+            for _pm in _ic_finditer_windows(_IC_BTN_POPUP_RE, _ic_nc, ("aria-haspopup", "aria-expanded"), 96, 120):
+                if _pd_in_str(_ic_sr, _pm.start()):
+                    continue
+                _bn = _pm.group(1) or _pm.group(4)
+                _attr = _pm.group(2) or _pm.group(5)
+                _val = (_pm.group(3) or _pm.group(6) or "").strip()
+                if _bn in _btn_names and not (_attr == "aria-haspopup" and _val in ("'false'", '"false"')):
+                    _popup_btns.add(_bn)
+            if _popup_btns:
+                _ls = _ic_get_listeners()
+                _has_action = {_t for _t, _ev, _, _, _ in _ls if _ev == "imp-action"}
+                for _t, _ev, _lpos, _cs, _ce in _ls:
+                    if _ev != "click" or _t not in _popup_btns or _t in _has_action:
+                        continue
+                    if _IC_STOP_ONLY_RE.match(_ic_nc[_cs:min(len(_ic_nc), _ce + 1)]):
+                        continue
+                    _ic_record(
+                        _ic_rel,
+                        "imp-button-click-only-trigger",
+                        _ic_nc.count("\n", 0, _lpos) + 1,
+                        f"`<imp-button>` popup/disclosure trigger `{_t}` listens only to `click` "
+                        f"(bind `imp-action` so Enter/Space activate it alongside pointer/touch)",
+                    )
+
+    if _has_exp:
+        _true_lines: list[int] = []
+        _has_reset = any(
+            not _pd_in_str(_ic_sr, _rm.start())
+            for _rm in _ic_finditer_windows(_IC_ARIA_EXP_RM_RE, _ic_nc, ("aria-expanded",), 32, 16)
+        )
+        for _em in _ic_finditer_windows(_IC_ARIA_EXP_SET_RE, _ic_nc, ("aria-expanded",), 96, 120):
+            if _pd_in_str(_ic_sr, _em.start()):
+                continue
+            _val = _em.group(1).strip()
+            if _val in ("'true'", '"true"'):
+                _true_lines.append(_ic_nc.count("\n", 0, _em.start()) + 1)
+            else:
+                _has_reset = True
+        if _true_lines and not _has_reset:
+            for _ln in _true_lines:
+                _ic_record(
+                    _ic_rel,
+                    "one-way-aria-expanded",
+                    _ln,
+                    "one-way `aria-expanded=\"true\"` with no matching `false`/dynamic reset "
+                    "or `removeAttribute('aria-expanded')` in the same module",
+                )
+
+for (_ic_rel, _ic_rule), _ic_items in sorted(_ic_hits.items()):
+    for _ic_ln, _ic_msg in _ic_items:
+        add_finding("ui-interaction-contract", f"{_ic_rel}:{_ic_ln}", _ic_msg)
 
 # 10e: api-and-door-parity (DoorClass/sealConfirmHandler contract + zero raw fetch('/api/') in components/theme + client<->server route parity)
 doors_ts = ui_dir / "core" / "doors.ts"
@@ -9784,6 +10135,1091 @@ if not ui_only and _rg_src_path.is_file():
                     for _rg_loc, _rg_msg in _rg_scan_file(_rg_rel, _rg_raw, _rg_default_q):
                         add_finding(_RG_CAT, _rg_loc, _rg_msg)
 
+# 11t: plugin-host-head-seq-race (shift-left guard for
+# incident:canary_rollback:test_ui_ui_unit_test; full mode & --ui-only,
+# hard-fails under STRICT_ARCH=0, zero legacy baseline).
+# While a live UI server / PluginHost loop runs, its periodic reconcile tick can
+# emit a `plugin.status` Store event after an unsettled `plugins`-table mutation
+# (even a silent `table_put`) or a `hot_reload = true` plugin config/manifest
+# write. Reject exact `head_seq` / `sync_meta` equality and unfiltered
+# `events_since` emptiness/exact-length assertions across a suspension point
+# (or without one on `flavor = "multi_thread"`).
+import bisect as _ph_bisect
+
+_PH_CAT = "plugin-host-head-seq-race"
+_PH_SKIP_DIRS = frozenset({"target", ".git", "__pycache__", "node_modules", "dist"})
+_PH_DIRECT_HOSTS = ("start_server", "Ui::start", "spawn_ui_plugin_host")
+_PH_BRIDGE_NAMES = (
+    "set_plugin_enabled", "upsert_plugin_spec", "seed_plugins_into_store",
+    "remove_plugin", "prune_retired_builtin_plugins", "seed_and_list_plugins",
+)
+_PH_TABLE_NAMES = (
+    "TablePut", "TablePatch", "TableDelete",
+    "table_put", "table_patch", "table_delete",
+)
+_PH_PAT_SKIP = frozenset({"let", "mut", "ref", "_"})
+
+_PH_FN_RE = re.compile(r"\bfn\s+([A-Za-z_]\w*)\s*([<(])")
+_PH_FN_QUAL_RE = re.compile(r"(?:pub(?:\s*\([^)]*\))?|async|const|unsafe|extern)\s*$")
+_PH_IDENT_RE = re.compile(r"^[A-Za-z_]\w*$")
+_PH_IDENT_TOK_RE = re.compile(r"\b([A-Za-z_]\w*)\b")
+_PH_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_PH_INT_RE = re.compile(r"^\d[\d_]*(?:[iu](?:8|16|32|64|128|size))?$")
+_PH_TEST_ATTR_RE = re.compile(r"#\s*\[\s*(?:[A-Za-z_]\w*::)*test\b")
+_PH_MT_ATTR_RE = re.compile(r'\bflavor\s*=\s*"multi_thread"')
+_PH_MT_BODY_RE = re.compile(r"\bnew_multi_thread\s*\(")
+_PH_ITEM_RE = re.compile(
+    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+|async\s+|unsafe\s+|extern\s+)*"
+    r"(?:fn|struct|enum|impl|mod|trait)\b"
+)
+_PH_CTRL_RE = re.compile(r"(for|while|loop|if|match|unsafe)\b")
+_PH_MACRO_BRACE_RE = re.compile(r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*!\s*(?:[A-Za-z_]\w*\s*)?\{")
+_PH_DELIM_RE = re.compile(r"[()\[\]{};]")
+_PH_ARM_TOK_RE = re.compile(r"[()\[\]{},]|=>")
+_PH_ASYNC_BLK_RE = re.compile(r"\basync\s*(?:move\s*)?(?:\|[^|]*\|\s*)?\{")
+_PH_SUSPEND_RE = re.compile(
+    r"\.\s*await\b|\b(?:tokio|futures)::(?:try_)?(?:join|select)!\s*[\({]|\.\s*block_on\s*\("
+)
+_PH_DIRECT_START_RE = re.compile(
+    r"\b(?:start_server|spawn_ui_plugin_host)\s*\(|\bUi\s*::\s*start\w*\s*\("
+)
+_PH_HOST_LOOP_RE = re.compile(r"\.\s*(?:spawn_loop|run_loop|run)\s*\(")
+_PH_HOST_STATIC_RE = re.compile(r"\bPluginHost\s*::\s*(?:spawn_loop|run_loop|run)\s*\(")
+_PH_ARC_CLONE_RE = re.compile(r"^(?:std::sync::)?Arc\s*::\s*clone\s*\(\s*&?\s*([A-Za-z_]\w*)")
+_PH_STOP_RE = re.compile(r"\.\s*(?:shutdown|end|cancel|abort)\s*\(")
+_PH_RECONCILE_RE = re.compile(r"\.\s*reconcile_once\s*\(")
+_PH_SETTLE_RE = re.compile(
+    r'\b(?:PLUGIN_STATUS_EVENT_KIND|PluginRunState|status_rx)\b|"plugin\.status"'
+)
+_PH_HOST_STATUS_RE = re.compile(r"\.\s*status(?:es)?\s*\(")
+_PH_HOT_RE = re.compile(r"\bhot_reload\s*[:=]\s*(true|false)\b")
+_PH_CFG_ASSIGN_RE = re.compile(r"\bconfig_path\s*[:=]\s*Some\s*\(\s*&?\s*([A-Za-z_]\w*)")
+_PH_BRIDGE_RE = re.compile(
+    r"\b(?:set_plugin_enabled|upsert_plugin_spec|seed_plugins_into_store|remove_plugin"
+    r"|prune_retired_builtin_plugins|seed_and_list_plugins(?:_with_builtins(?:_and_issues)?)?)\s*\("
+)
+_PH_TBL_CALL_RE = re.compile(r"(::|\.)\s*(?:table_put|table_patch|table_delete)\s*(?:::\s*(<))?")
+_PH_TBL_STRUCT_RE = re.compile(r"\b(?:TablePut|TablePatch|TableDelete)\s*\{")
+_PH_PLUGINS_VAL_RE = re.compile(
+    r'^(?:&?\s*"plugins"(?:\s*\.\s*(?:into|to_string|to_owned)\s*\(\s*\))?'
+    r'|String\s*::\s*from\s*\(\s*"plugins"\s*\))$'
+)
+_PH_SQL_RE = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+plugins\b",
+    re.I,
+)
+_PH_COMMIT_RE = re.compile(r"\bcommit(?:_batch)?\s*\(")
+_PH_PUSH_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*\.\s*push\s*\(")
+_PH_FS_WRITE_RE = re.compile(r"\bfs\s*::\s*(write|remove_file)\s*\(")
+_PH_PCFG_RE = re.compile(r"\[\[?plugins\b|\bpaths\s*=|plugin\.toml")
+_PH_ASSERT_RE = re.compile(r"\b(assert_eq|debug_assert_eq|assert|debug_assert)!\s*\(")
+_PH_EV_SINCE_RE = re.compile(r"\.\s*events_since\s*\(")
+_PH_EV_FILT_CALL_RE = re.compile(r"\.\s*(?:filter|filter_map|retain)\s*\(")
+_PH_EV_FILT_BODY_RE = re.compile(
+    r'\b(?:kind|actor|target|PLUGIN_STATUS_EVENT_KIND|StoreEventKind)\b'
+    r'|"plugin\.status"|"table\.'
+)
+_PH_EV_PASS_RE = re.compile(
+    r"^(?:\.\s*(?:clone|as_slice|iter|into_iter|cloned|copied|collect(?:\s*::<[^>]*>)?)\s*\(\s*\)\s*)*$"
+)
+_PH_RETAIN_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*retain\s*\(")
+_PH_EMPTY_TAIL_RE = re.compile(r"\.\s*is_empty\s*\(\s*\)\s*$")
+_PH_LEN_TAIL_RE = re.compile(r"\.\s*(?:len|count)\s*\(\s*\)\s*$")
+_PH_CAST_TAIL_RE = re.compile(r"\s+as\s+[iu](?:8|16|32|64|128|size)\s*$")
+_PH_UNWRAP_RE = re.compile(
+    r"^(?:\s*(?:\.\s*(?:await|unwrap\s*\(\s*\)|ok\s*\(\s*\)|clone\s*\(\s*\)"
+    r"|as_ref\s*\(\s*\)|copied\s*\(\s*\)|expect\s*\([^()]*\))|\?))*$"
+)
+_PH_ARITH_RE = re.compile(r"\.\s*(?:saturating|wrapping|checked)_(?:add|sub)\s*\(")
+_PH_ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=(?![=>])")
+_PH_QUICK_LET_RE = re.compile(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\b([^;]{0,240});")
+_PH_TBL_CONST_RE = re.compile(r'\bconst\s+([A-Za-z_]\w*)\s*:[^=;]*=\s*"plugins"\s*;')
+_PH_REC_ALIAS_RE = re.compile(r"^[&*\s]*[A-Za-z_]\w*(?:\s*\.\s*(?:clone\s*\(\s*\)|row))?$")
+_PH_REC_GET_RE = re.compile(r"\btable_get\w*\s*::<[^>]*\bPluginRecord\b")
+_PH_PLUGIN_REC_RE = re.compile(r"\bPluginRecord\b")
+_PH_PLUGIN_HOST_RE = re.compile(r"\bPluginHost\b")
+_PH_PLUGIN_SCHEMA_RE = re.compile(r"\bPluginRecord\s*::\s*(?:SCHEMA|TABLE)\b")
+
+
+def _ph_has_seq(text: str) -> bool:
+    return "assert" in text and (
+        "head_seq" in text or "events_since" in text or "sync_meta" in text
+    )
+
+
+def _ph_has_loop_call(text: str) -> bool:
+    return (
+        "spawn_loop" in text
+        or "run_loop" in text
+        or ("run" in text and bool(_PH_HOST_LOOP_RE.search(text) or _PH_HOST_STATIC_RE.search(text)))
+    )
+
+
+def _ph_has_host(text: str) -> bool:
+    return any(k in text for k in _PH_DIRECT_HOSTS) or (
+        ("PluginHost" in text or "plugin_host" in text) and _ph_has_loop_call(text)
+    )
+
+
+def _ph_has_sql(text: str) -> bool:
+    return ("plugins" in text or "PLUGINS" in text) and bool(_PH_SQL_RE.search(text))
+
+
+def _ph_has_mut(cl: str, nc: str) -> bool:
+    return (
+        any(k in cl for k in _PH_BRIDGE_NAMES)
+        or "hot_reload" in cl
+        or (any(k in cl for k in _PH_TABLE_NAMES) and ("PluginRecord" in cl or 'plugins"' in nc))
+        or _ph_has_sql(nc)
+    )
+
+
+def _ph_calls_any(cl: str, names: set[str]) -> bool:
+    return bool(names) and any(m.group(1) in names for m in _PH_CALL_RE.finditer(cl))
+
+
+def _ph_refs_any(cl: str, names: set[str]) -> bool:
+    return bool(names) and any(m.group(1) in names for m in _PH_IDENT_TOK_RE.finditer(cl))
+
+
+def _ph_mask_async(cl: str) -> str:
+    if "async" not in cl:
+        return cl
+    out, pos = [], 0
+    for m in _PH_ASYNC_BLK_RE.finditer(cl):
+        if m.start() < pos:
+            continue
+        close = _find_matching_delim(cl, m.end(), "{", "}")
+        if close == -1:
+            break
+        out.extend((cl[pos : m.end()], _blank_preserving_nl(cl[m.end() : close]), "}"))
+        pos = close + 1
+    return ("".join(out) + cl[pos:]) if out else cl
+
+
+def _ph_has_suspend(cl: str) -> bool:
+    if "await" not in cl and "join!" not in cl and "select!" not in cl and "block_on" not in cl:
+        return False
+    return bool(_PH_SUSPEND_RE.search(_ph_mask_async(cl)))
+
+
+def _ph_recv_chain(cl: str, i: int) -> str:
+    end = i
+    while i > 0:
+        while i > 0 and cl[i - 1].isspace():
+            i -= 1
+        if i == 0:
+            break
+        ch = cl[i - 1]
+        if ch in ")]":
+            op, depth, i = ("(" if ch == ")" else "["), 1, i - 1
+            while i > 0 and depth > 0:
+                i -= 1
+                depth += 1 if cl[i] == ch else (-1 if cl[i] == op else 0)
+        elif ch.isalnum() or ch in "_.:?":
+            i -= 1
+        else:
+            break
+    return cl[i:end].strip()
+
+
+def _ph_recv_root(chain: str) -> str | None:
+    m = _PH_ARC_CLONE_RE.match(chain) or re.match(r"^([A-Za-z_]\w*)", chain.lstrip("("))
+    return m.group(1) if m else None
+
+
+def _ph_recv_is_host(chain: str, host_vars: set[str]) -> bool:
+    return bool(chain) and (
+        bool(_PH_PLUGIN_HOST_RE.search(chain))
+        or _ph_recv_root(chain) in host_vars
+        or bool(re.search(r"\bplugin_host\b", chain))
+    )
+
+
+def _ph_find_hdr_end(cl: str, start: int, end: int) -> tuple[str, int]:
+    depth = 0
+    for m in _PH_DELIM_RE.finditer(cl, start, end):
+        ch = m.group(0)
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in "{;":
+            return ch, m.start()
+    return "", -1
+
+
+def _ph_leading_attrs(nc: str, cl: str, p: int) -> str:
+    while p > 0:
+        while p > 0 and cl[p - 1].isspace():
+            p -= 1
+        win = cl[max(0, p - 48) : p]
+        mq = _PH_FN_QUAL_RE.search(win)
+        if not mq or (mq.start() > 0 and (win[mq.start() - 1].isalnum() or win[mq.start() - 1] == "_")):
+            break
+        p -= len(win) - mq.start()
+    attrs: list[str] = []
+    while p > 0:
+        while p > 0 and cl[p - 1].isspace():
+            p -= 1
+        if p == 0 or cl[p - 1] != "]":
+            break
+        end, depth, i = p, 1, p - 1
+        while i > 0 and depth > 0:
+            i -= 1
+            depth += 1 if cl[i] == "]" else (-1 if cl[i] == "[" else 0)
+        if depth != 0:
+            break
+        j = i
+        while j > 0 and cl[j - 1].isspace():
+            j -= 1
+        if j == 0 or cl[j - 1] != "#":
+            break
+        attrs.append(nc[j - 1 : end])
+        p = j - 1
+    return "\n".join(reversed(attrs))
+
+
+def _ph_pat_ident(pat: str) -> str | None:
+    s = re.sub(r"^(?:(?:ref|mut)\s+)+", "", pat.strip())
+    return s if _PH_IDENT_RE.match(s) and s != "_" else None
+
+
+def _ph_parse_let(scl: str) -> tuple[str, str, int] | None:
+    m = re.match(r"^\s*let\b", scl)
+    if not m:
+        return None
+    depth = ang = 0
+    colon, i, n = -1, m.end(), len(scl)
+    while i < n:
+        ch = scl[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if scl[i : i + 2] in ("->", "=>", "::"):
+                i += 2
+                continue
+            if ch == "<":
+                ang += 1
+            elif ch == ">" and ang > 0:
+                ang -= 1
+            elif ang == 0 and ch == ":" and colon == -1:
+                colon = i
+            elif ang == 0 and ch == "=":
+                if (i + 1 < n and scl[i + 1] in "=>") or (i > 0 and scl[i - 1] in "=!<>"):
+                    i += 2
+                    continue
+                if colon == -1:
+                    return scl[m.end() : i].strip(), "", i + 1
+                return scl[m.end() : colon].strip(), scl[colon + 1 : i].strip(), i + 1
+        i += 1
+    return None
+
+
+def _ph_trim_pair(cl: str, nc: str) -> tuple[str, str]:
+    ls, rs = len(nc) - len(nc.lstrip()), len(nc.rstrip())
+    return cl[ls:rs], nc[ls:rs]
+
+
+def _ph_strip_parens(cl: str, nc: str) -> tuple[str, str]:
+    while True:
+        cl, nc = _ph_trim_pair(cl, nc)
+        if cl.startswith("(") and cl.endswith(")") and _find_matching_delim(cl, 1, "(", ")") == len(cl) - 1:
+            cl, nc = cl[1:-1], nc[1:-1]
+            continue
+        return cl, nc
+
+
+def _ph_split_op(cl: str, op: str) -> list[tuple[int, int]]:
+    spans, depth, seg, i, n, olen = [], 0, 0, 0, len(cl), len(op)
+    while i < n:
+        ch = cl[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and cl[i : i + olen] == op:
+            if op == "==" and ((i > 0 and cl[i - 1] in "=!<>") or (i + 2 < n and cl[i + 2] == "=")):
+                i += 1
+                continue
+            if op in ("+", "-") and i + 1 < n and cl[i + 1] in ("=", ">"):
+                i += 2
+                continue
+            spans.append((seg, i))
+            i += olen
+            seg = i
+            continue
+        i += 1
+    spans.append((seg, n))
+    return spans
+
+
+def _ph_has_ev_filter(cl: str, nc: str) -> bool:
+    for m in _PH_EV_FILT_CALL_RE.finditer(cl):
+        c = _find_matching_delim(cl, m.end(), "(", ")")
+        if c != -1 and _PH_EV_FILT_BODY_RE.search(nc[m.end() : c]):
+            return True
+    return False
+
+
+def _ph_seq_expr(expr_cl: str, st: dict) -> tuple[str, int, bool] | None:
+    s, _ = _ph_strip_parens(expr_cl, expr_cl)
+    mw = re.match(r"^(?:Some|Ok)\s*\(", s)
+    if mw and _find_matching_delim(s, mw.end(), "(", ")") == len(s) - 1:
+        s, _ = _ph_strip_parens(s[mw.end() : -1], s[mw.end() : -1])
+    for op in ("+", "-"):
+        if op not in s:
+            continue
+        parts = _ph_split_op(s, op)
+        if len(parts) == 2 and s[parts[0][0] : parts[0][1]].strip():
+            a = _ph_seq_expr(s[parts[0][0] : parts[0][1]], st)
+            b = _ph_seq_expr(s[parts[1][0] : parts[1][1]], st)
+            if a and a[0] == "seq" and b and b[0] == "seq":
+                return ("seq_diff_racy", max(a[1], b[1]), a[2] or b[2]) if (op == "-" and a[1] != b[1]) else None
+            return a if (a and a[0] == "seq") else (b if (op == "+" and b and b[0] == "seq") else None)
+    for ma in _PH_ARITH_RE.finditer(s):
+        c = _find_matching_delim(s, ma.end(), "(", ")")
+        if c != -1 and _PH_UNWRAP_RE.match(s[c + 1 :]):
+            base = _ph_seq_expr(s[: ma.start()], st)
+            if base and base[0] == "seq":
+                return base
+    while s:
+        s, _ = _ph_strip_parens(s, s)
+        if s.startswith(("&", "*")):
+            s = re.sub(r"^(?:&\s*(?:mut\s+)?|\*)", "", s).strip()
+        elif (mc := _PH_CAST_TAIL_RE.search(s)):
+            s = s[: mc.start()].strip()
+        elif (mw := re.match(r"^(?:Some|Ok)\s*\(", s)) and _find_matching_delim(s, mw.end(), "(", ")") == len(s) - 1:
+            s = s[mw.end() : -1].strip()
+        elif s.endswith(".clone()"):
+            s = s[:-8].strip()
+        else:
+            break
+    if not s:
+        return None
+    if _PH_INT_RE.match(s):
+        return ("lit", 0, False)
+    if s in st["seq"]:
+        return ("seq", st["seq"][s], False)
+    if s in st["meta"]:
+        return ("meta", st["meta"][s], False)
+    ep = st["epoch"]
+    if (m_hs := re.search(r"\.\s*head_seq\s*\(\s*\)", s)) and _PH_UNWRAP_RE.match(s[m_hs.end() :]):
+        return ("seq", ep, True)
+    if (m_sm := re.search(r"\.\s*sync_meta\s*\(\s*\)", s)):
+        tail = s[m_sm.end() :]
+        if _PH_UNWRAP_RE.match(tail):
+            return ("meta", ep, True)
+        m_f = re.search(r"\.\s*head_seq\b", tail)
+        if m_f and _PH_UNWRAP_RE.match(tail[: m_f.start()]) and _PH_UNWRAP_RE.match(tail[m_f.end() :]):
+            return ("seq", ep, True)
+        return None
+    m_mf = re.match(r"^([A-Za-z_]\w*)(.*)\.\s*head_seq\s*$", s, re.S)
+    if m_mf and m_mf.group(1) in st["meta"] and _PH_UNWRAP_RE.match(m_mf.group(2)):
+        return ("seq", st["meta"][m_mf.group(1)], False)
+    return None
+
+
+def _ph_is_racy_evs(expr_cl: str, expr_nc: str, st: dict) -> bool:
+    cl, nc = _ph_strip_parens(expr_cl, expr_nc)
+    while cl.startswith("&"):
+        cl, nc = _ph_trim_pair(cl[1:], nc[1:])
+    if _ph_has_ev_filter(cl, nc):
+        return False
+    if (m_ev := _PH_EV_SINCE_RE.search(cl)):
+        c = _find_matching_delim(cl, m_ev.end(), "(", ")")
+        if c == -1:
+            return False
+        a0, a1 = _split_top_level_args(cl, m_ev.end(), c)[0]
+        since = _ph_seq_expr(cl[a0:a1], st)
+        if since is None:
+            return False
+        return since[1] < st["epoch"] if since[0] == "seq" else (
+            since[0] == "lit" and st["epoch"] > 0 and st["unsettled"]
+        )
+    m_id = re.match(r"^([A-Za-z_]\w*)", cl)
+    return bool(
+        m_id and m_id.group(1) in st["racy_evs"] and _PH_EV_PASS_RE.match(cl[m_id.end() :].strip())
+    )
+
+
+def _ph_detect_mut(
+    cl: str, nc: str, rec_fns: set[str], rec_vars: set[str],
+    tbl_vars: set[str], mut_fns: set[str], op_vars: set[str],
+) -> tuple[bool, bool]:
+    imm = (
+        ("plugin" in cl and bool(_PH_BRIDGE_RE.search(cl)))
+        or _ph_has_sql(nc)
+        or _ph_calls_any(cl, mut_fns)
+    )
+    op_mut = False
+    if "table_" in cl:
+        for mt in _PH_TBL_CALL_RE.finditer(cl):
+            pos, targs = mt.end(), ""
+            if mt.group(2) == "<":
+                tend = _skip_angles(cl, pos - 1, len(cl))
+                if tend == -1:
+                    continue
+                targs, pos = cl[pos - 1 : tend], tend
+            pos = _skip_ws(cl, pos)
+            if pos >= len(cl) or cl[pos] != "(":
+                continue
+            c = _find_matching_delim(cl, pos + 1, "(", ")")
+            if c == -1:
+                continue
+            acl = cl[pos + 1 : c]
+            hit = (
+                bool(_PH_PLUGIN_REC_RE.search(targs))
+                or bool(_PH_PLUGIN_REC_RE.search(acl))
+                or _ph_calls_any(acl, rec_fns)
+                or _ph_refs_any(acl, rec_vars)
+                or any(
+                    _PH_PLUGINS_VAL_RE.match(av) or av in tbl_vars
+                    for a0, a1 in _split_top_level_args(cl, pos + 1, c)[:2]
+                    for av in (nc[a0:a1].strip(),)
+                )
+            )
+            if hit:
+                if mt.group(1) == "::":
+                    op_mut = True
+                else:
+                    imm = True
+    if "Table" in cl:
+        for ms in _PH_TBL_STRUCT_RE.finditer(cl):
+            c = _find_matching_delim(cl, ms.end(), "{", "}")
+            if c == -1:
+                continue
+            for f0, f1 in _split_top_level_args(cl, ms.end(), c):
+                if cl[f0:f1].strip() == "table" and "table" in tbl_vars:
+                    op_mut = True
+                    break
+                if (mf := re.match(r"^table\s*:\s*(.+)$", nc[f0:f1].strip(), re.S)):
+                    val = mf.group(1).strip()
+                    if _PH_PLUGINS_VAL_RE.match(val) or _PH_PLUGIN_SCHEMA_RE.search(val) or val in tbl_vars:
+                        op_mut = True
+                    break
+    if op_vars and "commit" in cl:
+        for mc in _PH_COMMIT_RE.finditer(cl):
+            c = _find_matching_delim(cl, mc.end(), "(", ")")
+            if c != -1 and _ph_refs_any(cl[mc.end() : c], op_vars):
+                imm = True
+                break
+    return imm, op_mut
+
+
+def _ph_detect_hot_write(
+    cl: str, nc: str, man_fns: set[str], man_vars: set[str],
+    cfg_vars: set[str], pcfg_vars: set[str],
+) -> bool:
+    if _ph_calls_any(cl, man_fns):
+        return True
+    if "fs" not in cl:
+        return False
+    for mf in _PH_FS_WRITE_RE.finditer(cl):
+        c = _find_matching_delim(cl, mf.end(), "(", ")")
+        if c == -1:
+            continue
+        args = _split_top_level_args(cl, mf.end(), c)
+        p_cl, p_nc = cl[args[0][0] : args[0][1]], nc[args[0][0] : args[0][1]]
+        if "plugin.toml" in p_nc or _ph_refs_any(p_cl, man_vars):
+            return True
+        if mf.group(1) == "write" and len(args) >= 2 and (
+            "config.toml" in p_nc or _ph_refs_any(p_cl, cfg_vars)
+        ):
+            b_cl, b_nc = cl[args[1][0] : args[1][1]], nc[args[1][0] : args[1][1]]
+            if _PH_PCFG_RE.search(b_nc) or _ph_refs_any(b_cl, pcfg_vars):
+                return True
+    return False
+
+
+def _ph_has_settle(cl: str, nc: str, host_vars: set[str]) -> bool:
+    return (
+        bool(_PH_RECONCILE_RE.search(cl))
+        or bool(_PH_SETTLE_RE.search(nc))
+        or any(
+            _ph_recv_is_host(_ph_recv_chain(cl, m.start()), host_vars)
+            for m in _PH_HOST_STATUS_RE.finditer(cl)
+        )
+    )
+
+
+def _ph_param_vars(params_cl: str, type_re: re.Pattern[str]) -> set[str]:
+    out: set[str] = set()
+    for p0, p1 in _split_top_level_args(params_cl, 0, len(params_cl)):
+        part = params_cl[p0:p1]
+        if ":" in part and type_re.search(part):
+            if (nm := _ph_pat_ident(part.split(":", 1)[0])):
+                out.add(nm)
+    return out
+
+
+def _ph_quick_typed_vars(
+    params_cl: str, body_cl: str, type_re: re.Pattern[str], ctor_fns: set[str]
+) -> set[str]:
+    out = _ph_param_vars(params_cl, type_re)
+    if type_re.search(body_cl) or any(fn in body_cl for fn in ctor_fns):
+        for ml in _PH_QUICK_LET_RE.finditer(body_cl):
+            if type_re.search(ml.group(2)) or _ph_calls_any(ml.group(2), ctor_fns):
+                out.add(ml.group(1))
+    return out
+
+
+def _ph_find_starts(
+    cl: str, host_vars: set[str], start_fns: set[str], hot_fns: set[str]
+) -> tuple[bool, set[str], bool]:
+    started = bool(_PH_DIRECT_START_RE.search(cl))
+    handles: set[str] = set()
+    hot = False
+
+    def _add_args(open_end: int) -> None:
+        c = _find_matching_delim(cl, open_end, "(", ")")
+        if c != -1:
+            for a0, a1 in _split_top_level_args(cl, open_end, c):
+                if (aid := _ph_recv_root(cl[a0:a1].strip().lstrip("&"))):
+                    handles.add(aid)
+
+    if "spawn_loop" in cl or "run" in cl:
+        for ml in _PH_HOST_LOOP_RE.finditer(cl):
+            chain = _ph_recv_chain(cl, ml.start())
+            if _ph_recv_is_host(chain, host_vars):
+                started = True
+                if (rid := _ph_recv_root(chain)):
+                    handles.add(rid)
+                _add_args(ml.end())
+        if "PluginHost" in cl:
+            for ml in _PH_HOST_STATIC_RE.finditer(cl):
+                started = True
+                _add_args(ml.end())
+    if start_fns:
+        for mc in _PH_CALL_RE.finditer(cl):
+            if mc.group(1) in start_fns:
+                started = True
+                hot = hot or mc.group(1) in hot_fns
+    return started, handles, hot
+
+
+def _ph_match_arms(cl: str, start: int, end: int) -> list[tuple[int, int, bool]]:
+    arms, ap = [], start
+    while ap < end:
+        depth, arrow = 0, -1
+        for m in _PH_ARM_TOK_RE.finditer(cl, ap, end):
+            tok = m.group(0)
+            if tok in "([{":
+                depth += 1
+            elif tok in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0 and tok == "=>":
+                arrow = m.start()
+                break
+        if arrow == -1:
+            break
+        ab = _skip_ws(cl, arrow + 2, end)
+        if ab < end and cl[ab] == "{":
+            ac = _find_matching_delim(cl, ab + 1, "{", "}")
+            if ac == -1 or ac >= end:
+                break
+            arms.append((ab + 1, ac, True))
+            ap = _skip_ws(cl, ac + 1, end)
+            if ap < end and cl[ap] == ",":
+                ap += 1
+        else:
+            depth, ae = 0, end
+            for m in _PH_ARM_TOK_RE.finditer(cl, ab, end):
+                tok = m.group(0)
+                if tok in "([{":
+                    depth += 1
+                elif tok in ")]}":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and tok == ",":
+                    ae = m.start()
+                    break
+            arms.append((ab, ae, False))
+            ap = ae + 1
+    return arms
+
+
+def _ph_scan_file(
+    raw: str, *, is_test: bool, tmask: list[bool] | None = None
+) -> list[tuple[str, int, str]]:
+    nc, cl = _strip_rust_views(raw, need_no_comments=True)
+    if not (_ph_has_seq(cl) and _ph_has_host(cl) and _ph_has_mut(cl, nc)):
+        return []
+    if not is_test and tmask is None:
+        if "test" not in cl:
+            return []
+        tmask = cfg_test_line_mask(cl.splitlines())
+    line_starts, nl = [0], cl.find("\n")
+    while nl != -1:
+        line_starts.append(nl + 1)
+        nl = cl.find("\n", nl + 1)
+
+    fns, n = [], len(cl)
+    for m in _PH_FN_RE.finditer(cl):
+        pos = m.end() - 1
+        if cl[pos] == "<":
+            pos = _skip_angles(cl, pos, n)
+            if pos == -1:
+                continue
+            pos = _skip_ws(cl, pos, n)
+        if pos >= n or cl[pos] != "(":
+            continue
+        pc = _find_matching_delim(cl, pos + 1, "(", ")")
+        if pc == -1:
+            continue
+        ch, hp = _ph_find_hdr_end(cl, pc + 1, n)
+        if ch != "{":
+            continue
+        be = _find_matching_delim(cl, hp + 1, "{", "}")
+        if be == -1:
+            continue
+        hdr = cl[pc + 1 : hp]
+        ret = re.split(r"\bwhere\b", hdr.split("->", 1)[1], maxsplit=1)[0] if "->" in hdr else ""
+        ln = _ph_bisect.bisect_right(line_starts, m.start())
+        fns.append((m.group(1), m.start(), ln, cl[pos + 1 : pc], ret, hp + 1, be))
+    if not fns:
+        return []
+    cand_fns = []
+    for f in fns:
+        if not _ph_has_seq(cl[f[5] : f[6]]):
+            continue
+        attrs = _ph_leading_attrs(nc, cl, f[1])
+        in_tmask = bool(tmask and 0 <= f[2] - 1 < len(tmask) and tmask[f[2] - 1])
+        if is_test or in_tmask or _PH_TEST_ATTR_RE.search(attrs):
+            cand_fns.append((f, attrs))
+    if not cand_fns:
+        return []
+
+    file_tbls = {m.group(1) for m in _PH_TBL_CONST_RE.finditer(nc)}
+    rec_fns = {f[0] for f in fns if _PH_PLUGIN_REC_RE.search(f[4])}
+    host_fns = {f[0] for f in fns if _PH_PLUGIN_HOST_RE.search(f[4])}
+    man_fns = {
+        f[0] for f in fns
+        if "plugin.toml" in nc[f[5] : f[6]] and _PH_FS_WRITE_RE.search(cl[f[5] : f[6]])
+    }
+    fn_meta = [
+        (
+            f[0], cl[f[5] : f[6]], nc[f[5] : f[6]],
+            _ph_quick_typed_vars(f[3], cl[f[5] : f[6]], _PH_PLUGIN_HOST_RE, host_fns),
+            _ph_quick_typed_vars(f[3], cl[f[5] : f[6]], _PH_PLUGIN_REC_RE, rec_fns),
+            bool(_PH_STOP_RE.search(cl[f[5] : f[6]])),
+        )
+        for f in fns
+    ]
+    start_fns: set[str] = set()
+    hot_fns: set[str] = set()
+    mut_fns: set[str] = set()
+    for _ in range(4):
+        changed = False
+        for fname, bcl, bnc, hv, rv, has_stop in fn_meta:
+            if fname not in start_fns and not has_stop and (
+                _ph_has_host(bcl) or hv or any(s in bcl for s in start_fns)
+            ):
+                ok, _h, is_hot = _ph_find_starts(bcl, hv, start_fns, hot_fns)
+                if ok:
+                    start_fns.add(fname)
+                    if is_hot or any(mh.group(1) == "true" for mh in _PH_HOT_RE.finditer(bcl)):
+                        hot_fns.add(fname)
+                    changed = True
+            if fname not in mut_fns and fname not in start_fns and (
+                _ph_has_mut(bcl, bnc) or rv or any(r in bcl for r in rec_fns)
+                or any(t in bcl for t in file_tbls) or any(mf in bcl for mf in mut_fns)
+            ):
+                if not (_ph_has_suspend(bcl) and _ph_has_settle(bcl, bnc, hv)):
+                    imm, op_m = _ph_detect_mut(bcl, bnc, rec_fns, rv, file_tbls, mut_fns, set())
+                    if imm or (op_m and _PH_COMMIT_RE.search(bcl)):
+                        mut_fns.add(fname)
+                        changed = True
+        if not changed:
+            break
+
+    hits: list[tuple[str, int, str]] = []
+    next_lid = [1]
+
+    def _clone(st: dict) -> dict:
+        return {k: (v.copy() if isinstance(v, (dict, set)) else v) for k, v in st.items()}
+
+    def _merge(base: dict, branches: list[dict]) -> dict:
+        if not branches:
+            return base
+        out = _clone(base)
+        live = {
+            lid: val for br in branches for lid, val in br["live"].items()
+            if lid in base["live"] or not val[0]
+        }
+        out["live"] = live
+        out["unsettled"] = bool(live) and any(br["unsettled"] for br in branches)
+        out["epoch"] = max(br["epoch"] for br in branches)
+        out["hot_pending"] = any(br["hot_pending"] for br in branches)
+        for key in ("seq", "meta"):
+            out[key] = {
+                k: min(vals) for k in base[key]
+                if (vals := [br[key][k] for br in branches if k in br[key]])
+            }
+        out["racy_evs"] = {k for k in base["racy_evs"] if any(k in br["racy_evs"] for br in branches)}
+        return out
+
+    def _check_asserts(fn_name: str, is_mt: bool, scl: str, snc: str, off: int, st: dict) -> None:
+        uns = st["unsettled"]
+        mt_uns = is_mt and bool(st["live"]) and uns
+        when = "on a `multi_thread` runtime" if is_mt else "across a suspension point"
+
+        def _emit(pos: int, what: str) -> None:
+            ln = _ph_bisect.bisect_right(line_starts, off + pos)
+            hits.append((
+                fn_name, ln,
+                f"`{fn_name}` asserts {what} {when} after an unsettled plugin mutation "
+                "while a live `PluginHost`/UI server may emit `plugin.status`; "
+                "filter `PLUGIN_STATUS_EVENT_KIND` via `events_since`, settle/stop the host, "
+                "or re-sample `head_seq` on the same `current_thread` tick",
+            ))
+
+        def _check_eq(lcl: str, lnc: str, rcl: str, rnc: str, pos: int) -> None:
+            lcl, lnc = _ph_strip_parens(lcl, lnc)
+            rcl, rnc = _ph_strip_parens(rcl, rnc)
+            for acl, anc, bcl in ((lcl, lnc, rcl), (rcl, rnc, lcl)):
+                if (ml := _PH_LEN_TAIL_RE.search(acl)) and acl != bcl and _ph_is_racy_evs(
+                    acl[: ml.start()], anc[: ml.start()], st
+                ):
+                    _emit(pos, "unfiltered `events_since` exact length")
+                    return
+                if (me := _PH_EMPTY_TAIL_RE.search(acl)) and bcl == "true" and _ph_is_racy_evs(
+                    acl[: me.start()], anc[: me.start()], st
+                ):
+                    _emit(pos, "unfiltered `events_since` emptiness")
+                    return
+            lk, rk = _ph_seq_expr(lcl, st), _ph_seq_expr(rcl, st)
+            if (lk and lk[0] == "seq_diff_racy") or (rk and rk[0] == "seq_diff_racy"):
+                _emit(pos, "exact `head_seq` delta")
+            elif lk and rk:
+                if lk[0] == rk[0] and lk[0] in ("seq", "meta") and (
+                    lk[1] != rk[1] or (lk[2] and rk[2] and mt_uns)
+                ):
+                    _emit(pos, "exact `head_seq` equality" if lk[0] == "seq" else "exact `sync_meta` equality")
+                elif uns and (
+                    (lk[0] == "seq" and rk[0] == "lit" and lk[1] > 0)
+                    or (rk[0] == "seq" and lk[0] == "lit" and rk[1] > 0)
+                ):
+                    _emit(pos, "exact `head_seq` equality")
+
+        for ma in _PH_ASSERT_RE.finditer(scl):
+            c = _find_matching_delim(scl, ma.end(), "(", ")")
+            if c == -1:
+                continue
+            args = _split_top_level_args(scl, ma.end(), c)
+            if ma.group(1) in ("assert_eq", "debug_assert_eq"):
+                if len(args) >= 2:
+                    (l0, l1), (r0, r1) = args[0], args[1]
+                    _check_eq(scl[l0:l1], snc[l0:l1], scl[r0:r1], snc[r0:r1], ma.start())
+            elif args:
+                c0, c1 = args[0]
+                for p0, p1 in _ph_split_op(scl[c0:c1], "&&"):
+                    jcl, jnc = _ph_strip_parens(scl[c0 + p0 : c0 + p1], snc[c0 + p0 : c0 + p1])
+                    eqp = _ph_split_op(jcl, "==")
+                    if len(eqp) == 2:
+                        (l0, l1), (r0, r1) = eqp
+                        _check_eq(jcl[l0:l1], jnc[l0:l1], jcl[r0:r1], jnc[r0:r1], ma.start())
+                    elif not jcl.startswith("!") and (me := _PH_EMPTY_TAIL_RE.search(jcl)):
+                        if _ph_is_racy_evs(jcl[: me.start()], jnc[: me.start()], st):
+                            _emit(ma.start(), "unfiltered `events_since` emptiness")
+
+    def _scan_stmt(fn_name: str, is_mt: bool, s0: int, s1: int, st: dict) -> None:
+        scl, snc = cl[s0:s1], nc[s0:s1]
+        if not scl.strip():
+            return
+        if "hot_reload" in scl:
+            for mh in _PH_HOT_RE.finditer(scl):
+                st["hot_pending"] = mh.group(1) == "true"
+        if "config_path" in scl:
+            for mcp in _PH_CFG_ASSIGN_RE.finditer(scl):
+                st["cfg_vars"].add(mcp.group(1))
+
+        let_info = _ph_parse_let(scl) if "let" in scl else None
+        has_commit = "commit" in scl and bool(_PH_COMMIT_RE.search(scl))
+        imm, op_mut = _ph_detect_mut(
+            scl, snc, rec_fns, st["rec_vars"], st["tbl_vars"], mut_fns, st["op_vars"]
+        )
+        def_op = None
+        if op_mut and not has_commit:
+            def_op = (
+                _ph_pat_ident(let_info[0]) if let_info is not None
+                else (pm.group(1) if (pm := _PH_PUSH_RE.match(scl)) else None)
+            )
+        if def_op is not None:
+            st["op_vars"].add(def_op)
+        elif op_mut:
+            imm = True
+
+        if st["live"] and (
+            imm or (
+                any(v[1] for v in st["live"].values())
+                and _ph_detect_hot_write(scl, snc, man_fns, st["man_vars"], st["cfg_vars"], st["pcfg_vars"])
+            )
+        ):
+            st["unsettled"] = True
+
+        suspended = _ph_has_suspend(scl)
+        if suspended and st["live"] and st["unsettled"]:
+            st["epoch"] += 1
+
+        started, extra_h, start_hot = _ph_find_starts(scl, st["host_vars"], start_fns, hot_fns)
+        if started:
+            hset = set(extra_h)
+            if let_info is not None:
+                hset.update(m.group(1) for m in _PH_IDENT_TOK_RE.finditer(let_info[0]) if m.group(1) not in _PH_PAT_SKIP)
+            st["live"][next_lid[0]] = (frozenset(hset), st["hot_pending"] or start_hot)
+            next_lid[0] += 1
+            st["hot_pending"] = False
+
+        if "assert" in scl and (st["epoch"] > 0 or (is_mt and st["live"] and st["unsettled"])):
+            _check_asserts(fn_name, is_mt, scl, snc, s0, st)
+
+        if st["racy_evs"] and "retain" in scl:
+            for mr in _PH_RETAIN_RE.finditer(scl):
+                c = _find_matching_delim(scl, mr.end(), "(", ")")
+                if c != -1 and _PH_EV_FILT_BODY_RE.search(snc[mr.end() : c]):
+                    st["racy_evs"].discard(mr.group(1))
+
+        bv, bty, rcl, rnc = None, "", "", ""
+        if let_info is not None:
+            bv, bty = _ph_pat_ident(let_info[0]), let_info[1]
+            rcl, rnc = _ph_trim_pair(scl[let_info[2] :], snc[let_info[2] :])
+        elif (ma := _PH_ASSIGN_RE.match(scl)):
+            bv = ma.group(1)
+            rcl, rnc = _ph_trim_pair(scl[ma.end() :], snc[ma.end() :])
+        if bv is not None:
+            rid = _ph_recv_root(rcl.lstrip("&*"))
+            def _set(key: str, cond: bool) -> None:
+                (st[key].add if cond else st[key].discard)(bv)
+            _set("rec_vars", bool(
+                _PH_PLUGIN_REC_RE.search(bty) or re.search(r"\bPluginRecord\s*\{", rcl)
+                or _PH_REC_GET_RE.search(rcl) or _ph_calls_any(rcl, rec_fns)
+                or (rid in st["rec_vars"] and _PH_REC_ALIAS_RE.match(rcl))
+            ))
+            _set("host_vars", bool(
+                _PH_PLUGIN_HOST_RE.search(bty) or re.search(r"\bPluginHost\s*::", rcl)
+                or _ph_calls_any(rcl, host_fns)
+                or (rid in st["host_vars"] and not _PH_HOST_LOOP_RE.search(rcl) and ".status" not in rcl)
+            ))
+            _set("tbl_vars", bool(_PH_PLUGINS_VAL_RE.match(rnc)))
+            _set("man_vars", "plugin.toml" in rnc or _ph_calls_any(rcl, man_fns) or rid in st["man_vars"])
+            if "config.toml" in rnc or rid in st["cfg_vars"]:
+                st["cfg_vars"].add(bv)
+            if _PH_PCFG_RE.search(rnc) or rid in st["pcfg_vars"]:
+                st["pcfg_vars"].add(bv)
+            if def_op != bv and not (rid in st["op_vars"] and not has_commit):
+                st["op_vars"].discard(bv)
+            sk = _ph_seq_expr(rcl, st)
+            st["seq"].pop(bv, None)
+            st["meta"].pop(bv, None)
+            if sk and sk[0] in ("seq", "meta"):
+                st[sk[0]][bv] = sk[1]
+            _set("racy_evs", st["epoch"] > 0 and _ph_is_racy_evs(rcl, rnc, st))
+
+        if suspended and st["unsettled"] and not _PH_ASSERT_RE.match(scl.lstrip()):
+            if _ph_has_settle(_ph_mask_async(scl), snc, st["host_vars"]):
+                st["unsettled"] = False
+        if st["live"]:
+            for msp in _PH_STOP_RE.finditer(scl):
+                rid = _ph_recv_root(_ph_recv_chain(scl, msp.start()))
+                for lid in [k for k, (hs, _) in st["live"].items() if not hs or (rid and rid in hs)]:
+                    del st["live"][lid]
+            if not st["live"]:
+                st["unsettled"] = False
+        if is_mt and st["live"] and st["unsettled"]:
+            st["epoch"] += 1
+
+    def _scan_block(fn_name: str, is_mt: bool, start: int, end: int, st: dict) -> dict:
+        pos = start
+        while pos < end:
+            pos = _skip_ws(cl, pos, end)
+            while pos + 1 < end and cl[pos] == "#":
+                ap = _skip_ws(cl, pos + 1, end)
+                ac = _find_matching_delim(cl, ap + 1, "[", "]") if (ap < end and cl[ap] == "[") else -1
+                if ac == -1 or ac >= end:
+                    break
+                pos = _skip_ws(cl, ac + 1, end)
+            if pos >= end:
+                break
+            if cl[pos] == ";":
+                pos += 1
+                continue
+            if _PH_ITEM_RE.match(cl, pos):
+                ch, hp = _ph_find_hdr_end(cl, pos, end)
+                if ch == "{":
+                    bc = _find_matching_delim(cl, hp + 1, "{", "}")
+                    pos = (bc + 1) if bc != -1 else end
+                else:
+                    pos = (hp + 1) if ch == ";" else end
+                continue
+            if (mm := _PH_MACRO_BRACE_RE.match(cl, pos)):
+                bc = _find_matching_delim(cl, mm.end(), "{", "}")
+                if bc != -1 and bc < end:
+                    _scan_stmt(fn_name, is_mt, pos, bc + 1, st)
+                    pos = bc + 1
+                    continue
+            if cl[pos] == "{":
+                bc = _find_matching_delim(cl, pos + 1, "{", "}")
+                if bc == -1 or bc >= end:
+                    break
+                st = _merge(st, [_scan_block(fn_name, is_mt, pos + 1, bc, _clone(st))])
+                pos = bc + 1
+                continue
+            if (mc := _PH_CTRL_RE.match(cl, pos)):
+                kw = mc.group(1)
+                ch, hp = _ph_find_hdr_end(cl, mc.end(), end)
+                bc = _find_matching_delim(cl, hp + 1, "{", "}") if ch == "{" else -1
+                if bc != -1 and bc < end:
+                    pos = bc + 1
+                    if kw == "if":
+                        branches, has_else = [], False
+                        cs, ce, bs, be = mc.end(), hp, hp + 1, bc
+                        while True:
+                            _scan_stmt(fn_name, is_mt, cs, ce, st)
+                            branches.append(_scan_block(fn_name, is_mt, bs, be, _clone(st)))
+                            pos = be + 1
+                            nxt = _skip_ws(cl, pos, end)
+                            if not (me := re.match(r"else\b", cl[nxt:end])):
+                                break
+                            ep = _skip_ws(cl, nxt + me.end(), end)
+                            if (mi := re.match(r"if\b", cl[ep:end])):
+                                ech, eh = _ph_find_hdr_end(cl, ep + mi.end(), end)
+                                ebc = _find_matching_delim(cl, eh + 1, "{", "}") if ech == "{" else -1
+                                if ebc != -1 and ebc < end:
+                                    cs, ce, bs, be = ep + mi.end(), eh, eh + 1, ebc
+                                    continue
+                            elif ep < end and cl[ep] == "{":
+                                ebc = _find_matching_delim(cl, ep + 1, "{", "}")
+                                if ebc != -1 and ebc < end:
+                                    branches.append(_scan_block(fn_name, is_mt, ep + 1, ebc, _clone(st)))
+                                    has_else, pos = True, ebc + 1
+                            break
+                        if not has_else:
+                            branches.append(_clone(st))
+                        st = _merge(st, branches)
+                    elif kw in ("for", "while", "loop"):
+                        _scan_stmt(fn_name, is_mt, mc.end(), hp, st)
+                        st = _merge(st, [_scan_block(fn_name, is_mt, hp + 1, bc, _clone(st)), _clone(st)])
+                        lcl = _ph_mask_async(cl[mc.end() : bc])
+                        if _PH_SUSPEND_RE.search(lcl) and _ph_has_settle(lcl, nc[mc.end() : bc], st["host_vars"]):
+                            st["unsettled"] = False
+                    elif kw == "match":
+                        _scan_stmt(fn_name, is_mt, mc.end(), hp, st)
+                        arms = []
+                        for a0, a1, is_blk in _ph_match_arms(cl, hp + 1, bc):
+                            ast = _clone(st)
+                            if is_blk:
+                                ast = _scan_block(fn_name, is_mt, a0, a1, ast)
+                            else:
+                                _scan_stmt(fn_name, is_mt, a0, a1, ast)
+                            arms.append(ast)
+                        st = _merge(st, arms)
+                    else:  # unsafe
+                        st = _merge(st, [_scan_block(fn_name, is_mt, hp + 1, bc, _clone(st))])
+                    continue
+            depth, semi = 0, end
+            for mt in _PH_DELIM_RE.finditer(cl, pos, end):
+                c = mt.group(0)
+                if c in "([{":
+                    depth += 1
+                elif c in ")]}":
+                    depth = max(0, depth - 1)
+                elif c == ";" and depth == 0:
+                    semi = mt.start()
+                    break
+            _scan_stmt(fn_name, is_mt, pos, semi, st)
+            pos = semi + 1
+        return st
+
+    for (fname, _fpos, _ln, params_cl, _ret, bs, be), attrs in cand_fns:
+        bcl, bnc = cl[bs:be], nc[bs:be]
+        init_hosts = _ph_param_vars(params_cl, _PH_PLUGIN_HOST_RE)
+        if not (
+            _ph_has_host(bcl) or any(h in bcl for h in start_fns)
+            or ((init_hosts or any(h in bcl for h in host_fns)) and _ph_has_loop_call(bcl))
+        ):
+            continue
+        init_recs = _ph_param_vars(params_cl, _PH_PLUGIN_REC_RE)
+        if not (
+            _ph_has_mut(bcl, bnc) or any(m in bcl for m in mut_fns)
+            or (any(k in bcl for k in _PH_TABLE_NAMES) and (
+                init_recs or any(r in bcl for r in rec_fns) or any(t in bcl for t in file_tbls)
+            ))
+            or (hot_fns and ("fs" in bcl or any(m in bcl for m in man_fns)))
+        ):
+            continue
+        is_mt = bool(_PH_MT_ATTR_RE.search(attrs)) or bool(_PH_MT_BODY_RE.search(bcl))
+        _scan_block(fname, is_mt, bs, be, {
+            "live": {}, "unsettled": False, "epoch": 0, "hot_pending": False,
+            "seq": {}, "meta": {}, "racy_evs": set(),
+            "rec_vars": init_recs, "host_vars": init_hosts, "tbl_vars": set(file_tbls),
+            "op_vars": set(), "cfg_vars": set(), "man_vars": set(), "pcfg_vars": set(),
+        })
+    return hits
+
+
+def _ph_collect_rs(
+    base_dir: Path, *, skip_rel: str | None = None, tests_only: bool = False
+) -> list[tuple[str, Path, bool]]:
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return []
+    out: list[tuple[str, Path, bool]] = []
+    stack = [(str(base_dir), base_dir.relative_to(root).as_posix())]
+    while stack:
+        dpath, drel = stack.pop()
+        with os.scandir(dpath) as it:
+            for ent in it:
+                nm = ent.name
+                crel = f"{drel}/{nm}"
+                if ent.is_dir(follow_symlinks=False):
+                    if nm not in _PH_SKIP_DIRS and crel != skip_rel:
+                        stack.append((ent.path, crel))
+                elif nm.endswith(".rs") and ent.is_file(follow_symlinks=False):
+                    is_t = is_test_rs_file(crel)
+                    if not tests_only or is_t:
+                        out.append((crel, Path(ent.path), is_t))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+_ph_extra: list[tuple[str, Path, bool]] = []
+if ui_only:
+    for _ph_sub in ("src", "tests"):
+        _ph_extra.extend(_ph_collect_rs(ui_dir / _ph_sub))
+else:
+    for _ph_rel, _ph_raw_lines, _ph_clean_lines, _ph_tmask, _ph_is_test in rust_cache:
+        if not _ph_is_test and not any(_ph_tmask):
+            continue
+        _ph_cl_join = "\n".join(_ph_clean_lines)
+        if not (_ph_has_seq(_ph_cl_join) and _ph_has_host(_ph_cl_join)):
+            continue
+        if (root / _ph_rel).is_symlink():
+            continue
+        _ph_raw_join = "\n".join(_ph_raw_lines)
+        if not _ph_has_mut(_ph_cl_join, _ph_raw_join):
+            continue
+        for _ph_fn, _ph_ln, _ph_msg in _ph_scan_file(
+            _ph_raw_join, is_test=_ph_is_test, tmask=_ph_tmask
+        ):
+            add_finding(_PH_CAT, f"{_ph_rel}:{_ph_ln}", _ph_msg)
+    for _ph_sdir in _discover_stack_dirs(root):
+        _ph_extra.extend(
+            _ph_collect_rs(_ph_sdir, skip_rel=f"{_ph_sdir.name}/eval/tasks", tests_only=True)
+        )
+        _ph_extra.extend(it for it in _ph_collect_rs(_ph_sdir / "plugins") if not it[2])
+
+if _ph_extra:
+    _prefetch_bytes([_p for _, _p, _ in _ph_extra])
+    for _ph_rel, _ph_p, _ph_is_test in _ph_extra:
+        _ph_raw = _ph_p.read_text(encoding="utf-8", errors="ignore")
+        if not _ph_is_test and "test" not in _ph_raw:
+            continue
+        if not (_ph_has_seq(_ph_raw) and _ph_has_host(_ph_raw) and _ph_has_mut(_ph_raw, _ph_raw)):
+            continue
+        for _ph_fn, _ph_ln, _ph_msg in _ph_scan_file(_ph_raw, is_test=_ph_is_test):
+            add_finding(_PH_CAT, f"{_ph_rel}:{_ph_ln}", _ph_msg)
+
 # 12: Path-encoded execution-zone guards (*_hot.rs & *_render.ts).
 # Single source of truth in verifiers/_path_guards.py (shared with downstream).
 # Record a fail-closed finding (rather than aborting before printing earlier
@@ -12125,6 +13561,7 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "retired-widget-frame",
     "workbench-page-isolation",
     "review-gate-quorum-compat",
+    "plugin-host-head-seq-race",
     "commit-before-ratchet",
     "typed-edge-writes",
     "role-prompt-budget",
@@ -12139,6 +13576,7 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "ui-scroll-contract",
     "ui-skills-inventory-sync",
     "ui-primitive-drift",
+    "ui-interaction-contract",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")

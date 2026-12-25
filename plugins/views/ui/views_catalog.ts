@@ -693,7 +693,7 @@ export function mountViewsCatalog(root: HTMLElement, ctx: WidgetContext, host?: 
         } else {
           const b = mkButton(doc, 'New view', { variant: 'primary', action: 'empty-new-class', disabled: snap.offline, onAction: openNewClass });
           b.addEventListener('pointerdown', () => prefetch(loadDialogs), { signal: ctx.signal });
-          syncChildren(emptyEl, [mkStateCard(doc, 'empty', 'No View Classes yet', 'Create a View Class to get started.', [b])]);
+          syncChildren(emptyEl, [mkStateCard(doc, 'empty', 'No views yet', 'Create a view to get started.', [b])]);
         }
       }
       drv.bumpEpoch();

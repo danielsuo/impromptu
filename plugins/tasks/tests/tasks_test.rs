@@ -4316,6 +4316,7 @@ fn stalled_attention_projects_structured_diagnosis_and_strips_raw_list_errors() 
         graph: &graph,
         nodes_map: &nodes_map,
         attention: Some(&retry_att),
+        auto_handling: None,
         review: None,
         change: None,
         unblocks_count: 2,
@@ -5630,4 +5631,221 @@ fn pipeline_default_tab_and_embedded_lazy_chunk_are_registered() {
         .find(|(path, _)| *path == "ui/dist/tasks_pipeline.js")
         .expect("ui/dist/tasks_pipeline.js must be embedded in EMBEDDED_UI_ASSETS");
     assert!(!chunk.1.is_empty());
+}
+
+#[test]
+fn partition_auto_handled_tasks_separates_active_automation_from_halted_stalls() {
+    use impromptu_tasks::query::{
+        assemble_tasks_summary, read_task_automation_state, AutomationStateKeys,
+        SummaryAssembleInput,
+    };
+    use impromptu_tasks::{
+        classify_task_attention, partition_auto_handled_tasks, AttentionInput, AutoHandlingKind,
+        BadgePreset, BadgeTone, StallActorState, TaskAutomationState, TaskEdgeGraph,
+        TaskSlaConfig, TaskWaitSignals, TasksConfig,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let now = 1_800_000_000_000_i64;
+    let sla = TaskSlaConfig::default();
+    let store = Store::from_backend_unhooked(Arc::new(MemoryBackend::new()));
+    let lead = Caller::agent("lead").unwrap();
+    let owner = Caller::human("owner").unwrap();
+    let put = |id: &str, tags: &[&str], body: serde_json::Value| {
+        store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(id.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    body,
+                    expected_version: None,
+                },
+            )
+            .unwrap()
+    };
+
+    let tasks = vec![
+        put("t-run", &["task", "status:in_progress"], json!({
+            "title": "Long run", "status": "in_progress", "updated_at_ms": now - 2_400_000,
+        })),
+        put("t-rev", &["task", "status:in_review"], json!({
+            "title": "Long review", "status": "in_review", "updated_at_ms": now - 2_400_000,
+        })),
+        put("t-retry-live", &["task", "status:in_progress"], json!({
+            "title": "Retry live", "status": "in_progress", "consecutive_failures": 1,
+            "updated_at_ms": now - 2_400_000,
+        })),
+        put("t-retry-cap-live", &["task", "status:in_progress"], json!({
+            "title": "Retry cap with live worker", "status": "in_progress",
+            "dispatch_attempts": 2, "max_attempts": 2, "updated_at_ms": now - 60_000,
+        })),
+        put("t-retry-q", &["task", "status:in_progress"], json!({
+            "title": "Retry queued", "status": "in_progress", "auto_dispatched": true,
+            "needs_redispatch": true, "consecutive_failures": 1, "updated_at_ms": now - 2_400_000,
+        })),
+        put("t-peel-live", &["task", "status:in_progress"], json!({
+            "title": "Peel live", "status": "in_progress", "peel_count": 2,
+            "conflict_files": ["a.rs"], "updated_at_ms": now - 60_000,
+        })),
+        put("t-peel-q", &["task", "status:in_progress"], json!({
+            "title": "Peel queued", "status": "in_progress", "peel_count": 2,
+            "auto_dispatched": true, "needs_redispatch": true, "updated_at_ms": now - 60_000,
+        })),
+        put("t-peel-todo", &["task", "status:todo"], json!({
+            "title": "Peel requeued todo", "status": "todo", "peel_count": 2,
+            "updated_at_ms": now - 60_000,
+        })),
+        put("t-app-land", &["task", "status:approved"], json!({
+            "title": "Approved batch", "status": "approved", "pending_change": "c-1",
+            "updated_at_ms": now - 1_500_000,
+        })),
+        put("t-app-retry", &["task", "status:approved"], json!({
+            "title": "Approved submit retry", "status": "approved", "pending_change": "c-2",
+            "submit_consecutive_failures": 1, "submit_next_retry_at_ms": now + 60_000,
+            "updated_at_ms": now - 1_500_000,
+        })),
+        put("t-app-prom", &["task", "status:approved"], json!({
+            "title": "Submitted promote", "status": "approved", "submitted_change": "c-3",
+            "updated_at_ms": now - 1_500_000,
+        })),
+        put("t-app-canary", &["task", "status:approved"], json!({
+            "title": "Submitted canary retry", "status": "approved", "submitted_change": "c-4",
+            "next_canary_retry_at_ms": now + 60_000, "updated_at_ms": now - 1_500_000,
+        })),
+        // Truly halted tasks:
+        put("t-halt-co", &["task", "status:in_progress", "circuit-open"], json!({
+            "title": "Circuit open even if actor working", "status": "in_progress",
+            "consecutive_failures": 2, "updated_at_ms": now - 60_000,
+        })),
+        put("t-halt-cap", &["task", "status:todo"], json!({
+            "title": "Retry capped offline", "status": "todo",
+            "consecutive_failures": 2, "updated_at_ms": now - 60_000,
+        })),
+        put("t-halt-ext", &["task", "status:blocked"], json!({
+            "title": "External block", "status": "blocked", "blocked_kind": "external",
+            "blocked_reason": "CI down", "updated_at_ms": now - 60_000,
+        })),
+        put("t-halt-off", &["task", "status:in_progress"], json!({
+            "title": "Offline worker", "status": "in_progress", "dispatched_worker": "w-off",
+            "updated_at_ms": now - 2_400_000,
+        })),
+        put("t-halt-peel", &["task", "status:in_progress"], json!({
+            "title": "Unqueued peel", "status": "in_progress", "peel_count": 2,
+            "updated_at_ms": now - 60_000,
+        })),
+    ];
+
+    let build_atts = || {
+        let mut map = BTreeMap::new();
+        let sig = TaskWaitSignals { swarm_active: true, ..Default::default() };
+        for n in &tasks {
+            let mut att = classify_task_attention(AttentionInput {
+                node: n, is_container: false, signals: &sig, unblocks_count: 0,
+                sla: &sla, max_consecutive_failures: 2, now_ms: now,
+            }).expect("every fixture hits a stall threshold");
+            let state = match n.id.as_str() {
+                "t-run" | "t-rev" | "t-retry-live" | "t-retry-cap-live" | "t-peel-live" | "t-halt-co" => {
+                    Some(StallActorState::Working)
+                }
+                "t-halt-cap" | "t-halt-off" => Some(StallActorState::Offline),
+                _ => None,
+            };
+            if let Some(s) = att.stall.as_mut() {
+                s.actor_state = state;
+            }
+            map.insert(n.id.clone(), att);
+        }
+        map
+    };
+
+    let mut atts = build_atts();
+    let ah = partition_auto_handled_tasks(
+        &tasks,
+        &mut atts,
+        TaskAutomationState { dispatch_active: true, submit_active: true, promote_active: true },
+        |id| (id == "t-app-land").then_some(("9", "verifying")),
+        2,
+        now,
+    );
+    assert_eq!(ah["t-run"].kind, AutoHandlingKind::LongRunning);
+    assert_eq!(ah["t-run"].label, "Long-running");
+    assert_eq!(ah["t-rev"].kind, AutoHandlingKind::LongRunning);
+    assert_eq!(ah["t-rev"].label, "Long-running review");
+    assert_eq!(ah["t-retry-live"].kind, AutoHandlingKind::AutoRetrying);
+    assert_eq!(ah["t-retry-cap-live"].kind, AutoHandlingKind::AutoRetrying);
+    assert_eq!(ah["t-retry-q"].kind, AutoHandlingKind::AutoRetrying);
+    assert_eq!(ah["t-peel-live"].kind, AutoHandlingKind::AutoRebasing);
+    assert_eq!(ah["t-peel-q"].kind, AutoHandlingKind::AutoRebasing);
+    assert_eq!(ah["t-peel-todo"].kind, AutoHandlingKind::AutoRebasing);
+    assert_eq!(ah["t-app-land"].kind, AutoHandlingKind::AutoLanding);
+    assert_eq!(ah["t-app-land"].summary, "In merge train batch #9 (verifying)");
+    assert_eq!(ah["t-app-retry"].kind, AutoHandlingKind::AutoRetrying);
+    assert_eq!(ah["t-app-prom"].kind, AutoHandlingKind::AutoLanding);
+    assert_eq!(ah["t-app-canary"].kind, AutoHandlingKind::AutoRetrying);
+    let halted: Vec<&str> = atts.keys().map(String::as_str).collect();
+    assert_eq!(halted, vec!["t-halt-cap", "t-halt-co", "t-halt-ext", "t-halt-off", "t-halt-peel"]);
+
+    // With all lanes paused/inactive, only tasks with an actively working actor stay auto-handled.
+    let mut paused_atts = build_atts();
+    let paused_ah = partition_auto_handled_tasks(
+        &tasks, &mut paused_atts, TaskAutomationState::default(), |_| None, 2, now,
+    );
+    let still_auto: Vec<&str> = paused_ah.keys().map(String::as_str).collect();
+    assert_eq!(still_auto, vec!["t-peel-live", "t-retry-cap-live", "t-retry-live", "t-rev", "t-run"]);
+    assert_eq!(paused_atts.len(), tasks.len() - 5);
+
+    // Summary badge stays 0/hidden/non-danger when all stalled candidates are auto-handled.
+    let mut cfg = TasksConfig::default();
+    cfg.badge.preset = BadgePreset::NeedsYou;
+    let graph = TaskEdgeGraph::load(&store).unwrap();
+    let only_auto = &tasks[..2];
+    let live_ids: BTreeSet<String> = only_auto.iter().map(|n| n.id.clone()).collect();
+    let sum = assemble_tasks_summary(SummaryAssembleInput {
+        store_id: "default".into(), tasks_cfg: &cfg, tasks: only_auto, done_slice: &[],
+        proposals: &[], graph: &graph, live_ids: &live_ids, attentions: &BTreeMap::new(),
+        peer_decision_count: 0, peer_review_count: 0, peer_triage_count: 0,
+        merge_train: None, truncated: false, now_ms: now,
+    });
+    assert_eq!(sum.needs_you_counts.stalled, 0);
+    assert_eq!(sum.badge.count, 0);
+    assert!(sum.badge.hidden);
+    assert_ne!(sum.badge.tone, BadgeTone::Danger);
+
+    // Automation state reader honors higher control_seq pause, baseline_red, and culprit override.
+    let keys = AutomationStateKeys {
+        dispatch_state_key: Some("test.dispatch.state"),
+        dispatch_pause_key: Some("test.dispatch.pause"),
+        submit_state_key: Some("test.submit.state"),
+        promote_state_key: Some("test.promote.state"),
+        default_owners: &["human:owner"],
+    };
+    store.node_put(&owner, NodePutReq {
+        id: Some("state:human:owner:test.submit.state".into()),
+        tags: vec!["state".into()],
+        body: json!({ "paused": false, "baseline_red": { "reason": "broken" }, "control_seq": 1, "updated_at_ms": now }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&lead, NodePutReq {
+        id: Some("state:agent:lead:test.promote.state".into()),
+        tags: vec!["state".into()],
+        body: json!({ "paused": false, "blocked_culprit_rev": 55, "control_seq": 1, "override_culprit_seq": 0, "updated_at_ms": now + 100 }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&owner, NodePutReq {
+        id: Some("state:human:owner:test.promote.state".into()),
+        tags: vec!["state".into()],
+        body: json!({ "paused": false, "control_seq": 2, "override_culprit_seq": 1, "overridden_culprit_rev": 55, "updated_at_ms": now }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&lead, NodePutReq {
+        id: Some("state:agent:lead:test.dispatch.state".into()),
+        tags: vec!["state".into()],
+        body: json!({ "circuit_open": true, "updated_at_ms": now }),
+        expected_version: None,
+    }).unwrap();
+    let mut watched = BTreeSet::new();
+    let st = read_task_automation_state(&store, &keys, &mut watched).unwrap();
+    assert_eq!(st, TaskAutomationState { dispatch_active: false, submit_active: false, promote_active: true });
+    assert!(watched.contains("state:agent:lead:test.dispatch.pause"));
 }

@@ -158,13 +158,16 @@ jobs:
       - name: Run doctor, OSS audit, installer tests & frontend dist freshness
         run: |
           set -euo pipefail
+          # Pin TSC_BIN before doctor.sh and pre_push_audit.sh so neither falls
+          # back to the unpinned global `tsc` shipped on ubuntu-24.04.
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
           ./verifiers/doctor.sh --strict
           ./verifiers/pre_push_audit.sh --skip-tests
           sh -n ./install.sh
           ./verifiers/test_install.sh
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-          TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" ./ui/scripts/build_frontend.sh --check
+          ./ui/scripts/build_frontend.sh --check
           git diff --exit-code -- ui/ plugins/
 
       - name: Lock dependencies & verify standalone in-process server builtins

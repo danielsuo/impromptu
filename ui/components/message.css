@@ -1,14 +1,16 @@
 @layer components {
   @scope (imp-message) {
     :scope {
+      --_p: var(--imp-space-3);
+      --_g: var(--imp-space-2);
       display: grid;
       grid-template-columns: auto minmax(0, 1fr);
-      column-gap: var(--imp-space-3);
-      row-gap: var(--imp-space-1);
+      column-gap: var(--_g);
+      row-gap: var(--imp-space-0h);
       position: relative;
       min-inline-size: 0;
-      padding-block: var(--imp-space-2);
-      padding-inline: var(--imp-space-3);
+      padding-block: calc(var(--imp-space-1) + var(--imp-space-0h));
+      padding-inline: var(--_p);
       border-radius: var(--imp-radius-md);
       contain: layout style;
       color: var(--imp-fg);
@@ -30,12 +32,14 @@
       outline-offset: -2px;
     }
 
-    :scope[data-status='failed'] {
+    :scope[data-status='failed'],
+    :scope[data-tainted='true'] {
       border-inline-start: 2px solid var(--imp-danger);
+      padding-inline-start: calc(var(--_p) - 2px);
     }
 
     :scope[data-tainted='true'] {
-      border-inline-start: 2px solid var(--imp-warn);
+      border-inline-start-color: var(--imp-warn);
     }
 
     .imp-message-avatar,
@@ -74,6 +78,8 @@
     }
 
     .imp-message-author {
+      flex: 0 1 auto;
+      min-inline-size: 0;
       color: var(--imp-fg);
       font-size: var(--imp-fs-sm);
       font-weight: var(--imp-fw-semibold);
@@ -134,6 +140,7 @@
 
     .imp-message-time,
     .imp-message-edited {
+      flex: none;
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-regular);
@@ -183,7 +190,7 @@
       max-inline-size: min(100%, var(--imp-measure));
       color: var(--imp-fg);
       font-size: var(--imp-fs-base);
-      line-height: var(--imp-lh-prose);
+      line-height: var(--imp-lh-code);
       overflow-wrap: anywhere;
       text-wrap: pretty;
     }
@@ -202,9 +209,9 @@
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: var(--imp-space-2);
+      gap: var(--imp-space-1);
       min-inline-size: 0;
-      margin-block-start: var(--imp-space-1);
+      margin-block-start: var(--imp-space-0h);
     }
 
     :scope > [data-slot='actions'] {
@@ -345,7 +352,7 @@
 
     @media (width < 48rem) {
       .imp-message-header {
-        column-gap: var(--imp-space-1);
+        gap: 0 var(--imp-space-1);
       }
 
       imp-badge.imp-message-author-badge[size='sm'] {
@@ -359,6 +366,11 @@
     }
 
     @media (any-pointer: coarse) {
+      :scope {
+        --_p: max(12px, var(--imp-space-3));
+        --_g: max(8px, var(--imp-space-2));
+      }
+
       :scope > button[data-part='avatar-btn'] {
         position: relative;
       }
@@ -379,7 +391,7 @@
         content: '';
         position: absolute;
         z-index: -1;
-        inset-block-start: min(0px, calc(100% + var(--imp-space-1) - var(--imp-touch-min)));
+        inset-block-start: clamp(-10px, calc(100% + var(--imp-space-0h) - var(--imp-touch-min)), 0px);
         inset-inline-start: 0;
         inline-size: var(--imp-touch-min);
         block-size: var(--imp-touch-min);
@@ -457,6 +469,48 @@
       .imp-message-reply:focus-visible {
         outline: 2px solid Highlight;
       }
+    }
+  }
+
+  /* Balanced conversational prose rhythm inside message/feed streams (leaves standalone docs untouched). */
+  @scope (imp-message, imp-feed, [data-imp-select-scope]) to ([data-embed]) {
+    :scope imp-markdown {
+      line-height: var(--imp-lh-code);
+    }
+
+    :scope imp-markdown > [data-md-block] + [data-md-block] {
+      margin-block-start: calc(var(--imp-space-1) + var(--imp-space-0h));
+    }
+
+    :scope imp-markdown > [data-md-block] + :is(imp-code-block, .imp-md-table-wrap, blockquote, hr),
+    :scope imp-markdown > :is(imp-code-block, .imp-md-table-wrap, blockquote, hr) + [data-md-block] {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    :scope imp-markdown > [data-md-block] + [data-md-block]:is(h1, h2, h3, h4, h5, h6) {
+      margin-block-start: calc(var(--imp-space-2) + var(--imp-space-0h));
+    }
+
+    :scope imp-markdown > [data-md-block]:is(h1, h2, h3, h4, h5, h6) + [data-md-block] {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    :scope imp-markdown :is(li + li, li > :where(ul, ol)) {
+      margin-block-start: var(--imp-space-0h);
+    }
+
+    :scope imp-markdown :is(ul, ol)[data-loose] > li + li,
+    :scope imp-markdown :is(blockquote > * + *, li > :where(p, blockquote, imp-code-block, .imp-md-table-wrap, hr, h1, h2, h3, h4, h5, h6)) {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    :scope imp-markdown :not(pre) > code {
+      padding-block: 0;
+    }
+
+    :scope imp-markdown :is(th, td) {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
     }
   }
 

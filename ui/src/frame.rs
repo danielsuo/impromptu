@@ -801,7 +801,7 @@ fn escape_inline_script(src: &str) -> String {
 /// completes the single 128-bit `frame.hello` -> `MessageChannel` `port2` handshake (keeping
 /// `port2` inside its private closure), applies 44-token live theme updates via a private
 /// `CSSStyleSheet` (zero `style-src-attr` usage), forwards trusted non-IME
-/// `F6`/`Shift+F6`/`Mod+Shift+p`/`Mod+Shift+f`/unhandled `Escape` via `frame.escape_focus`,
+/// `F6`/`Shift+F6`/`Mod+Shift+p`/`Mod+Shift+f`/`Mod+1..9`/unhandled `Escape` via `frame.escape_focus`,
 /// and exposes the typed `impFrame` + SEP-1865 MCP Apps JSON-RPC bridge.
 fn render_bootstrap_js(origin: &str, init_nonce: &str, protocol: FrameProtocol) -> String {
     let safe_origin: String = origin
@@ -938,12 +938,14 @@ const bridge=Object.freeze({{
   onMcp:(fn)=>sub(mcpSubs,fn),
 }});
 Object.defineProperty(win,'impFrame',{{value:bridge,configurable:false,enumerable:false,writable:false}});
+const IS_MAC=/mac|iphone|ipad|ipod/i.test((win.navigator?.platform??'')+' '+(win.navigator?.userAgent??''));
 const sendChord=(dir,chord)=>rawSend({{v:1,type:'frame.escape_focus',dir,chord,nonce:NONCE}});
 win.addEventListener('keydown',(e)=>{{
   if(!e.isTrusted||e.isComposing||e.keyCode===229||e.altKey)return;
   if(e.key==='F6'&&!e.ctrlKey&&!e.metaKey){{e.preventDefault();e.stopImmediatePropagation();sendChord(e.shiftKey?'prev':'region',e.shiftKey?'Shift+F6':'F6');return;}}
   const k=typeof e.key==='string'?e.key.toLowerCase():'';
-  if(e.ctrlKey!==e.metaKey&&e.shiftKey&&(k==='p'||k==='f')){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev',k==='p'?'Mod+Shift+p':'Mod+Shift+f');}}
+  if(e.ctrlKey!==e.metaKey&&e.shiftKey&&(k==='p'||k==='f')){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev',k==='p'?'Mod+Shift+p':'Mod+Shift+f');return;}}
+  if((IS_MAC?e.metaKey&&!e.ctrlKey:e.ctrlKey&&!e.metaKey)&&!e.shiftKey&&!e.getModifierState?.('AltGraph')&&k.length===1&&k>='1'&&k<='9'){{e.preventDefault();e.stopImmediatePropagation();sendChord('prev','Mod+'+k);}}
 }},true);
 win.addEventListener('keydown',(e)=>{{
   if(e.isTrusted&&e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&e.keyCode!==229&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.shiftKey){{sendChord('prev','Escape');}}

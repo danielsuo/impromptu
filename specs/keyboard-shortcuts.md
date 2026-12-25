@@ -49,7 +49,7 @@ cooperating tiers over **one canonical command registry**
 
 | Tier | Responsibility | Default Footprint | Examples |
 |---|---|---|---|
-| **1. Direct chords (`ui/core/key.ts`)** | Ultra-high-frequency global entry points, region switching, escape/dismiss, and narrow view-local speed keys. | Strictly small & browser-safe (`minimal` default; opt-in `standard` / `vim` / `emacs` presets). | `Mod+p` (focus omnibox), `Mod+Shift+p` (omnibox browse `?`), `Mod+Shift+f` (feedback), `F6` / `Shift+F6` (cycle regions), `Escape` (step dismiss), Tasks `1`/`2`/`j`/`k`. |
+| **1. Direct chords (`ui/core/key.ts`)** | Ultra-high-frequency global entry points, region switching, escape/dismiss, and narrow view-local speed keys. | Strictly small & browser-safe (`minimal` default; opt-in `standard` / `vim` / `emacs` presets). | `Mod+1..9` (pinned nav views), `Mod+p` (focus omnibox), `Mod+Shift+p` (omnibox browse `?`), `Mod+Shift+f` (feedback), `F6` / `Shift+F6` (cycle regions), `Escape` (step dismiss), Tasks `1`/`2`/`j`/`k`. |
 | **2. Local spatial & roving focus (`ui/core/focus.ts`)** | Standard WAI-ARIA navigation inside whichever region, list, table, tab bar, menu, or split handle currently owns focus. | Always active in focused widgets; never competes with global chords. | `Tab` / `Shift+Tab`, `Arrow*`, `Home` / `End`, `PageUp` / `PageDown`, `Enter`, `Space`, `<imp-split>` separator resize, `<imp-pane>` float arrows. |
 | **3. Omnibox fulcrum (`<imp-omnibox>`)** | Carries the entire long tail: page/channel/thread/task/item jumps, `?` unified page search & filter chips, `/` commands & plugin actions, `@` targeting, and contextual mutations. | Unlimited actions at `0` memorized chords; every command stays discoverable by fuzzy name and `<imp-kbd>` hint. | `Mod+p` → `?unread`, `/tasks`, `/settings`, `/refresh`, `/dictate`, `models.refresh`, `@reviewer`, plus any plugin-contributed command. |
 
@@ -143,7 +143,7 @@ already present at `HEAD`:
 
 | Surface / File | Current Bindings / Handlers | Mechanism at `HEAD` | Disposition in This Spec |
 |---|---|---|---|
-| **Workbench shell** (`plugins/workbench/ui/shell.ts`, `plugins/workbench/src/lib.rs`) | `Mod+p` (`omnibox.focus` plain focus without `?`), `Mod+Shift+p` (`workbench.omnibox.focus`), `Mod+Shift+f` (`workbench.feedback.open`), `Escape` (close open thread / unwind detail params) | `createKeyEngine` (`preset: 'minimal'`, `singleKeyPrefixesEnabled: false`) + ad-hoc `doc` `Escape` listener | Keep as curated `minimal` base set (§3.2); unify `Escape` choreography (§3.4) and bind `<imp-popover chordSource>` HUD. |
+| **Workbench shell** (`plugins/workbench/ui/shell.ts`, `plugins/workbench/src/lib.rs`) | `Mod+1..9` (`layout.switch_view_1..9` live `resolvedNav.pinned` order), `Mod+p` (`omnibox.focus` plain focus without `?`), `Mod+Shift+p` (`workbench.omnibox.focus`), `Mod+Shift+f` (`workbench.feedback.open`), `Escape` (close open thread / unwind detail params) | `createKeyEngine` (`preset: 'minimal'`, `singleKeyPrefixesEnabled: false`) + ad-hoc `doc` `Escape` listener | Keep as curated `minimal` base set (§3.2); unify `Escape` choreography (§3.4) and bind `<imp-popover chordSource>` HUD. |
 | **Omnibox** (`ui/components/{omnibox,omnibox_markdown}.ts`, `plugins/workbench/ui/omnibox.ts`) | `ArrowUp`/`ArrowDown`/`Home`/`End`, `Tab` (complete), `Enter`/`Shift+Enter`/`Mod+Enter` (submit vs. newline vs. apply page filter), `Escape` (step dismiss), `Backspace` (token/chip delete), `Mod+{b,i,e,z}`, `Mod+Shift+{x,z}`, standalone fallback `Mod+Shift+p` / `Mod+p` / `Mod+k Mod+k`; in-flight unified `?` page search replacing per-page search icon buttons | Component-local listeners + `registerEscapePreemptor` + `host.keyEngine.chordsFor()` | Preserve all local editing/popup keys; add `lastFocusedTarget` responder fallback (§3.4) and stop falling back to static `it.chords` when unbound (§7). |
 | **Feedback modal** (`plugins/workbench/ui/feedback.ts`, `ui/components/canvas_annotator.ts`) | `Mod+Enter` (submit), `Escape` (nested popover → active annotator edit → cancel dictation → close dialog), `Enter`/`Escape` (annotator text input), `Mod+z`/`Mod+Shift+z`/`Ctrl+y` (annotator undo/redo); when expanded: `Space` (pan), `b`/`a`/`p`/`r`/`h` (box/arrow/pen/redact/pan), `+`/`=`/`-`/`_`/`0` (zoom/reset) | Modal-scoped `keydown`/`keyup` listeners | Keep modal-local (never global); mark annotator canvas `data-focus-capture` while active so single-key chords never leak. |
 | **Tasks** (`plugins/tasks/ui/{tasks_board,tasks_detail}.ts`) | `1` (`tasks.tab.global`), `2` (`tasks.tab.explore`), `j`/`k` (`tasks.cursor.next`/`prev`), `/` (`tasks.search`), `ArrowUp`/`ArrowDown`/`Enter` (row nav/open), `Escape` (close filter / decide / detail / focus) | **Private** `createKeyEngine` inside `tasks_board.ts` + ad-hoc `keydown` | Migrate `1`/`2`/`j`/`k`/`/` to declarative `plugins/tasks/plugin.toml` `[[ui.shortcuts]]` over the shared shell `KeyEngine` so users can inspect, rebind, or unbind them (§4, §5). |
@@ -173,21 +173,24 @@ already present at `HEAD`:
     close_pane,toggle_pin,toggle_float,resize_mode,next_pane}`,
     `focus.cycle_region`, `key.show_help`, `agent.stop_driving`, and
     `list.{next,prev,first,last,filter}`, but `plugins/workbench/ui/shell.ts`
-    wires only `view.id` and maps 5 fallback branches (`ui.open_settings`,
-    `omnibox.focus`/`focus.primary_input`, `ui.report_issue`,
-    `theme.cycle_scheme`, `layout.switch_view`) — leaving `pane.kind`,
+    wires only `view.id`, registers `layout.switch_view` (plus
+    `layout.switch_view_1..9`), and maps 4 fallback branches
+    (`ui.open_settings`, `omnibox.focus`/`focus.primary_input`,
+    `ui.report_issue`, `theme.cycle_scheme`) — leaving `pane.kind`,
     `pane.zoomed`, `layout.tier`, `sync.offline`, and `agent.driving` unset and
     most `standard`/`vim`/`emacs` bindings as silent `E_NOT_FOUND` no-ops.
 4.  **Unmounted which-key HUD & missing help sheet:** `<imp-popover>` already
     implements the complete `chordSource` HUD, yet `shell.ts` never mounts one
     and `key.show_help` has no registered dialog/sheet.
-5.  **Frame event mismatch & macOS platform leak:** `<imp-frame>` emits
-    `imp-frame-chord` (`ui/components/frame.ts`), while `shell.ts` listens for
-    `imp-frame-key`; `FRAME_CHORDS` (`ui/core/transports/frame.ts`) omits
-    `Mod+p`; and both `ui/src/frame.rs` and `ui/components/frame.ts` check
-    `e.ctrlKey !== e.metaKey` without macOS platform gating (matching macOS
-    `Ctrl+Shift+{p,f}` and Linux/Win `Meta+Shift+{p,f}` today, and risking macOS
-    `Ctrl+p` interception if `Mod+p` were added naively).
+5.  **Frame `Mod+p` gap & `Mod+Shift+{p,f}` platform leak:** `<imp-frame>`
+    forwards nonced `imp-frame-chord` (`ui/components/frame.ts`, handled by
+    `shell.ts` alongside legacy `imp-frame-key`), including platform-gated
+    `Mod+1..9` in `ui/src/frame.rs`; however, `FRAME_CHORDS`
+    (`ui/core/transports/frame.ts`) still omits `Mod+p`, and
+    `Mod+Shift+{p,f}` in `ui/src/frame.rs` and `ui/components/frame.ts` still
+    check `e.ctrlKey !== e.metaKey` without macOS platform gating (matching
+    macOS `Ctrl+Shift+{p,f}` and Linux/Win `Meta+Shift+{p,f}` today, and
+    risking macOS `Ctrl+p` interception if `Mod+p` were added naively).
 6.  **Rust vs. TypeScript chord canonicalizer drift:** `ui/src/shortcuts.rs`
     maps punctuation to symbols (`,`, `.`, `/`), supports only `F1`–`F12`,
     accepts `spacebar`, and omits `Insert`, `plus`, `super`/`win` aliases, bare
@@ -297,8 +300,9 @@ Lowest rank                                                      Highest rank
 ### 3.2 Curated Base Shortcut Set & Preset Interaction
 
 The default `minimal` preset keeps the memorized global surface intentionally
-small and 100% browser-safe while giving instant keyboard access to the omnibox,
-region traversal, dismissal, and feedback:
+small while preserving sacred browser chords (including `Mod+0` zoom reset) and
+giving instant keyboard access to pinned nav views, the omnibox, region
+traversal, dismissal, and feedback:
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -306,6 +310,7 @@ region traversal, dismissal, and feedback:
 
 | Canonical Chord | Apple | Linux / Win | Command ID | `when` | Purpose |
 |---|---|---|---|---|---|
+| `Mod+1`..`Mod+9` | `⌘1`..`⌘9` | `Ctrl+1`..`Ctrl+9` | `layout.switch_view` (`layout.switch_view_1..9` in Workbench) | `!focus.capture && !(focus.layer in ['modal', 'confirm'])` | Switch to 1-based Nth live `resolvedNav.pinned` view (`0 ms`, `preventDefault()`, preserves drafts, closes transient `?`/omnibox popup; no-ops when `N > pinned.length` or already active; rebind/unbind per slot via `layout.switch_view_N` or all via `layout.switch_view = ""`). |
 | `Mod+p` | `⌘P` | `Ctrl+P` | `omnibox.focus` | *(global, non-modal-inert)* | Plain focus of docked omnibox (clears untouched bare `?`, preserves prose draft & caret; unbind `""` to restore Print). |
 | `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | *(global, non-modal-inert)* | Open omnibox browse (`?` search/commands on empty draft; select-all when already focused with text). |
 | `Mod+Shift+f` | `⌘⇧F` | `Ctrl+Shift+F` | `workbench.feedback.open` | *(global when feedback enabled)* | Silent secret-masked viewport capture & Feedback dialog. |
@@ -334,7 +339,7 @@ config):**
 | `omnibox.commands` | `/` | — *(user-bindable)* | — | — | Focus omnibox prefilled with `/` command mode. |
 | `omnibox.search` | `?` | — *(user-bindable)* | — | — | Focus omnibox prefilled with `?` page-scoped search mode (also jumps across channels, threads, and items). |
 | `ui.undo` / `ui.redo` | `/undo`, `/redo` | `Mod+z` / `Mod+Shift+z` | — | `!focus.editable` | App-level undo/redo (`UndoStack`); never intercepts native text undo. |
-| `layout.switch_view` | `/<page>` | `g 1`..`g 9` | — | `SINGLE` | Jump to Nth enabled primary nav page (resolved dynamically from `[[ui.pages]]` `nav = "primary"` order — zero hardcoded view list); channels & threads jump via omnibox `?`/`/` or plugin commands (`K4`). |
+| `layout.switch_view` | `/<page>` | `g 1`..`g 9` *(adds to `Mod+1..9`)* | — | `SINGLE` | Jump to Nth live pinned nav page (resolved dynamically from `resolvedNav.pinned` order — zero hardcoded view list); channels & threads jump via omnibox `?`/`/` or plugin commands (`K4`). |
 | `focus.primary_input` | — | `g i` | — | `SINGLE` | Focus active pane's primary interactive input / omnibox. |
 | `layout.focus` | — | `Mod+k {h,j,k,l,Arrow*}` | `Space w {h,j,k,l}` (`vim`), `Ctrl+x o` (`emacs`) | `!focus.capture` / `SINGLE` / `EMACS_W` | Move focus across open split panes (e.g., Chat feed ↔ open Thread, Tasks board ↔ Detail). |
 | `layout.split`, `layout.zoom`, `layout.equalize`, `layout.close_pane`, `layout.toggle_pin`, `layout.toggle_float`, `layout.resize_mode` | `/layout`, `/swap`, `/float` | `Mod+k {\,-,z,=,x,p,d,r}` | `Space w {s,v,z,=,c,r,p,d}` (`vim`), `Ctrl+x {2,3,0,1,+}` (`emacs`) | `!focus.capture` / `SINGLE` / `EMACS_W` | Full keyboard pane & split management (including `RESIZE_HYDRA` on `r`). |
@@ -981,6 +986,7 @@ single_key_prefixes = true
 "omnibox.focus" = "Mod+p"                   # plain focus; "" restores Print
 "workbench.omnibox.focus" = "Mod+Shift+p"   # '?' browse / select-all
 "workbench.feedback.open" = "Mod+Shift+f"   # masked screenshot & Feedback
+"layout.switch_view_1" = "Mod+1"            # .. layout.switch_view_9 = "Mod+9"
 "agent.stop_driving" = { chord = "Mod+Period", when = "agent.driving" }
 "focus.cycle_region" = [
   { chord = "F6", args = { dir = 1 } },
@@ -1237,7 +1243,7 @@ checklist in review before landing:
 | ID | Decision | Options | Recommended Default |
 |---|---|---|---|
 | **`OD-1`** | **Per-plugin user override TOML path** | **(A)** `[ui.shortcuts.plugins.<name>]` — strictly plugin-modular (`SettingOwner::plugin`), **`0 LOC` in `core/` and `imp/`**, zero risk to `deny_unknown_fields` plugins or older rollback binaries, keeps browser-only shortcut hot-reload decoupled from OOP plugin reloads.<br>**(B)** `[plugins.<name>.shortcuts]` — co-located directly inside `[plugins.<name>]`; requires a 1-line owner-approved `"shortcuts"` addition to `PLUGIN_POLICY_KEYS` in `core/src/plugin/lifecycle.rs` (+ two-step rollback care before writing it to `config.toml`). | **(A)** for zero-`core/` safety & clean rollback; if co-location under `[plugins.<name>.shortcuts]` is strongly preferred ergonomically, **(B)** is a drop-in swap with identical inner grammar. |
-| **`OD-2`** | **`minimal` default base shortcut set** | **(A)** Keep `minimal` strictly to `Mod+p` (plain omnibox), `Mod+Shift+p` (omnibox `?` browse), `Mod+Shift+f` (feedback), `Mod+Period` (`when = "agent.driving"`), `F6`/`Shift+F6` (region cycle), and `Escape` — everything else via omnibox or opt-in `standard`/`vim`/`emacs`.<br>**(B)** Also include `Mod+,` (`workbench.view.settings`) and `?` (`key.show_help`) in `minimal`. | **(A)** — honors the omnibox-first philosophy and avoids stealing `Mod+,` or `?` unless opted in (users can bind either in 1 line or choose `preset = "standard"`). |
+| **`OD-2`** | **`minimal` default base shortcut set** | **(A)** Keep `minimal` strictly to `Mod+1..9` (pinned nav views), `Mod+p` (plain omnibox), `Mod+Shift+p` (omnibox `?` browse), `Mod+Shift+f` (feedback), `Mod+Period` (`when = "agent.driving"`), `F6`/`Shift+F6` (region cycle), and `Escape` — everything else via omnibox or opt-in `standard`/`vim`/`emacs`.<br>**(B)** Also include `Mod+,` (`workbench.view.settings`) and `?` (`key.show_help`) in `minimal`. | **(A)** — honors the omnibox-first philosophy and avoids stealing `Mod+,` or `?` unless opted in (users can bind either in 1 line or choose `preset = "standard"`). |
 | **`OD-3`** | **User override colliding with a lower-layer default** | **(A)** User wins automatically; displaced lower-layer default is shadowed with a `W_USER_SHADOWED_DEFAULT` notice (still reachable in omnibox) without forcing a manual `""` unbind.<br>**(B)** Fail closed (`E_DUPLICATE_CHORD`) until the user also explicitly unbinds the lower-layer default with `""`. | **(A)** — matches VS Code / Sublime muscle memory and eliminates two-step unbind-then-bind friction while still rejecting same-layer user-vs-user collisions fail-closed. |
 | **`OD-4`** | **Structured `{ chord, when, args }` user overrides in `K1`** | **(A)** Support string (`"g t"` / `""`), string array (`["a", "b"]`), and structured `{ chord, when?, args?, platform? }` from `K1` so power users can resolve cross-plugin conflicts by narrowing `when` rather than giving up a chord.<br>**(B)** Ship string + string-array only in `K1` and defer `{ chord, when }` to a follow-up. | **(A)** — small schema delta (`toml_edit` inline table) that unlocks real-world `when`-scoped disambiguation (e.g. `j`/`k` across views) on day one. |
 | **`OD-5`** | **Auto-safety guard for bare single-key plugin shortcuts** | **(A)** Automatically intersect bare single-key plugin chords with `!focus.editable && !focus.capture && !overlay.open` (preserving `j`/`k`/`1`/`2` while a focused list/task row has `role="button"`), while `Space`/`Enter` and preset multi-stroke leaders (`g`, `Space w`) also require `!focus.activatable && !focus.composite`.<br>**(B)** Always require `!focus.activatable && !focus.composite` on every bare single-key plugin chord. | **(A)** — directly matches verified `HEAD` Tasks board behavior (`tasks_board.ts`), where focused task rows are activatable controls yet `j`/`k`/`1`/`2` must keep navigating seamlessly. |

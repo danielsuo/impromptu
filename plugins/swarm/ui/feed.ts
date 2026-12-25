@@ -496,6 +496,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       getKnowledge: () => latestKnowledge,
       getUnreadReplies: (mid) => threadUnread?.get(mid) ?? 0,
       getUnreadMentions: (mid) => threadUnread?.getMentions(mid) ?? 0,
+      getWaitingCount: (mid) => threadUnread?.getWaiting(mid) ?? 0,
+      includeRootUnread: true,
       isUnreadMention: (mid) => readCtrl.isUnreadMention(mid),
       onOpenThread: (mid, intent) => openThread(mid, intent),
       ...agentLinks,
@@ -534,6 +536,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const feedUnread = (rootCount = readCtrl.unreadCount(), chId?: string): number =>
       countFeedChannelUnread(rootCount, latestChannelMsgs, threadUnread?.counts.peek(), bus, chId);
     const syncUnreadPill = (rootCount = readCtrl.unreadCount()): void => {
+      threadUnread?.syncRows();
       const chId = readActiveCh();
       const u = feedUnread(rootCount, chId);
       const m = u > 0 ? countFeedChannelMentions(readCtrl.unreadMentionCount(), latestChannelMsgs, threadUnread?.counts.peek(), bus, chId) : 0;
@@ -749,6 +752,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       activeChannel: ch.active,
       registered: ch.registered,
       getSeedWatermark: () => readCtrl.seedWatermark(),
+      includeRoot: true,
       now: nowFn,
       onChange: () => drv.bumpEpoch(),
     });
@@ -1009,9 +1013,11 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           typeof args['author'] === 'string' ? args['author'] : undefined,
           selfIdSig.peek(),
         );
+        const rawExplicit = typeof args['channel'] === 'string' && args['channel'].trim() ? args['channel'] : null;
+        const sendView = sourceView ?? readRouteParam(paramsSig.peek(), bus.route.peek(), 'view', 'chat').trim().toLowerCase();
         const targetChannel = ch.resolveSend(
           replyTo,
-          typeof args['channel'] === 'string' ? args['channel'] : null,
+          rawExplicit ?? (!replyTo && sendView && sendView !== 'chat' ? MAIN_CHANNEL : null),
         );
         const preSendRoots = !replyTo && targetChannel === ch.active.peek() ? latestChannelMsgs : [];
         const clientOpId = opId?.trim() || mintClientOpId(createdAt);
@@ -1064,14 +1070,21 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         const isUnknown = entry.status === 'unknown';
         const activeView = readRouteParam(paramsSig.peek(), bus.route.peek(), 'view', 'chat');
         if (activeView !== 'chat' && !isUnknown) {
-          const dest = isPending
-            ? (replyTo ? 'Queued for Thread' : 'Queued for Chat')
-            : (replyTo ? 'Sent to Thread' : 'Sent to Chat');
+          const targetLabel = replyTo ? 'Thread' : (targetChannel !== MAIN_CHANNEL ? `> ${targetChannel}` : 'Chat');
+          const dest = isPending ? `Queued for ${targetLabel}` : `Sent to ${targetLabel}`;
           showToast({
             message: dest,
             tone: 'neutral',
             durationMs: 2_500,
-            action: { label: 'View', onAction: () => { navigateSwarm(doc, bus, ctx, { view: 'chat', ...(replyTo ? { thread: replyTo } : {}) }); } },
+            action: {
+              label: 'View',
+              onAction: () => {
+                navigateSwarm(doc, bus, ctx, {
+                  view: 'chat',
+                  ...(replyTo ? { thread: replyTo } : { channel: targetChannel === MAIN_CHANNEL ? '' : targetChannel, thread: '' }),
+                });
+              },
+            },
             document: doc,
           });
         }

@@ -20,7 +20,8 @@ use crate::projection::{
     build_origin_entry, build_prereq_entry, completed_at_ms_of, count_done_windows,
     deferred_until_ms_of, extract_task_areas, file_scopes_of, is_snoozed, project_workstreams,
     snippet_chars, stage_entered_ms_of, AttentionReason, MergeTrainSummary, NeedsYouCounts,
-    StageCounts, StallActorState, StallKind, TaskAttention, TaskChangeView, TaskEdgeGraph,
+    StageCounts, StallActorState, StallKind, TaskAttention, TaskAutoHandling, TaskAutomationState,
+    TaskChangeView, TaskEdgeGraph,
     TaskEdgesView, TaskReviewView, TaskStallInfo, TaskTriageContext, TaskTriageItem,
     TaskTriageRelatedTask, WorkstreamView,
 };
@@ -640,6 +641,223 @@ pub fn stall_actor_candidate(
             active.or(dispatched).or_else(|| pick_set(&graph.assigned_to))
         }
     }
+}
+
+/// Auxiliary `working_on` and review-verdict edge sets loaded alongside [`TaskEdgeGraph`].
+#[derive(Debug, Default)]
+pub struct TaskAuxEdges {
+    pub working_on_by_actor: HashMap<String, (i64, Option<String>)>,
+    pub approves_by_task: HashMap<String, BTreeSet<String>>,
+    pub changes_by_task: HashMap<String, BTreeSet<String>>,
+}
+
+/// Loads `working_on` (and optionally `approves` / `requests_changes`) edges in one snapshot,
+/// ingesting `working_on` into `graph` and tracking each actor's newest target task.
+pub fn load_task_aux_edges(
+    store: &Store,
+    graph: &mut TaskEdgeGraph,
+    working_on_kind: &str,
+    verdict_kinds: Option<(&str, &str)>,
+) -> Result<TaskAuxEdges, String> {
+    let mut kinds = vec![working_on_kind];
+    if let Some((app, chg)) = verdict_kinds {
+        kinds.extend([app, chg]);
+    }
+    let reads = kinds
+        .into_iter()
+        .map(|k| StoreRead::Edges { src: None, dst: None, kind: Some(k.to_string()) })
+        .collect();
+    let mut out = TaskAuxEdges::default();
+    if let StoreReadResult::Snapshot(snap) = store.read(StoreRead::Snapshot { reads })? {
+        for (i, res) in snap.results.into_iter().enumerate() {
+            let StoreReadResult::Edges(edges) = res else { continue };
+            match i {
+                0 => {
+                    for e in &edges {
+                        if e.kind != working_on_kind {
+                            continue;
+                        }
+                        if out.working_on_by_actor.get(&e.src).is_none_or(|(ts, _)| e.created_at >= *ts) {
+                            out.working_on_by_actor.insert(
+                                e.src.clone(),
+                                (e.created_at, e.dst.strip_prefix("node:").map(str::to_string)),
+                            );
+                        }
+                    }
+                    graph.ingest_working_on(edges);
+                }
+                1 | 2 => {
+                    let map = if i == 1 { &mut out.approves_by_task } else { &mut out.changes_by_task };
+                    for e in edges {
+                        if let Some(tid) = parse_node_handle(&e.dst) {
+                            map.entry(tid.to_string()).or_default().insert(e.src);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Collects `(task_id, agent_id, canonical_id)` tuples for stalled tasks and records watched IDs.
+pub fn collect_stall_actor_candidates(
+    tasks: &[Node],
+    graph: &TaskEdgeGraph,
+    attentions: &BTreeMap<String, TaskAttention>,
+    canonicalize: impl Fn(&str) -> Option<String>,
+    watched: &mut BTreeSet<String>,
+) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    for n in tasks {
+        let Some(att) = attentions.get(&n.id).filter(|a| a.reason == AttentionReason::Stalled) else {
+            continue;
+        };
+        let Some(stall) = att.stall.as_ref() else { continue };
+        let Some(agent_id) = stall_actor_candidate(n, graph, stall) else { continue };
+        let canon = canonicalize(&agent_id);
+        watched.insert(agent_id.clone());
+        if let Some(ref cid) = canon {
+            watched.insert(cid.clone());
+        }
+        out.push((n.id.clone(), agent_id, canon));
+    }
+    out
+}
+
+/// Indexes `(batch_id, phase, tier)` by member task ID from an optional [`MergeTrainSummary`].
+pub fn index_merge_train_batches(
+    mt: Option<&MergeTrainSummary>,
+) -> HashMap<String, (String, String, Option<String>)> {
+    let mut out = HashMap::new();
+    if let Some(mt) = mt {
+        for b in &mt.batches {
+            for tid in &b.task_ids {
+                out.insert(tid.clone(), (b.batch_id.clone(), b.phase.clone(), b.tier.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Caller-supplied Store `state` node keys inspected to derive [`TaskAutomationState`].
+pub struct AutomationStateKeys<'a> {
+    pub dispatch_state_key: Option<&'a str>,
+    pub dispatch_pause_key: Option<&'a str>,
+    pub submit_state_key: Option<&'a str>,
+    pub promote_state_key: Option<&'a str>,
+    pub default_owners: &'a [&'a str],
+}
+
+const MAX_AUTOMATION_STATE_ENTRIES: usize = 5_000;
+
+fn state_node_matches_key(id: &str, key: &str) -> bool {
+    id.strip_prefix("state:").is_some_and(|rest| rest.rsplit(':').next() == Some(key))
+}
+
+fn state_node_stamp(n: &Node) -> (i64, i64, u64) {
+    let ts = n.body.get("updated_at_ms").and_then(Value::as_i64).filter(|&t| t > 0).unwrap_or(n.updated_at);
+    (ts, n.updated_at, n.version)
+}
+
+fn pick_state_nodes<'a>(nodes: &'a BTreeMap<String, Node>, key: &str) -> Option<(&'a Node, &'a Node)> {
+    let mut latest: Option<&Node> = None;
+    let mut ctrl: Option<&Node> = None;
+    let ctrl_key = |n: &Node| (n.body.get("control_seq").and_then(Value::as_u64).unwrap_or(0), state_node_stamp(n));
+    for n in nodes.values().filter(|n| !n.deleted && state_node_matches_key(&n.id, key)) {
+        if latest.is_none_or(|cur| state_node_stamp(n) > state_node_stamp(cur)) {
+            latest = Some(n);
+        }
+        if ctrl.is_none_or(|cur| ctrl_key(n) > ctrl_key(cur)) {
+            ctrl = Some(n);
+        }
+    }
+    latest.zip(ctrl)
+}
+
+/// Reads caller-named dispatch and train `state` nodes to report whether each
+/// background lane is actively able to recover/land tasks, recording watched IDs.
+pub fn read_task_automation_state(
+    store: &Store,
+    keys: &AutomationStateKeys<'_>,
+    watched: &mut BTreeSet<String>,
+) -> Result<TaskAutomationState, String> {
+    let active_keys: Vec<&str> = [
+        keys.dispatch_state_key,
+        keys.dispatch_pause_key,
+        keys.submit_state_key,
+        keys.promote_state_key,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if active_keys.is_empty() {
+        return Ok(TaskAutomationState::default());
+    }
+    for k in [keys.dispatch_state_key, keys.dispatch_pause_key].into_iter().flatten() {
+        watched.insert(format!("state:{k}"));
+        for owner in keys.default_owners {
+            watched.insert(format!("state:{owner}:{k}"));
+        }
+    }
+    let entries = store.tag_entries_page("state", None, None, Some(MAX_AUTOMATION_STATE_ENTRIES))?;
+    let mut want = BTreeSet::new();
+    for ent in entries {
+        if active_keys.iter().any(|k| state_node_matches_key(&ent.node_id, k)) {
+            watched.insert(ent.node_id.clone());
+            if let (Some(dk), Some(pk)) = (keys.dispatch_state_key, keys.dispatch_pause_key) {
+                if let Some(prefix) = ent.node_id.strip_suffix(dk) {
+                    watched.insert(format!("{prefix}{pk}"));
+                }
+            }
+            want.insert(ent.node_id);
+        }
+    }
+    let nodes = if want.is_empty() {
+        BTreeMap::new()
+    } else {
+        snapshot_nodes_map(store, &want.into_iter().collect::<Vec<_>>())?
+    };
+    let bool_of = |n: &Node, k: &str| n.body.get(k).and_then(Value::as_bool) == Some(true);
+    let dispatch_paused = keys.dispatch_pause_key.is_some_and(|pk| {
+        nodes.values().any(|n| !n.deleted && state_node_matches_key(&n.id, pk) && bool_of(n, "paused"))
+    });
+    let dispatch_active = keys.dispatch_state_key.is_some_and(|dk| {
+        !dispatch_paused
+            && pick_state_nodes(&nodes, dk).is_none_or(|(latest, _)| {
+                !bool_of(latest, "circuit_open")
+                    && !bool_of(latest, "paused")
+                    && !bool_of(latest, "external_pause_active")
+            })
+    });
+    let culprit_of = |n: &Node| {
+        n.body
+            .get("blocked_culprit_cl")
+            .or_else(|| n.body.get("blocked_culprit_rev"))
+            .and_then(Value::as_u64)
+            .filter(|&r| r > 0)
+    };
+    let promote_pair = keys.promote_state_key.and_then(|k| pick_state_nodes(&nodes, k));
+    let promote_active = promote_pair.is_some_and(|(latest, ctrl)| {
+        let blocked = culprit_of(latest).is_some_and(|c| {
+            let l_seq = latest.body.get("override_culprit_seq").and_then(Value::as_u64).unwrap_or(0);
+            let c_seq = ctrl.body.get("override_culprit_seq").and_then(Value::as_u64).unwrap_or(0);
+            let overridden = c_seq > l_seq
+                && ctrl.body.get("overridden_culprit_rev").and_then(Value::as_u64) == Some(c)
+                && culprit_of(ctrl).is_none();
+            !overridden
+        });
+        !bool_of(ctrl, "paused") && !blocked
+    });
+    let submit_active = match keys.submit_state_key.and_then(|k| pick_state_nodes(&nodes, k)) {
+        Some((latest, ctrl)) => {
+            let red = latest.body.get("baseline_red").is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+            !bool_of(ctrl, "paused") && !red
+        }
+        None => promote_active,
+    };
+    Ok(TaskAutomationState { dispatch_active, submit_active, promote_active })
 }
 
 /// Separates a task's human-facing discussion thread from a distinct `activity_thread_id`
@@ -1550,6 +1768,7 @@ pub struct TaskEnrichInput<'a> {
     pub graph: &'a TaskEdgeGraph,
     pub nodes_map: &'a BTreeMap<String, Node>,
     pub attention: Option<&'a TaskAttention>,
+    pub auto_handling: Option<&'a TaskAutoHandling>,
     pub review: Option<TaskReviewView>,
     pub change: Option<TaskChangeView>,
     pub unblocks_count: usize,
@@ -1603,6 +1822,7 @@ pub fn build_enriched_task_json(inp: TaskEnrichInput<'_>) -> Result<Value, Strin
         obj.insert("descendant_waiting".into(), inp.descendant_waiting);
         obj.insert("attention_reason".into(), json!(inp.attention.map(|a| a.reason)));
         obj.insert("attention".into(), json!(inp.attention));
+        obj.insert("auto_handling".into(), json!(inp.auto_handling));
         obj.insert("stage_entered_ms".into(), json!(stage_entered_ms_of(node)));
         obj.insert("completed_at_ms".into(), json!(completed_at_ms_of(node)));
         obj.insert("deferred_until_ms".into(), json!(deferred_until_ms_of(node)));

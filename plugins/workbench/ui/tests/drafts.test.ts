@@ -60,14 +60,22 @@ function collectStaticDistClosure(entryFile: string): Set<string> {
 }
 
 describe('Omnibox Drafts contract & lazy workbench.drafts (task-371)', () => {
-  it('1. declares drafts page/block in plugin.toml, keeps default.layout.json & boot/index closures free of drafts.js, and keeps settings as workbench-only default', async () => {
+  it('1. declares drafts as primary nav (nav_order 22), removes topbar/omnibox trigger, keeps default.layout.json & boot/index closures free of drafts.js, and keeps settings as workbench-only default', async () => {
     const pages = await import('../pages.ts');
     const toml = readFileSync(resolve(WB_UI, '../plugin.toml'), 'utf8');
     assert.match(toml, /kind = "workbench\.drafts"/);
     assert.match(toml, /id = "drafts"/);
     assert.match(toml, /slash = "drafts"/);
-    assert.match(toml, /nav = "none"/);
-    assert.match(toml, /widget = "workbench\.drafts"/);
+    const draftsPageBlock = toml.slice(toml.indexOf('id = "drafts"'));
+    assert.match(draftsPageBlock, /nav = "primary"/);
+    assert.match(draftsPageBlock, /nav_order = 22/);
+    assert.match(draftsPageBlock, /default_priority = 999/);
+    assert.match(draftsPageBlock, /widget = "workbench\.drafts"/);
+
+    for (const rel of ['shell.ts', 'omnibox.ts', 'omnibox.css', 'topbar.css']) {
+      const src = readFileSync(resolve(WB_UI, rel), 'utf8');
+      assert.doesNotMatch(src, /draftsTriggerAnchor|drafts-trigger|imp-wb-drafts-btn|onOpenDrafts|onDraftsIntent/, `${rel} must not retain legacy drafts trigger`);
+    }
 
     const layout = JSON.parse(readFileSync(resolve(WB_UI, 'layouts/default.layout.json'), 'utf8')) as {
       document: { root: { children: Array<{ id: string; children?: Array<{ id: string }> }> } };
@@ -81,12 +89,14 @@ describe('Omnibox Drafts contract & lazy workbench.drafts (task-371)', () => {
     assert.match(readFileSync(resolve(WB_UI, 'dist/shell.js'), 'utf8'), /import\(['"]\.\/drafts\.js['"]\)/);
 
     const wbOnly = pages.buildWorkbenchPageRegistry([pages.SETTINGS_PAGE_DESCRIPTOR, pages.DRAFTS_PAGE_DESCRIPTOR]);
-    assert.ok(pages.DRAFTS_PAGE_DESCRIPTOR.defaultPriority < 1000);
+    assert.equal(pages.DRAFTS_PAGE_DESCRIPTOR.nav, 'primary');
+    assert.equal(pages.DRAFTS_PAGE_DESCRIPTOR.navOrder, 22);
+    assert.equal(pages.DRAFTS_PAGE_DESCRIPTOR.defaultPriority, 999);
     assert.equal(pages.hasOnlySettingsPage(wbOnly), true);
     assert.equal(pages.resolveDefaultPageId(wbOnly), 'settings');
     assert.equal(pages.resolveDefaultPageId(wbOnly, 'drafts'), 'drafts');
     assert.equal(pages.resolveActiveRoutePage(wbOnly, 'drafts')?.id, 'drafts');
-    assert.deepEqual(wbOnly.orderedNavPages.map((p) => p.id), ['settings']);
+    assert.deepEqual(wbOnly.orderedNavPages.map((p) => p.id), ['drafts', 'settings']);
 
     const peer = pages.normalizeWorkbenchPageInput({
       id: 'notes', plugin: 'notes', title: 'Notes', icon: 'file', nav: 'none', defaultPriority: 999, widget: 'notes.main',
@@ -94,6 +104,19 @@ describe('Omnibox Drafts contract & lazy workbench.drafts (task-371)', () => {
     const withPeer = pages.buildWorkbenchPageRegistry([pages.SETTINGS_PAGE_DESCRIPTOR, pages.DRAFTS_PAGE_DESCRIPTOR, peer]);
     assert.equal(pages.hasOnlySettingsPage(withPeer), false);
     assert.equal(pages.resolveDefaultPageId(withPeer), 'notes');
+
+    const first = pages.normalizeWorkbenchPageInput({
+      id: 'stream', plugin: 'comm', title: 'Stream', icon: 'message-circle', nav: 'primary', navOrder: 20, defaultPriority: 10, widget: 'comm.feed',
+    })!;
+    const dyn = pages.normalizeWorkbenchPageInput({
+      id: 'memo', plugin: 'memo', title: 'Memo', icon: 'file', nav: 'primary', navOrder: 25, defaultPriority: 60, widget: 'memo.main',
+    })!;
+    const next = pages.normalizeWorkbenchPageInput({
+      id: 'board', plugin: 'work', title: 'Board', icon: 'check-square', nav: 'primary', navOrder: 30, defaultPriority: 20, widget: 'work.list',
+    })!;
+    const ordered = pages.buildWorkbenchPageRegistry([pages.SETTINGS_PAGE_DESCRIPTOR, pages.DRAFTS_PAGE_DESCRIPTOR, next, dyn, first]);
+    assert.deepEqual(ordered.orderedNavPages.map((p) => p.id), ['stream', 'drafts', 'memo', 'board', 'settings']);
+    assert.equal(pages.resolveDefaultPageId(ordered), 'stream');
   });
 
   it('2. normalizes & sanitizes OmniboxDraft.origin (rejecting drafts/reserved/proto/external URLs) and preserves legacy + attachment-only records', async () => {
@@ -337,5 +360,191 @@ describe('Omnibox Drafts contract & lazy workbench.drafts (task-371)', () => {
       { query: 'diagram', now: 1000 },
     );
     assert.deepEqual(filtered.map((r) => r.key), ['thread:msg-7']);
+
+    // [task-399] channelOverride persists/normalizes in DraftStore, drops malformed values, preserves on merge, and renders in buildDraftRows.
+    const withOverride = omni.normalizeDraft({
+      text: 'ship to plugin channel',
+      attachments: [],
+      selectionStart: 4,
+      selectionEnd: 4,
+      updatedMs: 600,
+      channelOverride: ' >IMP::Flywheel ',
+      origin: { view: 'board', params: { tab: 'backlog' }, viewLabel: 'Board', targetLabel: 'Omni' },
+    })!;
+    assert.equal(withOverride.channelOverride, 'imp::flywheel');
+    const badOverride = omni.normalizeDraft({
+      text: 'keep text', attachments: [], selectionStart: 0, selectionEnd: 0, updatedMs: 601, channelOverride: 'ops/bad',
+    })!;
+    assert.equal(badOverride.channelOverride, undefined);
+    assert.equal(omni.normalizeDraft({
+      text: '', attachments: [], selectionStart: 0, selectionEnd: 0, updatedMs: 602, channelOverride: 'ops',
+    }), null, 'empty chip-only draft must not persist a ghost row');
+    const mergedOv = omni.mergeRestoredDraft(onBoard, 'retry', [], 603, undefined, 'OPS');
+    assert.equal(mergedOv.channelOverride, 'ops');
+    const keptOv = omni.mergeRestoredDraft(withOverride, 'more', [], 604, undefined, 'main');
+    assert.equal(keptOv.channelOverride, 'imp::flywheel');
+    const ovRows = draftsMod.buildDraftRows({ omni: withOverride }, reg, { query: 'imp::flywheel', now: 1000 });
+    assert.equal(ovRows.length, 1);
+    assert.equal(ovRows[0]!.targetLabel, '> imp::flywheel');
+    const ovNav = draftsMod.resolveDraftNavigation('omni', withOverride, reg, { composerTarget: comp });
+    assert.equal(ovNav.patch.view, 'board');
+    assert.equal(ovNav.patch['tab'], 'backlog');
+  });
+
+  it('5. projects drafts nav badge indicator (0/1/99/99+) via bottombar pageHooks and clears seeded badge cache cleanly (task-409)', async () => {
+    const pages = await import('../pages.ts');
+    const bb = await import('../bottombar.ts');
+    const { computed, signal } = await import('@imp/core/reactive');
+    const fmt = pages.formatDraftsNavIndicator;
+    assert.equal(fmt(0), null);
+    assert.equal(fmt(-3), null);
+    assert.equal(fmt(Number.NaN), null);
+    assert.deepEqual(fmt(1), { tone: 'accent', count: 1, cap: 99, tooltip: 'Drafts \u00b7 1 saved', ariaLabel: 'Drafts \u00b7 1 saved' });
+    assert.deepEqual(fmt(142), { tone: 'accent', count: 142, cap: 99, tooltip: 'Drafts \u00b7 142 saved', ariaLabel: 'Drafts \u00b7 142 saved' });
+
+    type Listener = (ev: Record<string, unknown>) => void;
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<Listener>>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      id = '';
+      className = '';
+      type = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      _tabIndex = 0;
+      get tabIndex(): number { return this._tabIndex; }
+      set tabIndex(v: number) { this._tabIndex = v; this.attrs.set('tabindex', String(v)); }
+      get isConnected(): boolean { return this.parentNode !== null; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get nextSibling(): FakeEl | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.children.indexOf(this);
+        return i >= 0 ? (this.parentNode.children[i + 1] ?? null) : null;
+      }
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      contains(other: unknown): boolean { return other === this || this.children.some((c) => c.contains(other)); }
+      focus(): void { this.ownerDocument.activeElement = this; }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) { if (n.parentNode) n.remove(); n.parentNode = this; this.children.push(n); }
+      }
+      insertBefore(node: FakeEl, ref: FakeEl | null): FakeEl {
+        if (node.parentNode) node.remove();
+        node.parentNode = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+      }
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = { innerWidth: 1440, addEventListener() {} };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+    const kv = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => kv.get(k) ?? null,
+      setItem: (k: string, v: string) => { kv.set(k, v); },
+      removeItem: (k: string) => { kv.delete(k); },
+    } as unknown as Storage;
+    const cacheKey = 'imp-ui-v2:badges:inst:alice:default';
+    kv.set(cacheKey, JSON.stringify({ drafts: { text: '3', tone: 'accent', variant: 'solid' } }));
+
+    const g = globalThis as Record<string, unknown>;
+    const prevEl = g['HTMLElement'];
+    const prevBtn = g['HTMLButtonElement'];
+    g['HTMLElement'] = FakeEl;
+    g['HTMLButtonElement'] = FakeEl;
+    try {
+      const doc = new FakeDoc();
+      const count = signal(0);
+      const settled = signal(false);
+      const indicator = computed(() => fmt(count.value));
+      const hooks = signal(new Map([[pages.DRAFTS_PAGE_ID, { id: pages.DRAFTS_PAGE_ID, indicator }]]));
+      const ac = new AbortController();
+      const mounted = bb.mountWorkbenchBottombar(doc.createElement('div') as unknown as HTMLElement, {
+        view: signal('drafts'),
+        pages: signal([pages.SETTINGS_PAGE_DESCRIPTOR, pages.DRAFTS_PAGE_DESCRIPTOR]),
+        pageHooks: hooks,
+        pendingRestartCount: signal(0),
+        keyboardOpen: signal(false),
+        navigateView: () => {},
+        dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as never,
+        signal: ac.signal,
+        badgeCache: { storage, key: cacheKey, settled },
+      });
+      const nav = mounted.navElement as unknown as FakeEl;
+      const btn = nav.children.find((c) => c.dataset['slotId'] === 'drafts')!;
+      const badge = btn.children[0]!.children.find((c) => c.dataset['part'] === 'count')!;
+      assert.equal(btn.getAttribute('aria-current'), 'page');
+      assert.equal(badge.hidden, false, 'seeded badge renders before settle');
+      assert.equal(badge.textContent, '3');
+
+      // clearSeededBadges immediately hides an unsettled seeded pill and wipes L1 storage.
+      mounted.clearSeededBadges();
+      assert.equal(badge.hidden, true, 'seeded badge hidden immediately on clear');
+      assert.equal(kv.has(cacheKey), false, 'L1 badge key removed');
+
+      // Live updates (1, 99, 100 -> 99+, and 0 before settle) persist and drop cleanly from L1.
+      count.value = 1;
+      assert.equal(badge.hidden, false);
+      assert.equal(badge.textContent, '1');
+      assert.equal(btn.getAttribute('aria-label'), 'Drafts \u00b7 1 saved');
+      count.value = 99;
+      assert.equal(badge.textContent, '99');
+      count.value = 100;
+      assert.equal(badge.textContent, '99+');
+      assert.equal(btn.getAttribute('aria-label'), 'Drafts \u00b7 100 saved');
+      assert.match(kv.get(cacheKey) ?? '', /99\+/);
+      count.value = 0;
+      assert.equal(badge.hidden, true);
+      assert.equal(btn.getAttribute('aria-label'), 'Drafts');
+      assert.equal(kv.has(cacheKey), false, 'dropping to 0 before settle removes stale L1 badge');
+
+      // Disabling after scope switch prevents writing a new principal/store count into the old key.
+      count.value = 2;
+      assert.equal(kv.has(cacheKey), true);
+      mounted.clearSeededBadges({ disable: true });
+      assert.equal(kv.has(cacheKey), false);
+      count.value = 5;
+      assert.equal(badge.textContent, '5');
+      assert.equal(kv.has(cacheKey), false, 'disabled badge cache never writes back to old scope key');
+      ac.abort();
+    } finally {
+      if (prevEl === undefined) delete g['HTMLElement']; else g['HTMLElement'] = prevEl;
+      if (prevBtn === undefined) delete g['HTMLButtonElement']; else g['HTMLButtonElement'] = prevBtn;
+    }
   });
 });

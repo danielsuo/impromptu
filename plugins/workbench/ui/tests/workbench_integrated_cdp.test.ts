@@ -12,7 +12,7 @@
 //   #3 Omnibox real Omni-Chat send + `thread:<id>` send + `@mention` (`swarm.omnibox.mentions`)
 //      + `/model` & `/quota` (`models.omnibox.models` on Chat when only `quota_pill` mounted)
 //      + draft preservation across `Chat -> Quota -> Agents -> Settings -> F5` + strict
-//      3-shortcut keymap (`Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live `[ui.shortcuts]` override/unbind/
+//      default keymap (`Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live `[ui.shortcuts]` override/unbind/
 //      reset + offline queue & exact-order `0`-dup reconnect.
 //   #4 Silent secret-masked `workbench.feedback` viewport capture + lazy `<imp-canvas-annotator>`
 //      annotation + real `POST /api/feedback` persistence + `recent_errors === []`.
@@ -1507,8 +1507,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(chromeAudit.petMood, 'attention', 'with 1 error agent + 2 working agents, cat mood must be attention');
     assert.deepEqual(
       chromeAudit.bottomSlots.filter((id) => id !== 'tasks' && id !== 'flywheel' && id !== 'views'),
-      ['chat', 'agents', 'quota', 'settings'],
-      'unified nav renders chat, [tasks, flywheel], agents, [views], quota, settings in navOrder (no Back slot)',
+      ['chat', 'drafts', 'agents', 'quota', 'settings'],
+      'unified nav renders chat, drafts, [tasks, flywheel], agents, [views], quota, settings in navOrder (no Back slot)',
     );
     assert.equal(chromeAudit.backDisabledAtRoot, true, '← Back disabled at root');
     assert.ok(chromeAudit.backWidthAtRoot >= 28, 'disabled ← Back remains rendered in place (never removed)');
@@ -1687,14 +1687,14 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assertZeroRuntimeErrors('Oracle #2');
   });
 
-  it('Oracle #3: Omnibox real Omni-Chat + thread:<id> sends, @mention & /model+/quota providers on Chat, cross-view+F5 draft persistence, strict 3-shortcut keymap + override, and offline 0-dup queue drain', async () => {
+  it('Oracle #3: Omnibox real Omni-Chat + thread:<id> sends, @mention & /model+/quota providers on Chat, cross-view+F5 draft persistence, strict default keymap + override, and offline 0-dup queue drain', async () => {
     const { cdp } = chrome;
     chrome.resetErrors();
     await setViewport(cdp, 1440, 900, false);
     await navigateAndWaitReady(cdp, `${srv.baseUrl}/`);
     await waitFor(cdp, `document.querySelector('[data-widget="swarm.feed"]')`, 6_000, 'feed mounted');
 
-    // 3a. Verify strict 3-shortcut built-in keymap + `@mention` (`swarm.omnibox.mentions`) + `/model` & `/quota` (`models.omnibox.models`) right from Chat!
+    // 3a. Verify strict default built-in keymap + `@mention` (`swarm.omnibox.mentions`) + `/model` & `/quota` (`models.omnibox.models`) right from Chat!
     const providerAudit = await evalJs<{
       builtinBindings: string[];
       mentionItems: string[];
@@ -1726,8 +1726,11 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     })()`);
     assert.deepEqual(
       [...providerAudit.builtinBindings].sort(),
-      ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'],
-      `strict 3-shortcut built-in keymap: ${JSON.stringify(providerAudit.builtinBindings)}`,
+      [
+        'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+        'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
+      ],
+      `strict default built-in keymap: ${JSON.stringify(providerAudit.builtinBindings)}`,
     );
     assert.ok(providerAudit.mentionItems.some((t) => /builder/i.test(t)), `swarm.omnibox.mentions must suggest @builder: ${JSON.stringify(providerAudit.mentionItems)}`);
     assert.ok(providerAudit.modelItems.some((t) => /claude-opus-4-6|Opus 4\.6/i.test(t)), `models.omnibox.models must suggest claude-opus-4-6 on Chat with only quota_pill mounted: ${JSON.stringify(providerAudit.modelItems)}`);
@@ -4326,8 +4329,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(m.topbarNavCount, 0, `${label}: topbar must have 0 global nav buttons (found ${m.topbarNavCount})`);
       assert.deepEqual(
         m.btns.map((b) => b.id),
-        ['chat', 'agents', 'quota', 'settings'],
-        `${label}: expected unified 4-item view nav order`,
+        ['chat', 'drafts', 'agents', 'quota', 'settings'],
+        `${label}: expected unified 5-item view nav order`,
       );
 
       // Core invariant: nav items NEVER flank both left and right sides of the omnibox!
@@ -4364,7 +4367,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       if (width < 600) {
         assert.equal(m.railHidden, true, `${label}: phone <600px hides vertical rail`);
         assert.equal(m.navOrientation, 'horizontal', `${label}: phone nav is horizontal`);
-        assert.equal(m.botNavCount, 4, `${label}: phone nav lives in bottombar below omnibox`);
+        assert.equal(m.botNavCount, 5, `${label}: phone nav lives in bottombar below omnibox`);
         for (let i = 0; i < m.btns.length; i++) {
           const b = m.btns[i]!;
           assert.ok(b.top >= m.omniRect.bottom - 1, `${label}: phone btn ${b.id} sits below omnibox`);
@@ -4472,7 +4475,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           return { afterDown, afterEnd, afterUp, afterHome };
         })()`,
       );
-      assert.equal(roving.afterDown, 'agents', 'vertical rail ArrowDown advances Chat -> Agents');
+      assert.equal(roving.afterDown, 'drafts', 'vertical rail ArrowDown advances Chat -> Drafts');
       assert.equal(roving.afterEnd, 'settings', 'vertical rail End jumps to Settings');
       assert.equal(roving.afterUp, 'quota', 'vertical rail ArrowUp moves Settings -> Quota');
       assert.equal(roving.afterHome, 'chat', 'vertical rail Home jumps to first enabled button (Chat at root)');

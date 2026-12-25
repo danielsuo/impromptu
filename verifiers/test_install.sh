@@ -610,6 +610,21 @@ for jname, job in jobs.items():
             assert "${{" not in script, f"{jname}[{idx}] inline expression in run block"
             proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
             assert proc.returncode == 0, f"{jname}[{idx}] bash -n failed: {proc.stderr}"
+            # doctor.sh and pre_push_audit.sh invoke build_frontend.sh --check
+            # via PATH `tsc` when TSC_BIN is unset, so the pinned compiler must
+            # be installed and exported before either runs (ubuntu-24.04 ships
+            # an unpinned global `tsc`).
+            for gate in ("./verifiers/doctor.sh", "./verifiers/pre_push_audit.sh"):
+                m = re.search(rf"(?m)^[^#\n]*{re.escape(gate)}\b", script)
+                if m is None:
+                    continue
+                prefix = script[: m.start()]
+                assert re.search(r"(?m)^[^#\n]*typescript@[0-9]+\.[0-9]+\.[0-9]+", prefix), (
+                    f"{jname}[{idx}] must install pinned typescript@X.Y.Z before {gate}"
+                )
+                assert re.search(r"(?m)^\s*export\s+TSC_BIN=", prefix), (
+                    f"{jname}[{idx}] must export TSC_BIN before {gate}"
+                )
 PY
   pass "release.yml YAML schema, vX.Y.Z tag + manual triggers, permissions, 4 targets, SHA pins, zero inline \${{}}, bash -n"
 else

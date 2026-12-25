@@ -24,7 +24,7 @@ pub const MAX_TRIAGE_LIST_SCAN: usize = 500;
 pub const MAX_TRIAGE_LIST_ITEMS: usize = 200;
 
 fn source_matches_filter(binding: &FlywheelBinding, source_lc: &str, filter_lc: &str) -> bool {
-    if filter_lc == "health" {
+    let is_health = || {
         source_lc == "health"
             || source_lc.starts_with("health:")
             || binding
@@ -32,6 +32,13 @@ fn source_matches_filter(binding: &FlywheelBinding, source_lc: &str, filter_lc: 
                 .get("health_suite_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
+    };
+    if filter_lc == "health" {
+        is_health()
+    } else if filter_lc == "self" {
+        source_lc == "self"
+            || source_lc == crate::shift_left::SHIFT_LEFT_SOURCE_NAME
+            || is_health()
     } else {
         source_lc == filter_lc
     }
@@ -403,5 +410,63 @@ mod tests {
         // Single-item serializer keeps full body for mutation/conflict payloads.
         let single = serialize_triage_binding(&old_acc, &cfg, now);
         assert_eq!(single["body"].as_str().unwrap().len(), huge_body.len());
+    }
+
+    #[test]
+    fn self_source_filter_matches_self_health_and_shift_left_only() {
+        let store = impromptu_store::in_memory_store();
+        let caller = Caller::new("flywheel");
+        let cfg = FlywheelConfig::default();
+        let now = epoch_now_ms();
+        let cases = [
+            ("self", "s1", json!({})),
+            ("health", "h1", json!({})),
+            ("health:arch", "h2", json!({})),
+            (crate::shift_left::SHIFT_LEFT_SOURCE_NAME, "sl1", json!({})),
+            ("custom", "hs1", json!({"health_suite_id": "arch"})),
+            ("feedback", "fb1", json!({})),
+            ("github_issues", "gh1", json!({})),
+        ];
+        for (src, id, metadata) in cases {
+            let b = FlywheelBinding::from_source_item(
+                &SourceItem {
+                    source_name: src.into(),
+                    source_item_id: id.into(),
+                    dedup_key: format!("{src}:{id}"),
+                    item_kind: SourceItemKind::Feedback,
+                    author: "bot".into(),
+                    trusted_author: false,
+                    title: format!("Item {id}"),
+                    body: "body".into(),
+                    url: None,
+                    labels: vec![],
+                    file_scopes: vec![],
+                    revision_fingerprint: format!("rev-{id}"),
+                    head_sha: None,
+                    snapshot_id: None,
+                    priority: 2,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    metadata,
+                },
+                TriageState::Pending {
+                    re_triage_reason: None,
+                    prior_revision: None,
+                },
+                None,
+                now,
+            );
+            commit_binding_cas(&store, &caller, &b, None, None).unwrap();
+        }
+        let payload = build_triage_list_payload(&store, &cfg, Some("pending"), Some("self")).unwrap();
+        let mut ids: Vec<&str> = payload["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["source_item_id"].as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["h1", "h2", "hs1", "s1", "sl1"]);
+        assert_eq!(payload["counts"]["pending"], 5);
     }
 }

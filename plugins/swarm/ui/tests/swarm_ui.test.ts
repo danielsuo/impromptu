@@ -445,9 +445,10 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|hsl)a?\(/, `${rel} must not hardcode colors`);
     }
 
-    // Behavioral check: bindRosterRowActions registers exactly 5 root listeners regardless of row
-    // count, dispatches each row action, stops propagation before downstream <imp-list> listeners,
-    // and leaves pointerup/pointermove/pointercancel unbound.
+    // Behavioral check: bindRosterRowActions registers exactly 6 root listeners regardless of row
+    // count, dispatches each row action (agent-menu via imp-action + closed ArrowDown/ArrowUp so
+    // click never double-fires and <imp-button> Enter/Space work), stops propagation before
+    // downstream <imp-list> listeners, and leaves pointerup/pointermove/pointercancel unbound.
     const { bindRosterRowActions } = await import('../dist/agent_detail_rows.js');
     type Listener = (ev: Event) => void;
     const listeners = new Map<string, Array<{ fn: Listener; opts: AddEventListenerOptions | undefined }>>();
@@ -466,17 +467,20 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       onJumpChat: (k) => calls.push(`chat:${k}`),
       onModelChange: (k) => calls.push(`model:${k}`),
     });
-    assert.deepEqual([...listeners.keys()].sort(), ['click', 'dblclick', 'imp-change', 'keydown', 'pointerdown']);
+    assert.deepEqual([...listeners.keys()].sort(), ['click', 'dblclick', 'imp-action', 'imp-change', 'keydown', 'pointerdown']);
     assert.equal(listeners.get('pointerdown')?.[0]?.opts?.passive, true);
     let downstream = 0;
-    for (const t of ['click', 'dblclick', 'keydown', 'pointerdown', 'imp-change']) {
+    for (const t of ['click', 'dblclick', 'keydown', 'pointerdown', 'imp-action', 'imp-change']) {
       fakeList.addEventListener(t, () => { downstream += 1; });
     }
     const mkTarget = (action: string | null, key: string, extra: Record<string, unknown> = {}) => {
       const row = { dataset: { key } };
+      const attrs = (extra['attrs'] as Record<string, string> | undefined) ?? {};
       const el: Record<string, unknown> = {
         dataset: { ...(action ? { action } : {}), ...(extra['dataset'] as Record<string, string> | undefined) },
         open: Boolean(extra['open']),
+        getAttribute(name: string) { return attrs[name] ?? null; },
+        hasAttribute(name: string) { return Object.prototype.hasOwnProperty.call(attrs, name); },
         closest(sel: string) {
           if (sel === '[data-key]') return row;
           if (action && sel.includes(`"${action}"`)) return el;
@@ -502,18 +506,21 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     };
     assert.equal(fire('pointerdown', mkTarget('agent-menu', 'agent:a')).stopped, true);
     assert.equal(fire('dblclick', mkTarget('agent-menu', 'agent:a')).stopped, true);
+    assert.equal(fire('imp-action', mkTarget('agent-menu', 'agent:a')).stopped, true);
     assert.equal(fire('click', mkTarget('agent-menu', 'agent:a')).stopped, true);
+    assert.deepEqual(fire('keydown', mkTarget('agent-menu', 'agent:a', { attrs: { 'aria-expanded': 'false' } }), 'ArrowDown'), { stopped: true, prevented: true });
+    assert.deepEqual(fire('keydown', mkTarget('agent-menu', 'agent:a', { attrs: { 'aria-expanded': 'true' } }), 'ArrowDown'), { stopped: false, prevented: false });
     assert.equal(fire('click', mkTarget('open-model-quota', 'agent:a', { dataset: { model: 'm1' } })).stopped, true);
     assert.deepEqual(fire('keydown', mkTarget('jump-agent-chat', 'agent:b'), 'Enter'), { stopped: true, prevented: true });
     assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b', { open: true }), 'Escape').stopped, true);
     assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b'), 'ArrowDown').stopped, true);
     assert.equal(fire('imp-change', mkTarget('change-agent-model', 'agent:b')).stopped, true);
-    assert.equal(downstream, 0, 'row control events must not reach downstream <imp-list> listeners');
-    assert.deepEqual(calls, ['menu:agent:a', 'quota:m1', 'chat:agent:b', 'model:agent:b']);
+    assert.equal(downstream, 1, 'only already-open agent-menu ArrowDown passes through to downstream <imp-list>');
+    assert.deepEqual(calls, ['menu:agent:a', 'menu:agent:a', 'quota:m1', 'chat:agent:b', 'model:agent:b']);
     // Closed select Escape and plain row click still pass through to <imp-list>.
     assert.equal(fire('keydown', mkTarget('change-agent-model', 'agent:b', { open: false }), 'Escape').stopped, false);
     assert.equal(fire('click', mkTarget(null, 'agent:b')).stopped, false);
-    assert.equal(downstream, 2);
+    assert.equal(downstream, 3);
   });
 });
 
@@ -6537,12 +6544,22 @@ describe('Worker Stop & Resume lifecycle actions (task-156)', () => {
     assert.match(calls[1]!.url, /\/api\/roles\/pools\/reviewer\?force=true/);
     assert.deepEqual(deleted, ['pool:reviewer:0']);
 
-    // Pool row menu parity (active writable vs stopped read-only).
+    // Pool row menu parity (active writable vs stopped read-only) + manual trigger toggle/retarget.
     const menu = created.find((e) => e.dataset['part'] === 'agent-row-menu')!;
-    crud.openRowMenu(new FakeEl('button') as unknown as HTMLElement, activeRow, null);
+    assert.equal((menu as unknown as { trigger?: string }).trigger, 'manual', 'shared agent-row-menu owns manual trigger');
+    const activeBtn = new FakeEl('button') as unknown as HTMLElement;
+    crud.openRowMenu(activeBtn, activeRow, null);
+    assert.equal(menu.open, true);
     assert.deepEqual(menu.items.map((i) => i['id']).filter(Boolean), ['inspect', 'stop', 'model', 'quota', 'delete']);
+    crud.openRowMenu(activeBtn, activeRow, null);
+    assert.equal(menu.open, false, 'second openRowMenu on same anchor closes menu');
+    crud.openRowMenu(activeBtn, activeRow, null);
+    assert.equal(menu.open, true, 'third openRowMenu on same anchor reopens menu');
     const roRow = { ...stoppedRow, poolWritable: false, poolModelEditable: false };
-    crud.openRowMenu(new FakeEl('button') as unknown as HTMLElement, roRow, null);
+    const roBtn = new FakeEl('button') as unknown as HTMLElement;
+    crud.openRowMenu(roBtn, roRow, null);
+    assert.equal(menu.open, true);
+    assert.equal(menu.anchor, roBtn, 'openRowMenu on sibling anchor retargets in one step');
     assert.deepEqual(menu.items.map((i) => i['id']).filter(Boolean), ['inspect', 'resume', 'quota', 'delete']);
     assert.equal(menu.items.find((i) => i['id'] === 'delete')?.['disabled'], true);
     ac.abort();
@@ -7128,10 +7145,10 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.deepEqual(
       buildChatFilterShortcuts({ unread: true, mentions: false, working: false, waiting: false }, { unread: 2, mentions: 1, working: 0, waiting: 0 }),
       [
-        { id: 'unread', label: 'Unread', icon: 'mail', active: true, count: 2 },
-        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false, count: 1 },
-        { id: 'working', label: 'Working', icon: 'bot', active: false },
         { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: false },
+        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false, count: 1 },
+        { id: 'unread', label: 'Unread', icon: 'mail', active: true, count: 2 },
+        { id: 'working', label: 'Working', icon: 'bot', active: false },
       ],
     );
 
@@ -8597,6 +8614,13 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
     assert.equal(bubbled, 0, 'row menu trigger isolates pointerdown/click/imp-action');
 
     const rowMenu = body.findAll((e) => e.dataset['part'] === 'channel-row-menu')[0]!;
+    assert.equal((rowMenu as unknown as { trigger?: string }).trigger, 'manual', 'shared channel-row-menu owns manual trigger');
+    fwMore.dispatchEvent(new CustomEvent('imp-action', { bubbles: true }));
+    assert.equal(rowMenu.open, false, 'second imp-action on same channel trigger closes menu');
+    const arrowEv = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key: 'ArrowDown' });
+    fwMore.dispatchEvent(arrowEv);
+    assert.equal(arrowEv.defaultPrevented, true, 'closed ArrowDown opens channel row menu');
+    assert.equal(rowMenu.open, true);
     const muteItem = rowMenu.items.find((i) => i.id === 'toggle-mute')!;
     assert.equal(muteItem.label, 'Mute channel');
     // Invoke twice to prove idempotency (captures !muted = true at open time).
@@ -12924,6 +12948,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     private attrs = new Map<string, string>();
     constructor(tag: string, doc: MiniDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
     get parentNode(): MiniEl | null { return this.parentElement; }
+    get childNodes(): MiniEl[] { return this.children; }
     setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
     getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
     hasAttribute(k: string): boolean { return this.attrs.has(k); }
@@ -13078,7 +13103,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.doesNotMatch(rxCss, /:scope\[data-(?:mentions-self|unread-mention)\]\s*\{[^}]*border-inline-start/);
   });
 
-  const assertIconBadge = (badge: MiniEl, icon: 'at-sign' | 'mail', count: string, label: string): MiniEl => {
+  const assertIconBadge = (badge: MiniEl, icon: 'hourglass' | 'at-sign' | 'mail', count: string, label: string): MiniEl => {
     assert.deepEqual(badge.children.map((c) => c.tagName), ['IMP-ICON', 'SPAN'], `${label}: [imp-icon, span]`);
     const ic = badge.children[0]!;
     assert.equal(ic.getAttribute('name'), icon, `${label}: icon name`);
@@ -14012,6 +14037,456 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(routeSig.peek().thread, 't-1');
     assert.equal(routeSig.peek().q, 'ping');
     fcAc.abort();
+  });
+
+  it('enforces disjoint waiting > mention > unread priority, unified 3-sigil badges, reply_summaries parity & mark-read/Undo (task-414)', async () => {
+    const [helpers, ment, waitMod, hist, ch, feedRead, distBody, agentSync, distStatus, g, reactive] = await Promise.all([
+      import('@imp/components/message_helpers.js'),
+      import('../dist/mentions.js'),
+      import('../dist/waiting.js'),
+      import('../dist/history.js'),
+      import('../dist/channels.js'),
+      import('../dist/feed_read.js'),
+      import('../dist/message_body.js'),
+      import('../dist/agent_sync.js'),
+      import('../dist/message_status.js'),
+      import('../dist/graph.js'),
+      import('@imp/core/reactive.js'),
+    ]);
+    const { signal, computed } = reactive;
+    const now = 1_797_200_000_000;
+    const wt = (kind: 'human' | 'agent' | 'role' | 'external', id: string) => ({ kind, id, wait_target: `${kind}:${id}` });
+
+    // 1. Shared classifier (all 8 boolean combos), canonical sigil order, and syncIconCountBadge preserveDom.
+    assert.deepEqual(
+      helpers.ATTENTION_SIGIL_ORDER.map((s) => [s.bucket, s.icon, s.tone, s.variant]),
+      [
+        ['waiting', 'hourglass', 'warn', 'soft'],
+        ['mention', 'at-sign', 'warn', 'solid'],
+        ['unread', 'mail', 'accent', 'soft'],
+      ],
+    );
+    const combos: Array<[boolean, boolean, boolean, string | null]> = [
+      [true, true, true, 'waiting'],
+      [true, true, false, 'waiting'],
+      [true, false, true, 'waiting'],
+      [true, false, false, 'waiting'],
+      [false, true, true, 'mention'],
+      [false, true, false, 'unread'],
+      [false, false, true, null],
+      [false, false, false, null],
+    ];
+    for (const [w, u, m, want] of combos) {
+      assert.equal(helpers.classifyAttentionBucket(w, u, m), want, `classify(${w},${u},${m})`);
+    }
+    const doc = new MiniDoc();
+    const sharedPill = doc.createElement('imp-badge');
+    let iconDefs = 0;
+    assert.equal(helpers.syncIconCountBadge(sharedPill as never, '', 'hourglass'), false);
+    assert.equal(sharedPill.children.length, 0);
+    assert.equal(helpers.syncIconCountBadge(sharedPill as never, '3', 'hourglass', { onCreateIcon: () => { iconDefs++; } }), true);
+    assert.equal(iconDefs, 1);
+    assert.equal(sharedPill.getAttribute('dir'), null, 'omits dir unless requested');
+    const sharedIc = sharedPill.children[0]!;
+    assert.equal(helpers.syncIconCountBadge(sharedPill as never, '3', 'hourglass'), false);
+    assert.equal(helpers.syncIconCountBadge(sharedPill as never, '3', 'mail', { dir: 'ltr' }), true);
+    assert.equal(sharedPill.children[0], sharedIc);
+    assert.equal(sharedPill.getAttribute('dir'), 'ltr');
+    assert.equal(helpers.syncIconCountBadge(sharedPill as never, '3'), true);
+    assert.equal(sharedPill.children.length, 0);
+    assert.equal(sharedPill.textContent, '3');
+
+    // 2. Single-message overlap, distinct multi-message thread, read-wait + unread-mention,
+    //    task-linked waits (root-only, synced w/ waiting reply, reply-linked, terminal), non-viewer waits.
+    const mkTask = (id: string, status: string, body: Record<string, unknown>): NodeRecord => ({
+      id, version: 1, updated_at: now, owner: 'system', deleted: false,
+      tags: ['task', `status:${status}`], body: { status, ...body },
+    });
+    const nodes: NodeRecord[] = [
+      msgNode('t-mix', 1, 'human:alex', 'Mixed root', now + 1),
+      msgNode('t-rw', 2, 'human:alex', 'Read-wait root', now + 2),
+      msgNode('t-rw-r1', 3, 'agent:lead', 'Read waiting @alex', now + 3, { reply_to: 't-rw' }),
+      msgNode('t-two', 4, 'human:alex', 'Two waits root', now + 4),
+      msgNode('t-sync', 5, 'human:alex', 'Synced task root', now + 5),
+      msgNode('t-trep', 6, 'human:alex', 'Reply-task root', now + 6),
+      // Read baseline = 10
+      msgNode('m-wmu', 11, 'agent:lead', 'Need @alex now', now + 11),
+      msgNode('m-mu', 12, 'agent:lead', 'Ping @alex', now + 12),
+      msgNode('m-u', 13, 'agent:w1', 'Plain note', now + 13),
+      msgNode('m-wu', 14, 'agent:w1', 'Need input plain', now + 14),
+      msgNode('m-other', 15, 'agent:lead', 'Other wait @alex', now + 15),
+      msgNode('t-mix-r1', 16, 'agent:lead', 'Wait @alex', now + 16, { reply_to: 't-mix' }),
+      msgNode('t-mix-r2', 17, 'agent:lead', 'Mention @alex', now + 17, { reply_to: 't-mix' }),
+      msgNode('t-mix-r3', 18, 'agent:w1', 'Plain reply', now + 18, { reply_to: 't-mix' }),
+      msgNode('t-rw-r2', 19, 'agent:lead', 'Unread @alex', now + 19, { reply_to: 't-rw' }),
+      msgNode('t-task', 20, 'agent:lead', 'Task origin @alex', now + 20),
+      msgNode('t-task-r1', 21, 'agent:w1', 'Unrelated plain reply', now + 21, { reply_to: 't-task' }),
+      msgNode('t-two-r1', 22, 'agent:lead', 'Ask 1', now + 22, { reply_to: 't-two' }),
+      msgNode('t-two-r2', 23, 'agent:w1', 'Ask 2 @alex', now + 23, { reply_to: 't-two' }),
+      msgNode('t-sync-r1', 24, 'agent:lead', 'Synced ask @alex', now + 24, { reply_to: 't-sync' }),
+      msgNode('t-trep-r1', 25, 'agent:lead', 'Reply linked @alex', now + 25, { reply_to: 't-trep' }),
+      msgNode('t-trep-r2', 26, 'agent:w1', 'Sibling reply', now + 26, { reply_to: 't-trep' }),
+    ];
+    const workNodes = [
+      mkTask('tk-root', 'in_progress', { origin_message_id: 't-task' }),
+      mkTask('tk-root-2', 'in_progress', { origin_message_id: 't-task' }),
+      mkTask('tk-sync', 'in_progress', { origin_message_id: 't-sync' }),
+      mkTask('tk-rep', 'in_progress', { origin_message_id: 't-trep-r1', origin_thread_id: 't-trep' }),
+      mkTask('tk-done', 'done', { origin_message_id: 'm-other' }),
+    ];
+    const graph = g.projectStoreGraph(nodes, [], { selfId: 'alex' });
+    const ac = new AbortController();
+    const bus = {};
+    const locals = new Map<string, ReturnType<typeof signal<unknown>>>();
+    const fakeState = {
+      sync: signal({ storeId: 'default' }),
+      local: (_s: string, k: string, fb: unknown) => {
+        let s = locals.get(k);
+        if (!s) locals.set(k, (s = signal(fb)));
+        return s;
+      },
+    };
+    const wStore = waitMod.acquireWaitingStore(bus);
+    wStore.applySnapshot({
+      asOfSeq: 1,
+      items: [
+        // Multiple viewer waits on m-wmu count once.
+        { nodeId: 'm-wmu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex'), wt('human', 'owner')] },
+        { nodeId: 'm-wu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('role', 'human')] },
+        { nodeId: 'm-other', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('agent', 'alex'), wt('human', 'bob'), wt('role', 'lead'), wt('external', 'ci')] },
+        { nodeId: 't-mix-r1', version: 1, kind: 'message', threadId: 't-mix', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 't-rw-r1', version: 1, kind: 'message', threadId: 't-rw', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'tk-root', version: 1, kind: 'task', linkedMessageIds: ['t-task'], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'tk-root-2', version: 1, kind: 'task', linkedMessageIds: ['t-task'], waitingOn: [wt('role', 'human')] },
+        { nodeId: 't-two-r1', version: 1, kind: 'message', threadId: 't-two', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 't-two-r2', version: 1, kind: 'message', threadId: 't-two', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 't-sync-r1', version: 1, kind: 'message', threadId: 't-sync', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'tk-sync', version: 1, kind: 'task', linkedMessageIds: ['t-sync'], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'tk-rep', version: 1, kind: 'task', linkedMessageIds: ['t-trep', 't-trep-r1'], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'tk-done', version: 1, kind: 'task', linkedMessageIds: ['m-other'], waitingOn: [wt('human', 'alex')] },
+      ],
+    });
+    const proj = waitMod.projectWaiting({
+      messagesById: graph.messagesById,
+      workNodes,
+      derivedByMessage: new Map([['t-trep-r1', [{ id: 'tk-rep', status: 'in_progress' }]]]),
+      derivedByThread: new Map([['t-trep', [{ id: 'tk-rep', status: 'in_progress' }]]]),
+      storeState: wStore.state.value,
+      selfId: 'alex',
+    });
+    assert.deepEqual([...(proj.viewerByThread.get('m-wmu') ?? [])], ['m-wmu']);
+    assert.deepEqual([...(proj.viewerByThread.get('t-task') ?? [])], ['t-task']);
+    assert.deepEqual([...(proj.viewerByThread.get('t-two') ?? [])].sort(), ['t-two-r1', 't-two-r2']);
+    assert.deepEqual([...(proj.viewerByThread.get('t-sync') ?? [])], ['t-sync-r1'], 'synced task wait does not double-count waiting reply');
+    assert.deepEqual([...(proj.viewerByThread.get('t-trep') ?? [])], ['t-trep-r1'], 'reply-linked task suppresses only linked reply');
+    assert.equal(proj.viewerIds.has('m-other'), false, 'non-viewer waits and done task excluded');
+
+    const tracker = ch.createBusUnreadTracker(bus, fakeState as never, ac.signal);
+    const vis = ch.buildVisibleChannels([], []);
+    const snap = {
+      messagesById: graph.messagesById, headSeq: graph.headSeq, complete: true,
+      watermark: 10, selfId: 'alex', registered: [], workNodes,
+    };
+    const chCounts = tracker.update(snap, vis, 'main', false);
+    // Waiting (9): m-wmu, m-wu, t-mix-r1, t-rw-r1 (read), t-task, t-two-r1, t-two-r2, t-sync-r1, t-trep-r1 (8 unread).
+    // Mention (4): m-mu, m-other, t-mix-r2, t-rw-r2.
+    // Unread  (4): m-u, t-mix-r3, t-task-r1, t-trep-r2.
+    assert.equal(ment.getWaitingCounts(chCounts).get('main'), 9);
+    assert.equal(ment.getUnreadMentions(chCounts).get('main'), 4);
+    assert.equal(chCounts.get('main'), 8, 'disjoint M + U = 8');
+    assert.equal(ment.getWaitingUnread(chCounts).get('main'), 8, '8 unread waiting msgs tracked for Mark as read');
+    assert.equal(ment.getRawUnreadCount(chCounts, 'main'), 16, 'all 16 post-baseline msgs remain genuinely unread');
+
+    // Per-root disjoint reply counts & countRootAttention match channel totals with 0 mismatch.
+    const thStore = distStatus.acquireThreadReadStore(bus);
+    const chStore = hist.acquireChannelReadStore(bus);
+    const repCounts = feedRead.computeFeedThreadUnread(graph, thStore, 10, '', 'alex', (r) => r, 'main', proj.viewerIds);
+    const perRoot = (id: string) => agentSync.countRootAttention(
+      graph.messagesById.get(id)!, null, 'alex', repCounts, chStore.cursorFor('main', 10), thStore, proj,
+    );
+    assert.deepEqual(perRoot('m-wmu'), { waiting: 1, mention: 0, unread: 0 });
+    assert.deepEqual(perRoot('m-mu'), { waiting: 0, mention: 1, unread: 0 });
+    assert.deepEqual(perRoot('m-u'), { waiting: 0, mention: 0, unread: 1 });
+    assert.deepEqual(perRoot('m-wu'), { waiting: 1, mention: 0, unread: 0 });
+    assert.deepEqual(perRoot('m-other'), { waiting: 0, mention: 1, unread: 0 });
+    assert.deepEqual(perRoot('t-mix'), { waiting: 1, mention: 1, unread: 1 });
+    assert.deepEqual(perRoot('t-rw'), { waiting: 1, mention: 1, unread: 0 });
+    assert.deepEqual(perRoot('t-task'), { waiting: 1, mention: 0, unread: 1 });
+    assert.deepEqual(perRoot('t-two'), { waiting: 2, mention: 0, unread: 0 });
+    assert.deepEqual(perRoot('t-sync'), { waiting: 1, mention: 0, unread: 0 });
+    assert.deepEqual(perRoot('t-trep'), { waiting: 1, mention: 0, unread: 1 });
+
+    // 3. State transitions: clear wait -> mention/unread; mark read -> keeps waiting; Undo; clear after read -> 0.
+    const sBus = {};
+    const sLocals = new Map<string, ReturnType<typeof signal<unknown>>>();
+    const sState = {
+      sync: signal({ storeId: 'default' }),
+      local: (_s: string, k: string, fb: unknown) => {
+        let s = sLocals.get(k);
+        if (!s) sLocals.set(k, (s = signal(fb)));
+        return s;
+      },
+    };
+    const sGraph = g.projectStoreGraph([
+      msgNode('s0', 1, 'human:alex', 'Base', now + 1),
+      msgNode('s-wmu', 2, 'agent:lead', 'Ask @alex', now + 2),
+    ], [], { selfId: 'alex' });
+    const sSnap = { messagesById: sGraph.messagesById, headSeq: 2, complete: true, watermark: 1, selfId: 'alex', registered: [] };
+    const sWait = waitMod.acquireWaitingStore(sBus);
+    const sTracker = ch.createBusUnreadTracker(sBus, sState as never, ac.signal);
+    // Unloaded WaitingStore fallback: mention=1, waiting=0.
+    const sUnloaded = sTracker.update(sSnap, vis, 'main', false);
+    assert.deepEqual([ment.getWaitingCounts(sUnloaded).get('main') ?? 0, ment.getUnreadMentions(sUnloaded).get('main') ?? 0, sUnloaded.get('main') ?? 0], [0, 1, 1]);
+    // Open wait -> waiting=1, mention=0, unread=0, rawUnread=1 (Mark as read stays reachable!).
+    sWait.applySnapshot({ asOfSeq: 1, items: [{ nodeId: 's-wmu', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] }] });
+    const sWaiting = sTracker.update(sSnap, vis, 'main', false);
+    hist.setBusChannelUnread(sBus, sWaiting);
+    assert.equal(sWaiting.size, 0);
+    assert.equal(ment.getWaitingCounts(sWaiting).get('main'), 1);
+    assert.equal(ment.getUnreadMentions(sWaiting).get('main') ?? 0, 0);
+    assert.equal(hist.getBusChannelRawUnread(sBus, 'main'), 1);
+    assert.equal(feedRead.countFeedChannelUnread(0, sGraph.omniMessages, undefined, sBus, 'main'), 1);
+    // Clear wait while unread -> downgrades to mention=1.
+    sWait.ingestEvent({ kind: 'wait.resolved', seq: 2, target: 's-wmu', payload: { node_id: 's-wmu', wait_target: 'human:alex' } });
+    const sDown = sTracker.update(sSnap, vis, 'main', false);
+    assert.deepEqual([ment.getWaitingCounts(sDown).get('main') ?? 0, ment.getUnreadMentions(sDown).get('main') ?? 0, sDown.get('main') ?? 0], [0, 1, 1]);
+    // Re-open wait, markAllRead -> waiting=1 preserved, rawUnread=0; Undo restores rawUnread=1.
+    sWait.ingestEvent({ kind: 'wait.opened', seq: 3, target: 's-wmu', payload: { node_id: 's-wmu', wait_target: 'human:alex' } });
+    const sChStore = hist.acquireChannelReadStore(sBus);
+    const sThStore = distStatus.acquireThreadReadStore(sBus);
+    const prevCh = sChStore.state.peek(), prevTh = sThStore.state.peek();
+    const sMarked = sTracker.markAllRead!(sSnap, vis);
+    assert.equal(sMarked.size, 0);
+    assert.equal(ment.getWaitingCounts(sMarked).get('main'), 1, 'markAllRead keeps active waiting');
+    assert.equal(ment.getRawUnreadCount(sMarked, 'main'), 0);
+    sChStore.restore(prevCh); sThStore.restore(prevTh);
+    assert.equal(ment.getRawUnreadCount(sTracker.update(sSnap, vis, 'main', false), 'main'), 1, 'Undo restores underlying unread');
+    // Mark read again, then resolve wait -> 0/0/0 (no stale unread).
+    sTracker.markChannelRead!(sSnap, vis, 'main');
+    sWait.ingestEvent({ kind: 'wait.resolved', seq: 4, target: 's-wmu', payload: { node_id: 's-wmu', wait_target: 'human:alex' } });
+    const sGone = sTracker.update(sSnap, vis, 'main', false);
+    assert.deepEqual([ment.getWaitingCounts(sGone).get('main') ?? 0, ment.getRawUnreadCount(sGone, 'main')], [0, 0]);
+
+    // 4. Unhydrated reply_summaries parity (ledger + read waiting + missing threadId + ingestEvent + legacy lastReplyId).
+    const base = 1_797_300_000_000;
+    const sumMap = new Map([
+      ['sr-1', {
+        count: 4, lastReplyAt: base + 400, lastReplyId: 'sr-1-r4', authors: ['agent:lead', 'agent:w1'],
+        replies: [
+          { id: 'sr-1-r1', seq: base + 50, author: 'agent:lead', mentions: ['alex'] }, // read, waiting
+          { id: 'sr-1-r2', seq: base + 200, author: 'agent:lead', mentions: ['alex'] }, // unread, waiting (via ingestEvent)
+          { id: 'sr-1-r3', seq: base + 300, author: 'agent:lead', mentions: ['alex'] }, // unread mention
+          { id: 'sr-1-r4', seq: base + 400, author: 'agent:w1' }, // unread plain
+        ],
+      }],
+      ['sr-2', { count: 1, lastReplyAt: base + 500, lastReplyId: 'sr-2-r1', authors: ['agent:lead'] }],
+    ]);
+    const sumGraph = g.projectStoreGraph([
+      msgNode('sr-1', base + 10, 'human:alex', 'Summary root 1', base + 10),
+      msgNode('sr-2', base + 20, 'human:alex', 'Summary root 2', base + 20),
+    ], [], { selfId: 'alex', replySummaries: sumMap });
+    const sumBus = {};
+    const sumLocals = new Map<string, ReturnType<typeof signal<unknown>>>();
+    const sumState = {
+      sync: signal({ storeId: 'default' }),
+      local: (_s: string, k: string, fb: unknown) => {
+        let s = sumLocals.get(k);
+        if (!s) sumLocals.set(k, (s = signal(fb)));
+        return s;
+      },
+    };
+    const sumWait = waitMod.acquireWaitingStore(sumBus);
+    sumWait.applySnapshot({
+      asOfSeq: 1,
+      items: [
+        { nodeId: 'sr-1-r1', version: 1, kind: 'message', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+        { nodeId: 'sr-2-r1', version: 1, kind: 'message', threadId: 'sr-2', linkedMessageIds: [], waitingOn: [wt('human', 'alex')] },
+      ],
+    });
+    sumWait.ingestEvent({ kind: 'wait.opened', seq: 2, target: 'sr-1-r2', payload: { node_id: 'sr-1-r2', wait_target: 'human:alex' } });
+    const sumProj = waitMod.projectWaiting({
+      messagesById: sumGraph.messagesById, replySummaries: sumMap, storeState: sumWait.state.value, selfId: 'alex',
+    });
+    assert.deepEqual([...(sumProj.viewerByThread.get('sr-1') ?? [])].sort(), ['sr-1-r1', 'sr-1-r2']);
+    const sumTracker = ch.createBusUnreadTracker(sumBus, sumState as never, ac.signal);
+    const sumCounts = sumTracker.update({
+      messagesById: sumGraph.messagesById, headSeq: base + 500, complete: true,
+      watermark: base + 100, selfId: 'alex', registered: [], replySummaries: sumMap,
+    }, vis, 'main', false);
+    assert.equal(ment.getWaitingCounts(sumCounts).get('main'), 3);
+    assert.equal(ment.getUnreadMentions(sumCounts).get('main'), 1);
+    assert.equal(sumCounts.get('main'), 2, 'sr-1-r3 mention + sr-1-r4 plain');
+    assert.equal(ment.getWaitingUnread(sumCounts).get('main'), 2, 'sr-1-r2 + sr-2-r1 unread waiting');
+    // Unread-waiting-only summary thread still keeps computeFeedThreadUnread rawUnread = 1 for Mark as read.
+    const sumRep = feedRead.computeFeedThreadUnread(
+      sumGraph, distStatus.acquireThreadReadStore(sumBus), base + 100, '', 'alex', (r) => r, 'main', sumProj.viewerIds,
+    );
+    assert.equal(sumRep.get('sr-2') ?? 0, 0);
+    assert.equal(ment.getRawUnreadCount(sumRep, 'sr-2'), 1);
+
+    // 5. 3-sigil preserveDom on 0-reply & multi-reply root rows, thread header, and channel drawer rows.
+    const zMsg = graph.messagesById.get('m-wmu')!;
+    const zArt = distBody.renderStreamRow(
+      doc as never,
+      { kind: 'message', key: 'm-wmu', message: zMsg, compact: false },
+      {
+        getKnowledge: () => new Map(),
+        getUnreadReplies: () => 0,
+        getUnreadMentions: () => 0,
+        getWaitingCount: () => 1,
+        includeRootUnread: true,
+        onOpenThread: () => {},
+        signal: ac.signal,
+      } as never,
+      { inThread: false, nowMs: now },
+    ) as unknown as MiniEl;
+    zArt.dataset['hasWaiting'] = 'true'; // owned by waiting.ts for .swarm-entry-waiting
+    const zBar = zArt.findAll('swarm-reply-bar')[0]!;
+    assert.equal(zArt.findAll('swarm-reply-action').length, 0);
+    assert.equal(zArt.dataset['hasReplies'], undefined, '0-reply root omits data-has-replies');
+    assert.equal(zArt.dataset['hasBar'], 'true');
+    assert.equal(zArt.dataset['hasWait'], 'true');
+    assert.equal(zBar.findAll('swarm-reply-count')[0]!.hidden, true, '0-reply hides count label');
+    const zW = zBar.findAll('swarm-reply-waiting')[0]!;
+    assert.equal(zW.tone, 'warn');
+    assert.equal(zW.variant, 'soft');
+    const zWIc = assertIconBadge(zW, 'hourglass', '1', '0-reply waiting');
+    assert.equal(zBar.getAttribute('aria-label'), 'Open thread, 1 waiting on you');
+    // Downgrade waiting -> mention -> unread preserves .swarm-reply-bar & badge/icon DOM.
+    assert.equal(distBody.applyEntryReplyUnread(zArt as never, 1, now, 1, 0, true), true);
+    assert.equal(zArt.findAll('swarm-reply-bar')[0], zBar);
+    assert.equal(zW.hidden, true);
+    assert.equal(zW.children[0], zWIc);
+    assert.equal(zArt.dataset['hasWait'], undefined);
+    assert.equal(zArt.dataset['hasWaiting'], 'true', 'does not clobber waiting.ts data-has-waiting');
+    const zM = zBar.findAll('swarm-reply-mention')[0]!;
+    const zMIc = assertIconBadge(zM, 'at-sign', '1', '0-reply mention');
+    assert.equal(distBody.applyEntryReplyUnread(zArt as never, 1, now, 0, 0, true), true);
+    assert.equal(zArt.findAll('swarm-reply-bar')[0], zBar);
+    assert.equal(zM.hidden, true);
+    assert.equal(zM.children[0], zMIc);
+    const zU = zBar.findAll('swarm-reply-unread')[0]!;
+    assertIconBadge(zU, 'mail', '1', '0-reply unread');
+    assert.deepEqual(zBar.children.map((c) => c.className), ['swarm-reply-waiting', 'swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+    // Clear to 0/0/0 restores .swarm-reply-action.
+    assert.equal(distBody.applyEntryReplyUnread(zArt as never, 0, now, 0, 0, true), true);
+    assert.equal(zArt.findAll('swarm-reply-bar').length, 0);
+    assert.equal(zArt.findAll('swarm-reply-action').length, 1);
+    assert.equal(zArt.dataset['hasBar'], undefined);
+
+    // Multi-reply reverse arrival (unread -> mention -> waiting) + 99+ cap + includeRoot clamp.
+    const mArt = doc.createElement('article');
+    const mBar = doc.createElement('imp-button');
+    const mCnt = doc.createElement('span');
+    mCnt.className = 'swarm-reply-count';
+    mBar.appendChild(mCnt);
+    ment.updateReplyBarEl(mArt as never, mBar as never, { replyCount: 1, replyAuthors: [], lastReplyAt: null }, 2, now, 0, 0, true);
+    assert.equal(mBar.dataset['unreadCount'], '2', 'includeRoot allows replyCount + 1');
+    ment.updateReplyBarEl(mArt as never, mBar as never, { replyCount: 300, replyAuthors: ['lead'], lastReplyAt: null }, 200, now, 100, 120);
+    assert.deepEqual(mBar.children.map((c) => c.className), ['swarm-reply-waiting', 'swarm-reply-mention', 'swarm-reply-unread', 'swarm-reply-count']);
+    assertIconBadge(mBar.children[0]!, 'hourglass', '99+', 'reply waiting cap');
+    assertIconBadge(mBar.children[1]!, 'at-sign', '99+', 'reply mention cap');
+    assertIconBadge(mBar.children[2]!, 'mail', '99+', 'reply unread cap');
+    assert.equal(mBar.getAttribute('aria-label'), 'Open thread, 300 replies, 120 waiting on you, 100 unread mentions, 100 other unread, from lead');
+
+    // Thread header 3-sigil + disjoint syncThreadUnreadView (data-part avoids thread-waiting collision).
+    const tHdr = doc.createElement('header');
+    const tWrap = doc.createElement('section');
+    const tU = doc.createElement('imp-badge');
+    tU.className = 'swarm-thread-unread';
+    tHdr.appendChild(tU);
+    const tFeed = doc.createElement('div');
+    const mixReplies = graph.repliesByRoot.get('t-mix')!;
+    const tMentIds = ment.syncThreadUnreadView(
+      tU as never, tWrap as never, tFeed as never, 3, new Set(), mixReplies, { s: 10, f: true }, 'alex',
+      graph.messagesById, new Set(['t-mix-r1']), 1,
+    );
+    assert.deepEqual([...tMentIds], ['t-mix-r2']);
+    assert.deepEqual(tHdr.children.map((c) => c.className), ['swarm-thread-waiting', 'swarm-thread-mention', 'swarm-thread-unread']);
+    assert.equal(tHdr.children[0]!.dataset['part'], 'thread-waiting-badge');
+    const tWIc = assertIconBadge(tHdr.children[0]!, 'hourglass', '1', 'thread waiting');
+    assertIconBadge(tHdr.children[1]!, 'at-sign', '1', 'thread mention');
+    assertIconBadge(tHdr.children[2]!, 'mail', '1', 'thread unread');
+    assert.deepEqual([tWrap.dataset['waitingCount'], tWrap.dataset['mentionCount'], tWrap.dataset['unreadCount']], ['1', '1', '2']);
+    // Reading thread keeps waiting=1 visible and preserves icon.
+    ment.syncThreadUnreadView(tU as never, tWrap as never, tFeed as never, 0, tMentIds, undefined, undefined, 'alex', undefined, new Set(['t-mix-r1']), 1);
+    assert.equal(tHdr.children[0]!.hidden, false);
+    assert.equal(tHdr.children[0]!.children[0], tWIc);
+    assert.equal(tHdr.children[1]!.hidden, true);
+    assert.equal(tHdr.children[2]!.hidden, true);
+
+    // Channel drawer row 3-sigil order & waiting-only visibility.
+    const cRow = doc.createElement('imp-row');
+    const cTrail = doc.createElement('span');
+    const cMute = doc.createElement('imp-icon');
+    const cBadge = doc.createElement('imp-badge');
+    cBadge.className = 'swarm-channel-badge';
+    cTrail.append(cMute, cBadge);
+    const cEntry = { row: cRow as never, trailing: cTrail as never, muteIcon: cMute as never, badge: cBadge as never, unread: -1, muted: false, ariaLabel: '' };
+    const fmt = (n: number) => (n > 99 ? '99+' : String(n));
+    ment.syncChannelRowBadges(cEntry, 'main', 'Direct.', 3, 1, fmt, false, '', 2);
+    assert.deepEqual(cTrail.children.slice(1).map((c) => c.className), ['swarm-channel-waiting', 'swarm-channel-mention', 'swarm-channel-badge']);
+    const cWIc = assertIconBadge(cTrail.children[1]!, 'hourglass', '2', 'channel waiting');
+    assert.equal(cRow.getAttribute('aria-label'), 'main, 2 waiting on you, 1 unread mention, 2 other unread — Direct.');
+    ment.syncChannelRowBadges(cEntry, 'main', 'Direct.', 0, 0, fmt, false, '', 2);
+    assert.equal(cTrail.hidden, false, 'waiting-only keeps trailing visible');
+    assert.equal(cTrail.children[1]!.children[0], cWIc);
+    ment.syncChannelRowBadges(cEntry, 'main', 'Direct.', 0, 0, fmt, false, '', 0);
+    assert.equal(cTrail.hidden, true);
+    assert.equal(cTrail.children[1]!.hidden, true);
+
+    // 6. createFeedFilterController disjoint filter matching & shortcut counts (0 mismatch with channel chips).
+    const fcBox = {
+      id: '', className: '', size: 'sm', placeholder: '', value: '', open: false, hidden: true, observed: true,
+      shortcuts: [] as Array<{ id: string; icon?: string; active: boolean; count?: number }>,
+      activeShortcuts: [] as string[],
+      inputElement: {},
+      setAttribute: () => {},
+      addEventListener: () => {},
+      toggleShortcut: () => false,
+      focus: () => {},
+    };
+    const fParams = signal<Record<string, unknown>>({ view: 'chat', q: '', filter: '' });
+    const fBus = Object.assign(bus, {
+      route: signal({ view: 'chat', channel: '', thread: '', q: '', filter: '', status: 'all', focus: '', agent: '', human: '', tab: 'models' }),
+    });
+    const repSig = signal(repCounts);
+    const fc = agentSync.createFeedFilterController({
+      doc: { defaultView: null, activeElement: null, createElement: () => fcBox, addEventListener: () => {} } as never,
+      wrap: { dataset: {}, closest: () => ({}), dispatchEvent: () => true } as never,
+      bar: { hidden: true } as never,
+      ctx: {
+        signal: ac.signal, owner: undefined,
+        params: { subscribe: () => () => {} },
+        state: { ...fakeState, query: () => signal({ items: [] }) },
+        dispatch: async () => ({ ok: true }),
+      } as never,
+      bus: fBus as never,
+      paramsSig: fParams as never,
+      inChatSig: signal(true),
+      activeThreadSig: signal(''),
+      taskQuery: signal({ items: workNodes }) as never,
+      getWaitingByThread: () => proj.byThread,
+      trackWaiting: true,
+    });
+    fc.start(() => ({
+      messages: graph.omniMessages, graph, wm: null, selfId: 'alex', activeChannel: 'main', unreadReplies: repSig,
+    }));
+    assert.equal(fc.waitingCountSig.value, 9);
+    assert.deepEqual(
+      fcBox.shortcuts.map((s) => [s.id, s.icon, s.count ?? 0]),
+      [['waiting', 'hourglass', 9], ['mentions', 'at-sign', 4], ['unread', 'mail', 4], ['working', 'bot', 3]],
+    );
+    const filtered = computed(() => fc.filterMessages({
+      messages: graph.omniMessages, graph, wm: null, selfId: 'alex', activeChannel: 'main', unreadReplies: repSig,
+    }).filtered.map((m: { id: string }) => m.id).sort());
+    fParams.value = { view: 'chat', q: '', filter: 'waiting' };
+    assert.deepEqual(filtered.value, ['m-wmu', 'm-wu', 't-mix', 't-rw', 't-sync', 't-task', 't-trep', 't-two']);
+    fParams.value = { view: 'chat', q: '', filter: 'mentions' };
+    assert.deepEqual(filtered.value, ['m-mu', 'm-other', 't-mix', 't-rw']);
+    fParams.value = { view: 'chat', q: '', filter: 'unread' };
+    assert.deepEqual(filtered.value, ['m-u', 't-mix', 't-task', 't-trep']);
+    ac.abort();
   });
 });
 
@@ -17561,5 +18036,190 @@ describe('M0.1: zero boot message/reaction/catalog scans + lazy omnibox & embedd
       ac.abort();
       state.dispose();
     }
+  });
+
+  it('[task-399] rejects unknown explicit channels fail-closed, isolates non-Chat activeChannel, and exposes composer.getChannels + > insertText', async () => {
+    const ch = await import('../channels.ts');
+    const { queryNodes } = await import('../bus.ts');
+    const { signal } = await import('@imp/core/reactive.js');
+    const now = Date.now();
+    const chNodes: NodeRecord[] = [
+      { id: 'channel:ops', tags: ['channel', 'user_channel', 'channel:ops'], owner: 'human:alice', body: { name: 'ops', label: 'ops', description: 'Ops', source: 'user' }, version: 1, updated_at: 10 },
+      { id: 'channel:imp::flywheel', tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'], owner: 'system', body: { name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', source: 'plugin', enabled: true, show_in_chat: true }, version: 1, updated_at: 20 },
+      { id: 'channel:imp::hidden', tags: ['channel', 'plugin_channel', 'channel:imp::hidden'], owner: 'system', body: { name: 'imp::hidden', label: 'imp::hidden', plugin: 'hidden', source: 'plugin', enabled: true, show_in_chat: false }, version: 1, updated_at: 30 },
+    ];
+    const registered = ch.projectPluginChannels(chNodes);
+    const userChannels = ch.projectUserChannels(chNodes);
+    const visible = ch.buildVisibleChannels(registered, userChannels);
+
+    assert.equal(ch.resolveExplicitChannel('MAIN', visible), 'main');
+    assert.equal(ch.resolveExplicitChannel(' >OPS ', visible), 'ops');
+    assert.equal(ch.resolveExplicitChannel('channel:IMP::Flywheel', visible), 'imp::flywheel');
+    for (const bad of ['typo', 'imp::hidden', 'imp::unknown', 'channel:', '>', 'ops/bad', '__proto__']) {
+      assert.equal(ch.resolveExplicitChannel(bad, visible), null, `expected null for ${bad}`);
+      assert.throws(
+        () => ch.resolveSendChannel({ replyTo: null, explicitChannel: bad, activeChannel: 'ops', registered, userChannels, visible }),
+        /Unknown channel/,
+        `resolveSendChannel must reject explicit ${bad}`,
+      );
+    }
+    assert.equal(
+      ch.resolveSendChannel({ replyTo: null, explicitChannel: 'main', activeChannel: 'ops', registered, userChannels, visible }),
+      'main',
+    );
+    assert.equal(
+      ch.resolveSendChannel({ replyTo: null, explicitChannel: 'IMP::Flywheel', activeChannel: 'main', registered, userChannels, visible }),
+      'imp::flywheel',
+    );
+    // Thread parent still wins when replying to an existing message.
+    assert.equal(
+      ch.resolveSendChannel({
+        replyTo: 'm-ops', explicitChannel: 'legacy-unreg', activeChannel: 'main', registered, userChannels, visible,
+        lookupMessage: () => ({ tags: ['message', 'channel:ops'], channel: 'ops', about: [], rootId: 'm-ops' }),
+      }),
+      'ops',
+    );
+
+    // registerWorkbenchPlugin (even registered BEFORE registerWidgets) exposes live composer.getChannels() + scopeParam,
+    // and swarm.message.send never bleeds hidden bus.activeChannel onto non-Chat views or falls back on unknown channels.
+    const transport = createMemoryTransport({ storeId: 'default' });
+    await transport.commit({
+      storeId: 'default',
+      clientOpId: 'seed-t399',
+      preconditions: [],
+      ops: [
+        ...chNodes.map((n) => ({ PutNode: { id: n.id, tags: [...n.tags], body: n.body } })),
+        { PutNode: { id: 'm-root-main', tags: ['message'], body: { body: 'root', author: 'human:alice', created_at: now - 1000 } } },
+      ],
+    }, new AbortController().signal);
+    const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 5 });
+    const ac = new AbortController();
+    const docStub = { defaultView: null, addEventListener: () => {}, dispatchEvent: () => true } as unknown as Document;
+    const viewSig = signal('chat');
+    const dispatcher = createDispatcher();
+    const reg = createWidgetRegistry({ dispatcher });
+    let capturedComposer: { scopeParam?: string; getChannels?: () => readonly { id: string; label: string }[] } | null = null;
+    const disposeWb = swarm.registerWorkbenchPlugin({
+      document: docStub,
+      navigateView: () => {},
+      registerPlugin: (c) => { capturedComposer = c.composer; return () => {}; },
+    });
+    swarm.registerWidgets(reg, {
+      state,
+      document: docStub,
+      signal: ac.signal,
+      view: viewSig,
+      getViewerUserName: () => 'alice',
+      registerCommand: (spec, sig) => dispatcher.registerCommand(null, spec, sig ?? ac.signal),
+    });
+    const bus = msgBody.acquireSwarmBus(docStub, ac.signal);
+    const msgs = queryNodes(state, undefined, ac.signal, ['message']);
+    try {
+      for (let i = 0; i < 40 && ((capturedComposer?.getChannels?.().length ?? 0) < 3 || msgs.peek().items.length < 1); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(capturedComposer?.scopeParam, 'channel');
+      assert.deepEqual(capturedComposer?.getChannels?.().map((c) => c.id), ['main', 'ops', 'imp::flywheel']);
+
+      bus.activeChannel.value = 'ops';
+      // On chat without explicit channel -> activeChannel ('ops').
+      const rChat = await dispatcher.dispatch('swarm.message.send', { id: 'm-c1', body: 'in ops', sourceView: 'chat' }, { source: 'omnibox' });
+      assert.equal(rChat.ok, true);
+      assert.equal(state.node('m-c1').peek()?.body['channel'], 'ops');
+
+      // On non-chat view with hidden bus.activeChannel = 'ops' -> main (even without explicit channel).
+      viewSig.value = 'settings';
+      const rOff = await dispatcher.dispatch('swarm.message.send', { id: 'm-c2', body: 'from settings', sourceView: 'settings' }, { source: 'omnibox' });
+      assert.equal(rOff.ok, true);
+      assert.deepEqual(state.node('m-c2').peek()?.tags, ['message', 'view:settings']);
+      assert.equal(state.node('m-c2').peek()?.body['channel'], undefined);
+
+      // Explicit override from non-chat view routes to canonical channel; unknown/hidden fails closed.
+      const rOv = await dispatcher.dispatch('swarm.message.send', { id: 'm-c3', body: 'to fw', channel: 'IMP::Flywheel', sourceView: 'v_ops' }, { source: 'omnibox' });
+      assert.equal(rOv.ok, true);
+      assert.deepEqual(state.node('m-c3').peek()?.tags, ['channel:imp::flywheel', 'message', 'view:v_ops']);
+      for (const bad of ['typo', 'imp::hidden']) {
+        const rBad = await dispatcher.dispatch('swarm.message.send', { id: `m-bad-${bad}`, body: 'nope', channel: bad, sourceView: 'settings' }, { source: 'omnibox' });
+        assert.equal(rBad.ok, false, `expected swarm.message.send to reject ${bad}`);
+        assert.equal(state.node(`m-bad-${bad}`).peek(), undefined);
+      }
+
+      // Reply to an existing parent node resolves parent channel before validating explicitChannel.
+      const rRep = await dispatcher.dispatch('swarm.message.send', { id: 'm-c4', body: 'reply', replyTo: 'm-root-main', channel: 'legacy-unreg' }, { source: 'omnibox' });
+      assert.equal(rRep.ok, true);
+      assert.equal(state.node('m-c4').peek()?.body['channel'], undefined);
+
+      // createSwarmGoProvider sets insertText `><id> ` for Tab completion while keeping onSelect navigation.
+      const goProv = swarm.createSwarmGoProvider(state, { signal: ac.signal, document: docStub, view: viewSig, omniboxConfig: { enabled: true } });
+      const goItems = await goProv.query({ trigger: '>', query: '', target: null, signal: ac.signal });
+      assert.deepEqual(goItems.map((i) => i.insertText), ['>main ', '>ops ', '>imp::flywheel ']);
+    } finally {
+      disposeWb();
+      ac.abort();
+      state.dispose();
+    }
+  });
+});
+
+describe('Chat single-layer spacing, alignment & compact action-pill CSS contract (task-412)', () => {
+  it('collapses double entry/message padding, keeps shared tokens & net-smaller Swarm CSS, and preserves decoupled coarse hit-slop', () => {
+    const read = (rel: string): string =>
+      readFileSync(join(SWARM_UI_ROOT, '../../..', rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const msgCss = read('ui/components/message.css');
+    const compFeedCss = read('ui/components/feed.css');
+    const feedCss = read('plugins/swarm/ui/feed.css');
+    const threadCss = read('plugins/swarm/ui/thread.css');
+    const provCss = read('plugins/swarm/ui/provenance.css');
+    const rxCss = read('plugins/swarm/ui/reactions.css');
+    const actCss = read('plugins/swarm/ui/activity_preview.css');
+
+    // Shared <imp-message> & <imp-feed> defaults use density-scaled --imp-space-* tokens.
+    const msgScope = /@scope\s*\(imp-message\)\s*\{\s*:scope\s*\{([^}]*)\}/.exec(msgCss)?.[1] ?? '';
+    assert.match(msgScope, /--_p:\s*var\(--imp-space-3\);/);
+    assert.match(msgScope, /--_g:\s*var\(--imp-space-2\);/);
+    assert.match(msgScope, /column-gap:\s*var\(--_g\);/);
+    assert.match(msgScope, /row-gap:\s*var\(--imp-space-0h\);/);
+    assert.match(msgScope, /padding-block:\s*calc\(var\(--imp-space-1\)\s*\+\s*var\(--imp-space-0h\)\);/);
+    assert.match(msgScope, /padding-inline:\s*var\(--_p\);/);
+    assert.match(msgCss, /padding-inline-start:\s*calc\(var\(--_p\)\s*-\s*2px\);/);
+    assert.match(msgCss, /@scope\s*\(imp-message,\s*imp-feed,\s*\[data-imp-select-scope\]\)\s+to\s+\(\[data-embed\]\)/);
+    assert.match(compFeedCss, /\.imp-feed-log\s*\{[^}]*padding-block-start:\s*var\(--imp-space-1\);/s);
+    assert.match(compFeedCss, /\.imp-feed-unread\s*\{[^}]*padding-block:\s*var\(--imp-space-0h\);/s);
+
+    // .swarm-entry collapses stacked inline/block padding and suppresses inner <imp-message> hover tint.
+    const entryScope = /@scope\s*\(\.swarm-entry\)\s+to\s+\(imp-frame\)\s*\{\s*:scope\s*\{([^}]*)\}/.exec(feedCss)?.[1] ?? '';
+    assert.match(entryScope, /padding-block:\s*calc\(var\(--imp-space-1\)\s*\+\s*var\(--imp-space-0h\)\);/);
+    assert.doesNotMatch(entryScope, /(?:^|[;\s])padding(?:-inline)?\s*:/);
+    assert.match(feedCss, /:scope\s*>\s*imp-message\s*\{[^}]*padding-block:\s*0;[^}]*background:\s*none;/s);
+    assert.match(feedCss, /:scope\[data-compact\]\s*\{[^}]*grid-template-columns:\s*1\.5rem\s+minmax\(0,\s*1fr\)\s+auto;/s);
+    assert.doesNotMatch(feedCss, /padding-inline-end:\s*calc\(var\(--imp-space-4\)\s*\+\s*var\(--imp-space-3\)\)/);
+    assert.doesNotMatch(feedCss, /margin-inline-start:\s*var\(--imp-space-10\)/);
+    assert.doesNotMatch(feedCss, /\.imp-feed-log\s*\{[^}]*padding-block-start:\s*var\(--imp-space-3\)/s);
+
+    // Compact action pills leave ::after hit-slop unclipped (no overflow: clip on .swarm-entry-actions).
+    const actionsRule = /\.swarm-entry-actions\s*\{([^}]*)\}/.exec(feedCss)?.[1] ?? '';
+    assert.doesNotMatch(actionsRule, /overflow\s*:\s*(?:clip|hidden)/);
+    assert.match(feedCss, /\.swarm-entry-actions\s*>\s*imp-button\s*\{[^}]*min-block-size:\s*1\.5rem;/s);
+    assert.match(feedCss, /\.swarm-entry-actions\s*>\s*imp-button::after\s*\{[^}]*var\(--imp-touch-min\)/s);
+
+    // Supporting chrome, provenance, reactions, activity & skeleton spacing stay tightened and token-driven.
+    assert.match(feedCss, /\.swarm-channel-list\s*\{[^}]*gap:\s*var\(--imp-space-2\);/s);
+    assert.match(feedCss, /\.swarm-msg-body\s*\{[^}]*gap:\s*var\(--imp-space-1\);/s);
+    assert.match(threadCss, /\.swarm-thread-header\s*\{[^}]*padding:\s*var\(--imp-space-0h\)\s+var\(--imp-space-3\);/s);
+    assert.match(threadCss, /\.swarm-replies-divider\s*\{[^}]*padding:\s*var\(--imp-space-1\)\s+var\(--imp-space-3\);/s);
+    assert.doesNotMatch(threadCss, /\.imp-message-footer/);
+    assert.doesNotMatch(provCss, /var\(--imp-space-3\)\s*\*\s*2/);
+    assert.match(provCss, /\.swarm-prov-pill[\s\S]*?padding:\s*0\s+var\(--imp-space-2\);/);
+    assert.match(rxCss, /:scope\[data-has-actions='true'\]\s+\.swarm-row-actions\s*\{[^}]*calc\(0px\s*-\s*var\(--imp-space-1\)\)/);
+    assert.match(rxCss, /:scope\[data-unread-mention\]::before\s*\{[^}]*inline-size:\s*1\.5rem;/s);
+    assert.match(actCss, /\.swarm-activity-details\s*\{[^}]*gap:\s*var\(--imp-space-2\);[^}]*padding:\s*var\(--imp-space-2\);/s);
+    assert.match(actCss, /imp-skeleton\s*\{[^}]*block-size:\s*var\(--imp-space-12\);/s);
+
+    // Combined 7-file Swarm CSS stays strictly below the 8192 B baseline (net-smaller).
+    const allCss = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css', 'reactions.css', 'activity_preview.css', 'provenance.css']
+      .map((f) => readFileSync(join(SWARM_UI_ROOT, f), 'utf8'))
+      .join('\n');
+    const allGz = gzipSync(Buffer.from(stripForGzip(allCss, true), 'utf8'), { level: 9 }).byteLength;
+    assert.ok(allGz < 8192, `expected combined Swarm CSS strictly < 8192 B, got ${allGz} B`);
   });
 });

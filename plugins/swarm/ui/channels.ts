@@ -48,7 +48,9 @@ import {
   dispatchChatCrumb,
   getBusChannelUnreadAction,
   getBusChannelWaiting,
+  getRawUnreadCount,
   getUnreadMentions,
+  getWaitingCounts,
   guardChannelUnreadToggle,
   setBusChannelUnreadToggle,
   syncChannelRowBadges,
@@ -401,7 +403,19 @@ export function createThreadCrumbEmitter(host: HTMLElement, bus: object, getVisi
   };
 }
 
-/** Resolves the outbound channel for `swarm.message.send` (thread parent wins, else explicit/active visible channel). */
+/** Resolves an explicit outbound channel against `main` and visible channels (`null` when unknown). */
+export function resolveExplicitChannel(
+  requested: string | null | undefined,
+  visible: readonly ChatChannelItem[],
+): string | null {
+  const norm = normalizeChannelParam(requested);
+  if (!norm) return null;
+  if (norm === MAIN_CHANNEL) return MAIN_CHANNEL;
+  if (norm === '__proto__' || norm === 'constructor' || norm === 'prototype') return null;
+  return visible.some((c) => c.id === norm) ? norm : null;
+}
+
+/** Resolves the outbound channel for `swarm.message.send` (thread parent wins; unknown explicit channel throws). */
 export function resolveSendChannel(opts: {
   readonly replyTo: string | null;
   readonly explicitChannel?: string | null;
@@ -420,7 +434,11 @@ export function resolveSendChannel(opts: {
     }
   }
   if (typeof opts.explicitChannel === 'string' && opts.explicitChannel.trim()) {
-    return resolveActiveChannel(opts.explicitChannel, opts.visible);
+    const resolved = resolveExplicitChannel(opts.explicitChannel, opts.visible);
+    if (!resolved) {
+      throw new Error(`Unknown channel "${opts.explicitChannel.trim().slice(0, MAX_CHANNEL_LEN)}"`);
+    }
+    return resolved;
   }
   return resolveActiveChannel(opts.activeChannel, opts.visible);
 }
@@ -437,6 +455,7 @@ export interface ChannelActivitySnapshot {
   readonly userChannels?: readonly UserChannelDescriptor[];
   readonly routedAboutIds?: ReadonlyMap<string, string>;
   readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
+  readonly workNodes?: readonly NodeRecord[];
 }
 
 export type ChannelUnreadTracker = UnreadTrackerLike<ChannelActivitySnapshot, ChatChannelItem>;
@@ -603,6 +622,7 @@ export interface ChannelListController {
   focusChannel(channelId: string): void;
   markRead(channelId: string): void;
   getUnread(channelId: string): number;
+  getRawUnread(channelId: string): number;
   getMentions(channelId: string): number;
   readonly isOpen: boolean;
   readonly element: HTMLElement | null;
@@ -702,6 +722,8 @@ export function createChannelListController(
 
   const sumUnread = (excludeId?: string): number => sumUnmutedUnread(lastUnread, mutes?.muted.peek(), excludeId);
   const sumMentions = (excludeId?: string): number => sumUnmutedUnread(getUnreadMentions(lastUnread), mutes?.muted.peek(), excludeId);
+  const waitingFor = (id: string): number =>
+    getWaitingCounts(lastUnread).get(id) || (opts.bus && unreadPublished ? 0 : (unreadToggle?.getWaitingCount?.(id) ?? 0));
 
   const syncAnchorOwner = (el: HTMLElement | null): void => {
     if (!drawer) return;
@@ -908,6 +930,21 @@ export function createChannelListController(
         e.stopPropagation();
         if (!suppressSelect && !opts.signal.aborted) opts.onRowMenu?.(moreBtn, entry.item);
       }, { signal: opts.signal });
+      moreBtn.addEventListener('keydown', (e) => {
+        if (
+          (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+          && !e.defaultPrevented
+          && !e.isComposing
+          && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+          && moreBtn.getAttribute('aria-expanded') !== 'true'
+          && !moreBtn.hasAttribute('disabled')
+          && moreBtn.getAttribute('aria-disabled') !== 'true'
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!suppressSelect && !opts.signal.aborted) opts.onRowMenu?.(moreBtn, entry.item);
+        }
+      }, { signal: opts.signal });
       container.appendChild(moreBtn);
     }
     return entry;
@@ -943,6 +980,7 @@ export function createChannelListController(
     syncChannelRowBadges(
       entry, item.label, item.description, unread, getUnreadMentions(lastUnread).get(item.id) ?? 0, formatUnreadCount, muted,
       opts.getPendingLabel?.(item.id) ?? '',
+      waitingFor(item.id),
     );
   };
 
@@ -1325,6 +1363,7 @@ export function createChannelListController(
     markRead,
     syncCrumb,
     getUnread: (id) => lastUnread.get(id) ?? 0,
+    getRawUnread: (id) => getRawUnreadCount(lastUnread, id),
     getMentions: (id) => getUnreadMentions(lastUnread).get(id) ?? 0,
     update(channels, activeChannel, inChat = true, _atBottom, hasOpenThread = false, channelsReady = true) {
       const prevCount = lastChannels.length;

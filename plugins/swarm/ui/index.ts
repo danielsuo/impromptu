@@ -197,7 +197,9 @@ export interface SwarmWorkbenchHost {
       readonly commandId: 'swarm.message.send';
       readonly targetPageId: 'chat';
       readonly detailParam: 'thread';
+      readonly scopeParam: 'channel';
       readonly supportsAttachments: true;
+      readonly getChannels: () => readonly { readonly id: string; readonly label: string; readonly description?: string }[];
     };
     readonly commands: readonly CommandSpec[];
     readonly slashAliases: readonly {
@@ -212,6 +214,8 @@ export interface SwarmWorkbenchHost {
 }
 
 const PREFILL_HANDLE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const docChannelReaders = new WeakMap<Document, () => readonly ChatChannelItem[]>();
+const DEFAULT_COMPOSER_CHANNELS: readonly ChatChannelItem[] = buildVisibleChannels([]);
 
 /** Computes the `@<agent> ` omnibox prefill for an `agents` detail route (empty on human profiles). */
 export function resolveSwarmAgentsPrefill(params: Readonly<Record<string, string>>): string {
@@ -625,6 +629,7 @@ function attachBackgroundUnreadPublisher(opts: {
         registered,
         userChannels,
         routedAboutIds,
+        workNodes: tq.items,
       };
       if (!cq.hasMore) mutes.reconcile(userChannels, (id) => resolveRenamedChannelTarget(id, prevUsers, userChannels), prevUsers);
       prevUsers = new Map(userChannels.map((u) => [u.id, u]));
@@ -783,6 +788,16 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
       const bus = doc ? acquireSwarmBus(doc, signal) : null;
       const previewStore = doc ? acquireActivityPreviewStore(doc, signal) : null;
       const sendChQuery = queryNodes(state, undefined, signal, CHANNEL_QUERY_TAGS);
+      const readVisibleChannels = (): readonly ChatChannelItem[] => {
+        const chItems = bus ? mergeChannelNodes(sendChQuery.peek().items, bus.channelOverlay.peek()) : sendChQuery.peek().items;
+        return buildVisibleChannels(projectPluginChannels(chItems), projectUserChannels(chItems));
+      };
+      if (doc) {
+        docChannelReaders.set(doc, readVisibleChannels);
+        signal.addEventListener('abort', () => {
+          if (docChannelReaders.get(doc) === readVisibleChannels) docChannelReaders.delete(doc);
+        }, { once: true });
+      }
       const sendActorsQuery = queryNodes(state, undefined, signal, ['actor', 'agent']);
       const sendSpec: CommandSpec = {
         id: 'swarm.message.send',
@@ -817,57 +832,64 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
           const registered = projectPluginChannels(chItems);
           const userChannels = projectUserChannels(chItems);
           const visible = buildVisibleChannels(registered, userChannels);
-          let targetChannel = resolveSendChannel({
-            replyTo,
-            explicitChannel: typeof args['channel'] === 'string' ? args['channel'] : null,
-            activeChannel: bus.activeChannel.peek(),
-            registered,
-            userChannels,
-            visible,
-          });
           const readNode = (id: string): NodeRecord | null => {
             const raw = (typeof state.node === 'function' ? state.node(id).peek() : undefined)
               ?? lookupHydratedNode(bus, id);
             if (!raw || raw.deleted || !Array.isArray(raw.tags)) return null;
             return raw as NodeRecord;
           };
-          if (replyTo && (registered.length > 0 || userChannels.length > 0)) {
-            let curId: string | null = replyTo;
-            let resolved: string | null = null;
-            for (let hops = 0; curId && hops < 8; hops++) {
-              const curNode = readNode(curId);
-              if (!curNode) break;
-              const pBody = recOf(curNode.body);
-              resolved = resolveNodeChannel(curNode.tags, strOf(pBody, 'channel') || undefined, registered, userChannels);
-              if (resolved) break;
-              const aboutRef = (strOf(pBody, 'node_id') || strOf(pBody, 'task_id')).replace(/^node:/, '');
-              if (aboutRef) {
-                const aboutNode = readNode(aboutRef);
-                if (aboutNode) {
-                  const aboutBody = recOf(aboutNode.body);
-                  const aboutExplicit = resolveNodeChannel(
-                    aboutNode.tags,
-                    strOf(aboutBody, 'channel') || undefined,
-                    registered,
-                    userChannels,
-                  );
-                  if (aboutExplicit) { resolved = aboutExplicit; break; }
-                  const hit = registered.find((rc) => rc.enabled && rc.routeAboutTags.some((t) => aboutNode.tags.includes(t)));
-                  if (hit) { resolved = hit.id; break; }
+          let parentChannel: string | null = null;
+          if (replyTo) {
+            if (registered.length > 0 || userChannels.length > 0) {
+              let curId: string | null = replyTo;
+              let resolved: string | null = null;
+              for (let hops = 0; curId && hops < 8; hops++) {
+                const curNode = readNode(curId);
+                if (!curNode) break;
+                const pBody = recOf(curNode.body);
+                resolved = resolveNodeChannel(curNode.tags, strOf(pBody, 'channel') || undefined, registered, userChannels);
+                if (resolved) break;
+                const aboutRef = (strOf(pBody, 'node_id') || strOf(pBody, 'task_id')).replace(/^node:/, '');
+                if (aboutRef) {
+                  const aboutNode = readNode(aboutRef);
+                  if (aboutNode) {
+                    const aboutBody = recOf(aboutNode.body);
+                    const aboutExplicit = resolveNodeChannel(
+                      aboutNode.tags,
+                      strOf(aboutBody, 'channel') || undefined,
+                      registered,
+                      userChannels,
+                    );
+                    if (aboutExplicit) { resolved = aboutExplicit; break; }
+                    const hit = registered.find((rc) => rc.enabled && rc.routeAboutTags.some((t) => aboutNode.tags.includes(t)));
+                    if (hit) { resolved = hit.id; break; }
+                  }
+                }
+                const nextId = (strOf(pBody, 'reply_to') || strOf(pBody, 'parent_id') || strOf(pBody, 'thread_id')).replace(/^node:/, '');
+                curId = nextId && nextId !== curId ? nextId : null;
+              }
+              if (!resolved) {
+                const hydratedCh = lookupHydratedThreadChannel(bus, replyTo);
+                if (hydratedCh && (hydratedCh === MAIN_CHANNEL || visible.some((c) => c.id === hydratedCh) || registered.some((c) => c.id === hydratedCh) || userChannels.some((c) => c.id === hydratedCh))) {
+                  resolved = hydratedCh;
                 }
               }
-              const nextId = (strOf(pBody, 'reply_to') || strOf(pBody, 'parent_id') || strOf(pBody, 'thread_id')).replace(/^node:/, '');
-              curId = nextId && nextId !== curId ? nextId : null;
+              if (resolved) parentChannel = resolved;
+              else if (readNode(replyTo)) parentChannel = MAIN_CHANNEL;
+            } else if (readNode(replyTo) || lookupHydratedThreadChannel(bus, replyTo) === MAIN_CHANNEL) {
+              parentChannel = MAIN_CHANNEL;
             }
-            if (!resolved) {
-              const hydratedCh = lookupHydratedThreadChannel(bus, replyTo);
-              if (hydratedCh && (hydratedCh === MAIN_CHANNEL || visible.some((c) => c.id === hydratedCh) || registered.some((c) => c.id === hydratedCh) || userChannels.some((c) => c.id === hydratedCh))) {
-                resolved = hydratedCh;
-              }
-            }
-            if (resolved) targetChannel = resolved;
-            else if (readNode(replyTo)) targetChannel = MAIN_CHANNEL;
           }
+          const sendView = sourceView ?? (host.view?.peek() ?? bus.route.peek().view ?? 'chat').trim().toLowerCase();
+          const effectiveActiveChannel = !sendView || sendView === 'chat' ? bus.activeChannel.peek() : MAIN_CHANNEL;
+          const targetChannel = parentChannel ?? resolveSendChannel({
+            replyTo,
+            explicitChannel: typeof args['channel'] === 'string' ? args['channel'] : null,
+            activeChannel: effectiveActiveChannel,
+            registered,
+            userChannels,
+            visible,
+          });
           const clientOpId = opId?.trim() || mintClientOpId(createdAt);
           const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
           let rootId = msgId;
@@ -1021,7 +1043,9 @@ export function registerWorkbenchPlugin(wb: SwarmWorkbenchHost): () => void {
       commandId: 'swarm.message.send',
       targetPageId: 'chat',
       detailParam: 'thread',
+      scopeParam: 'channel',
       supportsAttachments: true,
+      getChannels: () => (doc ? docChannelReaders.get(doc)?.() : undefined) ?? DEFAULT_COMPOSER_CHANNELS,
     },
     pageHooks: [
       { id: 'chat', unread: unreadSig },

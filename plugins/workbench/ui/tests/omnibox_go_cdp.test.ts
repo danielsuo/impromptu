@@ -325,15 +325,21 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitFor(
       `window.__impWorkbench?.settingsSnapshot.peek()
-        && ['workbench.omnibox.go', 'swarm.omnibox.go', 'tasks.omnibox.go'].every((id) => window.__impWorkbench.omnibox.element.providers.some((p) => p.id === id))
+        && ['workbench.omnibox.go', 'swarm.omnibox.go'].every((id) => window.__impWorkbench.omnibox.element.providers.some((p) => p.id === id))
         && document.querySelector('.swarm-channel-row[data-channel="ops"]')
         && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]')`,
-      'workbench + go providers + seeded channels ready',
+      'workbench + active-route go providers + seeded channels ready',
+    );
+    assert.equal(
+      await ev<boolean>(`return window.__impWorkbench.omnibox.element.providers.some((p) => p.id === 'tasks.omnibox.go');`),
+      false,
+      'cold / defers off-route tasks.omnibox.go until > query or navigation',
     );
 
     // 1. Empty '>' on Chat: Channels ranked first, 4 pills with '>' active, zero '#' channel prefixes.
     await clearAndFocusOmni();
     await typeChars('>');
+    await waitFor('document.querySelector(".imp-wb-omnibox-meta")', 'lazy omnibox upgraded on >');
     const chatGo = await readPopup();
     assert.equal(chatGo.open, true);
     assert.equal(chatGo.commandMode, 'true');
@@ -349,8 +355,13 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
     await pressKey('Backspace', 'Backspace', 8);
     await waitFor('!window.__impWorkbench.omnibox.element.popupOpen && window.__impWorkbench.omnibox.element.value === ""', 'backspace > closes popup');
 
-    // 2. '> ops' (leading space) stays literal in Go mode (no <blockquote>), jumps to /?channel=ops, clears input & records frecency.
+    // 2. '> ops' (leading space) stays literal in Go mode (no <blockquote>), lazily loads cross-plugin
+    //    tasks.omnibox.go, jumps to /?channel=ops, clears input & records frecency.
     await typeChars('> ops');
+    await waitFor(
+      `window.__impWorkbench.omnibox.element.providers.some((p) => p.id === 'tasks.omnibox.go')`,
+      'non-empty > query lazily promotes tasks.omnibox.go',
+    );
     const spaceGo = await readPopup();
     assert.equal(spaceGo.open, true);
     assert.equal(spaceGo.hasBlockquote, false, '> ops must not auto-wrap into <blockquote>');
@@ -655,9 +666,135 @@ describe('omnibox > Go trigger & channel > sigil (real-server CDP, task-311)', {
         assert.equal(['go:view:chat', 'go:view:agents', 'go:view:tasks'].includes(id), false, `leaked disabled view ${id}`);
       }
       assert.equal(audit.allLabels.some((l) => l.startsWith('#')), false);
+      const disOmni = await ev<{ mode: string; pending: string | null; bare: string | null; leaked: string[] }>(`
+        const w = document.querySelector('[data-widget="workbench.omnibox"]');
+        const om = window.__impWorkbench.omnibox.element;
+        om.inputElement.focus();
+        om.inputElement.value = 'disabled check';
+        om.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 80));
+        const leaked = performance.getEntriesByType('resource')
+          .map((e) => e.name)
+          .filter((u) => u.includes('/plugin-assets/swarm/') || u.includes('/plugin-assets/tasks/'));
+        return {
+          mode: w?.dataset.composerMode ?? '',
+          pending: w?.dataset.composerPending ?? null,
+          bare: om.dataset.bareQuery ?? null,
+          leaked,
+        };
+      `);
+      assert.deepEqual(disOmni, { mode: 'commands', pending: null, bare: 'true', leaked: [] });
       assert.deepEqual(errors, [], `unexpected disabled-plugin errors: ${errors.join(' | ')}`);
     } finally {
       await offSrv.stop();
+    }
+  });
+
+  it('[task-418] keeps swarm unimported at idle on cold non-Chat views and lazily sends to main & ><channel> at 1440x900 and 443x862', async () => {
+    const baseUrl = srv!.baseUrl;
+    errors.length = 0;
+    await fetch(`${baseUrl}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ name: 'ops', description: 'Release operations' }),
+    });
+    const loadedPlugins = (): Promise<string[]> => ev<string[]>(`
+      return [...new Set(
+        performance.getEntriesByType('resource')
+          .map((e) => /\\/plugin-assets\\/([^/]+)\\//.exec(e.name)?.[1] ?? '')
+          .filter((n) => n && n !== 'workbench' && n !== 'speech2text'),
+      )].sort();
+    `);
+    const waitMsg = async (body: string): Promise<{ tags: string[]; count: number }> => {
+      const end = Date.now() + 10_000;
+      while (Date.now() < end) {
+        const rd = await postJson(baseUrl, '/api/read', { Nodes: { tags: ['message'], limit: 100 } }) as {
+          Nodes?: Array<{ body?: { body?: string; text?: string }; tags?: string[] }>;
+          data?: { Nodes?: Array<{ body?: { body?: string; text?: string }; tags?: string[] }> };
+        };
+        const nodes = rd.Nodes ?? rd.data?.Nodes ?? [];
+        const msgs = nodes.filter((n) => (n.body?.body ?? n.body?.text) === body);
+        if (msgs.length > 0) {
+          return { tags: [...(msgs[0]!.tags ?? [])].sort(), count: msgs.length };
+        }
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      throw new Error(`timed out waiting for persisted message: ${body}`);
+    };
+    const coldLoad = async (view: string, expected: string[]): Promise<void> => {
+      await cdp.send('Page.navigate', { url: `${baseUrl}/?view=${view}` });
+      await waitFor(
+        `window.__impWorkbench?.pluginsSettled.peek() && window.__impWorkbench.params.peek().view === ${JSON.stringify(view)}`,
+        `cold /?view=${view} settled`,
+      );
+      await ev('await new Promise((r) => setTimeout(r, 200));');
+      assert.deepEqual(await loadedPlugins(), expected, `cold /?view=${view} must keep off-route plugins unimported at idle`);
+      const ov = await ev<number>('return document.documentElement.scrollWidth - window.innerWidth;');
+      assert.ok(ov <= 0, `cold /?view=${view} overflow=${ov}`);
+    };
+
+    await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+    try {
+      const mf = await (await fetch(`${baseUrl}/api/mvp/plugins`)).json() as { enabled: Array<{ name: string }> };
+      const hasViews = mf.enabled.some((e) => e.name === 'views');
+
+      // 1440x900: cold /?view=views (if enabled), /?view=settings -> main, /?view=flywheel -> >ops.
+      await setVp(1440, 900, false);
+      if (hasViews) await coldLoad('views', ['views']);
+
+      await coldLoad('settings', []);
+      await clearAndFocusOmni();
+      await typeChars('t418-cold-settings-main');
+      await pressKey('Enter', 'Enter', 13);
+      const m1 = await waitMsg('t418-cold-settings-main');
+      assert.equal(m1.count, 1);
+      assert.ok(m1.tags.includes('view:settings'), `expected view:settings in ${JSON.stringify(m1.tags)}`);
+      assert.equal(m1.tags.some((t) => t.startsWith('channel:') && t !== 'channel:main'), false, JSON.stringify(m1.tags));
+      assert.deepEqual(await loadedPlugins(), ['swarm'], 'focus/send to main imports only composer plugin');
+      assert.deepEqual(
+        await ev(`const w = document.querySelector('[data-widget="workbench.omnibox"]'); return [w?.dataset.composerMode, w?.dataset.composerPending ?? null, window.__impWorkbench.params.peek().view];`),
+        ['compose', null, 'settings'],
+      );
+
+      await coldLoad('flywheel', ['flywheel']);
+      await clearAndFocusOmni();
+      await typeChars('>ops t418-cold-fw-ops');
+      await pressKey('Enter', 'Enter', 13);
+      const m2 = await waitMsg('t418-cold-fw-ops');
+      assert.equal(m2.count, 1);
+      assert.ok(m2.tags.includes('channel:ops') && m2.tags.includes('view:flywheel'), JSON.stringify(m2.tags));
+      assert.equal(await ev<string>('return window.__impWorkbench.params.peek().view;'), 'flywheel');
+
+      // 443x862 mobile: cold /?view=tasks -> main via Send tap, cold /?view=drafts -> >ops via chip + Send tap.
+      await setVp(443, 862, true);
+      await coldLoad('tasks', ['tasks']);
+      await clearAndFocusOmni();
+      await typeChars('t418-cold-tasks-mob');
+      await ev(`document.querySelector('#workbench-omnibox [data-part="send"]').click();`);
+      const m3 = await waitMsg('t418-cold-tasks-mob');
+      assert.equal(m3.count, 1);
+      assert.ok(m3.tags.includes('view:tasks'), JSON.stringify(m3.tags));
+      assert.equal(m3.tags.some((t) => t.startsWith('channel:') && t !== 'channel:main'), false, JSON.stringify(m3.tags));
+      assert.deepEqual(await loadedPlugins(), ['swarm', 'tasks'], 'mobile send on tasks imports only swarm alongside tasks');
+
+      await coldLoad('drafts', []);
+      await clearAndFocusOmni();
+      await typeChars('>ops t418-cold-drafts-ops');
+      await waitFor(
+        `document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.channelOverride === 'ops'
+          && !document.querySelector('#workbench-omnibox [data-part="send"]')?.disabled`,
+        'mobile >ops chip promoted after lazy composer activation',
+      );
+      assert.ok((await ev<number>('return document.documentElement.scrollWidth - window.innerWidth;')) <= 0, '443x862 chip 0px overflow');
+      await ev(`document.querySelector('#workbench-omnibox [data-part="send"]').click();`);
+      const m4 = await waitMsg('t418-cold-drafts-ops');
+      assert.equal(m4.count, 1);
+      assert.ok(m4.tags.includes('channel:ops') && m4.tags.includes('view:drafts'), JSON.stringify(m4.tags));
+      assert.equal(await ev<string>('return window.__impWorkbench.params.peek().view;'), 'drafts');
+
+      assert.deepEqual(errors, [], `unexpected cold non-Chat errors: ${errors.join(' | ')}`);
+    } finally {
+      await cdp.send('Network.setBypassServiceWorker', { bypass: false });
     }
   });
 });

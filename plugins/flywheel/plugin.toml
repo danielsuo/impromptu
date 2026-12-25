@@ -560,7 +560,7 @@ enabled = true
 [[ui.blocks]]
 kind = "flywheel.dashboard"
 title = "Flywheel"
-description = "Queueing pressure, stage dwell times, and landing throughput across executors."
+description = "Project health suites, stack-layered intake sources and executors, triaging, and auto-fixing."
 icon = "pinwheel"
 cardinality = "singleton"
 
@@ -615,7 +615,7 @@ writes = ["flywheel", "tasks"]
 [[ui.pages]]
 id = "flywheel"
 title = "Flywheel"
-description = "Open Flywheel project health, queueing pressure & landing throughput view."
+description = "Open Flywheel project health, sources, triaging, and auto-fixing view."
 icon = "pinwheel"
 aria_label = "Flywheel"
 nav = "primary"
@@ -624,7 +624,7 @@ default_priority = 30
 mode = "module"
 layout = "pane"
 widget = "flywheel.dashboard"
-params = ["tab", "window", "scope", "executor", "source", "section", "focus"]
+params = ["tab", "window", "scope", "executor", "source", "section", "focus", "drawer"]
 filter_params = ["window", "executor", "source"]
 keep_inactive_filters = true
 unwind_params = ["focus", "section", "scope", "executor", "source"]
@@ -642,7 +642,7 @@ icon = "pinwheel"
 [[ui.commands]]
 id = "flywheel.open"
 title = "Flywheel"
-description = "Inspect queueing pressure, stage dwell times, and landing throughput."
+description = "Inspect project health suites, intake sources, triaging, and auto-fixing."
 door = "read"
 target = "?view=flywheel"
 aliases = ["flywheel", "/flywheel"]

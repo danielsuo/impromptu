@@ -53,6 +53,21 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     visual padding), preserving `>= 11px` (`--imp-fs-2xs`), WCAG AA, and
     `--imp-density`/`--imp-text-scale` scaling (`specs/visual-style.md`,
     `ui/skills/ui-craft/SKILL.md`).
+-   **UI Interaction Completeness**: Every new or edited UI feature must work
+    across all expected user paths, not just the happy path
+    (`ui/skills/ui-interactions/SKILL.md` §7,
+    `ui/tests/interaction_roundtrip.ts`): (a) symmetric open/close (2nd
+    tap/click on trigger or inner icon closes, 3rd reopens; sibling trigger
+    1-tap switch, or 1st-tap dismiss + 2nd-tap open on click-swallowing
+    `<imp-menu>`; outside tap, `Escape`, `×`/Cancel, mobile swipe/Back, `Tab`,
+    item select; synced `aria-expanded`, focus restore, `0` stuck
+    `inert`/`pointer-events: none`/scroll-lock); (b) modality parity (mouse,
+    coarse touch at `375x812`/`443x862` `>= 44px`, keyboard + IME/modifier
+    safety, drag+keyboard parity); (c) action lifecycle (`0 ms` optimistic
+    row/count update + working toast + dedup, `Undo`/confirm gate,
+    offline/error/`409` rollback + draft safety, SSE `preserveDom`, 5 states,
+    delete cleanup); (d) URL reload/Back, `Escape` filter/detail unwind,
+    omnibox, LTR/RTL, themes, and density.
 -   **UI Generalization Check**: Before scoping or editing any UI change, record
     a mandatory 2-line check: (1) *Sibling scan* — grep all `plugins/*/ui/` for
     every other view sharing the element or interaction; (2) *Abstraction call*

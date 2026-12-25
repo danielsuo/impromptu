@@ -1141,6 +1141,15 @@ fn class_delete_matrix_all_instance_and_data_policies_protect_shared_reads_and_r
                 .registered_surfaces
                 .iter()
                 .any(|s| s.contains("v_matrix")));
+            assert_eq!(plan.confirm.title, "Delete view 'Matrix View'");
+            assert_eq!(
+                plan.confirm.confirm_label,
+                if data_pol == DataDeletionPolicy::PurgeNow {
+                    "Purge permanently"
+                } else {
+                    "Delete view"
+                }
+            );
             assert_eq!(
                 plan.confirm.require_match.as_deref(),
                 (data_pol == DataDeletionPolicy::PurgeNow).then_some("matrix_view")
@@ -1223,6 +1232,7 @@ fn class_delete_matrix_all_instance_and_data_policies_protect_shared_reads_and_r
                             .detached_snapshot
                             .expect("detached_snapshot must be populated");
                         assert_eq!(snap.source_class_id, "vc_matrix_view");
+                        assert_eq!(snap.badge, "View deleted: read-only snapshot");
                         assert!(store
                             .edge_list_kind(
                                 Some(&inst.instance.id),
@@ -3616,13 +3626,19 @@ fn message_single_segment_view_tag_isolated_from_views_policy_queries_and_deleti
             owner: "human:owner".into(),
             body: json!({ "body": "Sent from matching slug" }),
         },
+        CommitOp::PutNode {
+            id: Some("msg-from-chat".into()),
+            tags: vec!["message".into(), "view:chat".into()],
+            owner: "human:owner".into(),
+            body: json!({ "body": "Sent from unrelated view" }),
+        },
     ];
     ViewsPolicy::default()
         .validate_ops_on_store(&store, "human:owner", &msg_ops)
         .expect("ViewsPolicy allows single-segment view:<slug> on message nodes");
     store.commit_as(&human, &[], &msg_ops).unwrap();
 
-    for mid in ["msg-from-vops", "msg-from-slug"] {
+    for mid in ["msg-from-vops", "msg-from-slug", "msg-from-chat"] {
         let node = store.node_get(mid).unwrap().unwrap();
         assert!(!is_view_owned_data_node(&node, &cid));
     }
@@ -3646,15 +3662,24 @@ fn message_single_segment_view_tag_isolated_from_views_policy_queries_and_deleti
         )
         .unwrap();
     assert_eq!(plan.owned_data_summary.view_records, 0);
+    assert_eq!(plan.cross_app_impact.tagged_node_count, 1);
+    assert_eq!(plan.cross_app_impact.affected_tags, vec!["view:ops_kpi"]);
     let mut del = basic_delete_req(&cid, &plan.plan_hash);
     del.data_policy = Some(DataDeletionPolicy::PurgeNow);
     del.confirm_slug = Some("ops_kpi".into());
     eng.class_delete(&human, &cfg, None, &del).unwrap();
 
-    for (mid, tag) in [("msg-from-vops", "view:v_ops_kpi"), ("msg-from-slug", "view:ops_kpi")] {
+    // Shared message nodes are never deleted or tagged orphaned and keep their bodies/non-view
+    // tags intact; deleted class's own `view:ops_kpi` tag is stripped cleanly while other views'
+    // `view:*` tags stay untouched.
+    let slug_msg = store.node_get("msg-from-slug").unwrap().unwrap();
+    assert!(!slug_msg.deleted);
+    assert_eq!(slug_msg.tags, vec!["message"]);
+    assert_eq!(slug_msg.body, json!({ "body": "Sent from matching slug" }));
+    for (mid, tag) in [("msg-from-vops", "view:v_ops_kpi"), ("msg-from-chat", "view:chat")] {
         let node = store.node_get(mid).unwrap().unwrap();
         assert!(!node.deleted, "deleting view class must never delete {mid}");
-        assert!(node.has_tag(tag));
+        assert!(node.has_tag("message") && node.has_tag(tag));
         assert!(!node.tags.iter().any(|t| t.starts_with("view_data_orphaned:")));
     }
 }

@@ -112,7 +112,7 @@ export function createDashboardPanel(opts: {
   const filterActive = signal(false);
   const surfSel = mkSelect(doc, 'Surface', 'dash-surface-filter', (v) => { surfaceFilter = v as 'grid' | 'all' | ViewSurface; render(); syncFilterActive(); });
   syncSelect(surfSel, SURFACE_FILTER_OPTS, surfaceFilter);
-  const addSel = mkSelect(doc, 'View class', 'dash-add-select', (v) => { addClassId = v; });
+  const addSel = mkSelect(doc, 'View', 'dash-add-select', (v) => { addClassId = v; });
   const runner = createViewsActionRunner(doc, ac.signal, { isOffline: hub.isOffline, onConflict: () => { void hub.refresh({ force: true }); } });
   const addBtn = mkButton(doc, '', {
     icon: 'plus', ariaLabel: 'Add tile', action: 'dash-add-instance',
@@ -334,7 +334,7 @@ export function createDashboardPanel(opts: {
       syncChildren(emptySlot, [
         snap.loading && !snap.hydrated ? (() => { const s = doc.createElement('imp-skeleton'); s.setAttribute('lines', '4'); return s; })()
           : snap.offline && !snap.hydrated ? mkStateCard(doc, 'offline', 'Dashboard offline', 'No cached dashboard instances.')
-            : mkStateCard(doc, 'empty', 'No placed views', 'Add a View Class to build a dashboard.',
+            : mkStateCard(doc, 'empty', 'No placed views', 'Add a view to build a dashboard.',
               opts.onOpenCatalog ? [mkButton(doc, 'Browse catalog', { action: 'open-catalog', onAction: () => opts.onOpenCatalog?.() })] : undefined),
       ]);
       return;

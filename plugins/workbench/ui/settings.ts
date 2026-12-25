@@ -3823,6 +3823,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       inp.placeholder = 'Unbound';
       inp.value = readDraft(field.path, cur) ?? cur;
       inp.dataset['settingInput'] = field.path;
+      inp.dataset['focusCapture'] = 'true';
       inp.setAttribute('aria-label', field.title);
       inp.addEventListener('imp-input', () => {
         writeDraft(field.path, cur, inp.value);
@@ -3965,6 +3966,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         valInp.size = 'sm';
         valInp.placeholder = isChordMap ? 'Chord (e.g. g c)' : 'Value';
         valInp.dataset['settingMapValue'] = field.path;
+        if (isChordMap) valInp.dataset['focusCapture'] = 'true';
         valInp.setAttribute('aria-label', `${field.title} value`);
         valInp.value = readDraft(mapValDraft, '') ?? '';
         valInp.addEventListener('imp-input', () => {
@@ -7554,13 +7556,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const refreshRawIfOpen = async (): Promise<void> => {
-    if (!rawDialog?.open || !rawCode) return;
+    const dlg = rawDialog;
+    const code = rawCode;
+    const pathLabel = rawPathLabel;
+    if (!dlg?.open || !code) return;
     try {
       const raw = await opts.api.getRawSettings();
-      if (rawPathLabel) rawPathLabel.textContent = raw.file.path || 'config.toml';
-      rawCode.code = raw.toml.length > 0 ? raw.toml : '# No user overrides yet (all settings at defaults).\n';
+      if (!dlg.open || rawDialog !== dlg) return;
+      if (pathLabel) pathLabel.textContent = raw.file.path || 'config.toml';
+      code.code = raw.toml.length > 0 ? raw.toml : '# No user overrides yet (all settings at defaults).\n';
     } catch (err) {
-      rawCode.code = `# Unable to read config.toml: ${err instanceof Error ? err.message : String(err)}\n`;
+      if (!dlg.open || rawDialog !== dlg) return;
+      code.code = `# Unable to read config.toml: ${err instanceof Error ? err.message : String(err)}\n`;
     }
   };
 

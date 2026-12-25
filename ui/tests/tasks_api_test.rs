@@ -1821,23 +1821,54 @@ async fn tasks_api_projects_stall_diagnosis_and_actor_liveness() {
     assert_eq!(retry_det["task"]["attention"]["stall"]["actor_state"], "offline");
 
     let live = find("t-stall-live");
-    assert_eq!(live["attention"]["stall_kind"], "idle_past_sla");
-    assert_eq!(live["attention"]["stall"]["actor"], "agent:worker-live");
-    assert_eq!(live["attention"]["stall"]["actor_state"], "working");
-    assert_eq!(live["attention"]["stall"]["actor_tool"], "edit_file");
+    assert_eq!(live["attention_reason"], Value::Null, "live worker excluded from Needs You");
+    assert_eq!(live["attention"], Value::Null);
+    assert_eq!(live["auto_handling"]["kind"], "long_running");
+    assert_eq!(live["auto_handling"]["label"], "Long-running");
+    assert_eq!(live["auto_handling"]["stall_kind"], "idle_past_sla");
+    assert_eq!(live["auto_handling"]["stall"]["actor"], "agent:worker-live");
+    assert_eq!(live["auto_handling"]["stall"]["actor_state"], "working");
+    assert_eq!(live["auto_handling"]["stall"]["actor_tool"], "edit_file");
     assert_eq!(
-        live["attention"]["stall"]["cause"],
+        live["auto_handling"]["stall"]["cause"],
         "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
     );
+    assert_eq!(retry["auto_handling"], Value::Null);
+
+    let live_det = http_json(u.addr, "GET", "/api/tasks/t-stall-live", &[], None, 200).await;
+    assert_eq!(live_det["task"]["attention"], Value::Null);
+    assert_eq!(live_det["task"]["auto_handling"]["kind"], "long_running");
 
     let rev = find("t-stall-rev");
     assert_eq!(rev["attention"]["stall"]["actor"], "agent:reviewer-stale");
     assert_eq!(rev["attention"]["stall"]["actor_state"], "stale");
     assert!(rev["attention"]["stall"].get("cause").is_none());
+    assert_eq!(rev["auto_handling"], Value::Null);
 
     let healthy = find("t-healthy-retry");
     assert_eq!(healthy["attention_reason"], Value::Null);
+    assert_eq!(healthy["auto_handling"], Value::Null);
     assert!(healthy.get("blocker").is_none());
+
+    // Summary, ?view=needs_you, ?attention_reason=stalled, and q=reason:stalled agree (2 halted, live excluded).
+    let sum = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum["needs_you_counts"]["stalled"], 2);
+    assert_eq!(sum["needs_you_counts"]["total"], 2);
+    for path in [
+        "/api/tasks?view=needs_you",
+        "/api/tasks?attention_reason=stalled",
+        "/api/tasks?q=reason:stalled",
+    ] {
+        let filtered = http_json(u.addr, "GET", path, &[], None, 200).await;
+        let mut ids: Vec<&str> = filtered["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["t-stall-retry", "t-stall-rev"], "{path}");
+    }
 
     // When swarm is disabled, stall diagnosis stays intact and actor_state is omitted (never falsely offline).
     let cfg_dir = tempfile::tempdir().unwrap();
@@ -1853,17 +1884,160 @@ async fn tasks_api_projects_stall_diagnosis_and_actor_liveness() {
     )
     .await;
     let off_list = http_json(u_off.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
-    let off_retry = off_list["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["id"] == "t-stall-retry")
-        .unwrap();
+    let off_rows = off_list["tasks"].as_array().unwrap();
+    let off_retry = off_rows.iter().find(|t| t["id"] == "t-stall-retry").unwrap();
     assert_eq!(
         off_retry["attention"]["stall"]["cause"],
         "turn step cap reached: step 101 exceeds max_steps_per_turn 100"
     );
     assert!(off_retry["attention"]["stall"].get("actor_state").is_none());
+    let off_live = off_rows.iter().find(|t| t["id"] == "t-stall-live").unwrap();
+    assert_eq!(off_live["attention_reason"], "stalled");
+    assert_eq!(off_live["auto_handling"], Value::Null);
+    assert!(off_live["attention"]["stall"].get("actor_state").is_none());
+}
+
+#[tokio::test]
+async fn tasks_api_auto_handling_transitions_and_badge_consistency() {
+    let now = impromptu_tasks::now_unix_ms();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    std::fs::write(&cfg_path, "[plugins.tasks.badge]\npreset = \"needs_you\"\n").unwrap();
+    let (u, _db, store) = Ui::start_seeded(
+        "tasks_auto_handling_api.db",
+        move |s, _| {
+            let lead = Caller::agent("lead").unwrap();
+            let owner = Caller::human("owner").unwrap();
+            let rev = Caller::agent("rev-live").unwrap();
+            let put = |c: &Caller, id: &str, tags: &[&str], body: Value| {
+                s.node_put(
+                    c,
+                    NodePutReq {
+                        id: Some(id.into()),
+                        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                        body,
+                        expected_version: None,
+                    },
+                )
+                .unwrap();
+            };
+            // Active reviewer linked via review_by edge (no dispatched_reviewer body field).
+            put(&lead, "t-rev-live", &["task", "status:in_review"], json!({
+                "title": "Active review", "status": "in_review",
+                "updated_at_ms": now - 2_400_000,
+            }));
+            put(&rev, "agent:rev-live", &["actor", "agent"], json!({
+                "heartbeat_ms": now - 3_000,
+                "meta": { "active_turn": true, "active_tool": "read_file" },
+            }));
+            s.edge_put_kind(
+                &lead,
+                "t-rev-live",
+                &impromptu_store::Handle::Agent("rev-live".into()),
+                "review_by",
+            )
+            .unwrap();
+            // Auto-retrying below retry cap (queued for redispatch, past SLA).
+            put(&lead, "t-retry-q", &["task", "status:in_progress"], json!({
+                "title": "Queued retry", "status": "in_progress",
+                "auto_dispatched": true, "needs_redispatch": true,
+                "consecutive_failures": 1, "last_dispatch_error": "transient exit 1",
+                "updated_at_ms": now - 2_400_000,
+            }));
+            // Auto-rebasing peeled task (queued for redispatch).
+            put(&lead, "t-peel-q", &["task", "status:in_progress"], json!({
+                "title": "Queued rebase", "status": "in_progress",
+                "auto_dispatched": true, "needs_redispatch": true,
+                "peel_count": 2, "conflict_files": ["ui/src/api.rs"],
+                "submit_consecutive_failures": 1, "updated_at_ms": now - 60_000,
+            }));
+            // Approved awaiting active merge train (past 15m approved SLA).
+            put(&lead, "t-app-train", &["task", "status:approved"], json!({
+                "title": "Approved in train", "status": "approved",
+                "pending_change": "chg-88", "updated_at_ms": now - 1_500_000,
+            }));
+            // Approved + submitted awaiting active promote train (past 15m approved SLA).
+            put(&lead, "t-app-prom", &["task", "status:approved"], json!({
+                "title": "Submitted awaiting promote", "status": "approved",
+                "submitted_change": "chg-89", "updated_at_ms": now - 1_500_000,
+            }));
+            put(&owner, "state:human:owner:flywheel.merge_train.state", &["state", "flywheel"], json!({
+                "paused": false, "control_seq": 1, "updated_at_ms": now - 10_000,
+                "active_prep": { "batch_id": 42, "phase": "verifying", "task_ids": ["t-app-train"] },
+            }));
+            put(&owner, "state:human:owner:flywheel.promote_train.state", &["state", "flywheel"], json!({
+                "paused": false, "control_seq": 1, "updated_at_ms": now - 10_000,
+            }));
+        },
+        move |mut c| {
+            c.config_path = Some(cfg_path.clone());
+            c
+        },
+    )
+    .await;
+
+    // All 5 are auto-handled: Needs You badge is 0, hidden, and never danger.
+    let sum0 = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum0["needs_you_counts"]["stalled"], 0);
+    assert_eq!(sum0["count"], 0);
+    assert_eq!(sum0["hidden"], true);
+    assert_ne!(sum0["tone"], "danger");
+
+    let list0 = http_json(u.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
+    let kind_of = |body: &Value, id: &str| -> Value {
+        body["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["auto_handling"]["kind"].clone()
+    };
+    assert_eq!(kind_of(&list0, "t-rev-live"), "long_running");
+    assert_eq!(kind_of(&list0, "t-retry-q"), "auto_retrying");
+    assert_eq!(kind_of(&list0, "t-peel-q"), "auto_rebasing");
+    assert_eq!(kind_of(&list0, "t-app-train"), "auto_landing");
+    assert_eq!(kind_of(&list0, "t-app-prom"), "auto_landing");
+    let app_row = list0["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "t-app-train").unwrap();
+    assert!(app_row["auto_handling"]["summary"].as_str().unwrap().contains("batch #42"));
+
+    // Halt all three lanes + take reviewer offline -> all 5 immediately promote to Stalled / Failed.
+    let owner = Caller::human("owner").unwrap();
+    let rev = Caller::agent("rev-live").unwrap();
+    store.node_put(&rev, NodePutReq {
+        id: Some("agent:rev-live".into()),
+        tags: vec!["actor".into(), "agent".into(), "offline".into()],
+        body: json!({ "heartbeat_ms": now, "meta": { "active_turn": false } }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&owner, NodePutReq {
+        id: Some("state:human:owner:swarm.task_dispatch.pause".into()),
+        tags: vec!["state".into()],
+        body: json!({ "paused": true, "reason": "operator hold" }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&owner, NodePutReq {
+        id: Some("state:human:owner:flywheel.merge_train.state".into()),
+        tags: vec!["state".into(), "flywheel".into()],
+        body: json!({ "paused": true, "control_seq": 2, "updated_at_ms": now + 1_000 }),
+        expected_version: None,
+    }).unwrap();
+    store.node_put(&owner, NodePutReq {
+        id: Some("state:human:owner:flywheel.promote_train.state".into()),
+        tags: vec!["state".into(), "flywheel".into()],
+        body: json!({ "paused": false, "control_seq": 2, "blocked_culprit_cl": 777, "updated_at_ms": now + 1_000 }),
+        expected_version: None,
+    }).unwrap();
+
+    let sum1 = http_json(u.addr, "GET", "/api/tasks/summary", &[], None, 200).await;
+    assert_eq!(sum1["needs_you_counts"]["stalled"], 5);
+    assert_eq!(sum1["count"], 5);
+    assert_eq!(sum1["tone"], "danger");
+    let list1 = http_json(u.addr, "GET", "/api/tasks?view=global", &[], None, 200).await;
+    for id in ["t-rev-live", "t-retry-q", "t-peel-q", "t-app-train", "t-app-prom"] {
+        let row = list1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+        assert_eq!(row["attention_reason"], "stalled", "{id} must promote to stalled");
+        assert_eq!(row["auto_handling"], Value::Null, "{id} must clear auto_handling");
+    }
+    let peel1 = list1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "t-peel-q").unwrap();
+    assert_eq!(peel1["attention"]["stall_kind"], "conflict_peeled");
+    assert_eq!(peel1["attention"]["stall"]["conflict_files"], json!(["ui/src/api.rs"]));
+    let rev1 = list1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "t-rev-live").unwrap();
+    assert_eq!(rev1["attention"]["stall"]["actor_state"], "offline");
 }
 
 #[tokio::test]

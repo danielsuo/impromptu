@@ -25,23 +25,15 @@ instant, predictable, and non-lossy.
 
 ## MECE Boundary
 
--   **Use `ui-interactions`**: Behavioral state machines and input/state
-    plumbing—gesture latching, optimistic commit/recovery, keyboard/palette
-    dispatch, URL/scroll/focus retention, and honest error/untracked states.
--   **Don't use for**:
-    -   View Class/Instance design, `ViewSpec`/`UiDocument`, Store data
-        modeling, or lifecycle -> **`views`** (`ui/skills/views/SKILL.md`; live
-        SSE build stages -> **`ui-construct`**).
-    -   Durations, easing, springs, `@starting-style`, GPU rules, or
-        `prefers-reduced-motion` -> **`ui-animations`**.
-    -   Tables, SVG charts, `<select>`/tree DOM, detail panes ->
-        **`ui-widgets`**.
-    -   `.layout.json`, Workbench panes, `[[ui.blocks]]`/`[[widgets]]`,
-        `<imp-frame>` (`/api/frame`), selection sync, or `<=768px` tab collapse
-        -> **`create-layout`**.
-    -   Aesthetic brief, copy, semantic HTML, ARIA/a11y, `Intl.*` ->
-        **`web-ui-design`**.
-    -   Static `4px` rhythm, typography, OKLCH, radii, icons -> **`ui-craft`**.
+-   **Use `ui-interactions`**: Behavioral state machines, gesture latching,
+    optimistic commit/recovery, keyboard/palette dispatch, URL/scroll/focus
+    retention, honest errors, and full-path interaction completeness (§7).
+-   **Don't use for**: View Class/Instance or `ViewSpec` -> **`views`**
+    (`ui/skills/views/SKILL.md`; live SSE builds -> **`ui-construct`**); motion
+    timing/curves/springs -> **`ui-animations`**; tables/charts/trees/detail
+    panes -> **`ui-widgets`**; `.layout.json`, `[[ui.blocks]]`/`[[widgets]]`,
+    `<imp-frame>` -> **`create-layout`**; aesthetics/copy/ARIA/`Intl.*` ->
+    **`web-ui-design`**; static spacing/type/OKLCH/icons -> **`ui-craft`**.
 
 ## 1. Latched Pull-to-Refresh (PTR)
 
@@ -56,53 +48,47 @@ armed --(release)--> refreshing (latched; ignores re-pulls)
 refreshing --(settled + minDisplayMs)--> cooldown (~150ms) --> idle
 ```
 
--   **Wheel-inertia latch**: Require an at-top grace window (`~180ms`) before
-    wheel-up deltas accumulate, and filter momentum tails
-    (`createWheelInertiaFilter`, `ui/core/gesture.ts`) so fast scrolls to top
-    never trigger accidental refreshes.
--   **Display floor & timeout**: Hold `Refreshing` for `>= ~280ms` to avoid
-    flash, cap the async callback with a `~12s` safety timeout, and cancel
-    pending pulls on `window.blur` or `document.visibilitychange === 'hidden'`.
--   **Zero DOM thrash**: Diff-guard `<svg>` spinners across SSE re-renders and
-    reserve active top clearance (`padding-top: 40px`) above status chips.
+-   **Wheel-inertia latch**: Use a `~180ms` at-top grace window and
+    `createWheelInertiaFilter` (`ui/core/gesture.ts`) so momentum tails never
+    trigger accidental refreshes.
+-   **Display floor & timeout**: Hold `Refreshing` `>= ~280ms`, cap async work
+    at `~12s`, and cancel pulls on `window.blur` or hidden `visibilitychange`.
+-   **Zero DOM thrash**: Diff-guard `<svg>` spinners across SSE re-renders;
+    reserve `padding-top: 40px` clearance above status chips.
 
 ## 2. `0ms` Optimistic Actions, Dismiss & Non-Lossy Recovery
 
 **Apply predictable mutations visually on the click frame (`0ms`)**; never
 freeze cards, rows, toggles, or modals behind an RPC or follow-up `GET`.
 
--   **Instant transition (`0ms`)**: For `two-way`/reversible actions (triage,
-    proposals, toggles, `Send Feedback`, replies, quick edits), close modals,
-    move/remove rows, update derived counts/badges, and shift focus to the
-    adjacent row synchronously before awaiting the network (keep `preserveDom`
-    and single-flight double-tap idempotency). Gate `one-way`/irreversible or
-    external actions with `<imp-confirm-gate>`, move immediately on confirm to
-    an explicit in-progress/dismissed state + feedback, and fail closed offline
+-   **Instant transition (`0ms`)**: For `two-way` actions (triage, toggles,
+    `Send Feedback`, replies, quick edits), close modals, move/remove rows,
+    update counts/badges, and move focus to the adjacent row before awaiting
+    the network (`preserveDom`, single-flight dedup). Gate `one-way`/external
+    actions with `<imp-confirm-gate>`, shift on confirm to explicit
+    in-progress/dismissed feedback, and fail closed offline
     (`E_OFFLINE_ONE_WAY`). For server-computed or security-gated actions, show
-    `0ms` working feedback (inline busy or toast) without faking completion.
--   **Non-destructive, generation-fenced overlays**: Leave the authoritative
-    server base untouched; project pending edits via an overlay keyed by item
-    ID + per-op token (no global busy string; never bump cached `version` in
-    L1/IDB before `200`). Hide `pending` items across concurrent SSE/sibling
-    `GET`s; on `200`, bump mutation generation and invalidate ETags so
-    pre-`200` `GET`s cannot resurrect items before the post-`200` reload.
--   **In-place `<imp-toast>` morphing (`@imp/components/toast`)**: Call
-    `createWorkingToasts` for an immediate working toast (`tone: 'info'`,
-    `durationMs: 0`, polite `role="status"`, `title` + secondary `description`,
-    never both `title` and `message`), then morph that `ImpToast` in place on
-    settle (`'ok'`/`'neutral'` + bounded `duration` + `Undo` from a `two-way`
-    receipt, `'warn'` on `409`, `'danger'` + `Retry` on retryable failure).
-    Never stack duplicates per action; it tracks coalesced ownership /
-    `repeatCount` and re-emits only `warn`/`danger` if already dismissed.
--   **Offline, scope-switch & recovery**: Outbox-backed actions queue offline as
-    `(queued)`; online-only actions fail fast with a `warn` toast (no
-    flash-away). On `400`/`403`/`5xx`/network error, drop the overlay to restore
-    the latest server base (order, expanded state, newer SSE updates); on `409`,
-    restore/reload fresh revision; on `404`, keep hidden and reload; on `401`,
-    store/scope switch, or unmount, clear overlays, ignore stale completions,
-    and dismiss persistent (`durationMs: 0`) working toasts. Never drop drafts
-    or attachments on failure—keep/re-open with an `<imp-callout>` error and
-    fallback (retry or download bundle).
+    `0ms` working feedback without faking completion.
+-   **Non-destructive, generation-fenced overlays**: Keep the server base
+    untouched; project pending edits keyed by item ID + per-op token (no global
+    busy lock; never bump cached `version` in L1/IDB before `200`). Hide
+    `pending` across concurrent SSE/sibling `GET`s; on `200`, bump mutation
+    generation and invalidate ETags so stale `GET`s cannot resurrect items.
+-   **In-place `<imp-toast>` morphing (`@imp/components/toast`)**: Use
+    `createWorkingToasts` (`tone: 'info'`, `durationMs: 0`, polite
+    `role="status"`, `title` + `description`, never both `title` and `message`),
+    then morph that `ImpToast` in place (`'ok'`/`'neutral'` + bounded `duration`
+    + `Undo` for `two-way`, `'warn'` on `409`, `'danger'` + `Retry` on
+    retryable error). Never stack duplicates; it tracks `repeatCount` and
+    re-emits only `warn`/`danger` if dismissed.
+-   **Offline, scope-switch & recovery**: Outbox actions queue as `(queued)`;
+    online-only fail fast with a `warn` toast (no flash-away). On
+    `400`/`403`/`5xx`/network error, drop the overlay to restore the latest
+    server base (order, expanded state, newer SSE); on `409`, restore/reload;
+    on `404`, keep hidden and reload; on `401`, scope switch, or unmount, clear
+    overlays, ignore stale completions, and dismiss `durationMs: 0` toasts.
+    Never drop drafts/attachments—keep/re-open with `<imp-callout>` and retry
+    or download fallback.
 
 ## 3. Keyboard & Command Palette Ergonomics
 
@@ -121,12 +107,10 @@ freeze cards, rows, toggles, or modals behind an RPC or follow-up `GET`.
 
 ## 4. URL, Store & Local State Persistence
 
--   **Shareable URL state**: Sync filters, grouping, sort, active tab, and
-    selected entity ID to query params (`history.replaceState`) so reloads and
-    shared links restore the exact view.
--   **Store-keyed `localStorage`**: Persist tree open sets, theme (`imp_theme`),
-    and dock prefs per store (`imp:<widget>:<storeKey>`); hydrate once on store
-    switch, never every render.
+-   **Shareable URL state**: Sync filters, grouping, sort, tab, and selected ID
+    to query params (`history.replaceState`) so reloads/links restore the view.
+-   **Store-keyed `localStorage`**: Persist open sets, theme (`imp_theme`), and
+    dock prefs under `imp:<widget>:<storeKey>`; hydrate once per store switch.
 -   **SSE stability**: Never reset `selectedId`, open drawers, or active filters
     on background `store_changed` events.
 
@@ -186,11 +170,36 @@ freeze cards, rows, toggles, or modals behind an RPC or follow-up `GET`.
 -   **Actionable inline states**: Render `<imp-state-card>` (`role="alert"` on
     `error`, `role="status"` on `empty`/`offline`) with a direct recovery CTA
     (`Retry`, `Clear search`, `Reset filters`, `Open Agent Manager`).
--   **Header actions**: Keep top-right action icons at uniform `1.75px`-stroke
-    24×24 SVG proportions and `>= 44px` mobile hit targets, with no stray
-    floating duplicates.
--   **Canonical primitives**: Prefer `<imp-composer>` (`composer.ts`),
-    `<imp-feed>` (`feed.ts`), `<imp-omnibox>` (`omnibox.ts`),
-    `<imp-confirm-gate>` (`confirm_gate.ts`), and `<imp-scroll>` (`scroll.ts`)
-    from `@imp/components` over widget-local keyboard, filter, or scroll
-    handlers.
+-   **Header actions**: Uniform `1.75px`-stroke 24×24 SVG icons, `>= 44px`
+    mobile hit targets, no stray floating duplicates.
+-   **Canonical primitives**: Prefer `<imp-composer>`, `<imp-feed>`,
+    `<imp-omnibox>`, `<imp-confirm-gate>`, and `<imp-scroll>` from
+    `@imp/components` over widget-local keyboard, filter, or scroll handlers.
+
+## 7. UI Interaction Completeness (Mandatory)
+
+Wire and verify every expected user path—never only the happy path—using real
+trusted CDP input (`ui/tests/interaction_roundtrip.ts`,
+`plugins/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`) and
+`verifiers/doctor.sh` (`ui-interaction-contract`):
+
+-   **(a) Symmetric open/close & dismiss**: 2nd tap/click on the trigger (or
+    inner `<imp-icon>`) closes; 3rd reopens. Sibling triggers switch in 1 tap,
+    except click-swallowing `<imp-menu>` (1st outside tap dismisses, 2nd opens;
+    programmatic/keyboard retargets in 1 step). Support outside/scrim tap,
+    `Escape`, `×`/Cancel, mobile swipe/Back, `Tab`, and item select; sync
+    `aria-expanded` after open/close, restore focus, and leave `0` stuck
+    `inert`, `pointer-events: none`, scroll-lock, or scrims. Imperative
+    `<imp-menu>`/`<imp-popover>` `.show(anchor)` callers must set
+    `trigger="manual"` with `.toggle()` or an `.open` + hide/close guard.
+-   **(b) Modality parity**: Mouse (hover/right-click), coarse touch
+    (`375x812`/`443x862`, `>= 44px` hit boxes), keyboard (`Enter`/`Space`,
+    arrows, `Escape`, `Tab`, IME `isComposing`/`229` & modifier safety), and
+    drag+keyboard parity. Bind `<imp-button>` triggers to `imp-action`, not
+    `click` alone (so `Enter`/`Space` fire).
+-   **(c) Action lifecycle**: `0 ms` optimistic row/count update + working
+    toast + single-flight dedup, `Undo`/`<imp-confirm-gate>`,
+    offline/error/`409` rollback + draft safety, SSE `preserveDom`, all 5
+    states (loading/empty/error/offline/ready), and full cleanup on delete.
+-   **(d) Navigation & context**: URL deep-link/reload/Back, layered `Escape`
+    filter/detail unwind, omnibox, LTR/RTL, themes, and density/text scaling.

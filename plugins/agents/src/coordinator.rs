@@ -603,6 +603,7 @@ struct CoordinatorInner {
     inbox: InboxBroker,
     usage: UsageBridge,
     checkpoints: CheckpointManager,
+    ephemeral_checkpoint_root: Option<PathBuf>,
     event_router: AgentEventRouter,
     rpc_runtimes: Mutex<BTreeMap<String, String>>,
     rpc_runtimes_synced: AtomicBool,
@@ -623,6 +624,9 @@ impl Drop for CoordinatorInner {
             l.revoke_bridges();
             drop(l.mcp_bridge.take());
             drop(l.hook_bridge.take());
+        }
+        if let Some(dir) = &self.ephemeral_checkpoint_root {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -708,17 +712,20 @@ impl AgentCoordinator {
             .runtime_root
             .clone()
             .unwrap_or_else(default_bridge_runtime_root);
+        let mut ephemeral_checkpoint_root = None;
         let checkpoint_root = bridges.checkpoint_root.clone().unwrap_or_else(|| {
             store
                 .path()
                 .and_then(|p| p.parent())
                 .map(|dir| dir.join("agent_checkpoints"))
                 .unwrap_or_else(|| {
-                    std::env::temp_dir().join(format!(
+                    let dir = std::env::temp_dir().join(format!(
                         "impromptu-agent-ckpts-{}-{:x}",
                         std::process::id(),
                         Arc::as_ptr(&store) as usize
-                    ))
+                    ));
+                    ephemeral_checkpoint_root = Some(dir.clone());
+                    dir
                 })
         });
         let checkpoints = CheckpointManager::new(&checkpoint_root, bridges.checkpoint_config);
@@ -752,6 +759,7 @@ impl AgentCoordinator {
                 inbox,
                 usage,
                 checkpoints,
+                ephemeral_checkpoint_root,
                 event_router: AgentEventRouter::new(),
                 rpc_runtimes: Mutex::new(BTreeMap::new()),
                 rpc_runtimes_synced: AtomicBool::new(false),

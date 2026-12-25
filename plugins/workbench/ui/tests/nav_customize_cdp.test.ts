@@ -98,7 +98,8 @@ const READY_EXPR = `Boolean(
   && document.querySelector('[data-widget="workbench.nav"] button[data-slot-id]')
 )`;
 
-const DEFAULT_SLOTS = ['chat', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'];
+const DEFAULT_SLOTS = ['chat', 'drafts', 'tasks', 'flywheel', 'agents', 'views', 'quota', 'settings'];
+const DEFAULT_MOBILE_SLOTS = DEFAULT_SLOTS.slice(0, 7);
 
 describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }, () => {
   let baseUrl = '';
@@ -317,7 +318,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: chatPt.x, y: chatPt.y - 4, button: 'left', buttons: 1 });
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
     await waitFor(`document.querySelector('#imp-wb-nav button[data-slot-id]')?.dataset.slotId === 'flywheel'`, 'flywheel dropped at 0');
-    const afterDrag = ['flywheel', 'chat', 'tasks', 'agents', 'views', 'quota', 'settings'];
+    const afterDrag = ['flywheel', 'chat', 'drafts', 'tasks', 'agents', 'views', 'quota', 'settings'];
     assert.deepEqual(await getSlots(), afterDrag);
     assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'chat', 'post-drop click suppressed');
     await waitFor(`Boolean(document.querySelector('imp-toast[undo]'))`, 'reorder Undo toast');
@@ -333,7 +334,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: false });`);
     await ev(`document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').focus();`);
     await pressKey('ArrowDown', 'ArrowDown', 40, 1); // Alt+ArrowDown
-    const afterKey = ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings'];
+    const afterKey = ['chat', 'flywheel', 'drafts', 'tasks', 'agents', 'views', 'quota', 'settings'];
     assert.deepEqual(await getSlots(), afterKey);
     assert.equal(await ev<string>(`return document.activeElement?.dataset?.slotId || '';`), 'flywheel', 'focus follows moved slot');
     const rmDur = await ev<string>(`
@@ -411,8 +412,9 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await waitFor(`(() => { const p = document.querySelector('[data-part="nav-customize-overlay"][open]'); return Boolean(p && getComputedStyle(p).opacity === '1'); })()`, 'customize popover open & opaque');
     await shot('nav_1440_customize_popover.png');
 
-    // Pin unpinned diff, runtimes, drafts from the picker.
-    for (const id of ['diff', 'runtimes', 'drafts']) {
+    // Drafts is pinned by default; pin unpinned diff and runtimes from the picker.
+    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-customize-pinned"] [data-page-id="drafts"]'));`), true, 'drafts pinned by default');
+    for (const id of ['diff', 'runtimes']) {
       await clickSel(`[data-part="nav-customize-available"] [data-page-id="${id}"] [data-action="nav-pin"]`);
       await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="${id}"]'))`, `${id} pinned`);
     }
@@ -427,7 +429,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.equal(lastRes.changed, false);
     assert.equal(lastRes.reason, 'last_pinned');
 
-    // /settings remains reachable via omnibox slash & go providers while unpinned; Reset restores all 7.
+    // /settings remains reachable via omnibox slash & go providers while unpinned; Reset restores all 8.
     const settingsReachable = await ev<{ inSlash: boolean; inGo: boolean }>(`
       const providers = window.__impWorkbench.omnibox.element.providers || [];
       const ac = new AbortController();
@@ -448,18 +450,18 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
   });
 
   it('3. mobile 443x862, 375x812 & 320x568: shared tier sync, More overflow + >= 44px + 0px overflow, long-press edit/drag, <= 20px OS edge & RTL', async () => {
-    // Pin 3 extra views so 10 views are pinned (overflows runtimes/drafts/settings on 443 & 375, and +quota/diff on 320).
+    // Pin 2 extra views so 10 views are pinned (overflows diff/runtimes/settings on 443 & 375, and +views/quota on 320).
     await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
-    for (const id of ['diff', 'runtimes', 'drafts']) {
+    for (const id of ['diff', 'runtimes']) {
       await ev(`window.__impWorkbench.nav.setPinned(${JSON.stringify(id)}, true, { silent: true });`);
     }
     await ev(`
-      window.__impWorkbench.navigateView('drafts');
+      window.__impWorkbench.navigateView('diff');
       document.getElementById('views')?.dispatchEvent(new CustomEvent('imp-workbench-view-unread', {
         bubbles: true, detail: { view: 'runtimes', count: 5 },
       }));
     `);
-    await waitFor(`window.__impWorkbench.view.peek() === 'drafts'`, 'on drafts');
+    await waitFor(`window.__impWorkbench.view.peek() === 'diff'`, 'on diff');
 
     for (const [w, h, expectVis] of [[443, 862, 7], [375, 812, 7], [320, 568, 5]] as const) {
       await setVp(w, h, true);
@@ -491,7 +493,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       assert.ok(audit.minW >= 44 && audit.minH >= 44, `${w}x${h} min target ${audit.minW}x${audit.minH}`);
       assert.equal(audit.overflow, 'true');
       assert.equal(audit.overflowCount, String(10 - expectVis));
-      assert.equal(audit.active, 'true', `${w}x${h} More active for overflowed drafts`);
+      assert.equal(audit.active, 'true', `${w}x${h} More active for overflowed diff`);
       assert.equal(audit.badgeText, '5', `${w}x${h} More badge shows overflowed unread`);
     }
 
@@ -542,13 +544,14 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: fwPt.x - 14, y: fwPt.y, id: 3 }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tasksPt.x - 4, y: tasksPt.y, id: 3 }] });
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings']);
+    assert.deepEqual(await getSlots(), ['chat', 'drafts', 'flywheel', 'tasks', 'agents', 'views', 'quota']);
     await waitFor(`(() => { const b = document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]'); return Boolean(b && b.getAnimations().length === 0 && b.style.transform === ''); })()`, 'mobile drop spring settled');
     const noOverlap = await ev<boolean>(`
       const c = document.querySelector('#imp-wb-nav button[data-slot-id="chat"]').getBoundingClientRect();
+      const d = document.querySelector('#imp-wb-nav button[data-slot-id="drafts"]').getBoundingClientRect();
       const f = document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]').getBoundingClientRect();
       const t = document.querySelector('#imp-wb-nav button[data-slot-id="tasks"]').getBoundingClientRect();
-      return c.right <= f.left + 0.5 && f.right <= t.left + 0.5;
+      return c.right <= d.left + 0.5 && d.right <= f.left + 0.5 && f.right <= t.left + 0.5;
     `);
     assert.equal(noOverlap, true, 'settled mobile dropped slot has zero overlap with neighbors');
     await shot('nav_443_edit_mode.png');
@@ -564,12 +567,12 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     `);
     assert.deepEqual(rtlGeo, { custLeftOfChat: true, ov: 0 }, 'RTL places Customize at inline-end with 0px overflow');
     await pressKey('ArrowLeft', 'ArrowLeft', 37, 1);
-    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'RTL Alt+ArrowLeft moves flywheel after tasks');
+    assert.deepEqual(await getSlots(), DEFAULT_MOBILE_SLOTS, 'RTL Alt+ArrowLeft moves flywheel after tasks');
     await pressKey('ArrowRight', 'ArrowRight', 39, 1);
-    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings']);
+    assert.deepEqual(await getSlots(), ['chat', 'drafts', 'flywheel', 'tasks', 'agents', 'views', 'quota']);
     await ev(`document.documentElement.removeAttribute('dir');`);
     await setVp(1440, 900, false);
-    assert.deepEqual(await getSlots(), ['chat', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings'], 'shared layout synced to desktop rail');
+    assert.deepEqual(await getSlots(), ['chat', 'drafts', 'flywheel', 'tasks', 'agents', 'views', 'quota', 'settings'], 'shared layout synced to desktop rail');
     await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
   });
 
@@ -578,8 +581,13 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await ev(`window.__impWorkbench.nav.reset({ silent: true }); window.__impWorkbench.navigateView('views');`);
     await waitFor(`Boolean(document.querySelector('[data-class-id="diff.diff"] [data-action="toggle-page-nav"]'))`, 'views catalog pin button for diff');
 
-    // Every projected secondary view (diff, runtimes, drafts) exposes Pin to nav.
-    for (const [cid, pid] of [['diff.diff', 'diff'], ['agents.runtimes', 'runtimes'], ['workbench.drafts', 'drafts']] as const) {
+    // Primary workbench.drafts starts pinned; secondary views (diff, runtimes) expose Pin to nav.
+    assert.equal(
+      await ev<string | null>(`return document.querySelector('[data-class-id="workbench.drafts"] [data-action="toggle-page-nav"]:not([hidden])')?.getAttribute('data-pinned') ?? null;`),
+      'true',
+      'workbench.drafts pinned by default in Views',
+    );
+    for (const [cid, pid] of [['diff.diff', 'diff'], ['agents.runtimes', 'runtimes']] as const) {
       const btn = await ev<{ exists: boolean; pinned: string | null }>(`
         const b = document.querySelector(${JSON.stringify(`[data-class-id="${cid}"] [data-action="toggle-page-nav"]:not([hidden])`)});
         return { exists: Boolean(b), pinned: b?.getAttribute('data-pinned') ?? null };

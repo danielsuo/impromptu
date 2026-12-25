@@ -1375,7 +1375,10 @@ fn m3_param_migrations_lkg_pin_rebind_and_staged_widening_approval() {
     let bad_body = ViewInstanceBody::from_node(&store.node_get(&i_bad.instance.id).unwrap().unwrap()).unwrap();
     assert_eq!(bad_body.upgrade_policy, UpgradePolicy::PinVersion);
     assert_eq!(bad_body.pinned_class_version, Some(1));
-    assert!(bad_body.migration_notice.is_some());
+    assert_eq!(
+        bad_body.migration_notice.as_deref(),
+        Some("View updated to v2: parameter changes needed")
+    );
 
     // Manually pinned instance upgrades cleanly with apply_migrations = true.
     let mut up_pin = empty_update(&i_pin.instance.id);
@@ -1430,6 +1433,11 @@ fn m3_param_migrations_lkg_pin_rebind_and_staged_widening_approval() {
     assert_eq!(diff.base_version, 2);
     assert_eq!(diff.staged_version, 3);
     assert!(diff.widened_capabilities.contains(&"state.write:view_record".to_string()));
+    assert!(
+        diff.confirm.blast_radius.starts_with(&format!("Advances live view '{cid}'")),
+        "unexpected blast_radius: {}",
+        diff.confirm.blast_radius
+    );
 
     assert!(matches!(
         eng.class_approve_staged(

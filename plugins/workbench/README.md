@@ -43,8 +43,9 @@ zero edits to `plugins/workbench/`.
     targeting (degrading cleanly to command/navigation mode when no plugin
     registers a `composer`), isolated 64-target drafts, `@mention`, `/`, `?`,
     `>`, and `#` providers, code-fence-safe mention extraction, durable offline
-    outbox, and strict 3-shortcut default keymap (`Mod+Shift+f`, `Mod+Shift+p`,
-    `Mod+p`) + live user `[ui.shortcuts].bindings` reload.
+    outbox, and default keymap (`Mod+1..9` live pinned nav view slots,
+    `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) + live user
+    `[ui.shortcuts].bindings` reload.
 -   `ui/feedback.{ts,css}` (`workbench.feedback`): Silent pre-dialog
     secret-masked viewport capture, lazy-loaded `<imp-canvas-annotator>`,
     sanitized diagnostic context, and `POST /api/feedback` submission with toast

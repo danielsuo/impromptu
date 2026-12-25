@@ -67,7 +67,7 @@ export function buildMigrationBanner(opts: {
   const callout = mkCallout(
     doc,
     hasNotice ? 'warn' : 'info',
-    hasNotice ? `Class v${c.lkg_version}: parameter migration` : `v${c.lkg_version} available`,
+    hasNotice ? `View v${c.lkg_version}: parameter migration` : `v${c.lkg_version} available`,
     i.migration_notice || `Pinned to LKG v${curVer} (latest v${c.lkg_version}).`,
   );
   callout.dataset['part'] = 'migration-banner';
@@ -292,7 +292,7 @@ export function renderInspectPane(opts: {
 
   const actRow = el(doc, 'div', 'vw-row-actions');
   if (c.lifecycle === 'trashed') {
-    actRow.appendChild(mkButton(doc, 'Restore class', {
+    actRow.appendChild(mkButton(doc, 'Restore view', {
       variant: 'primary', action: 'restore-class', disabled: offline,
       onAction: () => {
         void runner.run(`restore:${c.id}`, `Restoring ${c.slug}\u2026`, async () => {
@@ -306,13 +306,13 @@ export function renderInspectPane(opts: {
   } else {
     if (isClassEditable(c, cls.owner)) {
       actRow.appendChild(mkButton(doc, 'Edit', {
-        ariaLabel: 'Edit class', action: 'edit-class', disabled: offline,
+        ariaLabel: 'Edit view', action: 'edit-class', disabled: offline,
         onAction: () => openClassEditorDialog({ doc, hub, signal, existing: cls }),
       }));
     }
     if (isClassForkable(c)) {
       actRow.appendChild(mkButton(doc, 'Fork', {
-        ariaLabel: 'Fork class', action: 'fork-class', disabled: offline,
+        ariaLabel: 'Fork view', action: 'fork-class', disabled: offline,
         onAction: () => openForkClassDialog({
           doc, hub, signal, source: cls,
           ...(inst && !isProjectedPageInstance(inst, cls) && { instance: inst }),
@@ -328,7 +328,7 @@ export function renderInspectPane(opts: {
     }
     if (deletable) {
       actRow.appendChild(mkButton(doc, 'Delete\u2026', {
-        variant: 'danger', ariaLabel: 'Delete class', action: 'delete-class', disabled: offline,
+        variant: 'danger', ariaLabel: 'Delete view', action: 'delete-class', disabled: offline,
         ...(offline && { title: `${ERR_OFFLINE_ONE_WAY}: offline` }),
         onAction: () => openDeleteClassDialog({
           doc, hub, signal, target: cls,
@@ -341,7 +341,7 @@ export function renderInspectPane(opts: {
   if (!deletable && (c.origin === 'builtin' || c.origin === 'plugin' || cls.owner === 'local:widgets')) {
     const msg = cls.owner === 'local:widgets'
       ? `Unmirrored widget files cannot be deleted here (${ERR_VIEW_CLASS_BUILTIN}); fork or remove the file directly.`
-      : `Compiled ${c.origin} classes cannot be deleted (${ERR_VIEW_CLASS_BUILTIN}); disable the plugin in config.`;
+      : `Compiled ${c.origin} views cannot be deleted (${ERR_VIEW_CLASS_BUILTIN}); disable the plugin in config.`;
     wrap.appendChild(el(doc, 'p', 'vw-muted', msg));
   }
   let overlaySlot: HTMLElement | undefined;

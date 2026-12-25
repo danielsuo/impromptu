@@ -86,6 +86,13 @@ export interface WorkbenchPageUnreadState {
   readonly mentionPip?: boolean;
 }
 
+/** Active keyboard shortcut hint for a pinned navigation page (rendered in tooltips/a11y only). */
+export interface WorkbenchPageChordHint {
+  readonly chord: string;
+  readonly label: string;
+  readonly aria: string;
+}
+
 export interface WorkbenchBottombarNavLayoutOptions {
   readonly layout: ReadonlySignal<WorkbenchNavLayout | null>;
   readonly onSetPinned: (pageId: string, pinned: boolean) => boolean;
@@ -104,6 +111,8 @@ export interface WorkbenchBottombarOptions {
   readonly pageHooks?: ReadonlySignal<ReadonlyMap<string, WorkbenchPageRuntimeHook>>;
   /** Generic event-driven unread counts keyed by `page.id` (`imp-workbench-view-unread`). */
   readonly pageUnread?: ReadonlySignal<ReadonlyMap<string, WorkbenchPageUnreadState>>;
+  /** Live view-slot shortcut hints keyed by pinned `page.id` (tooltips & `aria-keyshortcuts` only). */
+  readonly pageChords?: ReadonlySignal<ReadonlyMap<string, WorkbenchPageChordHint>>;
   /** Optional resolver returning a live widget mount for a page's `navWidget` (reactive via `navWidgetsVersion`). */
   readonly resolveNavWidget?: (
     widgetKind: string,
@@ -143,6 +152,8 @@ export interface MountedWorkbenchBottombar {
   readonly customizeButton: HTMLButtonElement | null;
   openCustomize(anchor?: HTMLElement | null): Promise<boolean>;
   closeOverlays(): void;
+  /** Clears in-memory and L1-cached seeded nav badges; `disable` blocks future writes to this scope key. */
+  clearSeededBadges(opts?: { readonly disable?: boolean }): void;
 }
 
 interface BottomButtonHandle {
@@ -356,6 +367,28 @@ function syncTooltipState(tip: Element, mode: 'rail' | 'bottom', expanded: boole
   setTooltipSuppressed(tip, mode === 'rail' && expanded);
 }
 
+function syncOptAttr(el: Element, name: string, value: string): void {
+  if (value) {
+    if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+  } else if (el.getAttribute(name) !== null) {
+    el.removeAttribute(name);
+  }
+}
+
+function syncNavChordHint(
+  btn: Element | null,
+  tip: Element | null,
+  hint: WorkbenchPageChordHint | undefined,
+  baseLabel: string,
+  expandedRail: boolean,
+): void {
+  if (tip) syncOptAttr(tip, 'chord', hint?.chord ?? '');
+  if (!btn) return;
+  syncOptAttr(btn, 'aria-keyshortcuts', hint?.aria ?? '');
+  // Show a native title only while the expanded rail suppresses <imp-tooltip> to avoid duplicate tooltips.
+  syncOptAttr(btn, 'title', expandedRail && hint?.label ? `${baseLabel} (${hint.label})` : '');
+}
+
 function makeIconSlot(
   doc: Document,
   id: 'settings',
@@ -484,8 +517,19 @@ export function mountWorkbenchBottombar(
   const badgeStorage = opts.badgeCache?.storage ?? null;
   const badgeCacheKey = opts.badgeCache?.key ?? '';
   const seededBadges = readSeededBadges(badgeStorage, badgeCacheKey);
+  const seededBadgesRev = signal(0);
+  let badgeCacheDisabled = false;
+  const clearSeededBadges = (clearOpts?: { readonly disable?: boolean }): void => {
+    if (clearOpts?.disable) badgeCacheDisabled = true;
+    const had = seededBadges.size > 0;
+    seededBadges.clear();
+    if (badgeStorage && badgeCacheKey) {
+      try { badgeStorage.removeItem(badgeCacheKey); } catch { /* ignore */ }
+    }
+    if (had) seededBadgesRev.value = seededBadgesRev.peek() + 1;
+  };
   const persistSeededBadge = (slotId: string, next: SeededNavBadge | null): void => {
-    if (!badgeStorage || !badgeCacheKey || opts.signal.aborted) return;
+    if (badgeCacheDisabled || !badgeStorage || !badgeCacheKey || opts.signal.aborted) return;
     const prev = seededBadges.get(slotId) ?? null;
     if (
       prev === next
@@ -631,6 +675,7 @@ export function mountWorkbenchBottombar(
     mode: 'rail' | 'bottom',
     expanded: boolean,
     primaryBtn: HTMLButtonElement | null,
+    chord: string | null = null,
   ): void => {
     const tipPlacement = mode === 'rail' ? 'end' : 'top';
     const popPlacement: ImpPopover['placement'] = mode === 'rail' ? 'end-start' : 'top';
@@ -640,6 +685,7 @@ export function mountWorkbenchBottombar(
       if (tip.getAttribute('placement') !== tipPlacement) {
         tip.setAttribute('placement', tipPlacement);
       }
+      if (chord !== null) syncOptAttr(tip, 'chord', chord);
       if (suppress) {
         if (tip.getAttribute(TIP_SUPPRESSED_ATTR) !== 'true') {
           tip.setAttribute(TIP_SUPPRESSED_ATTR, 'true');
@@ -793,6 +839,13 @@ export function mountWorkbenchBottombar(
     if (modeChanged || expandedChanged) {
       clearRailSlide();
       for (const h of handles) syncTooltipState(h.tooltip, nextMode, nextExpanded);
+      syncNavChordHint(
+        settings.button,
+        settings.tooltip,
+        opts.pageChords?.peek().get(SETTINGS_PAGE_ID),
+        settings.button.getAttribute('aria-label') || settingsBaseLabel,
+        nextMode === 'rail' && nextExpanded,
+      );
       for (const entry of allMountedSlots()) entry.syncPlacement(nextMode, nextExpanded);
       if (canSlideRail && opts.railRoot) {
         if (nextExpanded) {
@@ -976,8 +1029,18 @@ export function mountWorkbenchBottombar(
       let lastBtn: HTMLButtonElement | null = null;
       let lastBtnFocusSig = '';
       let lastPlacementSig = '';
+      const syncWidgetChord = (
+        btn: HTMLButtonElement | null,
+        hint: WorkbenchPageChordHint | undefined,
+        mode: 'rail' | 'bottom',
+        expanded: boolean,
+      ): void => {
+        const lbl = btn?.getAttribute('aria-label')?.trim() || slot.ariaLabel;
+        syncNavChordHint(btn, null, hint, lbl, mode === 'rail' && expanded);
+      };
       const syncSlotDom = (forceFloating = false): void => {
         const isActive = slot.action.kind === 'view' && opts.view.value === slot.action.viewId;
+        const hint = slot.isPage ? opts.pageChords?.value.get(slot.id) : undefined;
         const activeAttr = isActive ? 'true' : 'false';
         const btn = resolvePrimaryBtn();
         if (btn) {
@@ -993,10 +1056,12 @@ export function mountWorkbenchBottombar(
         if (host.dataset['active'] !== activeAttr) host.dataset['active'] = activeAttr;
         const mode = modeNow();
         const expanded = expandedNow();
-        const placementSig = `${mode}:${expanded ? '1' : '0'}`;
+        const chord = slot.isPage ? (hint?.chord ?? '') : null;
+        if (slot.isPage) syncWidgetChord(btn, hint, mode, expanded);
+        const placementSig = `${mode}:${expanded ? '1' : '0'}:${chord ?? ''}`;
         if (forceFloating || btn !== lastBtn || placementSig !== lastPlacementSig) {
           lastPlacementSig = placementSig;
-          applyFloatingPlacement(host, mode, expanded, btn);
+          applyFloatingPlacement(host, mode, expanded, btn, chord);
         }
         const focusSig = btn ? `${btn.disabled ? 1 : 0}${btn.hidden ? 1 : 0}${btn.inert ? 1 : 0}` : '';
         if (btn !== lastBtn || focusSig !== lastBtnFocusSig) {
@@ -1060,7 +1125,8 @@ export function mountWorkbenchBottombar(
             if (needBtn || needRoving) {
               syncSlotDom(needFloating || (needAttrFloating && expandedNow()));
             } else if (needFloating || (needAttrFloating && expandedNow())) {
-              applyFloatingPlacement(host, modeNow(), expandedNow(), lastBtn ?? resolvePrimaryBtn());
+              const chord = slot.isPage ? (opts.pageChords?.peek().get(slot.id)?.chord ?? '') : null;
+              applyFloatingPlacement(host, modeNow(), expandedNow(), lastBtn ?? resolvePrimaryBtn(), chord);
             }
           });
         });
@@ -1076,8 +1142,12 @@ export function mountWorkbenchBottombar(
         rootEl: host,
         getButton: resolvePrimaryBtn,
         syncPlacement: (mode, expanded) => {
-          lastPlacementSig = `${mode}:${expanded ? '1' : '0'}`;
-          applyFloatingPlacement(host, mode, expanded, resolvePrimaryBtn());
+          const hint = slot.isPage ? opts.pageChords?.peek().get(slot.id) : undefined;
+          const chord = slot.isPage ? (hint?.chord ?? '') : null;
+          const btn = resolvePrimaryBtn();
+          lastPlacementSig = `${mode}:${expanded ? '1' : '0'}:${chord ?? ''}`;
+          if (slot.isPage) syncWidgetChord(btn, hint, mode, expanded);
+          applyFloatingPlacement(host, mode, expanded, btn, chord);
         },
         dispose() {
           obs?.disconnect();
@@ -1194,8 +1264,10 @@ export function mountWorkbenchBottombar(
         ? formatUnreadAriaLabel(slot.ariaLabel, unreadCount, mentionCount, showMentionPip)
         : baseLabel;
       const tipText = hasUnreadDisplay ? label : (ind?.tooltip || label).trim();
+      const hint = slot.isPage ? opts.pageChords?.value.get(slot.id) : undefined;
       if (btn.getAttribute('aria-label') !== label) btn.setAttribute('aria-label', label);
       if (tip.getAttribute('text') !== tipText) tip.setAttribute('text', tipText);
+      syncNavChordHint(btn, tip, hint, tipText, modeNow() === 'rail' && expandedNow());
 
       if (ind?.sprite) {
         const nextSprite = ind.sprite();
@@ -1210,6 +1282,7 @@ export function mountWorkbenchBottombar(
         icon.hidden = false;
       }
 
+      if (!slotSawLiveBadge) void seededBadgesRev.value;
       const seeded = !slotSawLiveBadge ? (seededBadges.get(slot.id) ?? null) : null;
       if (seeded) {
         if (badge.tone !== seeded.tone) badge.tone = seeded.tone;
@@ -1258,7 +1331,7 @@ export function mountWorkbenchBottombar(
         if (badge.tone !== badgeTone) badge.tone = badgeTone;
         if (badge.hidden !== hideBadge) badge.hidden = hideBadge;
         if (badge.textContent !== badgeText) badge.textContent = badgeText;
-        if (slotSawLiveBadge && (ind !== null || unread !== null || badgesSettled)) {
+        if (slotSawLiveBadge) {
           persistSeededBadge(slot.id, hideBadge ? null : {
             text: badgeText,
             tone: badgeTone,
@@ -1315,6 +1388,13 @@ export function mountWorkbenchBottombar(
         syncTooltipState(tip, mode, expanded);
         if (auxPop?.isOpen()) setTooltipSuppressed(tip, true);
         auxPop?.setPlacement(mode === 'rail' ? 'end-start' : 'top');
+        syncNavChordHint(
+          btn,
+          tip,
+          slot.isPage ? opts.pageChords?.peek().get(slot.id) : undefined,
+          tip.getAttribute('text') || slot.ariaLabel,
+          mode === 'rail' && expanded,
+        );
       },
       dispose() {
         auxPop?.dispose();
@@ -1975,6 +2055,7 @@ export function mountWorkbenchBottombar(
       }
       const activeView = opts.view.value;
       const restartCount = opts.pendingRestartCount.value;
+      const chords = opts.pageChords?.value;
       const rows = ov.map((spec) => {
         const isActive = spec.action.kind === 'view' && spec.action.viewId === activeView;
         const row = doc.createElement('imp-row') as ImpRow;
@@ -1984,6 +2065,8 @@ export function mountWorkbenchBottombar(
         row.selected = isActive;
         row.disabled = spec.disabled?.value ?? false;
         if (isActive) row.setAttribute('aria-current', 'page');
+        const aria = spec.isPage ? (chords?.get(spec.id)?.aria ?? '') : '';
+        if (aria) row.setAttribute('aria-keyshortcuts', aria);
         const ic = doc.createElement('imp-icon') as ImpIcon;
         ic.name = spec.icon;
         ic.size = 'md';
@@ -2579,12 +2662,14 @@ export function mountWorkbenchBottombar(
     if (onSettings) settings.button.setAttribute('aria-current', 'page');
     else settings.button.removeAttribute('aria-current');
     const settingsLabel = restartCount > 0 ? `${settingsBaseLabel} \u00b7 restart pending` : settingsBaseLabel;
+    const settingsHint = opts.pageChords?.value.get(SETTINGS_PAGE_ID);
     settings.button.setAttribute('aria-label', settingsLabel);
     settings.tooltip.setAttribute('text', settingsLabel);
     settings.pip.hidden = restartCount <= 0;
     settings.pip.dataset['tone'] = 'warn';
 
     syncLayoutAndKb(kbOpen, desktopCollapsed, compactExpanded);
+    syncNavChordHint(settings.button, settings.tooltip, settingsHint, settingsLabel, modeNow() === 'rail' && expandedNow());
   });
 
   opts.signal.addEventListener('abort', () => {
@@ -2613,5 +2698,6 @@ export function mountWorkbenchBottombar(
     customizeButton: navLayout ? customize.button : null,
     openCustomize,
     closeOverlays,
+    clearSeededBadges,
   };
 }

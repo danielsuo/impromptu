@@ -105,6 +105,15 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(
         BUILTIN_GLOBAL_CHORDS,
         &[
+            ("Mod+1", "layout.switch_view_1"),
+            ("Mod+2", "layout.switch_view_2"),
+            ("Mod+3", "layout.switch_view_3"),
+            ("Mod+4", "layout.switch_view_4"),
+            ("Mod+5", "layout.switch_view_5"),
+            ("Mod+6", "layout.switch_view_6"),
+            ("Mod+7", "layout.switch_view_7"),
+            ("Mod+8", "layout.switch_view_8"),
+            ("Mod+9", "layout.switch_view_9"),
             ("Mod+Shift+f", "workbench.feedback.open"),
             ("Mod+Shift+p", "workbench.omnibox.focus"),
             ("Mod+p", "omnibox.focus"),
@@ -160,7 +169,8 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     assert_eq!(ui_pages[0]["nav_order"].as_integer(), Some(100));
     assert_eq!(ui_pages[0]["default_priority"].as_integer(), Some(1000));
     assert_eq!(ui_pages[0]["widget"].as_str(), Some("workbench.settings"));
-    assert_eq!(ui_pages[1]["nav"].as_str(), Some("none"));
+    assert_eq!(ui_pages[1]["nav"].as_str(), Some("primary"));
+    assert_eq!(ui_pages[1]["nav_order"].as_integer(), Some(22));
     assert_eq!(ui_pages[1]["default_priority"].as_integer(), Some(999));
     assert_eq!(ui_pages[1]["slash"].as_str(), Some("drafts"));
     assert_eq!(ui_pages[1]["widget"].as_str(), Some("workbench.drafts"));

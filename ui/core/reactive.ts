@@ -7,11 +7,14 @@ export interface SignalOptions<T> extends ComputedOptions<T> {
   readonly onWatched?: (init: (value: T) => void) => void;
   readonly onUnwatched?: (clear: (value: T) => void) => void;
 }
-export type EffectLane = 'P0' | 'P1';
+/** Priority lane used by the installed effect scheduler (`P0` sync, `P1` rAF, `P2` idle). */
+export type EffectLane = 'P0' | 'P1' | 'P2';
 export interface BoundaryOwner { readonly id: string; onError(err: unknown): void; }
-export interface EffectOptions { readonly signal?: AbortSignal; readonly lane?: EffectLane; readonly owner?: BoundaryOwner; }
+/** Options controlling effect lifetime, priority lane, owning boundary, and coalescing key. */
+export interface EffectOptions { readonly signal?: AbortSignal; readonly lane?: EffectLane; readonly owner?: BoundaryOwner; readonly key?: string; }
 export interface EffectScope { run<T>(fn: () => T): T; dispose(): void; }
-export interface RunnableEffect { readonly lane: EffectLane; readonly paneId: string | undefined; readonly disposed: boolean; run(): void; }
+/** Scheduled effect handle passed to `EffectScheduler.schedule`. */
+export interface RunnableEffect { readonly lane: EffectLane; readonly paneId: string | undefined; readonly key?: string | undefined; readonly disposed: boolean; run(): void; }
 export interface EffectScheduler { schedule(effect: RunnableEffect): void; }
 export interface KeyedOptions { readonly update?: (el: Element, index: number) => void; }
 
@@ -173,7 +176,7 @@ export function effect(fn: () => void | (() => void), o?: EffectOptions): () => 
   };
   const e: Sub & RunnableEffect = {
     k: 2, s: DIRTY, r: false, t: 0, dh: null, dt: null, dc: null, q: false, disposed: false,
-    lane: o?.lane ?? 'P1', paneId: ow?.id,
+    lane: o?.lane ?? 'P1', paneId: ow?.id, key: o?.key,
     run() {
       if (e.disposed || e.r) return;
       if (ow && own(ow).x) { disp(); return; }

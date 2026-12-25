@@ -28,19 +28,31 @@ mkdir -p "${TMP_BASE}"
 XDG_STATE_HOME="$(mktemp -d "${TMP_BASE}/imp_test_xdg.XXXXXX")"
 TMP_BEFORE_SNAP="$(mktemp "${TMP_BASE}/imp_tmp_before.XXXXXX")"
 export XDG_STATE_HOME
-trap 'rm -rf "${XDG_STATE_HOME}" "${TMP_BEFORE_SNAP}"' EXIT
+if [[ -z "${SWARM_TMP_ROOT:-}" ]]; then
+  SWARM_TMP_ROOT="${XDG_STATE_HOME}/tmp"
+  mkdir -p -m 0700 "${SWARM_TMP_ROOT}"
+  export SWARM_TMP_ROOT
+fi
+IMP_TEST_RT=""
+if [[ -z "${IMP_RUNTIME_DIR:-}" ]]; then
+  # Keep the bridge runtime root short so Unix domain socket paths stay under
+  # the OS limit, while cleaning it up on exit instead of leaving /tmp/imp-ag-*.
+  IMP_TEST_RT="$(mktemp -d /tmp/imp_rt.XXXXXX)"
+  export IMP_RUNTIME_DIR="${IMP_TEST_RT}"
+fi
+trap 'rm -rf "${XDG_STATE_HOME}" "${TMP_BEFORE_SNAP}" ${IMP_TEST_RT:+"${IMP_TEST_RT}"}' EXIT
 
 snapshot_tmp_artifacts() {
   local scan_dir="$1"
   local out_file="$2"
-  python3 - "${scan_dir}" "${out_file}" "${XDG_STATE_HOME}" "${TMP_BEFORE_SNAP}" <<'PY'
+  IMP_TEST_RT="${IMP_TEST_RT}" python3 - "${scan_dir}" "${out_file}" "${XDG_STATE_HOME}" "${TMP_BEFORE_SNAP}" <<'PY'
 import os
 import sys
 from pathlib import Path
 
 scan_dir = Path(sys.argv[1])
 out_file = Path(sys.argv[2])
-ignore_paths = {os.path.realpath(p) for p in sys.argv[2:] if p}
+ignore_paths = {os.path.realpath(p) for p in [*sys.argv[2:], os.environ.get("IMP_TEST_RT", "")] if p}
 uid = os.getuid()
 prefixes = (
     "imp_", "imp-", "impromptu", "pr2_chrome_", "u5_chrome_",

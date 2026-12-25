@@ -126,15 +126,21 @@ Three structural approaches were evaluated:
 ### 1.4 Page Boundary, Kernel Isolation & Non-Goals
 
 -   **`Flywheel` vs. `Tasks` ([`tasks.md`](tasks.md) §7.3, §9.2):** `Tasks`
-    (`/?view=tasks`, `plugins/tasks`) answers *"What work outcomes need me and
-    how do workstreams relate?"* `Flywheel` (`/?view=flywheel`,
-    `plugins/flywheel`) answers *"Is the autonomous build-verify-land-promote
-    and maintenance loop healthy — and what operational control or hygiene
-    decision needs me right now?"* Neither plugin imports the other's Rust crate
-    or TypeScript bundle. Both share one canonical `Store` triage contract
+    (`/?view=tasks`, `plugins/tasks`) owns task outcomes, workstream DAGs, and
+    the **Pipeline** tab (`/?view=tasks&tab=pipeline`: 5-stage pipeline, 1:1
+    lanes & engine controls, lane/batch/override drawers, Pipeline Items, and
+    Trends & Dwell via `/api/tasks/pipeline`). `Flywheel` (`/?view=flywheel`,
+    `plugins/flywheel`) stays focused strictly on managing Impromptu: calm
+    verdict + **Triaging**, stack-layered **Sources & Executors**,
+    **Auto-Fixing**, and **Project Health** (suites, ratchets, findings, and
+    manual re-runs). Neither plugin imports the other's Rust crate or TypeScript
+    bundle. Both share one canonical `Store` triage contract
     (`POST /api/flywheel/triage/{binding_id}`) and cross-link via plain URLs
-    (`/?view=tasks&task=<id>`, `/?view=diff&change=<ref>`) when both are loaded;
-    each remains 100% self-contained when the other is omitted or disabled. When
+    (`/?view=tasks&task=<id>`, `/?view=tasks&tab=pipeline`,
+    `/?view=diff&change=<ref>`) when both are loaded; legacy pipeline-only deep
+    links on `/?view=flywheel` forward to `/?view=tasks&tab=pipeline` (falling
+    back with a dismissible notice when `tasks` is unregistered). Each remains
+    100% self-contained when the other is omitted or disabled. When
     `plugins/flywheel` is absent or disabled, `/?view=flywheel`, its nav slot,
     and `/flywheel` omit cleanly with zero stubs ([`workbench.md`](workbench.md)
     §7.3).
@@ -415,10 +421,10 @@ three-variant `DoorClass` contract in [`blocks.md`](blocks.md) §6.2–§6.3
 | **Reopen / Unsnooze finding** *(drawer `Snoozed` / `Dismissed` list, `Undo` toast)* | `POST /api/flywheel/triage/{binding_id}` (`action: "reopen"`, `expected_revision`, `client_op_id`) -> `flywheel/triage` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** (CAS `expected_revision`) | Transitions `Deferred \| Rejected -> Pending` (and unclaimed `Accepted -> Pending`); emits `trace.flywheel_triage`. |
 | **Unpark & Retry single task** *(`Needs You` parked row, Breaker drawer, Pipeline item row)* | `POST /api/flywheel/control` (`action: "unpark_task"`, `task_id`, `expected_version?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:tasks`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Atomically clears task park state + bumps `unpark_epoch` and reconciles `swarm.task_dispatch.state` (§3.3); toast `Unparked task-<N> · Undo` (re-parks if not yet claimed). |
 | **Unpark & Retry all parked tasks** *(Breaker drawer header when `parked_count > 1`)* | `POST /api/flywheel/control` (`action: "unpark_all"`, `task_ids[]`, `client_op_id`) | **`one-way`** (`inline_double_tap` for `2..=3`; `<imp-confirm-gate>` sheet for `> 3`) | Same as `unpark_task` (`OD-7`) | `E_OFFLINE_ONE_WAY` | Lists exact `task_ids[]` (never blind wildcard); returns per-task results + `ProofReceipt`. |
-| **Re-run health suite / Run due / Run all** *(suite row, suite drawer, health header, header menu)* | `POST /api/flywheel/health/run` (`suite_id?`, `only_due?`, `force?`, `client_op_id`) -> `flywheel/health_run` | `two-way` *(single suite or `only_due`)*; **`one-way`** `inline_double_tap` *(forced `Run All` when `> 3` active suites)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Inline row spinner (non-blocking), invalidates health & triage caches on finish, updates `ProofReceipt` (`duration_ms`, `rev`, `trigger: "manual"`). |
-| **Pause / Resume dispatch** *(header `Controls` menu, Breaker drawer, `Needs You` paused row)* | `POST /api/flywheel/control` (`action: "pause_dispatch" \| "resume_dispatch"`, `reason?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Commits `STATE_TASK_DISPATCH_PAUSE` (`paused: true \| false`, `reason`, `updated_by`) + emits `task_dispatch.pause` / `resume`; 1-click inverse action + `Undo`. |
+| **Re-run health suite / Run due / Run all** *(suite row, suite drawer, health header, `?` search)* | `POST /api/flywheel/health/run` (`suite_id?`, `only_due?`, `force?`, `client_op_id`) -> `flywheel/health_run` | `two-way` *(single suite or `only_due`)*; **`one-way`** `inline_double_tap` *(forced `Run All` when `> 3` active suites)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Inline row spinner (non-blocking), invalidates health & triage caches on finish, updates `ProofReceipt` (`duration_ms`, `rev`, `trigger: "manual"`). |
+| **Pause / Resume dispatch** *(Tasks Pipeline Breaker lane & drawer, `Triaging` paused row)* | `POST /api/flywheel/control` (`action: "pause_dispatch" \| "resume_dispatch"`, `reason?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Commits `STATE_TASK_DISPATCH_PAUSE` (`paused: true \| false`, `reason`, `updated_by`) + emits `task_dispatch.pause` / `resume`; 1-click inverse action + `Undo`. |
 | **Reset open circuit breaker** *(`Needs You` blocking breaker row, Breaker drawer)* | `POST /api/flywheel/control` (`action: "reset_breaker"`, `unpark_canary_tasks: bool`, `reason?`, `client_op_id`) | **`one-way`** `<imp-confirm-gate>` | Same as `pause_dispatch` (`OD-7`) | `E_OFFLINE_ONE_WAY` | Preview sheet shows trip reason, failure count, and affected tasks; writes `STATE_TASK_DISPATCH_PAUSE` (`paused: false, reset_circuit: true`) + audit event. |
-| **Pause / Resume / Kick train lane** *(Submit & Promote lane drawers, header `Controls` menu)* | `POST /api/flywheel/control` (`action: "pause_train" \| "resume_train" \| "kick_train"`, `lane: "submit" \| "promote" \| "both"`, `override_culprit_rev?`, `reason?`, `client_op_id`) -> `flywheel/control` | `two-way` *(pause, resume, normal kick/clear-backoff)*; **`one-way`** `<imp-confirm-gate>` *(when `override_culprit_rev` is set)* | Same as `pause_dispatch` (`OD-7`) | `online_only` (`E_OFFLINE_ONE_WAY` on override) | Persists `paused`, `pause_reason`, `paused_by`, `kick_requested_at_ms` on `STATE_MERGE_TRAIN_KEY` / `STATE_PROMOTE_TRAIN_KEY`; active submit/swap finishes its safe checkpoint before pausing. |
+| **Pause / Resume / Kick train lane** *(Tasks Pipeline Submit & Promote lanes & drawers, `Triaging` lane row)* | `POST /api/flywheel/control` (`action: "pause_train" \| "resume_train" \| "kick_train"`, `lane: "submit" \| "promote" \| "both"`, `override_culprit_rev?`, `reason?`, `client_op_id`) -> `flywheel/control` | `two-way` *(pause, resume, normal kick/clear-backoff)*; **`one-way`** `<imp-confirm-gate>` *(when `override_culprit_rev` is set)* | Same as `pause_dispatch` (`OD-7`) | `online_only` (`E_OFFLINE_ONE_WAY` on override) | Persists `paused`, `pause_reason`, `paused_by`, `kick_requested_at_ms` on `STATE_MERGE_TRAIN_KEY` / `STATE_PROMOTE_TRAIN_KEY`; active submit/swap finishes its safe checkpoint before pausing. |
 | **Sync prose blockers to typed DAG edges** *(`coordination-axioms` finding row / Blocked DAG drawer)* | `POST /api/flywheel/control` (`action: "sync_dag_edges"`, `task_ids[]`, `dry_run: bool`, `client_op_id`) -> `flywheel/control` | `read` (`dry_run: true`); **`one-way`** `<imp-confirm-gate>` (`dry_run: false`) | `plugin.action:flywheel`, `state.write:tasks`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `E_OFFLINE_ONE_WAY` | Preview lists exact `(src -> depends_on -> dst)` typed edges, cycle-check status, and tasks that will immediately auto-unblock (all deps terminal); clears redundant prose task-ID `parked_reason` on commit and triggers `coordination-axioms` recheck. |
 | **Archive retired suite snapshot** *(collapsed `Inactive suites` row in Project Health)* | `POST /api/flywheel/control` (`action: "archive_retired_suite"`, `suite_id`, `client_op_id`) -> `flywheel/control` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Rejects active `configured == true` suites (`409`); soft-deletes retired `flywheel_health_snapshot` with `Undo`. |
 
@@ -464,11 +470,11 @@ three-variant `DoorClass` contract in [`blocks.md`](blocks.md) §6.2–§6.3
         interactive desktop, tablet, and mobile web / Zone B views.
     2.  `imp.view@1` (`display_modes = ["inline", "glance"]`,
         `size_slots = ["sm", "md"]`, `offline = "snapshot"`, `M3.3`) projecting
-        a 0-token glanceable summary (`verdict`, `needs_you_count`, `in_flight`,
-        `landed_24h`, `breaker_state`, `live_promoted_rev`, with
-        `privacy = "redact_locked"` on item titles) for inline chat status cards
-        and mobile PWA/native widget decks ([`blocks.md`](blocks.md) §3.2,
-        §6.3).
+        a 0-token glanceable summary (`verdict`, `needs_you_count`,
+        `auto_fixing_count`, `health_suites`, `sources_count`,
+        `live_promoted_rev`, `attention_items`, with `privacy = "redact_locked"`
+        on item titles) for inline chat status cards and mobile PWA/native
+        widget decks ([`blocks.md`](blocks.md) §3.2, §6.3).
 
 ### 3.3 Atomic Unpark & Retry Reconciliation (Eliminating Zombie-Parked Tasks)
 
@@ -603,45 +609,56 @@ without scrolling when `<= 4` items need attention:
 
 1.  **Band 0 — Verdict & Global Control Bar (`40 px`):**
     -   *Start:* Verdict status dot + headline (§2.1, e.g.
-        `2 need you · Shipping 4.4/hr` or `Healthy · nothing needs you`) +
-        clickable `Live @1042` revision badge + subtle sync indicator (`Live` or
-        `Cached · 3m ago`).
-    -   *End:* Segmented window selector `6h | 24h | 4d | 7d` (directly above
-        the windowed KPIs it governs), `Filters` popover button (Executor &
-        Source chips + active count badge + 1-click `Reset`), `Controls` menu
-        (`Pause / Resume dispatch`, `Pause / Resume train`, `Kick train`,
-        `Run due health suites`), and icon `Refresh`.
-2.  **Band 1 — `Needs You` Action Queue (omitted at `0 px` when `K == 0`):**
+        `2 items need you` or `Healthy · nothing needs you`) + clickable
+        `Live @1042` revision badge (`kpi:revision`) + subtle sync indicator
+        (`Live` or `Cached · 3m ago`).
+    -   *End:* Active page-search clear chip (when searching), `Filters` popover
+        button (inline search, Executor & Source chips + active count badge +
+        1-click `Reset`), and icon `Refresh`. Dispatch, breaker, and train
+        actions live on Tasks Pipeline (`/?view=tasks&tab=pipeline`); `Run Due`
+        lives on Project Health.
+2.  **Band 1 — `Triaging` Action Queue (`[data-band="needs-you"]`, `0 px` when
+    `K == 0`):**
     -   Elevated surface card (`--imp-surface-1`) with hairline severity accent
         (red start rail only for `blocking` rows, amber for `action` rows —
-        never full-card red wash unless globally blocked).
-    -   Each row (`44..52 px`) shows: `[Category chip]` · **Title & 1-sentence
-        plain-English ask** · `Blast radius / age` (`blocks 2 tasks · 2h`) |
-        end-aligned **Primary CTA** (`Unpark & Retry`, `Create Task`, `Resume`,
-        `Reset Breaker`, `Sync DAG`) + compact secondary actions (`Snooze`,
-        `Dismiss`, or `More`). Clicking the row body opens full evidence and
-        secondary options in the right drawer.
-    -   Caps inline height at `5` rows with `Show all K` disclosure so Band 2
-        and Band 3 remain visible above the fold even during a large incident.
-3.  **Band 2 — Live Pipeline & Interactive Lanes Strip (`~92 px`):**
-    -   *Row 2a (5 equal stage tiles):* `Queued` -> `In Flight` -> `Approved` ->
-        `Promoting` -> `Landed (24h)` with full, untruncated plain-English
-        sub-lines (§2.2). Clicking a tile filters `Pipeline Items` (auto-opening
-        Band 4a and focusing it); clicking a tile's compact info affordance
-        opens its exact KPI reconciliation popover.
-    -   *Row 2b (4 interactive lane buttons + cycle pill):* `Submit`
-        (`#1426 verifying (1) · 1 queued`), `Promote`
-        (`to @1043 -> live @1042`), `Breaker` (`3 parked` or `OK`),
-        `Train (24h)` (`41 promoted · 92% clean`), and trailing
-        `Cycle (24h) p50 2h 54m · p90 15h 21m (N=104)`. Every pill is an
-        accessible `<button>` opening that lane's control & diagnostic view in
-        the right drawer (including 1-click `Pause / Resume / Kick` and itemized
-        parked-task `Unpark & Retry`).
-4.  **Band 3 — `Swarm Auto-Fixing` Strip + Compact `Project Health` Scorecard:**
-    -   *`Swarm Auto-Fixing (M)`* (shown when `M > 0`, collapsed to a single
-        `36 px` expandable bar when `M > 2`): lists autonomous fixes in flight
-        (e.g. `Runtime efficiency provider balance -> task-312 · promoting @1043
-        [View Task]`).
+        never full-card red wash unless globally blocked) and header access to
+        snoozed/dismissed history (`Reopen`).
+    -   Each row shows: `[Category chip]` · **Title & 1-sentence plain-English
+        ask** (with `source -> executor` attribution on triage items) ·
+        `Blast radius / age` (`blocks 2 tasks · 2h`) | end-aligned **Primary
+        CTA** (`Accept`, `Unpark & Retry`, `Resume`, `Reset Breaker`,
+        `Sync DAG`) + compact secondary actions (`Snooze`, `Dismiss`, or
+        `Open`). Clicking a triage/suite/task row opens full evidence in the
+        right drawer; lane/override actions forward to
+        `/?view=tasks&tab=pipeline&focus=lane:<id>`.
+    -   Caps inline height at `5` rows with `Show all K` disclosure so lower
+        bands remain visible above the fold even during a large incident.
+    -   When `snoozed + dismissed > 0`, a compact resolved-triage link opens the
+        `Snoozed & Dismissed` popover/sheet (in the Band 1 header when `K > 0`,
+        or standalone above Band 2 when `K == 0` while Band 1 stays hidden at
+        `0 px`).
+3.  **Band 2 — `Sources & Executors` Disclosure (`[data-band="sources"]`):**
+    -   Compact single-row disclosure (collapsed by default, addressable via
+        `&section=sources`) summarizing enabled source, executor, and disabled
+        counts for both stock single-source (`feedback` -> `impromptu`) and
+        multi-source `[[stack]]` configurations.
+    -   Expanding renders single-line (`<= 40 px` desktop, `<= 56 px` mobile)
+        hairline rows for configured `sources` (kind,
+        `auto | trusted_owners | manual` policy badge, target executor,
+        `stack_layer` provenance `<imp-badge size="sm" data-part="provenance">`
+        with `shadowed_layers` tooltip, `pending` / `active` counts, 1-tap
+        source filter; `kind = "self"` filters `source=self` covering `self`,
+        `health*`, and `shift_left`) and `executors` (kind, readiness badge,
+        `stack_layer` provenance badge, `pending` / `active` counts, 1-tap
+        executor filter), plus a `Clear filter` bar when filtered.
+4.  **Band 3 — `Auto-Fixing` Strip (`[data-band="auto-fixing"]`):**
+    -   Shown when `M > 0` (collapsed to a single expandable bar when `M > 2` on
+        desktop, or by default on mobile): lists accepted source items actively
+        being fixed with source attribution, compact task ID, stage, age, a
+        `[View Task]` link opening `/?view=tasks&task=<id>` (falling back to
+        the local task drawer when `tasks` is unregistered), and a Diff Mode
+        change button when `diff` is registered.
+5.  **Band 4 — Compact `Project Health` Scorecard (`[data-band="health"]`):**
     -   *`Project Health`* header: honest summary chips
         (`1 needs triage · 1 fixing · 3 passing`, zero false red), segmented
         quick-filter (`All | Needs Triage | Fixing | Passing`), and `Run Due` /
@@ -658,29 +675,23 @@ without scrolling when `<= 4` items need attention:
     -   Clicking any suite row opens its full findings, checks, and run history
         in the **Right Detail Drawer** (`?view=flywheel&focus=suite:<id>`),
         preserving main-pane scroll and overview visibility.
-5.  **Band 4 — Progressive Disclosure: `Pipeline Items` & `Trends & Dwell`:**
-    -   *4a. `Pipeline Items`*
-        (`Needs Action (n) | Active (n) | On Deps (n) | Landed (24h) (n)`):
-        dense hairline list separating actionable blockers from healthy
-        `depends_on` waits, with inline `Unpark & Retry`, `Decide`, `Open Task`,
-        and `Open Diff` actions; defaults to compact (10 rows, paginated) and
-        auto-expands when a stage tile is clicked.
-    -   *4b. `Trends & Dwell (<window>)`* (collapsed single-line summary bar by
-        default, `OD-6`; state persisted in user UI preferences and addressable
-        via `&section=trends`): lazily mounts the synchronized `Queue Pressure`
-        and `Landing Throughput` `<imp-plot>` charts plus `Stage Dwell` and
-        `Executors & Sources` tables only when expanded, cutting cold-mount DOM
-        and paint work.
+
+The former `[data-band="pipeline"]`, `[data-band="items"]`, and
+`[data-band="trends"]` bands (plus lane/batch/override drawers and `<imp-plot>`
+charts) are removed from `plugins/flywheel/ui/` and owned by
+`plugins/tasks` at `/?view=tasks&tab=pipeline` ([`tasks.md`](tasks.md)).
 
 #### Unified Right Detail Drawer (Desktop & Tablet)
 
 One reusable, keyed-DOM detail surface switches cleanly in place (`preserveDom`,
-zero flash) across five `focus` targets:
+zero flash) across four `focus` targets (legacy `lane:*`, `batch:*`, and
+`kpi:<stage|cycle>` targets forward to `/?view=tasks&tab=pipeline`):
 
 -   `focus=triage:<binding_id>`: plain-English problem & impact summary, grouped
-    findings/files with clickable `task-<N>` and path chips, source & revision
-    fingerprint, executor/priority selector, and `[Create Task]`, `[Snooze]`,
-    `[Dismiss]` (or `[Reopen]` / `[View Task]`).
+    findings/files with clickable `task-<N>` and path chips, source,
+    `stack_layer` provenance & revision fingerprint, priority selector,
+    executor selector (shown when `> 1` enabled executor exists), and
+    `[Accept]`, `[Snooze]`, `[Dismiss]` (or `[Reopen]` / `[Open in Tasks]`).
 -   `focus=suite:<suite_id>`: header with gate, truthful freshness,
     schedule/path scope, and `[Re-run]`; three clean tabs — **`Findings`**
     (grouped by `Unhandled`, `Fixing` with live task link, `Snoozed/Dismissed`,
@@ -689,32 +700,27 @@ zero flash) across five `focus` targets:
     **`Checks`** (hard-limit compliance first, goal-progress bars second, with
     exact `value / limit / goal`), and **`Runs`** (last 12 runs with trigger,
     duration, revision, finding delta, and expandable error output).
--   `focus=lane:<submit|promote|breaker|train>` (or `focus=batch:<id>`): live
-    lane status, inline `[Pause]` / `[Resume]` / `[Kick]` / `[Reset Breaker]`
-    controls, active batch candidate list (or itemized `parked_items[]` with
-    per-row `[Unpark & Retry]` and header `[Unpark All]`), `PromoteTrain`
-    `target -> live` revisions and canary error excerpt, conflict-peel hotspots,
-    and stage timing breakdown.
 -   `focus=task:<task_id>`: blocker diagnosis, direct upstream/downstream typed
     `depends_on` mini-DAG (`blocks N`, `waiting on M`, highlighting any
     prose-only missing edges with 1-click `[Sync DAG Edges]`), retry/attempt
     history, inline `[Unpark & Retry]` / `[Decide]`, and 1-click
     `[Open in Tasks]` + `[Open Diff]`.
--   `focus=kpi:<stage|cycle|landed>`: full `explain-the-number` reconciliation
-    table (§2.2) with direct filter and `Trends & Dwell` jump links.
+-   `focus=kpi:revision`: live promoted vs. binary revision provenance table
+    with a direct jump link to `/?view=tasks&tab=pipeline` when registered.
 
 #### Keyboard & Omnibox Ergonomics
 
 Honoring Workbench's strict 2-global-shortcut ceiling
 ([`workbench.md`](workbench.md) §0.1), all Flywheel keys are view-local and
 suppressed whenever an editable element, IME composition, or modal
-`<imp-confirm-gate>` is active: `j` / `k` move focus across visible `Needs You`,
-suite, and item rows; `Enter` opens or updates the detail drawer; `Escape`
-closes popover -> drawer -> active filter; `r` re-runs the focused suite (or
-refreshes snapshot when no suite is focused); and `/` opens
-`<imp-omnibox mode="search">` registered over active `Needs You` items, suites,
-rule IDs, pipeline items, batches, and capability-gated Flywheel commands
-(`Pause dispatch`, `Kick merge train`, `Run due health suites`).
+`<imp-confirm-gate>` is active: `j` / `k` move focus across visible `Triaging`,
+`Auto-Fixing`, and suite rows; `Enter` opens the detail drawer (or navigates an
+auto-fixing row to Tasks); `Escape` closes popover -> drawer -> active filter;
+`r` re-runs the focused suite (or refreshes snapshot when no suite is focused);
+and `/` opens `<imp-omnibox mode="search">` registered over active triage items,
+configured sources and executors, auto-fixing items, suites, rule IDs, and
+capability-gated Flywheel commands (`Run due health suites`, `Snoozed &
+dismissed triage`, `Open Tasks Pipeline`).
 
 ### 4.3 Mobile Layout (`375..430 px` Web, PWA & Native iOS/Android)
 
@@ -725,10 +731,12 @@ vertical thumb flow — **zero** horizontal scrolling
 **zero** hover-only information, and every interactive target `>= 44x44 px`
 (`--imp-touch-min`) with `>= 8 px` spacing:
 
-1.  **Sticky Verdict & Window Header (`44 px`, top safe-area aware):**
+1.  **Sticky Verdict Header (`48 px`, top safe-area aware):**
     -   Compact verdict badge (`2 Need You` / `Blocked` / `Healthy`) +
-        `@{live_rev}` + trailing `[24h]` window chip and `[Controls]` sheet
-        trigger (`Pause/Resume`, `Kick Train`, `Run Due`, `Filters`, `Refresh`).
+        `@{live_rev}` + trailing compact `Filters` icon sheet trigger (with
+        active count) and `Refresh` icon button. Lane actions live on Tasks
+        Pipeline (`/?view=tasks&tab=pipeline`) and `Run Due` sits on Project
+        Health.
     -   When offline, reconnecting, or serving a stale cached snapshot, a single
         `32 px` status strip pins directly beneath the header:
         `Offline · showing snapshot from 12m ago` (amber) or
@@ -750,23 +758,19 @@ vertical thumb flow — **zero** horizontal scrolling
         anchored above the bottom bar; button parity is always visible so zero
         action depends solely on swipe gestures.
     -   Shows top `3` cards inline with a `44 px` `Show all K items` expander so
-        the 2-row pipeline grid stays visible on the first screen.
-    -   When `K == 0`, renders one compact `56 px` calm card:
-        `Nothing needs you · 12 working, 2 in review, 1 promoting (4.4/hr)`.
-3.  **Compact 2-Row Pipeline & Lanes Grid (Zero Horizontal Overflow):**
-    -   *Row 1 (`grid-template-columns: repeat(3, minmax(0, 1fr))`):* `Queued`
-        (`16` / `3 ready · 3 prk`) · `In Flight` (`14` / `12/20 · 2 rev`) ·
-        `Landed (24h)` (`104` / `54 today · 4.3/h`).
-    -   *Row 2 (`grid-template-columns: repeat(2, minmax(0, 1fr))`):* `Landing`
-        (`1 sub · 1 prom` / `to @1043 · live @1042`) · `Breaker & Train`
-        (`3 parked` or `OK · 92% clean`).
-    -   Every cell is a `>= 56 px` tap button with visible sub-text (never
-        hidden as in baseline `<= 900 px`) opening the corresponding filtered
-        items or lane-control `<imp-sheet>` bottom sheet (with full KPI
-        reconciliation and 1-tap `Unpark` / `Pause` / `Kick`).
-4.  **`Swarm Fixing (M)` Disclosure Row (`44 px`, omitted when `M == 0`):**
-    -   Single row `Swarm auto-fixing M items`; expands inline to `48 px`
-        tappable rows linking straight to `task-<N>`.
+        `Sources & Executors` and `Project Health` stay close to the fold.
+    -   When `K == 0`, renders one compact calm summary card
+        (`Nothing needs you · ...`, plus the compact snoozed/dismissed link when
+        `snoozed + dismissed > 0`) with a cleared navigation badge.
+3.  **`Sources & Executors` Disclosure Row (`>= 44 px`):**
+    -   Collapsed single-row disclosure expanding to `<= 56 px` two-line
+        `>= 44 px` filter buttons (Line 1: name + policy/status & `stack_layer`
+        provenance `<imp-badge>`; Line 2: kind/target executor + pending/active
+        counts) with zero horizontal overflow.
+4.  **`Auto-Fixing (M)` Disclosure Row (`>= 44 px`, omitted when `M == 0`):**
+    -   Single row `Auto-fixing M items`; expands inline to tappable rows
+        linking straight to `/?view=tasks&task=<id>` (and Diff Mode when
+        registered).
 5.  **`Project Health` Compact Suite List:**
     -   Compact header (`Project Health` + summary chips beside `Run Due` /
         `Run All` `44 px` hit-box buttons; quick-filter bar shown only when
@@ -786,12 +790,6 @@ vertical thumb flow — **zero** horizontal scrolling
         executed suites with metrics), hairline `Checks` and `Runs` rows, and
         per-finding `[Create Task] [Snooze] [Dismiss]` actions padded by
         `env(safe-area-inset-bottom)`.
-6.  **Collapsed `Pipeline Items` & `Trends & Dwell (24h)` Accordions:**
-    -   Collapsed single-row disclosures at the bottom of the scroll. Expanding
-        `Pipeline Items` renders touch-friendly 2-line task cards segmented by
-        `Action | Active | Deps | Landed`; expanding `Trends` lazily mounts
-        single-column `152 px` `<imp-plot>` charts and stacked stage-dwell rows
-        with `Cycle p50 / p90 (N)`.
 
 ### 4.4 Offline, Stale State & Native Companion Continuity
 
@@ -825,8 +823,13 @@ Aligned with [`offline.md`](offline.md), [`blocks.md`](blocks.md) §6.3, and
     companion app to the foreground triggers one coalesced `If-None-Match`
     revalidation of `dashboard` and `health` (`304` zero-reparse fast path) and
     resumes SSE. Canonical URL parameters `window`, `executor`, `source`,
-    `scope`, `tab`, `section`, and `focus` open the exact drawer or bottom sheet
-    from notifications, chat links, or OS Shortcuts, with deterministic
+    `scope`, `tab`, `section`, `focus`, and legacy `drawer` open the matching
+    section, drawer, or bottom sheet (with `section` or `tab` in
+    `pipeline|lanes|items|trends`,
+    `drawer|focus=lane:*|batch:*|kpi:<stage|cycle>`, and stage `scope`
+    forwarded via replace navigation to `/?view=tasks&tab=pipeline`, preserving
+    valid `window`/`section`/`stage`/`focus` and falling back to a dismissible
+    notice when `tasks` is unregistered), with deterministic
     `unwind_params = ["focus", "section", "scope", "executor", "source"]`.
 
 --------------------------------------------------------------------------------

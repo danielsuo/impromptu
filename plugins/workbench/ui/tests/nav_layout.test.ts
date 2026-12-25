@@ -152,30 +152,39 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     // Default resolution follows primary -> actions by navOrder, omits nav='none' and any rogue 'back'.
     const withRogueBack: NavItem[] = [{ id: 'back', nav: 'primary', navOrder: 1 }, ...BASE_PAGES];
     const def = resolveNav(withRogueBack, null);
-    assert.deepEqual(ids(def.pinned), ['alpha', 'beta', 'gamma', 'delta', 'settings']);
-    assert.deepEqual(ids(def.unpinned), ['review', 'v_ops', 'drafts']);
+    assert.deepEqual(ids(def.pinned), ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'settings']);
+    assert.deepEqual(ids(def.unpinned), ['review', 'v_ops']);
     assert.equal(def.customized, false);
     assert.equal(def.canUnpin, true);
 
-    // Unpinning a default page records explicit unpin; re-pinning collapses back to null.
+    // Pre-promotion saved nav_layout without drafts inserts drafts right after alpha (navOrder 22).
+    assert.deepEqual(
+      ids(resolveNav(BASE_PAGES, { pinned: ['alpha', 'gamma', 'beta', 'delta', 'settings'], unpinned: [] }).pinned),
+      ['alpha', 'drafts', 'gamma', 'beta', 'delta', 'settings'],
+    );
+
+    // Unpinning a default page (including drafts) records explicit unpin; re-pinning collapses back to null.
     const u1 = setPinned(BASE_PAGES, null, 'beta', false);
     assert.equal(u1.changed, true);
     assert.deepEqual(u1.layout, { pinned: [], unpinned: ['beta'] });
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, u1.layout).pinned), ['alpha', 'gamma', 'delta', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, u1.layout).pinned), ['alpha', 'drafts', 'gamma', 'delta', 'settings']);
     const r1 = setPinned(BASE_PAGES, u1.layout, 'beta', true);
     assert.equal(r1.changed, true);
     assert.equal(r1.layout, null);
+    const ud = setPinned(BASE_PAGES, null, 'drafts', false);
+    assert.deepEqual(ud.layout, { pinned: [], unpinned: ['drafts'] });
+    assert.equal(setPinned(BASE_PAGES, ud.layout, 'drafts', true).layout, null);
 
-    // Pinning nav='none' (including drafts & promoted v_ops) inserts before trailing actions (settings).
+    // Pinning nav='none' (review & promoted v_ops) inserts before trailing actions (settings).
     const p1 = setPinned(BASE_PAGES, null, 'review', true);
     assert.equal(p1.changed, true);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, p1.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'review', 'settings']);
-    const p2 = setPinned(BASE_PAGES, p1.layout, 'drafts', true);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, p2.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'review', 'drafts', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, p1.layout).pinned), ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'review', 'settings']);
+    const p2 = setPinned(BASE_PAGES, p1.layout, 'v_ops', true);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, p2.layout).pinned), ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'review', 'v_ops', 'settings']);
 
     // Promoted v_ops pinned then server page_nav flips to 'primary' -> compacts cleanly to null.
     const pv = setPinned(BASE_PAGES, null, 'v_ops', true);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, pv.layout).pinned), ['alpha', 'beta', 'gamma', 'delta', 'v_ops', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, pv.layout).pinned), ['alpha', 'drafts', 'beta', 'gamma', 'delta', 'v_ops', 'settings']);
     const promotedPrimary = BASE_PAGES.map((p) => (p.id === 'v_ops' ? mkPage('v_ops', 'primary', 80, 'p_custom') : p));
     assert.equal(compact(promotedPrimary, pv.layout), null);
     // Unpinning primary v_ops then server page_nav flips back to 'none' -> drops stale unpin.
@@ -185,7 +194,7 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
 
     // Unpinning settings is allowed, but never-stranded invariant blocks emptying below 1 item.
     let cur: NavLayout | null = null;
-    for (const id of ['settings', 'delta', 'gamma', 'beta']) {
+    for (const id of ['settings', 'delta', 'gamma', 'beta', 'drafts']) {
       const res = setPinned(BASE_PAGES, cur, id, false);
       assert.equal(res.changed, true, `unpin ${id}`);
       cur = res.layout;
@@ -199,40 +208,42 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     assert.equal(setPinned(BASE_PAGES, cur, 'back', true).reason, 'unknown');
     assert.equal(setPinned(BASE_PAGES, cur, 'missing', true).reason, 'unknown');
 
-    // If the sole pinned plugin is later disabled, resolver falls back to first enabled default (settings).
+    // If the sole pinned plugin is later disabled, resolver falls back to first enabled default (drafts).
     const settingsOnly = [wb.SETTINGS_PAGE_DESCRIPTOR, wb.DRAFTS_PAGE_DESCRIPTOR];
-    assert.deepEqual(ids(resolveNav(settingsOnly, cur).pinned), ['settings']);
+    assert.deepEqual(ids(resolveNav(settingsOnly, cur).pinned), ['drafts']);
     assert.equal(resolveNav(settingsOnly, cur).canUnpin, false);
 
     // Move, step, and partial (mobile-visible subset) reorder preserve overflowed tail and collapse when restored.
     const m1 = move(BASE_PAGES, null, 'gamma', 0);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, m1.layout).pinned), ['gamma', 'alpha', 'beta', 'delta', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, m1.layout).pinned), ['gamma', 'alpha', 'drafts', 'beta', 'delta', 'settings']);
     const s1 = step(BASE_PAGES, m1.layout, 'gamma', 1);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, s1.layout).pinned), ['alpha', 'gamma', 'beta', 'delta', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, s1.layout).pinned), ['alpha', 'gamma', 'drafts', 'beta', 'delta', 'settings']);
     const s2 = step(BASE_PAGES, s1.layout, 'gamma', 1);
-    assert.equal(s2.layout, null, 'stepping back to default collapses to null');
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, s2.layout).pinned), ['alpha', 'drafts', 'gamma', 'beta', 'delta', 'settings']);
+    const s3 = step(BASE_PAGES, s2.layout, 'gamma', 1);
+    assert.equal(s3.layout, null, 'stepping back to default collapses to null');
     assert.equal(step(BASE_PAGES, null, 'alpha', -1).changed, false);
     const sub = reorder(BASE_PAGES, null, ['beta', 'alpha', 'gamma']);
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, sub.layout).pinned), ['beta', 'alpha', 'gamma', 'delta', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, sub.layout).pinned), ['beta', 'alpha', 'gamma', 'drafts', 'delta', 'settings']);
 
     // Newly installed nav='primary' plugin inserts at its default slot without clobbering custom order.
     const withNewMid = [...BASE_PAGES, mkPage('fresh', 'primary', 35, 'p_fresh')];
     assert.deepEqual(
       ids(resolveNav(withNewMid, m1.layout).pinned),
-      ['gamma', 'alpha', 'beta', 'fresh', 'delta', 'settings'],
+      ['gamma', 'alpha', 'drafts', 'beta', 'fresh', 'delta', 'settings'],
     );
     const withNewTail = [...BASE_PAGES, mkPage('omega', 'primary', 70, 'p_omega')];
     assert.deepEqual(
       ids(resolveNav(withNewTail, m1.layout).pinned),
-      ['gamma', 'alpha', 'beta', 'delta', 'omega', 'settings'],
+      ['gamma', 'alpha', 'drafts', 'beta', 'delta', 'omega', 'settings'],
     );
 
     // Disabled plugin is omitted cleanly and retains its saved position across edits + re-enable.
     const custom = move(BASE_PAGES, null, 'delta', 0).layout;
     const withoutDelta = BASE_PAGES.filter((p) => p.id !== 'delta');
-    assert.deepEqual(ids(resolveNav(withoutDelta, custom).pinned), ['alpha', 'beta', 'gamma', 'settings']);
+    assert.deepEqual(ids(resolveNav(withoutDelta, custom).pinned), ['alpha', 'drafts', 'beta', 'gamma', 'settings']);
     const editedWhileOff = step(withoutDelta, custom, 'gamma', -1).layout;
-    assert.deepEqual(ids(resolveNav(BASE_PAGES, editedWhileOff).pinned), ['delta', 'alpha', 'gamma', 'beta', 'settings']);
+    assert.deepEqual(ids(resolveNav(BASE_PAGES, editedWhileOff).pinned), ['delta', 'alpha', 'drafts', 'gamma', 'beta', 'settings']);
   });
 
   it('2. computes mobile overflow capacity (320/375/443), <= 20px OS edge guard, glyphs & > Customize navigation', () => {

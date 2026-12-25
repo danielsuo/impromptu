@@ -2998,6 +2998,14 @@ fn r1_operator_stopped_unpark_read_your_writes_peel_clearing_and_health_filter()
     assert_eq!(d_health["triage_counts"], d_all["health_triage_counts"]);
     assert_eq!(d_health["attention_items"].as_array().unwrap().len(), 1);
     assert_eq!(d_health["attention_items"][0]["binding_id"], "b-meta-suite");
+    assert!(binding_matches_source_filter(Some("self"), false, Some("self")));
+    assert!(binding_matches_source_filter(Some("health"), false, Some("self")));
+    assert!(binding_matches_source_filter(Some("health:arch"), false, Some("self")));
+    assert!(binding_matches_source_filter(Some("shift_left"), false, Some("self")));
+    assert!(binding_matches_source_filter(Some("custom"), true, Some("self")));
+    assert!(!binding_matches_source_filter(Some("feedback"), false, Some("self")));
+    assert!(!binding_matches_source_filter(Some("github_issues"), false, Some("self")));
+    assert!(!binding_matches_source_filter(Some("shift_left"), false, Some("health")));
 
     // Once wall-clock crosses `bare_until`, health SWR cache expires synchronously without any write.
     let _cache_guard = test_pin_store(&db);

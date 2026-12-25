@@ -1246,8 +1246,8 @@ export function createAgentCrudController(
   const rowMenu = doc.createElement('imp-menu') as ImpMenu;
   rowMenu.dataset['part'] = 'agent-row-menu';
   rowMenu.placement = 'bottom-end';
-  // Detach the shared menu's trigger listener when closed so subsequent clicks on any row button
-  // go solely through `openRowMenu` without double-toggling against `ImpMenu._bindTrigger`.
+  rowMenu.trigger = 'manual';
+  // Clear the shared menu's anchor owner on close so stale `data-anchor-owner` links do not linger.
   rowMenu.addEventListener('imp-close', () => { rowMenu.anchor = null; }, { signal: sig });
 
   return {

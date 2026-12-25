@@ -47,10 +47,15 @@ import type { DerivedWorkRef, OriginMessageRef } from './provenance.js';
 import {
   addUnreadMessage,
   addUnreadReplies,
+  addWaitingCount,
   clearHydratedThreads,
   consumeFreshWarmThread,
   countUnreadSummaryEntries,
+  cursorCovers as coversSeq,
+  getRawUnreadCount,
   getUnreadMentions,
+  hasCountData,
+  isCommittedMsg as isCommittedReply,
   lookupHydratedNode,
   lookupHydratedThreadChannel,
   peekWarmThread,
@@ -58,6 +63,7 @@ import {
   retainWarmThreadLru,
 } from './mentions.js';
 import { normalizeUserHandle } from './tokens.js';
+import { type WaitingProjection, type WaitingStoreState, resolveBusWaiting, sameBusWait, trackBusWait } from './waiting.js';
 
 export {
   clearHydratedThreads,
@@ -725,6 +731,7 @@ export interface UnreadSnapshotBase<M extends ThreadReadMessage> {
   readonly watermark: number | null;
   readonly selfId: string;
   readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
+  readonly workNodes?: readonly NodeRecord[];
 }
 
 export interface UnreadTrackerLike<S, C extends { readonly id: string }> {
@@ -935,6 +942,8 @@ export function createPersistedUnreadTracker<
       const trackActive = activeRead && visibleIds.has(activeChannel);
       const pinnedThread = threadStore.pinnedThread.peek();
       const cache = getBusUnreadCache(bus, threadStore.state.peek()?.sid ?? getStoreId());
+      const wp = resolveBusWaiting(bus, snapshot.messagesById, snapshot.selfId, snapshot.replySummaries, snapshot.workNodes, false);
+      const vids = wp.viewerIds;
       const chCursors = new Map<string, ReturnType<ThreadReadStore['cursorFor']>>();
       const counts = new Map<string, number>();
       const repliesByCh = new Map<string, Map<string, M[]>>();
@@ -970,7 +979,7 @@ export function createPersistedUnreadTracker<
           continue;
         }
         if (!isReply && isRootReadByThread(msg, threadStore)) continue;
-        addUnreadMessage(counts, cls.ch, msg, snapshot.selfId);
+        addUnreadMessage(counts, cls.ch, msg, snapshot.selfId, vids);
       }
 
       if (trackActive && activeRoots.length > 0) {
@@ -979,8 +988,8 @@ export function createPersistedUnreadTracker<
 
       if (activeChannel) lastScopeCh = activeChannel;
       syncSummariesCache(snapshot, cache, activeChannel, bus, classifyCh);
-      tallyThreadUnread(counts, repliesByCh, cache, snapshot, threadStore, wm, pinnedThread, visibleIds);
-      return counts.size > 0 ? counts : EMPTY_UNREAD_MAP;
+      tallyThreadUnread(counts, repliesByCh, cache, snapshot, threadStore, wm, pinnedThread, visibleIds, vids);
+      return tallyChannelWaiting(counts, wp, snapshot, cache, bus, activeChannel, visibleIds, classifyCh);
     });
 
   return {
@@ -1007,20 +1016,41 @@ export function createPersistedUnreadTracker<
         });
         ready = true;
       });
-      return EMPTY_UNREAD_MAP;
+      return update(snapshot, visible, lastScopeCh, false);
     },
     subscribe(onChange, sig) {
       if (sig.aborted) return;
-      let init = false;
+      let init = false, prevCh: unknown, prevTh: unknown, prevPin = '';
+      let prevW: WaitingProjection | WaitingStoreState | null = null;
       effect(() => {
-        void channelStore.state.value;
-        void threadStore.state.value;
-        void threadStore.pinnedThread.value;
-        if (!init) { init = true; return; }
-        if (!mutating && !sig.aborted) untrack(onChange);
+        const cs = channelStore.state.value, ts = threadStore.state.value, pin = threadStore.pinnedThread.value, w = trackBusWait(bus);
+        const same = init && cs === prevCh && ts === prevTh && pin === prevPin && sameBusWait(prevW, w);
+        prevCh = cs; prevTh = ts; prevPin = pin; prevW = w;
+        if (!init) init = true;
+        else if (!same && !mutating && !sig.aborted) untrack(onChange);
       }, { signal: sig });
     },
   };
+}
+
+function tallyChannelWaiting<M extends ThreadReadMessage, S extends UnreadSnapshotBase<M>>(
+  counts: Map<string, number>,
+  wp: WaitingProjection,
+  snapshot: S,
+  cache: BusUnreadCache | null,
+  bus: object | undefined,
+  activeChannel: string,
+  visibleIds: ReadonlySet<string>,
+  classifyChannel: (msg: M, snap: S, fallbackRootCh?: string) => string | null,
+): ReadonlyMap<string, number> {
+  for (const [rootId, ids] of wp.viewerByThread) {
+    if (!ids.size) continue;
+    const root = snapshot.messagesById.get(rootId);
+    const fb = root ? undefined : (cache?.rootChannels.get(rootId) ?? (bus ? lookupHydratedThreadChannel(bus, rootId) : undefined));
+    const ch = root ? classifyChannel(root, snapshot) : (cache?.summaries.get(rootId)?.channel || (fb !== activeChannel ? fb : undefined));
+    if (ch && visibleIds.has(ch)) addWaitingCount(counts, ch, ids.size);
+  }
+  return hasCountData(counts) ? counts : EMPTY_UNREAD_MAP;
 }
 
 function tallyThreadUnread(
@@ -1032,23 +1062,22 @@ function tallyThreadUnread(
   wm: number | null,
   pinned: string,
   visibleIds: ReadonlySet<string>,
+  waitingIds?: ReadonlySet<string>,
 ): void {
+  const add = (ch: string, rootId: string, bucket: readonly ThreadReadMessage[], sum?: ReplySummary, rootSeq?: number): void => {
+    const cur = store.cursorFor(rootId, wm, ch);
+    addUnreadReplies(counts, ch, countThreadUnread(bucket, cur, snapshot.selfId, sum, rootSeq), bucket, cur, snapshot.selfId, sum, waitingIds);
+  };
   for (const [ch, byRoot] of repliesByCh) {
     for (const [rootId, bucket] of byRoot) {
       const entry = cache.summaries.get(rootId);
-      const sum = entry && entry.channel === ch ? entry.summary : undefined;
-      const rootSeq = snapshot.messagesById.get(rootId)?.seq ?? entry?.rootSeq;
-      const cur = store.cursorFor(rootId, wm, ch);
-      const n = countThreadUnread(bucket, cur, snapshot.selfId, sum, rootSeq);
-      addUnreadReplies(counts, ch, n, bucket, cur, snapshot.selfId, sum);
+      add(ch, rootId, bucket, entry?.channel === ch ? entry.summary : undefined, snapshot.messagesById.get(rootId)?.seq ?? entry?.rootSeq);
     }
   }
   for (const [rootId, entry] of cache.summaries) {
-    if (rootId === pinned || !visibleIds.has(entry.channel)) continue;
-    if (repliesByCh.get(entry.channel)?.has(rootId)) continue;
-    const cur = store.cursorFor(rootId, wm, entry.channel);
-    const n = countThreadUnread(EMPTY_REPLIES, cur, snapshot.selfId, entry.summary, entry.rootSeq);
-    addUnreadReplies(counts, entry.channel, n, EMPTY_REPLIES, cur, snapshot.selfId, entry.summary);
+    if (rootId !== pinned && visibleIds.has(entry.channel) && !repliesByCh.get(entry.channel)?.has(rootId)) {
+      add(entry.channel, rootId, EMPTY_REPLIES, entry.summary, entry.rootSeq);
+    }
   }
 }
 
@@ -1103,9 +1132,6 @@ function pushReply<M>(map: Map<string, Map<string, M[]>>, ch: string, rootId: st
   bucket.push(msg);
 }
 
-const coversSeq = (c: ThreadReadCursor, seq: number, id?: string): boolean =>
-  seq < c.s || (seq === c.s && Boolean(c.f || (id ? c.h?.includes(id) : true)));
-
 export function isRootReadByThread(msg: Pick<ThreadReadMessage, 'id' | 'seq'>, store?: ThreadReadStore | null): boolean {
   if (!store || !msg.id) return false;
   const t = store.state.peek()?.t;
@@ -1136,11 +1162,12 @@ export function getBusChannelMentions(bus: object, channelId: string): number {
   return getUnreadMentions(unreadCacheByBus.get(bus)?.counts.peek()).get(channelId) ?? 0;
 }
 
+export function getBusChannelRawUnread(bus: object, channelId: string): number {
+  return getRawUnreadCount(unreadCacheByBus.get(bus)?.counts.peek(), channelId);
+}
+
 const sameSeqSpace = (a: number, b: number): boolean =>
   a === 0 || b === 0 || (a >= UNREAD_MONOTONIC_SEQ_MAX) === (b >= UNREAD_MONOTONIC_SEQ_MAX);
-
-const isCommittedReply = (r: ThreadReadMessage): boolean =>
-  !r.pending && r.status !== 'failed' && isFin(r.seq) && r.seq >= 0;
 
 /** Counts unread replies for a single thread across live replies and `/api/feed` `ReplySummary`. */
 export function countThreadUnread(
@@ -1289,6 +1316,7 @@ export interface UnreadTrackerSnapshot<M extends UnreadActivityMessage = UnreadA
   readonly watermark: number | null;
   readonly selfId: string;
   readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
+  readonly workNodes?: readonly NodeRecord[];
 }
 
 export interface UnreadTrackerOptions<S extends UnreadTrackerSnapshot> {
@@ -1383,6 +1411,8 @@ export function createChannelUnreadTrackerCore<S extends UnreadTrackerSnapshot>(
     const cache = threadRead ? cacheFor(trState?.sid) : null;
     const pinned = threadRead?.pinnedThread.peek() ?? '';
     const counts = new Map<string, number>();
+    const wp = resolveBusWaiting(opts.bus, snapshot.messagesById, snapshot.selfId, snapshot.replySummaries, snapshot.workNodes, false);
+    const vids = wp.viewerIds;
     const repliesByCh = threadRead ? new Map<string, Map<string, UnreadActivityMessage[]>>() : null;
     const selfLower = normalizeUserHandle(snapshot.selfId) || 'user';
     const trackActive = inChat && visibleIds.has(activeChannel);
@@ -1416,10 +1446,10 @@ export function createChannelUnreadTrackerCore<S extends UnreadTrackerSnapshot>(
       if (isSelfReplyAuthor(msg, selfLower) || (!isReply && isRootReadByThread(msg, threadRead))) continue;
       const seen = seenByChannel.get(ch) ?? baselineSeq;
       if (msg.seq > seen) {
-        addUnreadMessage(counts, ch, msg, snapshot.selfId);
+        addUnreadMessage(counts, ch, msg, snapshot.selfId, vids);
       } else if (msg.seq === seen && seen > wmFloor) {
         const headIds = seenHeadIdsByChannel.get(ch) ?? (seen === baselineSeq ? baselineHeadIds : undefined);
-        if (!headIds?.has('') && !headIds?.has(msg.id)) addUnreadMessage(counts, ch, msg, snapshot.selfId);
+        if (!headIds?.has('') && !headIds?.has(msg.id)) addUnreadMessage(counts, ch, msg, snapshot.selfId, vids);
       }
     }
     if (trackActive) {
@@ -1430,9 +1460,9 @@ export function createChannelUnreadTrackerCore<S extends UnreadTrackerSnapshot>(
     if (activeChannel) lastScopeCh = activeChannel;
     if (threadRead && repliesByCh && cache) {
       syncSummariesCache(snapshot, cache, activeChannel, opts.bus, opts.classify);
-      tallyThreadUnread(counts, repliesByCh, cache, snapshot, threadRead, wm, pinned, visibleIds);
+      tallyThreadUnread(counts, repliesByCh, cache, snapshot, threadRead, wm, pinned, visibleIds, vids);
     }
-    return counts.size > 0 ? counts : EMPTY_UNREAD_MAP;
+    return tallyChannelWaiting(counts, wp, snapshot, cache, opts.bus, activeChannel, visibleIds, opts.classify);
   };
 
   const markChannelRead = (

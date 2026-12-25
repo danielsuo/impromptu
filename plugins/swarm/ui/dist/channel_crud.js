@@ -2,183 +2,184 @@
 // @generated
 import '@imp/components/dialog.js';
 import '@imp/components/menu.js';
-import {defineButton} from '@imp/components/button.js';
-import {defineCallout} from '@imp/components/callout.js';
-import {defineField} from '@imp/components/field.js';
-import {defineInput} from '@imp/components/input.js';
-import {shouldSuppressAutoFocus} from '@imp/components/omnibox_helpers.js';
-import {defineStack} from '@imp/components/stack.js';
-import {showToast} from '@imp/components/toast.js';
-import {isEditableElement,isElementVisible} from '@imp/core/focus.js';
+import {defineButton as ue} from '@imp/components/button.js';
+import {defineCallout as ae} from '@imp/components/callout.js';
+import {defineField as fe} from '@imp/components/field.js';
+import {defineInput as le} from '@imp/components/input.js';
+import {shouldSuppressAutoFocus as ce} from '@imp/components/omnibox_helpers.js';
+import {defineStack as he} from '@imp/components/stack.js';
+import {showToast as re} from '@imp/components/toast.js';
+import {isEditableElement as pe,isElementVisible as de} from '@imp/core/focus.js';
 import {copyText} from '@imp/core/format.js';
-import {LOADING_DELAY_MS} from '@imp/core/motion.js';
-import {batch,computed,effect} from '@imp/core/reactive.js';
-import {focusOmniboxInput,navigateSwarm,queryNodes,readRouteParam} from './bus.js';
-import {CHANNEL_QUERY_TAGS,CHANNEL_TAG_PREFIX,MAIN_CHANNEL,PLUGIN_CHANNEL_PREFIX,USER_CHANNEL_TAG,buildRoutedAboutIndex,buildVisibleChannels,createBusUnreadTracker,createChannelListController,filterMessagesForChannel,isValidUserChannelId,normalizeChannelParam,parseUserChannelNode,projectPluginChannels,projectUserChannels,resolveActiveChannel,resolveHiddenChannelFallback,resolveMessageChannel,resolveNodeChannel,resolveRenamedChannelTarget,resolveSendChannel,} from './channels.js';
-import {acquireChannelMuteStore,buildChannelLink} from './channel_mute.js';
+import {LOADING_DELAY_MS as ie} from '@imp/core/motion.js';
+import {batch as C,computed as l,effect as D} from '@imp/core/reactive.js';
+import {focusOmniboxInput as M,navigateSwarm as H,queryNodes as G,readRouteParam as Y} from './bus.js';
+import {CHANNEL_QUERY_TAGS as B,CHANNEL_TAG_PREFIX as V,MAIN_CHANNEL as P,PLUGIN_CHANNEL_PREFIX as s,USER_CHANNEL_TAG as f,buildRoutedAboutIndex as W,buildVisibleChannels as K,createBusUnreadTracker as X,createChannelListController as J,filterMessagesForChannel as Q,isValidUserChannelId as u,normalizeChannelParam as L,parseUserChannelNode as p,projectPluginChannels as Z,projectUserChannels as _,resolveActiveChannel as $,resolveHiddenChannelFallback as ee,resolveMessageChannel as te,resolveNodeChannel as ve,resolveRenamedChannelTarget as me,resolveSendChannel as ge,} from './channels.js';
+import {acquireChannelMuteStore as ye,buildChannelLink} from './channel_mute.js';
 export{buildChannelLink};
-import {UNAVAILABLE_OFFLINE,createChannelHttpRequester,getChannelPendingLabel,getSwarmOutboxState,isSwarmSyncOffline,isUnsentQueuedChannel,wrapChannelsApiWithOutbox,} from './outbox.js';
-export const MAX_USER_CHANNEL_LEN = 64;
-export const MAX_CHANNEL_DESCRIPTION_CHARS = 240;
-const CONTROL_CHAR_RE=/[\u0000-\u001f\u007f-\u009f]/;
-export function validateUserChannelName(raw,opts){const norm=normalizeChannelParam(raw);if(!norm){return{ok: false,error: 'Channel name is required.'};}
-if(norm===MAIN_CHANNEL){return{ok: false,error: "'main' is the built-in default channel and cannot be used."};}
-if(norm.startsWith(PLUGIN_CHANNEL_PREFIX)){return{ok: false,error: "The 'imp::' prefix is reserved for plugin-managed channels."};}
-if(norm.length>MAX_USER_CHANNEL_LEN){return{ok: false,error: `Channel name must be at most ${MAX_USER_CHANNEL_LEN} characters.`};}
-if(!isValidUserChannelId(norm)){return{ok: false,error: "Start and end with a letter or number; use only lowercase letters, numbers, '-', or '_'.",};}
-const current=opts?.currentId?normalizeChannelParam(opts.currentId):'';if(opts?.existingIds&&norm!==current){for(const existing of opts.existingIds){if(normalizeChannelParam(existing)===norm){return{ok: false,error: `Channel > ${norm} already exists.`};}}}
-return{ok: true,value: norm};}
-export function validateChannelDescription(raw){const clean=raw.trim();if(CONTROL_CHAR_RE.test(clean)){return{ok: false,error: 'Topic must be a single line without control characters.'};}
-const len=[...clean].length;if(len>MAX_CHANNEL_DESCRIPTION_CHARS){return{ok: false,error: `Topic must be at most ${MAX_CHANNEL_DESCRIPTION_CHARS} characters (got ${len}).`};}
-return{ok: true,value: clean};}
-function plural(count,singular,pluralWord=`${singular}s`){return`${count} ${count===1?singular:pluralWord}`;}
-export function formatChannelDeleteImpact(counts){const msgs=Math.max(0,Math.floor(counts.messageCount));const tasks=Math.max(0,Math.floor(counts.taskCount));const subs=Math.max(0,Math.floor(counts.subscriptionCount));if(msgs===0&&tasks===0&&subs===0){return'This channel is empty. Deleting it removes it from the channel list.';}
-const moved=[];if(msgs>0)
-moved.push(plural(msgs,'message'));if(tasks>0)
-moved.push(plural(tasks,'task'));const sentences=[];if(moved.length>0){sentences.push(`${moved.join(' and ')} will move to > main so no history is lost.`);}
-if(subs>0){sentences.push(`${plural(subs,'subscription')} will be removed.`);}
-return sentences.join(' ');}
-function isObj(v){return Boolean(v)&&typeof v==='object'&&!Array.isArray(v);}
-function asNum(v,fallback){return typeof v==='number'&&Number.isFinite(v)?v:fallback;}
-function asStr(v){return typeof v==='string'?v.trim():'';}
-function parseChannelRecord(raw){if(!isObj(raw))
-return null;const id=normalizeChannelParam(asStr(raw['id']));if(!id)
-return null;const srcRaw=raw['source'];const source=srcRaw==='builtin'||srcRaw==='plugin'||srcRaw==='user'?srcRaw:'user';const createdBy=asStr(raw['created_by']);const renamedFrom=asStr(raw['renamed_from']);const out={id,label: asStr(raw['label'])||id,description: asStr(raw['description']),source,...(typeof raw['editable']==='boolean'&&{editable: raw['editable']}),...(createdBy&&{created_by: createdBy}),...(renamedFrom&&{renamed_from: renamedFrom}),};for(const k of['version','created_at','updated_at','renamed_at','message_count','task_count','subscription_count']){if(Number.isFinite(raw[k]))
-out[k]=raw[k];}
-return out;}
-export function createChannelsApiClient(opts){const chPath=(id)=>`/api/channels/${encodeURIComponent(id)}`;const req=createChannelHttpRequester(opts);const asCh=(r)=>{if(!r.ok)
-return r;const data=parseChannelRecord(r.data['channel']);return data?{...r,data}:{ok: false,status: r.status,error: 'Malformed channel response.'};};return{getChannel: async(id,signal)=>asCh(await req('GET',chPath(id),undefined,signal)),createChannel: async(input,signal)=>asCh(await req('POST','/api/channels',{name: input.name,...(input.description!==undefined&&{description: input.description}),...(input.client_op_id&&{client_op_id: input.client_op_id}),},signal)),async updateChannel(id,patch,signal){const r=await req('PATCH',chPath(id),{...(patch.name!==undefined&&{name: patch.name}),...(patch.description!==undefined&&{description: patch.description}),...(patch.expected_version!==undefined&&{expected_version: patch.expected_version}),...(patch.client_op_id&&{client_op_id: patch.client_op_id}),},signal);if(!r.ok)
-return r;const ch=asCh(r);if(!ch.ok)
-return ch;return{...r,data: {channel: ch.data,previous_id: normalizeChannelParam(asStr(r.data['previous_id']))||normalizeChannelParam(id),renamed: r.data['renamed']===true,changed: r.data['changed']===true,migrated_messages: asNum(r.data['migrated_messages'],0),migrated_tasks: asNum(r.data['migrated_tasks'],0),migrated_subscriptions: asNum(r.data['migrated_subscriptions'],0),},};},async deleteChannel(id,signal){const r=await req('DELETE',chPath(id),undefined,signal);if(!r.ok)
-return r;return{ok: true,status: r.status,data: {id: normalizeChannelParam(asStr(r.data['id']))||normalizeChannelParam(id),deleted: r.data['deleted']===true,moved_messages: asNum(r.data['moved_messages'],0),moved_tasks: asNum(r.data['moved_tasks'],0),removed_subscriptions: asNum(r.data['removed_subscriptions'],0),},};},};}
-export function channelRecordToNode(rec){if(rec.source!=='user')
-return null;const id=normalizeChannelParam(rec.id);if(!isValidUserChannelId(id))
-return null;const nodeId=`${CHANNEL_TAG_PREFIX}${id}`;const now=Date.now();const createdAt=rec.created_at??now;const updatedAt=rec.updated_at??now;const body={name: id,label: rec.label||id,description: rec.description,source: 'user',created_at: createdAt,updated_at: updatedAt,};if(rec.created_by)
-body['created_by']=rec.created_by;if(rec.renamed_from)
-body['renamed_from']=rec.renamed_from;if(rec.renamed_at!==undefined)
-body['renamed_at']=rec.renamed_at;return{id: nodeId,tags: ['channel',nodeId,USER_CHANNEL_TAG],owner: rec.created_by||'human:owner',body,version: rec.version??1,updated_at: updatedAt,};}
-export const EMPTY_CHANNEL_OVERLAY = Object.freeze({upserts: new Map(),deletes: new Map(),});
-function nodeUpdatedAt(n){const b=n.body&&typeof n.body==='object'&&!Array.isArray(n.body)?n.body['updated_at']:undefined;return typeof b==='number'&&Number.isFinite(b)?Math.max(n.updated_at,b):n.updated_at;}
-export function reconcileChannelOverlay(items,overlay,complete){if(overlay.upserts.size===0&&overlay.deletes.size===0)
-return overlay;const byId=new Map();const renamedFromAt=new Map();for(const n of items){if(n.deleted)
-continue;byId.set(n.id,n);const b=n.body&&typeof n.body==='object'&&!Array.isArray(n.body)?n.body:null;const from=typeof b?.['renamed_from']==='string'?b['renamed_from'].trim():'';if(from){const at=typeof b?.['renamed_at']==='number'&&Number.isFinite(b['renamed_at'])?b['renamed_at']:nodeUpdatedAt(n);const key=`${CHANNEL_TAG_PREFIX}${from}`;if(at>(renamedFromAt.get(key)??-Infinity))
-renamedFromAt.set(key,at);}}
-let nextUp=null;for(const[id,up]of overlay.upserts){const cur=byId.get(id);const upAt=nodeUpdatedAt(up);const curValid=Boolean(cur&&parseUserChannelNode(cur));const caughtUp=Boolean(complete&&cur&&curValid&&(cur.version>up.version||(cur.version===up.version&&nodeUpdatedAt(cur)>=upAt)));const renamedAway=!cur&&(renamedFromAt.get(id)??-Infinity)>=upAt;if(caughtUp||renamedAway){if(!nextUp)
-nextUp=new Map(overlay.upserts);nextUp.delete(id);}}
-let nextDel=null;for(const[id,mark]of overlay.deletes){const cur=byId.get(id);const recreated=Boolean(cur&&(cur.version>mark.version||nodeUpdatedAt(cur)>mark.updatedAt));if(recreated||(!cur&&complete)){if(!nextDel)
-nextDel=new Map(overlay.deletes);nextDel.delete(id);}}
-if(!nextUp&&!nextDel)
-return overlay;const upserts=nextUp??overlay.upserts;const deletes=nextDel??overlay.deletes;return upserts.size===0&&deletes.size===0?EMPTY_CHANNEL_OVERLAY:{upserts,deletes};}
-export function mergeChannelNodes(items,overlay){if(overlay.upserts.size===0&&overlay.deletes.size===0)
-return items;const out=[];const seen=new Set();for(const n of items){const nAt=nodeUpdatedAt(n);const del=overlay.deletes.get(n.id);if(del&&n.version<=del.version&&nAt<=del.updatedAt)
-continue;const up=overlay.upserts.get(n.id);if(up&&(!parseUserChannelNode(n)||up.version>n.version||(up.version===n.version&&nodeUpdatedAt(up)>nAt))){out.push(up);seen.add(n.id);continue;}
-out.push(n);seen.add(n.id);}
-for(const[id,up]of overlay.upserts){if(!seen.has(id))
-out.push(up);}
-return out;}
-function isEditableUserChannel(ch){return ch.source==='user'&&isValidUserChannelId(ch.id);}
-export function buildChannelRowMenuItems(channel,opts){const items=[];if(opts.onMarkRead){items.push({id: 'mark-read',label: 'Mark as read',disabled: !((opts.unread??0)>0),onSelect: opts.onMarkRead});}
-if(opts.onToggleMute){items.push({id: 'toggle-mute',label: opts.muted?'Unmute channel':'Mute channel',onSelect: opts.onToggleMute});}
-if(opts.onCopyLink){items.push({id: 'copy-link',label: 'Copy link',onSelect: opts.onCopyLink});}
-if(isEditableUserChannel(channel)&&(opts.onEdit||opts.onDelete)){if(items.length>0)
-items.push({kind: 'separator'});if(opts.onEdit)
-items.push({id: 'edit',label: 'Edit channel\u2026',onSelect: opts.onEdit});if(opts.onDelete){items.push(opts.offline?{id: 'delete',label: `Delete channel\u2026 (${UNAVAILABLE_OFFLINE})`,tone: 'danger',disabled: true}:{id: 'delete',label: 'Delete channel\u2026',tone: 'danger',onSelect: opts.onDelete});}}
-return items;}
-function focusInput(el){const inner=el.querySelector('input');(inner??el).focus({preventScroll: true});}
-export function createChannelCrudController(doc,sig,deps){let mounted=false;let formDlg=null;let formErr=null;let formErrText=null;let nameField=null;let nameInput=null;let descField=null;let descInput=null;let submitBtn=null;let submitLabel=null;let cancelBtn=null;let delDlg=null;let delImpact=null;let delImpactText=null;let delErr=null;let delErrText=null;let delConfirmBtn=null;let delCancelBtn=null;let rowMenu=null;let formMode='create';let editTarget=null;let formBusy=false;let formReturnFocus=null;let delTarget=null;let delBusy=false;let delReqSeq=0;let delReturnFocus=null;const restoreFocus=(el)=>{if(!el||sig.aborted||!el.isConnected||!isElementVisible(el))
-return;if(shouldSuppressAutoFocus(doc.defaultView)&&(isEditableElement(el)||Boolean(el.closest?.('imp-omnibox, imp-composer'))))
-return;el.focus({preventScroll: true});};let formBusyTimer=null;let formBusyShown=false;let delBusyTimer=null;let delBusyShown=false;const clearFormBusyTimer=()=>{if(formBusyTimer!==null){clearTimeout(formBusyTimer);formBusyTimer=null;}};const clearDelBusyTimer=()=>{if(delBusyTimer!==null){clearTimeout(delBusyTimer);delBusyTimer=null;}};const isRenameLocked=()=>formMode==='edit'&&Boolean(editTarget&&deps.isOffline?.()&&!deps.canRenameOffline?.(editTarget.id));const setFormControlsDisabled=(disabled)=>{const rl=isRenameLocked();if(nameInput){nameInput.disabled=disabled||rl;nameInput.title=rl?UNAVAILABLE_OFFLINE:'';}
-if(descInput)
-descInput.disabled=disabled;if(cancelBtn)
-cancelBtn.disabled=disabled;};const setFormBusy=(busy)=>{formBusy=busy;clearFormBusyTimer();if(formDlg){formDlg.loading=busy;formDlg.dismissible=!busy;}
-if(submitBtn)
-submitBtn.loading=busy;if(busy){formBusyShown=false;formBusyTimer=setTimeout(()=>{formBusyTimer=null;if(!sig.aborted&&formBusy){formBusyShown=true;setFormControlsDisabled(true);}},LOADING_DELAY_MS);}else{formBusyShown=false;setFormControlsDisabled(false);}};const finishFormBusyForExit=()=>{const shown=formBusyShown||Boolean(submitBtn?.hasAttribute('data-loading-shown'));formBusy=false;clearFormBusyTimer();if(!shown)
-setFormBusy(false);};const setFormError=(msg)=>{if(!formErr||!formErrText)
-return;formErrText.textContent=msg;formErr.hidden=!msg;};const setDelBusy=(busy)=>{delBusy=busy;clearDelBusyTimer();if(delDlg){delDlg.loading=busy;delDlg.dismissible=!busy;}
-if(delConfirmBtn){const off=Boolean(deps.isOffline?.());delConfirmBtn.loading=busy;delConfirmBtn.disabled=off;delConfirmBtn.title=off?UNAVAILABLE_OFFLINE:'';}
-if(busy){delBusyShown=false;delBusyTimer=setTimeout(()=>{delBusyTimer=null;if(!sig.aborted&&delBusy){delBusyShown=true;if(delCancelBtn)
-delCancelBtn.disabled=true;}},LOADING_DELAY_MS);}else{delBusyShown=false;if(delCancelBtn)
-delCancelBtn.disabled=false;}};const finishDelBusyForExit=()=>{const shown=delBusyShown||Boolean(delConfirmBtn?.hasAttribute('data-loading-shown'));delBusy=false;clearDelBusyTimer();if(!shown)
-setDelBusy(false);};const setDelError=(msg)=>{if(!delErr||!delErrText)
-return;delErrText.textContent=msg;delErr.hidden=!msg;};const applyDeleteImpact=(counts)=>{if(!delImpact||!delImpactText)
-return;const hasContent=counts.messageCount>0||counts.taskCount>0||counts.subscriptionCount>0;delImpact.tone=hasContent?'warning':'info';delImpactText.textContent=formatChannelDeleteImpact(counts);};const submitForm=async()=>{if(sig.aborted||formBusy||!formDlg?.open||!nameField||!nameInput||!descField||!descInput)
-return;nameField.error='';descField.error='';setFormError('');const current=formMode==='edit'?editTarget:null;if(formMode==='edit'&&(!current||!isEditableUserChannel(current))){setFormError('This channel cannot be edited.');return;}
-const nameCheck=validateUserChannelName(nameInput.value,{existingIds: deps.getExistingIds(),currentId: current?.id??null,});if(!nameCheck.ok){nameField.error=nameCheck.error;focusInput(nameInput);return;}
-const descCheck=validateChannelDescription(descInput.value);if(!descCheck.ok){descField.error=descCheck.error;focusInput(descInput);return;}
-setFormBusy(true);if(formMode==='create'){const res=await deps.api.createChannel({name: nameCheck.value,description: descCheck.value},sig);if(sig.aborted)
-return;if(!res.ok){setFormBusy(false);if(res.status===409||(res.status===400&&/name/i.test(res.error))){nameField.error=res.error;focusInput(nameInput);}else if(res.status===400&&/topic/i.test(res.error)){descField.error=res.error;focusInput(descInput);}else{setFormError(res.error);}
-return;}
-finishFormBusyForExit();formReturnFocus=null;const afterExit=deps.onCreated(res.data);formDlg.close('programmatic',{restoreFocus: false,onExited: ()=>{if(!sig.aborted&&formDlg&&!formDlg.open)
-setFormBusy(false);afterExit?.();},});return;}
-const prev=current;const res=await deps.api.updateChannel(prev.id,{name: nameCheck.value,description: descCheck.value,...(typeof prev.version==='number'?{expected_version: prev.version}:{}),},sig);if(sig.aborted)
-return;if(!res.ok){setFormBusy(false);if(res.status===409&&/already exists/i.test(res.error)){nameField.error=res.error;focusInput(nameInput);}else if(res.status===400&&/name/i.test(res.error)){nameField.error=res.error;focusInput(nameInput);}else if(res.status===400&&/topic/i.test(res.error)){descField.error=res.error;focusInput(descInput);}else{setFormError(res.error);}
-return;}
-finishFormBusyForExit();if(res.data.renamed)
-formReturnFocus=null;formDlg.close('programmatic',{onExited: ()=>{if(!sig.aborted&&formDlg&&!formDlg.open)
-setFormBusy(false);},});deps.onUpdated(res.data,prev);};const confirmDelete=async()=>{if(sig.aborted||delBusy||!delDlg?.open||!delTarget)
-return;if(deps.isOffline?.()){setDelError(UNAVAILABLE_OFFLINE);return;}
-const target=delTarget;setDelError('');setDelBusy(true);const res=await deps.api.deleteChannel(target.id,sig);if(sig.aborted)
-return;if(!res.ok){setDelBusy(false);setDelError(res.error);return;}
-finishDelBusyForExit();delReturnFocus=null;delDlg.close('programmatic',{onExited: ()=>{if(!sig.aborted&&delDlg&&!delDlg.open)
-setDelBusy(false);},});deps.onDeleted(res.data,target);};const ensureMounted=()=>{if(mounted||sig.aborted)
-return;mounted=true;defineButton();defineCallout();defineField();defineInput();defineStack();const portal=deps.portalHost??doc.body;const fd=doc.createElement('imp-dialog');fd.className='swarm-channel-dialog swarm-channel-ui';fd.dataset['part']='channel-form-dialog';fd.size='sm';const form=doc.createElement('form');form.noValidate=true;const stack=doc.createElement('imp-stack');stack.gap='3';const fe=doc.createElement('imp-callout');fe.tone='danger';fe.dataset['part']='form-error';fe.hidden=true;const feText=doc.createElement('span');fe.appendChild(feText);const ni=doc.createElement('imp-input');ni.name='name';ni.placeholder='e.g. design';ni.dataset['field']='channel-name';ni.setAttribute('autocomplete','off');const nf=doc.createElement('imp-field');nf.label='Name';nf.hint="Lowercase letters, numbers, '-' or '_' (max 64).";nf.required=true;nf.dataset['part']='channel-name-field';nf.appendChild(ni);const di=doc.createElement('imp-input');di.name='description';di.placeholder='Optional short topic';di.dataset['field']='channel-description';const df=doc.createElement('imp-field');df.label='Topic';df.hint=`Optional, up to ${MAX_CHANNEL_DESCRIPTION_CHARS} characters.`;df.dataset['part']='channel-description-field';df.appendChild(di);const cb=doc.createElement('imp-button');cb.variant='ghost';cb.type='button';cb.dataset['action']='cancel-channel-form';cb.textContent='Cancel';const sb=doc.createElement('imp-button');sb.variant='primary';sb.type='submit';sb.dataset['action']='submit-channel-form';const sbLabel=doc.createElement('span');sbLabel.textContent='Create channel';sb.appendChild(sbLabel);const actions=doc.createElement('imp-stack');actions.direction='row';actions.gap='2';actions.justify='end';actions.wrap=true;actions.append(cb,sb);stack.append(fe,nf,df,actions);form.appendChild(stack);form.addEventListener('beforeinput',(ev)=>{if(formBusy)
-ev.preventDefault();},{signal: sig});fd.appendChild(form);ni.addEventListener('imp-input',()=>{if(nf.error)
-nf.error='';if(!fe.hidden)
-setFormError('');},{signal: sig});di.addEventListener('imp-input',()=>{if(df.error)
-df.error='';if(!fe.hidden)
-setFormError('');},{signal: sig});const onFieldKeyDown=(ev)=>{if(ev.key==='Enter'&&!ev.isComposing&&!ev.shiftKey&&!ev.metaKey&&!ev.ctrlKey&&!ev.altKey){ev.preventDefault();void submitForm();}};ni.addEventListener('keydown',onFieldKeyDown,{signal: sig});di.addEventListener('keydown',onFieldKeyDown,{signal: sig});form.addEventListener('submit',(ev)=>{ev.preventDefault();void submitForm();},{signal: sig});sb.addEventListener('imp-action',()=>{if(typeof form.requestSubmit!=='function')
-void submitForm();},{signal: sig});cb.addEventListener('imp-action',()=>{if(!formBusy)
-fd.close('programmatic');},{signal: sig});fd.addEventListener('imp-close',()=>{const target=formReturnFocus;formReturnFocus=null;restoreFocus(target);},{signal: sig});const dd=doc.createElement('imp-dialog');dd.className='swarm-channel-dialog swarm-channel-ui';dd.dataset['part']='channel-delete-dialog';dd.size='sm';const dStack=doc.createElement('imp-stack');dStack.gap='3';const dImp=doc.createElement('imp-callout');dImp.tone='info';dImp.dataset['part']='delete-impact';const dImpText=doc.createElement('span');dImp.appendChild(dImpText);const dErr=doc.createElement('imp-callout');dErr.tone='danger';dErr.dataset['part']='delete-error';dErr.hidden=true;const dErrText=doc.createElement('span');dErr.appendChild(dErrText);const dCancel=doc.createElement('imp-button');dCancel.variant='ghost';dCancel.type='button';dCancel.dataset['action']='cancel-delete-channel';dCancel.textContent='Cancel';const dConfirm=doc.createElement('imp-button');dConfirm.variant='danger';dConfirm.type='button';dConfirm.dataset['action']='confirm-delete-channel';dConfirm.textContent='Delete channel';const dActions=doc.createElement('imp-stack');dActions.direction='row';dActions.gap='2';dActions.justify='end';dActions.wrap=true;dActions.append(dCancel,dConfirm);dStack.append(dImp,dErr,dActions);dd.appendChild(dStack);dCancel.addEventListener('imp-action',()=>{if(!delBusy)
-dd.close('programmatic');},{signal: sig});dConfirm.addEventListener('imp-action',()=>{void confirmDelete();},{signal: sig});dd.addEventListener('imp-close',()=>{delReqSeq+=1;const target=delReturnFocus;delReturnFocus=null;restoreFocus(target);},{signal: sig});const menu=doc.createElement('imp-menu');menu.className='swarm-channel-menu swarm-channel-ui';menu.dataset['part']='channel-row-menu';menu.placement='bottom-end';menu.addEventListener('imp-close',()=>{menu.anchor=null;},{signal: sig});portal.append(fd,dd,menu);formDlg=fd;formErr=fe;formErrText=feText;nameField=nf;nameInput=ni;descField=df;descInput=di;submitBtn=sb;submitLabel=sbLabel;cancelBtn=cb;delDlg=dd;delImpact=dImp;delImpactText=dImpText;delErr=dErr;delErrText=dErrText;delConfirmBtn=dConfirm;delCancelBtn=dCancel;rowMenu=menu;};const openForm=(mode,channel,trigger)=>{if(sig.aborted)
-return;if(mode==='edit'&&(!channel||!isEditableUserChannel(channel)))
-return;ensureMounted();if(!formDlg||!nameField||!nameInput||!descField||!descInput||!submitBtn||!submitLabel)
-return;if(rowMenu?.open)
-rowMenu.hide();formMode=mode;editTarget=mode==='edit'?channel:null;formReturnFocus=trigger??(doc.activeElement instanceof HTMLElement?doc.activeElement:null);nameField.error='';descField.error='';setFormError('');setFormBusy(false);if(mode==='create'){formDlg.title='New channel';formDlg.description='Create a channel for a focused conversation.';nameInput.value='';descInput.value='';submitLabel.textContent='Create channel';}else{const ch=channel;formDlg.title=`Edit > ${ch.label}`;formDlg.description=isRenameLocked()?`Renaming is ${UNAVAILABLE_OFFLINE.toLowerCase()}; topic edits queue for sync.`:'Renaming moves existing messages, tasks, and subscriptions automatically.';nameInput.value=ch.id;descInput.value=ch.description;submitLabel.textContent='Save changes';}
-formDlg.show();queueMicrotask(()=>{if(!sig.aborted&&formDlg?.open&&nameInput)
-focusInput(nameInput);});};const openDelete=(channel,trigger)=>{if(sig.aborted||!isEditableUserChannel(channel))
-return;if(deps.isOffline?.()){showToast({message: UNAVAILABLE_OFFLINE,tone: 'warn',durationMs: 2_500,document: doc});return;}
-ensureMounted();if(!delDlg||!delCancelBtn)
-return;if(rowMenu?.open)
-rowMenu.hide();delTarget=channel;delReturnFocus=trigger??(doc.activeElement instanceof HTMLElement?doc.activeElement:null);setDelError('');setDelBusy(false);delDlg.title=`Delete > ${channel.label}?`;delDlg.description='The channel will be removed for everyone.';const localCounts=deps.getLocalCounts(channel.id);applyDeleteImpact(localCounts);delDlg.show();queueMicrotask(()=>{if(!sig.aborted&&delDlg?.open&&delCancelBtn)
-delCancelBtn.focus({preventScroll: true});});const reqId=++delReqSeq;void deps.api.getChannel(channel.id,sig).then((res)=>{if(sig.aborted||reqId!==delReqSeq||!delDlg?.open||!res.ok)
-return;applyDeleteImpact({messageCount: res.data.message_count??localCounts.messageCount,taskCount: res.data.task_count??localCounts.taskCount,subscriptionCount: res.data.subscription_count??localCounts.subscriptionCount,});});};const closeMenu=()=>{if(rowMenu?.open)
-rowMenu.hide();};const closeAll=()=>{clearFormBusyTimer();clearDelBusyTimer();delReqSeq+=1;formReturnFocus=null;delReturnFocus=null;closeMenu();if(formDlg?.open)
-formDlg.open=false;if(delDlg?.open)
-delDlg.open=false;};sig.addEventListener('abort',()=>{closeAll();formDlg?.remove();delDlg?.remove();rowMenu?.remove();formDlg=null;delDlg=null;rowMenu=null;mounted=false;},{once: true});return{openCreate: (trigger)=>openForm('create',null,trigger),openEdit: (channel,trigger)=>openForm('edit',channel,trigger),openDelete,openRowMenu: (anchor,channel)=>{if(sig.aborted)
-return;ensureMounted();if(!rowMenu)
-return;if(rowMenu.open&&rowMenu.anchor===anchor){rowMenu.hide();return;}
-const muted=Boolean(deps.isMuted?.(channel.id));const items=buildChannelRowMenuItems(channel,{unread: deps.getUnread?.(channel.id)??0,muted,offline: Boolean(deps.isOffline?.()),...(deps.onMarkRead?{onMarkRead: ()=>deps.onMarkRead?.(channel)}:{}),...(deps.onSetMuted?{onToggleMute: ()=>deps.onSetMuted?.(channel,!muted)}:{}),onCopyLink: ()=>{if(deps.onCopyLink){deps.onCopyLink(channel);return;}
-void copyText(buildChannelLink(channel.id,doc.defaultView?.location?.href)).then((ok)=>{if(sig.aborted)
-return;showToast({message: ok?`Copied link to > ${channel.label}`:'Could not copy channel link',tone: ok?'neutral':'warn',durationMs: 2_500,document: doc,});});},onEdit: ()=>openForm('edit',channel,anchor),onDelete: ()=>openDelete(channel,anchor),});if(items.length===0)
-return;rowMenu.setAttribute('aria-label',`Channel options for > ${channel.label}`);rowMenu.items=items;rowMenu.show(anchor);},syncOffline: ()=>{if(formDlg?.open)
-setFormControlsDisabled(formBusyShown);if(delDlg?.open&&delConfirmBtn){const off=Boolean(deps.isOffline?.());delConfirmBtn.disabled=off;delConfirmBtn.title=off?UNAVAILABLE_OFFLINE:'';}},closeMenu,closeAll,};}
-export function bindFeedChannels(opts){const{doc,host,ctx,bus,paramsSig,inChatSig,activeThreadSig,taskQuery}=opts;const sig=ctx.signal;const chQuery=queryNodes(ctx.state,undefined,sig,CHANNEL_QUERY_TAGS);const requested=computed(()=>readRouteParam(paramsSig.value,bus.route.value,'channel',''));const nodes=computed(()=>mergeChannelNodes(chQuery.value.items,bus.channelOverlay.value));const registered=computed(()=>projectPluginChannels(nodes.value));const userChannels=computed(()=>projectUserChannels(nodes.value));const visible=computed(()=>buildVisibleChannels(registered.value,userChannels.value));const active=computed(()=>resolveActiveChannel(requested.value,visible.value));let chSeen=false;const resolving=computed(()=>{const comp=chQuery.value.completeness;const done=comp==='complete'||comp==='stale-offline';if(done)
-chSeen=true;const reqNorm=normalizeChannelParam(requested.value);const isMain=!reqNorm||reqNorm===MAIN_CHANNEL;if(isMain?(chSeen||nodes.value.length>0):active.value===reqNorm)
-return false;return!done;});const routedAbout=computed(()=>buildRoutedAboutIndex(taskQuery.value.items,registered.value,userChannels.value));const obState=getSwarmOutboxState(bus);const api=opts.api??wrapChannelsApiWithOutbox(createChannelsApiClient({...(opts.client&&{client: opts.client}),getStoreId: ()=>opts.getStoreId?.().trim()||asStr(paramsSig.peek()['store_id']),}),obState,channelRecordToNode);const emptyMsgs=new Map();let readMessages=()=>emptyMsgs;let prevUserChannels;let pendingRename=null;let menuActiveId='';let openMenuId='';let lastFallbackReq='';const applyOverlay=(upsert,remove)=>{const cur=bus.channelOverlay.peek();const upserts=new Map(cur.upserts);const deletes=new Map(cur.deletes);if(remove){const nid=`${CHANNEL_TAG_PREFIX}${remove.id}`;upserts.delete(nid);deletes.set(nid,{version: remove.version??1,updatedAt: remove.updatedAt??0});}
-if(upsert){const node=channelRecordToNode(upsert);if(node){deletes.delete(node.id);upserts.set(node.id,node);}}
-const cq=chQuery.peek();const nextOverlay=reconcileChannelOverlay(cq.items,{upserts,deletes},cq.completeness==='complete');if(nextOverlay!==cur)
-bus.channelOverlay.value=nextOverlay;};const mutes=acquireChannelMuteStore(bus);const crud=createChannelCrudController(doc,sig,{api,getExistingIds: ()=>visible.peek().map((c)=>c.id),getUnread: (channelId)=>Math.max(list.getUnread(channelId),opts.getFeedUnread?.(channelId)??0),isMuted: (channelId)=>mutes.isMuted(channelId),isOffline: ()=>isSwarmSyncOffline(ctx.state.sync?.peek()),canRenameOffline: (channelId)=>isUnsentQueuedChannel(obState,channelId),onMarkRead: (channel)=>list.markRead(channel.id),onSetMuted: (channel,muted)=>{mutes.setMuted(channel.id,muted);},getLocalCounts: (channelId)=>{const reg=registered.peek();const users=userChannels.peek();const routed=routedAbout.peek();let messageCount=0;for(const msg of readMessages(false).values()){if(msg.pending||msg.status==='failed')
-continue;if(resolveMessageChannel(msg,reg,routed,users)===channelId)
-messageCount+=1;}
-let taskCount=0;for(const t of taskQuery.peek().items){if(t.deleted)
-continue;const b=t.body&&typeof t.body==='object'&&!Array.isArray(t.body)?t.body:null;const bch=typeof b?.['channel']==='string'?b['channel']:undefined;if(resolveNodeChannel(t.tags,bch,reg,users)===channelId)
-taskCount+=1;}
-return{messageCount,taskCount,subscriptionCount: 0};},onCreated: (rec)=>{const targetId=normalizeChannelParam(rec.id)||rec.id.trim();batch(()=>{applyOverlay(rec);const vis=visible.peek();if(bus.activeChannel.peek()!==targetId)
-bus.activeChannel.value=targetId;list.syncCrumb(targetId,vis);navigateSwarm(doc,bus,ctx,{view: 'chat',channel: targetId===MAIN_CHANNEL?'':targetId,thread: ''});opts.onChannelCreated?.(targetId,rec);list.update(vis,targetId,inChatSig.peek(),undefined,false);list.close('programmatic',false);});return()=>{if(sig.aborted||!inChatSig.peek()||list.isOpen||active.peek()!==targetId)
-return;focusOmniboxInput(ctx,doc,sig);};},onUpdated: (payload,prev)=>{const nextId=payload.channel.id;const renamed=nextId!==prev.id;const wasViewing=renamed&&(active.peek()===prev.id||normalizeChannelParam(requested.peek())===prev.id);if(wasViewing)
-pendingRename={from: prev.id,to: nextId};batch(()=>{if(renamed)
-mutes.rename(prev.id,nextId);applyOverlay(payload.channel,renamed?prev:undefined);});if(wasViewing&&bus.route.peek().channel!==nextId){navigateSwarm(doc,bus,ctx,{view: 'chat',channel: nextId},{replace: true});}
-if(renamed&&list.isOpen){queueMicrotask(()=>{if(!sig.aborted)
-list.focusChannel(nextId);});}},onDeleted: (_payload,prev)=>{const wasViewing=active.peek()===prev.id||normalizeChannelParam(requested.peek())===prev.id;const sseAlreadyReset=!wasViewing&&menuActiveId===prev.id&&active.peek()===MAIN_CHANNEL;if(menuActiveId===prev.id)
-menuActiveId='';if(pendingRename?.from===prev.id||pendingRename?.to===prev.id)
-pendingRename=null;prevUserChannels?.delete(prev.id);batch(()=>{mutes.setMuted(prev.id,false);applyOverlay(null,prev);});if(wasViewing||sseAlreadyReset){list.close('programmatic');if(wasViewing){navigateSwarm(doc,bus,ctx,{view: 'chat',channel: '',thread: ''},{replace: true});}}else if(list.isOpen){queueMicrotask(()=>{if(!sig.aborted)
-list.focusChannel(active.peek());});}},});const flt=opts.filter;const list=createChannelListController(doc,host,{signal: sig,bus,unreadTracker: createBusUnreadTracker(bus,ctx.state,sig),...(opts.onChannelMarkedRead?{onMarkRead: opts.onChannelMarkedRead}:{}),...(flt?{unreadToggle: flt.unreadToggle}:{}),...(obState?{getPendingLabel: (id)=>getChannelPendingLabel(obState,id)}:{}),onSelect: (nextId)=>{batch(()=>{list.syncCrumb(nextId,visible.peek());navigateSwarm(doc,bus,ctx,{view: 'chat',channel: nextId===MAIN_CHANNEL?'':nextId,thread: '',});});},onCreate: (trigger)=>crud.openCreate(trigger),onRowMenu: (anchor,channel)=>{menuActiveId=active.peek()===channel.id?channel.id:'';openMenuId=channel.id;crud.openRowMenu(anchor,channel);},onClose: ()=>{openMenuId='';crud.closeMenu();},});return{registered,userChannels,visible,active,resolving,routedAbout,filter: (messages)=>filterMessagesForChannel(messages,active.value,registered.value,routedAbout.value,userChannels.value),emptyDescription: (channelId)=>{const item=visible.value.find((c)=>c.id===channelId);return item?.source==='user'?(item.description||'Send a message in the omnibox below to start the conversation.'):`Activity routed to ${channelId} will appear here.`;},resolveSend: (replyTo,explicitChannel)=>resolveSendChannel({replyTo,explicitChannel,activeChannel: active.peek(),registered: registered.peek(),userChannels: userChannels.peek(),visible: visible.peek(),lookupMessage: (id)=>readMessages(false).get(id),routedAboutIds: routedAbout.peek(),}),syncUnread: (graph,complete,watermark,selfId,atBottom)=>{list.syncUnread(graph,complete,watermark,selfId,registered.peek(),routedAbout.peek(),atBottom,userChannels.peek());},start(getMessagesById){readMessages=getMessagesById;effect(()=>{const cq=chQuery.value;const cur=bus.channelOverlay.peek();const next=reconcileChannelOverlay(cq.items,cur,cq.completeness==='complete');if(next!==cur)
-bus.channelOverlay.value=next;},{signal: sig,owner: ctx.owner});effect(()=>{void ctx.state.sync?.value.phase;crud.syncOffline();},{signal: sig,owner: ctx.owner});effect(()=>{const vis=visible.value;void obState?.outbox.value;const reg=registered.value;const users=userChannels.value;const req=requested.value;const reqNorm=normalizeChannelParam(req);const act=active.value;const openThreadId=activeThreadSig.value.trim();const cq=chQuery.value;const chComplete=cq.completeness==='complete';const isResolving=resolving.value;if(!isResolving&&bus.activeChannel.peek()!==act)
-bus.activeChannel.value=act;const inChat=inChatSig.value;if(!inChat)
-crud.closeAll();batch(()=>{if(chComplete&&!cq.hasMore)
-mutes.reconcile(users,(id)=>resolveRenamedChannelTarget(id,prevUserChannels,users),prevUserChannels);list.update(vis,act,inChat,undefined,Boolean(openThreadId),chComplete&&!isResolving);});if(openMenuId&&!vis.some((c)=>c.id===openMenuId)){openMenuId='';crud.closeMenu();}
-if(pendingRename&&(reqNorm!==pendingRename.from||!vis.some((c)=>c.id===pendingRename.to))){pendingRename=null;}
-const trackThread=Boolean(openThreadId&&(reg.length>0||users.length>0));const fb=pendingRename?{key: `${pendingRename.from}->${pendingRename.to}\0${openThreadId}`,patch: {channel: pendingRename.to}}:resolveHiddenChannelFallback(req,act,openThreadId,vis,reg,readMessages(trackThread),trackThread?routedAbout.value:routedAbout.peek(),users,prevUserChannels);if(chComplete)
-prevUserChannels=new Map(users.map((uc)=>[uc.id,uc]));if(chComplete&&fb){if(fb.patch.channel)
-pendingRename={from: reqNorm,to: fb.patch.channel};if(lastFallbackReq!==fb.key){lastFallbackReq=fb.key;navigateSwarm(doc,bus,ctx,fb.patch,{replace: true});}}else if(!fb){lastFallbackReq='';}
-if(openThreadId||isResolving){list.syncCrumb(null);}else{void flt?.shortcutsSig.value;void flt?.waitingCountSig?.value;void flt?.waitingChannelSig?.value;list.syncCrumb(act,vis);}},{signal: sig,owner: ctx.owner});},};}
+import {UNAVAILABLE_OFFLINE as j,createChannelHttpRequester as t,getChannelPendingLabel as be,getSwarmOutboxState as we,isSwarmSyncOffline as ke,isUnsentQueuedChannel as xe,wrapChannelsApiWithOutbox as je,} from './outbox.js';
+const i=64;
+const ne=240;
+const r=/[\u0000-\u001f\u007f-\u009f]/;
+function qe(r,n){const t=L(r);if(!t){return{ok: false,error: 'Channel name is required.'}}
+if(t===P){return{ok: false,error: "'main' is the built-in default channel and cannot be used."}}
+if(t.startsWith(s)){return{ok: false,error: "The 'imp::' prefix is reserved for plugin-managed channels."}}
+if(t.length>i){return{ok: false,error: `Channel name must be at most ${i} characters.`}}
+if(!u(t)){return{ok: false,error: "Start and end with a letter or number; use only lowercase letters, numbers, '-', or '_'."}}
+const e=n?.currentId?L(n.currentId):'';if(n?.existingIds&&t!==e){for(const e of n.existingIds){if(L(e)===t){return{ok: false,error: `Channel > ${t} already exists.`}}}}
+return{ok: true,value: t}}
+function ze(n){const e=n.trim();if(r.test(e)){return{ok: false,error: 'Topic must be a single line without control characters.'}}
+const t=[...e].length;if(t>ne){return{ok: false,error: `Topic must be at most ${ne} characters (got ${t}).`}}
+return{ok: true,value: e}}
+function o(e,t,n=`${t}s`){return`${e} ${e===1?t:n}`}
+function Ee(s){const t=Math.max(0,Math.floor(s.messageCount));const n=Math.max(0,Math.floor(s.taskCount));const r=Math.max(0,Math.floor(s.subscriptionCount));if(t===0&&n===0&&r===0){return'This channel is empty. Deleting it removes it from the channel list.'}
+const e=[];if(t>0)
+e.push(o(t,'message'));if(n>0)
+e.push(o(n,'task'));const i=[];if(e.length>0){i.push(`${e.join(' and ')} will move to > main so no history is lost.`);}
+if(r>0){i.push(`${o(r,'subscription')} will be removed.`);}
+return i.join(' ');}
+function d(v){return Boolean(v)&&typeof v==='object'&&!Array.isArray(v);}
+function a(v,e){return typeof v==='number'&&Number.isFinite(v)?v:e}
+function c(v){return typeof v==='string'?v.trim():''}
+function n(o){if(!d(o))
+return null;const t=L(c(o['id']));if(!t)
+return null;const e=o['source'];const s=e==='builtin'||e==='plugin'||e==='user'?e:'user';const n=c(o['created_by']);const r=c(o['renamed_from']);const i={id: t,label: c(o['label'])||t,description: c(o['description']),source: s,...(typeof o['editable']==='boolean'&&{editable: o['editable']}),...(n&&{created_by: n}),...(r&&{renamed_from: r})};for(const k of['version','created_at','updated_at','renamed_at','message_count','task_count','subscription_count']){if(Number.isFinite(o[k]))
+i[k]=o[k]}
+return i}
+function Te(e){const o=(e)=>`/api/channels/${encodeURIComponent(e)}`;const s=t(e);const u=(r)=>{if(!r.ok)
+return r;const e=n(r.data['channel']);return e?{...r,data: e}:{ok: false,status: r.status,error: 'Malformed channel response.'}};return{getChannel: async(e,t)=>u(await s('GET',o(e),undefined,t)),createChannel: async(e,t)=>u(await s('POST','/api/channels',{name: e.name,...(e.description!==undefined&&{description: e.description}),...(e.client_op_id&&{client_op_id: e.client_op_id})},t)),async updateChannel(n,t,i){const r=await s('PATCH',o(n),{...(t.name!==undefined&&{name: t.name}),...(t.description!==undefined&&{description: t.description}),...(t.expected_version!==undefined&&{expected_version: t.expected_version}),...(t.client_op_id&&{client_op_id: t.client_op_id})},i);if(!r.ok)
+return r;const e=u(r);if(!e.ok)
+return e;return{...r,data: {channel: e.data,previous_id: L(c(r.data['previous_id']))||L(n),renamed: r.data['renamed']===true,changed: r.data['changed']===true,migrated_messages: a(r.data['migrated_messages'],0),migrated_tasks: a(r.data['migrated_tasks'],0),migrated_subscriptions: a(r.data['migrated_subscriptions'],0)}}},async deleteChannel(e,t){const r=await s('DELETE',o(e),undefined,t);if(!r.ok)
+return r;return{ok: true,status: r.status,data: {id: L(c(r.data['id']))||L(e),deleted: r.data['deleted']===true,moved_messages: a(r.data['moved_messages'],0),moved_tasks: a(r.data['moved_tasks'],0),removed_subscriptions: a(r.data['removed_subscriptions'],0)}}}}}
+function se(o){if(o.source!=='user')
+return null;const e=L(o.id);if(!u(e))
+return null;const n=`${V}${e}`;const r=Date.now();const s=o.created_at??r;const i=o.updated_at??r;const t={name: e,label: o.label||e,description: o.description,source: 'user',created_at: s,updated_at: i};if(o.created_by)
+t['created_by']=o.created_by;if(o.renamed_from)
+t['renamed_from']=o.renamed_from;if(o.renamed_at!==undefined)
+t['renamed_at']=o.renamed_at;return{id: n,tags: ['channel',n,f],owner: o.created_by||'human:owner',body: t,version: o.version??1,updated_at: i}}
+const v=Object.freeze({upserts: new Map(),deletes: new Map()});
+function h(n){const b=n.body&&typeof n.body==='object'&&!Array.isArray(n.body)?n.body['updated_at']:undefined;return typeof b==='number'&&Number.isFinite(b)?Math.max(n.updated_at,b):n.updated_at}
+function oe(r,l,c){if(l.upserts.size===0&&l.deletes.size===0)
+return l;const a=new Map();const f=new Map();for(const n of r){if(n.deleted)
+continue;a.set(n.id,n);const b=n.body&&typeof n.body==='object'&&!Array.isArray(n.body)?n.body:null;const r=typeof b?.['renamed_from']==='string'?b['renamed_from'].trim():'';if(r){const e=typeof b?.['renamed_at']==='number'&&Number.isFinite(b['renamed_at'])?b['renamed_at']:h(n);const t=`${V}${r}`;if(e>(f.get(t)??-Infinity))
+f.set(t,e);}}
+let u=null;for(const[s,o]of l.upserts){const e=a.get(s);const t=h(o);const n=Boolean(e&&p(e));const r=Boolean(c&&e&&n&&(e.version>o.version||(e.version===o.version&&h(e)>=t)));const i=!e&&(f.get(s)??-Infinity)>=t;if(r||i){if(!u)
+u=new Map(l.upserts);u.delete(s);}}
+let i=null;for(const[n,r]of l.deletes){const e=a.get(n);const t=Boolean(e&&(e.version>r.version||h(e)>r.updatedAt));if(t||(!e&&c)){if(!i)
+i=new Map(l.deletes);i.delete(n);}}
+if(!u&&!i)
+return l;const e=u??l.upserts;const t=i??l.deletes;return e.size===0&&t.size===0?v:{upserts: e,deletes: t}}
+function Ne(e,o){if(o.upserts.size===0&&o.deletes.size===0)
+return e;const i=[];const s=new Set();for(const n of e){const r=h(n);const t=o.deletes.get(n.id);if(t&&n.version<=t.version&&r<=t.updatedAt)
+continue;const e=o.upserts.get(n.id);if(e&&(!p(n)||e.version>n.version||(e.version===n.version&&h(e)>r))){i.push(e);s.add(n.id);continue}
+i.push(n);s.add(n.id);}
+for(const[e,t]of o.upserts){if(!s.has(e))
+i.push(t);}
+return i}
+function q(e){return e.source==='user'&&u(e.id);}
+function Re(n,t){const e=[];if(t.onMarkRead){e.push({id: 'mark-read',label: 'Mark as read',disabled: !((t.unread??0)>0),onSelect: t.onMarkRead});}
+if(t.onToggleMute){e.push({id: 'toggle-mute',label: t.muted?'Unmute channel':'Mute channel',onSelect: t.onToggleMute});}
+if(t.onCopyLink){e.push({id: 'copy-link',label: 'Copy link',onSelect: t.onCopyLink});}
+if(q(n)&&(t.onEdit||t.onDelete)){if(e.length>0)
+e.push({kind: 'separator'});if(t.onEdit)
+e.push({id: 'edit',label: 'Edit channel\u2026',onSelect: t.onEdit});if(t.onDelete){e.push(t.offline?{id: 'delete',label: `Delete channel\u2026 (${j})`,tone: 'danger',disabled: true}:{id: 'delete',label: 'Delete channel\u2026',tone: 'danger',onSelect: t.onDelete});}}
+return e}
+function x(t){const e=t.querySelector('input');(e??t).focus({preventScroll: true});}
+function Ie(ee,$,te){let M=false;let z=null;let G=null;let Y=null;let I=null;let N=null;let O=null;let R=null;let C=null;let D=null;let B=null;let E=null;let W=null;let K=null;let X=null;let J=null;let S=null;let U=null;let T=null;let o='create';let u=null;let F=false;let L=null;let f=null;let H=false;let V=0;let P=null;const Z=(e)=>{if(!e||$.aborted||!e.isConnected||!de(e))
+return;if(ce(ee.defaultView)&&(pe(e)||Boolean(e.closest?.('imp-omnibox, imp-composer'))))
+return;e.focus({preventScroll: true});};let t=null;let n=false;let e=null;let r=false;const l=()=>{if(t!==null){clearTimeout(t);t=null}};const c=()=>{if(e!==null){clearTimeout(e);e=null}};const v=()=>o==='edit'&&Boolean(u&&te.isOffline?.()&&!te.canRenameOffline?.(u.id));const h=(t)=>{const e=v();if(N){N.disabled=t||e;N.title=e?j:''}
+if(R)
+R.disabled=t;if(B)
+B.disabled=t};const s=(e)=>{F=e;l();if(z){z.loading=e;z.dismissible=!e}
+if(C)
+C.loading=e;if(e){n=false;t=setTimeout(()=>{t=null;if(!$.aborted&&F){n=true;h(true);}},ie);}else{n=false;h(false);}};const m=()=>{const e=n||Boolean(C?.hasAttribute('data-loading-shown'));F=false;l();if(!e)
+s(false);};const A=(e)=>{if(!G||!Y)
+return;Y.textContent=e;G.hidden=!e};const i=(t)=>{H=t;c();if(E){E.loading=t;E.dismissible=!t}
+if(S){const e=Boolean(te.isOffline?.());S.loading=t;S.disabled=e;S.title=e?j:''}
+if(t){r=false;e=setTimeout(()=>{e=null;if(!$.aborted&&H){r=true;if(U)
+U.disabled=true}},ie);}else{r=false;if(U)
+U.disabled=false}};const k=()=>{const e=r||Boolean(S?.hasAttribute('data-loading-shown'));H=false;c();if(!e)
+i(false);};const a=(e)=>{if(!X||!J)
+return;J.textContent=e;X.hidden=!e};const g=(t)=>{if(!W||!K)
+return;const e=t.messageCount>0||t.taskCount>0||t.subscriptionCount>0;W.tone=e?'warning':'info';K.textContent=Ee(t);};const Q=async()=>{if($.aborted||F||!z?.open||!I||!N||!O||!R)
+return;I.error='';O.error='';A('');const t=o==='edit'?u:null;if(o==='edit'&&(!t||!q(t))){A('This channel cannot be edited.');return}
+const n=qe(N.value,{existingIds: te.getExistingIds(),currentId: t?.id??null});if(!n.ok){I.error=n.error;x(N);return}
+const r=ze(R.value);if(!r.ok){O.error=r.error;x(R);return}
+s(true);if(o==='create'){const e=await te.api.createChannel({name: n.value,description: r.value},$);if($.aborted)
+return;if(!e.ok){s(false);if(e.status===409||(e.status===400&&/name/i.test(e.error))){I.error=e.error;x(N);}else if(e.status===400&&/topic/i.test(e.error)){O.error=e.error;x(R);}else{A(e.error);}
+return}
+m();L=null;const t=te.onCreated(e.data);z.close('programmatic',{restoreFocus: false,onExited: ()=>{if(!$.aborted&&z&&!z.open)
+s(false);t?.();}});return}
+const i=t;const e=await te.api.updateChannel(i.id,{name: n.value,description: r.value,...(typeof i.version==='number'?{expected_version: i.version}:{})},$);if($.aborted)
+return;if(!e.ok){s(false);if(e.status===409&&/already exists/i.test(e.error)){I.error=e.error;x(N);}else if(e.status===400&&/name/i.test(e.error)){I.error=e.error;x(N);}else if(e.status===400&&/topic/i.test(e.error)){O.error=e.error;x(R);}else{A(e.error);}
+return}
+m();if(e.data.renamed)
+L=null;z.close('programmatic',{onExited: ()=>{if(!$.aborted&&z&&!z.open)
+s(false);}});te.onUpdated(e.data,i);};const _=async()=>{if($.aborted||H||!E?.open||!f)
+return;if(te.isOffline?.()){a(j);return}
+const t=f;a('');i(true);const e=await te.api.deleteChannel(t.id,$);if($.aborted)
+return;if(!e.ok){i(false);a(e.error);return}
+k();P=null;E.close('programmatic',{onExited: ()=>{if(!$.aborted&&E&&!E.open)
+i(false);}});te.onDeleted(e.data,t);};const p=()=>{if(M||$.aborted)
+return;M=true;ue();ae();fe();le();he();const q=te.portalHost??ee.body;const t=ee.createElement('imp-dialog');t.className='swarm-channel-dialog swarm-channel-ui';t.dataset['part']='channel-form-dialog';t.size='sm';const h=ee.createElement('form');h.noValidate=true;const g=ee.createElement('imp-stack');g.gap='3';const n=ee.createElement('imp-callout');n.tone='danger';n.dataset['part']='form-error';n.hidden=true;const w=ee.createElement('span');n.appendChild(w);const r=ee.createElement('imp-input');r.name='name';r.placeholder='e.g. design';r.dataset['field']='channel-name';r.setAttribute('autocomplete','off');const e=ee.createElement('imp-field');e.label='Name';e.hint="Lowercase letters, numbers, '-' or '_' (max 64).";e.required=true;e.dataset['part']='channel-name-field';e.appendChild(r);const u=ee.createElement('imp-input');u.name='description';u.placeholder='Optional short topic';u.dataset['field']='channel-description';const i=ee.createElement('imp-field');i.label='Topic';i.hint=`Optional, up to ${ne} characters.`;i.dataset['part']='channel-description-field';i.appendChild(u);const a=ee.createElement('imp-button');a.variant='ghost';a.type='button';a.dataset['action']='cancel-channel-form';a.textContent='Cancel';const f=ee.createElement('imp-button');f.variant='primary';f.type='submit';f.dataset['action']='submit-channel-form';const y=ee.createElement('span');y.textContent='Create channel';f.appendChild(y);const p=ee.createElement('imp-stack');p.direction='row';p.gap='2';p.justify='end';p.wrap=true;p.append(a,f);g.append(n,e,i,p);h.appendChild(g);h.addEventListener('beforeinput',(e)=>{if(F)
+e.preventDefault();},{signal: $});t.appendChild(h);r.addEventListener('imp-input',()=>{if(e.error)
+e.error='';if(!n.hidden)
+A('');},{signal: $});u.addEventListener('imp-input',()=>{if(i.error)
+i.error='';if(!n.hidden)
+A('');},{signal: $});const k=(e)=>{if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&!e.metaKey&&!e.ctrlKey&&!e.altKey){e.preventDefault();void Q();}};r.addEventListener('keydown',k,{signal: $});u.addEventListener('keydown',k,{signal: $});h.addEventListener('submit',(e)=>{e.preventDefault();void Q();},{signal: $});f.addEventListener('imp-action',()=>{if(typeof h.requestSubmit!=='function')
+void Q();},{signal: $});a.addEventListener('imp-action',()=>{if(!F)
+t.close('programmatic');},{signal: $});t.addEventListener('imp-close',()=>{const e=L;L=null;Z(e);},{signal: $});const s=ee.createElement('imp-dialog');s.className='swarm-channel-dialog swarm-channel-ui';s.dataset['part']='channel-delete-dialog';s.size='sm';const b=ee.createElement('imp-stack');b.gap='3';const m=ee.createElement('imp-callout');m.tone='info';m.dataset['part']='delete-impact';const x=ee.createElement('span');m.appendChild(x);const d=ee.createElement('imp-callout');d.tone='danger';d.dataset['part']='delete-error';d.hidden=true;const j=ee.createElement('span');d.appendChild(j);const l=ee.createElement('imp-button');l.variant='ghost';l.type='button';l.dataset['action']='cancel-delete-channel';l.textContent='Cancel';const c=ee.createElement('imp-button');c.variant='danger';c.type='button';c.dataset['action']='confirm-delete-channel';c.textContent='Delete channel';const v=ee.createElement('imp-stack');v.direction='row';v.gap='2';v.justify='end';v.wrap=true;v.append(l,c);b.append(m,d,v);s.appendChild(b);l.addEventListener('imp-action',()=>{if(!H)
+s.close('programmatic');},{signal: $});c.addEventListener('imp-action',()=>{void _();},{signal: $});s.addEventListener('imp-close',()=>{V+=1;const e=P;P=null;Z(e);},{signal: $});const o=ee.createElement('imp-menu');o.className='swarm-channel-menu swarm-channel-ui';o.dataset['part']='channel-row-menu';o.placement='bottom-end';o.trigger='manual';o.addEventListener('imp-close',()=>{o.anchor=null},{signal: $});q.append(t,s,o);z=t;G=n;Y=w;I=e;N=r;O=i;R=u;C=f;D=y;B=a;E=s;W=m;K=x;X=d;J=j;S=c;U=l;T=o};const d=(e,t,n)=>{if($.aborted)
+return;if(e==='edit'&&(!t||!q(t)))
+return;p();if(!z||!I||!N||!O||!R||!C||!D)
+return;if(T?.open)
+T.hide();o=e;u=e==='edit'?t:null;L=n??(ee.activeElement instanceof HTMLElement?ee.activeElement:null);I.error='';O.error='';A('');s(false);if(e==='create'){z.title='New channel';z.description='Create a channel for a focused conversation.';N.value='';R.value='';D.textContent='Create channel'}else{const e=t;z.title=`Edit > ${e.label}`;z.description=v()?`Renaming is ${j.toLowerCase()}; topic edits queue for sync.`:'Renaming moves existing messages, tasks, and subscriptions automatically.';N.value=e.id;R.value=e.description;D.textContent='Save changes'}
+z.show();queueMicrotask(()=>{if(!$.aborted&&z?.open&&N)
+x(N);});};const y=(e,r)=>{if($.aborted||!q(e))
+return;if(te.isOffline?.()){re({message: j,tone: 'warn',durationMs: 2_500,document: ee});return}
+p();if(!E||!U)
+return;if(T?.open)
+T.hide();f=e;P=r??(ee.activeElement instanceof HTMLElement?ee.activeElement:null);a('');i(false);E.title=`Delete > ${e.label}?`;E.description='The channel will be removed for everyone.';const t=te.getLocalCounts(e.id);g(t);E.show();queueMicrotask(()=>{if(!$.aborted&&E?.open&&U)
+U.focus({preventScroll: true});});const n=++V;void te.api.getChannel(e.id,$).then((e)=>{if($.aborted||n!==V||!E?.open||!e.ok)
+return;g({messageCount: e.data.message_count??t.messageCount,taskCount: e.data.task_count??t.taskCount,subscriptionCount: e.data.subscription_count??t.subscriptionCount});});};const b=()=>{if(T?.open)
+T.hide();};const w=()=>{l();c();V+=1;L=null;P=null;b();if(z?.open)
+z.open=false;if(E?.open)
+E.open=false};$.addEventListener('abort',()=>{w();z?.remove();E?.remove();T?.remove();z=null;E=null;T=null;M=false},{once: true});return{openCreate: (e)=>d('create',null,e),openEdit: (e,t)=>d('edit',e,t),openDelete: y,openRowMenu: (r,n)=>{if($.aborted)
+return;p();if(!T)
+return;if(T.open&&T.anchor===r){T.hide();return}
+const e=Boolean(te.isMuted?.(n.id));const t=Re(n,{unread: te.getUnread?.(n.id)??0,muted: e,offline: Boolean(te.isOffline?.()),...(te.onMarkRead?{onMarkRead: ()=>te.onMarkRead?.(n)}:{}),...(te.onSetMuted?{onToggleMute: ()=>te.onSetMuted?.(n,!e)}:{}),onCopyLink: ()=>{if(te.onCopyLink){te.onCopyLink(n);return}
+void copyText(buildChannelLink(n.id,ee.defaultView?.location?.href)).then((e)=>{if($.aborted)
+return;re({message: e?`Copied link to > ${n.label}`:'Could not copy channel link',tone: e?'neutral':'warn',durationMs: 2_500,document: ee});});},onEdit: ()=>d('edit',n,r),onDelete: ()=>y(n,r)});if(t.length===0)
+return;T.setAttribute('aria-label',`Channel options for > ${n.label}`);T.items=t;T.show(r);},syncOffline: ()=>{if(z?.open)
+h(n);if(E?.open&&S){const e=Boolean(te.isOffline?.());S.disabled=e;S.title=e?j:''}},closeMenu: b,closeAll: w}}
+function Se(r){const{doc: y,host: t,ctx: v,bus: p,paramsSig: e,inChatSig: O,activeThreadSig: F,taskQuery: a}=r;const s=v.signal;const q=G(v.state,undefined,s,B);const z=l(()=>Y(e.value,p.route.value,'channel',''));const o=l(()=>Ne(q.value.items,p.channelOverlay.value));const b=l(()=>Z(o.value));const w=l(()=>_(o.value));const k=l(()=>K(b.value,w.value));const g=l(()=>$(z.value,k.value));let f=false;const A=l(()=>{const t=q.value.completeness;const n=t==='complete'||t==='stale-offline';if(n)
+f=true;const e=L(z.value);const r=!e||e===P;if(r?(f||o.value.length>0):g.value===e)
+return false;return!n});const x=l(()=>W(a.value.items,b.value,w.value));const E=we(p);const api=r.api??je(Te({...(r.client&&{client: r.client}),getStoreId: ()=>r.getStoreId?.().trim()||c(e.peek()['store_id'])}),E,se);const n=new Map();let S=()=>n;let T;let m=null;let i='';let N='';let U='';const u=(o,s)=>{const e=p.channelOverlay.peek();const t=new Map(e.upserts);const n=new Map(e.deletes);if(s){const e=`${V}${s.id}`;t.delete(e);n.set(e,{version: s.version??1,updatedAt: s.updatedAt??0});}
+if(o){const e=se(o);if(e){n.delete(e.id);t.set(e.id,e);}}
+const r=q.peek();const i=oe(r.items,{upserts: t,deletes: n},r.completeness==='complete');if(i!==e)
+p.channelOverlay.value=i};const R=ye(p);const j=Ie(y,s,{api,getExistingIds: ()=>k.peek().map((c)=>c.id),getUnread: (e)=>Math.max(d.getRawUnread(e),r.getFeedUnread?.(e)??0),isMuted: (e)=>R.isMuted(e),isOffline: ()=>ke(v.state.sync?.peek()),canRenameOffline: (e)=>xe(E,e),onMarkRead: (e)=>d.markRead(e.id),onSetMuted: (e,t)=>{R.setMuted(e.id,t);},getLocalCounts: (o)=>{const n=b.peek();const r=w.peek();const s=x.peek();let t=0;for(const e of S(false).values()){if(e.pending||e.status==='failed')
+continue;if(te(e,n,s,r)===o)
+t+=1}
+let i=0;for(const t of a.peek().items){if(t.deleted)
+continue;const b=t.body&&typeof t.body==='object'&&!Array.isArray(t.body)?t.body:null;const e=typeof b?.['channel']==='string'?b['channel']:undefined;if(ve(t.tags,e,n,r)===o)
+i+=1}
+return{messageCount: t,taskCount: i,subscriptionCount: 0}},onCreated: (n)=>{const t=L(n.id)||n.id.trim();C(()=>{u(n);const e=k.peek();if(p.activeChannel.peek()!==t)
+p.activeChannel.value=t;d.syncCrumb(t,e);H(y,p,v,{view: 'chat',channel: t===P?'':t,thread: ''});r.onChannelCreated?.(t,n);d.update(e,t,O.peek(),undefined,false);d.close('programmatic',false);});return()=>{if(s.aborted||!O.peek()||d.isOpen||g.peek()!==t)
+return;M(v,y,s);}},onUpdated: (i,r)=>{const e=i.channel.id;const t=e!==r.id;const n=t&&(g.peek()===r.id||L(z.peek())===r.id);if(n)
+m={from: r.id,to: e};C(()=>{if(t)
+R.rename(r.id,e);u(i.channel,t?r:undefined);});if(n&&p.route.peek().channel!==e){H(y,p,v,{view: 'chat',channel: e},{replace: true});}
+if(t&&d.isOpen){queueMicrotask(()=>{if(!s.aborted)
+d.focusChannel(e);});}},onDeleted: (r,n)=>{const e=g.peek()===n.id||L(z.peek())===n.id;const t=!e&&i===n.id&&g.peek()===P;if(i===n.id)
+i='';if(m?.from===n.id||m?.to===n.id)
+m=null;T?.delete(n.id);C(()=>{R.setMuted(n.id,false);u(null,n);});if(e||t){d.close('programmatic');if(e){H(y,p,v,{view: 'chat',channel: '',thread: ''},{replace: true});}}else if(d.isOpen){queueMicrotask(()=>{if(!s.aborted)
+d.focusChannel(g.peek());});}}});const I=r.filter;const d=J(y,t,{signal: s,bus: p,unreadTracker: X(p,v.state,s),...(r.onChannelMarkedRead?{onMarkRead: r.onChannelMarkedRead}:{}),...(I?{unreadToggle: I.unreadToggle}:{}),...(E?{getPendingLabel: (e)=>be(E,e)}:{}),onSelect: (e)=>{C(()=>{d.syncCrumb(e,k.peek());H(y,p,v,{view: 'chat',channel: e===P?'':e,thread: ''});});},onCreate: (e)=>j.openCreate(e),onRowMenu: (t,e)=>{i=g.peek()===e.id?e.id:'';N=e.id;j.openRowMenu(t,e);},onClose: ()=>{N='';j.closeMenu();}});return{registered: b,userChannels: w,visible: k,active: g,resolving: A,routedAbout: x,filter: (e)=>Q(e,g.value,b.value,x.value,w.value),emptyDescription: (t)=>{const e=k.value.find((c)=>c.id===t);return e?.source==='user'?(e.description||'Send a message in the omnibox below to start the conversation.'):`Activity routed to ${t} will appear here.`},resolveSend: (e,t)=>ge({replyTo: e,explicitChannel: t,activeChannel: g.peek(),registered: b.peek(),userChannels: w.peek(),visible: k.peek(),lookupMessage: (e)=>S(false).get(e),routedAboutIds: x.peek()}),syncUnread: (e,t,n,r,i)=>{d.syncUnread(e,t,n,r,b.peek(),x.peek(),i,w.peek());},start(e){S=e;D(()=>{const e=q.value;const t=p.channelOverlay.peek();const n=oe(e.items,t,e.completeness==='complete');if(n!==t)
+p.channelOverlay.value=n},{signal: s,owner: v.owner});D(()=>{void v.state.sync?.value.phase;j.syncOffline();},{signal: s,owner: v.owner});D(()=>{const t=k.value;void E?.outbox.value;const u=b.value;const n=w.value;const a=z.value;const f=L(a);const r=g.value;const i=F.value.trim();const l=q.value;const s=l.completeness==='complete';const o=A.value;if(!o&&p.activeChannel.peek()!==r)
+p.activeChannel.value=r;const c=O.value;if(!c)
+j.closeAll();C(()=>{if(s&&!l.hasMore)
+R.reconcile(n,(e)=>me(e,T,n),T);d.update(t,r,c,undefined,Boolean(i),s&&!o);});if(N&&!t.some((c)=>c.id===N)){N='';j.closeMenu();}
+if(m&&(f!==m.from||!t.some((c)=>c.id===m.to))){m=null}
+const h=Boolean(i&&(u.length>0||n.length>0));const e=m?{key: `${m.from}->${m.to}\0${i}`,patch: {channel: m.to}}:ee(a,r,i,t,u,S(h),h?x.value:x.peek(),n,T);if(s)
+T=new Map(n.map((e)=>[e.id,e]));if(s&&e){if(e.patch.channel)
+m={from: f,to: e.patch.channel};if(U!==e.key){U=e.key;H(y,p,v,e.patch,{replace: true});}}else if(!e){U=''}
+if(i||o){d.syncCrumb(null);}else{void I?.shortcutsSig.value;void I?.waitingCountSig?.value;void I?.waitingChannelSig?.value;d.syncCrumb(r,t);}},{signal: s,owner: v.owner});}}}
+export{i as MAX_USER_CHANNEL_LEN,ne as MAX_CHANNEL_DESCRIPTION_CHARS,qe as validateUserChannelName,ze as validateChannelDescription,Ee as formatChannelDeleteImpact,Te as createChannelsApiClient,se as channelRecordToNode,v as EMPTY_CHANNEL_OVERLAY,oe as reconcileChannelOverlay,Ne as mergeChannelNodes,Re as buildChannelRowMenuItems,Ie as createChannelCrudController,Se as bindFeedChannels};

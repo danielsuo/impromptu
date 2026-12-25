@@ -26,6 +26,12 @@ import {tmpdir} from 'node:os';
 import {dirname, extname, join, resolve} from 'node:path';
 import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
+import {
+  auditFocusVisible,
+  auditLayoutDensity,
+  CLS_OBSERVER_INIT_JS,
+  resetDensityCls,
+} from '../../../../ui/tests/density_audit.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SWARM_UI_DIR = resolve(TEST_DIR, '..');
@@ -190,7 +196,8 @@ ${swCss}
     const seedExtra = qp.get('extra') === '1';
     const seedScroll72 = qp.get('scroll72') === '1';
     const strictEdges = qp.get('strictEdges') === '1';
-    const sourceViewMode = qp.get('sourceView') === '1';
+    const targetMode = qp.get('targeting') === '1';
+    const sourceViewMode = qp.get('sourceView') === '1' || targetMode;
     const legacyIdbName = qp.get('legacyIdb') || '';
     const baseTransport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
     const rejectedCommits = [];
@@ -339,17 +346,48 @@ ${swCss}
       }
     }
 
+    if (targetMode) {
+      ops.push(
+        {
+          PutNode: {
+            id: 'channel:ops',
+            tags: ['channel', 'user_channel', 'channel:ops'],
+            body: { source: 'user', name: 'ops', label: 'ops', description: 'Release operations', created_at: baseTs, updated_at: baseTs },
+          },
+        },
+        {
+          PutNode: {
+            id: 'channel:imp::flywheel',
+            tags: ['channel', 'plugin_channel', 'channel:imp::flywheel'],
+            body: { source: 'plugin', name: 'imp::flywheel', label: 'imp::flywheel', plugin: 'flywheel', description: 'Landing pipeline', enabled: true, show_in_chat: true },
+          },
+        },
+        {
+          PutNode: {
+            id: 'channel:imp::hidden',
+            tags: ['channel', 'plugin_channel', 'channel:imp::hidden'],
+            body: { source: 'plugin', name: 'imp::hidden', label: 'imp::hidden', plugin: 'hidden', description: 'Hidden', enabled: true, show_in_chat: false },
+          },
+        },
+      );
+    }
+
     const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6342', preconditions: [], ops }, pageAc.signal);
     if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
 
     const commits = [];
     const widgetErrors = [];
+    const savedDrafts = {};
     const root = document.getElementById('imp-root');
     const commitFakeReply = async (input) => {
+      if (window.__offlineReply) {
+        return { ok: false, retryable: true, status: 0, message: 'offline' };
+      }
       commits.push({
         target: input.target,
         body: input.body,
         clientOpId: input.clientOpId,
+        ...(input.channel !== undefined ? { channel: input.channel } : {}),
         ...(input.sourceView !== undefined ? { sourceView: input.sourceView } : {}),
       });
       seq += 1;
@@ -423,7 +461,7 @@ ${swCss}
             detailWidget: 'tasks.detail',
             detailTitle: 'Task',
             detailParam: 'task',
-            params: ['task', 'thread', 'q'],
+            params: targetMode ? ['task', 'q'] : ['task', 'thread', 'q'],
             unwindParams: ['task'],
             slash: 'tasks',
           },
@@ -436,7 +474,7 @@ ${swCss}
             navOrder: 50,
             defaultPriority: 50,
             widget: 'flywheel.board',
-            params: ['thread', 'q'],
+            params: targetMode ? ['q'] : ['thread', 'q'],
             slash: 'flywheel',
           },
           {
@@ -450,10 +488,17 @@ ${swCss}
             widget: 'views.vops',
             params: ['q'],
           },
+          ...(targetMode ? [
+            { id: 'views', plugin: 'views', title: 'Views', icon: 'grid', nav: 'none', navOrder: 65, defaultPriority: 65, widget: 'views.catalog', params: ['q'] },
+            { id: 'quota', plugin: 'models', title: 'Quota', icon: 'gauge', nav: 'none', navOrder: 70, defaultPriority: 70, widget: 'models.quota', params: ['q'] },
+            { id: 'diff', plugin: 'diff', title: 'Diff', icon: 'code', nav: 'none', navOrder: 75, defaultPriority: 75, widget: 'diff.main', params: ['q'] },
+          ] : []),
         ] : []),
       ],
       ...(seedScroll72 || qp.has('thread') ? {} : { url: createMemoryUrlDriver('/') }),
-      draftPersistence: { loadSync: () => ({}), save: () => {} },
+      draftPersistence: targetMode
+        ? { loadSync: () => ({ ...savedDrafts }), save: (m) => { for (const k of Object.keys(savedDrafts)) delete savedDrafts[k]; Object.assign(savedDrafts, m); } }
+        : { loadSync: () => ({}), save: () => {} },
       backend: {
         commitReply: commitFakeReply,
         ...(sourceViewMode ? {
@@ -467,10 +512,26 @@ ${swCss}
     });
     if (sourceViewMode) {
       window.__pendingUploads = [];
-      for (const k of ['tasks.board', 'tasks.detail', 'flywheel.board', 'views.vops']) {
+      for (const k of ['tasks.board', 'tasks.detail', 'flywheel.board', 'views.vops', 'views.catalog', 'models.quota', 'diff.main']) {
         wb.registerWidget(k, (el) => { const d = document.createElement('div'); d.textContent = k; el.append(d); });
       }
+      if (targetMode) {
+        wb.registerWidget('swarm.agents', (el) => { const d = document.createElement('div'); d.textContent = 'agents'; el.append(d); });
+        window.__goCmdHits = [];
+        wb.registerPlugin({
+          plugin: 'models',
+          omniboxProviders: [{
+            id: 'test.omnibox.go',
+            triggers: ['>'],
+            query: () => [
+              { id: 'test.go:theme', label: 'Theme', description: 'Switch theme', category: 'Commands', scoreBoost: 400, onSelect: () => { window.__goCmdHits.push('theme'); } },
+              { id: 'test.go:atlas', label: 'Atlas Workstream', description: 'Open workstream', category: 'Commands', scoreBoost: 400, onSelect: () => { window.__goCmdHits.push('atlas'); } },
+            ],
+          }],
+        });
+      }
     }
+    const sentArgs = [];
     swarm.registerWorkbenchPlugin(wb);
     if (!strictEdges) {
       wb.dispatcher.registerCommand(null, {
@@ -504,10 +565,18 @@ ${swCss}
     swarm.registerWidgets(reg, {
       getViewerUserName: () => 'jdoe',
       ...(strictEdges ? { state: memState, signal: pageAc.signal, document } : {}),
+      ...(targetMode ? { view: wb.view, navigate: (next) => wb.setParams(next) } : {}),
       registerChromeWidget: () => () => {},
-      registerCommand: (spec, sig) => wb.dispatcher.registerCommand(null, spec, sig ?? new AbortController().signal),
-      registerOmniboxProvider: () => () => {},
-      omniboxConfig: { enabled: false },
+      registerCommand: (spec, sig) => {
+        const wrapped = targetMode && spec.id === 'swarm.message.send'
+          ? { ...spec, run: (args, ctx) => { sentArgs.push({ ...args }); return spec.run(args, ctx); } }
+          : spec;
+        return wb.dispatcher.registerCommand(null, wrapped, sig ?? new AbortController().signal);
+      },
+      registerOmniboxProvider: targetMode
+        ? (prov) => wb.registerPlugin({ plugin: 'swarm', omniboxProviders: [prov] })
+        : () => () => {},
+      omniboxConfig: { enabled: targetMode },
     });
 
     const paramsObj = () => ({ ...wb.params.peek() });
@@ -540,7 +609,7 @@ ${swCss}
       for (const mw of handles.values()) mw.setParams(p);
     });
 
-    window.__t6342 = { wb, memState, transport, baseTransport, pageAc, swarm, commits, widgetErrors, rejectedCommits, committedEdges };
+    window.__t6342 = { wb, memState, transport, baseTransport, pageAc, swarm, commits, sentArgs, savedDrafts, widgetErrors, rejectedCommits, committedEdges };
   </script>
 </body>
 </html>`;
@@ -994,6 +1063,7 @@ describe(
               articleHeight: number;
               articleOverflow: number;
               actionsClipRight: number;
+              actionsHeight: number;
               btnRect: {
                 left: number;
                 right: number;
@@ -1002,6 +1072,7 @@ describe(
                 width: number;
                 height: number;
               } | null;
+              btnHit: {width: number; height: number} | null;
               barRect: {
                 left: number;
                 right: number;
@@ -1010,6 +1081,7 @@ describe(
                 width: number;
                 height: number;
               } | null;
+              barHit: {width: number; height: number} | null;
               overlapsHeader: boolean;
               overlapsBody: boolean;
               headerRowGap: string | null;
@@ -1027,6 +1099,32 @@ describe(
         const rect = (el) => {
           const r = el.getBoundingClientRect();
           return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const hitRect = (el) => {
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          const ps = getComputedStyle(el, '::after');
+          let l = r.left, t = r.top, ri = r.right, b = r.bottom;
+          if (ps && ps.content !== 'none' && ps.content !== 'normal' && ps.position === 'absolute' && ps.pointerEvents !== 'none') {
+            const pw = parseFloat(ps.width), ph = parseFloat(ps.height);
+            if (pw > 0 && ph > 0) {
+              const bl = r.left + (parseFloat(cs.borderLeftWidth) || 0);
+              const bt = r.top + (parseFloat(cs.borderTopWidth) || 0);
+              let pl = bl + (parseFloat(ps.left) || 0), pt = bt + (parseFloat(ps.top) || 0);
+              let pr = pl + pw, pb = pt + ph;
+              let stopX = false, stopY = false;
+              for (let cur = el; cur && cur !== document.documentElement && (!stopX || !stopY); cur = cur.parentElement) {
+                const ocs = getComputedStyle(cur);
+                if (/^(auto|scroll|overlay)$/.test(ocs.overflowX)) stopX = true;
+                if (/^(auto|scroll|overlay)$/.test(ocs.overflowY)) stopY = true;
+                const cr = cur.getBoundingClientRect();
+                if (!stopX && /^(hidden|clip)$/.test(ocs.overflowX)) { pl = Math.max(pl, cr.left); pr = Math.min(pr, cr.right); }
+                if (!stopY && /^(hidden|clip)$/.test(ocs.overflowY)) { pt = Math.max(pt, cr.top); pb = Math.min(pb, cr.bottom); }
+              }
+              l = Math.min(l, pl); t = Math.min(t, pt); ri = Math.max(ri, pr); b = Math.max(b, pb);
+            }
+          }
+          return { width: ri - l, height: b - t };
         };
         const overlaps = (a, b) =>
           a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0
@@ -1090,8 +1188,11 @@ describe(
             articleHeight: ar.height,
             articleOverflow: art.scrollWidth - art.clientWidth,
             actionsClipRight: actR.right - ar.right,
+            actionsHeight: actR.height,
             btnRect: btn ? rect(btn) : null,
+            btnHit: btn ? hitRect(btn) : null,
             barRect: bar ? rect(bar) : null,
+            barHit: bar ? hitRect(bar) : null,
             overlapsHeader: headR ? overlaps(actR, headR) : false,
             overlapsBody: body ? overlaps(actR, rect(body)) : false,
             headerRowGap: head ? getComputedStyle(head).rowGap : null,
@@ -1181,6 +1282,10 @@ describe(
             false,
             `${vp.name} ${zeroId}: actions must not overlap body`,
           );
+          assert.ok(
+            r.actionsHeight >= 22 && r.actionsHeight <= 26.5,
+            `${vp.name} ${zeroId}: compact action pill height ${r.actionsHeight}px`,
+          );
           if (vp.coarse) {
             assert.equal(
               r.actionsOpacity,
@@ -1188,8 +1293,8 @@ describe(
               `${vp.name} ${zeroId}: visible on coarse pointer`,
             );
             assert.ok(
-              r.btnRect!.width >= 44 && r.btnRect!.height >= 44,
-              `${vp.name} ${zeroId}: 44px touch target`,
+              r.btnHit!.width + 0.1 >= 44 && r.btnHit!.height + 0.1 >= 44,
+              `${vp.name} ${zeroId}: 44px touch target (got ${r.btnHit!.width}x${r.btnHit!.height})`,
             );
           }
         }
@@ -1278,10 +1383,14 @@ describe(
 
           const br = r.barRect!;
           assert.equal(r.btnRect, null, `${vp.name} ${id}: no standalone chat-bubble rect`);
+          assert.ok(
+            r.actionsHeight >= 22 && r.actionsHeight <= 26.5 && br.height <= 24.5,
+            `${vp.name} ${id}: compact reply pill ${r.actionsHeight}px (bar ${br.height}px)`,
+          );
           if (vp.coarse) {
             assert.ok(
-              br.width >= 44 && br.height >= 44,
-              `${vp.name} ${id}: reply count >= 44x44 (got ${br.width}x${br.height})`,
+              r.barHit!.width + 0.1 >= 44 && r.barHit!.height + 0.1 >= 44,
+              `${vp.name} ${id}: reply count >= 44x44 (got ${r.barHit!.width}x${r.barHit!.height})`,
             );
           }
         }
@@ -2421,6 +2530,8 @@ describe(
         u: PillSnap | null;
         barW: number;
         barH: number;
+        hitW: number;
+        hitH: number;
         cInsetStart: number;
         cInsetEnd: number;
         mcGap: number | null;
@@ -2498,6 +2609,11 @@ describe(
             hr && hr.width > 0 && hr.bottom > actR.top + 0.5 && hr.top < actR.bottom - 0.5
             && hr.right > actR.left + 0.5 && hr.left < actR.right - 0.5,
           );
+          const ps = getComputedStyle(bar, '::after');
+          const actClipped = /^(hidden|clip)$/.test(getComputedStyle(actions).overflowY);
+          const hasSlop = !actClipped && ps.content !== 'none' && ps.content !== 'normal' && ps.position === 'absolute';
+          const hitW = Math.max(br.width, hasSlop ? (parseFloat(ps.width) || 0) : 0);
+          const hitH = Math.max(br.height, hasSlop ? (parseFloat(ps.height) || 0) : 0);
           return {
             order: [...bar.children].filter((el) => el.dataset.part !== 'overlay' && !el.hidden).map((el) => el.className),
             textNodes: [...bar.childNodes].filter((n) => n.nodeType === 3).length,
@@ -2507,6 +2623,8 @@ describe(
             u: readPill(u, br),
             barW: br.width,
             barH: br.height,
+            hitW,
+            hitH,
             cInsetStart: rtl ? br.right - cr.right : cr.left - br.left,
             cInsetEnd: rtl ? cr.left - br.left : br.right - cr.right,
             mcGap: gapBetween(mr, cr),
@@ -2641,7 +2759,8 @@ describe(
             s.barOv <= 0 && s.actOv <= 0 && s.artOv <= 0 && s.docOv <= 0 && !s.outOfArt && !s.headOverlap,
             `${tag}/${k}: overflow ${JSON.stringify({barOv: s.barOv, actOv: s.actOv, artOv: s.artOv, docOv: s.docOv, outOfArt: s.outOfArt, headOverlap: s.headOverlap, barW: s.barW})}`,
           );
-          if (coarse) assert.ok(s.barH >= 44 && s.barW >= 44, `${tag}/${k}: coarse hit target ${s.barW}x${s.barH}`);
+          assert.ok(s.barH >= 22 && s.barH <= 24.5, `${tag}/${k}: compact bar height ${s.barH}`);
+          if (coarse) assert.ok(s.hitH + 0.1 >= 44 && s.hitW + 0.1 >= 44, `${tag}/${k}: coarse hit target ${s.hitW}x${s.hitH}`);
         }
         assert.ok(r.growCls <= 0.01, `${tag}: grow CLS ${r.growCls} > 0.01`);
         assert.ok(r.clearCls <= 0.01, `${tag}: clear CLS ${r.clearCls} > 0.01`);
@@ -3291,7 +3410,7 @@ describe(
           await sendViaOmnibox(text);
         }
 
-        // 2. Thread reply from chat and from another view (flywheel with thread param).
+        // 2. Thread reply from chat and non-Chat send with lingering thread param (still tagged view:flywheel).
         wb.setParams({ view: 'chat', thread: 'msg-zero' });
         await settle(3);
         await sendViaOmnibox('sv-thread-chat');
@@ -3442,6 +3561,1425 @@ describe(
       assert.deepEqual(res['filteredSettings'], ['sv-from-settings'], `res=${JSON.stringify(res)}`);
       assert.deepEqual(res['widgetErrors'], [], `res=${JSON.stringify(res)}`);
       assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
+    });
+
+    it('[task-399] defaults non-Chat omnibox to main, preserves drafts, supports explicit channel overrides/chip/attachments/offline/drafts resume, and fits 1440/443/375', async () => {
+      errors.length = 0;
+      const waitUntil = async (expr: string, label: string, timeoutMs = 12_000): Promise<void> => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await cdp!.eval<boolean>(expr).catch(() => false)) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`timed out waiting for ${label}; errors=${JSON.stringify(errors)}`);
+      };
+      const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk });
+        await waitFrames(cdp!, 2);
+      };
+      const typeChars = async (text: string): Promise<void> => {
+        for (const ch of text) {
+          await cdp!.send('Input.insertText', { text: ch });
+        }
+        await waitFrames(cdp!, 3);
+      };
+      const setInput = async (val: string): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const om = window.__t6342.wb.omnibox.element;
+          const inp = om.inputElement;
+          inp.focus();
+          inp.value = ${JSON.stringify(val)};
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFrames(cdp!, 3);
+      };
+      const clearInput = async (): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const clr = document.querySelector('#workbench-omnibox [data-part="target"]:not([hidden]) [data-part="target-clear"]');
+          if (clr) clr.click();
+          const om = window.__t6342.wb.omnibox.element;
+          const inp = om.inputElement;
+          inp.focus();
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        })()`);
+        await waitFrames(cdp!, 2);
+      };
+      const readOmni = () => cdp!.eval<{
+        view: string;
+        channel: string;
+        thread: string;
+        kind: string;
+        targetChannel: string;
+        channelOverride: string;
+        chipHidden: boolean;
+        chipText: string;
+        value: string;
+        popupOpen: boolean;
+        hint: string;
+        placeholder: string;
+      }>(`(() => {
+        const wb = window.__t6342.wb;
+        const p = wb.params.peek();
+        const wrap = document.querySelector('[data-widget="workbench.omnibox"]');
+        const om = wb.omnibox.element;
+        const chip = om.querySelector('[data-part="target"]');
+        const lbl = om.querySelector('[data-part="target-label"]');
+        const hint = wrap?.querySelector('[data-part="command-hint"]');
+        const chipHidden = !chip || chip.hidden || getComputedStyle(chip).display === 'none';
+        return {
+          view: p.view,
+          channel: p.channel ?? '',
+          thread: p.thread ?? '',
+          kind: wrap?.dataset.targetKind ?? '',
+          targetChannel: wrap?.dataset.targetChannel ?? '',
+          channelOverride: wrap?.dataset.channelOverride ?? '',
+          chipHidden,
+          chipText: chipHidden ? '' : (lbl?.textContent ?? '').trim(),
+          value: om.inputElement?.value ?? '',
+          popupOpen: Boolean(om.popupOpen),
+          hint: hint && !hint.hidden ? (hint.textContent ?? '').trim() : '',
+          placeholder: om.inputElement?.placeholder ?? '',
+        };
+      })()`);
+      const findMsg = (body: string) => cdp!.eval<{
+        id: string;
+        tags: string[];
+        channel: string | null;
+        replyTo: string | null;
+        attachments: number;
+        hasReplyEdge: boolean;
+      } | null>(`(() => {
+        const { memState, pageAc, committedEdges } = window.__t6342;
+        const items = memState.query({ kind: 'nodes', tags: ['message'] }, { signal: pageAc.signal }).peek().items;
+        const n = items.find((x) => (x.body?.body ?? x.body?.text) === ${JSON.stringify(body)});
+        if (!n) return null;
+        return {
+          id: n.id,
+          tags: [...n.tags].sort(),
+          channel: n.body?.channel ?? null,
+          replyTo: n.body?.reply_to ?? null,
+          attachments: Array.isArray(n.body?.attachments) ? n.body.attachments.length : 0,
+          hasReplyEdge: committedEdges.some((e) => e.src === n.id && e.kind === 'replies_to'),
+        };
+      })()`);
+      const dropFile = async (name: string): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const wrap = document.querySelector('.imp-wb-omnibox');
+          const dt = new DataTransfer();
+          dt.items.add(new File([new Uint8Array([4, 5, 6])], ${JSON.stringify(name)}, { type: 'text/plain' }));
+          wrap.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        })()`);
+        await waitFrames(cdp!, 3);
+      };
+
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.send('Page.navigate', { url: `${origin}/?strictEdges=1&targeting=1` });
+      await waitUntil(
+        `Boolean(window.__t6342
+          && document.querySelector('#pane-chat article.swarm-entry[data-message-id="msg-zero"]')
+          && document.querySelector('.swarm-channel-row[data-channel="ops"]')
+          && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"]')
+          && window.__t6342.wb.omnibox.element.providers.some((p) => p.id === 'swarm.omnibox.go'))`,
+        'targeting workbench + channels + go provider ready',
+      );
+      // Trigger lazy omnibox upgrade cleanly.
+      await cdp!.eval('window.__t6342.wb.omnibox.focus(false)');
+      await waitUntil(`Boolean(document.querySelector('.imp-wb-omnibox-meta'))`, 'omnibox upgraded');
+
+      // 1. Hidden Chat thread & secondary channel isolation + draft preservation across every non-Chat view.
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'ops', thread: '' })`);
+      await waitFrames(cdp!, 4);
+      await setInput('ops-saved-draft');
+      await cdp!.eval(`window.__t6342.wb.openThread('msg-zero')`);
+      await waitFrames(cdp!, 4);
+      await setInput('thread-saved-draft');
+
+      const nonChatViews = ['flywheel', 'views', 'agents', 'quota', 'settings', 'diff', 'drafts', 'tasks', 'v_ops-1'] as const;
+      for (const v of nonChatViews) {
+        await cdp!.eval(`window.__t6342.wb.navigateView(${JSON.stringify(v)})`);
+        await waitFrames(cdp!, 4);
+        const snap = await readOmni();
+        assert.equal(snap.kind, 'omni', `${v}: expected omni target`);
+        assert.equal(snap.targetChannel, 'main', `${v}: expected targetChannel=main`);
+        assert.equal(snap.chipHidden, true, `${v}: expected no target chip`);
+        assert.equal(snap.value, '', `${v}: hidden thread/channel draft must not leak`);
+        const body = `t399-main-${v}`;
+        await setInput(body);
+        await pressKey('Enter', 'Enter', 13);
+        await waitUntil(`window.__t6342.sentArgs.some((a) => a.body === ${JSON.stringify(body)})`, `sent ${body}`);
+        await waitFrames(cdp!, 4);
+        const arg = await cdp!.eval<Record<string, unknown>>(
+          `window.__t6342.sentArgs.find((a) => a.body === ${JSON.stringify(body)})`,
+        );
+        assert.equal(arg['channel'], 'main', `${v}: must pass explicit channel='main'`);
+        assert.equal('replyTo' in arg, false, `${v}: must omit replyTo`);
+        assert.equal(arg['sourceView'], v, `${v}: must preserve sourceView`);
+        const msg = await findMsg(body);
+        assert.ok(msg, `${v}: message stored`);
+        assert.deepEqual(msg.tags, ['message', `view:${v}`]);
+        assert.equal(msg.channel, null);
+        assert.equal(msg.hasReplyEdge, false);
+        assert.equal((await readOmni()).view, v, `${v}: must stay on current view`);
+      }
+
+      // Also isolate hidden imp::flywheel secondary channel and preserve its draft.
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'imp::flywheel', thread: '' })`);
+      await waitFrames(cdp!, 4);
+      await setInput('fw-saved-draft');
+      await cdp!.eval(`window.__t6342.wb.navigateView('settings')`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).value, '');
+      await setInput('t399-after-fw');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('t399-after-fw'))?.tags, ['message', 'view:settings']);
+
+      // Return to Chat: local channel & thread drafts preserved and local sends keep Chat context (hidden thread chip).
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'imp::flywheel', thread: '' })`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).value, 'fw-saved-draft');
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'ops', thread: '' })`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).value, 'ops-saved-draft');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('ops-saved-draft'))?.tags, ['channel:ops', 'message', 'view:chat']);
+
+      await cdp!.eval(`window.__t6342.wb.openThread('msg-zero')`);
+      await waitFrames(cdp!, 4);
+      const inThread = await readOmni();
+      assert.equal(inThread.kind, 'thread');
+      assert.equal(inThread.chipHidden, true, 'Chat open thread keeps redundant inline chip hidden');
+      assert.equal(inThread.value, 'thread-saved-draft');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      const threadMsg = await findMsg('thread-saved-draft');
+      assert.equal(threadMsg?.hasReplyEdge, true);
+      assert.deepEqual(threadMsg?.tags, ['message', 'view:chat']);
+
+      // Explicit >main override from inside open thread & secondary Chat channel stays put and drops replyTo.
+      await typeChars('>main t399-main-from-thread');
+      assert.equal((await readOmni()).chipText, '> main');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      const fromTh = await findMsg('t399-main-from-thread');
+      assert.deepEqual(fromTh?.tags, ['message', 'view:chat']);
+      assert.equal(fromTh?.hasReplyEdge, false);
+      const afterFromTh = await readOmni();
+      assert.equal(afterFromTh.view, 'chat');
+      assert.equal(afterFromTh.thread, 'msg-zero');
+      assert.equal(afterFromTh.kind, 'thread');
+      assert.equal(afterFromTh.chipHidden, true);
+
+      // Dismissed thread chip (via clear-target) on chat?channel=ops&thread=msg-zero drops to active channel ops.
+      await cdp!.eval(`window.__t6342.wb.omnibox.element.dispatchEvent(new CustomEvent('imp-action', { bubbles: true, cancelable: true, detail: { id: 'clear-target' } }))`);
+      await waitFrames(cdp!, 3);
+      assert.equal((await readOmni()).kind, 'omni');
+      await setInput('t399-dismissed-thread-ops');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      const disTh = await findMsg('t399-dismissed-thread-ops');
+      assert.deepEqual(disTh?.tags, ['channel:ops', 'message', 'view:chat']);
+      assert.equal(disTh?.hasReplyEdge, false);
+
+      // 2. Task detail: open task replies to task; override sends to channel; dismissed task chip sends to main.
+      await cdp!.eval(`(() => {
+        window.__t399TaskReplies = [];
+        window.__t6342.wb.registerPlugin({
+          plugin: 'tasks',
+          pageHooks: [{ id: 'tasks', detailReplyCommandId: 'tasks.reply' }],
+          commands: [{
+            id: 'tasks.reply', title: 'Reply to task', description: 'Reply', category: 'Tasks', door: 'two-way', capabilities: [],
+            run: (args) => { window.__t399TaskReplies.push(args); return { ok: true }; },
+          }],
+        });
+        window.__t6342.wb.setParams({ view: 'tasks', task: 'tk-9' });
+      })()`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).kind, 'task');
+      await setInput('t399-task-reply');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 4);
+      assert.deepEqual(
+        await cdp!.eval<string[]>('window.__t399TaskReplies.map((r) => r.body)'),
+        ['t399-task-reply'],
+      );
+      await setInput('channel:ops t399-task-override');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.equal(await cdp!.eval<number>('window.__t399TaskReplies.length'), 1);
+      assert.deepEqual((await findMsg('t399-task-override'))?.tags, ['channel:ops', 'message', 'view:tasks']);
+      assert.equal((await readOmni()).view, 'tasks');
+      await cdp!.eval(`window.__t6342.wb.omnibox.element.dispatchEvent(new CustomEvent('imp-action', { bubbles: true, cancelable: true, detail: { id: 'clear-target' } }))`);
+      await waitFrames(cdp!, 3);
+      assert.equal((await readOmni()).kind, 'omni');
+      await setInput('t399-task-dismissed');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('t399-task-dismissed'))?.tags, ['message', 'view:tasks']);
+
+      // 3. Agent detail @agent prefill targets main and combines with explicit channel override.
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'agents', agent: 'alpha' })`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).value, '@alpha ');
+      await cdp!.eval(`window.__t6342.wb.omnibox.focus(false)`);
+      await typeChars('t399-agent-main');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('@alpha t399-agent-main'))?.tags, ['message', 'view:agents']);
+      assert.equal((await readOmni()).value, '@alpha ');
+      await typeChars('>ops t399-agent-ops');
+      const agOv = await readOmni();
+      assert.equal(agOv.chipText, '> ops');
+      assert.equal(agOv.value, '@alpha t399-agent-ops');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('@alpha t399-agent-ops'))?.tags, ['channel:ops', 'message', 'view:agents']);
+      assert.equal((await readOmni()).view, 'agents');
+
+      // 4. ><channel> vs > commands, bare ><channel> nav, case-insensitive overrides, unknown-channel rejection & blockquote.
+      await cdp!.eval(`window.__t6342.wb.navigateView('v_ops-1')`);
+      await waitFrames(cdp!, 4);
+      const countBeforeNav = await cdp!.eval<number>('window.__t6342.sentArgs.length');
+      await clearInput();
+      await typeChars('> Theme');
+      await pressKey('Enter', 'Enter', 13);
+      await clearInput();
+      await typeChars('>Atlas Workstream');
+      await pressKey('Enter', 'Enter', 13);
+      assert.deepEqual(await cdp!.eval<string[]>('window.__goCmdHits'), ['theme', 'atlas']);
+      await clearInput();
+      await typeChars('> Settings');
+      await waitUntil(`document.querySelector('#workbench-omnibox [data-part="option"][data-item-id="go:view:settings"]')`, '> Settings option');
+      await pressKey('Enter', 'Enter', 13);
+      await waitUntil(`window.__t6342.wb.params.peek().view === 'settings'`, 'navigated to settings');
+      await clearInput();
+      await typeChars('>ops');
+      await pressKey('Enter', 'Enter', 13);
+      await waitUntil(`window.__t6342.wb.params.peek().view === 'chat' && window.__t6342.wb.params.peek().channel === 'ops'`, 'bare >ops navigates');
+      assert.equal(await cdp!.eval<number>('window.__t6342.sentArgs.length'), countBeforeNav, 'Go commands/nav must not post');
+
+      await cdp!.eval(`window.__t6342.wb.navigateView('v_ops-1')`);
+      await waitFrames(cdp!, 4);
+      await clearInput();
+      await typeChars('>OPS t399-case-ops');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('t399-case-ops'))?.tags, ['channel:ops', 'message', 'view:v_ops-1']);
+      await setInput('CHANNEL:IMP::Flywheel t399-case-fw');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('t399-case-fw'))?.tags, ['channel:imp::flywheel', 'message', 'view:v_ops-1']);
+      assert.equal((await readOmni()).view, 'v_ops-1');
+
+      // Unknown channels fail closed with inline feedback and keep draft intact.
+      const countBeforeBad = await cdp!.eval<number>('window.__t6342.sentArgs.length');
+      for (const bad of ['channel:typo keep-one', '>typo keep-two', '>imp::hidden keep-three']) {
+        await setInput(bad);
+        await pressKey('Enter', 'Enter', 13);
+        const snap = await readOmni();
+        assert.match(snap.hint, /Unknown channel/, `${bad}: expected Unknown channel hint`);
+        assert.equal(snap.value, bad, `${bad}: draft must stay intact`);
+        assert.equal(await cdp!.eval<number>('window.__t6342.sentArgs.length'), countBeforeBad, `${bad}: must not send`);
+      }
+      // Markdown blockquote ('> ' + Escape) still sends literally to main.
+      await clearInput();
+      await typeChars('> zzzz-quoted');
+      await pressKey('Escape', 'Escape', 27);
+      await typeChars(' text');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('> zzzz-quoted text'))?.tags, ['message', 'view:v_ops-1']);
+
+      // 5. Removable chip: Tab (prefix & exact), click Post-to option, clear via x & Backspace-at-0 preserving text.
+      await cdp!.eval(`window.__t6342.wb.navigateView('flywheel')`);
+      await waitFrames(cdp!, 4);
+      await clearInput();
+      await typeChars('>op');
+      await pressKey('Tab', 'Tab', 9);
+      let chipSnap = await readOmni();
+      assert.equal(chipSnap.view, 'flywheel');
+      assert.equal(chipSnap.chipText, '> ops');
+      assert.equal(chipSnap.channelOverride, 'ops');
+      assert.equal(chipSnap.popupOpen, false);
+      await typeChars('keep-after-x');
+      await cdp!.eval(`document.querySelector('#workbench-omnibox [data-part="target-clear"]').click()`);
+      await waitFrames(cdp!, 3);
+      chipSnap = await readOmni();
+      assert.equal(chipSnap.chipHidden, true);
+      assert.equal(chipSnap.targetChannel, 'main');
+      assert.equal(chipSnap.value, 'keep-after-x');
+
+      await clearInput();
+      await typeChars('>ops');
+      await pressKey('Tab', 'Tab', 9);
+      assert.equal((await readOmni()).view, 'flywheel', 'exact >ops + Tab targets chip instead of navigating');
+      assert.equal((await readOmni()).channelOverride, 'ops');
+
+      await clearInput();
+      await typeChars('>imp::flywheel');
+      await waitUntil(
+        `document.querySelector('#workbench-omnibox [data-item-id="workbench.target:channel:imp::flywheel"]')`,
+        'Post to > imp::flywheel option',
+      );
+      await cdp!.eval(`document.querySelector('#workbench-omnibox [data-item-id="workbench.target:channel:imp::flywheel"]').click()`);
+      await waitFrames(cdp!, 3);
+      assert.equal((await readOmni()).chipText, '> imp::flywheel');
+      assert.equal((await readOmni()).view, 'flywheel');
+      await typeChars('keep-after-bs');
+      await cdp!.eval(`window.__t6342.wb.omnibox.element.inputElement.setSelectionRange(0, 0)`);
+      await pressKey('Backspace', 'Backspace', 8);
+      chipSnap = await readOmni();
+      assert.equal(chipSnap.chipHidden, true);
+      assert.equal(chipSnap.targetChannel, 'main');
+      assert.equal(chipSnap.value, 'keep-after-bs');
+
+      // 6. Attachment-only send with chip + deferred-attachment upload across view/draft-key switch.
+      await clearInput();
+      await typeChars('>ops ');
+      await dropFile('only.txt');
+      await cdp!.eval(`window.__pendingUploads.shift()?.resolve({ blobId: 'c'.repeat(64), name: 'only.txt', mime: 'text/plain', size: 3 })`);
+      await waitFrames(cdp!, 5);
+      await cdp!.eval(`document.querySelector('#workbench-omnibox [data-part="send"]').click()`);
+      await waitFrames(cdp!, 6);
+      const attOnly = await findMsg('');
+      assert.ok(attOnly, 'attachment-only message stored');
+      assert.equal(attOnly.attachments, 1);
+      assert.deepEqual(attOnly.tags, ['channel:ops', 'message', 'view:flywheel']);
+      assert.equal((await readOmni()).chipHidden, true);
+
+      await typeChars('>imp::flywheel ');
+      await dropFile('defer.txt');
+      await typeChars('t399-deferred-ov');
+      await pressKey('Enter', 'Enter', 13);
+      assert.equal(await findMsg('t399-deferred-ov'), null, 'must wait for in-flight upload');
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'ops', thread: '' })`);
+      await waitFrames(cdp!, 4);
+      await cdp!.eval(`window.__pendingUploads.shift()?.resolve({ blobId: 'd'.repeat(64), name: 'defer.txt', mime: 'text/plain', size: 3 })`);
+      await waitUntil(`window.__t6342.sentArgs.some((a) => a.body === 't399-deferred-ov')`, 'deferred override sent');
+      await waitFrames(cdp!, 5);
+      const defMsg = await findMsg('t399-deferred-ov');
+      assert.deepEqual(defMsg?.tags, ['channel:imp::flywheel', 'message', 'view:flywheel']);
+      assert.equal(defMsg?.attachments, 1);
+      assert.equal((await readOmni()).view, 'chat');
+
+      // 7. Offline outbox enqueue/replay for both swarm.message.send and fallback reply.send.
+      await cdp!.eval(`window.__t6342.wb.navigateView('v_ops-1')`);
+      await waitFrames(cdp!, 4);
+      await cdp!.eval(`window.__t6342.baseTransport.setFaults({ offline: true })`);
+      await setInput('>ops t399-offline-swarm');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 4);
+      assert.equal(
+        await cdp!.eval<boolean>(`window.__t6342.memState.outbox.peek().some((e) => e.status === 'queued' || e.status === 'inflight')`),
+        true,
+      );
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: '', thread: '' })`);
+      await waitFrames(cdp!, 3);
+      await cdp!.eval(`window.__t6342.baseTransport.clearFaults()`);
+      await waitUntil(`window.__t6342.memState.outbox.peek().every((e) => e.status === 'acked')`, 'swarm outbox drained');
+      assert.deepEqual((await findMsg('t399-offline-swarm'))?.tags, ['channel:ops', 'message', 'view:v_ops-1']);
+
+      await cdp!.eval(`(async () => {
+        const { wb } = window.__t6342;
+        const omniMod = await import('@plugin/workbench/omnibox.js');
+        window.__offlineReply = true;
+        wb.setOnline(false);
+        await omniMod.enqueueReplySend(wb.state, {
+          target: { kind: 'omni' },
+          body: 't399-offline-reply',
+          mentions: [],
+          attachments: [],
+          channel: 'imp::flywheel',
+          sourceView: 'quota',
+        });
+      })()`);
+      assert.equal(
+        await cdp!.eval<boolean>(`window.__t6342.commits.some((c) => c.body === 't399-offline-reply')`),
+        false,
+      );
+      await cdp!.eval(`window.__offlineReply = false; window.__t6342.wb.setOnline(true);`);
+      await waitUntil(`window.__t6342.commits.some((c) => c.body === 't399-offline-reply')`, 'reply.send drained');
+      const replyCommit = await cdp!.eval<Record<string, unknown>>(
+        `window.__t6342.commits.find((c) => c.body === 't399-offline-reply')`,
+      );
+      assert.equal(replyCommit['channel'], 'imp::flywheel');
+      assert.equal(replyCommit['sourceView'], 'quota');
+
+      // 8. DraftStore & /?view=drafts resume preserves channelOverride chip and originating view.
+      await cdp!.eval(`window.__t6342.wb.navigateView('quota')`);
+      await waitFrames(cdp!, 4);
+      await clearInput();
+      await typeChars('>ops t399-resume-ov');
+      await cdp!.eval(`window.__t6342.wb.setParams({ view: 'chat', channel: 'imp::flywheel', thread: '' }); window.__t6342.wb.drafts.flush();`);
+      await waitFrames(cdp!, 4);
+      assert.equal((await readOmni()).chipHidden, true);
+      assert.equal(await cdp!.eval<string | undefined>(`window.__t6342.savedDrafts.omni?.channelOverride`), 'ops');
+      await cdp!.eval(`window.__t6342.wb.navigateView('drafts')`);
+      await waitUntil(`document.querySelector('[data-draft-key="omni"] [data-action="resume-draft"]')`, 'drafts omni row');
+      const rowText = await cdp!.eval<string>(`document.querySelector('[data-draft-key="omni"]')?.textContent ?? ''`);
+      assert.match(rowText, /> ops/);
+      await cdp!.eval(`document.querySelector('[data-draft-key="omni"] [data-action="resume-draft"]').click()`);
+      await waitFrames(cdp!, 4);
+      const resumed = await readOmni();
+      assert.equal(resumed.view, 'quota');
+      assert.equal(resumed.value, 't399-resume-ov');
+      assert.equal(resumed.chipText, '> ops');
+      assert.equal(resumed.channelOverride, 'ops');
+      await pressKey('Enter', 'Enter', 13);
+      await waitFrames(cdp!, 5);
+      assert.deepEqual((await findMsg('t399-resume-ov'))?.tags, ['channel:ops', 'message', 'view:quota']);
+      assert.equal((await readOmni()).view, 'quota');
+      assert.equal((await readOmni()).chipHidden, true);
+
+      // 9. Viewport geometry at 1440x900, 443x862, and 375x812 (0px overflow, <=52.5px bare bar, >=44px coarse clear).
+      for (const [w, h, coarse] of [[1440, 900, false], [443, 862, true], [375, 812, true]] as const) {
+        await setViewport(cdp!, w, h, coarse);
+        await clearInput();
+        const bare = await cdp!.eval<{ overflow: number; barH: number }>(`(() => ({
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          barH: document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect().height,
+        }))()`);
+        assert.ok(bare.overflow <= 0, `${w}x${h} bare overflow=${bare.overflow}`);
+        assert.ok(bare.barH <= 52.5, `${w}x${h} bare barH=${bare.barH}`);
+        await typeChars('>imp::flywheel ');
+        const withChip = await cdp!.eval<{ overflow: number; fits: boolean; clrW: number; clrH: number }>(`(() => {
+          const bar = document.querySelector('#workbench-omnibox [data-part="bar"]').getBoundingClientRect();
+          const chip = document.querySelector('#workbench-omnibox [data-part="target"]').getBoundingClientRect();
+          const clr = document.querySelector('#workbench-omnibox [data-part="target-clear"]').getBoundingClientRect();
+          return {
+            overflow: document.documentElement.scrollWidth - window.innerWidth,
+            fits: chip.width > 0 && chip.left >= bar.left - 0.5 && chip.right <= bar.right + 0.5,
+            clrW: clr.width,
+            clrH: clr.height,
+          };
+        })()`);
+        assert.ok(withChip.overflow <= 0, `${w}x${h} chip overflow=${withChip.overflow}`);
+        assert.equal(withChip.fits, true, `${w}x${h} chip must fit inside omnibox bar`);
+        if (coarse) {
+          assert.ok(withChip.clrW >= 44 && withChip.clrH >= 44, `${w}x${h} clear target ${withChip.clrW}x${withChip.clrH} < 44`);
+        }
+      }
+
+      assert.deepEqual(await cdp!.eval<string[]>('window.__t6342.widgetErrors'), []);
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
+      await cdp!.send('Page.navigate', { url: 'about:blank' });
+    });
+
+    it('task-412: tightens Chat feed, thread, drawer & prose spacing with aligned body columns, single-layer hover, compact pills & >=44px non-overlapping coarse hit boxes', async (t) => {
+      const waitMounted = async () => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const ok = await cdp!
+            .eval<boolean>('Boolean(window.__t6342 && document.querySelector(\'#pane-chat [data-message-id="msg-many"] .swarm-reply-bar\'))')
+            .catch(() => false);
+          if (ok) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw new Error('timed out waiting for task-412 workbench feed mount');
+      };
+
+      const errBefore = errors.length;
+      await cdp!.send('Page.addScriptToEvaluateOnNewDocument', { source: CLS_OBSERVER_INIT_JS });
+
+      // 1. Live workbench feed + open thread + channel drawer + density audit across 4 viewports, dark/light & CLS.
+      const liveMetrics: Record<string, unknown> = {};
+      const liveFailures: string[] = [];
+      for (const [w, h, coarse] of [
+        [375, 812, true],
+        [443, 862, true],
+        [1024, 768, false],
+        [1440, 900, false],
+      ] as const) {
+        await setViewport(cdp!, w, h, coarse);
+        await cdp!.send('Page.navigate', { url: `${origin}/` });
+        await waitMounted();
+        await waitFrames(cdp!, 4);
+        await resetDensityCls(cdp!);
+        await waitFrames(cdp!, 3);
+
+        // Add a second channel so the real channel drawer can be inspected, and a second compact 0-reply pair.
+        const m = await cdp!.eval<{
+          inlineStart: number;
+          inlineEnd: number;
+          entryPadT: number;
+          entryPadB: number;
+          imPadT: number;
+          imPadB: number;
+          avatarGap: number;
+          rowGap: number;
+          fullToFullGap: number;
+          oneH: number;
+          zeroH: number;
+          compactOneH: number;
+          actH: number;
+          barH: number;
+          btnW: number;
+          btnH: number;
+          logPadT: number;
+          logPadB: number;
+          feedBarPad: string;
+          docOv: number;
+          feedOv: number;
+          slopHits: { top: boolean; bot: boolean; left: boolean; right: boolean; mid: boolean };
+          adjOverlaps: string[];
+        }>(`(async () => {
+          const one = document.querySelector('#pane-chat [data-message-id="msg-one"]');
+          const many = document.querySelector('#pane-chat [data-message-id="msg-many"]');
+          const zero = document.querySelector('#pane-chat [data-message-id="msg-zero"]');
+          const cOne = document.querySelector('#pane-chat [data-message-id="msg-compact-one"]');
+          const im = one.querySelector(':scope > imp-message');
+          const av = im.querySelector('.imp-message-avatar');
+          const head = im.querySelector('.imp-message-header');
+          const body = im.querySelector('.imp-message-body:not([hidden]), .swarm-msg-body');
+          const act = one.querySelector('.swarm-entry-actions');
+          const bar = act.querySelector('.swarm-reply-bar');
+          const zBtn = zero.querySelector('.swarm-reply-action');
+          const manyHead = many.querySelector('.imp-message-header');
+          const oneR = one.getBoundingClientRect();
+          const avR = av.getBoundingClientRect();
+          const actR = act.getBoundingClientRect();
+          const barR = bar.getBoundingClientRect();
+          const zBtnR = zBtn.getBoundingClientRect();
+          const ecs = getComputedStyle(one);
+          const ics = getComputedStyle(im);
+          const log = document.querySelector('#pane-chat .imp-feed-log');
+          const lcs = getComputedStyle(log);
+          const fb = document.querySelector('#pane-chat .swarm-feed-bar');
+          const fbcs = getComputedStyle(fb);
+          const hitOf = (el) => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el);
+            const ps = getComputedStyle(el, '::after');
+            let l = r.left, t = r.top, ri = r.right, b = r.bottom;
+            if (ps.content !== 'none' && ps.content !== 'normal' && ps.position === 'absolute' && ps.pointerEvents !== 'none') {
+              const pw = parseFloat(ps.width) || 0, ph = parseFloat(ps.height) || 0;
+              if (pw > 0 && ph > 0) {
+                const pl = r.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(ps.left) || 0);
+                const pt = r.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(ps.top) || 0);
+                l = Math.min(l, pl); t = Math.min(t, pt); ri = Math.max(ri, pl + pw); b = Math.max(b, pt + ph);
+              }
+            }
+            return { l, t, r: ri, b, w: ri - l, h: b - t };
+          };
+          const feed = document.querySelector('#pane-chat imp-feed');
+          feed.scrollToItem('msg-one', { align: 'center' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const bh = hitOf(bar);
+          const mx = (bh.l + bh.r) / 2, my = (bh.t + bh.b) / 2;
+          const isBar = (x, y) => Boolean(document.elementFromPoint(x, y)?.closest('.swarm-reply-bar') === bar);
+          const slopHits = {
+            top: isBar(mx, bh.t + 1),
+            bot: isBar(mx, bh.b - 1),
+            left: isBar(bh.l + 1, my),
+            right: isBar(bh.r - 1, my),
+            mid: isBar(mx, my),
+          };
+          const actionBtns = [...document.querySelectorAll('#pane-chat .swarm-entry-actions > imp-button')].map((el) => ({
+            id: el.closest('article')?.dataset.messageId || '?',
+            box: hitOf(el),
+          }));
+          const adjOverlaps = [];
+          for (let i = 0; i < actionBtns.length; i++) {
+            for (let j = i + 1; j < actionBtns.length; j++) {
+              const a = actionBtns[i], b = actionBtns[j];
+              const ow = Math.min(a.box.r, b.box.r) - Math.max(a.box.l, b.box.l);
+              const oh = Math.min(a.box.b, b.box.b) - Math.max(a.box.t, b.box.t);
+              if (ow > 0.5 && oh > 0.5) adjOverlaps.push(a.id + '/' + b.id + ':' + ow.toFixed(1) + 'x' + oh.toFixed(1));
+            }
+          }
+          const sc = document.querySelector('#pane-chat imp-feed imp-scroll');
+          return {
+            inlineStart: Math.round((avR.left - oneR.left) * 10) / 10,
+            inlineEnd: Math.round((oneR.right - actR.right) * 10) / 10,
+            entryPadT: parseFloat(ecs.paddingTop),
+            entryPadB: parseFloat(ecs.paddingBottom),
+            imPadT: parseFloat(ics.paddingTop),
+            imPadB: parseFloat(ics.paddingBottom),
+            avatarGap: Math.round((head.getBoundingClientRect().left - avR.right) * 10) / 10,
+            rowGap: parseFloat(ics.rowGap),
+            fullToFullGap: Math.round((manyHead.getBoundingClientRect().top - body.getBoundingClientRect().bottom) * 10) / 10,
+            oneH: Math.round(oneR.height * 10) / 10,
+            zeroH: Math.round(zero.getBoundingClientRect().height * 10) / 10,
+            compactOneH: Math.round(cOne.getBoundingClientRect().height * 10) / 10,
+            actH: Math.round(actR.height * 10) / 10,
+            barH: Math.round(barR.height * 10) / 10,
+            btnW: Math.round(zBtnR.width * 10) / 10,
+            btnH: Math.round(zBtnR.height * 10) / 10,
+            logPadT: parseFloat(lcs.paddingTop),
+            logPadB: parseFloat(lcs.paddingBottom),
+            feedBarPad: fbcs.paddingTop + ' ' + fbcs.paddingLeft,
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            feedOv: sc.scrollWidth - sc.clientWidth,
+            slopHits,
+            adjOverlaps,
+          };
+        })()`);
+        liveMetrics[`${w}x${h}`] = m;
+
+        for (const [theme, scheme] of [['warm-paper', 'light'], ['terminal-one-dark', 'dark']] as const) {
+          await cdp!.eval(`(() => { const el = document.documentElement; el.dataset.theme = ${JSON.stringify(theme)}; el.dataset.scheme = ${JSON.stringify(scheme)}; el.style.colorScheme = ${JSON.stringify(scheme)}; })()`);
+          await waitFrames(cdp!, 2);
+          const rep = await auditLayoutDensity(cdp!, {
+            name: `t412@${w}x${h}-${scheme}`,
+            mobile: coarse,
+            scopeSelector: '#pane-chat',
+            scrollerSelector: '#pane-chat imp-feed imp-scroll',
+            chromeSelectors: ['#pane-topbar', '#pane-bottombar', '#pane-omnibox', '.imp-wb-omnibox-dock'],
+            rowGroups: [{
+              label: 'single-line-message',
+              selector: '#pane-chat article:is([data-message-id="msg-zero"], [data-message-id="msg-one"])',
+              maxHeightPx: coarse ? 64 : 56,
+            }],
+            hitOverlapSelectors: ['#pane-chat article[data-message-id]'],
+            clsMode: scheme === 'light' ? 'sinceReset' : 'none',
+          });
+          if (!rep.ok) liveFailures.push(`${w}x${h}/${scheme}: ${JSON.stringify(rep.violations)}`);
+        }
+        const fv = await auditFocusVisible(cdp!, [
+          '#pane-chat [data-message-id="msg-one"] button[data-part="avatar-btn"]',
+          '#pane-chat [data-message-id="msg-one"] button.imp-message-author',
+          '#pane-chat [data-message-id="msg-one"] .swarm-reply-bar',
+          '#pane-chat [data-message-id="msg-zero"] .swarm-reply-action',
+        ]);
+        for (const s of fv) if (!s.ok) liveFailures.push(`${w}x${h}/focus: ${JSON.stringify(s)}`);
+        if (coarse) {
+          if (!Object.values(m.slopHits).every(Boolean)) liveFailures.push(`${w}x${h}/slopHits: ${JSON.stringify(m.slopHits)}`);
+          if (m.adjOverlaps.length > 0) liveFailures.push(`${w}x${h}/adjOverlaps: ${m.adjOverlaps.join(',')}`);
+        }
+        if (w === 443) {
+          await cdp!.eval(`(() => {
+            const el = document.documentElement;
+            el.dataset.theme = 'terminal-one-dark'; el.dataset.scheme = 'dark'; el.style.colorScheme = 'dark';
+          })()`);
+          await waitFrames(cdp!, 2);
+          await maybeShot(cdp!, 't412-live-443x862-dark');
+        }
+      }
+
+      // 2. Single-layer hover check on 1440x900 fine pointer (outer .swarm-entry tints; inner <imp-message> stays transparent).
+      await setViewport(cdp!, 1440, 900, false);
+      const hoverPt = await cdp!.eval<{ x: number; y: number }>(`(() => {
+        const el = document.documentElement;
+        el.dataset.theme = 'warm-paper'; el.dataset.scheme = 'light'; el.style.colorScheme = 'light';
+        const r = document.querySelector('#pane-chat [data-message-id="msg-one"] imp-message').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hoverPt.x, y: hoverPt.y });
+      await waitFrames(cdp!, 2);
+      const hoverBg = await cdp!.eval<{ entryBg: string; imBg: string; imCascadeBg: string; imHovered: boolean; entryHovered: boolean; hoverMq: boolean }>(`(() => {
+        const art = document.querySelector('#pane-chat [data-message-id="msg-one"]');
+        const im = art.querySelector(':scope > imp-message');
+        const imBg = getComputedStyle(im).backgroundColor;
+        // Headless Linux Chrome may report (hover: none); also confirm @layer widgets suppresses an active @layer components :hover tint.
+        const probe = document.createElement('style');
+        probe.textContent = '@layer components { @scope (imp-message) { :scope:hover { background-color: var(--imp-state-hover); } } }';
+        document.head.appendChild(probe);
+        const imCascadeBg = getComputedStyle(im).backgroundColor;
+        probe.remove();
+        return {
+          entryBg: getComputedStyle(art).backgroundColor,
+          imBg,
+          imCascadeBg,
+          imHovered: im.matches(':hover'),
+          entryHovered: art.matches(':hover'),
+          hoverMq: matchMedia('(hover: hover) and (pointer: fine)').matches,
+        };
+      })()`);
+
+      // 3. All row variants, prose rhythm, unread divider, thread (22.5rem split), activity, drawer & skeleton
+      //    across 375/443/1024/1440, LTR & RTL, density 0.85/1/1.15, text-scale 1/1.25, and forced-colors.
+      await cdp!.eval(`(async () => {
+        const { renderStreamRow, ensureMessageComponents } = await import('@plugin/swarm/message_body.js');
+        const { applyEntryProvenance } = await import('@plugin/swarm/provenance.js');
+        const { applyEntryWaiting } = await import('@plugin/swarm/waiting.js');
+        const { applyEntryActivity, createThreadActivityBar } = await import('@plugin/swarm/activity_preview.js');
+        const { syncEntryMentionState, updateReplyBarEl } = await import('@plugin/swarm/mentions.js');
+        const { createDelayedLoader } = await import('@plugin/swarm/channel_mute.js');
+        const { defineSkeleton } = await import('@imp/components/skeleton.js');
+        await import('@imp/components/drawer.js');
+        await import('@imp/components/row.js');
+        const { defineStack } = await import('@imp/components/stack.js');
+        const { signal } = await import('@imp/core/reactive.js');
+        ensureMessageComponents(); defineSkeleton(); defineStack();
+
+        const ac = new AbortController();
+        const now = Date.UTC(2026, 11, 20, 5, 0, 0);
+        const mkMsg = (id, author, body, extra = {}) => ({
+          id, seq: 1, createdAt: now, updatedAt: now, version: 1,
+          author, authorKind: author === 'lead' || author === 'worker1' ? 'agent' : 'human',
+          body, status: 'sent', pending: false, tainted: false,
+          tags: ['message'], mentions: [], about: [], cites: [], attachments: [],
+          replyCount: 0, replyAuthors: [], lastReplyAt: null, rootId: null,
+          ...extra,
+        });
+        const hooks = {
+          signal: ac.signal,
+          getKnowledge: () => new Map(),
+          onOpenThread: () => {},
+          onOpenProfile: () => {},
+          onRetry: () => {},
+          onRestoreDraft: () => {},
+          onZoomImage: () => {},
+          onToggleAudit: () => {},
+          getProfileContext: () => ({ selfId: 'jdoe' }),
+        };
+        const outboxHooks = {
+          ...hooks,
+          outboxState: {
+            sync: signal({ storeId: 'default', phase: 'offline', online: false }),
+            outbox: signal([]),
+          },
+        };
+
+        const host = document.createElement('div');
+        host.id = 't412-stage';
+        host.style.cssText = 'position:fixed;inset-block-start:0;inset-inline:0;block-size:3200px;z-index:9999;display:flex;background:var(--imp-surface-2);color:var(--imp-fg);overflow:hidden;';
+
+        const buildColumn = (inThread) => {
+          const rows = [];
+          const full1 = renderStreamRow(document, { kind: 'message', key: 'f1', message: mkMsg('f1', 'jdoe', 'First message line.'), compact: false }, hooks, { inThread, nowMs: now });
+          full1.dataset.v = 'full';
+          // Add hover toolbar matching reactions.ts placement.
+          const addRowActions = (art) => {
+            const target = art.querySelector(':scope > imp-message') || art;
+            const tb = document.createElement('div');
+            tb.className = 'swarm-row-actions';
+            tb.setAttribute('role', 'toolbar');
+            const b = document.createElement('button');
+            b.type = 'button'; b.className = 'swarm-rx-trigger'; b.setAttribute('aria-label', 'React');
+            b.textContent = '+';
+            tb.appendChild(b);
+            target.insertBefore(tb, target.querySelector(':scope > .swarm-entry-actions'));
+          };
+          addRowActions(full1);
+          rows.push(full1);
+
+          const c1 = renderStreamRow(document, { kind: 'message', key: 'c1', message: mkMsg('c1', 'jdoe', 'Compact follow-up one.'), compact: true }, hooks, { inThread, nowMs: now });
+          c1.dataset.v = 'compact1';
+          rows.push(c1);
+
+          const c2 = renderStreamRow(document, { kind: 'message', key: 'c2', message: mkMsg('c2', 'jdoe', 'Compact follow-up two.'), compact: true }, hooks, { inThread, nowMs: now });
+          c2.dataset.v = 'compact2';
+          rows.push(c2);
+
+          const cMent = renderStreamRow(document, { kind: 'message', key: 'cm', message: mkMsg('cm', 'lead', 'Compact ping @jdoe.', { mentions: ['jdoe'] }), compact: true }, hooks, { inThread, nowMs: now });
+          cMent.dataset.v = 'compact-mention';
+          syncEntryMentionState(cMent, true, true, 'lead');
+          rows.push(cMent);
+
+          const cRep = renderStreamRow(document, { kind: 'message', key: 'cr', message: mkMsg('cr', 'jdoe', 'Compact replied note.', { replyCount: 14, replyAuthors: ['lead'], lastReplyAt: now }), compact: true }, hooks, { inThread, nowMs: now });
+          cRep.dataset.v = 'compact-replied';
+          if (!inThread) {
+            updateReplyBarEl(cRep, cRep.querySelector('.swarm-reply-bar'), { replyCount: 14, replyAuthors: ['lead'], lastReplyAt: now }, 6, now, 4);
+            applyEntryActivity(cRep, { phase: 'working', agents: ['lead'], count: 1, label: '@lead working' });
+          }
+          rows.push(cRep);
+
+          const fullMent = renderStreamRow(document, { kind: 'message', key: 'fm', message: mkMsg('fm', 'lead', 'Hey @jdoe, shipped.', { mentions: ['jdoe'], replyCount: 9, replyAuthors: ['lead'], lastReplyAt: now }), compact: false }, hooks, { inThread, nowMs: now });
+          fullMent.dataset.v = 'full-mention';
+          syncEntryMentionState(fullMent, true, true, 'lead');
+          if (!inThread) updateReplyBarEl(fullMent, fullMent.querySelector('.swarm-reply-bar'), { replyCount: 9, replyAuthors: ['lead'], lastReplyAt: now }, 5, now, 4);
+          addRowActions(fullMent);
+          rows.push(fullMent);
+
+          const fullRx = renderStreamRow(document, { kind: 'message', key: 'frx', message: mkMsg('frx', 'lead', 'Reacted update line.'), compact: false }, hooks, { inThread, nowMs: now });
+          fullRx.dataset.v = 'full-rx';
+          rows.push(fullRx);
+
+          const fullPw = renderStreamRow(document, { kind: 'message', key: 'fpw', message: mkMsg('fpw', 'jdoe', 'Row with provenance and waiting.', { replyCount: 2, replyAuthors: ['lead'], lastReplyAt: now }), compact: false }, hooks, { inThread, nowMs: now });
+          fullPw.dataset.v = 'full-pw';
+          applyEntryProvenance(fullPw, [{ id: 'task-99', kind: 'task', title: 'Tighten chat spacing cleanly', status: 'done' }], () => {});
+          applyEntryWaiting(fullPw, [{
+            key: 'me',
+            target: { kind: 'human', id: 'jdoe', wait_target: 'human:jdoe' },
+            targets: [{ kind: 'human', id: 'jdoe', wait_target: 'human:jdoe' }],
+            isMe: true,
+            sources: [{ nodeId: 'fpw', kind: 'message', version: 1, waitTarget: 'human:jdoe' }],
+          }], () => {}, undefined, { onOpen: () => {} }, 'fpw');
+          rows.push(fullPw);
+
+          const cPw = renderStreamRow(document, { kind: 'message', key: 'cpw', message: mkMsg('cpw', 'jdoe', 'Compact with provenance.'), compact: true }, hooks, { inThread, nowMs: now });
+          cPw.dataset.v = 'compact-pw';
+          applyEntryProvenance(cPw, [{ id: 'task-100', kind: 'task', title: 'Follow-up task', status: 'in_progress' }], () => {});
+          rows.push(cPw);
+
+          const fullAtt = renderStreamRow(document, { kind: 'message', key: 'fatt', message: mkMsg('fatt', 'worker1', 'Attached notes and embed.', {
+            attachments: [
+              { blobId: 'b1', name: 'spec.txt', mime: 'text/plain', size: 12 },
+              { blobId: 'b2', name: 'log.txt', mime: 'text/plain', size: 24 },
+            ],
+          }), compact: false }, hooks, { inThread, nowMs: now });
+          fullAtt.dataset.v = 'full-att';
+          const emb = document.createElement('div');
+          emb.className = 'swarm-embed-frame';
+          fullAtt.querySelector('.swarm-msg-body').appendChild(emb);
+          rows.push(fullAtt);
+
+          const fullFail = renderStreamRow(document, { kind: 'message', key: 'ff', message: mkMsg('ff', 'jdoe', 'Failed send row.', { status: 'failed', errorMessage: 'Offline' }), compact: false }, hooks, { inThread, nowMs: now });
+          fullFail.dataset.v = 'full-fail';
+          rows.push(fullFail);
+
+          const cFail = renderStreamRow(document, { kind: 'message', key: 'cf', message: mkMsg('cf', 'jdoe', 'Compact failed row.', { status: 'failed', errorMessage: 'Offline' }), compact: true }, hooks, { inThread, nowMs: now });
+          cFail.dataset.v = 'compact-fail';
+          rows.push(cFail);
+
+          const fullOb = renderStreamRow(document, { kind: 'message', key: 'fob', message: mkMsg('fob', 'jdoe', 'Queued outbox row.', { pending: true, pendingStatus: 'queued', clientOpId: 'op-1' }), compact: false }, outboxHooks, { inThread, nowMs: now });
+          fullOb.dataset.v = 'full-outbox';
+          rows.push(fullOb);
+
+          const audit = renderStreamRow(document, { kind: 'audit', key: 'a1', message: mkMsg('a1', 'system', 'Worker joined channel', { authorKind: 'system' }) }, hooks, { inThread, nowMs: now });
+          audit.dataset.v = 'audit';
+          rows.push(audit);
+
+          const cluster = renderStreamRow(document, { kind: 'audit-cluster', key: 'ac1', messages: [mkMsg('a2', 'system', 'One', { authorKind: 'system' }), mkMsg('a3', 'system', 'Two', { authorKind: 'system' })], expanded: false }, hooks, { inThread, nowMs: now });
+          cluster.dataset.v = 'audit-cluster';
+          rows.push(cluster);
+
+          const prose = [
+            'Paragraph one with \`inline\` code.',
+            'Paragraph two right below.',
+            '### Section heading',
+            'Heading body paragraph.',
+            '- First item\\n- Second item',
+            '\`\`\`ts\\nconst ok = true;\\n\`\`\`',
+            '| Col A | Col B |\\n| --- | --- |\\n| 1 | 2 |',
+          ].join('\\n\\n');
+          const fullProse = renderStreamRow(document, { kind: 'message', key: 'fp', message: mkMsg('fp', 'lead', prose), compact: false }, hooks, { inThread, nowMs: now });
+          fullProse.dataset.v = 'full-prose';
+          rows.push(fullProse);
+
+          const cProse = renderStreamRow(document, { kind: 'message', key: 'cp', message: mkMsg('cp', 'lead', 'Compact para one.\\n\\nCompact para two.'), compact: true }, hooks, { inThread, nowMs: now });
+          cProse.dataset.v = 'compact-prose';
+          rows.push(cProse);
+
+          return rows;
+        };
+
+        const feedSec = document.createElement('section');
+        feedSec.className = 'swarm-feed';
+        feedSec.id = 't412-feed';
+        feedSec.style.cssText = 'flex:1 1 0;min-inline-size:0;block-size:100%;';
+        const strip = document.createElement('div');
+        strip.className = 'swarm-feed-strip';
+        strip.appendChild(Object.assign(document.createElement('span'), { textContent: 'Waiting' }));
+        const feedEl = document.createElement('imp-feed');
+        feedEl.className = 'swarm-feed-stream';
+        const feedRows = buildColumn(false);
+        const feedMap = new Map(feedRows.map((el) => [el.dataset.v, el]));
+        feedEl.itemKey = (k) => k;
+        feedEl.renderItem = (k) => feedMap.get(k);
+        feedEl.overscan = 40;
+        feedSec.append(strip, feedEl);
+
+        const threadAside = document.createElement('aside');
+        threadAside.className = 'swarm-thread';
+        threadAside.id = 't412-thread';
+        threadAside.dataset.layout = 'split';
+        threadAside.dataset.open = 'true';
+        threadAside.style.flex = '0 0 auto';
+        const thHdr = document.createElement('header');
+        thHdr.className = 'swarm-thread-header';
+        thHdr.append(
+          Object.assign(document.createElement('h2'), { className: 'swarm-thread-title', textContent: 'Thread' }),
+          Object.assign(document.createElement('span'), { className: 'swarm-thread-count', textContent: '3 replies' }),
+        );
+        const thProv = document.createElement('div');
+        thProv.className = 'swarm-thread-provenance';
+        thProv.appendChild(Object.assign(document.createElement('span'), { className: 'imp-control swarm-prov-pill', textContent: 'Done' }));
+        const thFeed = document.createElement('imp-feed');
+        thFeed.className = 'swarm-thread-stream';
+        const divRow = renderStreamRow(document, { kind: 'replies-divider', key: 'div', count: 3 }, hooks, { inThread: true, nowMs: now });
+        divRow.dataset.v = 'divider';
+        const thRows = buildColumn(true);
+        thRows.splice(1, 0, divRow);
+        const thMap = new Map(thRows.map((el) => [el.dataset.v, el]));
+        thFeed.itemKey = (k) => k;
+        thFeed.renderItem = (k) => thMap.get(k);
+        thFeed.overscan = 40;
+        const actBar = createThreadActivityBar(document, { signal: ac.signal, now: () => now });
+        actBar.el.hidden = false;
+        const actDet = actBar.el.querySelector('.swarm-activity-details');
+        if (actDet) actDet.hidden = false;
+        threadAside.append(thHdr, thProv, thFeed, actBar.el);
+
+        // Standalone <imp-markdown> outside feed/message must stay untouched.
+        const soloMd = document.createElement('imp-markdown');
+        soloMd.id = 't412-solo-md';
+        soloMd.style.cssText = 'position:fixed;inset-block-start:-9999px;inline-size:400px;';
+        soloMd.src = 'Solo one.\\n\\nSolo two.\\n\\n### Solo heading';
+
+        // Channel drawer & delayed skeleton probes.
+        const drw = document.createElement('imp-drawer');
+        drw.className = 'swarm-channel-drawer swarm-channel-ui';
+        drw.id = 't412-drawer';
+        drw.style.cssText = 'position:fixed;inset-block-start:-9999px;visibility:hidden;';
+        const chList = document.createElement('nav');
+        chList.className = 'swarm-channel-list';
+        const chLbl = Object.assign(document.createElement('div'), { className: 'swarm-channel-group-label', textContent: 'Plugins' });
+        const chRow = document.createElement('imp-row');
+        chRow.title = 'main';
+        chList.append(chLbl, chRow);
+        drw.appendChild(chList);
+
+        const loader = createDelayedLoader(document, 2, true, ac.signal, undefined, 0);
+        loader.el.id = 't412-loader';
+        loader.el.style.cssText = 'position:fixed;inset-block-start:-9999px;inline-size:400px;block-size:200px;';
+
+        host.append(feedSec, threadAside);
+        document.body.append(host, soloMd, drw, loader.el);
+        loader.sync(true, feedEl);
+        feedEl.items = [...feedMap.keys()];
+        feedEl.unreadAfterKey = 'compact-replied';
+        thFeed.items = [...thMap.keys()];
+        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        // Inject visible reaction chip into full-rx header after <imp-message> connectedCallback.
+        for (const root of [feedSec, threadAside]) {
+          const hd = root.querySelector('[data-v="full-rx"] .imp-message-header');
+          if (hd) {
+            const rx = document.createElement('span');
+            rx.className = 'swarm-reactions'; rx.dataset.empty = 'false';
+            const chip = document.createElement('button');
+            chip.type = 'button'; chip.className = 'swarm-rx-chip'; chip.textContent = '+1 2';
+            rx.appendChild(chip);
+            hd.appendChild(rx);
+          }
+        }
+        feedEl.scrollerElement.scrollTop = 0;
+        thFeed.scrollerElement.scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        window.__t412 = { host, feedSec, threadAside, feedEl, thFeed, soloMd, drw, loader, ac };
+      })()`);
+
+      interface StageSnap {
+        alignDiffs: string[];
+        mentionIssues: string[];
+        rowActionIssues: string[];
+        overflows: string[];
+        hitIssues: string[];
+        metrics: Record<string, number>;
+      }
+      const probeStage = (dir: 'ltr' | 'rtl', density: number, textScale: number, showThread: boolean, coarse: boolean) =>
+        cdp!.eval<StageSnap>(`(async () => {
+          const html = document.documentElement;
+          html.dir = ${JSON.stringify(dir)};
+          html.style.setProperty('--imp-density', ${JSON.stringify(String(density))});
+          html.style.setProperty('--imp-text-scale', ${JSON.stringify(String(textScale))});
+          const { host, feedSec, threadAside, feedEl, thFeed, soloMd, drw, loader } = window.__t412;
+          host.style.blockSize = '3200px';
+          threadAside.hidden = ${!showThread};
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          feedEl.scrollerElement.scrollTop = 0;
+          if (${showThread}) thFeed.scrollerElement.scrollTop = 0;
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          const rtl = ${JSON.stringify(dir)} === 'rtl';
+          const startOf = (el, row) => {
+            const er = el.getBoundingClientRect(), rr = row.getBoundingClientRect();
+            return rtl ? rr.right - er.right : er.left - rr.left;
+          };
+          const alignDiffs = [], mentionIssues = [], rowActionIssues = [], overflows = [], hitIssues = [];
+          const hitBox = (el) => {
+            const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+            let l = r.left, t = r.top, ri = r.right, b = r.bottom;
+            for (const w of ['::before', '::after']) {
+              const ps = getComputedStyle(el, w);
+              if (!ps || ps.content === 'none' || ps.content === 'normal' || ps.position !== 'absolute' || ps.pointerEvents === 'none') continue;
+              const pw = parseFloat(ps.width), ph = parseFloat(ps.height);
+              if (!(pw > 0 && ph > 0)) continue;
+              let cb = el;
+              if (cs.position === 'static') {
+                cb = el.parentElement;
+                while (cb && cb !== html && getComputedStyle(cb).position === 'static') cb = cb.parentElement;
+              }
+              const cr0 = cb.getBoundingClientRect(), ccs = getComputedStyle(cb);
+              let pl = cr0.left + (parseFloat(ccs.borderLeftWidth) || 0) + (parseFloat(ps.left) || 0);
+              let pt = cr0.top + (parseFloat(ccs.borderTopWidth) || 0) + (parseFloat(ps.top) || 0);
+              let pr = pl + pw, pb = pt + ph;
+              let sx = false, sy = false;
+              for (let cur = cb; cur && cur !== html && (!sx || !sy); cur = cur.parentElement) {
+                const ocs = getComputedStyle(cur);
+                if (/^(auto|scroll|overlay)$/.test(ocs.overflowX)) sx = true;
+                if (/^(auto|scroll|overlay)$/.test(ocs.overflowY)) sy = true;
+                const cr = cur.getBoundingClientRect();
+                if (!sx && /^(hidden|clip)$/.test(ocs.overflowX)) { pl = Math.max(pl, cr.left); pr = Math.min(pr, cr.right); }
+                if (!sy && /^(hidden|clip)$/.test(ocs.overflowY)) { pt = Math.max(pt, cr.top); pb = Math.min(pb, cr.bottom); }
+              }
+              l = Math.min(l, pl); t = Math.min(t, pt); ri = Math.max(ri, pr); b = Math.max(b, pb);
+            }
+            return { l, t, r: ri, b, w: ri - l, h: b - t };
+          };
+          const ov = (a, b) => Math.min(a.r, b.r) - Math.max(a.l, b.l) > 0.5 && Math.min(a.b, b.b) - Math.max(a.t, b.t) > 0.5;
+
+          const panes = ${showThread} ? [['feed', feedSec, feedEl], ['thread', threadAside, thFeed]] : [['feed', feedSec, feedEl]];
+          for (const [pname, pane, fe] of panes) {
+            const sc = fe.scrollerElement;
+            if (sc.scrollWidth - sc.clientWidth > 0) overflows.push(pname + ':sc=' + (sc.scrollWidth - sc.clientWidth));
+            const refRow = pane.querySelector('[data-v="full"]');
+            const refBody = refRow.querySelector('.imp-message-body:not([hidden])');
+            const refX = startOf(refBody, refRow);
+            const checks = [
+              ['compact1', '.swarm-msg-body'],
+              ['compact2', '.swarm-msg-body'],
+              ['compact-mention', '.swarm-msg-body'],
+              ['compact-replied', '.swarm-msg-body'],
+              ['full-mention', '.swarm-msg-body'],
+              ['full-rx', '.imp-message-body:not([hidden])'],
+              ['full-pw', '.imp-message-body:not([hidden])'],
+              ['full-pw', '.swarm-entry-provenance'],
+              ['full-pw', '.swarm-entry-waiting'],
+              ['compact-pw', '.swarm-entry-provenance'],
+              ['full-att', '.swarm-msg-body'],
+              ['full-att', '.swarm-msg-attachments'],
+              ['full-att', '.swarm-embed-frame'],
+              ['full-fail', '.imp-message-body:not([hidden])'],
+              ['full-fail', '.swarm-fail-bar'],
+              ['compact-fail', '.swarm-msg-body'],
+              ['compact-fail', '.swarm-fail-bar'],
+              ['full-outbox', '.imp-message-body:not([hidden])'],
+              ['full-outbox', '.swarm-outbox-bar'],
+              ['audit', '.swarm-audit-text'],
+              ['audit-cluster', '.swarm-audit-text'],
+              ['full-prose', '.imp-message-body:not([hidden])'],
+            ];
+            for (const [v, sel] of checks) {
+              const row = pane.querySelector('[data-v="' + v + '"]');
+              const el = row?.querySelector(sel);
+              if (!row || !el) { alignDiffs.push(pname + ':' + v + sel + ':missing'); continue; }
+              const x = startOf(el, row);
+              if (Math.abs(x - refX) > 0.5) alignDiffs.push(pname + ':' + v + sel + '=' + x.toFixed(1) + '!=' + refX.toFixed(1));
+              if (row.scrollWidth - row.clientWidth > 0) overflows.push(pname + ':' + v + '=' + (row.scrollWidth - row.clientWidth));
+            }
+
+            // Unread-mention ::before '@' stays inside row and clear of avatar and body.
+            for (const v of ['full-mention', 'compact-mention']) {
+              const row = pane.querySelector('[data-v="' + v + '"]');
+              const rr = row.getBoundingClientRect();
+              const ps = getComputedStyle(row, '::before');
+              const pl = rr.left + (parseFloat(ps.left) || 0);
+              const pt = rr.top + (parseFloat(ps.top) || 0);
+              const pw = parseFloat(ps.width) || 0, ph = parseFloat(ps.height) || 0;
+              const mb = { l: pl, t: pt, r: pl + pw, b: pt + ph };
+              if (mb.l < rr.left + 1 || mb.r > rr.right - 1 || mb.t < rr.top + 1 || mb.b > rr.bottom - 1) {
+                mentionIssues.push(pname + ':' + v + ':clip(' + Math.round(mb.l - rr.left) + ',' + Math.round(mb.t - rr.top) + ',' + Math.round(rr.bottom - mb.b) + ')');
+              }
+              const av = row.querySelector('.imp-message-avatar');
+              if (av) {
+                const ar = av.getBoundingClientRect();
+                if (ov(mb, { l: ar.left, t: ar.top, r: ar.right, b: ar.bottom })) mentionIssues.push(pname + ':' + v + ':hits-avatar');
+              }
+              const bd = row.querySelector('.swarm-msg-body').getBoundingClientRect();
+              if (ov(mb, { l: bd.left, t: bd.top, r: bd.right, b: bd.bottom })) mentionIssues.push(pname + ':' + v + ':hits-body');
+            }
+
+            // Hover toolbar clearance on fine pointer.
+            if (!${coarse}) {
+              for (const v of ['full', 'full-mention']) {
+                const row = pane.querySelector('[data-v="' + v + '"]');
+                const tb = row.querySelector('.swarm-row-actions').getBoundingClientRect();
+                const rr = row.getBoundingClientRect();
+                if (tb.left < rr.left - 0.5 || tb.right > rr.right + 0.5) rowActionIssues.push(pname + ':' + v + ':clip');
+                const act = row.querySelector('.swarm-entry-actions');
+                if (act) {
+                  const ar = act.getBoundingClientRect();
+                  if (ov({ l: tb.left, t: tb.top, r: tb.right, b: tb.bottom }, { l: ar.left, t: ar.top, r: ar.right, b: ar.bottom })) {
+                    rowActionIssues.push(pname + ':' + v + ':hits-actions');
+                  }
+                }
+              }
+            } else {
+              // Coarse hit boxes >= 44x44 and non-overlapping (avatar/author/reply/prov/wait + adjacent reply buttons).
+              const sels = 'button[data-part="avatar-btn"], button.imp-message-author, .swarm-entry-actions > imp-button, .swarm-prov-pill, .swarm-wait-action, .swarm-wait-clear';
+              for (const v of ['full', 'full-mention', 'full-pw', 'compact1', 'compact2', 'compact-replied', 'full-fail']) {
+                const row = pane.querySelector('[data-v="' + v + '"]');
+                const ctrls = [...row.querySelectorAll(sels)].map((el) => ({ name: el.className || el.dataset.part, box: hitBox(el) }));
+                for (const c of ctrls) {
+                  if (c.box.w + 0.5 < 44 || c.box.h + 0.5 < 44) hitIssues.push(pname + ':' + v + ':' + c.name + '=' + c.box.w.toFixed(1) + 'x' + c.box.h.toFixed(1));
+                }
+                for (let i = 0; i < ctrls.length; i++) {
+                  for (let j = i + 1; j < ctrls.length; j++) {
+                    if (ov(ctrls[i].box, ctrls[j].box)) hitIssues.push(pname + ':' + v + ':ov(' + ctrls[i].name + ',' + ctrls[j].name + ')');
+                  }
+                }
+              }
+              const cl = pane.querySelector('[data-v="audit-cluster"]').getBoundingClientRect();
+              if (cl.height + 0.5 < 44) hitIssues.push(pname + ':audit-cluster=' + cl.height.toFixed(1));
+              const seq = ['full', 'compact1', 'compact2', 'compact-mention', 'compact-replied', 'full-mention']
+                .map((v) => ({ v, el: pane.querySelector('[data-v="' + v + '"] .swarm-entry-actions > imp-button') }))
+                .filter((x) => x.el)
+                .map((x) => ({ v: x.v, box: hitBox(x.el) }));
+              for (let i = 1; i < seq.length; i++) {
+                if (ov(seq[i - 1].box, seq[i].box)) hitIssues.push(pname + ':adj(' + seq[i - 1].v + ',' + seq[i].v + ')');
+              }
+            }
+          }
+          if (html.scrollWidth - html.clientWidth > 0) overflows.push('doc=' + (html.scrollWidth - html.clientWidth));
+
+          const fpMd = feedSec.querySelector('[data-v="full-prose"] imp-markdown');
+          const fpPs = fpMd.querySelectorAll(':scope > p');
+          const fpH3 = fpMd.querySelector(':scope > h3');
+          const fpLis = fpMd.querySelectorAll('li');
+          const fpCb = fpMd.querySelector(':scope > imp-code-block');
+          const fpTd = fpMd.querySelector('td');
+          const cpPs = feedSec.querySelectorAll('[data-v="compact-prose"] imp-markdown > p');
+          const soloPs = soloMd.querySelectorAll(':scope > p');
+          const soloH3 = soloMd.querySelector(':scope > h3');
+          const fpw = feedSec.querySelector('[data-v="full-pw"]');
+          const fpwBody = fpw.querySelector('.imp-message-body:not([hidden])');
+          const fpwProv = fpw.querySelector('.swarm-prov-pill');
+          const thC1 = threadAside.querySelector('[data-v="compact1"] .swarm-msg-body');
+          const thC2 = threadAside.querySelector('[data-v="compact2"] .swarm-msg-body');
+          const thHdrCs = getComputedStyle(threadAside.querySelector('.swarm-thread-header'));
+          const thDivCs = getComputedStyle(threadAside.querySelector('[data-v="divider"]'));
+          const thProvCs = getComputedStyle(threadAside.querySelector('.swarm-thread-provenance'));
+          const unread = feedSec.querySelector('.imp-feed-unread');
+          const actEl = threadAside.querySelector('.swarm-thread-activity');
+          const actDet = actEl.querySelector('.swarm-activity-details');
+          const sk = loader.el.querySelector('imp-skeleton');
+          const f1 = feedSec.querySelector('[data-v="full"]');
+          const f1Av = f1.querySelector('.imp-message-avatar');
+          return {
+            alignDiffs, mentionIssues, rowActionIssues, overflows, hitIssues,
+            metrics: {
+              fullH: f1.getBoundingClientRect().height,
+              fullPadT: parseFloat(getComputedStyle(f1).paddingTop),
+              inlineStart: startOf(f1Av, f1),
+              bodyStart: startOf(f1.querySelector('.imp-message-body:not([hidden])'), f1),
+              compactGapThread: ${showThread} && thC1 && thC2 ? thC2.getBoundingClientRect().top - thC1.getBoundingClientRect().bottom : -1,
+              compactPadT: parseFloat(getComputedStyle(feedSec.querySelector('[data-v="compact1"]')).paddingTop),
+              provGap: fpwProv.getBoundingClientRect().top - fpwBody.getBoundingClientRect().bottom,
+              provH: fpwProv.getBoundingClientRect().height,
+              msgBodyGap: parseFloat(getComputedStyle(feedSec.querySelector('[data-v="full-att"] .swarm-msg-body')).rowGap),
+              attGap: parseFloat(getComputedStyle(feedSec.querySelector('[data-v="full-att"] .swarm-msg-attachments')).columnGap),
+              rxGap: parseFloat(getComputedStyle(feedSec.querySelector('[data-v="full-rx"] .swarm-reactions')).columnGap),
+              stripPadT: parseFloat(getComputedStyle(feedSec.querySelector('.swarm-feed-strip')).paddingTop),
+              unreadPadT: unread ? parseFloat(getComputedStyle(unread).paddingTop) : -1,
+              thW: ${showThread} ? threadAside.getBoundingClientRect().width : -1,
+              thHdrPadT: parseFloat(thHdrCs.paddingTop),
+              thHdrPadX: parseFloat(thHdrCs.paddingInlineStart),
+              thDivPadT: parseFloat(thDivCs.paddingTop),
+              thDivPadX: parseFloat(thDivCs.paddingInlineStart),
+              thProvPadX: parseFloat(thProvCs.paddingInlineStart),
+              actGap: parseFloat(getComputedStyle(actEl).rowGap),
+              actDetPad: parseFloat(getComputedStyle(actDet).paddingTop),
+              actDetGap: parseFloat(getComputedStyle(actDet).rowGap),
+              chListGap: parseFloat(getComputedStyle(drw.querySelector('.swarm-channel-list')).rowGap),
+              chLblPadT: parseFloat(getComputedStyle(drw.querySelector('.swarm-channel-group-label')).paddingTop),
+              chRowPadS: parseFloat(getComputedStyle(drw.querySelector('imp-row')).paddingInlineStart),
+              skelH: sk ? sk.getBoundingClientRect().height : -1,
+              loaderGap: parseFloat(getComputedStyle(loader.el).rowGap),
+              loaderPad: parseFloat(getComputedStyle(loader.el).paddingTop),
+              proseFs: parseFloat(getComputedStyle(fpMd).fontSize),
+              proseLh: parseFloat(getComputedStyle(fpMd).lineHeight),
+              prosePGap: parseFloat(getComputedStyle(fpPs[1]).marginTop),
+              proseH3Gap: parseFloat(getComputedStyle(fpH3).marginTop),
+              proseLiGap: parseFloat(getComputedStyle(fpLis[1]).marginTop),
+              proseCbGap: parseFloat(getComputedStyle(fpCb).marginTop),
+              proseTdPadT: parseFloat(getComputedStyle(fpTd).paddingTop),
+              compactPGap: parseFloat(getComputedStyle(cpPs[1]).marginTop),
+              soloPGap: parseFloat(getComputedStyle(soloPs[1]).marginTop),
+              soloH3Gap: parseFloat(getComputedStyle(soloH3).marginTop),
+            },
+          };
+        })()`);
+
+      const base1440 = await probeStage('ltr', 1, 1, true, false);
+      await cdp!.eval(`(() => { window.__t412.host.style.blockSize = '100%'; })()`);
+      await waitFrames(cdp!, 3);
+      await cdp!.eval(`(() => {
+        const s = window.__t412;
+        s.feedEl.scrollToItem(0, { align: 'start' });
+        s.thFeed.scrollToItem(0, { align: 'start' });
+      })()`);
+      await waitFrames(cdp!, 2);
+      await maybeShot(cdp!, 't412-stage-1440x900-light');
+      await cdp!.eval(`(() => {
+        const s = window.__t412;
+        s.feedEl.scrollerElement.scrollTop = s.feedEl.scrollerElement.scrollHeight;
+        s.thFeed.scrollerElement.scrollTop = s.thFeed.scrollerElement.scrollHeight;
+      })()`);
+      await waitFrames(cdp!, 2);
+      await maybeShot(cdp!, 't412-stage-1440x900-bottom');
+      const d085 = await probeStage('ltr', 0.85, 1, true, false);
+      const d115 = await probeStage('ltr', 1.15, 1, true, false);
+      t.diagnostic(`TASK412_LIVE=${JSON.stringify(liveMetrics)}`);
+      t.diagnostic(`TASK412_HOVER=${JSON.stringify(hoverBg)}`);
+      t.diagnostic(`TASK412_STAGE_1440=${JSON.stringify(base1440.metrics)}`);
+      t.diagnostic(`TASK412_DENSITY=${JSON.stringify({
+        d085: { fullH: d085.metrics['fullH'], padT: d085.metrics['fullPadT'], inline: d085.metrics['inlineStart'], body: d085.metrics['bodyStart'] },
+        d100: { fullH: base1440.metrics['fullH'], padT: base1440.metrics['fullPadT'], inline: base1440.metrics['inlineStart'], body: base1440.metrics['bodyStart'] },
+        d115: { fullH: d115.metrics['fullH'], padT: d115.metrics['fullPadT'], inline: d115.metrics['inlineStart'], body: d115.metrics['bodyStart'] },
+      })}`);
+
+      const stageFailures: string[] = [];
+      const collect = (tag: string, s: StageSnap) => {
+        if (s.alignDiffs.length) stageFailures.push(`${tag} align: ${s.alignDiffs.join('; ')}`);
+        if (s.mentionIssues.length) stageFailures.push(`${tag} mention: ${s.mentionIssues.join('; ')}`);
+        if (s.rowActionIssues.length) stageFailures.push(`${tag} rowActions: ${s.rowActionIssues.join('; ')}`);
+        if (s.overflows.length) stageFailures.push(`${tag} overflow: ${s.overflows.join('; ')}`);
+        if (s.hitIssues.length) stageFailures.push(`${tag} hit: ${s.hitIssues.join('; ')}`);
+      };
+      collect('1440/ltr/1/1', base1440);
+      collect('1440/ltr/0.85/1', d085);
+      collect('1440/ltr/1.15/1', d115);
+
+      for (const [w, h, coarse, showThread] of [
+        [1440, 900, false, true],
+        [1024, 768, false, true],
+        [443, 862, true, false],
+        [375, 812, true, false],
+      ] as const) {
+        await setViewport(cdp!, w, h, coarse);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          for (const [d, ts] of [[1, 1], [0.85, 1], [1.15, 1], [1, 1.25]] as const) {
+            if (w === 1440 && dir === 'ltr' && ts === 1) continue;
+            collect(`${w}/${dir}/${d}/${ts}`, await probeStage(dir, d, ts, showThread, coarse));
+          }
+        }
+        if (w === 443) {
+          await cdp!.eval(`(() => { const el = document.documentElement; el.dataset.theme = 'terminal-one-dark'; el.dataset.scheme = 'dark'; el.style.colorScheme = 'dark'; })()`);
+          await probeStage('ltr', 1, 1, false, true);
+          await maybeShot(cdp!, 't412-stage-443x862-dark');
+          await cdp!.eval(`(() => { const el = document.documentElement; el.dataset.theme = 'warm-paper'; el.dataset.scheme = 'light'; el.style.colorScheme = 'light'; })()`);
+        }
+        if (w === 375) {
+          await probeStage('rtl', 1, 1, false, true);
+          await maybeShot(cdp!, 't412-stage-375x812-rtl');
+        }
+      }
+
+      // Forced-colors outline/border check on unread-mention and action pill + reduced-motion (media & data-motion=reduce).
+      await cdp!.send('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'forced-colors', value: 'active' },
+          { name: 'prefers-reduced-motion', value: 'reduce' },
+        ],
+      });
+      await waitFrames(cdp!, 2);
+      const fc = await cdp!.eval<{ mentOutlineW: number; actBorderW: number; failBorderW: number; badgeBorderVis: boolean; statusAnimMq: string; actTransMq: string; initMotion: string | null }>(`(() => {
+        const html = document.documentElement;
+        const initMotion = html.getAttribute('data-motion');
+        html.removeAttribute('data-motion');
+        const fm = document.querySelector('#t412-feed [data-v="full-mention"]');
+        const act = fm.querySelector('.swarm-entry-actions');
+        const mb = fm.querySelector('.swarm-reply-mention');
+        const ff = document.querySelector('#t412-feed [data-v="full-fail"] > imp-message');
+        const st = document.querySelector('#t412-feed [data-v="compact-replied"] .swarm-entry-status');
+        const out = {
+          mentOutlineW: parseFloat(getComputedStyle(fm).outlineWidth) || 0,
+          actBorderW: parseFloat(getComputedStyle(act).borderTopWidth) || 0,
+          failBorderW: parseFloat(getComputedStyle(ff).borderInlineStartWidth) || 0,
+          badgeBorderVis: Boolean(mb && parseFloat(getComputedStyle(mb).borderTopWidth) >= 1 && getComputedStyle(mb).borderTopColor !== 'rgba(0, 0, 0, 0)'),
+          statusAnimMq: st ? getComputedStyle(st, '::before').animationName : 'missing',
+          actTransMq: getComputedStyle(act).transitionProperty,
+          initMotion,
+        };
+        if (initMotion !== null) html.setAttribute('data-motion', initMotion);
+        return out;
+      })()`);
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      await waitFrames(cdp!, 2);
+      const rmAttr = await cdp!.eval<{ statusAnim: string; actTrans: string }>(`(() => {
+        const html = document.documentElement;
+        const prev = html.getAttribute('data-motion');
+        html.setAttribute('data-motion', 'reduce');
+        const act = document.querySelector('#t412-feed [data-v="full-mention"] .swarm-entry-actions');
+        const st = document.querySelector('#t412-feed [data-v="compact-replied"] .swarm-entry-status');
+        const out = {
+          statusAnim: st ? getComputedStyle(st, '::before').animationName : 'missing',
+          actTrans: getComputedStyle(act).transitionProperty,
+        };
+        if (prev === null) html.removeAttribute('data-motion'); else html.setAttribute('data-motion', prev);
+        return out;
+      })()`);
+
+      // Cleanup stage & restore viewport/root attributes.
+      await cdp!.eval(`(() => {
+        const s = window.__t412;
+        if (s) { s.ac.abort(); s.host.remove(); s.soloMd.remove(); s.drw.remove(); s.loader.el.remove(); delete window.__t412; }
+        const html = document.documentElement;
+        html.dir = 'ltr';
+        html.style.removeProperty('--imp-density');
+        html.style.removeProperty('--imp-text-scale');
+      })()`);
+      await setViewport(cdp!, 1440, 900, false);
+
+      // Assert tightened yet balanced live spacing.
+      for (const key of ['375x812', '443x862', '1024x768', '1440x900'] as const) {
+        const m = liveMetrics[key] as Record<string, number>;
+        assert.ok(Math.abs(m['inlineStart']! - 12) <= 0.5 && Math.abs(m['inlineEnd']! - 12) <= 0.5, `${key}: 12px inline gutter (${m['inlineStart']}/${m['inlineEnd']})`);
+        assert.equal(m['entryPadT'], 6, `${key}: entryPadT`);
+        assert.equal(m['entryPadB'], 6, `${key}: entryPadB`);
+        assert.equal(m['imPadT'], 0, `${key}: inner imp-message padT`);
+        assert.equal(m['imPadB'], 0, `${key}: inner imp-message padB`);
+        assert.ok(Math.abs(m['avatarGap']! - 8) <= 0.5, `${key}: 8px avatar gap (${m['avatarGap']})`);
+        assert.equal(m['rowGap'], 2, `${key}: 2px header-to-body gap`);
+        assert.ok(m['fullToFullGap']! >= 10 && m['fullToFullGap']! <= 14, `${key}: balanced full-to-full gap (${m['fullToFullGap']})`);
+        assert.ok(m['actH']! >= 22 && m['actH']! <= 26.5 && m['barH']! <= 24.5, `${key}: compact pill (${m['actH']}/${m['barH']})`);
+        assert.equal(m['logPadT'], 4, `${key}: logPadT`);
+        assert.equal((liveMetrics[key] as Record<string, string>)['feedBarPad'], '4px 12px', `${key}: feedBarPad`);
+        assert.ok(m['docOv']! <= 0 && m['feedOv']! <= 0, `${key}: overflow ${m['docOv']}/${m['feedOv']}`);
+      }
+      assert.equal(hoverBg.entryHovered && hoverBg.imHovered, true, `hover active: ${JSON.stringify(hoverBg)}`);
+      assert.notEqual(hoverBg.entryBg, 'rgba(0, 0, 0, 0)', `outer entry should tint on hover: ${JSON.stringify(hoverBg)}`);
+      assert.equal(hoverBg.imBg, 'rgba(0, 0, 0, 0)', `inner imp-message must not double-tint on hover: ${JSON.stringify(hoverBg)}`);
+      assert.equal(hoverBg.imCascadeBg, 'rgba(0, 0, 0, 0)', `inner imp-message must suppress @layer components :hover tint: ${JSON.stringify(hoverBg)}`);
+
+      const bm = base1440.metrics;
+      assert.ok(Math.abs(bm['bodyStart']! - 44) <= 0.5, `bodyStart=${bm['bodyStart']}`);
+      assert.ok(bm['compactGapThread']! >= 2 && bm['compactGapThread']! <= 4.5, `compactGapThread=${bm['compactGapThread']}`);
+      assert.equal(bm['compactPadT'], 2, 'compactPadT');
+      assert.ok(Math.abs(bm['provGap']! - 4) <= 0.5 && Math.abs(bm['provH']! - 24) <= 0.5, `prov gap/h=${bm['provGap']}/${bm['provH']}`);
+      assert.equal(bm['msgBodyGap'], 4, 'msgBodyGap');
+      assert.equal(bm['attGap'], 4, 'attGap');
+      assert.equal(bm['rxGap'], 2, 'rxGap');
+      assert.equal(bm['stripPadT'], 2, 'stripPadT');
+      assert.equal(bm['unreadPadT'], 2, 'unreadPadT');
+      assert.ok(Math.abs(bm['thW']! - 360) <= 0.5, `22.5rem thread width=${bm['thW']}`);
+      assert.equal(bm['thHdrPadT'], 2, 'thHdrPadT');
+      assert.equal(bm['thHdrPadX'], 12, 'thHdrPadX');
+      assert.equal(bm['thDivPadT'], 4, 'thDivPadT');
+      assert.equal(bm['thDivPadX'], 12, 'thDivPadX');
+      assert.equal(bm['thProvPadX'], 12, 'thProvPadX');
+      assert.equal(bm['actGap'], 4, 'actGap');
+      assert.equal(bm['actDetPad'], 8, 'actDetPad');
+      assert.equal(bm['actDetGap'], 8, 'actDetGap');
+      assert.equal(bm['chListGap'], 8, 'chListGap');
+      assert.equal(bm['chLblPadT'], 2, 'chLblPadT');
+      assert.equal(bm['chRowPadS'], 8, 'chRowPadS');
+      assert.equal(bm['skelH'], 48, 'skelH');
+      assert.equal(bm['loaderGap'], 8, 'loaderGap');
+      assert.equal(bm['loaderPad'], 12, 'loaderPad');
+      assert.ok(bm['proseFs']! >= 14, `readable prose font-size=${bm['proseFs']}`);
+      assert.ok(bm['proseLh']! / bm['proseFs']! >= 1.4 && bm['proseLh']! / bm['proseFs']! <= 1.46, `prose lh=${bm['proseLh']}/${bm['proseFs']}`);
+      assert.equal(bm['prosePGap'], 6, 'prosePGap');
+      assert.equal(bm['compactPGap'], 6, 'compactPGap');
+      assert.equal(bm['proseH3Gap'], 10, 'proseH3Gap');
+      assert.equal(bm['proseLiGap'], 2, 'proseLiGap');
+      assert.equal(bm['proseCbGap'], 8, 'proseCbGap');
+      assert.equal(bm['proseTdPadT'], 4, 'proseTdPadT');
+      // Standalone <imp-markdown> docs outside Chat stay untouched.
+      assert.equal(bm['soloPGap'], 8, 'soloPGap');
+      assert.equal(bm['soloH3Gap'], 16, 'soloH3Gap');
+      // Density scaling stays strictly monotonic on fine pointer.
+      assert.ok(d085.metrics['fullH']! < bm['fullH']! && bm['fullH']! < d115.metrics['fullH']!, 'fullH scales with --imp-density');
+      assert.ok(d085.metrics['inlineStart']! < bm['inlineStart']! && bm['inlineStart']! < d115.metrics['inlineStart']!, 'inlineStart scales with --imp-density');
+      assert.ok(d085.metrics['bodyStart']! < bm['bodyStart']! && bm['bodyStart']! < d115.metrics['bodyStart']!, 'bodyStart scales with --imp-density');
+      assert.ok(
+        fc.mentOutlineW >= 2 && fc.actBorderW >= 1 && fc.failBorderW >= 2 && fc.badgeBorderVis
+          && fc.statusAnimMq === 'none' && fc.actTransMq === 'none'
+          && rmAttr.statusAnim === 'none' && rmAttr.actTrans === 'none',
+        `forced-colors/reduced-motion: ${JSON.stringify({ fc, rmAttr })}`,
+      );
+      assert.deepEqual(liveFailures, [], `live failures:\n${liveFailures.join('\n')}`);
+      assert.deepEqual(stageFailures, [], `stage failures:\n${stageFailures.join('\n')}`);
+      assert.deepEqual(errors.slice(errBefore), [], `page/console errors: ${JSON.stringify(errors.slice(errBefore))}`);
       await cdp!.send('Page.navigate', { url: 'about:blank' });
     });
   },

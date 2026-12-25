@@ -1180,8 +1180,8 @@ export interface RosterRowActionHandlers {
 
 /**
  * Binds one delegated listener set on `list` before connect so row controls intercept
- * `pointerdown`/`dblclick`/`keydown`/`click`/`imp-change` prior to `<imp-list>`'s own
- * listeners, leaving `pointerup`/`pointermove`/`pointercancel` free for `attachPress`.
+ * `pointerdown`/`dblclick`/`keydown`/`click`/`imp-action`/`imp-change` prior to `<imp-list>`'s
+ * own listeners, leaving `pointerup`/`pointermove`/`pointercancel` free for `attachPress`.
  */
 export function bindRosterRowActions(
   list: HTMLElement,
@@ -1209,6 +1209,20 @@ export function bindRosterRowActions(
       if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Enter' || k === ' ' || (k === 'Escape' && open)) {
         ev.stopImmediatePropagation();
       }
+    } else if (
+      a === 'agent-menu'
+      && (k === 'ArrowDown' || k === 'ArrowUp')
+      && !ev.defaultPrevented
+      && !ev.isComposing
+      && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey
+      && h.getAttribute('aria-expanded') !== 'true'
+      && !h.hasAttribute('disabled')
+      && h.getAttribute('aria-disabled') !== 'true'
+    ) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const key = keyFor(h);
+      if (key) handlers.onMenu(key, h);
     } else if (k === 'Enter' || k === ' ') {
       ev.stopImmediatePropagation();
       if (a === 'jump-agent-chat' && ev.target === h) {
@@ -1230,8 +1244,14 @@ export function bindRosterRowActions(
     }
     const key = keyFor(h);
     if (!key) return;
-    if (a === 'agent-menu') handlers.onMenu(key, h);
-    else if (a === 'jump-agent-chat') handlers.onJumpChat(key);
+    if (a === 'jump-agent-chat') handlers.onJumpChat(key);
+  }, { signal });
+  list.addEventListener('imp-action', (ev) => {
+    const h = hitAct(ev);
+    if (h?.dataset['action'] !== 'agent-menu' || ev.target !== h) return;
+    ev.stopImmediatePropagation();
+    const key = keyFor(h);
+    if (key) handlers.onMenu(key, h);
   }, { signal });
   list.addEventListener('imp-change', (ev) => {
     const h = hitAct(ev);

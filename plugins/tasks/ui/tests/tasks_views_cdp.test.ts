@@ -7,6 +7,12 @@ import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import {
+  auditDisclosureRoundtrip,
+  dispatchKey,
+  dispatchPointerTap,
+  formatRoundtripReport,
+} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
@@ -2341,6 +2347,332 @@ describe('Tasks Global, Explore, list-detail drawer & keyboard CDP (task-183)', 
     } finally {
       while (heldMutations.length > 0) heldMutations.shift()!.reply(200, { ok: true });
       holdMutationPaths = new Set();
+      mockExtraTasks = [];
+    }
+  });
+
+  it('task-fw-e7dc8830aaba34c7: renders calm collapsed Auto-handling disclosure, keeps halted tasks in Stalled / Failed, 0px overflow & CLS <= 0.01', async () => {
+    const now = Date.now();
+    errors.length = 0;
+    mutations.length = 0;
+    emptyNeedsYou = false;
+    mockExtraTasks = [
+      {
+        id: 't-ah-worker', title: 'Long-running worker task', status: 'in_progress', priority: 1, version: 2,
+        areas: ['tasks'], dispatched_worker: 'agent:worker-long', active_form: 'Running suite',
+        updated_at: now - 2_400_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'long_running', label: 'Long-running',
+          summary: 'Still running — no task update for 40m (30m threshold)',
+          unblocks_count: 1, since_ms: now - 2_400_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_progress', label: 'Long-running', sla_ms: 1_800_000, actor: 'agent:worker-long', actor_state: 'working', actor_tool: 'run_shell_command' },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-rev', title: 'Long-running reviewer task', status: 'in_review', priority: 1, version: 3,
+        areas: ['ui'], dispatched_reviewer: 'agent:rev-long',
+        updated_at: now - 2_400_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'long_running', label: 'Long-running review',
+          summary: 'Still in review — no task update for 40m (30m threshold)',
+          unblocks_count: 0, since_ms: now - 2_400_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'in_review', label: 'Long-running review', sla_ms: 1_800_000, actor: 'agent:rev-long', actor_state: 'working', actor_tool: 'read_file' },
+          inline_actions: ['defer', 'park'],
+        },
+      },
+      {
+        id: 't-ah-retry', title: 'Auto-retrying dispatch task', status: 'in_progress', priority: 2, version: 4,
+        areas: ['swarm'], updated_at: now - 2_100_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'auto_retrying', label: 'Auto-retrying',
+          summary: 'Queued for automatic retry (1 of 2 attempts failed)',
+          unblocks_count: 0, since_ms: now - 2_100_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'dispatch', label: 'Auto-retrying', cause: 'transient exit 1', count: 1, limit: 2 },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-rebase', title: 'Auto-rebasing peeled task', status: 'in_progress', priority: 1, version: 5,
+        areas: ['ui'], change: { pending_change: 'chg-55', peel_count: 2, conflict_files: ['ui/src/api.rs'] },
+        updated_at: now - 900_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'auto_rebasing', label: 'Auto-rebasing',
+          summary: 'Rebasing automatically after 2 merge-train conflicts',
+          unblocks_count: 0, since_ms: now - 900_000, stall_kind: 'conflict_peeled',
+          stall: { stage: 'merge_train', label: 'Auto-rebasing', count: 2, limit: 2, conflict_files: ['ui/src/api.rs'], actor: 'agent:worker-rb', actor_state: 'working' },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-ah-land', title: 'Approved awaiting merge train', status: 'approved', priority: 2, version: 6,
+        areas: ['store'], change: { pending_change: 'chg-77', batch_id: '83', batch_phase: 'assembling/verifying', conflict_files: [] },
+        updated_at: now - 1_500_000, attention_reason: null, attention: null,
+        auto_handling: {
+          kind: 'auto_landing', label: 'Auto-landing',
+          summary: 'In merge train batch #83 (assembling/verifying)',
+          unblocks_count: 0, since_ms: now - 1_500_000, stall_kind: 'idle_past_sla',
+          stall: { stage: 'approved', label: 'Auto-landing', sla_ms: 900_000 },
+          inline_actions: ['defer', 'park'],
+        },
+      },
+      {
+        id: 't-halt-co', title: 'Circuit-open halted task', status: 'todo', priority: 1, version: 7,
+        tags: ['task', 'status:todo', 'circuit-open'], circuit_open: true, areas: ['swarm'],
+        updated_at: now - 300_000, attention_reason: 'stalled', auto_handling: null,
+        attention: {
+          reason: 'stalled', ask: 'Stopped after 2 of 2 worker attempts: step cap',
+          unblocks_count: 0, since_ms: now - 300_000, stall_kind: 'retry_capped',
+          stall: { stage: 'dispatch', label: 'Dispatch failed', cause: 'step cap', count: 2, limit: 2, circuit_open: true, actor: 'agent:worker-dead', actor_state: 'offline' },
+          inline_actions: ['retry', 'park', 'defer'],
+        },
+      },
+      {
+        id: 't-halt-ext', title: 'External-blocked halted task', status: 'blocked', blocked_kind: 'external',
+        blocked_reason: 'Upstream registry timeout', priority: 1, version: 2, areas: ['ui'],
+        updated_at: now - 400_000, attention_reason: 'stalled', auto_handling: null,
+        attention: {
+          reason: 'stalled', ask: 'Blocked on an external failure',
+          unblocks_count: 1, since_ms: now - 400_000, stall_kind: 'retry_capped',
+          stall: { stage: 'external', label: 'External failure', cause: 'Upstream registry timeout' },
+          inline_actions: ['unblock', 'retry', 'park', 'defer'],
+        },
+      },
+    ];
+    try {
+      await send('Emulation.setDeviceMetricsOverride', { width: 443, height: 862, deviceScaleFactor: 2, mobile: true });
+      await send('Page.navigate', { url: `${origin}/?view=tasks&tab=global` });
+      await waitFor(`Boolean(document.querySelector('[data-part="auto-handling-toggle"]') && document.querySelector('[data-bucket="stalled"] [data-task-id="t-halt-co"]'))`, 'auto-handling disclosure and halted bucket rendered');
+
+      // Measure post-render non-input CLS while settled and across expand/collapse.
+      await evalJs(`(() => {
+        window.__ahCls = 0;
+        const po = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) { if (!e.hadRecentInput) window.__ahCls += e.value; }
+        });
+        po.observe({ type: 'layout-shift', buffered: false });
+      })()`);
+      await evalJs(`new Promise((r) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 150))`);
+
+      const initial = await evalJs<{
+        stalledIds: string[];
+        stalledCount: string;
+        stalledHead: string;
+        autoExpanded: string | null;
+        autoText: string;
+        autoBadgeTone: string;
+        autoCards: number;
+        insideNeedsYou: boolean;
+        stageBadges: { id: string; text: string; tone: string }[];
+      }>(`(() => {
+        const sb = document.querySelector('[data-bucket="stalled"]');
+        const ah = document.querySelector('[data-part="auto-handling"]');
+        const tog = ah?.querySelector('[data-part="auto-handling-toggle"]');
+        const stageBadges = ['t-ah-worker', 't-ah-rev', 't-ah-retry', 't-ah-rebase'].map((id) => {
+          const b = document.querySelector('[data-stage] [data-task-id="' + id + '"] [data-part="auto-handling-badge"]');
+          return { id, text: b?.textContent?.trim() ?? '', tone: b?.tone ?? '' };
+        });
+        return {
+          stalledIds: [...(sb?.querySelectorAll('[data-task-id]') ?? [])].map((e) => e.dataset.taskId).sort(),
+          stalledCount: sb?.querySelector('.imp-tasks-bucket-head imp-badge')?.textContent?.trim() ?? '',
+          stalledHead: sb?.querySelector('.imp-tasks-bucket-head')?.textContent?.trim() ?? '',
+          autoExpanded: tog?.getAttribute('aria-expanded') ?? null,
+          autoText: tog?.textContent?.trim() ?? '',
+          autoBadgeTone: tog?.querySelector('imp-badge')?.tone ?? '',
+          autoCards: ah?.querySelectorAll('[data-task-id]').length ?? 0,
+          insideNeedsYou: Boolean(ah?.closest('[data-part="needs-you"]')),
+          stageBadges,
+        };
+      })()`);
+      assert.deepEqual(initial.stalledIds, ['t-halt-co', 't-halt-ext', 't-stall']);
+      assert.equal(initial.stalledCount, '3');
+      assert.ok(initial.stalledHead.includes('Action needed'));
+      assert.equal(initial.autoExpanded, 'false');
+      assert.ok(initial.autoText.includes('Auto-handling') && initial.autoText.includes('5') && initial.autoText.includes('No action needed'));
+      assert.equal(initial.autoBadgeTone, 'info');
+      assert.equal(initial.autoCards, 0);
+      assert.equal(initial.insideNeedsYou, false);
+      assert.deepEqual(initial.stageBadges, [
+        { id: 't-ah-worker', text: 'Long-running', tone: 'info' },
+        { id: 't-ah-rev', text: 'Long-running review', tone: 'info' },
+        { id: 't-ah-retry', text: 'Auto-retrying', tone: 'info' },
+        { id: 't-ah-rebase', text: 'Auto-rebasing', tone: 'info' },
+      ]);
+      const cls = await evalJs<number>(`window.__ahCls`);
+      assert.ok(cls <= 0.01, `CLS=${cls} > 0.01`);
+
+      const auditVp = async (width: number, height: number, mobile: boolean, tag: string) => {
+        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: mobile ? 2 : 1, mobile });
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const g = await evalJs<{ docOv: number; scOv: number; small: string[] }>(`(() => {
+          const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+          const els = [
+            ...document.querySelectorAll('[data-part="auto-handling-toggle"]'),
+            ...document.querySelectorAll('[data-part="auto-handling"] .imp-tasks-options-row > imp-button'),
+            ...document.querySelectorAll('[data-part="auto-handling-banner"] .imp-tasks-options-row > imp-button'),
+            ...document.querySelectorAll('[data-bucket="stalled"] .imp-tasks-options-row > imp-button'),
+          ];
+          const small = [];
+          for (const el of els) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (${mobile} && (r.width < 43.5 || r.height < 43.5)) {
+              small.push((el.dataset.part || el.dataset.action || el.tagName) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+            }
+          }
+          return {
+            docOv: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            scOv: sc ? sc.scrollWidth - sc.clientWidth : 0,
+            small,
+          };
+        })()`);
+        assert.ok(g.docOv <= 0, `${tag} docOv=${g.docOv}`);
+        assert.ok(g.scOv <= 0, `${tag} scOv=${g.scOv}`);
+        assert.deepEqual(g.small, [], `${tag} touch targets < 44px`);
+      };
+
+      await auditVp(375, 812, true, 'ah-collapsed-375');
+      await auditVp(443, 862, true, 'ah-collapsed-443');
+      if (process.env['IMP_AH_SHOT_DIR']) {
+        mkdirSync(process.env['IMP_AH_SHOT_DIR'], { recursive: true });
+        await evalJs(`document.querySelector('[data-part="auto-handling"]').scrollIntoView({ block: 'center' })`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${process.env['IMP_AH_SHOT_DIR']}/ah-collapsed-443.png`, Buffer.from(s.data, 'base64'));
+      }
+
+      // Trusted disclosure round-trip (tap, re-tap close, Enter/Space, focus restore, 0 residue)
+      // across coarse mobile (443x862, 375x812) and desktop (1440x900), then reopen via inner-chevron tap.
+      const ahToggleSel = '[data-part="auto-handling-toggle"]';
+      const tapCenter = async (selector: string, modality: 'mouse' | 'touch') => {
+        const pt = await evalJs<{ x: number; y: number }>(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(r))`);
+        await dispatchPointerTap({ send }, pt, modality);
+      };
+      await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      const rt443 = await auditDisclosureRoundtrip({ send }, {
+        label: 'auto-handling-443-touch',
+        triggerSelector: ahToggleSel,
+        modality: 'touch',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rt443.ok, true, formatRoundtripReport(rt443));
+      await auditVp(375, 812, true, 'ah-rt-375');
+      const rt375 = await auditDisclosureRoundtrip({ send }, {
+        label: 'auto-handling-375-touch',
+        triggerSelector: ahToggleSel,
+        modality: 'touch',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rt375.ok, true, formatRoundtripReport(rt375));
+      await auditVp(1440, 900, false, 'ah-rt-1440');
+      await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      const rt1440 = await auditDisclosureRoundtrip({ send }, {
+        label: 'auto-handling-1440-mouse',
+        triggerSelector: ahToggleSel,
+        modality: 'mouse',
+        hitTarget: 'icon',
+        keyboard: true,
+      });
+      assert.equal(rt1440.ok, true, formatRoundtripReport(rt1440));
+
+      // Reopen Auto-handling disclosure via trusted touch tap on its inner chevron and verify calm info cards.
+      await auditVp(443, 862, true, 'ah-reopen-443');
+      await send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      await tapCenter(`${ahToggleSel} .imp-tasks-chevron`, 'touch');
+      await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await waitFor(`document.querySelectorAll('[data-part="auto-handling"] [data-task-id]').length === 5`, '5 auto-handling cards expanded');
+      assert.equal(await evalJs<string>(`document.querySelector('${ahToggleSel}')?.getAttribute('aria-expanded') ?? ''`), 'true');
+      const expanded = await evalJs<{
+        ids: string[];
+        dangerBadges: number;
+        primaryBtns: number;
+        nonInfoBoxes: number;
+        allNoAction: boolean;
+      }>(`(() => {
+        const ah = document.querySelector('[data-part="auto-handling"]');
+        const cards = [...ah.querySelectorAll('[data-task-id]')];
+        return {
+          ids: cards.map((c) => c.dataset.taskId).sort(),
+          dangerBadges: [...ah.querySelectorAll('imp-badge')].filter((b) => b.tone === 'danger').length,
+          primaryBtns: [...ah.querySelectorAll('imp-button')].filter((b) => b.variant === 'primary').length,
+          nonInfoBoxes: [...ah.querySelectorAll('.imp-tasks-stall')].filter((b) => b.dataset.tone !== 'info').length,
+          allNoAction: cards.every((c) => c.textContent.includes('No action needed')),
+        };
+      })()`);
+      assert.deepEqual(expanded.ids, ['t-ah-land', 't-ah-rebase', 't-ah-retry', 't-ah-rev', 't-ah-worker']);
+      assert.equal(expanded.dangerBadges, 0);
+      assert.equal(expanded.primaryBtns, 0);
+      assert.equal(expanded.nonInfoBoxes, 0);
+      assert.equal(expanded.allNoAction, true);
+
+      await auditVp(375, 812, true, 'ah-expanded-375');
+      await auditVp(443, 862, true, 'ah-expanded-443');
+      if (process.env['IMP_AH_SHOT_DIR']) {
+        await evalJs(`document.querySelector('[data-part="auto-handling"]').scrollIntoView({ block: 'start' })`);
+        await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${process.env['IMP_AH_SHOT_DIR']}/ah-expanded-443.png`, Buffer.from(s.data, 'base64'));
+      }
+      await auditVp(1440, 900, false, 'ah-expanded-1440');
+
+      // Open detail for auto-rebasing task via trusted click on Details -> calm banner, no danger badges, no Stalled / Failed.
+      await tapCenter('[data-part="auto-handling"] [data-task-id="t-ah-rebase"] [data-action="inspect"]', 'mouse');
+      await waitFor(`Boolean(document.querySelector('#pane-task-detail [data-part="auto-handling-banner"]'))`, 'auto-handling detail banner');
+      const detInfo = await evalJs<{ hasAtt: boolean; tone: string; title: string; dangerBadges: number; primaryBtns: number }>(`(() => {
+        const d = document.querySelector('#pane-task-detail');
+        const b = d.querySelector('[data-part="auto-handling-banner"]');
+        return {
+          hasAtt: Boolean(d.querySelector('[data-part="attention-badge"]')),
+          tone: b?.dataset.tone ?? '',
+          title: b?.querySelector('.imp-tasks-section-label')?.textContent?.trim() ?? '',
+          dangerBadges: [...d.querySelectorAll('imp-badge')].filter((x) => x.tone === 'danger').length,
+          primaryBtns: [...(b?.querySelectorAll('imp-button') ?? [])].filter((x) => x.variant === 'primary').length,
+        };
+      })()`);
+      assert.deepEqual(detInfo, {
+        hasAtt: false,
+        tone: 'info',
+        title: 'Auto-rebasing \u2014 no action needed',
+        dangerBadges: 0,
+        primaryBtns: 0,
+      });
+      await auditVp(1440, 900, false, 'ah-detail-1440');
+      if (process.env['IMP_AH_SHOT_DIR']) {
+        const s = await send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${process.env['IMP_AH_SHOT_DIR']}/ah-detail-1440.png`, Buffer.from(s.data, 'base64'));
+      }
+
+      // Escape closes the auto-handling detail pane and restores focus to the originating auto-handling card.
+      await dispatchKey({ send }, 'Escape');
+      await waitFor(`document.querySelector('#pane-task-detail').hidden === true`, 'auto-handling detail closed on Escape');
+      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+      assert.equal(await evalJs<string>(`document.activeElement?.dataset?.navKey ?? ''`), 'auto:t-ah-rebase');
+
+      // Filter parity: ?filter=needs_you hides Auto-handling and retains only halted Stalled / Failed cards.
+      await evalJs(`window.__t183.setParams({ view: 'tasks', tab: 'global', filter: 'needs_you', task: '' })`);
+      await waitFor(`!document.querySelector('[data-part="auto-handling"]')`, 'auto-handling hidden under filter=needs_you');
+      assert.equal(await evalJs<number>(`document.querySelectorAll('[data-bucket="stalled"] [data-task-id]').length`), 3);
+
+      // Halted circuit-open task's 1-tap Retry still dispatches PATCH -> todo.
+      await evalJs(`document.querySelector('[data-bucket="stalled"] [data-task-id="t-halt-co"] [data-action="retry"]').click()`);
+      for (let i = 0; i < 40 && !mutations.some((m) => m.path === '/api/tasks/t-halt-co'); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const retryMut = mutations.find((m) => m.path === '/api/tasks/t-halt-co');
+      assert.ok(retryMut, 'halted task Retry sent PATCH');
+      assert.equal(retryMut.method, 'PATCH');
+      assert.equal(retryMut.body['status'], 'todo');
+      assert.deepEqual(errors, []);
+    } finally {
+      await send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
       mockExtraTasks = [];
     }
   });

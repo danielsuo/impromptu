@@ -727,6 +727,7 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       oneWayGated: boolean;
       confirmOpenedForTool: boolean;
       chordOpenedOmnibox: boolean;
+      chordSwitchedView: boolean;
       survivedTransientOffline: boolean;
       offlineConfirmRejected: boolean;
       quarantine: { code: string; detail: string; state: string };
@@ -841,6 +842,21 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
       const chordOpenedOmnibox = Boolean(wb.omnibox.element.hasAttribute('open') || document.activeElement && wb.omnibox.element.contains(document.activeElement));
       wb.omnibox.element.closeModal();
 
+      // Forwarded imp-frame-chord Mod+2 switches to the 2nd pinned view and Mod+1 returns cleanly.
+      const pinned = [...wb.nav.pinned.peek()];
+      frame.dispatchEvent(new CustomEvent('imp-frame-chord', {
+        bubbles: true,
+        composed: true,
+        detail: { frameId: 'f1', chord: 'Mod+2', dir: 'prev' },
+      }));
+      const afterMod2 = wb.view.peek();
+      frame.dispatchEvent(new CustomEvent('imp-frame-chord', {
+        bubbles: true,
+        composed: true,
+        detail: { frameId: 'f1', chord: 'Mod+1', dir: 'prev' },
+      }));
+      const chordSwitchedView = pinned.length >= 2 && afterMod2 === pinned[1] && wb.view.peek() === pinned[0];
+
       // Transient live -> offline keeps the already-mounted <imp-frame> connected and ready,
       // while offline frameBridge.confirm fails closed.
       window.dispatchEvent(new Event('offline'));
@@ -923,6 +939,7 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
         oneWayGated: Boolean(!dangerRes.ok && dangerRes.code === 'E_CANCELLED'),
         confirmOpenedForTool,
         chordOpenedOmnibox,
+        chordSwitchedView,
         survivedTransientOffline,
         offlineConfirmRejected,
         quarantine,
@@ -964,6 +981,7 @@ describe('Workbench frame_host real-server CDP suite (task-309)', { skip: SKIP }
     assert.equal(live.oneWayGated, true);
     assert.equal(live.confirmOpenedForTool, true);
     assert.equal(live.chordOpenedOmnibox, true);
+    assert.equal(live.chordSwitchedView, true, 'forwarded imp-frame-chord Mod+2/Mod+1 must switch pinned views');
     assert.equal(live.survivedTransientOffline, true);
     assert.equal(live.offlineConfirmRejected, true);
     assert.deepEqual(live.quarantine, {

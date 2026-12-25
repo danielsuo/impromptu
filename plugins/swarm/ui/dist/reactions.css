@@ -13,23 +13,14 @@
     }
 
     .imp-message-header:has(> .swarm-reactions[data-empty='false']) {
-      row-gap: var(--imp-space-1);
-    }
-
-    .imp-message-author {
-      flex: 0 1 auto;
-      min-inline-size: 0;
-    }
-
-    .imp-message-time {
-      flex: none;
+      row-gap: var(--imp-space-0h);
     }
 
     .swarm-reactions {
       display: inline-flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: var(--imp-space-1);
+      gap: var(--imp-space-0h);
       min-inline-size: 0;
       max-inline-size: 100%;
       vertical-align: middle;
@@ -41,14 +32,12 @@
 
     .swarm-reactions-compact {
       grid-column: 2;
-      margin-block-start: var(--imp-space-0h);
     }
 
-    .swarm-rx-compact-time {
+    .swarm-reactions > time {
       flex: none;
       font-size: var(--imp-fs-2xs);
       color: var(--imp-fg-subtle);
-      font-variant-numeric: tabular-nums lining-nums;
       white-space: nowrap;
     }
 
@@ -134,7 +123,7 @@
     }
 
     :scope[data-has-actions='true'] .swarm-row-actions {
-      inset-inline-end: calc(0px - var(--imp-space-2));
+      inset-inline-end: calc(0px - var(--imp-space-1));
     }
 
     :scope:is(:focus-within, [data-rx-open='true']) .swarm-row-actions {
@@ -190,13 +179,23 @@
     :scope[data-unread-mention]::before {
       content: '@' / '';
       position: absolute;
-      inset-block-start: var(--imp-space-2);
-      inset-inline-start: var(--imp-space-1);
+      inset-block-start: calc(1.5rem + var(--imp-space-3));
+      inset-inline-start: var(--_p);
+      inline-size: 1.5rem;
+      text-align: center;
       color: var(--imp-warn);
       font-size: var(--imp-fs-2xs);
       font-weight: var(--imp-fw-semibold);
       line-height: 1;
       pointer-events: none;
+    }
+
+    :scope[data-compact]::before {
+      inset-block-start: calc(var(--imp-space-1) + var(--imp-space-0h));
+    }
+
+    :scope[data-compact]:is(:hover, :focus-within)::before {
+      opacity: 0;
     }
 
     :scope[data-has-mention] .swarm-entry-actions,
@@ -227,19 +226,22 @@
         outline: 2px solid Highlight;
       }
 
+      .swarm-mention-chip,
+      .swarm-link-chip {
+        border-color: ButtonText;
+      }
+
       .swarm-mention-chip[data-mention-self] {
         border-color: Highlight;
       }
     }
   }
 
-  @scope (.swarm-rx-scrim) {
-    :scope {
-      position: fixed;
-      inset: 0;
-      background: var(--imp-scrim);
-      z-index: var(--imp-z-sheet);
-    }
+  .swarm-rx-scrim {
+    position: fixed;
+    inset: 0;
+    background: var(--imp-scrim);
+    z-index: var(--imp-z-sheet);
   }
 
   @scope (.swarm-rx-bar) {
@@ -252,11 +254,11 @@
       border-radius: var(--imp-radius-full);
       box-shadow: var(--imp-shadow-2);
       z-index: var(--imp-z-float);
-      max-inline-size: calc(100dvw - var(--imp-space-4));
+      max-inline-size: calc(100dvi - var(--imp-space-4));
       overflow: hidden;
     }
 
-    .swarm-rx-quick {
+    button {
       flex: none;
       inline-size: 2.25rem;
       block-size: 2.25rem;
@@ -270,12 +272,12 @@
       transition: transform var(--imp-duration-fast) var(--imp-ease-spring);
     }
 
-    .swarm-rx-quick:hover {
+    button:hover {
       background: var(--imp-state-hover);
       transform: scale(1.12);
     }
 
-    .swarm-rx-quick[aria-pressed='true'] {
+    button[aria-pressed='true'] {
       background: var(--imp-accent-soft);
       border-color: var(--imp-accent);
       color: var(--imp-on-accent-soft);
@@ -287,7 +289,7 @@
       font-size: var(--imp-fs-sm);
     }
 
-    .swarm-rx-quick:focus-visible {
+    button:focus-visible {
       outline-offset: -2px;
     }
 
@@ -309,13 +311,13 @@
     :scope {
       display: flex;
       flex-direction: column;
-      inline-size: min(20.5rem, 100dvw - var(--imp-space-4));
+      inline-size: min(20.5rem, 100dvi - var(--imp-space-4));
       block-size: min(22.5rem, 100dvh - var(--imp-space-4));
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-lg);
       box-shadow: var(--imp-shadow-3);
-      z-index: var(--imp-z-sheet);
       overflow: hidden;
+      z-index: var(--imp-z-sheet);
     }
 
     :scope[data-mode='sheet'] {
@@ -347,7 +349,7 @@
       padding: var(--imp-space-2) var(--imp-space-3);
     }
 
-    .swarm-rx-search-wrap {
+    label {
       flex: auto;
       display: flex;
       align-items: center;
@@ -361,13 +363,13 @@
       color: var(--imp-fg-muted);
     }
 
-    .swarm-rx-search-wrap:focus-within {
+    label:focus-within {
       border-color: var(--imp-accent);
       background: var(--imp-surface-2);
       color: var(--imp-fg);
     }
 
-    .swarm-rx-search {
+    input {
       flex: auto;
       min-inline-size: 0;
       min-block-size: 0;
@@ -499,7 +501,7 @@
       white-space: nowrap;
     }
 
-    .swarm-rx-empty {
+    p {
       margin: var(--imp-space-6) 0;
       text-align: center;
       color: var(--imp-fg-muted);
@@ -567,19 +569,6 @@
     @media (hover: hover) and (pointer: fine) {
       :scope:hover {
         text-decoration: underline;
-      }
-    }
-  }
-
-  @scope (.swarm-prov-pill) {
-    @media (any-pointer: coarse) {
-      :scope,
-      a { position: relative; }
-
-      :scope::before {
-        content: '';
-        position: absolute;
-        inset: calc((100% - var(--imp-touch-min)) / 2) 0;
       }
     }
   }

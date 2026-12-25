@@ -2129,6 +2129,7 @@ function createStateFeed(
     readonly httpSource?: HttpQuotaFeedSource | null;
     readonly optDefault?: DefaultOverlay;
     readonly syncHttpWindow?: boolean;
+    readonly isHidden?: () => boolean;
   },
 ): StateFeed {
   const normInitial = normalizeWindowId(opts.initialWindow);
@@ -2198,7 +2199,7 @@ function createStateFeed(
   const tickSig = signal<number>(0);
   if (opts.tickMs > 0 && !lifeSignal.aborted) {
     const timer = setInterval(() => {
-      if (!lifeSignal.aborted) tickSig.value += 1;
+      if (!lifeSignal.aborted && !opts.isHidden?.()) tickSig.value += 1;
     }, opts.tickMs);
     lifeSignal.addEventListener('abort', () => clearInterval(timer), { once: true });
   }
@@ -3659,6 +3660,9 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
           ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
           httpSource,
           optDefault: sharedOpt,
+          isHidden: () =>
+            root.ownerDocument?.visibilityState === 'hidden'
+            || (typeof root.closest === 'function' && Boolean(root.closest('[hidden],[data-pane-inactive="true"]'))),
         });
       const refreshing = signal(false);
       const taint = watchRootTaint(root, Boolean(opts?.readOnly), ctx.signal);
@@ -3734,6 +3738,9 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
         ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
         httpSource,
         optDefault: sharedOpt,
+        isHidden: () =>
+          root.ownerDocument?.visibilityState === 'hidden'
+          || (typeof root.closest === 'function' && Boolean(root.closest('[hidden],[data-pane-inactive="true"]'))),
       });
       const refreshing = signal(false);
 

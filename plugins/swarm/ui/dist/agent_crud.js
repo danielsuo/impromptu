@@ -3,160 +3,161 @@
 import '@imp/components/dialog.js';
 import '@imp/components/menu.js';
 import '@imp/components/select.js';
-import {defineButton} from '@imp/components/button.js';
-import {defineCallout} from '@imp/components/callout.js';
-import {defineCheckbox} from '@imp/components/checkbox.js';
-import {defineField} from '@imp/components/field.js';
-import {defineInput} from '@imp/components/input.js';
-import {defineStack} from '@imp/components/stack.js';
-import {defineTextarea} from '@imp/components/textarea.js';
-import {createWorkingToasts,showToast} from '@imp/components/toast.js';
-import {createImpClient,getDefaultImpClient} from '@imp/core/host/client.js';
-import {agentOrPoolApiPath,createAgentDeleteDialog,parseAgentLifecycle} from './agent_lifecycle.js';
-import {fetchSwarmSnap,getSharedOfflineCache,invalidateSwarmGet,peekSwarmSnap,singleFlightGet,wipeSwarmAuth,} from './channel_mute.js';
-import {parseRolePoolMutation,parseRolePools,} from './role_pool.js';
-export const BUILTIN_AGENT_TYPES = Object.freeze(['lead','chat','reviewer','service','worker']);
-export const RESERVED_AGENT_IDS = new Set(['admin','agent','all','any','auto','bulk','default','editor','human','me','new','none','null','owner','role','root','self','store','supervisor','system','unknown','user',]);
-const MANAGED_TAGS=new Set(['actor','agent','human','offline','retired','standing','user_created','ephemeral','tool','disabled','pinned',]);
-const MANAGED_TAG_PREFIXES=['role:','model:','host:','ephemeral_for:','spawned_by:','status:'];
-const MAX_AGENT_ID_LEN=64;
-const MAX_AGENT_TYPE_DEPTH=8;
-const MAX_AGENT_TYPE_ID_LEN=123;
-const DEFAULT_AGENT_TYPE_UI_ORDER=100;
-const AGENT_TYPE_SEG_RE=/^[a-z][a-z0-9_-]{0,63}$/;
-const RESERVED_AGENT_TYPE_IDS=new Set(['owner','admin','editor','revoked']);
-const MAX_CUSTOM_TAGS=32;
-const MODEL_FILTER_THRESHOLD=10;
-export const EMPTY_MODEL_CATALOG = Object.freeze({models: Object.freeze([]),defaultModel: null,sourcePlugins: Object.freeze([]),loaded: false,error: null,});
-function isObj(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
-function asStr(v){return typeof v==='string'?v.trim():'';}
-export function isAgentTypeId(raw){if(!raw||raw.length>MAX_AGENT_TYPE_ID_LEN||RESERVED_AGENT_TYPE_IDS.has(raw))
-return false;const segs=raw.split('/');return segs.length<=MAX_AGENT_TYPE_DEPTH&&segs.every((s)=>AGENT_TYPE_SEG_RE.test(s));}
-function normalizeAgentTypes(items){const byId=new Map();for(const item of items){if(!isObj(item)||typeof item['id']!=='string')
-continue;const id=item['id'];if(!isAgentTypeId(id)||byId.has(id))
-continue;const ord=item['ui_order'];byId.set(id,{id,ui_order: typeof ord==='number'&&Number.isFinite(ord)?ord:(id==='lead'?0:DEFAULT_AGENT_TYPE_UI_ORDER),supervisor: item['supervisor']===true,builtin: item['builtin']===true,});}
-return[...byId.values()].sort((a,b)=>a.ui_order!==b.ui_order?(a.ui_order<b.ui_order?-1:1):(a.id<b.id?-1:1));}
-export function parseAgentTypesResponse(raw){return isObj(raw)&&Array.isArray(raw['agent_types'])?normalizeAgentTypes(raw['agent_types']):[];}
-export function buildAgentTypeOptions(agentTypes,currentType=''){const registered=normalizeAgentTypes(agentTypes).map((t)=>t.id);const base=registered.length>0?registered:BUILTIN_AGENT_TYPES;const cur=currentType.trim();const opts=isAgentTypeId(cur)&&!base.includes(cur)?[{value: cur,label: `${cur} (current)`}]:[];for(const id of base)
-opts.push({value: id,label: id});return opts;}
-export function isManagedAgentTag(tag){const low=tag.trim().toLowerCase();return MANAGED_TAGS.has(low)||MANAGED_TAG_PREFIXES.some((p)=>low.startsWith(p));}
-export function extractCustomTags(tags){return tags.map((t)=>t.trim()).filter((t)=>t.length>0&&!isManagedAgentTag(t));}
-export function parseCustomTags(raw){const seen=new Set();const parts=raw.split(',');for(const part of parts){const t=part.trim();if(!t)
+import {defineButton as se} from '@imp/components/button.js';
+import {defineCallout as oe} from '@imp/components/callout.js';
+import {defineCheckbox as ue} from '@imp/components/checkbox.js';
+import {defineField as ae} from '@imp/components/field.js';
+import {defineInput as fe} from '@imp/components/input.js';
+import {defineStack as le} from '@imp/components/stack.js';
+import {defineTextarea as ce} from '@imp/components/textarea.js';
+import {createWorkingToasts as w,showToast as te} from '@imp/components/toast.js';
+import {createImpClient as g,getDefaultImpClient as y} from '@imp/core/host/client.js';
+import {agentOrPoolApiPath as a,createAgentDeleteDialog as he,parseAgentLifecycle as l} from './agent_lifecycle.js';
+import {fetchSwarmSnap as k,getSharedOfflineCache as x,invalidateSwarmGet as v,peekSwarmSnap as c,singleFlightGet as j,wipeSwarmAuth as q,} from './channel_mute.js';
+import {parseRolePoolMutation as z,parseRolePools as f,} from './role_pool.js';
+const u=Object.freeze(['lead','chat','reviewer','service','worker']);
+const s=new Set(['admin','agent','all','any','auto','bulk','default','editor','human','me','new','none','null','owner','role','root','self','store','supervisor','system','unknown','user']);
+const n=new Set(['actor','agent','human','offline','retired','standing','user_created','ephemeral','tool','disabled','pinned']);
+const p=['role:','model:','host:','ephemeral_for:','spawned_by:','status:'];
+const r=64;
+const E=8;
+const T=123;
+const N=100;
+const R=/^[a-z][a-z0-9_-]{0,63}$/;
+const I=new Set(['owner','admin','editor','revoked']);
+const i=32;
+const pe=10;
+const e=Object.freeze({models: Object.freeze([]),defaultModel: null,sourcePlugins: Object.freeze([]),loaded: false,error: null});
+function m(v){return typeof v==='object'&&v!==null&&!Array.isArray(v);}
+function d(v){return typeof v==='string'?v.trim():''}
+function $(t){if(!t||t.length>T||I.has(t))
+return false;const e=t.split('/');return e.length<=E&&e.every((s)=>R.test(s));}
+function o(e){const r=new Map();for(const n of e){if(!m(n)||typeof n['id']!=='string')
+continue;const e=n['id'];if(!$(e)||r.has(e))
+continue;const t=n['ui_order'];r.set(e,{id: e,ui_order: typeof t==='number'&&Number.isFinite(t)?t:(e==='lead'?0:N),supervisor: n['supervisor']===true,builtin: n['builtin']===true});}
+return[...r.values()].sort((a,b)=>a.ui_order!==b.ui_order?(a.ui_order<b.ui_order?-1:1):(a.id<b.id?-1:1));}
+function de(e){return m(e)&&Array.isArray(e['agent_types'])?o(e['agent_types']):[]}
+function ve(i,s=''){const t=o(i).map((t)=>t.id);const n=t.length>0?t:u;const e=s.trim();const r=$(e)&&!n.includes(e)?[{value: e,label: `${e} (current)`}]:[];for(const e of n)
+r.push({value: e,label: e});return r}
+function ne(t){const e=t.trim().toLowerCase();return n.has(e)||p.some((p)=>e.startsWith(p));}
+function me(e){return e.map((t)=>t.trim()).filter((t)=>t.length>0&&!ne(t));}
+function ge(e){const n=new Set();const t=e.split(',');for(const e of t){const t=e.trim();if(!t)
 continue;if(t.length>64)
 return{tags: [],error: `Tag '${t}' exceeds 64 characters.`};if(/\s/.test(t))
-return{tags: [],error: `Tag '${t}' must not contain whitespace.`};if(isManagedAgentTag(t))
-return{tags: [],error: `Tag '${t}' is reserved and managed by the system.`};seen.add(t.toLowerCase());}
-if(seen.size>MAX_CUSTOM_TAGS)
-return{tags: [],error: `Maximum ${MAX_CUSTOM_TAGS} custom tags allowed.`};return{tags: [...seen].sort(),error: null};}
-export function validateAgentId(raw,existingIds=[]){if(!raw)
-return'Agent ID is required.';if(/\s/.test(raw))
-return'Agent ID must not contain whitespace.';if(raw.startsWith('@'))
-return"Omit the leading '@' prefix.";if(raw.includes(':'))
-return"Omit namespace prefixes such as 'agent:' and ':' characters.";if(raw.length>MAX_AGENT_ID_LEN)
-return`Agent ID must be ${MAX_AGENT_ID_LEN} characters or fewer.`;if(!/^[A-Za-z0-9]/.test(raw))
-return'Agent ID must start with an ASCII letter or digit.';if(!/^[A-Za-z0-9_-]+$/.test(raw))
-return"Use only ASCII letters, digits, '-' and '_'.";const low=raw.toLowerCase();if(RESERVED_AGENT_IDS.has(low))
-return`Agent ID '${raw}' is reserved.`;if(existingIds.some((id)=>id.toLowerCase()===low))
-return`Agent '${raw}' already exists.`;return null;}
-export function isAgentActive(agent,rawNode){if(agent.state==='offline')
-return false;const meta=rawNode&&isObj(rawNode.body['meta'])?rawNode.body['meta']:null;return agent.state==='working'||Boolean(agent.activeForm)||Boolean(agent.workingOn)||meta?.['active_turn']===true;}
-export function dedupeModelOptions(raw){const byId=new Map();for(const item of raw){const id=asStr(item.id);if(!id||item.available===false)
-continue;const source=asStr(item.source_plugin)||'plugin';const label=asStr(item.label)||id;const provider=asStr(item.provider);const prev=byId.get(id);const srcSet=new Set([...(prev?.sources??[]),...(item.sources??[]),source]);if(prev&&prev.source_plugin<=source){byId.set(id,{...prev,label: prev.label===prev.id&&label!==id?label:prev.label,...(prev.provider?{}:(provider?{provider}:{})),sources: [...srcSet].sort(),});}else{byId.set(id,{id,label: label===id&&prev&&prev.label!==prev.id?prev.label:label,source_plugin: source,...(provider?{provider}:(prev?.provider?{provider: prev.provider}:{})),...(item.tier?{tier: item.tier}:{}),...(item.status?{status: item.status}:{}),available: true,sources: [...srcSet].sort(),});}}
-return[...byId.values()].sort((a,b)=>{const pa=(a.provider??a.source_plugin).toLowerCase();const pb=(b.provider??b.source_plugin).toLowerCase();return pa.localeCompare(pb)||a.label.toLowerCase().localeCompare(b.label.toLowerCase())||a.id.localeCompare(b.id);});}
-function formatOptionLabel(m,compact,dupLabels){if(!m.label||m.label===m.id)
-return m.id;if(compact&&!dupLabels.has(m.label.toLowerCase()))
-return m.label;return`${m.label} (${m.id})`;}
-export function buildModelSelectEntries(models,currentModel,filterQuery='',compact=false){const deduped=dedupeModelOptions(models);const labelCounts=new Map();for(const m of deduped){const k=m.label.toLowerCase();labelCounts.set(k,(labelCounts.get(k)??0)+1);}
-const dupLabels=new Set([...labelCounts].filter(([,n])=>n>1).map(([k])=>k));const cur=currentModel.trim();const q=filterQuery.trim().toLowerCase();const inCatalog=cur.length>0&&deduped.some((m)=>m.id===cur);const hasCurrentUnregistered=cur.length>0&&!inCatalog;const matched=q?deduped.filter((m)=>m.id===cur||m.id.toLowerCase().includes(q)||m.label.toLowerCase().includes(q)||(m.provider??'').toLowerCase().includes(q)||m.source_plugin.toLowerCase().includes(q)):deduped;const groups=new Map();for(const m of matched){const g=m.provider&&m.provider!==m.source_plugin?`${m.provider} · ${m.source_plugin}`:(m.provider||m.source_plugin);const list=groups.get(g)??[];list.push({value: m.id,label: formatOptionLabel(m,compact,dupLabels)});groups.set(g,list);}
-const entries=[];if(hasCurrentUnregistered){entries.push({label: 'Current',options: [{value: cur,label: `${cur} (unregistered)`}],});}
-for(const[label,options]of groups){if(groups.size===1&&!hasCurrentUnregistered){entries.push(...options);}else{entries.push({label,options});}}
-return{entries,hasCurrentUnregistered,emptyCatalog: deduped.length===0,selectableCount: deduped.length,};}
-export function clampModelSelection(cat,preferred,mode,preservedModel=''){const deduped=dedupeModelOptions(cat.models);const preserved=mode==='create'?'':preservedModel.trim();if(deduped.length===0)
-return preserved;const allowed=new Set(deduped.map((m)=>m.id));if(preserved)
-allowed.add(preserved);const pref=preferred.trim();if(pref&&allowed.has(pref))
-return pref;if(mode!=='create')
-return preserved;const def=(cat.defaultModel??'').trim();if(def&&allowed.has(def))
-return def;return deduped[0]?.id??'';}
-const latestInlineModel=new WeakMap();
-export function syncInlineModelSelect(sel,row,cat,api,offline=false){const built=buildModelSelectEntries(cat.models,row.model,'',true);const externalNoModel=Boolean(row.isPool&&row.poolCommand&&!row.model);const poolReadOnly=Boolean(row.isPool&&(row.poolModelEditable===false||row.poolWritable===false||externalNoModel||!api.setRolePoolModel));const isDisabled=built.emptyCatalog||poolReadOnly||offline;sel.size='sm';sel.dataset['action']='change-agent-model';sel.dataset['agentId']=row.id;if(row.isPool){sel.dataset['pool']='true';sel.dataset['poolRole']=row.role;}else{delete sel.dataset['pool'];delete sel.dataset['poolRole'];}
-sel.dataset['emptyCatalog']=built.emptyCatalog?'true':'false';sel.setAttribute('aria-label',row.isPool?`Default model for @${row.role} pool`:`Model for @${row.id}`);sel.placeholder=externalNoModel?'External command':(built.emptyCatalog?'No models registered':'Select model');sel.options=built.entries;latestInlineModel.set(sel,row.model);if(!sel.loading)
-sel.value=row.model;sel.disabled=isDisabled||sel.loading;const readonlyReason=row.poolReadonlyReason||(externalNoModel?'External command pool has no configured model':'Config file is read-only');sel.title=offline?'Unavailable offline':externalNoModel?readonlyReason:(built.emptyCatalog?(row.model?`${row.model} — no enabled plugin registers models`:'No enabled plugin registers models'):(poolReadOnly?(row.model?`${row.model} — ${readonlyReason}`:readonlyReason):(built.hasCurrentUnregistered?`${row.model} (unregistered)`:(row.model||'Select model'))));return isDisabled;}
-export function commitInlineModelChange(sel,ev,sig,row,api,curModel,isDisabled,onSaved,onPoolSaved){if(sel.loading||sig.aborted)
-return;const nextModel=String(ev.detail?.value??sel.value).trim();if(!nextModel||nextModel===curModel||isDisabled){sel.value=curModel;return;}
-const isPool=Boolean(row.isPool&&api.setRolePoolModel);const label=isPool?'default model':'model';const target=isPool?row.role:row.id;const toasts=createWorkingToasts(sel.ownerDocument,sig);const wt=toasts.open(`Updating ${label} for @${target}\u2026`,nextModel);latestInlineModel.set(sel,curModel);sel.value=nextModel;sel.loading=true;sel.disabled=true;const finish=(err,status=0)=>{if(sig.aborted){toasts.dismiss(wt);return false;}
-sel.loading=false;sel.disabled=isDisabled;if(err!==null){sel.value=latestInlineModel.get(sel)??curModel;toasts.settle(wt,{tone: status===409?'warn':'danger',message: `Could not update ${label} for @${row.id}: ${err}`});return false;}
-return true;};let settled=false;const settle=(o)=>{settled=true;toasts.settle(wt,o);};const onErr=(e)=>{finish(e instanceof Error?e.message:String(e));};if(isPool){api.setRolePoolModel(row.role,nextModel,sig).then((res)=>{if(finish(res.ok?null:res.error,res.status)&&res.ok){onPoolSaved?.(res.data,settle);if(!settled)
-settle({tone: 'ok',message: `Updated default model for @${row.role} to ${nextModel}`});}},onErr);}else{api.setAgentModel(row.id,nextModel,sig).then((res)=>{if(finish(res.ok?null:res.error,res.status)&&res.ok){onSaved(res.data,settle);if(!settled)
-settle({tone: 'ok',message: `Updated model for @${row.id}`});}},onErr);}}
-export function catalogDigest(cat){return`${cat.loaded?1:0}:${cat.models.map((m)=>`${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;}
-export function syncRowModelControls(doc,slot,row,cat,api,offline,mkQuota){const sel=(slot.modelSel??=doc.createElement('imp-select'));slot.modelDis=syncInlineModelSelect(sel,row,cat,api,offline);if(!row.model)
-return[sel];const lbl=`View quota for ${row.model}`;let qBtn=slot.quotaBtn;if(!qBtn){qBtn=slot.quotaBtn=mkQuota(row.id,lbl);qBtn.className='swarm-agent-model-link';}else{qBtn.dataset['agentId']=row.id;qBtn.setAttribute('aria-label',lbl);qBtn.title=lbl;}
-qBtn.dataset['model']=row.model;qBtn.tone=row.poolRisk??'neutral';return[sel,qBtn];}
-export function createInlineModelSelect(doc,sig,row,cat,api,getCurrentModel,onSaved,onPoolSaved,offline=false){const sel=doc.createElement('imp-select');const isDisabled=syncInlineModelSelect(sel,row,cat,api,offline);const stop=(ev)=>{ev.stopPropagation();};sel.addEventListener('click',stop,{signal: sig});sel.addEventListener('dblclick',stop,{signal: sig});sel.addEventListener('keydown',(ev)=>{if(ev.key==='ArrowDown'||ev.key==='ArrowUp'||ev.key==='Enter'||ev.key===' '||(ev.key==='Escape'&&sel.open)){ev.stopPropagation();}},{signal: sig});sel.addEventListener('imp-change',(ev)=>{ev.stopPropagation();commitInlineModelChange(sel,ev,sig,row,api,getCurrentModel(),isDisabled,onSaved,onPoolSaved);},{signal: sig});return sel;}
-export function agentRecordToNode(rec){const id=asStr(rec.id).replace(/^agent:/,'');if(!id)
-return null;const body={spec: isObj(rec.spec)?rec.spec:{},meta: isObj(rec.meta)?rec.meta:{},};if(Array.isArray(rec.endpoints)&&rec.endpoints.length>0){body['endpoints']=rec.endpoints.map(String);}
-if(typeof rec.heartbeat_ms==='number'&&Number.isFinite(rec.heartbeat_ms)){body['heartbeat_ms']=rec.heartbeat_ms;}
-return{id: asStr(rec.actor_id)||`agent:${id}`,tags: Array.isArray(rec.tags)?rec.tags.map(String):['actor','agent'],owner: 'human:owner',body,version: typeof rec.version==='number'&&Number.isFinite(rec.version)?rec.version:1,updated_at: typeof rec.updated_at==='number'&&Number.isFinite(rec.updated_at)?rec.updated_at:Date.now(),deleted: false,};}
-export function readAgentEditableFields(agent,rawNode){const spec=rawNode&&isObj(rawNode.body['spec'])?rawNode.body['spec']:null;const meta=rawNode&&isObj(rawNode.body['meta'])?rawNode.body['meta']:null;const role=[asStr(spec?.['role']),agent.role.trim()].find(isAgentTypeId)??'worker';const keepAlive=typeof spec?.['keep_alive']==='boolean'?spec['keep_alive']:(rawNode?rawNode.tags.includes('standing')||!rawNode.tags.includes('ephemeral'):true);return{id: agent.id,role,model: agent.model,displayName: asStr(spec?.['display_name']??meta?.['display_name']),description: asStr(spec?.['description']??meta?.['description']),cwd: asStr(spec?.['cwd']??meta?.['cwd']),host: asStr(spec?.['host'])||agent.host,tags: extractCustomTags(rawNode?rawNode.tags:agent.tags),keepAlive,version: rawNode?rawNode.version:null,};}
-function parseCatalogResponse(raw){const obj=isObj(raw)?raw:{};const list=Array.isArray(obj['models'])?obj['models']:[];const parsed=[];for(const item of list){if(!isObj(item))
-continue;const id=asStr(item['id']);if(!id)
-continue;const provider=asStr(item['provider']);const tier=asStr(item['tier']);const status=asStr(item['status']);const sources=Array.isArray(item['sources'])?item['sources'].map(asStr).filter(Boolean):[];parsed.push({id,label: asStr(item['label'])||id,source_plugin: asStr(item['source_plugin'])||'plugin',...(provider?{provider}:{}),...(tier?{tier}:{}),...(status?{status}:{}),available: item['available']!==false,...(sources.length?{sources}:{}),});}
-const models=dedupeModelOptions(parsed);const srcPlugins=Array.isArray(obj['source_plugins'])?obj['source_plugins'].map(asStr).filter(Boolean):[...new Set(models.map((m)=>m.source_plugin))].sort();const def=asStr(obj['default_model']);return{models,defaultModel: def||null,sourcePlugins: srcPlugins,loaded: true,error: null};}
-export function createHttpAgentsApi(opts={}){const client=opts.client??(opts.fetch?createImpClient({fetch: opts.fetch}):null);const getCl=()=>client??(typeof globalThis.fetch==='function'?getDefaultImpClient():null);const getSid=()=>opts.getStoreId?.().trim()??'';const cacheOf=()=>opts.cache!==undefined?opts.cache:(opts.fetch?null:getSharedOfflineCache());const withStore=(path,extra)=>{const sp=new URLSearchParams(extra);const sid=getSid();if(sid&&sid!=='default')
-sp.set('store_id',sid);const qs=sp.toString();return qs?`${path}?${qs}`:path;};const call=async(method,url,body,signal,map)=>{if(method!=='GET'&&opts.isOffline?.()){return{ok: false,status: 0,error: 'Unavailable offline',code: 'E_OFFLINE_ONE_WAY'};}
-const activeClient=getCl();if(!activeClient)
-return{ok: false,status: 0,error: 'HTTP transport unavailable.'};const sid=getSid(),cache=cacheOf();try{let ok,status,text,json=null;if(method==='GET'){const r=await singleFlightGet(activeClient,url,{storeId: sid,signal,cache});ok=r.ok;status=r.status;text=r.text;json=r.json;}else{const doFetch=activeClient.fetch.bind(activeClient);const res=await doFetch(url,{method,cache: 'no-store',...(signal?{signal}:{}),headers: body!==undefined?{'content-type':'application/json',accept: 'application/json'}:{accept: 'application/json'},...(body!==undefined?{body: JSON.stringify(body)}:{}),});ok=res.ok;status=res.status;if(status===401)
-wipeSwarmAuth(cache,sid);text=await res.text();if(text){try{json=JSON.parse(text);}catch{json=null;}}
-if(ok){invalidateSwarmGet(activeClient,'/api/agents');invalidateSwarmGet(activeClient,'/api/roles/pools');}}
-if(!ok){const msg=(isObj(json)&&asStr(json['error']))||text.trim()||`Request failed (HTTP ${status})`;return{ok: false,status,error: msg};}
-return{ok: true,status,data: map(json)};}catch(err){return{ok: false,status: 0,error: err instanceof Error?err.message:String(err)};}};const mapMutation=(v)=>{const o=isObj(v)?v:{};const ag=isObj(o['agent'])?o['agent']:{id: asStr(o['principal'])};const warning=asStr(o['warning']);return{agent: ag,...(typeof o['spawned']==='boolean'?{spawned: o['spawned']}:{}),...(warning?{warning}:{}),};};const callSnap=(snapName,path,signal,map)=>fetchSwarmSnap({client: getCl(),url: withStore(path),snapName,storeId: getSid(),cache: cacheOf(),signal,map});return{peekModelCatalog: ()=>peekSwarmSnap(cacheOf(),'models_catalog',getSid(),parseCatalogResponse),getModelCatalog: (signal)=>callSnap('models_catalog','/api/models/catalog',signal,parseCatalogResponse),getAgentTypes: (signal)=>call('GET',withStore('/api/agents'),undefined,signal,parseAgentTypesResponse),createAgent: (input,signal)=>call('POST',withStore('/api/agents'),input,signal,mapMutation),updateAgent: (id,patch,signal)=>call('PATCH',withStore(`/api/agents/${encodeURIComponent(id)}`),patch,signal,mapMutation),setAgentModel: (id,model,signal)=>call('POST',withStore(`/api/agents/${encodeURIComponent(id)}/model`),{model},signal,mapMutation),deleteAgent: (id,delOpts,signal)=>call('DELETE',withStore(agentOrPoolApiPath(id),delOpts?.force?{force: 'true'}:undefined),undefined,signal,(v)=>{const o=isObj(v)?v:{};return{deleted: o['deleted']!==false,...(typeof o['was_active']==='boolean'?{was_active: o['was_active']}:{}),...(typeof o['was_online']==='boolean'?{was_online: o['was_online']}:{}),...(typeof o['cleaned_edges']==='number'?{cleaned_edges: o['cleaned_edges']}:{}),...(isObj(o['snapshot'])?{snapshot: parseRolePools(o['snapshot'])}:{}),};}),stopAgent: (id,stopOpts,signal)=>call('POST',withStore(`${agentOrPoolApiPath(id)}/stop`),stopOpts?.reason?{reason: stopOpts.reason}:{},signal,(v)=>parseAgentLifecycle(v,id,'stop')),resumeAgent: (id,signal)=>call('POST',withStore(`${agentOrPoolApiPath(id)}/resume`),{},signal,(v)=>parseAgentLifecycle(v,id,'resume')),peekRolePools: ()=>peekSwarmSnap(cacheOf(),'role_pools',getSid(),parseRolePools),getRolePools: (signal)=>callSnap('role_pools','/api/roles/pools',signal,parseRolePools),setRolePoolModel: (role,model,signal)=>call('POST',withStore(`/api/roles/pools/${encodeURIComponent(role.trim())}/model`),{model},signal,(v)=>parseRolePoolMutation(v,role,model)),};}
-function mkField(doc,label,control,hint=''){const f=doc.createElement('imp-field');f.label=label;if(hint)
-f.hint=hint;f.appendChild(control);return f;}
-function mkInput(doc,name,placeholder){const el=doc.createElement('imp-input');el.name=name;el.size='sm';el.placeholder=placeholder;el.dataset['field']=name;return el;}
-function mkActions(doc,...btns){const row=doc.createElement('imp-stack');row.direction='row';row.gap='2';row.justify='end';row.wrap=true;row.append(...btns);return row;}
-export function createAgentCrudController(doc,sig,deps){defineButton();defineCallout();defineCheckbox();defineField();defineInput();defineStack();defineTextarea();const formDlg=doc.createElement('imp-dialog');formDlg.dataset['part']='agent-form-dialog';formDlg.size='md';const form=doc.createElement('form');form.noValidate=true;const fields=doc.createElement('imp-stack');fields.gap='2';const errBox=doc.createElement('imp-callout');errBox.tone='danger';errBox.dataset['part']='form-error';errBox.hidden=true;const errText=doc.createElement('span');errBox.appendChild(errText);const idInput=mkInput(doc,'id','e.g. worker-docs');const idField=mkField(doc,'Agent ID',idInput,"Letters, digits, '-' or '_'; no '@' or 'agent:' prefix.");idField.required=true;const roleSelect=doc.createElement('imp-select');roleSelect.name='role';roleSelect.size='sm';roleSelect.dataset['field']='role';roleSelect.setAttribute('aria-label','Role');const roleField=mkField(doc,'Role',roleSelect);const modelStack=doc.createElement('imp-stack');modelStack.gap='1';const modelFilter=mkInput(doc,'model-filter','Filter registered models…');modelFilter.type='search';modelFilter.clearable=true;modelFilter.hidden=true;modelFilter.setAttribute('aria-label','Filter models');const modelSelect=doc.createElement('imp-select');modelSelect.name='model';modelSelect.size='sm';modelSelect.dataset['field']='model';modelSelect.setAttribute('aria-label','Model');modelStack.append(modelFilter,modelSelect);const modelField=mkField(doc,'Model',modelStack);const nameInput=mkInput(doc,'display_name','Optional human-friendly name');const nameField=mkField(doc,'Display name',nameInput);const descInput=doc.createElement('imp-textarea');descInput.name='description';descInput.rows=2;descInput.placeholder='Optional purpose or specialty notes';descInput.dataset['field']='description';const descField=mkField(doc,'Description',descInput);const cwdInput=mkInput(doc,'cwd','Optional working directory path');const cwdField=mkField(doc,'Working directory',cwdInput);const hostInput=mkInput(doc,'host','Optional host label');const hostField=mkField(doc,'Host',hostInput);const tagsInput=mkInput(doc,'tags','Comma-separated, e.g. rust, ui');const tagsField=mkField(doc,'Tags',tagsInput);const keepAliveChk=doc.createElement('imp-checkbox');keepAliveChk.dataset['field']='keep_alive';keepAliveChk.appendChild(doc.createTextNode('Keep alive (standing agent)'));const spawnChk=doc.createElement('imp-checkbox');spawnChk.dataset['field']='spawn';spawnChk.appendChild(doc.createTextNode('Start agent now (if a supervisor is online)'));const cancelBtn=doc.createElement('imp-button');cancelBtn.variant='ghost';cancelBtn.size='sm';cancelBtn.type='button';cancelBtn.dataset['action']='cancel-agent-form';cancelBtn.textContent='Cancel';const submitBtn=doc.createElement('imp-button');submitBtn.variant='primary';submitBtn.size='sm';submitBtn.type='submit';submitBtn.dataset['action']='submit-agent-form';submitBtn.textContent='Save';const metaFields=[nameField,descField,cwdField,hostField,tagsField,keepAliveChk];fields.append(errBox,idField,roleField,modelField,...metaFields,spawnChk,mkActions(doc,cancelBtn,submitBtn));form.appendChild(fields);formDlg.appendChild(form);let mode='create';let editing=null;let editingPoolRole=null;let busy=false;let agentTypes=[];let agentTypesStore='';let roleFetchSeq=0;let roleOptions=[];let roleOptionsKey='';const readStoreKey=()=>deps.getStoreId?.().trim()||'default';const applyRoleOptions=(preferred)=>{const preserved=mode==='edit'?(editing?.role??''):'';const opts=buildAgentTypeOptions(agentTypes,preserved);const key=opts.map((o)=>`${o.value}\0${o.label}`).join('\n');roleOptions=opts;if(key!==roleOptionsKey){roleOptionsKey=key;roleSelect.options=opts;}
-const has=(v)=>Boolean(v)&&opts.some((o)=>o.value===v);roleSelect.value=[preferred.trim(),preserved,'worker'].find(has)??opts[0]?.value??'';};applyRoleOptions('worker');const setFormError=(msg)=>{errText.textContent=msg;errBox.hidden=!msg;};const applyModelOptions=(cat,preferred)=>{const built=buildModelSelectEntries(cat.models,mode==='create'?'':(editing?.model??''),modelFilter.value);modelFilter.hidden=built.selectableCount<=MODEL_FILTER_THRESHOLD;modelSelect.options=built.entries;modelSelect.disabled=busy||built.emptyCatalog;modelSelect.dataset['emptyCatalog']=built.emptyCatalog?'true':'false';if(built.emptyCatalog){modelSelect.placeholder='No models registered';modelSelect.value=mode==='create'?'':(editing?.model??'');modelField.hint=mode==='create'?'No enabled plugin registers models. Enable a model plugin to choose a model.':'No enabled plugin registers models. Existing model is preserved.';}else{modelSelect.placeholder='Select a model';modelSelect.value=clampModelSelection(cat,preferred,mode,editing?.model??'');const srcNote=cat.sourcePlugins.length?`Registered by: ${cat.sourcePlugins.join(', ')}.`:'';modelField.hint=built.hasCurrentUnregistered?`Current model is no longer registered. ${srcNote}`.trim():srcNote;}
-if(mode==='model')
-submitBtn.disabled=busy||built.emptyCatalog||Boolean(deps.isOffline?.());};const setBusy=(next)=>{busy=next;const off=Boolean(deps.isOffline?.());formDlg.loading=next;submitBtn.loading=next;submitBtn.disabled=next||off||(mode==='model'&&modelSelect.dataset['emptyCatalog']==='true');submitBtn.title=off?'Unavailable offline':'';cancelBtn.disabled=next;};const openForm=(nextMode,initial,poolRole=null)=>{if(deps.isOffline?.()){showToast({document: doc,tone: 'warn',message: 'Unavailable offline'});return;}
-mode=nextMode;editing=initial;editingPoolRole=nextMode==='model'&&poolRole?poolRole:null;formDlg.dataset['mode']=nextMode;formDlg.dataset['pool']=editingPoolRole?'true':'false';formDlg.dataset['poolRole']=editingPoolRole??'';setFormError('');idField.error='';tagsField.error='';modelFilter.value='';setBusy(false);const isCreate=nextMode==='create';const isModelOnly=nextMode==='model';idField.hidden=isModelOnly;idInput.disabled=!isCreate;roleField.hidden=isModelOnly;for(const el of metaFields)
-el.hidden=isModelOnly;spawnChk.hidden=!isCreate;if(isCreate){formDlg.title='Add agent';formDlg.description='Register a new agent in the Store.';submitBtn.textContent='Create agent';idInput.value='';nameInput.value='';descInput.value='';cwdInput.value='';hostInput.value='';tagsInput.value='';keepAliveChk.checked=true;spawnChk.checked=false;}else if(initial){formDlg.title=isModelOnly?(editingPoolRole?`Change default model for @${editingPoolRole}`:`Change model for @${initial.id}`):`Edit @${initial.id}`;formDlg.description=isModelOnly?(editingPoolRole?`Updates the default model for newly spawned @${editingPoolRole} pool instances (hot-reloaded).`:'Updates the configured model immediately without resetting live status.'):'Update role, model, or configuration metadata.';submitBtn.textContent=isModelOnly?'Save model':'Save changes';idInput.value=initial.id;nameInput.value=initial.displayName;descInput.value=initial.description;cwdInput.value=initial.cwd;hostInput.value=initial.host;tagsInput.value=initial.tags.join(', ');keepAliveChk.checked=initial.keepAlive;}
-const storeKey=readStoreKey();if(storeKey!==agentTypesStore){agentTypes=[];agentTypesStore=storeKey;roleFetchSeq++;}
-if(!isModelOnly)
-applyRoleOptions(isCreate?'worker':(initial?.role??'worker'));const cat=deps.getCatalog();applyModelOptions(cat,initial?.model??'');formDlg.open=true;if(!isModelOnly&&deps.api.getAgentTypes){const seq=++roleFetchSeq;void deps.api.getAgentTypes(sig).then((res)=>{if(sig.aborted||seq!==roleFetchSeq||readStoreKey()!==storeKey||!res.ok)
-return;agentTypes=res.data;if(formDlg.open&&mode===nextMode&&editing?.id===initial?.id){applyRoleOptions(roleSelect.value||initial?.role||'worker');}});}
-void deps.refreshCatalog().then((fresh)=>{if(!sig.aborted&&formDlg.open&&mode===nextMode&&editing?.id===initial?.id){applyModelOptions(fresh,modelSelect.value||initial?.model||'');}});};const onModelFilter=(e)=>{const d=e.detail;if(typeof d?.value==='string'&&modelFilter.value!==d.value)
-modelFilter.value=d.value;applyModelOptions(deps.getCatalog(),modelSelect.value);};modelFilter.addEventListener('imp-input',onModelFilter,{signal: sig});idInput.addEventListener('imp-input',()=>{if(idField.error)
-idField.error='';},{signal: sig});tagsInput.addEventListener('imp-input',()=>{if(tagsField.error)
-tagsField.error='';},{signal: sig});cancelBtn.addEventListener('click',()=>{if(!busy)
-formDlg.open=false;},{signal: sig});form.addEventListener('submit',(ev)=>{ev.preventDefault();if(busy)
-return;if(deps.isOffline?.()){setFormError('Unavailable offline');return;}
-setFormError('');idField.error='';tagsField.error='';const submit=async()=>{const emptyCat=modelSelect.dataset['emptyCatalog']==='true';const chosenModel=modelSelect.value.trim();if(mode==='model'&&editing){if(emptyCat||!chosenModel){setFormError('No registered model selected.');return;}
-if(chosenModel===editing.model){formDlg.open=false;return;}
-if(editingPoolRole){if(!deps.api.setRolePoolModel){setFormError('Role pool model updates are unavailable.');return;}
-setBusy(true);const res=await deps.api.setRolePoolModel(editingPoolRole,chosenModel,sig);if(sig.aborted)
-return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
-formDlg.open=false;deps.onPoolUpdated?.(res.data);return;}
-setBusy(true);const res=await deps.api.setAgentModel(editing.id,chosenModel,sig);if(sig.aborted)
-return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
-formDlg.open=false;deps.onUpserted(res.data,'model');return;}
-const roleRaw=roleSelect.value.trim();if(!isAgentTypeId(roleRaw)||!roleOptions.some((o)=>o.value===roleRaw)){setFormError(`Unknown agent role '${roleRaw}'.`);return;}
-const parsedTags=parseCustomTags(tagsInput.value);if(parsedTags.error){tagsField.error=parsedTags.error;setFormError(parsedTags.error);return;}
-if(mode==='create'){const rawId=idInput.value;const idErr=validateAgentId(rawId,deps.getExistingIds());if(idErr){idField.error=idErr;setFormError(idErr);return;}
-const payload={id: rawId,role: roleRaw,...(!emptyCat&&chosenModel?{model: chosenModel}:{}),...(nameInput.value.trim()?{display_name: nameInput.value.trim()}:{}),...(descInput.value.trim()?{description: descInput.value.trim()}:{}),...(cwdInput.value.trim()?{cwd: cwdInput.value.trim()}:{}),...(hostInput.value.trim()?{host: hostInput.value.trim()}:{}),...(parsedTags.tags.length?{tags: parsedTags.tags}:{}),keep_alive: keepAliveChk.checked,spawn: spawnChk.checked,};setBusy(true);const res=await deps.api.createAgent(payload,sig);if(sig.aborted)
-return;setBusy(false);if(!res.ok){if(res.status===409)
-idField.error=res.error;setFormError(res.error);return;}
-formDlg.open=false;deps.onUpserted(res.data,'create');return;}
-if(!editing)
-return;const patch={role: roleRaw,...(!emptyCat&&chosenModel&&chosenModel!==editing.model?{model: chosenModel}:{}),display_name: nameInput.value.trim(),description: descInput.value.trim(),cwd: cwdInput.value.trim(),host: hostInput.value.trim(),tags: parsedTags.tags,keep_alive: keepAliveChk.checked,};setBusy(true);const res=await deps.api.updateAgent(editing.id,patch,sig);if(sig.aborted)
-return;setBusy(false);if(!res.ok){setFormError(res.error);return;}
-formDlg.open=false;deps.onUpserted(res.data,'edit');};void submit();},{signal: sig});const delCtl=createAgentDeleteDialog(doc,sig,{isActive: isAgentActive,...(deps.isOffline?{isOffline: deps.isOffline}:{}),deleteAgent: (id,delOpts,s)=>deps.api.deleteAgent(id,delOpts,s),onDeleted: deps.onDeleted,});const openDelete=(agent,rawNode)=>{if(deps.isOffline?.()){showToast({document: doc,tone: 'warn',message: 'Unavailable offline'});return;}
-delCtl.open(agent,rawNode);};const rowMenu=doc.createElement('imp-menu');rowMenu.dataset['part']='agent-row-menu';rowMenu.placement='bottom-end';rowMenu.addEventListener('imp-close',()=>{rowMenu.anchor=null;},{signal: sig});return{elements: [formDlg,delCtl.element,rowMenu],openCreate: ()=>openForm('create',null),openEdit: (agent,rawNode)=>openForm('edit',readAgentEditableFields(agent,rawNode)),openModel: (agent,rawNode)=>openForm('model',readAgentEditableFields(agent,rawNode),agent.isPool?agent.role:null),openDelete,openRowMenu: (anchor,agent,rawNode)=>{if(rowMenu.open&&rowMenu.anchor===anchor){rowMenu.hide();return;}
-const off=Boolean(deps.isOffline?.());const offLbl=(s)=>off?`${s} (Unavailable offline)`:s;if(agent.isPool){const poolItems=[{id: 'inspect',label: `Inspect @${agent.id}`,onSelect: ()=>deps.onInspect(agent.nodeId)},...(deps.getLifecycleMenuItems?.(agent,null)??[]),];if(agent.poolModelEditable!==false&&agent.poolWritable!==false&&deps.api.setRolePoolModel){poolItems.push({id: 'model',label: offLbl('Change model…'),...(off?{disabled: true}:{onSelect: ()=>openForm('model',readAgentEditableFields(agent,null),agent.role)}),});}
-if(agent.model){poolItems.push({id: 'quota',label: 'View model quota',onSelect: ()=>deps.onOpenQuota(agent.model)});}
-poolItems.push({kind: 'separator'},{id: 'delete',label: offLbl('Delete pool…'),tone: 'danger',...(off||agent.poolWritable===false?{disabled: true}:{onSelect: ()=>openDelete(agent,null)}),});rowMenu.items=poolItems;rowMenu.show(anchor);return;}
-const canMutate=!agent.isEphemeral||Boolean(rawNode);const items=[{id: 'inspect',label: `Inspect @${agent.id}`,onSelect: ()=>deps.onInspect(agent.id)},{id: 'mention',label: `Mention @${agent.id}`,onSelect: ()=>deps.onMention(agent.id)},...(deps.getLifecycleMenuItems?.(agent,rawNode)??[]),];if(canMutate){items.push({id: 'model',label: offLbl('Change model…'),...(off?{disabled: true}:{onSelect: ()=>openForm('model',readAgentEditableFields(agent,rawNode))})},{id: 'edit',label: offLbl('Edit agent…'),...(off?{disabled: true}:{onSelect: ()=>openForm('edit',readAgentEditableFields(agent,rawNode))})});}
-if(agent.model){items.push({id: 'quota',label: 'View model quota',onSelect: ()=>deps.onOpenQuota(agent.model)});}
-if(canMutate){items.push({kind: 'separator'},{id: 'delete',label: offLbl('Delete agent…'),tone: 'danger',...(off?{disabled: true}:{onSelect: ()=>openDelete(agent,rawNode)})});}
-rowMenu.items=items;rowMenu.show(anchor);},syncCatalog: (catalog)=>{if(formDlg.open)
-applyModelOptions(catalog,modelSelect.value);},syncOffline: ()=>{if(formDlg.open)
-setBusy(busy);delCtl.sync();},};}
+return{tags: [],error: `Tag '${t}' must not contain whitespace.`};if(ne(t))
+return{tags: [],error: `Tag '${t}' is reserved and managed by the system.`};n.add(t.toLowerCase());}
+if(n.size>i)
+return{tags: [],error: `Maximum ${i} custom tags allowed.`};return{tags: [...n].sort(),error: null}}
+function ye(e,n=[]){if(!e)
+return'Agent ID is required.';if(/\s/.test(e))
+return'Agent ID must not contain whitespace.';if(e.startsWith('@'))
+return"Omit the leading '@' prefix.";if(e.includes(':'))
+return"Omit namespace prefixes such as 'agent:' and ':' characters.";if(e.length>r)
+return`Agent ID must be ${r} characters or fewer.`;if(!/^[A-Za-z0-9]/.test(e))
+return'Agent ID must start with an ASCII letter or digit.';if(!/^[A-Za-z0-9_-]+$/.test(e))
+return"Use only ASCII letters, digits, '-' and '_'.";const t=e.toLowerCase();if(s.has(t))
+return`Agent ID '${e}' is reserved.`;if(n.some((e)=>e.toLowerCase()===t))
+return`Agent '${e}' already exists.`;return null}
+function be(t,n){if(t.state==='offline')
+return false;const e=n&&m(n.body['meta'])?n.body['meta']:null;return t.state==='working'||Boolean(t.activeForm)||Boolean(t.workingOn)||e?.['active_turn']===true}
+function ee(e){const u=new Map();for(const o of e){const t=d(o.id);if(!t||o.available===false)
+continue;const i=d(o.source_plugin)||'plugin';const n=d(o.label)||t;const r=d(o.provider);const e=u.get(t);const s=new Set([...(e?.sources??[]),...(o.sources??[]),i]);if(e&&e.source_plugin<=i){u.set(t,{...e,label: e.label===e.id&&n!==t?n:e.label,...(e.provider?{}:(r?{provider: r}:{})),sources: [...s].sort()});}else{u.set(t,{id: t,label: n===t&&e&&e.label!==e.id?e.label:n,source_plugin: i,...(r?{provider: r}:(e?.provider?{provider: e.provider}:{})),...(o.tier?{tier: o.tier}:{}),...(o.status?{status: o.status}:{}),available: true,sources: [...s].sort()});}}
+return[...u.values()].sort((a,b)=>{const e=(a.provider??a.source_plugin).toLowerCase();const t=(b.provider??b.source_plugin).toLowerCase();return e.localeCompare(t)||a.label.toLowerCase().localeCompare(b.label.toLowerCase())||a.id.localeCompare(b.id);});}
+function S(m,e,t){if(!m.label||m.label===m.id)
+return m.id;if(e&&!t.has(m.label.toLowerCase()))
+return m.label;return`${m.label} (${m.id})`}
+function re(f,l,c='',h=false){const e=ee(f);const i=new Map();for(const m of e){const k=m.label.toLowerCase();i.set(k,(i.get(k)??0)+1);}
+const o=new Set([...i].filter(([,n])=>n>1).map(([k])=>k));const t=l.trim();const q=c.trim().toLowerCase();const u=t.length>0&&e.some((m)=>m.id===t);const s=t.length>0&&!u;const a=q?e.filter((m)=>m.id===t||m.id.toLowerCase().includes(q)||m.label.toLowerCase().includes(q)||(m.provider??'').toLowerCase().includes(q)||m.source_plugin.toLowerCase().includes(q)):e;const n=new Map();for(const m of a){const g=m.provider&&m.provider!==m.source_plugin?`${m.provider} · ${m.source_plugin}`:(m.provider||m.source_plugin);const e=n.get(g)??[];e.push({value: m.id,label: S(m,h,o)});n.set(g,e);}
+const r=[];if(s){r.push({label: 'Current',options: [{value: t,label: `${t} (unregistered)`}]});}
+for(const[t,e]of n){if(n.size===1&&!s){r.push(...e);}else{r.push({label: t,options: e});}}
+return{entries: r,hasCurrentUnregistered: s,emptyCatalog: e.length===0,selectableCount: e.length}}
+function we(s,u,o,a=''){const t=ee(s.models);const e=o==='create'?'':a.trim();if(t.length===0)
+return e;const n=new Set(t.map((m)=>m.id));if(e)
+n.add(e);const r=u.trim();if(r&&n.has(r))
+return r;if(o!=='create')
+return e;const i=(s.defaultModel??'').trim();if(i&&n.has(i))
+return i;return t[0]?.id??''}
+const b=new WeakMap();
+function ie(o,s,a,f,u=false){const e=re(a.models,s.model,'',true);const t=Boolean(s.isPool&&s.poolCommand&&!s.model);const r=Boolean(s.isPool&&(s.poolModelEditable===false||s.poolWritable===false||t||!f.setRolePoolModel));const i=e.emptyCatalog||r||u;o.size='sm';o.dataset['action']='change-agent-model';o.dataset['agentId']=s.id;if(s.isPool){o.dataset['pool']='true';o.dataset['poolRole']=s.role}else{delete o.dataset['pool'];delete o.dataset['poolRole']}
+o.dataset['emptyCatalog']=e.emptyCatalog?'true':'false';o.setAttribute('aria-label',s.isPool?`Default model for @${s.role} pool`:`Model for @${s.id}`);o.placeholder=t?'External command':(e.emptyCatalog?'No models registered':'Select model');o.options=e.entries;b.set(o,s.model);if(!o.loading)
+o.value=s.model;o.disabled=i||o.loading;const n=s.poolReadonlyReason||(t?'External command pool has no configured model':'Config file is read-only');o.title=u?'Unavailable offline':t?n:(e.emptyCatalog?(s.model?`${s.model} — no enabled plugin registers models`:'No enabled plugin registers models'):(r?(s.model?`${s.model} — ${n}`:n):(e.hasCurrentUnregistered?`${s.model} (unregistered)`:(s.model||'Select model'))));return i}
+function ke(l,m,h,c,d,p,v,g,y){if(l.loading||h.aborted)
+return;const t=String(m.detail?.value??l.value).trim();if(!t||t===p||v){l.value=p;return}
+const e=Boolean(c.isPool&&d.setRolePoolModel);const o=e?'default model':'model';const f=e?c.role:c.id;const n=w(l.ownerDocument,h);const i=n.open(`Updating ${o} for @${f}\u2026`,t);b.set(l,p);l.value=t;l.loading=true;l.disabled=true;const s=(e,t=0)=>{if(h.aborted){n.dismiss(i);return false}
+l.loading=false;l.disabled=v;if(e!==null){l.value=b.get(l)??p;n.settle(i,{tone: t===409?'warn':'danger',message: `Could not update ${o} for @${c.id}: ${e}`});return false}
+return true};let u=false;const r=(o)=>{u=true;n.settle(i,o);};const a=(e)=>{s(e instanceof Error?e.message:String(e));};if(e){d.setRolePoolModel(c.role,t,h).then((e)=>{if(s(e.ok?null:e.error,e.status)&&e.ok){y?.(e.data,r);if(!u)
+r({tone: 'ok',message: `Updated default model for @${c.role} to ${t}`});}},a);}else{d.setAgentModel(c.id,t,h).then((e)=>{if(s(e.ok?null:e.error,e.status)&&e.ok){g(e.data,r);if(!u)
+r({tone: 'ok',message: `Updated model for @${c.id}`});}},a);}}
+function je(e){return`${e.loaded?1:0}:${e.models.map((m)=>`${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`}
+function qe(s,i,r,o,u,a,f){const t=(i.modelSel??=s.createElement('imp-select'));i.modelDis=ie(t,r,o,u,a);if(!r.model)
+return[t];const n=`View quota for ${r.model}`;let e=i.quotaBtn;if(!e){e=i.quotaBtn=f(r.id,n);e.className='swarm-agent-model-link'}else{e.dataset['agentId']=r.id;e.setAttribute('aria-label',n);e.title=n}
+e.dataset['model']=r.model;e.tone=r.poolRisk??'neutral';return[t,e]}
+function ze(o,r,i,u,s,a,f,l,c=false){const t=o.createElement('imp-select');const n=ie(t,i,u,s,c);const e=(e)=>{e.stopPropagation();};t.addEventListener('click',e,{signal: r});t.addEventListener('dblclick',e,{signal: r});t.addEventListener('keydown',(e)=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='Enter'||e.key===' '||(e.key==='Escape'&&t.open)){e.stopPropagation();}},{signal: r});t.addEventListener('imp-change',(e)=>{e.stopPropagation();ke(t,e,r,i,s,a(),n,f,l);},{signal: r});return t}
+function Ee(n){const t=d(n.id).replace(/^agent:/,'');if(!t)
+return null;const e={spec: m(n.spec)?n.spec:{},meta: m(n.meta)?n.meta:{}};if(Array.isArray(n.endpoints)&&n.endpoints.length>0){e['endpoints']=n.endpoints.map(String);}
+if(typeof n.heartbeat_ms==='number'&&Number.isFinite(n.heartbeat_ms)){e['heartbeat_ms']=n.heartbeat_ms}
+return{id: d(n.actor_id)||`agent:${t}`,tags: Array.isArray(n.tags)?n.tags.map(String):['actor','agent'],owner: 'human:owner',body: e,version: typeof n.version==='number'&&Number.isFinite(n.version)?n.version:1,updated_at: typeof n.updated_at==='number'&&Number.isFinite(n.updated_at)?n.updated_at:Date.now(),deleted: false}}
+function _(s,i){const e=i&&m(i.body['spec'])?i.body['spec']:null;const t=i&&m(i.body['meta'])?i.body['meta']:null;const n=[d(e?.['role']),s.role.trim()].find($)??'worker';const r=typeof e?.['keep_alive']==='boolean'?e['keep_alive']:(i?i.tags.includes('standing')||!i.tags.includes('ephemeral'):true);return{id: s.id,role: n,model: s.model,displayName: d(e?.['display_name']??t?.['display_name']),description: d(e?.['description']??t?.['description']),cwd: d(e?.['cwd']??t?.['cwd']),host: d(e?.['host'])||s.host,tags: me(i?i.tags:s.tags),keepAlive: r,version: i?i.version:null}}
+function h(s){const e=m(s)?s:{};const n=Array.isArray(e['models'])?e['models']:[];const o=[];for(const s of n){if(!m(s))
+continue;const e=d(s['id']);if(!e)
+continue;const t=d(s['provider']);const n=d(s['tier']);const r=d(s['status']);const i=Array.isArray(s['sources'])?s['sources'].map(d).filter(Boolean):[];o.push({id: e,label: d(s['label'])||e,source_plugin: d(s['source_plugin'])||'plugin',...(t?{provider: t}:{}),...(n?{tier: n}:{}),...(r?{status: r}:{}),available: s['available']!==false,...(i.length?{sources: i}:{})});}
+const t=ee(o);const r=Array.isArray(e['source_plugins'])?e['source_plugins'].map(d).filter(Boolean):[...new Set(t.map((m)=>m.source_plugin))].sort();const i=d(e['default_model']);return{models: t,defaultModel: i||null,sourcePlugins: r,loaded: true,error: null}}
+function Te(n={}){const e=n.client??(n.fetch?g({fetch: n.fetch}):null);const p=()=>e??(typeof globalThis.fetch==='function'?y():null);const s=()=>n.getStoreId?.().trim()??'';const o=()=>n.cache!==undefined?n.cache:(n.fetch?null:x());const r=(r,i)=>{const t=new URLSearchParams(i);const e=s();if(e&&e!=='default')
+t.set('store_id',e);const n=t.toString();return n?`${r}?${n}`:r};const i=async(r,h,l,c,e)=>{if(r!=='GET'&&n.isOffline?.()){return{ok: false,status: 0,error: 'Unavailable offline',code: 'E_OFFLINE_ONE_WAY'}}
+const u=p();if(!u)
+return{ok: false,status: 0,error: 'HTTP transport unavailable.'};const a=s(),f=o();try{let o,n,s,i=null;if(r==='GET'){const r=await j(u,h,{storeId: a,signal: c,cache: f});o=r.ok;n=r.status;s=r.text;i=r.json}else{const t=u.fetch.bind(u);const e=await t(h,{method: r,cache: 'no-store',...(c?{signal: c}:{}),headers: l!==undefined?{'content-type':'application/json',accept: 'application/json'}:{accept: 'application/json'},...(l!==undefined?{body: JSON.stringify(l)}:{})});o=e.ok;n=e.status;if(n===401)
+q(f,a);s=await e.text();if(s){try{i=JSON.parse(s);}catch{i=null}}
+if(o){v(u,'/api/agents');v(u,'/api/roles/pools');}}
+if(!o){const e=(m(i)&&d(i['error']))||s.trim()||`Request failed (HTTP ${n})`;return{ok: false,status: n,error: e}}
+return{ok: true,status: n,data: e(i)}}catch(e){return{ok: false,status: 0,error: e instanceof Error?e.message:String(e)}}};const u=(v)=>{const o=m(v)?v:{};const t=m(o['agent'])?o['agent']:{id: d(o['principal'])};const e=d(o['warning']);return{agent: t,...(typeof o['spawned']==='boolean'?{spawned: o['spawned']}:{}),...(e?{warning: e}:{})}};const t=(e,t,n,map)=>k({client: p(),url: r(t),snapName: e,storeId: s(),cache: o(),signal: n,map});return{peekModelCatalog: ()=>c(o(),'models_catalog',s(),h),getModelCatalog: (e)=>t('models_catalog','/api/models/catalog',e,h),getAgentTypes: (e)=>i('GET',r('/api/agents'),undefined,e,de),createAgent: (e,t)=>i('POST',r('/api/agents'),e,t,u),updateAgent: (e,t,n)=>i('PATCH',r(`/api/agents/${encodeURIComponent(e)}`),t,n,u),setAgentModel: (e,t,n)=>i('POST',r(`/api/agents/${encodeURIComponent(e)}/model`),{model: t},n,u),deleteAgent: (e,t,n)=>i('DELETE',r(a(e),t?.force?{force: 'true'}:undefined),undefined,n,(v)=>{const o=m(v)?v:{};return{deleted: o['deleted']!==false,...(typeof o['was_active']==='boolean'?{was_active: o['was_active']}:{}),...(typeof o['was_online']==='boolean'?{was_online: o['was_online']}:{}),...(typeof o['cleaned_edges']==='number'?{cleaned_edges: o['cleaned_edges']}:{}),...(m(o['snapshot'])?{snapshot: f(o['snapshot'])}:{})}}),stopAgent: (e,t,n)=>i('POST',r(`${a(e)}/stop`),t?.reason?{reason: t.reason}:{},n,(v)=>l(v,e,'stop')),resumeAgent: (e,t)=>i('POST',r(`${a(e)}/resume`),{},t,(v)=>l(v,e,'resume')),peekRolePools: ()=>c(o(),'role_pools',s(),f),getRolePools: (e)=>t('role_pools','/api/roles/pools',e,f),setRolePoolModel: (e,t,n)=>i('POST',r(`/api/roles/pools/${encodeURIComponent(e.trim())}/model`),{model: t},n,(v)=>z(v,e,t))}}
+function Q(t,n,r,e=''){const f=t.createElement('imp-field');f.label=n;if(e)
+f.hint=e;f.appendChild(r);return f}
+function Z(n,t,r){const e=n.createElement('imp-input');e.name=t;e.size='sm';e.placeholder=r;e.dataset['field']=t;return e}
+function xe(t,...n){const e=t.createElement('imp-stack');e.direction='row';e.gap='2';e.justify='end';e.wrap=true;e.append(...n);return e}
+function Ne(K,J,X){se();oe();ue();ae();fe();le();ce();const a=K.createElement('imp-dialog');a.dataset['part']='agent-form-dialog';a.size='md';const e=K.createElement('form');e.noValidate=true;const r=K.createElement('imp-stack');r.gap='2';const t=K.createElement('imp-callout');t.tone='danger';t.dataset['part']='form-error';t.hidden=true;const F=K.createElement('span');t.appendChild(F);const k=Z(K,'id','e.g. worker-docs');const g=Q(K,'Agent ID',k,"Letters, digits, '-' or '_'; no '@' or 'agent:' prefix.");g.required=true;const y=K.createElement('imp-select');y.name='role';y.size='sm';y.dataset['field']='role';y.setAttribute('aria-label','Role');const L=Q(K,'Role',y);const s=K.createElement('imp-stack');s.gap='1';const v=Z(K,'model-filter','Filter registered models…');v.type='search';v.clearable=true;v.hidden=true;v.setAttribute('aria-label','Filter models');const f=K.createElement('imp-select');f.name='model';f.size='sm';f.dataset['field']='model';f.setAttribute('aria-label','Model');s.append(v,f);const o=Q(K,'Model',s);const x=Z(K,'display_name','Optional human-friendly name');const M=Q(K,'Display name',x);const d=K.createElement('imp-textarea');d.name='description';d.rows=2;d.placeholder='Optional purpose or specialty notes';d.dataset['field']='description';const G=Q(K,'Description',d);const j=Z(K,'cwd','Optional working directory path');const Y=Q(K,'Working directory',j);const q=Z(K,'host','Optional host label');const B=Q(K,'Host',q);const N=Z(K,'tags','Comma-separated, e.g. rust, ui');const z=Q(K,'Tags',N);const w=K.createElement('imp-checkbox');w.dataset['field']='keep_alive';w.appendChild(K.createTextNode('Keep alive (standing agent)'));const E=K.createElement('imp-checkbox');E.dataset['field']='spawn';E.appendChild(K.createTextNode('Start agent now (if a supervisor is online)'));const n=K.createElement('imp-button');n.variant='ghost';n.size='sm';n.type='button';n.dataset['action']='cancel-agent-form';n.textContent='Cancel';const c=K.createElement('imp-button');c.variant='primary';c.size='sm';c.type='submit';c.dataset['action']='submit-agent-form';c.textContent='Save';const C=[M,G,Y,B,z,w];r.append(t,g,L,o,...C,E,xe(K,n,c));e.appendChild(r);a.appendChild(e);let h='create';let l=null;let b=null;let i=false;let I=[];let H='';let S=0;let P=[];let D='';const V=()=>X.getStoreId?.().trim()||'default';const O=(i)=>{const t=h==='edit'?(l?.role??''):'';const e=ve(I,t);const n=e.map((o)=>`${o.value}\0${o.label}`).join('\n');P=e;if(n!==D){D=n;y.options=e}
+const r=(v)=>Boolean(v)&&e.some((o)=>o.value===v);y.value=[i.trim(),t,'worker'].find(r)??e[0]?.value??''};O('worker');const p=(e)=>{F.textContent=e;t.hidden=!e};const R=(n,r)=>{const t=re(n.models,h==='create'?'':(l?.model??''),v.value);v.hidden=t.selectableCount<=pe;f.options=t.entries;f.disabled=i||t.emptyCatalog;f.dataset['emptyCatalog']=t.emptyCatalog?'true':'false';if(t.emptyCatalog){f.placeholder='No models registered';f.value=h==='create'?'':(l?.model??'');o.hint=h==='create'?'No enabled plugin registers models. Enable a model plugin to choose a model.':'No enabled plugin registers models. Existing model is preserved.'}else{f.placeholder='Select a model';f.value=we(n,r,h,l?.model??'');const e=n.sourcePlugins.length?`Registered by: ${n.sourcePlugins.join(', ')}.`:'';o.hint=t.hasCurrentUnregistered?`Current model is no longer registered. ${e}`.trim():e}
+if(h==='model')
+c.disabled=i||t.emptyCatalog||Boolean(X.isOffline?.());};const m=(t)=>{i=t;const e=Boolean(X.isOffline?.());a.loading=t;c.loading=t;c.disabled=t||e||(h==='model'&&f.dataset['emptyCatalog']==='true');c.title=e?'Unavailable offline':'';n.disabled=t};const T=(s,i,o=null)=>{if(X.isOffline?.()){te({document: K,tone: 'warn',message: 'Unavailable offline'});return}
+h=s;l=i;b=s==='model'&&o?o:null;a.dataset['mode']=s;a.dataset['pool']=b?'true':'false';a.dataset['poolRole']=b??'';p('');g.error='';z.error='';v.value='';m(false);const e=s==='create';const t=s==='model';g.hidden=t;k.disabled=!e;L.hidden=t;for(const e of C)
+e.hidden=t;E.hidden=!e;if(e){a.title='Add agent';a.description='Register a new agent in the Store.';c.textContent='Create agent';k.value='';x.value='';d.value='';j.value='';q.value='';N.value='';w.checked=true;E.checked=false}else if(i){a.title=t?(b?`Change default model for @${b}`:`Change model for @${i.id}`):`Edit @${i.id}`;a.description=t?(b?`Updates the default model for newly spawned @${b} pool instances (hot-reloaded).`:'Updates the configured model immediately without resetting live status.'):'Update role, model, or configuration metadata.';c.textContent=t?'Save model':'Save changes';k.value=i.id;x.value=i.displayName;d.value=i.description;j.value=i.cwd;q.value=i.host;N.value=i.tags.join(', ');w.checked=i.keepAlive}
+const n=V();if(n!==H){I=[];H=n;S++}
+if(!t)
+O(e?'worker':(i?.role??'worker'));const r=X.getCatalog();R(r,i?.model??'');a.open=true;if(!t&&X.api.getAgentTypes){const t=++S;void X.api.getAgentTypes(J).then((e)=>{if(J.aborted||t!==S||V()!==n||!e.ok)
+return;I=e.data;if(a.open&&h===s&&l?.id===i?.id){O(y.value||i?.role||'worker');}});}
+void X.refreshCatalog().then((e)=>{if(!J.aborted&&a.open&&h===s&&l?.id===i?.id){R(e,f.value||i?.model||'');}});};const W=(e)=>{const d=e.detail;if(typeof d?.value==='string'&&v.value!==d.value)
+v.value=d.value;R(X.getCatalog(),f.value);};v.addEventListener('imp-input',W,{signal: J});k.addEventListener('imp-input',()=>{if(g.error)
+g.error=''},{signal: J});N.addEventListener('imp-input',()=>{if(z.error)
+z.error=''},{signal: J});n.addEventListener('click',()=>{if(!i)
+a.open=false},{signal: J});e.addEventListener('submit',(t)=>{t.preventDefault();if(i)
+return;if(X.isOffline?.()){p('Unavailable offline');return}
+p('');g.error='';z.error='';const e=async()=>{const o=f.dataset['emptyCatalog']==='true';const i=f.value.trim();if(h==='model'&&l){if(o||!i){p('No registered model selected.');return}
+if(i===l.model){a.open=false;return}
+if(b){if(!X.api.setRolePoolModel){p('Role pool model updates are unavailable.');return}
+m(true);const e=await X.api.setRolePoolModel(b,i,J);if(J.aborted)
+return;m(false);if(!e.ok){p(e.error);return}
+a.open=false;X.onPoolUpdated?.(e.data);return}
+m(true);const e=await X.api.setAgentModel(l.id,i,J);if(J.aborted)
+return;m(false);if(!e.ok){p(e.error);return}
+a.open=false;X.onUpserted(e.data,'model');return}
+const u=y.value.trim();if(!$(u)||!P.some((o)=>o.value===u)){p(`Unknown agent role '${u}'.`);return}
+const s=ge(N.value);if(s.error){z.error=s.error;p(s.error);return}
+if(h==='create'){const n=k.value;const t=ye(n,X.getExistingIds());if(t){g.error=t;p(t);return}
+const r={id: n,role: u,...(!o&&i?{model: i}:{}),...(x.value.trim()?{display_name: x.value.trim()}:{}),...(d.value.trim()?{description: d.value.trim()}:{}),...(j.value.trim()?{cwd: j.value.trim()}:{}),...(q.value.trim()?{host: q.value.trim()}:{}),...(s.tags.length?{tags: s.tags}:{}),keep_alive: w.checked,spawn: E.checked};m(true);const e=await X.api.createAgent(r,J);if(J.aborted)
+return;m(false);if(!e.ok){if(e.status===409)
+g.error=e.error;p(e.error);return}
+a.open=false;X.onUpserted(e.data,'create');return}
+if(!l)
+return;const t={role: u,...(!o&&i&&i!==l.model?{model: i}:{}),display_name: x.value.trim(),description: d.value.trim(),cwd: j.value.trim(),host: q.value.trim(),tags: s.tags,keep_alive: w.checked};m(true);const e=await X.api.updateAgent(l.id,t,J);if(J.aborted)
+return;m(false);if(!e.ok){p(e.error);return}
+a.open=false;X.onUpserted(e.data,'edit');};void e();},{signal: J});const U=he(K,J,{isActive: be,...(X.isOffline?{isOffline: X.isOffline}:{}),deleteAgent: (e,t,s)=>X.api.deleteAgent(e,t,s),onDeleted: X.onDeleted});const A=(e,t)=>{if(X.isOffline?.()){te({document: K,tone: 'warn',message: 'Unavailable offline'});return}
+U.open(e,t);};const u=K.createElement('imp-menu');u.dataset['part']='agent-row-menu';u.placement='bottom-end';u.trigger='manual';u.addEventListener('imp-close',()=>{u.anchor=null},{signal: J});return{elements: [a,U.element,u],openCreate: ()=>T('create',null),openEdit: (e,t)=>T('edit',_(e,t)),openModel: (e,t)=>T('model',_(e,t),e.isPool?e.role:null),openDelete: A,openRowMenu: (o,i,s)=>{if(u.open&&u.anchor===o){u.hide();return}
+const t=Boolean(X.isOffline?.());const n=(s)=>t?`${s} (Unavailable offline)`:s;if(i.isPool){const e=[{id: 'inspect',label: `Inspect @${i.id}`,onSelect: ()=>X.onInspect(i.nodeId)},...(X.getLifecycleMenuItems?.(i,null)??[])];if(i.poolModelEditable!==false&&i.poolWritable!==false&&X.api.setRolePoolModel){e.push({id: 'model',label: n('Change model…'),...(t?{disabled: true}:{onSelect: ()=>T('model',_(i,null),i.role)})});}
+if(i.model){e.push({id: 'quota',label: 'View model quota',onSelect: ()=>X.onOpenQuota(i.model)});}
+e.push({kind: 'separator'},{id: 'delete',label: n('Delete pool…'),tone: 'danger',...(t||i.poolWritable===false?{disabled: true}:{onSelect: ()=>A(i,null)})});u.items=e;u.show(o);return}
+const r=!i.isEphemeral||Boolean(s);const e=[{id: 'inspect',label: `Inspect @${i.id}`,onSelect: ()=>X.onInspect(i.id)},{id: 'mention',label: `Mention @${i.id}`,onSelect: ()=>X.onMention(i.id)},...(X.getLifecycleMenuItems?.(i,s)??[])];if(r){e.push({id: 'model',label: n('Change model…'),...(t?{disabled: true}:{onSelect: ()=>T('model',_(i,s))})},{id: 'edit',label: n('Edit agent…'),...(t?{disabled: true}:{onSelect: ()=>T('edit',_(i,s))})});}
+if(i.model){e.push({id: 'quota',label: 'View model quota',onSelect: ()=>X.onOpenQuota(i.model)});}
+if(r){e.push({kind: 'separator'},{id: 'delete',label: n('Delete agent…'),tone: 'danger',...(t?{disabled: true}:{onSelect: ()=>A(i,s)})});}
+u.items=e;u.show(o);},syncCatalog: (e)=>{if(a.open)
+R(e,f.value);},syncOffline: ()=>{if(a.open)
+m(i);U.sync();}}}
+export{u as BUILTIN_AGENT_TYPES,s as RESERVED_AGENT_IDS,e as EMPTY_MODEL_CATALOG,$ as isAgentTypeId,de as parseAgentTypesResponse,ve as buildAgentTypeOptions,ne as isManagedAgentTag,me as extractCustomTags,ge as parseCustomTags,ye as validateAgentId,be as isAgentActive,ee as dedupeModelOptions,re as buildModelSelectEntries,we as clampModelSelection,ie as syncInlineModelSelect,ke as commitInlineModelChange,je as catalogDigest,qe as syncRowModelControls,ze as createInlineModelSelect,Ee as agentRecordToNode,_ as readAgentEditableFields,Te as createHttpAgentsApi,Ne as createAgentCrudController};

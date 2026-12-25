@@ -363,10 +363,14 @@ export const RESIZE_HYDRA: HydraSpec = Object.freeze({
   ]),
 });
 
+const NO_MOD = `${NO_CAP} && !(focus.layer in ['modal', 'confirm'])`;
+const slots = (p: string, w: string): KeyBinding[] =>
+  [1, 2, 3, 4, 5, 6, 7, 8, 9].map((slot) => pb(p + slot, 'layout.switch_view', w, { slot }));
 const MINIMAL: KeyBinding[] = [
   pb('Mod+Shift+p', 'omnibox.focus'),
   pb('Mod+p', 'omnibox.focus'),
   pb('Mod+Shift+f', 'ui.report_issue'),
+  ...slots('Mod+', NO_MOD),
   pb('Mod+Period', 'agent.stop_driving', 'agent.driving'),
 ];
 const STANDARD: KeyBinding[] = [
@@ -381,7 +385,7 @@ const STANDARD: KeyBinding[] = [
   ...([['Mod+k', 'omnibox.focus'], ['z', 'layout.zoom'], ['=', 'layout.equalize'], ['x', 'layout.close_pane'],
     ['p', 'layout.toggle_pin'], ['d', 'layout.toggle_float'], ['r', 'layout.resize_mode'],
     ['t', 'theme.cycle_scheme'], ['s', 'ui.open_settings'], ['?', 'key.show_help']] as const).map(([k, c]) => pb(`Mod+k ${k}`, c, NO_CAP)),
-  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((slot) => pb(`g ${slot}`, 'layout.switch_view', SINGLE, { slot })),
+  ...slots('g ', SINGLE),
   pb('g i', 'focus.primary_input', SINGLE),
   pb('?', 'key.show_help', SINGLE),
 ];

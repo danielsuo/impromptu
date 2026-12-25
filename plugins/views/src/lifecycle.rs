@@ -3,6 +3,7 @@
 //! isolated reversible `view_instance_delete`; and 3-phase crash-safe `view_class_delete_plan` +
 //! `view_class_delete` + `.trash/` journal recovery (`specs/views.md` §§5–7, 9 M1, 10 `OD-1`–`OD-7`).
 
+mod cleanup;
 mod deletion;
 mod instances;
 mod overlays;
@@ -20,7 +21,7 @@ use crate::disk_mirror::{
 use crate::model::*;
 use crate::schema::{
     commit_views_checked, is_view_owned_data_node, register_views_schemas_on_store,
-    VIEWS_OWNED_DATA_NODE_KINDS,
+    VIEWS_NODE_KINDS, VIEWS_OWNED_DATA_NODE_KINDS,
 };
 use crate::validate::{
     apply_param_migrations, canonical_json_bytes, canonical_spec_sha256, check_view_link_cycles,
@@ -33,8 +34,9 @@ use crate::validate::{
 };
 use impromptu_core::lock_or_recover;
 use impromptu_store::{
-    is_human_principal, is_store_principal, node_tag_entries, normalize_tag, Caller, CommitError,
-    CommitOp, Handle, Node, NodeQuery, Precondition, Store, StoreRead, StoreReadResult, TypedNode,
+    is_human_principal, is_store_principal, node_has_visibility_marker, node_tag_entries,
+    normalize_tag, Caller, CommitError, CommitOp, Handle, Node, NodeQuery, Precondition,
+    ProtectedWrites, Store, StoreRead, StoreReadResult, TypedNode,
     MAX_SNAPSHOT_READS as STORE_MAX_SNAPSHOT_READS,
 };
 use impromptu_turn::DoorClass;
@@ -88,8 +90,20 @@ struct EnumeratedImpact {
     revision_nodes: Vec<Node>,
     owned_triggers: Vec<String>,
     summary: OwnedDataSummary,
+    cross_app: cleanup::CrossAppEnumeration,
     registered_surfaces: Vec<String>,
     plan_hash: String,
+}
+
+pub(super) struct InstanceCloseCtx<'a> {
+    pub caller: &'a Caller,
+    pub privileged: bool,
+    pub inst: &'a ViewInstanceBody,
+    pub page_slug: Option<&'a str>,
+    pub trigger_ids: &'a [String],
+    pub skip_instance_ids: &'a BTreeSet<String>,
+    pub skip_overlay_ids: &'a BTreeSet<String>,
+    pub defer_links_and_tags: bool,
 }
 
 fn map_commit_err(err: CommitError) -> ViewsError {
@@ -521,7 +535,7 @@ fn build_staged_widening_diff(
             }
         ),
         blast_radius: format!(
-            "Advances live class '{}' from LKG v{} to v{staged_ver} and grants {} new capability item(s) to follow_latest instances.",
+            "Advances live view '{}' from LKG v{} to v{staged_ver} and grants {} new capability item(s) to follow_latest instances.",
             cls.id,
             cls.lkg_version,
             widened.len()
@@ -691,6 +705,10 @@ struct PlanHashInput<'a> {
     owned_triggers: &'a [String],
     markdown_paths: &'a [String],
     disk_mirror_path: Option<&'a str>,
+    cross_app_tags: &'a [StashedTagAttachment],
+    sibling_links: &'a [StashedLinkBinding],
+    sibling_follows: &'a [StashedFollowEdge],
+    overlay_instance_ids: &'a [String],
 }
 
 fn compute_plan_hash(input: PlanHashInput<'_>) -> String {
@@ -711,6 +729,10 @@ fn compute_plan_hash(input: PlanHashInput<'_>) -> String {
         "owned_triggers": input.owned_triggers,
         "markdown_paths": input.markdown_paths,
         "disk_mirror_path": input.disk_mirror_path,
+        "cross_app_tags": input.cross_app_tags,
+        "sibling_links": input.sibling_links,
+        "sibling_follows": input.sibling_follows,
+        "overlay_instance_ids": input.overlay_instance_ids,
     });
     hex::encode(Sha256::digest(canonical_json_bytes(&canonical)))
 }
@@ -1155,11 +1177,40 @@ impl ViewsEngine {
         }
 
         let class_id = class_id_for(requested_origin, plugin.as_deref(), &req.slug);
-        let existing_node = self.store.node_get(&class_id).map_err(ViewsError::Internal)?;
-        let existing_class = existing_node
+        let mut existing_node = self.store.node_get(&class_id).map_err(ViewsError::Internal)?;
+        let mut existing_class = existing_node
             .as_ref()
             .map(|n| ViewClassBody::from_node(n).map_err(ViewsError::Internal))
             .transpose()?;
+        // Preserve tombstone audit version for CAS when re-creating a purged `status:deleted` slug
+        // (fresh v1 lifecycle without carrying over deleted specs or corrupting prior journals).
+        let deleted_recreate_version = if let Some(prev_del) = existing_class
+            .as_ref()
+            .filter(|c| c.lifecycle == ViewClassLifecycle::Deleted)
+        {
+            if let Some(jid) = prev_del.deletion_journal_id.as_deref() {
+                if let Some(j) = self
+                    .store
+                    .node_get(jid)
+                    .map_err(ViewsError::Internal)?
+                    .and_then(|n| ViewDeletionJournalBody::from_node(&n).ok())
+                {
+                    if j.phase != DeletionJournalPhase::Completed {
+                        return Err(ViewsError::Conflict(format!(
+                            "view_class '{class_id}' has incomplete deletion journal '{}' ({}); run view_recover before re-creating",
+                            j.id,
+                            j.phase.as_str()
+                        )));
+                    }
+                }
+            }
+            let v = existing_node.as_ref().map(|n| n.version);
+            existing_class = None;
+            existing_node = None;
+            v
+        } else {
+            None
+        };
         // Reject overwriting any projected compiled `builtin`/`plugin` class, while allowing
         // `origin = "user"` saves (including `ui_construct` live graduation, which persists
         // `<ui_dir>/widgets/<slug>.view.json` before calling `views/class_save`) to adopt an
@@ -1501,6 +1552,7 @@ impl ViewsEngine {
         let expected_v = req
             .expected_version
             .or_else(|| existing_node.as_ref().map(|n| n.version))
+            .or(deleted_recreate_version)
             .unwrap_or(0);
         preconditions.push(Precondition::NodeVersion {
             id: class_id.clone(),
@@ -1569,7 +1621,7 @@ impl ViewsEngine {
                             inst.upgrade_policy = UpgradePolicy::PinVersion;
                             inst.pinned_class_version = Some(prev.lkg_version);
                             inst.migration_notice = Some(format!(
-                                "Class updated to v{next_version}: parameter changes needed"
+                                "View updated to v{next_version}: parameter changes needed"
                             ));
                             preconditions.push(Precondition::NodeVersion {
                                 id: inst_node.id.clone(),
@@ -2325,7 +2377,7 @@ impl ViewsEngine {
                     inst.upgrade_policy = UpgradePolicy::PinVersion;
                     inst.pinned_class_version = Some(cls.lkg_version);
                     inst.migration_notice = Some(format!(
-                        "Class updated to v{held_ver}: parameter changes needed"
+                        "View updated to v{held_ver}: parameter changes needed"
                     ));
                     pre.push(Precondition::NodeVersion {
                         id: inst_node.id.clone(),

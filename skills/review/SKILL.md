@@ -201,6 +201,19 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
         in-progress/dismissed state + feedback, and fail closed offline
         (`E_OFFLINE_ONE_WAY`). Require gated slow-response + `500`/`409`
         rollback tests for stateful UI mutations.
+    -   *UI interaction-completeness gate* (`ui/skills/ui-interactions/SKILL.md`
+        §7): Reject (`P1`) UI diffs that wire or test only the happy path —
+        missing trigger/inner-icon re-tap close (3rd reopens; sibling 1-tap
+        switch, or dismiss-then-open on click-swallowing `<imp-menu>`),
+        outside/`Escape`/`×`/`Back`/swipe/`Tab`/item-select close, coarse-touch
+        (`375x812`/`443x862`, `>= 44px`) or keyboard parity (`imp-action` on
+        `<imp-button>`, IME/modifier safety, drag+keyboard), `0 ms` row/count
+        update or offline/error/`409` rollback (+ draft safety, 5 states, delete
+        cleanup), URL deep-link/reload + `Escape` filter/detail unwind (RTL,
+        themes, density), or synced `aria-expanded`, focus restore, and `0`
+        stuck `inert`/`pointer-events: none`/scroll-lock. Require real trusted
+        CDP round-trip proof (`ui/tests/interaction_roundtrip.ts`) and clean
+        `ui-interaction-contract` in `verifiers/doctor.sh`.
     -   *UI density & vertical-budget gate* (`specs/visual-style.md` §4.2,
         `ui/skills/ui-craft/SKILL.md` §1): Reject (`P1`) multi-line metadata
         sprawl (3–4 stacked lines/row), oversized or wrapped headers/toolbars/

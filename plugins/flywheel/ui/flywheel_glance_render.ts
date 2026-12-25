@@ -13,9 +13,9 @@ import {
   type FlywheelAttentionKind,
   type FlywheelDashboardData,
   type FlywheelVerdictState,
-  type FlywheelWindowId,
   attentionDrawerTarget,
   formatMobileVerdictLabel,
+  projectFlywheelStackModel,
   resolveFlywheelVerdict,
   serializeFlywheelDrawerTarget,
 } from './flywheel_render.js';
@@ -76,12 +76,9 @@ export interface FlywheelGlanceSummary {
   readonly verdictHeadline: string;
   readonly verdictTone: FlywheelGlanceTone;
   readonly needs_you_count: number;
-  readonly in_flight: number;
-  /** Landed count for `landed_window` (falls back to `summary.landed_in_window` when `opts.landed24h` is omitted). */
-  readonly landed_24h: number;
-  readonly landed_window: FlywheelWindowId;
-  readonly breaker_state: string;
-  readonly breaker_label: string;
+  readonly auto_fixing_count: number;
+  readonly health_suites: string;
+  readonly sources_count: number;
   readonly live_promoted_rev: number | null;
   readonly connection: FlywheelConnectionState;
   readonly cachedAtMs: number | null;
@@ -96,7 +93,6 @@ export interface FlywheelGlanceOptions {
   readonly locked?: boolean;
   readonly connection?: FlywheelConnectionState;
   readonly cachedAtMs?: number | null;
-  readonly landed24h?: number;
 }
 
 export interface FlywheelGlanceViewSpecAtom {
@@ -129,27 +125,17 @@ function formatAge(ms: number): string {
   return `${Math.floor(h / 24)}d`;
 }
 
-function canonicalBreaker(
-  cb: NonNullable<FlywheelDashboardData['lane_health']>['circuit_breaker'] | undefined,
-  locked: boolean,
-): { readonly state: string; readonly label: string; readonly tone: FlywheelGlanceTone } {
-  const rawState = cb?.state?.trim() || 'ok';
-  const lbl = (fb: string): string => (locked ? fb : cb?.label?.trim() || fb);
-  if (cb?.circuit_open || rawState === 'open' || rawState === 'tripped') {
-    return { state: 'open', label: lbl('Open'), tone: 'danger' };
-  }
-  if (cb?.external_pause_active || rawState === 'paused') {
-    return { state: 'paused', label: lbl('Paused'), tone: 'warn' };
-  }
-  const parked = safeCount(cb?.parked_count);
-  if (parked > 0 || rawState === 'parked' || rawState === 'degraded') {
-    return {
-      state: locked ? 'parked' : rawState,
-      label: lbl(parked > 0 ? `${parked} parked` : 'Parked'),
-      tone: 'warn',
-    };
-  }
-  return { state: 'ok', label: lbl('OK'), tone: 'ok' };
+function summarizeHealthSuites(
+  activeRaw: number | undefined,
+  cleanRaw: number | undefined,
+): { readonly label: string; readonly tone: FlywheelGlanceTone } {
+  const active = safeCount(activeRaw);
+  if (active <= 0) return { label: '—', tone: 'neutral' };
+  const clean = Math.min(active, safeCount(cleanRaw));
+  return {
+    label: `${formatNumber(clean)}/${formatNumber(active)} clean`,
+    tone: clean >= active ? 'ok' : 'warn',
+  };
 }
 
 /** Builds a canonical `/?view=flywheel` deep link (with optional `focus=` drawer/sheet target). */
@@ -162,7 +148,7 @@ export function buildFlywheelDeepLink(focus?: string | null): string {
 /**
  * Projects a deterministic, 0-token glanceable summary from a `FlywheelDashboardData` snapshot.
  * When `locked` is true, every `redact_locked` attention item strips its title, detail, and
- * target IDs/focus deep-link, and `verdictHeadline` / `breaker_label` fall back to count-only
+ * target IDs/focus deep-link, and `verdictHeadline` falls back to count-only
  * canonical strings so zero sensitive text can leak on a locked surface.
  */
 export function projectFlywheelGlanceSummary(
@@ -194,13 +180,11 @@ export function projectFlywheelGlanceSummary(
 
   const s = data.summary;
   const needsYou = safeCount(verdict.needs_you_count);
-  const inFlight =
-    s.in_flight !== undefined ? safeCount(s.in_flight) : safeCount(s.working) + safeCount(s.in_review);
-  const landed24h =
-    typeof opts?.landed24h === 'number' ? safeCount(opts.landed24h) : safeCount(s.landed_in_window);
-  const landedWindow: FlywheelWindowId =
-    typeof opts?.landed24h === 'number' ? '24h' : data.window;
-  const breaker = canonicalBreaker(data.lane_health?.circuit_breaker, locked);
+  const autoFixing = safeCount(
+    data.verdict?.auto_fixing_count ?? s.auto_fixing_count ?? data.auto_fixing_total ?? data.auto_fixing?.length,
+  );
+  const suites = summarizeHealthSuites(verdict.active_suites_count, verdict.clean_suites_count);
+  const sourcesCount = projectFlywheelStackModel(data).enabledSourceCount;
   const rawRev =
     verdict.live_promoted_rev ??
     s.live_promoted_rev ??
@@ -229,14 +213,14 @@ export function projectFlywheelGlanceSummary(
     Object.freeze({ id, label, value, privacy: 'public', redacted: false, tone });
   const atoms: FlywheelGlanceAtom[] = [
     pubAtom('verdict', 'Verdict', verdictHeadline, verdictTone),
-    pubAtom('needs_you_count', 'Needs you', formatNumber(needsYou), needsYou > 0 ? (verdict.blocking_count > 0 ? 'danger' : 'warn') : 'neutral'),
-    pubAtom('in_flight', 'In flight', formatNumber(inFlight), inFlight > 0 ? 'accent' : 'neutral'),
-    pubAtom('breaker_state', 'Breaker', breaker.label, connection !== 'live' && breaker.tone === 'ok' ? 'neutral' : breaker.tone),
+    pubAtom('needs_you_count', 'Needs triage', formatNumber(needsYou), needsYou > 0 ? (verdict.blocking_count > 0 ? 'danger' : 'warn') : 'neutral'),
+    pubAtom('auto_fixing_count', 'Auto-fixing', formatNumber(autoFixing), autoFixing > 0 ? 'accent' : 'neutral'),
+    pubAtom('health_suites', 'Suites', suites.label, connection !== 'live' && suites.tone === 'ok' ? 'neutral' : suites.tone),
   ];
 
   if (sizeSlot === 'md') {
     atoms.push(
-      pubAtom('landed_24h', `Landed ${landedWindow}`, formatNumber(landed24h)),
+      pubAtom('sources_count', 'Sources', formatNumber(sourcesCount)),
       pubAtom('live_promoted_rev', 'Promoted', revLabel),
     );
     for (let i = 0; i < items.length; i += 1) {
@@ -266,11 +250,9 @@ export function projectFlywheelGlanceSummary(
     verdictHeadline,
     verdictTone,
     needs_you_count: needsYou,
-    in_flight: inFlight,
-    landed_24h: landed24h,
-    landed_window: landedWindow,
-    breaker_state: breaker.state,
-    breaker_label: breaker.label,
+    auto_fixing_count: autoFixing,
+    health_suites: suites.label,
+    sources_count: sourcesCount,
     live_promoted_rev: liveRev,
     connection,
     cachedAtMs,
@@ -293,7 +275,7 @@ export function buildFlywheelGlanceViewSpec(
 ): FlywheelGlanceViewSpec {
   const revLabel = summary.live_promoted_rev !== null ? `@${summary.live_promoted_rev}` : '—';
   const headline = stripTemplateBraces(summary.verdictHeadline).slice(0, 240) || 'Flywheel';
-  const breakerLabel = stripTemplateBraces(summary.breaker_label).slice(0, 240) || 'OK';
+  const suitesLabel = stripTemplateBraces(summary.health_suites).slice(0, 240) || '—';
   const attentionSummary =
     summary.needs_you_count === 0
       ? 'No items need attention'
@@ -310,14 +292,14 @@ export function buildFlywheelGlanceViewSpec(
     template: string,
   ): FlywheelGlanceViewSpecAtom => ({ kind: 'text', id, variant, title, template });
   const atoms: FlywheelGlanceViewSpecAtom[] = [
-    textAtom('verdict', 'heading', 'Flywheel status', `${headline} · ${summary.needs_you_count} need you · ${summary.in_flight} in flight`),
-    textAtom('needs_you_count', 'body', 'Needs you', `${summary.needs_you_count} needing attention`),
-    textAtom('in_flight', 'body', 'In flight', `${summary.in_flight} in flight`),
-    textAtom('breaker_state', 'muted', 'Breaker', `Breaker: ${breakerLabel}`),
+    textAtom('verdict', 'heading', 'Flywheel status', `${headline} · ${summary.needs_you_count} need triage · ${summary.auto_fixing_count} auto-fixing`),
+    textAtom('needs_you_count', 'body', 'Needs triage', `${summary.needs_you_count} needing triage`),
+    textAtom('auto_fixing_count', 'body', 'Auto-fixing', `${summary.auto_fixing_count} auto-fixing`),
+    textAtom('health_suites', 'muted', 'Project health', `Suites: ${suitesLabel}`),
   ];
   if (summary.sizeSlot === 'md') {
     atoms.push(
-      textAtom('landed_24h', 'body', `Landed (${summary.landed_window})`, `${summary.landed_24h} landed in ${summary.landed_window}`),
+      textAtom('sources_count', 'body', 'Sources', `${summary.sources_count} ${summary.sources_count === 1 ? 'source' : 'sources'} enabled`),
       textAtom('live_promoted_rev', 'muted', 'Promoted revision', `Promoted: ${revLabel}`),
       textAtom('attention_items', 'muted', 'Attention items', attentionSummary),
     );
@@ -331,9 +313,9 @@ export function buildFlywheelGlanceViewSpec(
     params: Object.freeze<FlywheelGlanceViewSpec['params']>({
       verdict: { type: 'string', default: headline },
       needs_you_count: { type: 'number', default: summary.needs_you_count },
-      in_flight: { type: 'number', default: summary.in_flight },
-      landed_24h: { type: 'number', default: summary.landed_24h },
-      breaker_state: { type: 'string', default: breakerLabel },
+      auto_fixing_count: { type: 'number', default: summary.auto_fixing_count },
+      health_suites: { type: 'string', default: suitesLabel },
+      sources_count: { type: 'number', default: summary.sources_count },
       live_promoted_rev: { type: 'string', default: revLabel },
       attention_summary: { type: 'string', default: attentionSummary },
       item_title_privacy: { type: 'string', default: FLYWHEEL_GLANCE_PRIVACY_REDACTED },

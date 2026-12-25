@@ -813,3 +813,335 @@ export function attachMessageSelectScope(doc: Document, signal: AbortSignal): vo
     }
   }, { once: true });
 }
+
+/** Disjoint per-item attention bucket in strict priority order: `waiting > mention > unread`. */
+export type AttentionBucket = 'waiting' | 'mention' | 'unread';
+
+export interface AttentionSigilSpec {
+  readonly bucket: AttentionBucket;
+  readonly icon: 'hourglass' | 'at-sign' | 'mail';
+  readonly tone: 'warn' | 'accent';
+  readonly variant: 'soft' | 'solid';
+}
+
+export const ATTENTION_SIGIL_SIZE = '12' as const;
+
+/** Canonical 3-sigil visual metadata ordered by priority (`waiting > mention > unread`). */
+export const ATTENTION_SIGILS = Object.freeze({
+  waiting: Object.freeze({ bucket: 'waiting', icon: 'hourglass', tone: 'warn', variant: 'soft' } as const),
+  mention: Object.freeze({ bucket: 'mention', icon: 'at-sign', tone: 'warn', variant: 'solid' } as const),
+  unread: Object.freeze({ bucket: 'unread', icon: 'mail', tone: 'accent', variant: 'soft' } as const),
+});
+
+export const ATTENTION_SIGIL_ORDER: readonly AttentionSigilSpec[] = Object.freeze([
+  ATTENTION_SIGILS.waiting,
+  ATTENTION_SIGILS.mention,
+  ATTENTION_SIGILS.unread,
+]);
+
+/** Classifies one item into at most one disjoint bucket: `waiting > mention > unread`. */
+export function classifyAttentionBucket(
+  waiting: boolean,
+  unread: boolean,
+  mention: boolean,
+): AttentionBucket | null {
+  if (waiting) return 'waiting';
+  if (!unread) return null;
+  return mention ? 'mention' : 'unread';
+}
+
+/** Syncs an `<imp-badge>`'s `[<imp-icon>, <span>]` (or plain-text) children in place (`preserveDom`). */
+export function syncIconCountBadge(
+  badge: HTMLElement | undefined | null,
+  text: string,
+  iconName?: string,
+  opts?: { readonly dir?: 'ltr'; readonly onCreateIcon?: () => void; readonly doc?: Document },
+): boolean {
+  if (!badge) return false;
+  const kids = badge.children;
+  let changed = false;
+  if (iconName) {
+    let ic = kids[0] as HTMLElement | undefined;
+    let cnt = kids[1] as HTMLElement | undefined;
+    if (!ic || ic.tagName !== 'IMP-ICON' || !cnt || cnt.tagName !== 'SPAN' || kids.length !== 2) {
+      if (!text) {
+        if (kids.length > 0) { badge.replaceChildren(); changed = true; }
+        if (badge.textContent !== '') { badge.textContent = ''; changed = true; }
+        return changed;
+      }
+      opts?.onCreateIcon?.();
+      const doc = opts?.doc ?? badge.ownerDocument;
+      ic = doc.createElement('imp-icon');
+      ic.setAttribute('name', iconName);
+      ic.setAttribute('size', ATTENTION_SIGIL_SIZE);
+      ic.setAttribute('aria-hidden', 'true');
+      cnt = doc.createElement('span');
+      badge.replaceChildren(ic, cnt);
+      changed = true;
+    } else if (ic.getAttribute('name') !== iconName) {
+      ic.setAttribute('name', iconName);
+      changed = true;
+    }
+    if (opts?.dir && badge.getAttribute('dir') !== opts.dir) {
+      badge.setAttribute('dir', opts.dir);
+      changed = true;
+    }
+    if (cnt.textContent !== text) { cnt.textContent = text; changed = true; }
+    return changed;
+  }
+  if (kids.length > 0) { badge.replaceChildren(); changed = true; }
+  if (badge.textContent !== text) { badge.textContent = text; changed = true; }
+  return changed;
+}
+
+type AttentionBadgeEl = HTMLElement & { tone?: string; variant?: string; size?: string };
+type CountSidecars = [Map<string, number> | undefined, Map<string, number> | undefined, Map<string, number> | undefined];
+
+const LTR_SIGIL_OPTS = Object.freeze({ dir: 'ltr' as const });
+const EMPTY_COUNT_MAP: ReadonlyMap<string, number> = new Map();
+const countSidecars = new WeakMap<ReadonlyMap<string, number>, CountSidecars>();
+const mentionCompanions = new WeakMap<HTMLElement, AttentionBadgeEl>();
+const waitingCompanions = new WeakMap<HTMLElement, AttentionBadgeEl>();
+
+/** Clamps a raw numeric count to a non-negative integer bounded by `max`. */
+export function clampAttentionCount(raw: number | undefined, max = Infinity): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1 || max <= 0) return 0;
+  return Math.min(max, Math.floor(raw));
+}
+
+/** Formats a compact capped badge count (`''` when `< 1`, `'99+'` above 99). */
+export function capAttentionCount(count: number): string {
+  const n = clampAttentionCount(count);
+  return n <= 0 ? '' : n > 99 ? '99+' : String(n);
+}
+
+/** Formats accessible copy for disjoint waiting, unread mentions, and other unread counts. */
+export function formatAttentionSummary(unread: number, mentions = 0, waiting = 0): string {
+  const w = clampAttentionCount(waiting);
+  const u = clampAttentionCount(unread);
+  const m = clampAttentionCount(mentions, u);
+  const other = u - m;
+  const parts: string[] = [];
+  if (w > 0) parts.push(`${w} waiting on you`);
+  if (m > 0) parts.push(`${m} unread ${m === 1 ? 'mention' : 'mentions'}`);
+  if (other > 0) parts.push(m > 0 ? `${other} other unread` : `${other} unread`);
+  return parts.join(', ');
+}
+
+/** Returns `true` when two string-keyed count maps hold identical entries. */
+export function sameCountMap(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+
+/** Returns `true` when two string ID sets contain identical entries. */
+export function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+/** Adds `delta` to a paired attention sidecar slot (`0` mention, `1` waiting, `2` waiting-unread). */
+export function addAttentionSidecar(counts: Map<string, number>, slot: 0 | 1 | 2, key: string, delta: number): void {
+  if (delta <= 0) return;
+  let row = countSidecars.get(counts);
+  if (!row) { row = [undefined, undefined, undefined]; countSidecars.set(counts, row); }
+  const m = (row[slot] ??= new Map());
+  m.set(key, (m.get(key) ?? 0) + delta);
+}
+
+/** Reads a paired attention sidecar slot (`0` mention requires non-empty `counts`). */
+export function getAttentionSidecar(counts: ReadonlyMap<string, number> | null | undefined, slot: 0 | 1 | 2): ReadonlyMap<string, number> {
+  if (!counts || (slot === 0 && counts.size === 0)) return EMPTY_COUNT_MAP;
+  return countSidecars.get(counts)?.[slot] ?? EMPTY_COUNT_MAP;
+}
+
+/** Returns total genuinely unread count (primary count plus waiting-unread slot `2`) for `key`. */
+export function getRawAttentionCount(counts: ReadonlyMap<string, number> | null | undefined, key: string): number {
+  return counts ? (counts.get(key) ?? 0) + (countSidecars.get(counts)?.[2]?.get(key) ?? 0) : 0;
+}
+
+/** Returns `true` when `counts` or either of its waiting sidecar slots (`1`, `2`) is non-empty. */
+export function hasAttentionCountData(counts: ReadonlyMap<string, number>): boolean {
+  if (counts.size > 0) return true;
+  const row = countSidecars.get(counts);
+  return Boolean(row?.[1]?.size || row?.[2]?.size);
+}
+
+/** Returns `true` when primary counts, mention slot, and waiting-unread slot all match. */
+export function sameAttentionCounts(a: ReadonlyMap<string, number>, b: ReadonlyMap<string, number>): boolean {
+  return sameCountMap(a, b)
+    && sameCountMap(getAttentionSidecar(a, 0), getAttentionSidecar(b, 0))
+    && sameCountMap(getAttentionSidecar(a, 2), getAttentionSidecar(b, 2));
+}
+
+/** Sets or clears a boolean `'true'` dataset flag, returning whether it changed. */
+export function setDataFlag(el: HTMLElement, key: string, on: boolean): boolean {
+  if (on) {
+    if (el.dataset[key] === 'true') return false;
+    el.dataset[key] = 'true';
+    return true;
+  }
+  if (!(key in el.dataset)) return false;
+  delete el.dataset[key];
+  return true;
+}
+
+/** Creates a compact `size="sm"` `<imp-badge>` element with explicit tone, variant, and `data-part`. */
+export function makeSmallBadge(
+  doc: Document,
+  cls: string,
+  part: string,
+  tone: string,
+  variant: string,
+  ariaHidden: boolean,
+): HTMLElement {
+  const b = doc.createElement('imp-badge') as AttentionBadgeEl;
+  b.className = cls;
+  b.tone = tone;
+  b.variant = variant;
+  b.size = 'sm';
+  b.dataset['part'] = part;
+  if (ariaHidden) b.setAttribute('aria-hidden', 'true');
+  return b;
+}
+
+/** Inserts or repositions `el` strictly before `before` inside `parent` (`preserveDom`). */
+export function placeElementBefore(parent: HTMLElement, el: HTMLElement, before: Element | null): boolean {
+  if ((el.parentElement ?? el.parentNode) === parent) {
+    if (!before || !parent.children || typeof parent.insertBefore !== 'function') return false;
+    const beforeIdx = Array.prototype.indexOf.call(parent.children, before);
+    if (beforeIdx < 0 || Array.prototype.indexOf.call(parent.children, el) < beforeIdx) return false;
+    parent.insertBefore(el, before);
+    return true;
+  }
+  if (before && typeof parent.insertBefore === 'function') parent.insertBefore(el, before);
+  else parent.appendChild(el);
+  return true;
+}
+
+/** Syncs a compact `<imp-badge>`'s icon+count content, `hidden` state, and optional `aria-label`. */
+export function syncAttentionBadge(badge: HTMLElement | null, text: string, aria?: string, iconName?: string): boolean {
+  if (!badge) return false;
+  let changed = syncIconCountBadge(badge, text, iconName, iconName ? LTR_SIGIL_OPTS : undefined);
+  if (text) {
+    if (aria !== undefined && badge.getAttribute('aria-label') !== aria) {
+      badge.setAttribute('aria-label', aria);
+      changed = true;
+    }
+    if (badge.hidden) { badge.hidden = false; changed = true; }
+  } else {
+    if (!badge.hidden) { badge.hidden = true; changed = true; }
+    if (aria !== undefined && badge.getAttribute('aria-label') !== null) {
+      badge.removeAttribute('aria-label');
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function ensureCompanion(
+  map: WeakMap<HTMLElement, AttentionBadgeEl>,
+  key: HTMLElement,
+  parent: HTMLElement | null,
+  before: Element | null,
+  need: boolean,
+  cls: string,
+  part: string,
+  spec: AttentionSigilSpec,
+  ariaHidden: boolean,
+): AttentionBadgeEl | null {
+  let b = map.get(key) ?? null;
+  if (need && !b && parent && key.ownerDocument) {
+    b = makeSmallBadge(key.ownerDocument, cls, part, spec.tone, spec.variant, ariaHidden) as AttentionBadgeEl;
+    map.set(key, b);
+  }
+  if (b && parent) placeElementBefore(parent, b, before);
+  return b;
+}
+
+/** Syncs `[waiting, mention, unread]` companion badges anchored before an existing `unreadBadge`. */
+export function syncAttentionPair(
+  key: HTMLElement,
+  parent: HTMLElement | null,
+  unreadBadge: HTMLElement,
+  clsPrefix: string,
+  partPrefix: string,
+  waitingPart: string,
+  texts: readonly [string, string, string],
+  ariaHidden: boolean,
+  arias?: readonly [string, string, string],
+  muted?: boolean,
+): void {
+  const { waiting: ws, mention: ms, unread: us } = ATTENTION_SIGILS;
+  const mBadge = ensureCompanion(mentionCompanions, key, parent, unreadBadge, Boolean(texts[1]), `${clsPrefix}-mention`, `${partPrefix}-mention`, ms, ariaHidden);
+  const wBadge = ensureCompanion(waitingCompanions, key, parent, mBadge ?? unreadBadge, Boolean(texts[0]), `${clsPrefix}-waiting`, waitingPart, ws, ariaHidden);
+  syncAttentionBadge(wBadge, texts[0], arias?.[0], ws.icon);
+  if (muted !== undefined) {
+    if (mBadge) { mBadge.tone = ms.tone; mBadge.variant = muted ? 'soft' : ms.variant; }
+    const ub = unreadBadge as AttentionBadgeEl;
+    ub.tone = muted ? 'neutral' : us.tone;
+    ub.variant = us.variant;
+  }
+  syncAttentionBadge(mBadge, texts[1], arias?.[1], ms.icon);
+  syncAttentionBadge(unreadBadge, texts[2], arias?.[2], us.icon);
+}
+
+/** Syncs a `[waiting, mention, unread, count]` pill's dataset, flags, badges, and a11y copy in place. */
+export function syncAttentionBar(
+  row: HTMLElement,
+  bar: HTMLElement,
+  countSpan: HTMLElement | null,
+  clsPrefix: string,
+  partPrefix: string,
+  counts: readonly [number, number, number, number],
+  countLabel: string,
+  texts: readonly [string, string, string],
+  ariaLabel: string,
+  title: string,
+): boolean {
+  let changed = false;
+  const setNum = (k: string, v: number): void => {
+    const s = String(v);
+    if (bar.dataset[k] !== s) { bar.dataset[k] = s; changed = true; }
+  };
+  const [count, waiting, unread, mentions] = counts;
+  setNum('replyCount', count);
+  setNum('waitingCount', waiting);
+  setNum('unreadCount', unread);
+  setNum('mentionCount', mentions);
+  for (const [k, on] of [['hasWait', waiting > 0], ['hasUnread', unread > 0], ['hasMention', mentions > 0]] as const) {
+    changed = setDataFlag(row, k, on) || changed;
+    changed = setDataFlag(bar, k, on) || changed;
+  }
+  if (countSpan) {
+    if (countSpan.textContent !== countLabel) { countSpan.textContent = countLabel; changed = true; }
+    const hide = count === 0;
+    if (Boolean(countSpan.hidden) !== hide) { countSpan.hidden = hide; changed = true; }
+  }
+  let anchor: Element | null = countSpan;
+  for (let i = ATTENTION_SIGIL_ORDER.length - 1; i >= 0; i--) {
+    const spec = ATTENTION_SIGIL_ORDER[i]!;
+    const cls = `${clsPrefix}-${spec.bucket}`;
+    const txt = texts[i]!;
+    let b = bar.querySelector<HTMLElement>(`:scope > .${cls}`);
+    if (txt && !b) b = makeSmallBadge(bar.ownerDocument, cls, `${partPrefix}-${spec.bucket}`, spec.tone, spec.variant, true);
+    if (b) {
+      changed = placeElementBefore(bar, b, anchor) || changed;
+      anchor = b;
+      changed = syncAttentionBadge(b, txt, undefined, spec.icon) || changed;
+    }
+  }
+  if (bar.getAttribute('aria-label') !== ariaLabel) { bar.setAttribute('aria-label', ariaLabel); changed = true; }
+  if (title) {
+    if (bar.title !== title) { bar.title = title; changed = true; }
+  } else if (bar.title || bar.hasAttribute('title')) {
+    bar.title = '';
+    bar.removeAttribute('title');
+    changed = true;
+  }
+  return changed;
+}

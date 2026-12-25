@@ -992,6 +992,10 @@ export function createThreadActivityBar(
     if (tickTimer !== null || opts.signal.aborted || lastStartedMs <= 0) return;
     tickTimer = setInterval(() => {
       if (opts.signal.aborted || el.hidden || lastStartedMs <= 0) { stopTick(); return; }
+      if (
+        el.ownerDocument?.visibilityState === 'hidden'
+        || (typeof el.closest === 'function' && el.closest('[hidden],[data-pane-inactive="true"]'))
+      ) return;
       syncElapsed(nowFn());
     }, 1_000);
   };

@@ -199,11 +199,8 @@ pub(crate) fn project_dashboard_json_with_tz(
 
     for it in &snap.items {
         let match_exec = executor_filter.is_none_or(|ef| it.executor_id == ef);
-        let match_src = match source_filter {
-            None => true,
-            Some("health") => it.source_id == "health" || it.source_id.starts_with("health:"),
-            Some(sf) => it.source_id == sf,
-        };
+        let match_src =
+            binding_matches_source_filter(Some(it.source_id.as_str()), false, source_filter);
         if !match_exec && !match_src {
             continue;
         }

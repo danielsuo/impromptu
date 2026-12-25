@@ -675,6 +675,46 @@ expect_pass "ban #9c: post closure map.get and unbalanced braces in Rust strings
 rm -f "${FIX}/ui/src/extra.rs"
 cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
 
+# Packed-chunk + EXTRA_UI_JS/EXTRA_UI_CSS + minified CSS tracking (M1.3).
+mkdir -p "${FIX}/ui/components/dist"
+cat > "${FIX}/ui/src/asset_pack.rs" <<'RS'
+const LAZY_UI_CSS: &[&str] = &[];
+const LAZY_UI_JS: &[&str] = &[];
+const EXTRA_UI_CSS: &[&str] = &["ui/components/extra.css"];
+pub(crate) const EXTRA_UI_JS: &[&str] = &["ui/components/extra.js"];
+fn _markers() {
+    let _ = pack_ui_chunks();
+    let _ = pack_plugin_chunks();
+    let _ = append_minified_css_chunk();
+}
+RS
+printf 'export const extra = 1;\n' > "${FIX}/ui/components/dist/extra.js"
+printf '/* stripped comment */ .extra { color: red; padding: 12px 24px 36px 48px; }\n' > "${FIX}/ui/components/extra.css"
+PACK_BASE="${BASE}.pack"
+"${RATCHET_SH}" --root "${FIX}" --print-baseline > "${PACK_BASE}"
+cp "${PACK_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+expect_pass "packed mode baseline excludes unused EXTRA_UI_JS/EXTRA_UI_CSS" \
+  --root "${FIX}" --base "${PACK_BASE}"
+# Adding a comment to an active CSS sheet does not change minified cold_root_css_gz_bytes.
+printf '/* huge ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'x%.0s' {1..200})" > "${FIX}/ui/components/btn.css"
+"${RATCHET_SH}" --root "${FIX}" --print-baseline > "${PACK_BASE}"
+cp "${PACK_BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+printf '/* even bigger ignored comment %s */\n.btn { color: blue; }\n' "$(printf 'y%.0s' {1..400})" > "${FIX}/ui/components/btn.css"
+expect_pass "packed mode minifies CSS comments out of cold_root_css_gz_bytes" \
+  --root "${FIX}" --base "${PACK_BASE}"
+# Importing an EXTRA_UI_JS module from cold / bumps both modulepreload_count and cold_root_css_gz_bytes.
+printf 'import { core } from "@imp/core/index.js";\nimport { extra } from "@imp/components/extra.js";\nexport function boot() { return core + extra; }\n' \
+  > "${FIX}/plugins/workbench/ui/dist/boot.js"
+expect_fail_contains "packed mode flags cold / import of EXTRA_UI_JS (preload count)" \
+  "metrics.cold_root_modulepreload_count" --root "${FIX}" --base "${PACK_BASE}"
+expect_fail_contains "packed mode flags cold / import of EXTRA_UI_JS (extra CSS)" \
+  "metrics.cold_root_css_gz_bytes" --root "${FIX}" --base "${PACK_BASE}"
+printf 'import { core } from "@imp/core/index.js";\nexport function boot() { return core; }\n' \
+  > "${FIX}/plugins/workbench/ui/dist/boot.js"
+rm -f "${FIX}/ui/src/asset_pack.rs" "${FIX}/ui/components/dist/extra.js" \
+  "${FIX}/ui/components/extra.css" "${FIX}/ui/components/btn.css" "${PACK_BASE}"
+cp "${BASE}" "${FIX}/verifiers/perf_ratchet.toml"
+
 # Final GREEN check + zero leftover temp files created by perf_ratchet.sh.
 expect_pass "fixture returns to GREEN after removing all injected violations" \
   --root "${FIX}" --base "${BASE}"

@@ -101,7 +101,7 @@ export class ImpPopover extends HTMLElement {
     if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); }
   }
   hide(): void { clearTimeout(this._hovT); this._setOpen(false, true); }
-  toggle(anchor?: HTMLElement | null): void { if (this.open) this.hide(); else this.show(anchor); }
+  toggle(anchor?: HTMLElement | null): void { if (this.open && (anchor === undefined || anchor === this._resolveAnchor())) this.hide(); else this.show(anchor); }
   updatePosition(): void { if (this._chordSrc) this._placeHud(); else this._floatCtl?.update(); }
 
   private _resolveAnchor(): HTMLElement | null {
@@ -158,7 +158,9 @@ export class ImpPopover extends HTMLElement {
     const sig = (this._trigAc = new AbortController()).signal;
     if (this.trigger === 'click') {
       anc.setAttribute('aria-haspopup', this.modal ? 'dialog' : 'true'); anc.setAttribute('aria-controls', this.id); anc.setAttribute('aria-expanded', String(this.open));
-      attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() }); return;
+      if (anc.tagName === 'IMP-BUTTON' && typeof customElements !== 'undefined' && customElements.get('imp-button')) anc.addEventListener('imp-action', (e) => { if (e.target === anc && !this.disabled) this.toggle(); }, { signal: sig });
+      else attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() });
+      return;
     }
     let corAc: AbortController | null = null, tf = false;
     const stop = (): void => { corAc?.abort(); corAc = null; clearTimeout(this._hovT); }, noHov = (pt?: string): boolean => pt === 'touch' || isCoarseOnlyTouch(this.ownerDocument);

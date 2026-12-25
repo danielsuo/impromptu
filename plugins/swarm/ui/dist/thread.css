@@ -31,7 +31,6 @@
 
     .swarm-wait-list { display: contents; }
 
-    .imp-message-footer,
     :scope[hidden],
     :scope [hidden] {
       display: none;
@@ -44,18 +43,18 @@
     }
 
     .swarm-thread-header {
-      flex: 0 0 auto;
+      flex: none;
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
       min-inline-size: 0;
-      min-block-size: 2.25rem;
-      padding: var(--imp-space-1) var(--imp-space-4);
+      min-block-size: 2rem;
+      padding: var(--imp-space-0h) var(--imp-space-3);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
-    .swarm-thread-title {
-      flex: 1 1 auto;
+    .swarm-thread-header > h2 {
+      flex: auto;
       min-inline-size: 0;
       font-size: var(--imp-fs-sm);
       font-weight: var(--imp-fw-semibold);
@@ -65,36 +64,31 @@
       white-space: nowrap;
     }
 
-    .swarm-thread-title:has(+ div:not([hidden])) {
+    .swarm-thread-header > h2:has(+ div:not([hidden])) {
       flex: 0 1 auto;
       max-inline-size: 50%;
     }
 
-    .swarm-thread-count {
-      flex: 0 0 auto;
+    .swarm-thread-header > span {
+      flex: none;
       font-size: var(--imp-fs-xs);
       color: var(--imp-fg-muted);
       white-space: nowrap;
     }
 
     .swarm-thread-header > imp-badge {
-      flex: 0 0 auto;
+      flex: none;
     }
 
-    .swarm-thread-stream {
-      flex: 1 1 auto;
-      inline-size: 100%;
-      block-size: 100%;
-      min-inline-size: 0;
-      min-block-size: 0;
-      contain: layout style;
+    > imp-feed {
+      flex: 1;
     }
 
     .swarm-replies-divider {
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
-      padding: var(--imp-space-2) var(--imp-space-4);
+      padding: var(--imp-space-1) var(--imp-space-3);
       font-size: var(--imp-fs-xs);
       font-weight: var(--imp-fw-medium);
       color: var(--imp-fg-muted);
@@ -103,7 +97,7 @@
 
     .swarm-replies-divider::after {
       content: '';
-      flex: 1 1 auto;
+      flex: auto;
       block-size: var(--imp-border-width);
       background: var(--imp-border-subtle);
     }
@@ -125,7 +119,7 @@
     }
 
     .swarm-chat-thread-slot {
-      flex: 0 0 auto;
+      flex: none;
       block-size: 100%;
       min-inline-size: 0;
       min-block-size: 0;
@@ -134,7 +128,7 @@
     .swarm-chat-feed-slot,
     .swarm-chat-nav-stack,
     :scope[data-layout]:not([data-layout='split']) .swarm-chat-thread-slot {
-      flex: 1 1 auto;
+      flex: auto;
       inline-size: 100%;
       block-size: 100%;
       min-inline-size: 0;

@@ -871,7 +871,13 @@ describe('page-scoped search omnibox CDP (task-200)', { skip: SKIP }, () => {
     await ev(`document.querySelector('${PS} [data-action="clear-page-filters"]').click()`);
     await waitFor(`!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('${PS}') && !document.querySelector('${activePill('agents')}')`, 'agents status:attention cleared & dismissed');
     await assertNoDockedFilterBox('agents-attention-cleared');
-    await clickSel(navBtn('settings'));
+    if (await ev<boolean>(`return Boolean(document.querySelector(${JSON.stringify(navBtn('settings'))}));`)) {
+      await clickSel(navBtn('settings'));
+    } else {
+      await clickSel('#imp-wb-nav-customize');
+      await waitFor(`Boolean(document.querySelector('imp-sheet[data-part="nav-more-overlay"][open][data-state="open"]'))`, 'More sheet open for settings');
+      await clickSel('[data-part="nav-more-overlay"] [data-nav-overflow-id="settings"]');
+    }
     await waitFor(`Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]')) && new URLSearchParams(location.search).get('modified') === '1' && Boolean(document.querySelector('${activePill('settings')}'))`, 'settings round-trip preserves modified=1');
     await assertNoDockedFilterBox('settings-tab-return');
 

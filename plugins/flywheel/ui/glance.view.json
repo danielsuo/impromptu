@@ -6,9 +6,9 @@
   "params": {
     "verdict": { "type": "string", "default": "Awaiting snapshot" },
     "needs_you_count": { "type": "number", "default": 0 },
-    "in_flight": { "type": "number", "default": 0 },
-    "landed_24h": { "type": "number", "default": 0 },
-    "breaker_state": { "type": "string", "default": "—" },
+    "auto_fixing_count": { "type": "number", "default": 0 },
+    "health_suites": { "type": "string", "default": "—" },
+    "sources_count": { "type": "number", "default": 0 },
     "live_promoted_rev": { "type": "string", "default": "—" },
     "attention_summary": { "type": "string", "default": "Unlock to view items" },
     "item_title_privacy": { "type": "string", "default": "redact_locked" },
@@ -28,29 +28,29 @@
       "kind": "text",
       "id": "needs_you_count",
       "variant": "body",
-      "title": "Needs you",
-      "template": "Needs you: —"
+      "title": "Needs triage",
+      "template": "Needs triage: —"
     },
     {
       "kind": "text",
-      "id": "in_flight",
+      "id": "auto_fixing_count",
       "variant": "body",
-      "title": "In flight",
-      "template": "In flight: —"
+      "title": "Auto-fixing",
+      "template": "Auto-fixing: —"
     },
     {
       "kind": "text",
-      "id": "landed_24h",
-      "variant": "body",
-      "title": "Landed (24h)",
-      "template": "Landed (24h): —"
-    },
-    {
-      "kind": "text",
-      "id": "breaker_state",
+      "id": "health_suites",
       "variant": "muted",
-      "title": "Breaker",
-      "template": "Breaker: —"
+      "title": "Project health",
+      "template": "Suites: —"
+    },
+    {
+      "kind": "text",
+      "id": "sources_count",
+      "variant": "body",
+      "title": "Sources",
+      "template": "Sources: —"
     },
     {
       "kind": "text",

@@ -26,10 +26,11 @@ export const COMMANDS_PLACEHOLDER = 'Type / for commands or ? to jump\u2026';
 export const PAGE_SEARCH_PROVIDER_ID = 'workbench.page-search' as const;
 export const PAGE_TAGS_PROVIDER_ID = 'workbench.omnibox.tags' as const;
 
-export const OMNI_TARGET: WorkbenchOmniboxTarget = Object.freeze({ kind: 'omni' });
-export const EMPTY_DRAFT: OmniboxDraft = Object.freeze({
+const fr = Object.freeze;
+export const OMNI_TARGET: WorkbenchOmniboxTarget = fr({ kind: 'omni' });
+export const EMPTY_DRAFT: OmniboxDraft = fr({
   text: '',
-  attachments: Object.freeze([]),
+  attachments: fr([]),
   selectionStart: 0,
   selectionEnd: 0,
   updatedMs: 0,
@@ -76,10 +77,10 @@ export function resolveOmniboxTarget(
   const taskId = taskParam.trim();
   if (taskId.length > 0) {
     const ct = typeof taskThreadId === 'string' ? taskThreadId.trim() : '';
-    return Object.freeze({ kind: 'task', taskId, threadId: ct || null, shortId: formatThreadShortId(taskId) });
+    return fr({ kind: 'task', taskId, threadId: ct || null, shortId: formatThreadShortId(taskId) });
   }
   const tid = threadParam.trim();
-  return tid.length > 0 ? Object.freeze({ kind: 'thread', threadId: tid, shortId: formatThreadShortId(tid) }) : OMNI_TARGET;
+  return tid.length > 0 ? fr({ kind: 'thread', threadId: tid, shortId: formatThreadShortId(tid) }) : OMNI_TARGET;
 }
 
 export function canPrefetchRecentAttachments(env: PrefetchNetworkEnv = {}): boolean {
@@ -98,13 +99,13 @@ export function parseAttachmentSourceDescriptor(raw: unknown): OmniboxAttachment
   if (!plugin || !id || !label || (!browse && !upload)) return null;
   const description = trimStr(r['description']), group = trimStr(r['group']), accept = trimStr(r['accept']);
   const mb = r['maxBytes'], ord = r['order'];
-  return Object.freeze({
+  return fr({
     key: `${plugin}:${id}`, plugin, id, label,
-    ...(description ? { description } : {}),
+    ...(description && { description }),
     icon: trimStr(r['icon']) || 'file',
-    ...(group ? { group } : {}),
+    ...(group && { group }),
     browse, upload,
-    ...(accept ? { accept } : {}),
+    ...(accept && { accept }),
     maxBytes: typeof mb === 'number' && Number.isFinite(mb) && mb > 0
       ? Math.min(Math.floor(mb), MAX_SOURCE_ATTACHMENT_BYTES) : MAX_SOURCE_ATTACHMENT_BYTES,
     order: typeof ord === 'number' && Number.isFinite(ord) ? ord : 100,
@@ -123,11 +124,11 @@ export function mergeAttachmentSources(
   const add = (s: OmniboxAttachmentSource, over: boolean): void => {
     if (!s.plugin || !s.id || !s.label || off.has(s.plugin) || (s.group && off.has(s.group))) return;
     const key = `${s.plugin}:${s.id}`;
-    if (over || !byKey.has(key)) byKey.set(key, s.key === key ? s : Object.freeze({ ...s, key }));
+    if (over || !byKey.has(key)) byKey.set(key, s.key === key ? s : fr({ ...s, key }));
   };
   for (const s of manifestSources) add(s, false);
   for (const s of pluginSources) add(s, true);
-  return Object.freeze([...byKey.values()].sort((a, b) =>
+  return fr([...byKey.values()].sort((a, b) =>
     (a.order ?? 100) - (b.order ?? 100)
     || cmp(a.label.toLowerCase(), b.label.toLowerCase())
     || cmp(a.plugin, b.plugin)
@@ -147,6 +148,7 @@ export type LazyOmniboxModule = Pick<
   | 'createConcurrencyLimiter'
   | 'classifyAttachmentPreviewKind'
   | 'isRetryableUploadError'
+  | 'countOmniboxDrafts'
   | 'isVisibleOmniboxDraft'
   | 'normalizeDraftOrigin'
   | 'parseRecentAttachment'
@@ -185,14 +187,15 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
   defineOmnibox();
   defineIcon();
   const doc = hostEl.ownerDocument;
-  const target = computed(() => {
-    const comp = opts.composer ? opts.composer.value : null;
-    if (opts.composer && !comp) return OMNI_TARGET;
-    return resolveOmniboxTarget(opts.thread.value, opts.chipDismissed.value, opts.task?.value ?? '', opts.taskThreadId?.value ?? null);
-  });
-  const wrap = doc.createElement('div');
+  const target = computed(() =>
+    opts.composer && !opts.composer.value && !opts.composerPending?.value
+      ? OMNI_TARGET
+      : resolveOmniboxTarget(opts.thread.value, opts.chipDismissed.value, opts.task?.value ?? '', opts.taskThreadId?.value ?? null),
+  );
+  const wrap = doc.createElement('div'), ds = wrap.dataset;
+  const setDs = (k: string, v?: string | null): void => { if (v) ds[k] = v; else delete ds[k]; };
   wrap.className = 'imp-wb-omnibox';
-  wrap.dataset['widget'] = 'workbench.omnibox';
+  ds['widget'] = 'workbench.omnibox';
   const box = doc.createElement('imp-omnibox') as ImpOmnibox;
   box.id = 'workbench-omnibox';
   box.mode = 'dock';
@@ -207,7 +210,7 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
   let real: MountedWorkbenchOmnibox | null = null;
   let upgrading: Promise<MountedWorkbenchOmnibox | null> | null = null;
   let wantPrefetch = false, wantAttachClick = false;
-  let pendSub: { id?: string; value?: string; sourceView?: string } | null = null;
+  let pendSub: { id?: string; value?: string; sourceView?: string; goFallback?: boolean } | null = null;
   const queue: Array<(m: MountedWorkbenchOmnibox) => void> = [];
 
   const actions = box.querySelector<HTMLElement>('[data-part="actions"]');
@@ -268,7 +271,7 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
       }
       if (preFocused && box.inputElement) {
         box.inputElement.focus({ preventScroll: true });
-        if (preSel) { try { box.inputElement.setSelectionRange(preSel[0], preSel[1]); } catch { /* ignore */ } }
+        if (preSel && box.value === preVal) { try { box.inputElement.setSelectionRange(preSel[0], preSel[1]); } catch { /* ignore */ } }
       }
     }
     for (const fn of queue.splice(0)) fn(real);
@@ -307,32 +310,26 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
   const stopTarget = effect(() => {
     const t = target.value, ok = opts.omniDraftKey?.value || 'omni';
     const comp = opts.composer ? opts.composer.value : undefined;
+    const pend = opts.composer !== undefined && comp === null && !!opts.composerPending?.value;
     const prefill = opts.contextPrefill?.value ?? '', outLen = opts.state.outbox.value.length;
     const srcs = opts.attachmentSources?.value ?? [], extra = opts.extraProviders?.value ?? [];
     untrack(() => {
       if (lastExtra !== extra) { lastExtra = extra; box.providers = [...stubs, ...extra]; }
-      const cmdOnly = opts.composer !== undefined && comp === null;
+      const cmdOnly = opts.composer !== undefined && comp === null && !pend;
       box.target = null;
-      wrap.dataset['composerMode'] = cmdOnly ? 'commands' : 'compose';
-      if (cmdOnly) {
-        box.dataset['bareQuery'] = 'true';
-        if (box.placeholder !== COMMANDS_PLACEHOLDER) box.placeholder = COMMANDS_PLACEHOLDER;
-      } else {
-        delete box.dataset['bareQuery'];
-        const ph = t.kind === 'thread' || t.kind === 'task'
+      ds['composerMode'] = cmdOnly ? 'commands' : 'compose';
+      setDs('composerPending', pend ? 'true' : null);
+      if (cmdOnly) box.dataset['bareQuery'] = 'true'; else delete box.dataset['bareQuery'];
+      const ph = cmdOnly
+        ? COMMANDS_PLACEHOLDER
+        : (t.kind === 'thread' || t.kind === 'task'
           ? (comp?.detailPlaceholder || THREAD_PLACEHOLDER)
-          : (comp?.placeholder || OMNI_PLACEHOLDER);
-        if (box.placeholder !== ph) box.placeholder = ph;
-      }
-      wrap.dataset['targetKind'] = t.kind;
-      wrap.dataset['targetKey'] = t.kind === 'omni' ? ok : targetKey(t);
-      if (t.kind === 'task') {
-        wrap.dataset['targetTask'] = t.taskId;
-        if (t.threadId) wrap.dataset['targetThread'] = t.threadId; else delete wrap.dataset['targetThread'];
-      } else {
-        delete wrap.dataset['targetTask'];
-        delete wrap.dataset['targetThread'];
-      }
+          : (comp?.placeholder || OMNI_PLACEHOLDER));
+      if (box.placeholder !== ph) box.placeholder = ph;
+      ds['targetKind'] = t.kind;
+      ds['targetKey'] = t.kind === 'omni' ? ok : targetKey(t);
+      setDs('targetTask', t.kind === 'task' ? t.taskId : null);
+      setDs('targetThread', t.kind === 'task' ? t.threadId : null);
       if (attachBtn) {
         const hasAny = srcs.length > 0;
         attachBtn.hidden = !hasAny;
@@ -352,7 +349,7 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
     wrap.addEventListener(ev, () => { void ensure(); }, { signal: sig, capture: true, passive: true });
   }
   box.addEventListener('imp-action', (e) => {
-    const d = (e as CustomEvent<{ id?: string; value?: string }>).detail;
+    const d = (e as CustomEvent<{ id?: string; value?: string; goFallback?: boolean }>).detail;
     if (d?.id !== 'submit') return;
     e.preventDefault();
     pendSub = { ...d, sourceView: opts.view.peek() };
@@ -363,7 +360,8 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
     const t = target.peek();
     return t.kind === 'omni' ? (opts.omniDraftKey?.peek() || 'omni') : targetKey(t);
   };
-  const defer = (fn: (m: MountedWorkbenchOmnibox) => void): void => {
+  const defer = (fn: (m: MountedWorkbenchOmnibox) => void, kick = false): void => {
+    if (kick && opts.composerPending?.peek()) void opts.ensureComposer?.();
     if (real) fn(real); else { queue.push(fn); void ensure(); }
   };
   return {
@@ -375,15 +373,15 @@ export function mountLazyWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOm
       const was = Boolean(inp && doc.activeElement === inp);
       const v0 = box.value ?? '';
       inp?.focus({ preventScroll: true });
-      defer((m) => m.focus(Boolean((sel ?? true) && was && (box.value ?? '') === v0)));
+      defer((m) => m.focus(Boolean((sel ?? true) && was && (box.value ?? '') === v0)), true);
     },
     restoreTransientDraft: () => { real?.restoreTransientDraft(); },
-    insertMention: (h) => defer((m) => m.insertMention(h)),
-    restoreDraft: (t, b, a: readonly OmniboxAttachment[]) => defer((m) => m.restoreDraft(t, b, a)),
+    insertMention: (h) => defer((m) => m.insertMention(h), true),
+    restoreDraft: (t, b, a: readonly OmniboxAttachment[], c?: string) => defer((m) => m.restoreDraft(t, b, a, c), true),
     getDraftValue: () => real ? real.getDraftValue() : (box.value ?? ''),
     getActiveDraftKey: () => real ? real.getActiveDraftKey() : curKey(),
     flushActiveDraft: () => { real?.flushActiveDraft(); },
-    activateDraft: (k, f) => defer((m) => m.activateDraft(k, f)),
+    activateDraft: (k, f) => defer((m) => m.activateDraft(k, f), true),
     clearDraftOverride: () => { real?.clearDraftOverride(); },
     resetActiveDraft: (k) => { if (real) real.resetActiveDraft(k); else if (k === undefined || k === curKey()) { pendSub = null; box.value = ''; } },
     isKeyFocused: (k) => real ? real.isKeyFocused(k) : (curKey() === k && Boolean(box.inputElement && doc.activeElement === box.inputElement)),

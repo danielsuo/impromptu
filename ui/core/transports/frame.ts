@@ -4,7 +4,10 @@ import type { JsonObject, JsonValue } from '../idb.js';
 import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, TransportCommitResult, TransportReadQuery } from './types.js';
 
 export type EscapeFocusDir = 'prev' | 'next' | 'region';
-export type FrameChord = 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f';
+/** Allowlisted trusted keyboard chords forwarded out of a sandboxed frame. */
+export type FrameChord =
+  | 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f'
+  | 'Mod+1' | 'Mod+2' | 'Mod+3' | 'Mod+4' | 'Mod+5' | 'Mod+6' | 'Mod+7' | 'Mod+8' | 'Mod+9';
 export type FrameStateMethod = 'read' | 'commit' | 'local' | 'probeOp' | 'sub' | 'unsub';
 export type FrameAvailabilityStatus = 'ready' | 'starting' | 'degraded' | 'unavailable' | 'disabled';
 export interface FrameAvailability {
@@ -63,7 +66,7 @@ let mkS = (s: string): ReadonlySet<string> => new Set(s.split(' ')),
   emsg = (e: unknown): string => e instanceof Error && e.message ? e.message.slice(0, 256) : 'Frame error',
   fan = <T>(s: Set<(v: T) => void>, v: T): void => { for (let fn of [...s]) try { fn(v); } catch { /* isolate */ } },
   UNSENT = mkS('E_CAP_DENIED E_INVALID_ARGS E_BUSY E_NOT_FOUND');
-export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f'),
+export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'),
   FRAME_READ_KINDS = mkS('nodes table node table_get edges tag_counts sync_meta snapshot');
 
 // Exact bounded UTF-8 byte count without allocating a host-side copy on huge strings.

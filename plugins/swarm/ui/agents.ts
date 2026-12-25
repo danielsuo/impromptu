@@ -220,7 +220,13 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
     const nowSig = signal<number>(readNow());
     const tickMs = mountOpts.tickMs ?? 15_000;
     if (tickMs > 0 && win) {
-      const iv = win.setInterval(() => { nowSig.value = readNow(); }, tickMs);
+      const iv = win.setInterval(() => {
+        if (
+          doc.visibilityState === 'hidden'
+          || (typeof root.closest === 'function' && root.closest('[hidden],[data-pane-inactive="true"]'))
+        ) return;
+        nowSig.value = readNow();
+      }, tickMs);
       sig.addEventListener('abort', () => win.clearInterval(iv), { once: true });
     }
 
@@ -522,6 +528,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const b = mkIconBtn('agent-menu', init.id, 'more-horizontal', `Actions for @${init.id}`);
       applyPoolDataset(b, init);
       b.setAttribute('aria-haspopup', 'menu');
+      b.setAttribute('aria-expanded', 'false');
       return b;
     };
 

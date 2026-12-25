@@ -7685,6 +7685,13 @@
               "fieldName": "placement"
             },
             {
+              "name": "trigger",
+              "type": {
+                "text": "MenuTrigger"
+              },
+              "fieldName": "trigger"
+            },
+            {
               "name": "disabled",
               "type": {
                 "text": "boolean"
@@ -7777,6 +7784,15 @@
                 "text": "Placement"
               },
               "attribute": "placement"
+            },
+            {
+              "kind": "field",
+              "name": "trigger",
+              "privacy": "public",
+              "type": {
+                "text": "MenuTrigger"
+              },
+              "attribute": "trigger"
             },
             {
               "kind": "method",
@@ -8168,7 +8184,7 @@
           "custom": {
             "stylesheet": "ui/components/message.css",
             "cssLayer": "components",
-            "cssScope": "@scope (imp-message)",
+            "cssScope": "@scope (imp-message); @scope (imp-message, imp-feed, [data-imp-select-scope]) to ([data-embed])",
             "drivable": {
               "registered": true,
               "kind": "message",

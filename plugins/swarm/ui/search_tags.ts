@@ -956,7 +956,8 @@ export function createSwarmGoProvider(
       const activeView = (opts.view?.peek() ?? bus?.route.peek().view ?? '').trim().toLowerCase();
       const inChat = activeView === 'chat';
       const inAgents = activeView === 'agents';
-      const hasQuery = query.trim().length > 0;
+      const normQ = query.trim().toLowerCase();
+      const hasQuery = normQ.length > 0;
       const chNodes = bus ? mergeChannelNodes(chSig.peek().items, bus.channelOverlay.peek()) : chSig.peek().items;
       const visible = buildVisibleChannels(projectPluginChannels(chNodes), projectUserChannels(chNodes));
       const activeCh = inChat && bus ? (bus.activeChannel.peek() || MAIN_CHANNEL) : '';
@@ -967,8 +968,9 @@ export function createSwarmGoProvider(
         category: 'Channels',
         icon: 'inbox',
         badge: activeCh === ch.id ? 'Current' : 'channel',
+        insertText: `>${ch.id} `,
         keywords: [ch.id, ch.label, ...(ch.plugin ? [ch.plugin] : []), 'channel'],
-        scoreBoost: (inChat ? 560 : 260) - Math.min(40, idx),
+        scoreBoost: (inChat ? 560 : 260) + (normQ && normQ === ch.id ? 240 : 0) - Math.min(40, idx),
         onSelect: () => { opts.navigate?.({ view: 'chat', channel: ch.id === MAIN_CHANNEL ? '' : ch.id, thread: '' }); },
       }));
       if (inAgents || hasQuery) {

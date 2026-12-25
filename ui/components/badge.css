@@ -167,6 +167,7 @@
 
     @media (forced-colors: active) {
       :scope,
+      :scope[data-variant='solid'],
       :scope[data-corner='top-end'],
       :scope[data-corner='bottom-end'] {
         border-color: CanvasText;

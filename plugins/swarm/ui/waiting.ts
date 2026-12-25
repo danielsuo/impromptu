@@ -3,7 +3,7 @@
 import type { ImpIcon } from '@imp/components/icon.js';
 import type { ImpToast, WorkingToastScope } from '@imp/components/toast.js';
 import type { ImpClient } from '@imp/core/host/client.js';
-import { type ReadonlySignal, computed, effect, signal } from '@imp/core/reactive.js';
+import { type ReadonlySignal, type Signal, computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import { type SwarmSharedBus, collectGraphEdges } from './bus.js';
@@ -21,7 +21,7 @@ import {
   registerSwarmWipeHook,
   resolveSwarmPartition,
 } from './channel_mute.js';
-import { EDGE_DERIVED_FROM, type GraphMessage } from './graph.js';
+import { EDGE_DERIVED_FROM, type GraphMessage, type ReplySummary } from './graph.js';
 import {
   type AgentLinkOptions,
   createAgentLink,
@@ -91,6 +91,8 @@ export interface RolledWait {
 export interface WaitingProjection {
   readonly byMessage: ReadonlyMap<string, readonly RolledWait[]>;
   readonly byThread: ReadonlyMap<string, readonly RolledWait[]>;
+  readonly viewerIds: ReadonlySet<string>;
+  readonly viewerByThread: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface WaitingWorkRef {
@@ -176,7 +178,9 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 const Q_PFX = 'waiting:';
 const Q_RE = /(?:^|\s)waiting:\S*/i;
 
-export const EMPTY_WAITING_PROJECTION: WaitingProjection = frz({ byMessage: EMPTY_MAP, byThread: EMPTY_MAP });
+export const EMPTY_WAITING_PROJECTION: WaitingProjection = frz({
+  byMessage: EMPTY_MAP, byThread: EMPTY_MAP, viewerIds: EMPTY_SET, viewerByThread: EMPTY_MAP,
+});
 
 const EMPTY_STATE: WaitingStoreState = frz({
   snapshotLoaded: false, snapshotSeq: 0, byNode: EMPTY_MAP, overrides: EMPTY_MAP, pendingClears: EMPTY_SET,
@@ -184,6 +188,44 @@ const EMPTY_STATE: WaitingStoreState = frz({
 
 const nodeWaits = new WeakMap<object, readonly WaitTargetView[]>();
 const busStores = new WeakMap<object, WaitingStore>();
+const busProjs = new WeakMap<object, Signal<ReadonlySignal<WaitingProjection> | null>>();
+const projByMap = new WeakMap<object, WaitingProjection>();
+const projSigOf = (bus: object): Signal<ReadonlySignal<WaitingProjection> | null> => {
+  let s = busProjs.get(bus);
+  if (!s) busProjs.set(bus, (s = signal<ReadonlySignal<WaitingProjection> | null>(null)));
+  return s;
+};
+export const readBusWaiting = (bus: object, track = true): WaitingProjection | null => {
+  const r = projSigOf(bus), inner = track ? r.value : r.peek();
+  return inner ? (track ? inner.value : inner.peek()) : null;
+};
+export const waitingProjectionOf = (m?: object): WaitingProjection | undefined => (m ? projByMap.get(m) : undefined);
+export const trackBusWait = (bus: object): WaitingProjection | WaitingStoreState =>
+  readBusWaiting(bus, true) ?? acquireWaitingStore(bus).state.value;
+export function sameBusWait(a: WaitingProjection | WaitingStoreState | null, b: WaitingProjection | WaitingStoreState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || !('viewerIds' in a) || !('viewerIds' in b)) return false;
+  if (a.viewerIds.size !== b.viewerIds.size || a.viewerByThread.size !== b.viewerByThread.size) return false;
+  for (const id of a.viewerIds) if (!b.viewerIds.has(id)) return false;
+  for (const [k, s] of a.viewerByThread) if (b.viewerByThread.get(k)?.size !== s.size) return false;
+  return true;
+}
+export function resolveBusWaiting(
+  bus: object | undefined,
+  messagesById: ProjectWaitingInput['messagesById'],
+  selfId: string,
+  replySummaries?: ReadonlyMap<string, ReplySummary>,
+  workNodes?: readonly NodeRecord[],
+  track = true,
+): WaitingProjection {
+  if (!bus) return EMPTY_WAITING_PROJECTION;
+  const bound = readBusWaiting(bus, track);
+  if (bound) return bound;
+  const s = acquireWaitingStore(bus).state, st = track ? s.value : s.peek();
+  return st.byNode.size || st.overrides.size
+    ? projectWaiting({ messagesById, ...(replySummaries ? { replySummaries } : {}), ...(workNodes ? { workNodes } : {}), storeState: st, selfId })
+    : EMPTY_WAITING_PROJECTION;
+}
 export interface WaitPillActionOptions {
   readonly onActivate: (rw: RolledWait, messageId?: string) => void;
   readonly getLabel?: ((rw: RolledWait, messageId?: string) => string) | undefined;
@@ -689,7 +731,8 @@ export function acquireWaitingStore(bus: object): WaitingStore {
 }
 
 export interface ProjectWaitingInput {
-  readonly messagesById: ReadonlyMap<string, Pick<GraphMessage, 'id' | 'rootId' | 'about'>>;
+  readonly messagesById: ReadonlyMap<string, { readonly id: string; readonly rootId?: string | null; readonly about?: readonly string[] }>;
+  readonly replySummaries?: ReadonlyMap<string, ReplySummary>;
   readonly workNodes?: readonly NodeRecord[];
   readonly edges?: readonly EdgeRecord[];
   readonly derivedByThread?: ReadonlyMap<string, readonly WaitingWorkRef[]>;
@@ -766,21 +809,43 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
     }
   };
 
-  const rootOf = (id: string): string => msgs.get(id)?.rootId || id;
+  let sr: Map<string, string> | null = null;
+  if (input.replySummaries?.size) {
+    sr = new Map();
+    for (const [rid, s] of input.replySummaries) {
+      if (s.lastReplyId) sr.set(s.lastReplyId, rid);
+      for (const e of s.replies ?? EMPTY_ARR) if (e.id) sr.set(e.id, rid);
+    }
+  }
+  const hasMsg = (id: string): boolean => msgs.has(id) || Boolean(sr?.has(id));
+  const rootOf = (id: string): string => msgs.get(id)?.rootId || sr?.get(id) || id;
+  const vd = new Map<string, Set<string>>(), vw = new Map<string, Set<string>>();
+  const putV = (m: Map<string, Set<string>>, k: string, v: string, ws: readonly WaitTargetView[]): void => {
+    if (!ws.some((w) => isWaitingOnViewer(w, input.selfId))) return;
+    let s = m.get(k); if (!s) m.set(k, (s = new Set())); s.add(v);
+  };
   const addMsg = (id: string, ws: readonly WaitTargetView[], hint?: string): void => {
     if (!ws.length) return;
     add(mb, id, id, ws);
-    const m = msgs.get(id);
-    add(tb, m?.rootId && m.rootId !== id ? m.rootId : (hint ? rootOf(hint) : id), id, ws);
+    const r = rootOf(id), tid = r !== id ? r : (hint ? rootOf(hint) : id);
+    add(tb, tid, id, ws);
+    putV(vd, tid, id, ws);
+  };
+  const addWork = (mid: string, wid: string, ws: readonly WaitTargetView[], toMsg = false): void => {
+    if (!mid || !ws.length) return;
+    const tid = rootOf(mid);
+    if (toMsg) add(mb, mid, wid, ws);
+    add(tb, tid, wid, ws);
+    putV(vw, tid, mid, ws);
   };
 
   for (const [id, e] of st.byNode) {
     const ws = waitsFor(id);
     if (!ws.length) continue;
-    if (e.kind === 'message' || msgs.has(id)) addMsg(id, ws, e.threadId);
-    else if (isWorkTag(e.kind)) for (const mid of e.linkedMessageIds) add(tb, rootOf(mid), id, ws);
+    if (e.kind === 'message' || hasMsg(id)) addMsg(id, ws, e.threadId);
+    else if (isWorkTag(e.kind)) for (const mid of e.linkedMessageIds) addWork(mid, id, ws);
   }
-  for (const id of st.overrides.keys()) if (!st.byNode.has(id) && msgs.has(id)) addMsg(id, waitsFor(id));
+  for (const id of st.overrides.keys()) if (!st.byNode.has(id) && hasMsg(id)) addMsg(id, waitsFor(id));
 
   if (!st.snapshotLoaded) {
     const ver = new Map<string, number>();
@@ -792,12 +857,7 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
   }
 
   const addDerived = (map: ReadonlyMap<string, readonly WaitingWorkRef[]> | undefined, toMsg: boolean): void => {
-    if (!map) return;
-    for (const [id, xs] of map) for (const r of xs) {
-      const ws = waitsFor(r.id, r.waitingOn);
-      if (toMsg) add(mb, id, r.id, ws);
-      add(tb, rootOf(id), r.id, ws);
-    }
+    if (map) for (const [id, xs] of map) for (const r of xs) addWork(id, r.id, waitsFor(r.id, r.waitingOn), toMsg);
   };
   addDerived(input.derivedByMessage, true);
   addDerived(input.derivedByThread, false);
@@ -805,7 +865,7 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
   const ww = new Map<string, readonly WaitTargetView[]>();
   const linkTo = (raw: unknown, wid: string, ws: readonly WaitTargetView[]): void => {
     const id = refId(raw);
-    if (id && msgs.has(id)) add(tb, rootOf(id), wid, ws);
+    if (id && hasMsg(id)) addWork(id, wid, ws);
   };
   for (const n of input.workNodes ?? EMPTY_ARR) {
     if (!active.has(n.id)) continue;
@@ -826,13 +886,24 @@ export function projectWaiting(input: ProjectWaitingInput): WaitingProjection {
       if (sw) linkTo(d, s, sw);
       if (dw) linkTo(s, d, dw);
     }
-    for (const m of msgs.values()) for (const a of m.about) {
+    for (const m of msgs.values()) for (const a of m.about ?? EMPTY_ARR) {
       const wid = refId(a), ws = ww.get(wid);
-      if (ws) add(tb, m.rootId || m.id, wid, ws);
+      if (ws) addWork(m.rootId || m.id, wid, ws);
     }
   }
 
-  return mb.size || tb.size ? frz({ byMessage: finish(mb), byThread: finish(tb) }) : EMPTY_WAITING_PROJECTION;
+  if (!mb.size && !tb.size) return EMPTY_WAITING_PROJECTION;
+  for (const [tid, s] of vw) {
+    if (vd.has(tid)) continue;
+    if (s.size > 1) s.delete(tid);
+    vd.set(tid, s);
+  }
+  const vids = new Set<string>();
+  for (const s of vd.values()) for (const id of s) vids.add(id);
+  const byThread = finish(tb);
+  const proj = frz({ byMessage: finish(mb), byThread, viewerIds: vids.size ? vids : EMPTY_SET, viewerByThread: mapOrEmpty(vd) });
+  if (byThread.size) projByMap.set(byThread, proj);
+  return proj;
 }
 
 const setAttr = (el: HTMLElement, k: string, v: string): boolean => {
@@ -1120,13 +1191,14 @@ function makePane(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefin
     project: (
       messagesById: ReadonlyMap<string, GraphMessage>, taskQ: NodeItemsSig,
       prov: ProvLike, hd: HistLike, liveMsgNodes: readonly NodeRecord[], selfId: string,
+      replySummaries?: ReadonlyMap<string, ReplySummary>,
     ): WaitingProjection => {
       const st = store.state.value, workNodes = mergeLists(taskQ.value.items, goalQ.value.items);
       const ww = workNodes.filter((n) => isActiveWorkNode(n)
         && (st.byNode.has(n.id) || st.overrides.has(n.id) || (!st.snapshotLoaded && Boolean(readNodeWaiting(n)?.length))));
       const edges = ww.length ? collectGraphEdges(opts.ctx.state, ww, [], undefined, opts.getEdges) : undefined;
       return projectWaiting({
-        messagesById, workNodes, ...(edges ? { edges } : {}),
+        messagesById, ...(replySummaries ? { replySummaries } : {}), workNodes, ...(edges ? { edges } : {}),
         derivedByThread: prov.byThread, derivedByMessage: prov.byMessage,
         storeState: st, ...(hd.nodes ? { seededNodes: hd.nodes } : {}), liveMsgNodes, selfId,
       });
@@ -1136,38 +1208,43 @@ function makePane(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefin
 
 export function bindFeedWaiting(opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefined, goalQ: NodeItemsSig) {
   const pane = makePane(opts, linkOpts, goalQ);
-  const ref = signal<ReadonlySignal<WaitingProjection> | null>(null);
+  const ref = projSigOf(opts.bus);
   return {
     applyRow: pane.applyRow, resync: pane.resync,
     byThread: (): ReadonlyMap<string, readonly RolledWait[]> => ref.value?.value.byThread ?? EMPTY_MAP,
     start(
       taskQ: NodeItemsSig, msgQ: NodeItemsSig,
-      projection: ReadonlySignal<{ readonly graph: { readonly messagesById: ReadonlyMap<string, GraphMessage> }; readonly selfId?: string }>,
+      projection: ReadonlySignal<{ readonly graph: { readonly messagesById: ReadonlyMap<string, GraphMessage>; readonly replySummaries?: ReadonlyMap<string, ReplySummary> }; readonly selfId?: string }>,
       hist: ReadonlySignal<HistLike>, provSig: ReadonlySignal<ProvLike>, onChange: () => void,
     ): void {
       pane.watch(msgQ, taskQ);
+      const blocked = computed(() => isSwarmAuthBlocked(opts.ctx.state.sync?.value));
       const ws = computed(() => {
+        if (blocked.value) return EMPTY_WAITING_PROJECTION;
         const p = projection.value;
-        return pane.project(p.graph.messagesById, taskQ, provSig.value, hist.value, msgQ.value.items, p.selfId ?? opts.getSelf());
+        return pane.project(p.graph.messagesById, taskQ, provSig.value, hist.value, msgQ.value.items, p.selfId ?? opts.getSelf(), p.graph.replySummaries);
       });
       ref.value = ws;
+      opts.ctx.signal.addEventListener('abort', () => { if (ref.peek() === ws) ref.value = null; }, { once: true });
       effect(() => { if (pane.sync(ws.value.byThread)) onChange(); }, { signal: opts.ctx.signal, owner: opts.ctx.owner });
     },
   };
 }
 
-const threadWaitHosts = new WeakMap<ParentNode, ReadonlySignal<ReadonlyMap<string, readonly RolledWait[]>>>();
+const threadWaitHosts = new WeakMap<ParentNode, ReadonlySignal<WaitingProjection>>();
 
-/** Reads the reactive per-message typed waiting projection bound to a `swarm.thread` feed element. */
+/** Reads the reactive typed waiting projection bound to a `swarm.thread` feed element. */
+export const readThreadWaitingProj = (host: ParentNode): WaitingProjection =>
+  threadWaitHosts.get(host)?.value ?? EMPTY_WAITING_PROJECTION;
 export const readThreadWaiting = (host: ParentNode): ReadonlyMap<string, readonly RolledWait[]> =>
-  threadWaitHosts.get(host)?.value ?? EMPTY_MAP;
+  readThreadWaitingProj(host).byMessage;
 
 export function bindThreadWaiting(
   opts: PaneWaitingOptions, linkOpts: AgentLinkOptions | undefined, goalQ: NodeItemsSig, barEl: HTMLElement,
 ) {
   const pane = makePane(opts, linkOpts, goalQ);
-  const byMsgSig = signal<ReadonlyMap<string, readonly RolledWait[]>>(EMPTY_MAP);
-  threadWaitHosts.set(opts.feed, byMsgSig);
+  const projSig = signal<WaitingProjection>(EMPTY_WAITING_PROJECTION);
+  threadWaitHosts.set(opts.feed, projSig);
   const slot = mk(opts.doc, 'span', 'swarm-wait-list');
   slot.dataset['part'] = 'thread-waiting';
   slot.hidden = true;
@@ -1182,7 +1259,7 @@ export function bindThreadWaiting(
     return c;
   };
   const clear = (): boolean => {
-    if (byMsgSig.peek().size) byMsgSig.value = EMPTY_MAP;
+    if (projSig.peek() !== EMPTY_WAITING_PROJECTION) projSig.value = EMPTY_WAITING_PROJECTION;
     const c = syncBar(EMPTY_ARR);
     return pane.sync(EMPTY_MAP) || c;
   };
@@ -1204,8 +1281,7 @@ export function bindThreadWaiting(
         const vm = viewModel.value, src = source.value;
         if (!vm.open || vm.missing || !src || (vm.hydrating && !src.rootNode)) { if (clear()) onChange(); return; }
         const proj = pane.project(vm.messagesById, taskQ, provSig.value, hist.value, src.msgNodes, vm.selfId);
-        const prevByMsg = byMsgSig.peek();
-        if (prevByMsg !== proj.byMessage && (prevByMsg.size || proj.byMessage.size)) byMsgSig.value = proj.byMessage;
+        if (projSig.peek() !== proj) projSig.value = proj;
         const tw = proj.byThread.get(vm.rootId) ?? EMPTY_ARR, rw = proj.byMessage.get(vm.rootId);
         const same = Boolean(rw && rw.length === tw.length && rw.every((w, i) => w.key === tw[i]?.key));
         const rows = new Map<string, readonly RolledWait[]>();

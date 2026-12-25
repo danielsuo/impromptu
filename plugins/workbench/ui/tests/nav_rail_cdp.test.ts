@@ -403,13 +403,22 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.ok(boot.borderEndW >= 1 && boot.borderEndW <= 2, `borderEndW=${boot.borderEndW}`);
     assert.equal(boot.reserveStart, '192px');
     assert.equal(boot.ovX, 0);
-    assert.deepEqual(boot.builtins, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'], 'strict 3-shortcut default keymap preserved');
+    assert.deepEqual(
+      boot.builtins,
+      [
+        'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+        'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
+      ],
+      'default built-in keymap preserved',
+    );
     assert.equal(boot.items[0]!.id, 'chat');
+    assert.equal(boot.items[1]!.id, 'drafts');
     assert.equal(boot.items.some((it) => it.id === 'back'), false, 'Back must not appear in #pane-rail');
     assert.equal(boot.items[boot.items.length - 1]!.id, 'settings');
 
     const wantLabels: Record<string, string> = {
       chat: 'Chat',
+      drafts: 'Drafts',
       tasks: 'Tasks',
       flywheel: 'Flywheel',
       agents: 'Agents',
@@ -720,13 +729,23 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     await sleep(100);
     await hoverSelector('#imp-wb-btn-settings');
     await sleep(500);
-    const settingsTip = await ev<{ open: boolean; placement: string | null; text: string | null; left: number; railRight: number }>(`
+    const settingsTip = await ev<{
+      open: boolean; placement: string | null; text: string | null;
+      chord: string | null; kbd: string | null; title: string | null;
+      keyShortcuts: string | null; slot: number; left: number; railRight: number;
+    }>(`
+      const btn = document.getElementById('imp-wb-btn-settings');
       const tip = document.querySelector('#pane-rail imp-tooltip[anchor="imp-wb-btn-settings"]');
       const tr = tip.getBoundingClientRect();
       return {
         open: tip.hasAttribute('open'),
         placement: tip.getAttribute('placement'),
         text: tip.getAttribute('text'),
+        chord: tip.getAttribute('chord'),
+        kbd: tip.querySelector('.imp-tooltip-kbd')?.textContent ?? null,
+        title: btn.getAttribute('title'),
+        keyShortcuts: btn.getAttribute('aria-keyshortcuts'),
+        slot: window.__impWorkbench.nav.pinned.peek().indexOf('settings') + 1,
         left: tr.left,
         railRight: document.getElementById('pane-rail').getBoundingClientRect().right,
       };
@@ -734,6 +753,10 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     assert.equal(settingsTip.open, true, 'collapsed rail opens tooltip on hover');
     assert.equal(settingsTip.placement, 'end');
     assert.equal(settingsTip.text, 'Settings');
+    assert.equal(settingsTip.chord, `Mod+${settingsTip.slot}`);
+    assert.equal(settingsTip.kbd, `Ctrl+${settingsTip.slot}`);
+    assert.equal(settingsTip.title, null, 'collapsed rail avoids duplicate native title alongside imp-tooltip');
+    assert.equal(settingsTip.keyShortcuts, `Control+${settingsTip.slot}`);
     assert.ok(settingsTip.left >= settingsTip.railRight - 4, `end tooltip left=${settingsTip.left} railRight=${settingsTip.railRight}`);
     await shot('collapsed_tooltip_1440x900_dark.png');
 
@@ -1823,7 +1846,7 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
     await setVp(443, 862, true);
     await ev(`window.__impWorkbench.navigateView('chat', { thread: ${JSON.stringify(msgId)} });`);
     await waitFor(`document.getElementById('imp-wb-btn-back')?.disabled === false && window.__impWorkbench.params.peek().thread === ${JSON.stringify(msgId)}`, 'mobile thread open');
-    await ev(`document.getElementById('imp-wb-btn-settings').focus();`);
+    await ev(`(document.getElementById('imp-wb-btn-settings') ?? [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')].at(-1)).focus();`);
     await pressKey('Home', 'Home', 36);
     assert.equal(await ev<string>(`return document.activeElement?.dataset?.slotId || '';`), 'chat', 'mobile bottombar Home lands on chat even while Back is enabled');
     await clickSelector('#imp-wb-btn-back');

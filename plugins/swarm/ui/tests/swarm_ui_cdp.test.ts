@@ -4872,7 +4872,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         attachment: mid(art.querySelector('.swarm-msg-attachments > *')),
       };
       const open = {
-        rowPad: { x: ar.left + 6, y: ar.top + 20 },
+        // Unoccupied leading row gutter below the 44x44px coarse avatar-btn hit zone.
+        rowPad: { x: ar.left + 6, y: Math.min(ar.bottom - 8, ar.top + 64) },
         headerGap: { x: headR.right - 6, y: headR.top + headR.height / 2 },
         pTrailing: { x: Math.min(p1R.right - 12, p1T.right + 80), y: p1T.top + p1T.height / 2 },
         liTrailing: { x: Math.min(liR.right - 12, liT.right + 80), y: liT.top + liT.height / 2 },
@@ -11306,6 +11307,253 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         root.dataset.motion = 'full';
       })()`).catch(() => undefined);
       await setViewport(session, 1280, 800, false);
+    }
+  });
+
+  it('task-fw-4f60ea782c3c85ed: Agents row/pool triple-dot menu closes on 2nd tap/key, reopens on 3rd & preserves dismiss/retarget (443/375/1440)', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const excBefore = pageExceptions.length;
+    const errBefore = unexpectedConsoleErrors.length;
+    const now = Date.now();
+    mockAgentCalls.length = 0;
+    mockCatalog = {
+      models: [{ id: 'm-alpha', label: 'Model Alpha', source_plugin: 'models', provider: 'local' }],
+      default_model: 'm-alpha',
+      source_plugins: ['models'],
+    };
+    mockRolePools = {
+      enabled: true,
+      paused: false,
+      paused_by_external_override: false,
+      config_writable: true,
+      pools: [
+        {
+          role: 'worker', lifecycle: 'scoped', scope: 'task', binding: 'task_claim',
+          active_count: 0, max_concurrent: 4, active_principals: [],
+          effective_model: 'm-alpha', config_writable: true, model_editable: true,
+        },
+        {
+          role: 'reviewer', lifecycle: 'scoped', scope: 'task', binding: 'task_review',
+          active_count: 0, max_concurrent: 3, active_principals: [],
+          effective_model: 'm-alpha', config_writable: true, model_editable: true,
+        },
+      ],
+    };
+    const nodes = [
+      {
+        id: 'agent:lead', owner: 'agent:lead', tags: ['actor', 'agent', 'role:lead', 'standing'],
+        body: { spec: { role: 'lead', model: 'm-alpha' }, meta: { status: 'idle' }, heartbeat_ms: now - 1_000 },
+        version: 1, created_at: now - 60_000, updated_at: now - 1_000, deleted: false,
+      },
+    ];
+    const workerBtnSel = '[data-action="agent-menu"][data-pool-role="worker"]';
+    const leadBtnSel = '[data-action="agent-menu"][data-agent-id="lead"]';
+    const menuSel = 'imp-menu[data-part="agent-row-menu"]';
+    const tapOrClick = async (sel: string, touch: boolean, xf = 0.5, yf = 0.5): Promise<void> => {
+      const pt = await session.eval<{ x: number; y: number } | null>(`(() => {
+        const el = document.querySelector(${JSON.stringify(sel)});
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { x: r.left + r.width * ${xf}, y: r.top + r.height * ${yf} } : null;
+      })()`);
+      assert.ok(pt, `visible target missing: ${sel}`);
+      if (touch) {
+        await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y, id: 1 }] });
+        await new Promise((r) => setTimeout(r, 25));
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      } else {
+        await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+        await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      }
+      await session.eval('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    };
+    const snap = () => session.eval<{
+      open: boolean; trigger: string | null; anc: string; wExp: string | null; lExp: string | null;
+      focus: string; focusItem: string | null; menuInert: boolean; menuPe: string;
+      stuckOutside: boolean; firstLabel: string; search: string; log: boolean[];
+    }>(`(() => {
+      const { host, log } = window.__t4f60;
+      const m = host.querySelector(${JSON.stringify(menuSel)});
+      const w = host.querySelector(${JSON.stringify(workerBtnSel)});
+      const l = host.querySelector(${JSON.stringify(leadBtnSel)});
+      const ae = document.activeElement;
+      const list = host.querySelector('imp-list.swarm-agents-list');
+      return {
+        open: Boolean(m?.open),
+        trigger: m?.getAttribute('trigger') ?? null,
+        anc: m?.anchor === w ? 'worker' : m?.anchor === l ? 'lead' : (m?.anchor ? 'other' : 'none'),
+        wExp: w?.getAttribute('aria-expanded') ?? null,
+        lExp: l?.getAttribute('aria-expanded') ?? null,
+        focus: ae === w ? 'worker' : ae === l ? 'lead' : (m?.contains(ae) ? 'menu' : (ae?.tagName || 'none')),
+        focusItem: ae?.getAttribute('data-item-id') ?? null,
+        menuInert: Boolean(m?.inert),
+        menuPe: m?.style.pointerEvents ?? '',
+        stuckOutside: Boolean(w?.inert || l?.inert || list?.inert || w?.style.pointerEvents === 'none' || list?.style.pointerEvents === 'none'),
+        firstLabel: (m?.querySelector('[role="menuitem"] .imp-menu-label')?.textContent || '').trim(),
+        search: window.location.search,
+        log: [...log],
+      };
+    })()`);
+
+    try {
+      await setViewport(session, 443, 862, true);
+      await session.eval(`(async () => {
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=agents');
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({ nodes: ${JSON.stringify(nodes)}, edges: [], now: () => ${now}, tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        await new Promise((r) => setTimeout(r, 150));
+        const log = [];
+        const menu = host.querySelector(${JSON.stringify(menuSel)});
+        menu.addEventListener('imp-open-change', (e) => log.push(Boolean(e.detail?.open)));
+        window.__t4f60 = { h, m, host, log };
+      })()`);
+
+      for (const [w, h, touch] of [[443, 862, true], [375, 812, true], [1440, 900, false]] as const) {
+        const tag = `${w}x${h}`;
+        await setViewport(session, w, h, touch);
+        await session.send('Emulation.setTouchEmulationEnabled', touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        await session.eval(`window.__t4f60.log.length = 0; new Promise((r) => setTimeout(r, 40));`);
+
+        // 1st tap on @worker pool row's inner <imp-icon> opens menu without opening agent detail.
+        const init = await snap();
+        await tapOrClick(`${workerBtnSel} imp-icon`, touch);
+        let st = await snap();
+        assert.equal(st.open, true, `${tag}: 1st tap opens @worker menu`);
+        assert.equal(st.anc, 'worker');
+        assert.equal(st.wExp, 'true');
+        assert.equal(st.firstLabel, 'Inspect @worker');
+        assert.equal(st.menuInert, false);
+        assert.equal(st.menuPe, '');
+        assert.equal(st.search, '?view=agents');
+
+        // 2nd tap on the same inner <imp-icon> closes immediately & stays closed (no double-toggle).
+        await tapOrClick(`${workerBtnSel} imp-icon`, touch);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: 2nd tap on icon closes @worker menu`);
+        assert.equal(init.trigger, 'manual', `${tag}: agent-row-menu uses trigger="manual"`);
+        assert.equal(init.wExp, 'false', `${tag}: initial worker aria-expanded="false"`);
+        assert.equal(init.lExp, 'false', `${tag}: initial lead aria-expanded="false"`);
+        assert.equal(st.anc, 'none');
+        assert.equal(st.wExp, 'false');
+        assert.equal(st.focus, 'worker', `${tag}: focus restored to @worker trigger`);
+        assert.equal(st.stuckOutside, false);
+        await session.eval('new Promise((r) => setTimeout(r, 200))');
+        assert.equal((await snap()).open, false, `${tag}: stays closed after exit`);
+
+        // 3rd tap on padded hit edge reopens cleanly; 4th tap on edge closes; 5th rapid tap reopens.
+        await tapOrClick(workerBtnSel, touch, 0.12, 0.15);
+        st = await snap();
+        assert.equal(st.open, true, `${tag}: 3rd tap on padded edge reopens`);
+        assert.equal(st.menuInert, false);
+        assert.equal(st.menuPe, '');
+        assert.deepEqual(st.log, [true, false, true], `${tag}: zero duplicate toggles`);
+        await tapOrClick(workerBtnSel, touch, 0.88, 0.85);
+        assert.equal((await snap()).open, false, `${tag}: 4th tap on padded edge closes`);
+        await tapOrClick(workerBtnSel, touch);
+        st = await snap();
+        assert.equal(st.open, true, `${tag}: 5th rapid tap reopens`);
+        assert.equal(st.menuInert, false);
+        assert.equal(st.menuPe, '');
+
+        // Outside tap on @lead's `…` (above @worker, unobstructed) dismisses @worker only (task-135); next tap opens @lead.
+        await tapOrClick(leadBtnSel, touch);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: 1st tap on sibling @lead dismisses @worker menu`);
+        assert.equal(st.wExp, 'false');
+        assert.equal(st.lExp, 'false');
+        assert.equal(st.search, '?view=agents');
+        await tapOrClick(leadBtnSel, touch);
+        st = await snap();
+        assert.equal(st.open, true, `${tag}: 2nd tap opens @lead menu`);
+        assert.equal(st.anc, 'lead');
+        assert.equal(st.lExp, 'true');
+        assert.equal(st.firstLabel, 'Inspect @lead');
+
+        // Outside tap on row body dismisses @lead menu without navigating into detail.
+        await tapOrClick('.swarm-agent-row[data-pool-role="worker"]', touch, 0.12, 0.5);
+        st = await snap();
+        assert.equal(st.open, false, `${tag}: outside row tap closes menu`);
+        assert.equal(st.lExp, 'false');
+        assert.equal(st.stuckOutside, false);
+        assert.equal(st.search, '?view=agents', `${tag}: outside tap does not select/open row`);
+      }
+
+      // Desktop 1440x900 keyboard: Enter/Space toggle, ArrowDown open, 1-step retarget, Escape, Tab, item select.
+      await session.eval(`window.__t4f60.host.querySelector(${JSON.stringify(workerBtnSel)}).focus();`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      assert.equal((await snap()).open, true, 'Enter opens @worker menu');
+      await session.eval(`window.__t4f60.host.querySelector(${JSON.stringify(workerBtnSel)}).focus();`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      let st = await snap();
+      assert.equal(st.open, false, '2nd Enter closes @worker menu');
+      assert.equal(st.wExp, 'false');
+      assert.equal(st.focus, 'worker');
+
+      await sendKey(session, ' ', 'Space', 32);
+      assert.equal((await snap()).open, true, 'Space opens @worker menu');
+      await session.eval(`window.__t4f60.host.querySelector(${JSON.stringify(workerBtnSel)}).focus();`);
+      await sendKey(session, ' ', 'Space', 32);
+      assert.equal((await snap()).open, false, '2nd Space closes @worker menu');
+
+      await sendKey(session, 'ArrowDown', 'ArrowDown', 40);
+      st = await snap();
+      assert.equal(st.open, true, 'ArrowDown opens closed @worker menu');
+      assert.equal(st.focusItem, 'inspect');
+
+      // Keyboard retarget @worker -> @lead in one step; Escape closes & restores focus to @lead.
+      await session.eval(`window.__t4f60.host.querySelector(${JSON.stringify(leadBtnSel)}).focus();`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      st = await snap();
+      assert.equal(st.open, true);
+      assert.equal(st.anc, 'lead');
+      assert.equal(st.wExp, 'false');
+      assert.equal(st.lExp, 'true');
+      assert.equal(st.firstLabel, 'Inspect @lead');
+      assert.equal(st.focusItem, 'inspect');
+      await sendKey(session, 'Escape', 'Escape', 27);
+      st = await snap();
+      assert.equal(st.open, false, 'Escape closes menu');
+      assert.equal(st.lExp, 'false');
+      assert.equal(st.focus, 'lead', 'Escape restores focus to @lead trigger');
+
+      // Tab closes menu and moves focus out of the menu.
+      await sendKey(session, 'Enter', 'Enter', 13);
+      await sendKey(session, 'Tab', 'Tab', 9);
+      st = await snap();
+      assert.equal(st.open, false, 'Tab closes menu');
+      assert.notEqual(st.focus, 'menu');
+      assert.notEqual(st.focus, 'lead');
+
+      // Selecting "Inspect @lead" closes menu cleanly and navigates to @lead detail.
+      await session.eval(`window.__t4f60.host.querySelector(${JSON.stringify(leadBtnSel)}).focus();`);
+      await sendKey(session, 'Enter', 'Enter', 13);
+      assert.equal((await snap()).focusItem, 'inspect');
+      await session.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' });
+      await session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+      await session.eval('new Promise((r) => setTimeout(r, 80))');
+      st = await snap();
+      assert.equal(st.open, false, 'selecting menu item closes menu');
+      assert.equal(st.lExp, 'false');
+      assert.equal(st.stuckOutside, false);
+      assert.match(st.search, /agent=lead/);
+
+      assert.deepEqual(pageExceptions.slice(excBefore), []);
+      assert.deepEqual(unexpectedConsoleErrors.slice(errBefore), []);
+    } finally {
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => undefined);
+      await session.eval(`if (window.__t4f60) { window.__t4f60.m.unmount(); window.__t4f60.h.destroy(); document.getElementById('stage').replaceChildren(); delete window.__t4f60; }`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
+      mockRolePools = null;
+      mockAgentCalls.length = 0;
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
     }
   });
 });

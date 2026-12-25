@@ -72,6 +72,8 @@ import {
   parseTaskDetailResponse,
   partitionTaskOrigins,
   resolveTaskAttention,
+  resolveTaskAutoHandling,
+  resolveTaskAutoHandlingDiagnosis,
   resolveTaskBlocker,
   resolveTaskDecisionCard,
   resolveTaskDiscussionThreadId,
@@ -1727,6 +1729,13 @@ export function createBadgeEl(
   return b;
 }
 
+export function createAutoHandlingBadge(doc: Document, label: string): ImpBadge {
+  const b = createBadgeEl(doc, label, 'info', 'soft');
+  b.dataset['part'] = 'auto-handling-badge';
+  b.title = `${label} \u2014 no action needed`;
+  return b;
+}
+
 export function createBtnEl(
   doc: Document,
   label: string,
@@ -1849,6 +1858,7 @@ export function renderTaskStallBox(
   const box = mkTaskEl(doc, 'div', 'imp-tasks-stall', undefined, 'stall-box');
   box.dataset['tone'] = diag.tone;
   box.dataset['stallKind'] = diag.kind;
+  if (diag.autoHandlingKind) box.dataset['autoHandling'] = diag.autoHandlingKind;
   if (opts.embedded) box.dataset['embedded'] = 'true';
 
   const headline = mkTaskEl(doc, 'div', 'imp-tasks-stall-headline', diag.headline, 'stall-headline');
@@ -1937,6 +1947,7 @@ export const nudgeTask = (client: Pick<ImpClient, 'fetch'>, taskId: string, stor
 
 type StallAct = 'retry' | 'unblock' | 'nudge' | 'inspect' | 'park' | 'defer';
 const STALL_ORDER: Record<TaskStallDiagnosis['primaryAction'], readonly StallAct[]> = {
+  none: ['inspect', 'nudge', 'unblock', 'retry', 'park', 'defer'],
   defer: ['defer', 'inspect', 'nudge', 'unblock', 'retry', 'park'],
   inspect: ['inspect', 'nudge', 'unblock', 'retry', 'defer', 'park'],
   unblock: ['unblock', 'nudge', 'retry', 'inspect', 'park', 'defer'],
@@ -1961,12 +1972,13 @@ export function appendTaskStallActions(
     readonly onInspect?: () => void;
   },
 ): void {
+  const isAuto = Boolean(diag.autoHandlingKind);
   const specs: Record<Exclude<StallAct, 'nudge'>, readonly [string, string, (() => void) | undefined, boolean]> = {
     retry: ['Retry', diag.actorState === 'working' ? 'Requeue task as Todo (a worker is still running)' : 'Requeue task as Todo for another attempt', opts.onRetry, diag.canRetry],
     unblock: ['Resume', 'Return task to In progress', opts.onUnblock, diag.canUnblock],
     inspect: ['Details', 'Open full task context, errors, and thread', opts.onInspect, Boolean(opts.onInspect)],
-    park: ['Park', 'Hold task as parked and remove from Needs You', opts.onPark, true],
-    defer: [opts.deferLabel, `Snooze from Needs You for ${opts.deferDuration}`, opts.onDefer, true],
+    park: ['Park', isAuto ? 'Hold task as parked and pause automation' : 'Hold task as parked and remove from Needs You', opts.onPark, true],
+    defer: [opts.deferLabel, isAuto ? `Snooze monitoring for ${opts.deferDuration}` : `Snooze from Needs You for ${opts.deferDuration}`, opts.onDefer, true],
   };
   for (const act of STALL_ORDER[diag.primaryAction]) {
     if (act === 'nudge') {
@@ -1977,7 +1989,7 @@ export function appendTaskStallActions(
     if (!show || !onClick) continue;
     const variant = act === diag.primaryAction ? 'primary'
       : act === 'inspect' ? 'outline'
-        : act === 'retry' || act === 'unblock' || (act === 'defer' && !opts.onInspect) ? 'secondary' : 'ghost';
+        : act === 'retry' || act === 'unblock' || (act === 'defer' && !opts.onInspect && !isAuto) ? 'secondary' : 'ghost';
     row.append(createBtnEl(doc, label, { variant, action: act, disabled: act !== 'inspect' && opts.disabled, title, onClick }));
   }
 }
@@ -2083,7 +2095,7 @@ export interface TaskMutMeta {
   readonly requireOnline: boolean;
   readonly patch?: TaskRowPatcher;
 }
-const NO_ATT = { attention: null, attention_reason: null } as const;
+const NO_ATT = { attention: null, attention_reason: null, auto_handling: null } as const;
 const TASK_ACT = {
   defer: ['Deferring', 'Deferred', 'defer', 1, 1],
   retry: ['Retrying', 'Retry requested for', 'retry', 0, 0],
@@ -2782,12 +2794,13 @@ export function mountTasksDetail(
         unblocksCount: detail.readiness_unblocks_count || detail.task.unblocks_count || 0,
       })
       : null;
+    const diagOpts = { deferMs, includeDetail: true, overlayBody: detailOverlayBody };
     const detailStall = detail && detailAtt?.reason === 'stalled'
-      ? resolveTaskStallDiagnosis(detail.task, detailAtt, {
-        deferMs,
-        includeDetail: true,
-        overlayBody: detailOverlayBody,
-      })
+      ? resolveTaskStallDiagnosis(detail.task, detailAtt, diagOpts)
+      : null;
+    const detailAuto = detail && !detailAtt ? resolveTaskAutoHandling(detail.task) : null;
+    const detailAutoDiag = detail && detailAuto
+      ? resolveTaskAutoHandlingDiagnosis(detail.task, detailAuto, diagOpts)
       : null;
     const resolvedThreadId = detail
       ? (detail.discussion_thread_id ?? detail.thread_id ?? resolveTaskDiscussionThreadId(detail.task))
@@ -2845,6 +2858,7 @@ export function mountTasksDetail(
       principals,
       detailBlocker,
       detailStall,
+      detailAutoDiag,
       deferLabel,
       detailNudgeUntil !== null,
       detailShell,
@@ -3008,6 +3022,8 @@ export function mountTasksDetail(
       const ab = createBadgeEl(doc, bm.label, bm.tone);
       ab.dataset['part'] = 'attention-badge';
       badgeNodes.push(ab);
+    } else if (detailAuto) {
+      badgeNodes.push(createAutoHandlingBadge(doc, detailAuto.label));
     }
     if (isContainerTask(t)) {
       badgeNodes.push(createBadgeEl(doc, 'Container', 'info', 'outline'));
@@ -3155,27 +3171,36 @@ export function mountTasksDetail(
       body.append(blkCard);
     }
 
-    // Needs You / decision / waiting action banner
+    // Needs You / decision / waiting action banner, or calm auto-handling banner
     const waitingOnViewer = isWaitingOnYouTask(t, viewer);
-    if (t.decision || waitingOnViewer || att) {
-      const decCard = mkEl('section', 'imp-tasks-detail-decision');
-      if (att) decCard.dataset['attentionReason'] = att.reason;
-      if (detailStall && !t.decision) decCard.dataset['tone'] = detailStall.tone;
+    const showDec = Boolean(t.decision || waitingOnViewer || att);
+    const autoBanner = !showDec && detailAuto && detailAutoDiag ? detailAuto : null;
+    if (showDec || autoBanner) {
+      const bannerStall = autoBanner ? detailAutoDiag : (!t.decision ? detailStall : null);
+      const decCard = autoBanner
+        ? mkEl('section', 'imp-tasks-detail-auto', undefined, 'auto-handling-banner')
+        : mkEl('section', 'imp-tasks-detail-decision');
+      if (autoBanner) decCard.dataset['autoHandling'] = autoBanner.kind;
+      else if (att) decCard.dataset['attentionReason'] = att.reason;
+      if (bannerStall) decCard.dataset['tone'] = bannerStall.tone;
       const decHead = mkEl('div', 'imp-tasks-section-head');
-      const decTitle = mkEl('div', 'imp-tasks-section-label');
-      decTitle.textContent = t.decision
-        ? 'Decision needed'
-        : att
-          ? ATTENTION_BUCKET_META[att.reason].label
-          : 'Waiting on you';
-      decHead.append(decTitle);
-      const blast = Math.max(att?.unblocks_count ?? 0, detail.readiness_unblocks_count);
+      decHead.append(mkEl('div', 'imp-tasks-section-label', autoBanner
+        ? `${autoBanner.label} \u2014 no action needed`
+        : t.decision
+          ? 'Decision needed'
+          : att
+            ? ATTENTION_BUCKET_META[att.reason].label
+            : 'Waiting on you'));
+      if (bannerStall && !autoBanner) {
+        decHead.append(mkEl('span', 'imp-tasks-stage-note', '\u00b7 Action needed'));
+      }
+      const blast = Math.max((autoBanner ?? att)?.unblocks_count ?? 0, detail.readiness_unblocks_count);
       if (blast > 0) {
-        decHead.append(createBadgeEl(doc, `unblocks ${blast} task${blast === 1 ? '' : 's'}`, 'warn', 'outline'));
+        decHead.append(createBadgeEl(doc, `unblocks ${blast} task${blast === 1 ? '' : 's'}`, autoBanner ? 'info' : 'warn', 'outline'));
       }
       decCard.append(decHead);
 
-      const decPacket = resolveTaskDecisionCard({
+      const decPacket = autoBanner ? null : resolveTaskDecisionCard({
         question: t.decision?.question,
         why_blocked: t.decision?.why_blocked,
         options: t.decision?.options,
@@ -3184,15 +3209,10 @@ export function mountTasksDetail(
         fallbackAsk: att?.ask || t.blocked_reason || t.parked_reason || detailBlocker?.summary || t.summary || 'Reply to unblock this task.',
         fallbackWhyBlocked: t.blocked_reason || t.parked_reason || detailBlocker?.summary,
       });
-      if (detailStall && !t.decision) {
-        decCard.append(renderTaskStallBox(doc, detailStall, mdOpts, {
-          embedded: true,
-          showDetail: !detailBlocker?.detail,
-          keepDetailOpen: keepStallOpen,
-        }));
+      if (bannerStall) {
         const stallRow = mkEl('div', 'imp-tasks-options-row');
-        const clear = canClearTaskStall(t, att?.stall_kind);
-        appendTaskStallActions(doc, stallRow, detailStall, {
+        const clear = canClearTaskStall(t, (autoBanner ?? att)?.stall_kind);
+        appendTaskStallActions(doc, stallRow, bannerStall, {
           deferLabel, deferDuration: deferDur, disabled: mutating, nudgeUntil: detailNudgeUntil,
           onRetry: () => void runMutation(() => updateTask(t.id, buildTaskRetryUpdate(t.version)), act('retry', t.id, { clear })),
           onUnblock: () => void runMutation(() => updateTask(t.id, buildTaskUnblockUpdate(t.version)), act('unblock', t.id, { clear })),
@@ -3200,20 +3220,27 @@ export function mountTasksDetail(
           onPark: () => void runMutation(() => patchTask({ status: 'blocked', blocked_kind: 'parked', add_tags: ['parked'] }), act('park', t.id)),
           onDefer: () => void runMutation(() => deferTask(client, t, deferMs, getStoreId(), sig), act('defer', t.id, { ms: deferMs })),
         });
-        decCard.append(stallRow);
-      } else if (decPacket.structured) {
+        decCard.append(
+          renderTaskStallBox(doc, bannerStall, mdOpts, {
+            embedded: true,
+            showDetail: !detailBlocker?.detail,
+            keepDetailOpen: keepStallOpen,
+          }),
+          stallRow,
+        );
+      } else if (decPacket?.structured) {
         decCard.append(
           renderTaskDecisionPacket(doc, decPacket, mdOpts, {
             embedded: true,
             mountMd: mountCachedMd,
           }),
         );
-      } else {
+      } else if (decPacket) {
         const decQ = mkEl('div', 'imp-tasks-decision-question');
         mountCachedMd('decision', decQ, decPacket.question);
         decCard.append(decQ);
       }
-      if (t.decision?.requested_by || decPacket.decider) {
+      if (decPacket && (t.decision?.requested_by || decPacket.decider)) {
         const decMeta = mkEl('div', 'imp-tasks-decision-meta');
         if (t.decision?.requested_by) {
           decMeta.append(
@@ -3230,7 +3257,7 @@ export function mountTasksDetail(
         decCard.append(decMeta);
       }
 
-      if (t.decision && decPacket.options.length > 0) {
+      if (decPacket && t.decision && decPacket.options.length > 0) {
         const optsRow = mkEl('div', 'imp-tasks-options-row', undefined, 'decision-options');
         for (const [optIdx, optText] of decPacket.options.entries()) {
           const isRec = optIdx === decPacket.recommendedIndex;
@@ -3248,13 +3275,11 @@ export function mountTasksDetail(
         decCard.append(optsRow);
       }
 
-      if (!detailStall || t.decision || waitingOnViewer) {
+      if (!autoBanner && (!detailStall || t.decision || waitingOnViewer)) {
         const isChanges = replyMode === 'changes' && att?.reason === 'review';
         const replyForm = mkEl('form', 'imp-tasks-reply-form');
-        const replyInput = doc.createElement('input');
+        const replyInput = mkEl('input', 'imp-tasks-input', undefined, 'decision-reply');
         replyInput.type = 'text';
-        replyInput.className = 'imp-tasks-input';
-        replyInput.dataset['part'] = 'decision-reply';
         replyInput.placeholder = isChanges ? 'Note for requested changes…' : 'Write answer or unblock note…';
         replyInput.value = decisionDraft;
         replyInput.disabled = mutating;
@@ -3324,7 +3349,7 @@ export function mountTasksDetail(
       }
       if (ch?.batch_tier) chMeta.append(createBadgeEl(doc, ch.batch_tier, 'neutral', 'outline'));
       if (ch?.peel_count && ch.peel_count > 0) {
-        chMeta.append(createBadgeEl(doc, `peeled ${ch.peel_count}x`, 'danger', 'outline'));
+        chMeta.append(createBadgeEl(doc, `peeled ${ch.peel_count}x`, detailAuto ? 'info' : 'danger', 'outline'));
       }
       if (t.review) {
         const q = t.review.required_approvals > 1 ? ` · ${t.review.approvals}/${t.review.required_approvals}` : '';

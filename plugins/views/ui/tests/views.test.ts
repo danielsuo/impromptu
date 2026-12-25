@@ -712,6 +712,361 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     ac.abort();
   });
 
+  it('6c. uses view (not class) terminology in user-facing UI copy and manifest while preserving internal contracts', async () => {
+    const [dialogs, dash, hostMod, insp, dom] = await Promise.all([
+      import('../views_dialogs.ts'),
+      import('../views_dashboard.ts'),
+      import('../views_host.ts'),
+      import('../views_inspector.ts'),
+      import('../views_dom.ts'),
+    ]);
+
+    interface FakeNode {
+      tagName: string;
+      className: string;
+      textContent: string;
+      title?: string;
+      description?: string;
+      confirmLabel?: string;
+      cancelLabel?: string;
+      value?: string;
+      checked?: boolean;
+      hidden?: boolean;
+      open?: boolean;
+      inert?: boolean;
+      options?: unknown;
+      parentNode: FakeNode | null;
+      ownerDocument: unknown;
+      readonly dataset: Record<string, string>;
+      readonly attrs: Map<string, string>;
+      readonly childNodes: FakeNode[];
+      readonly children: FakeNode[];
+      readonly childElementCount: number;
+      readonly firstChild: FakeNode | null;
+      readonly nextSibling: FakeNode | null;
+      readonly isConnected: boolean;
+      readonly clientWidth: number;
+      setAttribute(k: string, v: string): void;
+      getAttribute(k: string): string | null;
+      hasAttribute(k: string): boolean;
+      removeAttribute(k: string): void;
+      toggleAttribute(k: string, force?: boolean): boolean;
+      appendChild(c: FakeNode): FakeNode;
+      append(...cs: FakeNode[]): void;
+      insertBefore(c: FakeNode, ref: FakeNode | null): FakeNode;
+      removeChild(c: FakeNode): FakeNode;
+      remove(): void;
+      focus(): void;
+      contains(other: FakeNode | null): boolean;
+      querySelector(sel: string): FakeNode | null;
+      querySelectorAll(sel: string): FakeNode[];
+      addEventListener(): void;
+      removeEventListener(): void;
+    }
+
+    const fakeDocObj: Record<string, unknown> = {
+      visibilityState: 'visible',
+      activeElement: null,
+      defaultView: null,
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const mkNode = (tag: string): FakeNode => {
+      const attrs = new Map<string, string>();
+      const kids: FakeNode[] = [];
+      const node: FakeNode = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        value: '',
+        parentNode: null,
+        ownerDocument: fakeDocObj,
+        dataset: {},
+        attrs,
+        childNodes: kids,
+        children: kids,
+        get childElementCount() { return kids.length; },
+        get firstChild() { return kids[0] ?? null; },
+        get nextSibling() {
+          const p = node.parentNode;
+          if (!p) return null;
+          const idx = p.childNodes.indexOf(node);
+          return idx >= 0 ? (p.childNodes[idx + 1] ?? null) : null;
+        },
+        isConnected: false,
+        clientWidth: 1280,
+        setAttribute(k, v) {
+          const s = String(v);
+          attrs.set(k, s);
+          if (k.startsWith('data-')) {
+            const dk = k.slice(5).replace(/-([a-z])/g, (_m, ch: string) => ch.toUpperCase());
+            node.dataset[dk] = s;
+          }
+        },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        hasAttribute(k) { return attrs.has(k); },
+        removeAttribute(k) {
+          attrs.delete(k);
+          if (k.startsWith('data-')) {
+            const dk = k.slice(5).replace(/-([a-z])/g, (_m, ch: string) => ch.toUpperCase());
+            delete node.dataset[dk];
+          }
+        },
+        toggleAttribute(k, force) {
+          const on = force ?? !attrs.has(k);
+          if (on) attrs.set(k, ''); else attrs.delete(k);
+          return on;
+        },
+        insertBefore(c, ref) {
+          if (c.parentNode) c.parentNode.removeChild(c);
+          const idx = ref ? kids.indexOf(ref) : -1;
+          if (idx >= 0) kids.splice(idx, 0, c); else kids.push(c);
+          c.parentNode = node;
+          return c;
+        },
+        appendChild(c) { return node.insertBefore(c, null); },
+        append(...cs) { for (const c of cs) node.appendChild(c); },
+        removeChild(c) {
+          const idx = kids.indexOf(c);
+          if (idx >= 0) { kids.splice(idx, 1); c.parentNode = null; }
+          return c;
+        },
+        remove() { node.parentNode?.removeChild(node); },
+        focus() {},
+        contains(other) {
+          for (let cur = other; cur; cur = cur.parentNode) if (cur === node) return true;
+          return false;
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return node;
+    };
+    const body = mkNode('body');
+    fakeDocObj['body'] = body;
+    fakeDocObj['createElement'] = (tag: string) => mkNode(tag);
+    fakeDocObj['createElementNS'] = (_ns: string, tag: string) => mkNode(tag);
+    const fakeDoc = fakeDocObj as unknown as Document;
+
+    const findAll = (root: FakeNode, pred: (n: FakeNode) => boolean): FakeNode[] => {
+      const out: FakeNode[] = [];
+      const walk = (n: FakeNode): void => {
+        if (pred(n)) out.push(n);
+        for (const c of n.childNodes) walk(c);
+      };
+      walk(root);
+      return out;
+    };
+    const findOne = (root: FakeNode, pred: (n: FakeNode) => boolean): FakeNode | undefined => findAll(root, pred)[0];
+    const allText = (n: FakeNode): string => [n.textContent, ...n.childNodes.map(allText)].join('');
+
+    const ac = new AbortController();
+    const rec = mkClass({ slug: 'task-pulse', title: 'Task Pulse' });
+    const fakePlan = {
+      class_id: rec.class.id,
+      slug: rec.class.slug,
+      class_version: 1,
+      node_version: 1,
+      origin: 'user',
+      ring: 'ring3a',
+      door: 'one_way',
+      plan_hash: '0'.repeat(64),
+      instance_policy: 'block_if_active',
+      data_policy: 'retain',
+      live_instances: [],
+      owned_triggers: [],
+      owned_data_summary: {
+        view_records: 0, view_annotations: 0, view_saved_filters: 0, view_rollups: 0,
+        view_revisions: 1, estimated_bytes: 0, markdown_paths: [],
+      },
+      shared_reads_untouched: [],
+      registered_surfaces: [],
+      confirm: {
+        title: "Delete view 'Task Pulse'",
+        summary: 'instance_policy=block_if_active, data_policy=retain',
+        blast_radius: '0 live instance(s)',
+        confirm_label: '',
+        cancel_label: 'Cancel',
+        tone: 'danger',
+      },
+    };
+    const snapSig = reactiveMod.signal({
+      classes: [] as ViewClassRecord[],
+      instances: [],
+      loading: false,
+      hydrated: true,
+      offline: false,
+      fromCache: false,
+      error: null,
+      cachedAtMs: null,
+      truncated: false,
+    });
+    const fakeHub = {
+      snapshot: snapSig,
+      isOffline: () => false,
+      getCreateDraft: () => '',
+      setCreateDraft: () => {},
+      scopeEpoch: () => 1,
+      getCachedRender: () => null,
+      refresh: async () => {},
+      api: { deletePlan: async () => fakePlan },
+    } as unknown as import('../views_api.ts').ViewsHub;
+    const fakeState = {
+      local: <T>(_s: string, _k: string, fb: T) => reactiveMod.signal(fb),
+    } as unknown as UiState;
+
+    // Create vs. edit dialog titles + preserved data-part / data-action contracts.
+    dialogs.openClassEditorDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal });
+    const createDlg = body.childNodes.at(-1)!;
+    assert.equal(createDlg.title, 'New View');
+    assert.equal(createDlg.dataset['part'], 'views-editor-dialog');
+    assert.ok(findOne(createDlg, (n) => n.dataset['part'] === 'class-prompt'));
+    assert.ok(findOne(createDlg, (n) => n.dataset['part'] === 'class-slug'));
+    assert.ok(findOne(createDlg, (n) => n.dataset['action'] === 'request-class'));
+    assert.ok(findOne(createDlg, (n) => n.dataset['action'] === 'save-class'));
+
+    dialogs.openClassEditorDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal, existing: rec });
+    assert.equal(body.childNodes.at(-1)!.title, 'Edit Task Pulse');
+
+    // Fork dialog copy.
+    dialogs.openForkClassDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal, source: rec });
+    const forkDlg = body.childNodes.at(-1)!;
+    assert.equal(forkDlg.title, 'Fork Task Pulse');
+    assert.equal(forkDlg.description, 'Create a v1 view from task-pulse.');
+    assert.equal(allText(findOne(forkDlg, (n) => n.dataset['action'] === 'confirm-fork')!), 'Fork view');
+
+    // Delete dialog title, offline note, and fallback confirmLabel.
+    dialogs.openDeleteClassDialog({ doc: fakeDoc, hub: fakeHub, signal: ac.signal, target: rec });
+    const delDlg = body.childNodes.at(-1)!;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(delDlg.title, 'Delete view · Task Pulse');
+    assert.equal(findOne(delDlg, (n) => n.dataset['part'] === 'delete-offline-note')!.textContent, 'View deletion is blocked while offline.');
+    assert.equal(findOne(delDlg, (n) => n.dataset['part'] === 'delete-confirm-gate')!.confirmLabel, 'Delete view');
+
+    // Empty dashboard select label and empty-state card.
+    const panel = dash.createDashboardPanel({
+      doc: fakeDoc, hub: fakeHub, state: fakeState, signal: ac.signal, scopeId: 't-dash', onSelect: () => {},
+    });
+    const dashEl = panel.el as unknown as FakeNode;
+    assert.equal(findOne(dashEl, (n) => n.dataset['part'] === 'dash-add-select')!.getAttribute('aria-label'), 'View');
+    const dashCard = findOne(dashEl, (n) => n.tagName === 'IMP-STATE-CARD')!;
+    assert.equal(dashCard.title, 'No placed views');
+    assert.equal(dashCard.description, 'Add a view to build a dashboard.');
+    panel.dispose();
+
+    // Host missing-view fault and stripped detached-frame snapshot copy.
+    const surf = hostMod.createViewSurface({ doc: fakeDoc, hub: fakeHub, state: fakeState, scopeId: 't-host' });
+    const surfEl = surf.el as unknown as FakeNode;
+    surf.update({ offline: false });
+    await Promise.resolve();
+    const missCard = findOne(surfEl, (n) => n.tagName === 'IMP-STATE-CARD')!;
+    assert.equal(missCard.title, 'View missing');
+    assert.equal(missCard.description, 'View not found.');
+    surf.update({
+      offline: false,
+      instance: mkInstance('vi_snap', {}, {
+        detached_snapshot: {
+          captured_at_ms: 1,
+          source_class_id: 'vc_old',
+          source_class_version: 1,
+          badge: 'View deleted: read-only snapshot',
+          frozen_document: { frozen_paradigm: 'imp.frame@1', title: 'Old Frame' },
+        },
+      }),
+    });
+    await Promise.resolve();
+    const snapCard = findOne(surfEl, (n) => n.tagName === 'IMP-STATE-CARD')!;
+    assert.equal(snapCard.title, 'View deleted: read-only snapshot');
+    assert.equal(snapCard.description, 'Frame stripped on view deletion.');
+    surf.dispose();
+
+    // Inspector migration banner, View ID, active/trashed/builtin labels.
+    const runner = dom.createViewsActionRunner(fakeDoc, ac.signal, { isOffline: () => false, onConflict: () => {} });
+    const mig = insp.buildMigrationBanner({
+      doc: fakeDoc, hub: fakeHub, runner, signal: ac.signal, offline: false,
+      cls: mkClass({ class_version: 2, lkg_version: 2 }),
+      inst: mkInstance('vi_mig', {}, {
+        upgrade_policy: 'pin_version',
+        pinned_class_version: 1,
+        migration_notice: 'View updated to v2: parameter changes needed',
+      }),
+      onOpenConfigure: () => {},
+      onUpdated: () => {},
+    }) as unknown as FakeNode;
+    assert.equal(mig.getAttribute('title'), 'View v2: parameter migration');
+
+    const renderInsp = (cls: ViewClassRecord): FakeNode => {
+      const pane = mkNode('div');
+      insp.renderInspectPane({
+        doc: fakeDoc, pane: pane as unknown as HTMLElement, hub: fakeHub, runner, signal: ac.signal,
+        cls, detail: null, offline: true, pageSlug: '',
+        navigate: () => {}, refreshPages: async () => {}, closeDetail: () => {},
+        doRevert: async () => {}, onResetDetail: () => {},
+      });
+      return pane;
+    };
+    const activePane = renderInsp(rec);
+    assert.equal(findOne(activePane, (n) => n.dataset['action'] === 'edit-class')!.getAttribute('aria-label'), 'Edit view');
+    assert.equal(findOne(activePane, (n) => n.dataset['action'] === 'fork-class')!.getAttribute('aria-label'), 'Fork view');
+    assert.equal(findOne(activePane, (n) => n.dataset['action'] === 'delete-class')!.getAttribute('aria-label'), 'Delete view');
+    const dts = findAll(activePane, (n) => n.tagName === 'DT').map((n) => n.textContent);
+    assert.ok(dts.includes('View ID') && !dts.includes('Class ID'), `unexpected inspect labels: ${dts.join(', ')}`);
+
+    const trashedPane = renderInsp(mkClass({ lifecycle: 'trashed' }));
+    assert.equal(allText(findOne(trashedPane, (n) => n.dataset['action'] === 'restore-class')!), 'Restore view');
+
+    const builtinPane = renderInsp(mkClass({ origin: 'builtin', paradigm: 'imp.module@1', ring: 'ring1a', trust: 'first-party' }));
+    assert.ok(allText(builtinPane).includes('Compiled builtin views cannot be deleted (E_VIEW_CLASS_BUILTIN); disable the plugin in config.'));
+
+    // Agentic create prompt says "new view" while keeping the explicit view_class_save tool name.
+    const req = model.buildViewClassRequest({ prompt: 'Open tasks grid' });
+    assert.ok(req);
+    assert.match(req.body, /^Create a new view using /);
+    assert.match(req.body, /`view_class_save`/);
+    assert.doesNotMatch(req.body, /\bclass(?:es)?\b/i);
+
+    // Exhaustive scan: zero user-facing `class`/`classes` string literals across plugins/views/ui/*.ts
+    // while keeping internal action/part/route/tag/tool identifiers intact.
+    const internalTokenRe = /^(?:class|classes|class-[a-z-]+|[a-z-]+-class|data-class-[a-z-]+|view\.class\.[a-z_]+|view:class:[a-z0-9_-]*|\/api\/views\/classes(?:\/[a-z-]*)*|class,[a-z,]+)$/;
+    const leaks: string[] = [];
+    for (const f of readdirSync(VIEWS_UI).filter((n) => n.endsWith('.ts')).sort()) {
+      const lines = readFileSync(resolve(VIEWS_UI, f), 'utf8').split('\n');
+      lines.forEach((line, idx) => {
+        if (/^\s*(?:\/\/|\/\*|\*)/.test(line)) return;
+        for (const m of line.matchAll(/'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*?)`/g)) {
+          const raw = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\$\{[^{}]*\}/g, '');
+          if (!/\bclass(?:es)?\b/i.test(raw)) continue;
+          if (raw.includes('${') && raw.includes('.class')) continue;
+          if (!internalTokenRe.test(raw)) leaks.push(`${f}:${idx + 1}: ${m[0]}`);
+        }
+      });
+    }
+    assert.deepEqual(leaks, [], `user-facing class copy leaked in plugins/views/ui: ${leaks.join('; ')}`);
+
+    const catSrc = readFileSync(resolve(VIEWS_UI, 'views_catalog.ts'), 'utf8');
+    for (const needle of ["'No views yet'", "'Create a view to get started.'", "'new-class'", "'empty-new-class'"]) {
+      assert.ok(catSrc.includes(needle), `views_catalog.ts missing ${needle}`);
+    }
+
+    // plugin.toml [ui] and [groups.config_schema] user-facing descriptions avoid `class`/`classes`.
+    const toml = readFileSync(resolve(VIEWS_DIR, 'plugin.toml'), 'utf8');
+    const uiIdx = toml.indexOf('\n[ui]\n');
+    assert.ok(uiIdx > 0, 'plugin.toml [ui] section present');
+    const uiSection = toml.slice(uiIdx);
+    assert.ok(uiSection.includes('description = "Browse views, compose multi-view dashboards, inspect revisions, and manage view lifecycles."'));
+    assert.doesNotMatch(uiSection, /\bclass(?:es)?\b/i, 'plugin.toml [ui] section must not expose class wording');
+    const cfgStart = toml.indexOf('[groups.config_schema]');
+    const cfgEnd = toml.indexOf('\n[[groups]]', cfgStart);
+    assert.ok(cfgStart > 0 && cfgEnd > cfgStart, 'plugin.toml [groups.config_schema] present');
+    assert.doesNotMatch(toml.slice(cfgStart, cfgEnd), /\bclass(?:es)?\b/i, 'plugin.toml config_schema must not expose class wording');
+    ac.abort();
+  });
+
   it('7. filters unrelated SSE deltas, skips no-op persist/patch, and refreshes on view deltas & reconnect', async () => {
     const idbMod = await import('@imp/core/idb');
     assert.ok(idbMod);
@@ -1764,7 +2119,6 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
     }
     assert.match(css, /data-flip-rtl/, 'views.css must mirror directional icons in RTL');
   });
-
   it('15. task-392: collects compiled filter_bar select defaults excluding sort and non-param selects', () => {
     const doc = {
       schemaVersion: 1,
@@ -1791,5 +2145,191 @@ describe('plugins/views/ui — manifest, budgets, purity, domain model, and offl
       ['fb-filter-1', ''],
       ['fb2-filter-2', 'p1'],
     ]);
+  });
+
+  it('16. task-395: sweeps deleted-view ephemeral keys with exact boundaries, preserves drafts, and refreshes pages on SSE', async () => {
+    const [stateMod, mountMod] = await Promise.all([
+      import('@imp/core/state'),
+      import('@imp/core/mount'),
+    ]);
+    assert.equal(model.formatCrossAppImpact(undefined), 'None');
+    assert.equal(
+      model.formatCrossAppImpact({
+        tagged_node_count: 3,
+        tag_attachment_count: 5,
+        affected_tags: ['view:ops', 'view:slug:ops'],
+        sibling_link_count: 2,
+        overlay_instance_ref_count: 1,
+      }),
+      '3 tagged nodes (view:ops, view:slug:ops) · 2 sibling links · 1 overlay ref',
+    );
+
+    const saved = new Map<string, unknown>();
+    const rootState = stateMod.createState({
+      storeId: 'default',
+      transport: {
+        read: async () => ({ kind: 'sync_meta', storeUid: 'u1', asOfSeq: 1, schemaVersion: 1, eventsFloorSeq: 0 }),
+        commit: async () => { throw new Error('unused'); },
+        probeOp: async () => ({ status: 'missing' }),
+        connect: (_c, onEv) => { onEv({ kind: 'status', state: 'live' }); },
+      } as never,
+      storage: {
+        load: async () => null,
+        saveCheckpoint: async () => {},
+        saveOutbox: async () => {},
+        loadOutbox: async () => [],
+        getBlob: async () => null,
+        saveLocal: async (k: string, v: unknown) => { if (v === undefined) saved.delete(k); else saved.set(k, v); },
+        clearRemoteCache: async () => {},
+        purge: async () => { saved.clear(); },
+        close: () => {},
+      } as never,
+      channelFactory: null,
+    });
+    await rootState.ready;
+    const guardedHost = mountMod.guardState(
+      rootState as unknown as UiState,
+      () => ({ capabilities: ['ui.read', 'state.read:views', 'state.write:views'] }),
+      'widget:views.host',
+      (c) => { throw new Error(c); },
+    );
+    const tainted = mountMod.guardState(
+      rootState as unknown as UiState,
+      () => ({ capabilities: ['ui.read'], tainted: true }),
+      'widget:tainted',
+      (c) => { throw new Error(c); },
+    );
+    assert.throws(() => tainted.clearLocalPrefix?.('persisted', 'block:x:'), /E_TAINT_BLOCKED/);
+    assert.throws(() => guardedHost.clearLocalPrefix?.('persisted', '__proto__'), /E_PROTO_KEY/);
+
+    // Seed owned keys (root + widget-namespaced), lookalike sibling keys, and unsent drafts.
+    const mustClearOnPurge = [
+      'view:vc_ops:sort',
+      'block:views.ops:tab',
+      'widget:views.ops:tab',
+      'views:page_defaults:vc_ops',
+      'views:page-defaults:vc_ops',
+      'views:page-defaults:vc_ops:sub',
+      'views:page_defaults:ops',
+      'views:page-defaults:ops',
+      'views:page_defaults:views.ops',
+      'views:page-defaults:views.ops',
+      'widget:views.host:views:page_defaults:vc_ops',
+      'widget:views.catalog:views:page_defaults:vc_ops',
+      'widget:views.page:view:vc_ops:filter',
+    ];
+    const mustClearOnCascade = ['block:vi_ops1:scroll', 'widget:views.dashboard:block:vi_ops1:open'];
+    const mustKeep = [
+      'view:vc_ops-2:sort',
+      'view:vc_ops_2:sort',
+      'block:views.ops-2:tab',
+      'widget:views.ops-2:tab',
+      'block:vi_ops10:scroll',
+      'views:page_defaults:vc_ops-2',
+      'views:page_defaults:vc_ops_2',
+      'views:page-defaults:ops-2',
+      'views:page_defaults:views.ops-2',
+      'widget:views.host:views:page_defaults:vc_ops-2',
+      'workbench.drafts.v1',
+      'omni:draft:main',
+    ];
+    for (const k of [...mustClearOnPurge, ...mustClearOnCascade, ...mustKeep]) {
+      rootState.local('persisted', k, null).value = { k };
+    }
+    rootState.local('transient', 'view:vc_ops:hover', null).value = 'yes';
+    rootState.local('persisted', 'block:vi_solo:col', null).value = 'asc';
+
+    const pages = new Map<string, { payload: unknown }>();
+    pages.set('snap:views_catalog', {
+      payload: {
+        v: 1,
+        saved_at_ms: Date.now(),
+        classes: [mkClass({ slug: 'ops' }, 1)],
+        instances: [],
+        rendered: {
+          'c:vc_ops:1:aaaa:widget': { markdown: '# ops' },
+          'c:vc_ops-2:1:bbbb:widget': { markdown: '# ops-2' },
+          'i:vi_ops1:1:widget': { markdown: '# i1' },
+        },
+        details: { vc_ops: { record: mkClass({ slug: 'ops' }, 1) }, 'vc_ops-2': { record: mkClass({ slug: 'ops-2' }, 1) } },
+      },
+    });
+    const cache: ViewsOfflineCacheLike = {
+      peekPage: <T>(k: string) => (pages.get(k) as { payload: T } | undefined) ?? null,
+      getPage: async <T>(k: string) => (pages.get(k) as { payload: T } | undefined) ?? null,
+      putPage: async (inp) => { pages.set(inp.key, { payload: inp.payload }); return true; },
+    };
+    const client: ViewsHttpClient = {
+      baseUrl: 'http://127.0.0.1:1',
+      resolveUrl: (u) => u,
+      fetch: async () => { throw new Error('unused'); },
+      json: async <T>(u: string): Promise<T> => (u.includes('/classes') ? { classes: [], truncated: false } : { instances: [], truncated: false }) as T,
+    };
+    const fakeDoc = { visibilityState: 'visible', defaultView: { navigator: { onLine: true }, addEventListener() {}, removeEventListener() {} }, addEventListener() {}, removeEventListener() {} } as unknown as Document;
+    let deltaCb: ((ev: unknown) => void) | null = null;
+    let refreshCount = 0;
+    const ac = new AbortController();
+    const hub = api.acquireViewsHub(fakeDoc, guardedHost as unknown as UiState, {
+      client,
+      state: rootState as unknown as UiState,
+      offlineCache: cache,
+      refreshPages: async () => { refreshCount += 1; },
+      subscribeStoreDelta: ((fn: (ev: unknown) => void) => { deltaCb = fn; return () => { deltaCb = null; }; }) as never,
+    } as never, ac.signal);
+    hub.setCreateDraft('unsent new view prompt');
+
+    // Reversible trash: refreshes pages, evicts caches, wipes cascaded instance keys, keeps class keys for restore.
+    deltaCb?.({
+      kind: 'delta', txSeq: 1, lastSeq: 1,
+      ops: [{ kind: 'emit_event', eventKind: 'view.class.deleted', target: 'vc_ops', payload: { class_id: 'vc_ops', slug: 'ops', lifecycle: 'trashed', cascaded_instance_ids: ['vi_ops1'] } }],
+    });
+    assert.equal(refreshCount, 1);
+    assert.equal(hub.getCachedDetail('vc_ops'), undefined);
+    assert.ok(hub.getCachedDetail('vc_ops-2'));
+    assert.equal(hub.getCachedRender('c:vc_ops:1:aaaa:widget'), undefined);
+    assert.equal(hub.getCachedRender('i:vi_ops1:1:widget'), undefined);
+    assert.ok(hub.getCachedRender('c:vc_ops-2:1:bbbb:widget'));
+    for (const k of mustClearOnCascade) assert.equal(rootState.local('persisted', k, null).peek(), null, k);
+    for (const k of mustClearOnPurge) assert.deepEqual(rootState.local('persisted', k, null).peek(), { k }, `kept during trash: ${k}`);
+
+    // Permanent delete: wipes all class keys (root + widget-namespaced + transient), keeps lookalikes & drafts.
+    deltaCb?.({
+      kind: 'delta', txSeq: 2, lastSeq: 2,
+      ops: [{ kind: 'emit_event', eventKind: 'view.class.deleted', target: 'vc_ops', payload: { class_id: 'vc_ops', slug: 'ops', lifecycle: 'deleted' } }],
+    });
+    assert.equal(refreshCount, 2);
+    for (const k of mustClearOnPurge) {
+      assert.equal(rootState.local('persisted', k, null).peek(), null, `cleared: ${k}`);
+      assert.equal(saved.has(k), false, `deleted from storage: ${k}`);
+    }
+    assert.equal(rootState.local('transient', 'view:vc_ops:hover', null).peek(), null);
+    for (const k of mustKeep) assert.deepEqual(rootState.local('persisted', k, null).peek(), { k }, `preserved: ${k}`);
+    assert.equal(hub.getCreateDraft(), 'unsent new view prompt');
+
+    // soft_closed keeps block:vi_solo:*, closed wipes it; both refresh pages.
+    deltaCb?.({
+      kind: 'delta', txSeq: 3, lastSeq: 3,
+      ops: [{ kind: 'emit_event', eventKind: 'view.instance.deleted', target: 'vi_solo', payload: { instance_id: 'vi_solo', lifecycle: 'soft_closed' } }],
+    });
+    assert.equal(refreshCount, 3);
+    assert.equal(rootState.local('persisted', 'block:vi_solo:col', null).peek(), 'asc');
+    deltaCb?.({
+      kind: 'delta', txSeq: 4, lastSeq: 4,
+      ops: [{ kind: 'emit_event', eventKind: 'view.instance.deleted', target: 'vi_solo', payload: { instance_id: 'vi_solo', lifecycle: 'closed' } }],
+    });
+    assert.equal(refreshCount, 4);
+    assert.equal(rootState.local('persisted', 'block:vi_solo:col', null).peek(), null);
+
+    // Other-store delta is ignored.
+    rootState.local('persisted', 'block:vi_other:x', null).value = 1;
+    deltaCb?.({
+      kind: 'delta', storeId: 'other', txSeq: 5, lastSeq: 5,
+      ops: [{ kind: 'emit_event', eventKind: 'view.instance.deleted', target: 'vi_other', payload: { instance_id: 'vi_other', lifecycle: 'closed' } }],
+    });
+    assert.equal(refreshCount, 4);
+    assert.equal(rootState.local('persisted', 'block:vi_other:x', null).peek(), 1);
+
+    ac.abort();
+    rootState.dispose();
   });
 });

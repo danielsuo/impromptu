@@ -339,10 +339,10 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
         { unread: 1, mentions: 0, working: 0, waiting: 2 },
       ),
       [
-        { id: 'unread', label: 'Unread', icon: 'mail', active: false, count: 1 },
-        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false },
-        { id: 'working', label: 'Working', icon: 'bot', active: false },
         { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: true, count: 2 },
+        { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false },
+        { id: 'unread', label: 'Unread', icon: 'mail', active: false, count: 1 },
+        { id: 'working', label: 'Working', icon: 'bot', active: false },
       ],
     );
     assert.ok(agentSync.serializeChatFilter({ unread: true, mentions: true, working: true, waiting: true }).length <= 64);

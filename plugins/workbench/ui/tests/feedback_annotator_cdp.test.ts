@@ -11,6 +11,7 @@ import {after, before, describe, it} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+import {auditOverlayRoundtrip, formatRoundtripReport} from '../../../../ui/tests/interaction_roundtrip.ts';
 
 interface CdpSession {
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -956,6 +957,12 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
           };
         `)) as { dlgOpen: boolean; popOpen: boolean; expanded: string | null; active: string; focusRestored: boolean };
         assert.deepEqual(afterPopEsc, { dlgOpen: true, popOpen: false, expanded: 'false', active: 'false', focusRestored: true });
+        // Keyboard Enter/Space and 2nd click toggle manual zoom popover on upgraded <imp-button> (task-fw-4f60ea782c3c85ed).
+        await pressKey(cdp, 'Enter', 'Enter', 13);
+        assert.equal(await evalJson(cdp, `return Boolean(document.querySelector('#workbench-feedback-dialog .imp-wb-fb-zoom-popover')?.open);`), true, 'Enter opens zoom popover');
+        await evalJson(cdp, `document.querySelector('#workbench-feedback-dialog [data-action="toggle-zoom"]').focus();`);
+        await pressKey(cdp, ' ', 'Space', 32);
+        assert.equal(await evalJson(cdp, `return Boolean(document.querySelector('#workbench-feedback-dialog .imp-wb-fb-zoom-popover')?.open);`), false, 'Space closes zoom popover');
         // Re-open popover and resize across 52rem: popover closes and zoom controls return inline, then back.
         await evalJson(cdp, `document.querySelector('#workbench-feedback-dialog [data-action="toggle-zoom"]').click();`);
         await setViewport(cdp, 1024, 768, 1, false);
@@ -977,6 +984,23 @@ describe('Feedback topbar trigger overlay preservation, full-fit preview & zoom/
           };
         `)) as { toggleHidden: boolean; inPop: boolean };
         assert.deepEqual(narrowReflow, { toggleHidden: false, inPop: true });
+        // Full trusted-input round-trip on the <imp-button> zoom trigger (re-tap,
+        // reopen, Escape, Enter + Escape, Space + Escape, aria-expanded, focus).
+        const zoomRt = await auditOverlayRoundtrip(cdp, {
+          label: 'feedback-zoom-toggle@m443',
+          triggerSelector: '#workbench-feedback-dialog [data-action="toggle-zoom"]',
+          overlaySelector: '#workbench-feedback-dialog .imp-wb-fb-zoom-popover[open]',
+          modality: 'touch',
+          retap: true,
+          outsideTap: false,
+          requireAriaExpanded: true,
+        });
+        assert.equal(zoomRt.ok, true, formatRoundtripReport(zoomRt));
+        assert.equal(
+          await evalJson(cdp, `return Boolean(document.querySelector('#workbench-feedback-dialog')?.open);`),
+          true,
+          'zoom popover round-trip must keep parent feedback dialog open',
+        );
         await pressEscape(cdp);
         await waitFeedbackClosed(cdp);
       }

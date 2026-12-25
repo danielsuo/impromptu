@@ -200,7 +200,7 @@ fi"#,
     let cfg1 = write_file(
         &tmp.path().join("cfg1.toml"),
         &format!(
-            "[models]\ncmd = \"/bin/sh {}\"\ntimeout_secs = 20\n\n[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.knowledge]\ngrant_manifest = true\n",
+            "[models]\ncmd = \"/bin/bash {}\"\ntimeout_secs = 20\n\n[store]\npath = \"{}\"\n\n[plugins]\npaths = [\"{}\"]\n\n[plugins.knowledge]\ngrant_manifest = true\n",
             model1.display(),
             db.display(),
             knowledge_manifest.display(),

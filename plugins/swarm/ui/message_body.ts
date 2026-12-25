@@ -40,7 +40,14 @@ import {
   isSwarmOutboxState,
   syncInlineOutboxBar,
 } from './outbox.js';
-import { acquireChannelReadStore, bindClientImage, markAttachmentOffline, markSummariesRead } from './history.js';
+import {
+  acquireChannelReadStore,
+  bindClientImage,
+  isRootReadByThread,
+  markAttachmentOffline,
+  markSummariesRead,
+} from './history.js';
+import { resolveBusWaiting } from './waiting.js';
 import {
   EDGE_ABOUT,
   EDGE_CITES,
@@ -71,12 +78,16 @@ import {
 import { CHAT_MARK_READ_EVENT, type PluginChannelDescriptor, filterRepliesForRoot } from './channels.js';
 import {
   type FormattedReplyBar,
+  addUnreadMention,
+  addUnreadMessage,
+  addWaitingCount,
   clampUnreadCount,
   escapeMessageAttr,
   formatReplyBarMeta,
   getUnreadMentions,
+  getWaitingCounts,
   isDirectSelfMention,
-  sameCountMap,
+  sameAttentionCounts,
   syncEntryMentionState,
   updateReplyBarEl,
 } from './mentions.js';
@@ -84,6 +95,7 @@ import {
   type PersistedThreadReadState,
   THREAD_READ_STORAGE_KEY,
   acquireThreadReadStore,
+  isThreadReplyUnread,
 } from './message_status.js';
 export {
   type FormattedReplyBar,
@@ -113,6 +125,8 @@ export interface MessageRenderHooks {
   readonly getKnowledge: () => ReadonlyMap<string, KnowledgeDoc>;
   readonly getUnreadReplies?: (messageId: string) => number;
   readonly getUnreadMentions?: (messageId: string) => number;
+  readonly getWaitingCount?: (messageId: string) => number;
+  readonly includeRootUnread?: boolean;
   readonly isUnreadMention?: (messageId: string) => boolean;
   readonly onOpenThread?: (messageId: string, intent: 'reply' | 'inspect', triggerEl: HTMLElement) => void;
   readonly onOpenProfile?: (raw: string, kind?: 'human' | 'agent' | 'system') => void;
@@ -393,6 +407,9 @@ interface MountedMessageMeta {
   readonly visibleAbout: readonly string[];
   unreadCount: number;
   mentionCount: number;
+  waitingCount: number;
+  includeRoot: boolean;
+  readonly replyHooks?: Pick<MessageRenderHooks, 'onOpenThread' | 'signal'>;
   readonly mentionsSelf: boolean;
   readonly unreadMention: boolean;
 }
@@ -460,6 +477,8 @@ function syncEntryReplyControl(
   hooks: Pick<MessageRenderHooks, 'onOpenThread' | 'signal'>,
   doc: Document = article.ownerDocument,
   compact = article.dataset['compact'] === 'true',
+  waitingCount = 0,
+  includeRoot = false,
 ): boolean {
   if (!hooks.onOpenThread || msg.pending || msg.status === 'failed') return true;
   let actions = article.querySelector<HTMLElement>('.swarm-entry-actions');
@@ -482,71 +501,76 @@ function syncEntryReplyControl(
       else article.appendChild(actions);
     }
   }
-  if (msg.replyCount > 0) {
-    article.dataset['hasReplies'] = 'true';
-    let bar = actions.querySelector<HTMLElement>(':scope > .swarm-reply-bar');
-    if (!bar) {
-      actions.querySelector<HTMLElement>(':scope > .swarm-reply-action')?.remove();
-      bar = createReplyBarEl(doc, article, msg.id, hooks);
-      actions.appendChild(bar);
-    }
+  const swap = (keep: string, drop: string, mk: typeof createReplyBarEl): HTMLElement => {
+    const old = actions!.querySelector<HTMLElement>(drop);
+    const foc = Boolean(old && doc.activeElement === old);
+    old?.remove();
+    let el = actions!.querySelector<HTMLElement>(keep);
+    if (!el) { el = mk(doc, article, msg.id, hooks); actions!.appendChild(el); }
+    if (foc) el.focus?.({ preventScroll: true });
+    return el;
+  };
+  if (msg.replyCount > 0 || unreadCount > 0 || waitingCount > 0) {
+    if (msg.replyCount > 0) article.dataset['hasReplies'] = 'true';
+    else delete article.dataset['hasReplies'];
+    article.dataset['hasBar'] = 'true';
+    const bar = swap(':scope > .swarm-reply-bar', ':scope > .swarm-reply-action', createReplyBarEl);
     defineBadge();
-    updateReplyBarEl(article, bar, msg, unreadCount, nowMs, mentionCount);
+    updateReplyBarEl(article, bar, msg, unreadCount, nowMs, mentionCount, waitingCount, includeRoot);
     return true;
   }
-  delete article.dataset['hasReplies'];
-  delete article.dataset['hasUnread'];
-  delete article.dataset['hasMention'];
-  actions.querySelector<HTMLElement>(':scope > .swarm-reply-bar')?.remove();
-  if (!actions.querySelector(':scope > .swarm-reply-action')) {
-    actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
-  }
+  for (const k of ['hasReplies', 'hasBar', 'hasWait', 'hasUnread', 'hasMention']) delete article.dataset[k];
+  swap(':scope > .swarm-reply-action', ':scope > .swarm-reply-bar', createReplyActionEl);
   return true;
 }
 
-/** Patches a mounted feed `.swarm-entry` row's unread/mention reply badges in place (zero row remount). */
+/** Patches a mounted feed `.swarm-entry` row's waiting/mention/unread badges in place (zero row remount). */
 export function applyEntryReplyUnread(
   article: HTMLElement,
   unreadCount: number,
   nowMs = Date.now(),
   mentionCount = 0,
+  waitingCount = 0,
+  includeRoot?: boolean,
 ): boolean {
   const meta = mountedMessageMeta.get(article);
   if (!meta || meta.inThread) return false;
-  const clamped = clampUnreadCount(unreadCount, meta.msg.replyCount);
-  const clampedM = clampUnreadCount(mentionCount, clamped);
-  if (meta.unreadCount === clamped && meta.mentionCount === clampedM) return false;
+  const inc = includeRoot ?? meta.includeRoot;
+  const u = clampUnreadCount(unreadCount, meta.msg.replyCount + (inc ? 1 : 0));
+  const m = clampUnreadCount(mentionCount, u), w = clampUnreadCount(waitingCount);
+  if (meta.unreadCount === u && meta.mentionCount === m && meta.waitingCount === w && meta.includeRoot === inc) return false;
   const bar = article.querySelector<HTMLElement>('.swarm-reply-bar');
-  if (!bar) {
-    meta.unreadCount = 0;
-    meta.mentionCount = 0;
-    const had = 'hasUnread' in article.dataset || 'hasMention' in article.dataset;
-    delete article.dataset['hasUnread'];
-    delete article.dataset['hasMention'];
+  const flip = (meta.msg.replyCount > 0 || u > 0 || w > 0) !== Boolean(bar);
+  if (flip && !meta.replyHooks?.onOpenThread) {
+    meta.unreadCount = meta.mentionCount = meta.waitingCount = 0;
+    let had = false;
+    for (const k of ['hasWait', 'hasUnread', 'hasMention']) if (k in article.dataset) { delete article.dataset[k]; had = true; }
     return had;
   }
-  meta.unreadCount = clamped;
-  meta.mentionCount = clampedM;
+  meta.unreadCount = u; meta.mentionCount = m; meta.waitingCount = w; meta.includeRoot = inc;
+  if (flip) return syncEntryReplyControl(article, meta.msg, u, m, nowMs, meta.replyHooks!, article.ownerDocument, meta.compact, w, inc);
+  if (!bar) return false;
   defineBadge();
-  return updateReplyBarEl(article, bar, meta.msg, clamped, nowMs, clampedM);
+  return updateReplyBarEl(article, bar, meta.msg, u, nowMs, m, w, inc);
 }
 
-/** Updates only mounted `.swarm-entry` rows referenced by `prev` or `next` unread reply maps. */
-export function syncMountedFeedUnread(
+function syncMountedFeedUnread(
   container: ParentNode,
   prev: ReadonlyMap<string, number>,
   next: ReadonlyMap<string, number>,
-  nowMs = Date.now(),
+  nowMs: number,
+  includeRoot: boolean,
 ): boolean {
-  if (prev.size === 0 && next.size === 0) return false;
-  const nextMentions = getUnreadMentions(next);
+  const prevW = getWaitingCounts(prev), nextW = getWaitingCounts(next);
+  if (!prev.size && !next.size && !prevW.size && !nextW.size) return false;
+  const nextM = getUnreadMentions(next), seen = new Set<string>();
   let changed = false;
-  const syncId = (id: string, count: number, mentions: number): void => {
-    const article = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeMessageAttr(id)}"]`);
-    if (article && applyEntryReplyUnread(article, count, nowMs, mentions)) changed = true;
-  };
-  for (const [id, count] of next) syncId(id, count, nextMentions.get(id) ?? 0);
-  for (const id of prev.keys()) if (!next.has(id)) syncId(id, 0, 0);
+  for (const map of [next, nextW, prev, prevW]) for (const id of map.keys()) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const art = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeMessageAttr(id)}"]`);
+    if (art && applyEntryReplyUnread(art, next.get(id) ?? 0, nowMs, nextM.get(id) ?? 0, nextW.get(id) ?? 0, includeRoot)) changed = true;
+  }
   return changed;
 }
 
@@ -556,12 +580,14 @@ export interface FeedThreadUnreadHandle {
   readonly channelFloor: ReadonlySignal<number | null>;
   get(rootId: string): number;
   getMentions(rootId: string): number;
+  getWaiting(rootId: string): number;
+  syncRows(): boolean;
   markAll(): { readonly undo: () => void; readonly redo: () => void };
 }
 
 const EMPTY_THREAD_UNREAD: ReadonlyMap<string, number> = new Map();
 
-/** Binds persisted per-thread read watermarks to `swarm.feed` and syncs mounted reply pills in place. */
+/** Binds persisted per-thread read watermarks to `swarm.feed` and syncs mounted reply/sigil pills in place. */
 export function attachFeedThreadUnread(opts: {
   readonly ctx: WidgetContext;
   readonly bus: object;
@@ -574,19 +600,47 @@ export function attachFeedThreadUnread(opts: {
   readonly activeChannel: ReadonlySignal<string>;
   readonly registered: ReadonlySignal<readonly PluginChannelDescriptor[]>;
   readonly getSeedWatermark: () => number | null;
+  readonly includeRoot?: boolean;
   readonly now: () => number;
   readonly onChange: () => void;
 }): FeedThreadUnreadHandle {
   const { ctx, feed, projection, activeChannel, registered, getSeedWatermark, now, onChange } = opts;
+  const incRoot = Boolean(opts.includeRoot);
   const store = acquireThreadReadStore(opts.bus);
+  const chStore = acquireChannelReadStore(opts.bus);
   const persisted = ctx.state.local<JsonValue>('persisted', THREAD_READ_STORAGE_KEY, null);
   store.bind(persisted, ctx.signal);
   let latest: ReadonlyMap<string, number> = EMPTY_THREAD_UNREAD;
+  let latestRows: ReadonlyMap<string, number> = EMPTY_THREAD_UNREAD;
   const counts = signal<ReadonlyMap<string, number>>(EMPTY_THREAD_UNREAD);
   const channelFloor = computed<number | null>(() => {
     void store.state.value;
     return store.channelFloor(activeChannel.value)?.s ?? null;
   });
+
+  const runRows = (
+    graph: StoreGraphProjection,
+    selfId: string,
+    ch: string,
+    seedWm: number | null,
+    wp = resolveBusWaiting(opts.bus, graph.messagesById, selfId, graph.replySummaries, undefined, false),
+  ): boolean => {
+    const chCur = incRoot ? chStore.cursorFor(ch, seedWm) : null;
+    let out: Map<string, number> | null = null;
+    const ensure = (): Map<string, number> => {
+      if (!out) { out = new Map(latest); for (const [k, v] of getUnreadMentions(latest)) addUnreadMention(out, k, v); }
+      return out;
+    };
+    if (chCur) for (const m of graph.omniMessages) {
+      if (!m.isAudit && !wp.viewerIds.has(m.id) && isThreadReplyUnread(m, chCur, selfId) && !isRootReadByThread(m, store)) {
+        addUnreadMessage(ensure(), m.id, m, selfId);
+      }
+    }
+    for (const [rid, ids] of wp.viewerByThread) if (ids.size) addWaitingCount(ensure(), rid, ids.size);
+    const prevRows = latestRows;
+    latestRows = out ?? latest;
+    return syncMountedFeedUnread(feed, prevRows, latestRows, now(), incRoot);
+  };
 
   effect(() => {
     const { graph, completeness, selfId } = projection.value;
@@ -603,17 +657,16 @@ export function attachFeedThreadUnread(opts: {
     });
     const st = store.state.value;
     const pinned = store.pinnedThread.value;
+    if (incRoot) void chStore.state.value;
+    const wp = resolveBusWaiting(opts.bus, graph.messagesById, selfId, graph.replySummaries);
     const prev = latest;
     latest = (st !== null || seedWm !== null)
-      ? computeFeedThreadUnread(graph, store, seedWm, pinned, selfId, (r) => filterRepliesForRoot(ch, r, reg), ch)
+      ? computeFeedThreadUnread(graph, store, seedWm, pinned, selfId, (r) => filterRepliesForRoot(ch, r, reg), ch, wp.viewerIds)
       : EMPTY_THREAD_UNREAD;
-    if (!sameCountMap(prev, latest) || !sameCountMap(getUnreadMentions(prev), getUnreadMentions(latest))) {
-      counts.value = latest;
-    }
-    if (syncMountedFeedUnread(feed, prev, latest, now())) onChange();
+    if (!sameAttentionCounts(prev, latest)) counts.value = latest;
+    if (runRows(graph, selfId, ch, seedWm, wp)) onChange();
   }, { signal: ctx.signal, owner: ctx.owner });
 
-  const chStore = acquireChannelReadStore(opts.bus);
   const markAll = (): { readonly undo: () => void; readonly redo: () => void } => {
     const { graph } = projection.peek();
     const storeId = ctx.state.sync?.peek().storeId ?? 'default';
@@ -638,8 +691,14 @@ export function attachFeedThreadUnread(opts: {
   return {
     counts,
     channelFloor,
-    get: (rootId) => latest.get(rootId) ?? 0,
-    getMentions: (rootId) => getUnreadMentions(latest).get(rootId) ?? 0,
+    get: (rootId) => latestRows.get(rootId) ?? 0,
+    getMentions: (rootId) => getUnreadMentions(latestRows).get(rootId) ?? 0,
+    getWaiting: (rootId) => getWaitingCounts(latestRows).get(rootId) ?? 0,
+    syncRows: () => {
+      if (ctx.signal.aborted) return false;
+      const p = projection.peek();
+      return runRows(p.graph, p.selfId, activeChannel.peek(), getSeedWatermark());
+    },
     markAll,
   };
 }
@@ -726,9 +785,11 @@ function tryPatchMessageRow(
     || a.lastReplyAt !== b.lastReplyAt
     || pm.unreadCount !== nextMeta.unreadCount
     || pm.mentionCount !== nextMeta.mentionCount
+    || pm.waitingCount !== nextMeta.waitingCount
+    || pm.includeRoot !== nextMeta.includeRoot
     || !sameList(a.replyAuthors, b.replyAuthors)
   );
-  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks, ownerDoc, nextMeta.compact)) {
+  if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nextMeta.mentionCount, nowMs, hooks, ownerDoc, nextMeta.compact, nextMeta.waitingCount, nextMeta.includeRoot)) {
     return false;
   }
 
@@ -865,8 +926,10 @@ export function renderStreamRow(
     || msg.cites.length > 0
     || visibleAbout.length > 0
     || msg.attachments.length > 0;
-  const unreadCount = !opts.inThread ? clampUnreadCount(hooks.getUnreadReplies?.(msg.id), msg.replyCount) : 0;
+  const includeRoot = Boolean(hooks.includeRootUnread);
+  const unreadCount = !opts.inThread ? clampUnreadCount(hooks.getUnreadReplies?.(msg.id), msg.replyCount + (includeRoot ? 1 : 0)) : 0;
   const mentionCount = unreadCount > 0 ? clampUnreadCount(hooks.getUnreadMentions?.(msg.id), unreadCount) : 0;
+  const waitingCount = !opts.inThread ? clampUnreadCount(hooks.getWaitingCount?.(msg.id)) : 0;
   const selfId = msg.mentions.length > 0 ? hooks.getProfileContext?.()?.selfId : undefined;
   const mentionsSelf = Boolean(selfId) && isDirectSelfMention(msg, selfId!);
   const unreadMention = mentionsSelf && Boolean(hooks.isUnreadMention?.(msg.id));
@@ -881,6 +944,9 @@ export function renderStreamRow(
     visibleAbout,
     unreadCount,
     mentionCount,
+    waitingCount,
+    includeRoot,
+    ...(!opts.inThread && hooks.onOpenThread ? { replyHooks: hooks } : {}),
     mentionsSelf,
     unreadMention,
   };
@@ -976,7 +1042,7 @@ export function renderStreamRow(
   // Optional reply thread affordance (top-level Omni-Chat messages only):
   // single inline pill showing `N replies` when replied, or the chat-bubble starter at 0 replies.
   if (!opts.inThread && hooks.onOpenThread && !msg.pending && msg.status !== 'failed') {
-    syncEntryReplyControl(article, msg, unreadCount, mentionCount, nowMs, hooks, doc, Boolean(row.compact));
+    syncEntryReplyControl(article, msg, unreadCount, mentionCount, nowMs, hooks, doc, Boolean(row.compact), waitingCount, includeRoot);
   }
 
   return article;

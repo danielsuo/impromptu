@@ -1,6 +1,6 @@
 // W2 (task-6135) Node unit & structural verification for plugins/workbench/ui (`specs/workbench.md` §§1-3.4, §6.2 #1-#4, #6d/e).
 // Covers: URL/deep-link parser & serializer, deterministic Omni/Thread target & per-target draft store + LRU + persistence,
-// code-fence & inline-code @mention exclusion, offline FIFO message outbox with clientOpId deduplication, strict 3-shortcut
+// code-fence & inline-code @mention exclusion, offline FIFO message outbox with clientOpId deduplication, strict
 // default keymap (Linux/Win Ctrl + macOS Cmd) + live [ui.shortcuts].bindings override/unbind/reset, topbar <=2 slot cap,
 // settings search/modified filter + 6-layer provenance + shortcut extraction, secret scrubbing & sanitization, and static
 // architectural hygiene (0 Shadow DOM, 0 innerHTML/eval/any/@ts-*, 0 cross-plugin imports, 0 raw CSS colors, 0 inline style attrs).
@@ -361,7 +361,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
   });
 
   it('2. resolves deterministic Omni/Thread target & per-target DraftStore with 64-entry FIFO cap and reload persistence (§6.2 #3)', () => {
-    // Target depends ONLY on `param.thread` and explicit chip dismissal — never on `param.view`!
+    // Pure target resolver takes the already view-scoped thread/task params and explicit chip dismissal.
     const omni = wb.resolveOmniboxTarget('', false);
     assert.deepEqual(omni, { kind: 'omni' });
     assert.equal(wb.targetKey(omni), 'omni');
@@ -753,9 +753,13 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     st2.dispose();
   });
 
-  it('5. enforces strict 3-shortcut default keymap (Linux/Win + macOS) and live [ui.shortcuts].bindings override/unbind/reset (§6.2 #2)', () => {
+  it('5. enforces strict default keymap (Mod+1..9, Mod+Shift+f/p, Mod+p; Linux/Win + macOS) and live [ui.shortcuts].bindings override/unbind/reset', () => {
+    const slotChords = ['Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9'];
+    const allDefaults = [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'];
+    const viewSlotWhen = "!focus.capture && !(focus.layer in ['modal', 'confirm'])";
     assert.equal(wb.DEFAULT_FOCUS_OMNI_INPUT_CHORD, 'Mod+p');
-    assert.deepEqual([...wb.BUILTIN_DEFAULT_CHORDS].sort(), ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+    assert.deepEqual(wb.DEFAULT_VIEW_SLOT_CHORDS, slotChords);
+    assert.deepEqual([...wb.BUILTIN_DEFAULT_CHORDS].sort(), allDefaults);
 
     for (const platform of ['other', 'mac'] as const) {
       const ac = new AbortController();
@@ -775,7 +779,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       ): import('../index.ts').ResolvedWorkbenchKeymap => {
         bindAc.abort();
         bindAc = new AbortController();
-        const resolved = wb.resolveWorkbenchKeymap(ov);
+        const resolved = wb.resolveWorkbenchKeymap(ov, platform);
         engine.setPreset(resolved.preset);
         engine.setSingleKeyPrefixesEnabled(resolved.needsSingleKeyPrefix);
         assert.deepEqual(engine.register(resolved.registrations, { signal: bindAc.signal }), []);
@@ -784,22 +788,33 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const baseKm = applyOverrides({ bindings: {} });
       assert.equal(baseKm.preset, 'minimal');
       assert.equal(baseKm.focusOmniInputChord, 'Mod+p');
-      assert.deepEqual(baseKm.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+      assert.deepEqual(baseKm.viewSlotChords, slotChords);
+      assert.deepEqual(baseKm.builtinChords, allDefaults);
       assert.deepEqual(baseKm.userChords, []);
       assert.equal(baseKm.needsSingleKeyPrefix, false);
+      for (const reg of baseKm.registrations) {
+        if (reg.command !== null) {
+          assert.match(reg.command, /^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/, `invalid dispatcher command id ${reg.command}`);
+        }
+      }
 
       assert.deepEqual(engine.chordsFor('workbench.feedback.open'), ['Mod+Shift+f']);
       assert.deepEqual(engine.chordsFor('workbench.omnibox.focus'), ['Mod+Shift+p']);
       assert.deepEqual(engine.chordsFor('omnibox.focus'), ['Mod+p']);
+      assert.deepEqual(engine.chordsFor('layout.switch_view'), []);
+      for (let slot = 1; slot <= 9; slot++) {
+        assert.deepEqual(engine.chordsFor(`layout.switch_view_${slot}`), [`Mod+${slot}`]);
+      }
       assert.deepEqual(engine.chordsFor('workbench.view.settings'), []);
 
       const mkKey = (
         key: string,
-        mods: { ctrl?: boolean; meta?: boolean; shift?: boolean; alt?: boolean; composing?: boolean } = {},
+        mods: { ctrl?: boolean; meta?: boolean; shift?: boolean; alt?: boolean; composing?: boolean; keyCode?: number } = {},
       ): KeyboardEvent =>
         ({
           key,
           code: '',
+          keyCode: mods.keyCode ?? 0,
           ctrlKey: Boolean(mods.ctrl),
           metaKey: Boolean(mods.meta),
           shiftKey: Boolean(mods.shift),
@@ -815,18 +830,29 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         }) as unknown as KeyboardEvent;
       const mod = platform === 'mac' ? { meta: true } : { ctrl: true };
       const wrongMod = platform === 'mac' ? { ctrl: true } : { meta: true };
+      const shiftedDigits = '!@#$%^&*(';
 
-      // Every unmapped chord (plus wrong-platform Ctrl+p/Meta+p, Mod+Alt+p, and IME Mod+p) MUST fire 0 commands.
+      // Every unmapped chord (plus sacred Mod+0, extra modifiers, wrong-platform Ctrl/Meta, and IME) MUST fire 0 commands.
       for (const ev of [
         mkKey(',', mod),
         mkKey('k', mod),
         mkKey('[', mod),
         mkKey(']', mod),
+        mkKey('0', mod),
         mkKey('A', { ...mod, shift: true }),
         mkKey('R', { ...mod, shift: true }),
         mkKey('p', wrongMod),
         mkKey('p', { ...mod, alt: true }),
         mkKey('p', { ...mod, composing: true }),
+        ...[1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap((slot) => [
+          mkKey(String(slot), wrongMod),
+          mkKey(String(slot), { ...mod, shift: true }),
+          mkKey(shiftedDigits[slot - 1]!, { ...mod, shift: true }),
+          mkKey(String(slot), { ...mod, alt: true }),
+          mkKey(String(slot), { ctrl: true, meta: true }),
+          mkKey(String(slot), { ...mod, composing: true }),
+          mkKey(String(slot), { ...mod, keyCode: 229 }),
+        ]),
         mkKey('?', { shift: true }),
         mkKey('/'),
         mkKey('g'),
@@ -838,7 +864,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       }
       assert.deepEqual(fired, [], `unmapped chords fired on ${platform}: ${fired.join(',')}`);
 
-      // All 3 built-in chords fire cleanly (incl. CapsLock P without Shift for Mod+p, suppressing native Print).
+      // All built-in chords fire cleanly (incl. CapsLock P without Shift for Mod+p, and Mod+1..9 in editable/popover context).
       const modPEv = mkKey('p', mod);
       const modPCapsEv = mkKey('P', mod);
       engine.handleKeyDown(modPEv);
@@ -849,6 +875,32 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(modPCapsEv.defaultPrevented, true, `CapsLock Mod+P must preventDefault on ${platform}`);
       assert.deepEqual(fired, ['omnibox.focus', 'omnibox.focus', 'workbench.omnibox.focus', 'workbench.feedback.open']);
       fired.length = 0;
+
+      engine.setContext('focus.editable', true);
+      engine.setContext('focus.layer', 'popover');
+      for (let slot = 1; slot <= 9; slot++) {
+        const ev = mkKey(String(slot), mod);
+        assert.equal(engine.handleKeyDown(ev), true, `Mod+${slot} must fire on ${platform}`);
+        assert.equal(ev.defaultPrevented, true, `Mod+${slot} must preventDefault on ${platform}`);
+      }
+      assert.deepEqual(fired, [1, 2, 3, 4, 5, 6, 7, 8, 9].map((s) => `layout.switch_view_${s}`));
+      fired.length = 0;
+
+      // Modal/confirm focus layers and focus.capture (shortcut-capture inputs) block Mod+1..9 without preventDefault.
+      for (const layer of ['modal', 'confirm'] as const) {
+        engine.setContext('focus.layer', layer);
+        const ev = mkKey('2', mod);
+        assert.equal(engine.handleKeyDown(ev), false, `Mod+2 must be blocked in ${layer} on ${platform}`);
+        assert.equal(ev.defaultPrevented, false);
+      }
+      engine.setContext('focus.layer', undefined);
+      engine.setContext('focus.capture', true);
+      const capEv = mkKey('2', mod);
+      assert.equal(engine.handleKeyDown(capEv), false, `Mod+2 must be blocked in focus.capture on ${platform}`);
+      assert.equal(capEv.defaultPrevented, false);
+      engine.setContext('focus.capture', undefined);
+      engine.setContext('focus.editable', undefined);
+      assert.deepEqual(fired, []);
 
       // Live `[ui.shortcuts].bindings` user override activates `Mod+,` + multi-stroke `g c` and unbinds `Mod+Shift+f` via `""`,
       // while existing user-scoped `toggle_omni = "Mod+Shift+p"` / `toggle_feedback = "Mod+Shift+f"` keeps `Mod+p` active.
@@ -907,21 +959,21 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       assert.equal(ov.bindings['workbench.view.chat'], 'g c');
       assert.equal(ov.bindings['workbench.feedback.open'], '');
       const userKm = applyOverrides(ov);
-      // Unbinding `Mod+Shift+f` leaves `Mod+Shift+p` and `Mod+p` in `builtinChords` while user bindings live in `userChords`.
-      assert.deepEqual(userKm.builtinChords, ['Mod+Shift+p', 'Mod+p']);
+      // Unbinding `Mod+Shift+f` leaves `Mod+1..9`, `Mod+Shift+p`, and `Mod+p` in `builtinChords` while user bindings live in `userChords`.
+      assert.deepEqual(userKm.builtinChords, [...slotChords, 'Mod+Shift+p', 'Mod+p']);
       assert.deepEqual(userKm.userChords, ['Mod+Comma', 'g c']);
       assert.equal(userKm.needsSingleKeyPrefix, true);
 
       // Rebinding `workbench.omnibox.focus` or `omnibox.focus` to a non-modifier chord enables single-key guard on `user` layer.
       const reboundOmni = wb.resolveWorkbenchKeymap({ bindings: { 'workbench.omnibox.focus': '/' } });
-      assert.deepEqual(reboundOmni.builtinChords, ['Mod+Shift+f', 'Mod+p']);
+      assert.deepEqual(reboundOmni.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+p']);
       assert.deepEqual(reboundOmni.userChords, ['Slash']);
       assert.equal(reboundOmni.needsSingleKeyPrefix, true);
       const slashReg = reboundOmni.registrations.find((r) => r.chord === 'Slash');
       assert.equal(slashReg?.when, '!focus.editable && !focus.capture');
       const reboundInput = wb.resolveWorkbenchKeymap({ bindings: { 'omnibox.focus': 'i' } });
       assert.equal(reboundInput.focusOmniInputChord, 'i');
-      assert.deepEqual(reboundInput.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p']);
+      assert.deepEqual(reboundInput.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p']);
       assert.deepEqual(reboundInput.userChords, ['i']);
       assert.equal(reboundInput.needsSingleKeyPrefix, true);
       assert.equal(reboundInput.registrations.find((r) => r.chord === 'i')?.when, '!focus.editable && !focus.capture');
@@ -939,7 +991,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       fired.length = 0;
       const unboundInputKm = applyOverrides({ bindings: { 'omnibox.focus': '' } });
       assert.equal(unboundInputKm.focusOmniInputChord, '');
-      assert.deepEqual(unboundInputKm.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p']);
+      assert.deepEqual(unboundInputKm.builtinChords, [...slotChords, 'Mod+Shift+f', 'Mod+Shift+p']);
       assert.deepEqual(engine.chordsFor('omnibox.focus'), []);
       const printEv = mkKey('p', mod);
       assert.equal(engine.handleKeyDown(printEv), false);
@@ -950,7 +1002,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       const swappedKm = applyOverrides({
         bindings: { 'omnibox.focus': 'Mod+Shift+p', 'workbench.omnibox.focus': 'Mod+p' },
       });
-      assert.deepEqual(swappedKm.builtinChords, ['Mod+Shift+f']);
+      assert.deepEqual(swappedKm.builtinChords, [...slotChords, 'Mod+Shift+f']);
       assert.deepEqual(swappedKm.userChords, ['Mod+Shift+p', 'Mod+p']);
       assert.deepEqual(engine.chordsFor('omnibox.focus'), ['Mod+Shift+p']);
       assert.deepEqual(engine.chordsFor('workbench.omnibox.focus'), ['Mod+p']);
@@ -958,16 +1010,96 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       engine.handleKeyDown(mkKey(platform === 'mac' ? 'p' : 'P', { ...mod, shift: true }));
       assert.deepEqual(fired, ['workbench.omnibox.focus', 'omnibox.focus']);
 
-      // Reset removes user chords and restores all 3 built-ins.
+      // Custom command overriding Mod+1 (incl. platform-expanded alias & multi-stroke prefix), individual unbind & rebind.
+      fired.length = 0;
+      const nativeAlias = platform === 'mac' ? 'Meta+4' : 'Ctrl+4';
+      const slotOvKm = applyOverrides({
+        bindings: {
+          'workbench.view.settings': 'Mod+1',
+          'layout.switch_view_2': 'Alt+2',
+          'layout.switch_view_3': '',
+          'workbench.nav.back': nativeAlias,
+          'workbench.nav.customize': 'Mod+5 c',
+          'layout.switch_view_6': 'g 6',
+        },
+      });
+      assert.deepEqual(slotOvKm.viewSlotChords, ['', 'Alt+2', '', '', '', 'g 6', 'Mod+7', 'Mod+8', 'Mod+9']);
+      assert.deepEqual(slotOvKm.builtinChords, ['Mod+7', 'Mod+8', 'Mod+9', 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+      assert.equal(slotOvKm.needsSingleKeyPrefix, true);
+      assert.equal(slotOvKm.registrations.find((r) => r.chord === 'Alt+2')?.when, viewSlotWhen);
+      assert.equal(slotOvKm.registrations.find((r) => r.chord === 'g 6')?.when, `!focus.editable && ${viewSlotWhen}`);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_1'), []);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_2'), ['Alt+2']);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_3'), []);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_4'), []);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_5'), []);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_6'), ['g 6']);
+      assert.deepEqual(engine.chordsFor('workbench.view.settings'), ['Mod+1']);
+      for (const k of ['2', '3', '6']) {
+        const ev = mkKey(k, mod);
+        assert.equal(engine.handleKeyDown(ev), false, `unbound Mod+${k} must pass through on ${platform}`);
+        assert.equal(ev.defaultPrevented, false);
+      }
+      engine.handleKeyDown(mkKey('1', mod));
+      engine.handleKeyDown(mkKey('2', { alt: true }));
+      engine.handleKeyDown(mkKey('4', mod));
+      engine.handleKeyDown(mkKey('5', mod));
+      engine.handleKeyDown(mkKey('c'));
+      engine.handleKeyDown(mkKey('g'));
+      engine.handleKeyDown(mkKey('6'));
+      engine.handleKeyDown(mkKey('7', mod));
+      assert.deepEqual(fired, [
+        'workbench.view.settings',
+        'layout.switch_view_2',
+        'workbench.nav.back',
+        'workbench.nav.customize',
+        'layout.switch_view_6',
+        'layout.switch_view_7',
+      ]);
+
+      // Swapping slots 1 and 2, and displacing slot 2 by rebinding slot 1 onto Mod+2, both yield 0 conflicts.
+      const swapSlotsKm = applyOverrides({
+        bindings: { 'layout.switch_view_1': 'Mod+2', 'layout.switch_view_2': 'Mod+1' },
+      });
+      assert.deepEqual(swapSlotsKm.viewSlotChords.slice(0, 3), ['Mod+2', 'Mod+1', 'Mod+3']);
+      const displaceSlotKm = applyOverrides({ bindings: { 'layout.switch_view_1': 'Mod+2' } });
+      assert.deepEqual(displaceSlotKm.viewSlotChords.slice(0, 3), ['Mod+2', '', 'Mod+3']);
+      assert.deepEqual(engine.chordsFor('layout.switch_view_2'), []);
+
+      // Wholesale unbind via `layout.switch_view = ""` clears all Mod+1..9 (and standard g 1..9);
+      // explicit per-slot rebind wins regardless of key order.
+      fired.length = 0;
+      const allOffKm = applyOverrides({ preset: 'standard', bindings: { 'layout.switch_view': '' } });
+      assert.deepEqual(allOffKm.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+      assert.deepEqual(allOffKm.viewSlotChords, slotChords.map(() => ''));
+      assert.deepEqual(engine.chordsFor('layout.switch_view'), []);
+      for (let slot = 1; slot <= 9; slot++) {
+        const ev = mkKey(String(slot), mod);
+        assert.equal(engine.handleKeyDown(ev), false);
+        assert.equal(ev.defaultPrevented, false);
+        assert.deepEqual(engine.chordsFor(`layout.switch_view_${slot}`), []);
+      }
+      engine.handleKeyDown(mkKey('g'));
+      engine.handleKeyDown(mkKey('1'));
+      assert.deepEqual(fired, []);
+      const partialOffKm = applyOverrides({
+        bindings: { 'layout.switch_view_1': 'Alt+1', 'layout.switch_view': '' },
+      });
+      assert.deepEqual(partialOffKm.viewSlotChords, ['Alt+1', '', '', '', '', '', '', '', '']);
+      assert.deepEqual(partialOffKm.userChords, ['Alt+1']);
+
+      // Reset removes user chords and restores all built-ins.
       fired.length = 0;
       const resetKm = applyOverrides({ bindings: {} });
-      assert.deepEqual(resetKm.builtinChords, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+      assert.deepEqual(resetKm.builtinChords, allDefaults);
+      assert.deepEqual(resetKm.viewSlotChords, slotChords);
       engine.handleKeyDown(mkKey(',', mod));
       engine.handleKeyDown(mkKey('g'));
       engine.handleKeyDown(mkKey('c'));
       engine.handleKeyDown(mkKey('f', { ...mod, shift: true }));
       engine.handleKeyDown(mkKey('p', mod));
-      assert.deepEqual(fired, ['workbench.feedback.open', 'omnibox.focus']);
+      engine.handleKeyDown(mkKey('1', mod));
+      assert.deepEqual(fired, ['workbench.feedback.open', 'omnibox.focus', 'layout.switch_view_1']);
       bindAc.abort();
       ac.abort();
     }
@@ -4498,7 +4630,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wIcon.tagName, 'IMP-ICON');
     assert.equal(wIcon.getAttribute('name'), 'hourglass');
     assert.equal(wCount.textContent, '4');
-    // Adding @mention and unread later inserts them BEFORE waiting without clamping or subtracting waiting.
+    // Adding @mention and unread later inserts them AFTER waiting ([waiting, mention, unread]) without clamping or subtracting waiting.
     setCrumbs([
       { label: 'Chat', action: drawerRoot },
       {
@@ -4516,11 +4648,11 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     ]);
     assert.deepEqual(
       wLeafLi.children.slice(1).map((c) => c.dataset['part']),
-      ['breadcrumb-mention-badge', 'breadcrumb-badge', 'breadcrumb-waiting-badge'],
+      ['breadcrumb-waiting-badge', 'breadcrumb-mention-badge', 'breadcrumb-badge'],
     );
-    assertIconPill(wLeafLi.children[1]!.children[0]!, 'at-sign', '1');
-    assert.equal(wLeafLi.children[2]!.children[0]!.textContent, '2', 'waiting is never subtracted from unread');
-    assert.equal(wLeafLi.children[3], wBtn, 'waiting button DOM preserved');
+    assert.equal(wLeafLi.children[1], wBtn, 'waiting button DOM preserved');
+    assertIconPill(wLeafLi.children[2]!.children[0]!, 'at-sign', '1');
+    assert.equal(wLeafLi.children[3]!.children[0]!.textContent, '2', 'waiting is never subtracted from unread');
     assert.equal(wPill.children[0], wIcon, 'hourglass icon DOM preserved');
     assert.equal(wPill.children[1], wCount, 'count span DOM preserved');
     assert.equal(wCount.textContent, '99+');
@@ -4704,6 +4836,20 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Open', badge: 6 }]);
     assert.equal(plainIconBadge.children.length, 0, 'plain-root badge reverts to plain numeric without badgeIcon');
     assert.equal(plainIconBadge.textContent, '6');
+    // Reverse arrival order (unread -> mention -> waiting) still yields [waiting, mention, unread] with preserveDom.
+    setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Rev', badge: 2, badgeIcon: 'mail' }]);
+    const revLi = crumbList.children[1]!;
+    const revU = revLi.children[1]!;
+    setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Rev', badge: 3, mentionBadge: 1, badgeIcon: 'mail' }]);
+    const revM = revLi.children[1]!;
+    setCrumbs([{ label: 'Items', onActivate: () => {} }, { label: 'Rev', badge: 3, mentionBadge: 1, waitingBadge: 2, badgeIcon: 'mail' }]);
+    assert.deepEqual(
+      revLi.children.slice(1).map((c) => c.dataset['part']),
+      ['breadcrumb-waiting-badge', 'breadcrumb-mention-badge', 'breadcrumb-badge'],
+    );
+    assertIconPill(revLi.children[1]!, 'hourglass', '2');
+    assert.equal(revLi.children[2], revM, 'mention badge preserved when waiting prepended');
+    assert.equal(revLi.children[3], revU, 'unread badge preserved when waiting prepended');
     ac.abort();
 
     // Sync chip compact-icon review mode + hideReview (mobile thread view) semantics.
@@ -4969,6 +5115,13 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const unreadMentionCount = signal(0);
     const pendingRestartCount = signal(0);
     const keyboardOpen = signal(false);
+    const railCollapsed = signal(false);
+    const pageChords = signal<ReadonlyMap<string, { readonly chord: string; readonly label: string; readonly aria: string }>>(
+      new Map([
+        ['chat', { chord: 'Mod+1', label: 'Ctrl+1', aria: 'Control+1' }],
+        ['settings', { chord: 'Mod+2', label: 'Ctrl+2', aria: 'Control+2' }],
+      ]),
+    );
     const ac = new AbortController();
 
     const pagesSig = signal<readonly wb.WorkbenchPageDescriptor[]>([
@@ -4991,6 +5144,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       view,
       pages: pagesSig,
       pageUnread,
+      pageChords,
+      railCollapsed,
       pendingRestartCount,
       keyboardOpen,
       navigateView: () => {},
@@ -5069,6 +5224,36 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(badge.textContent, '');
     assert.equal(badge.dataset['kind'], undefined);
     assert.equal(chatBtn.getAttribute('aria-label'), 'Chat');
+
+    // Quiet nav chord hints: imp-tooltip[chord], aria-keyshortcuts, and expanded-rail-only title (0 extra child badges).
+    const navKids = (mounted.navElement as unknown as FakeEl).children;
+    const chatTip = navKids.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === chatBtn.id)!;
+    const settingsBtn = mounted.buttons.settings as unknown as FakeEl;
+    const settingsTip = navKids.find((c) => c.tagName === 'IMP-TOOLTIP' && c.getAttribute('anchor') === settingsBtn.id)!;
+    assert.equal(chatBtn.children.length, 3, 'no extra visible shortcut badge added to nav button');
+    assert.equal(chatTip.getAttribute('text'), 'Chat');
+    assert.equal(chatTip.getAttribute('chord'), 'Mod+1');
+    assert.equal(chatBtn.getAttribute('aria-keyshortcuts'), 'Control+1');
+    assert.equal(chatBtn.getAttribute('title'), null, 'mobile bottom bar omits duplicate native title');
+    assert.equal(settingsBtn.getAttribute('title'), null);
+    doc.defaultView.innerWidth = 1440;
+    for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+    assert.equal(chatBtn.getAttribute('title'), 'Chat (Ctrl+1)');
+    assert.equal(settingsTip.getAttribute('chord'), 'Mod+2');
+    assert.equal(settingsBtn.getAttribute('aria-keyshortcuts'), 'Control+2');
+    assert.equal(settingsBtn.getAttribute('title'), 'Settings (Ctrl+2)');
+    railCollapsed.value = true;
+    assert.equal(chatBtn.getAttribute('title'), null, 'collapsed rail omits duplicate native title');
+    assert.equal(settingsBtn.getAttribute('title'), null);
+    assert.equal(chatTip.getAttribute('chord'), 'Mod+1');
+    railCollapsed.value = false;
+    pageChords.value = new Map([['settings', { chord: 'g 2', label: 'g 2', aria: '' }]]);
+    assert.equal(chatTip.getAttribute('chord'), null);
+    assert.equal(chatBtn.getAttribute('aria-keyshortcuts'), null);
+    assert.equal(chatBtn.getAttribute('title'), null);
+    assert.equal(settingsTip.getAttribute('chord'), 'g 2');
+    assert.equal(settingsBtn.getAttribute('aria-keyshortcuts'), null);
+    assert.equal(settingsBtn.getAttribute('title'), 'Settings (g 2)');
     ac.abort();
 
     // Shared upper-right badge contract across ui/components/badge.css, bottombar.css, and swarm agents_pet.
@@ -8871,5 +9056,346 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal('effectiveValue' in (byPath.get('gemini.api_key') ?? {}), false);
     assert.equal('secret' in (byPath.get('gemini.api_key') ?? {}), false);
     assert.deepEqual(byPath.get('openai.api_key')?.secretState, { configured: false, source: 'none' });
+  });
+
+  it('[task-399] scopes omnibox route to composer page, parses/validates channel overrides fail-closed, and round-trips reply.send channel', async () => {
+    const pagesMod = await import('../pages.ts');
+    const omniMod = await import('../omnibox.ts');
+    const { signal } = await import('@imp/core/reactive');
+
+    // 1. Canonical channel ID validation & normalization (main, user, imp::*, proto/malformed rejected).
+    assert.equal(pagesMod.DEFAULT_COMPOSER_CHANNEL, 'main');
+    assert.equal(pagesMod.normalizeChannelId('MAIN'), 'main');
+    assert.equal(pagesMod.normalizeChannelId(' >Ops '), 'ops');
+    assert.equal(pagesMod.normalizeChannelId('channel:IMP::Flywheel'), 'imp::flywheel');
+    assert.equal(pagesMod.normalizeChannelId('#design_2'), 'design_2');
+    assert.equal(pagesMod.isCanonicalChannelId('imp::flywheel'), true);
+    assert.equal(pagesMod.isCanonicalChannelId('Ops'), false);
+    for (const bad of ['', ' ', '>', 'channel:', '>>ops', 'channel:channel:ops', 'imp::', 'ops-', '-ops', 'ops/bad', 'a b', '__proto__', 'constructor', 'prototype', 'a'.repeat(65)]) {
+      assert.equal(pagesMod.normalizeChannelId(bad), null, `expected null for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(pagesMod.parseOptionalChannelId(undefined), undefined);
+    assert.equal(pagesMod.parseOptionalChannelId(null), undefined);
+    assert.equal(pagesMod.parseOptionalChannelId('   '), undefined);
+    assert.equal(pagesMod.parseOptionalChannelId(' >IMP::Ops '), 'imp::ops');
+    for (const bad of ['>', 'channel:', 'ops/bad', 'imp::', '__proto__', 42]) {
+      assert.throws(() => pagesMod.parseOptionalChannelId(bad), `expected throw for ${JSON.stringify(bad)}`);
+    }
+
+    // 2. Generic composer route scoping (0 hardcoded sibling page IDs).
+    const stream = pagesMod.normalizeWorkbenchPageInput({
+      id: 'stream', plugin: 'comm', title: 'Stream', icon: 'message-circle',
+      layout: 'split', widget: 'comm.feed', detailWidget: 'comm.thread',
+      detailParam: 'thread', scopeParam: 'channel', params: ['channel', 'thread', 'q'],
+    })!;
+    const board = pagesMod.normalizeWorkbenchPageInput({
+      id: 'board', plugin: 'work', title: 'Board', icon: 'check-square',
+      layout: 'split', widget: 'work.list', detailWidget: 'work.detail',
+      detailParam: 'task', params: ['task', 'q'],
+    })!;
+    const custom = pagesMod.normalizeWorkbenchPageInput({
+      id: 'v_custom', plugin: 'ext', title: 'Custom', icon: 'grid',
+      widget: 'ext.main', params: ['q'],
+    })!;
+    const reg = pagesMod.buildWorkbenchPageRegistry([pagesMod.SETTINGS_PAGE_DESCRIPTOR, pagesMod.DRAFTS_PAGE_DESCRIPTOR, stream, board, custom]);
+    const comp = { targetPageId: 'stream', detailParam: 'thread', scopeParam: 'channel' };
+
+    assert.deepEqual(
+      shellMod.resolveComposerRouteScope({ view: 'stream', channel: 'ops', thread: 'msg-1' }, reg, comp),
+      { onComposerPage: true, thread: 'msg-1', scopeParam: 'channel', scopeValue: 'ops', omniDraftKey: 'channel:ops', defaultChannel: 'ops' },
+    );
+    assert.deepEqual(
+      shellMod.resolveComposerRouteScope({ view: 'stream', channel: 'main', thread: '' }, reg, comp),
+      { onComposerPage: true, thread: '', scopeParam: 'channel', scopeValue: '', omniDraftKey: 'omni', defaultChannel: 'main' },
+    );
+    for (const other of ['board', 'settings', 'drafts', 'v_custom']) {
+      assert.deepEqual(
+        shellMod.resolveComposerRouteScope({ view: other, channel: 'imp::flywheel', thread: 'msg-1' }, reg, comp),
+        { onComposerPage: false, thread: '', scopeParam: 'channel', scopeValue: '', omniDraftKey: 'omni', defaultChannel: 'main' },
+        `hidden thread/channel must not leak onto ${other}`,
+      );
+    }
+
+    // 3. Directive parsing: ><channel> <msg>, channel:<name> <msg>, context prefill, vs > Go & Markdown blockquotes.
+    assert.deepEqual(omniMod.parseChannelDirective('>ops hello world'), {
+      syntax: 'go', rawChannel: 'ops', channel: 'ops', hasSpace: true, matchStart: 0, matchEnd: 5, body: 'hello world', rest: 'hello world',
+    });
+    assert.deepEqual(omniMod.parseChannelDirective('>IMP::Flywheel  line1\nline2'), {
+      syntax: 'go', rawChannel: 'IMP::Flywheel', channel: 'imp::flywheel', hasSpace: true, matchStart: 0, matchEnd: 16, body: 'line1\nline2', rest: 'line1\nline2',
+    });
+    assert.deepEqual(omniMod.parseChannelDirective('>ops'), {
+      syntax: 'go', rawChannel: 'ops', channel: 'ops', hasSpace: false, matchStart: 0, matchEnd: 4, body: '', rest: '',
+    });
+    assert.deepEqual(omniMod.parseChannelDirective('CHANNEL:Main hi'), {
+      syntax: 'prefix', rawChannel: 'Main', channel: 'main', hasSpace: true, matchStart: 0, matchEnd: 13, body: 'hi', rest: 'hi',
+    });
+    assert.deepEqual(omniMod.parseChannelDirective('channel:typo'), {
+      syntax: 'prefix', rawChannel: 'typo', channel: 'typo', hasSpace: false, matchStart: 0, matchEnd: 12, body: '', rest: '',
+    });
+    assert.equal(omniMod.parseChannelDirective('>channel:ops hi')?.channel, null);
+    assert.equal(omniMod.parseChannelDirective('channel:>ops hi')?.channel, null);
+    assert.deepEqual(omniMod.parseChannelDirective('@alpha >ops ping', '@alpha '), {
+      syntax: 'go', rawChannel: 'ops', channel: 'ops', hasSpace: true, matchStart: 7, matchEnd: 12, body: '@alpha ping', rest: 'ping',
+    });
+    assert.deepEqual(omniMod.parseChannelDirective('@alpha channel:ops ping', '@alpha '), {
+      syntax: 'prefix', rawChannel: 'ops', channel: 'ops', hasSpace: true, matchStart: 7, matchEnd: 19, body: '@alpha ping', rest: 'ping',
+    });
+    assert.equal(omniMod.parseChannelDirective('@alpha >5', '@alpha '), null);
+    for (const nonDir of ['', '>', '> ops', '> Theme', '> Settings', '> zzzz-quoted text', '> line 1\n> line 2', '>foo\n>bar', '>>ops hi', ' >ops hi', 'channel:', 'channel: please check', ' channel:ops hi', '`channel:ops` hi', 'hello >ops']) {
+      assert.equal(omniMod.parseChannelDirective(nonDir), null, `must not parse as directive: ${JSON.stringify(nonDir)}`);
+    }
+
+    assert.equal(omniMod.extractGoChannelId('comm.go:channel:imp::flywheel'), 'imp::flywheel');
+    assert.equal(omniMod.extractGoChannelId('workbench.target:channel:ops'), 'ops');
+    assert.equal(omniMod.extractGoChannelId('go:view:settings'), null);
+    assert.equal(omniMod.extractGoChannelId('comm.go:agent:alpha'), null);
+
+    // 4. Pure send-route resolution (fail-closed unknown channels, non-composer main default, task/thread/override).
+    const channels = [
+      { id: 'main', label: 'main' },
+      { id: 'ops', label: 'ops' },
+      { id: 'imp::flywheel', label: 'imp::flywheel' },
+    ];
+    const threadTarget = wb.resolveOmniboxTarget('msg-9', false);
+    const taskTarget = wb.resolveOmniboxTarget('msg-9', false, 'tk-4', 'msg-t4');
+    const omniTarget = wb.resolveOmniboxTarget('', false);
+
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'hi', target: threadTarget, view: 'v_custom', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: 'hi', channel: 'main' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'hi', target: threadTarget, view: 'stream', targetPageId: 'stream', channels }),
+      { kind: 'send', target: threadTarget, rawBody: 'hi' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'hi', target: omniTarget, view: 'stream', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: 'hi' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'hi', target: taskTarget, view: 'board', targetPageId: 'stream', channels }),
+      { kind: 'send', target: taskTarget, rawBody: 'hi' },
+    );
+    // Dismissed task chip (omni target on board) defaults to main; explicit override beats open thread & task.
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'hi', target: wb.resolveOmniboxTarget('msg-9', true, 'tk-4', null), view: 'board', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: 'hi', channel: 'main' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '>MAIN root note', target: threadTarget, view: 'stream', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: 'root note', channel: 'main', channelOverride: 'main' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'channel:IMP::Flywheel ship', target: taskTarget, view: 'board', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: 'ship', channel: 'imp::flywheel', channelOverride: 'imp::flywheel' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '', target: taskTarget, view: 'board', targetPageId: 'stream', channelOverride: 'ops', hasAttachments: true, channels }),
+      { kind: 'send', target: omniTarget, rawBody: '', channel: 'ops', channelOverride: 'ops' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '>ops', target: omniTarget, view: 'board', targetPageId: 'stream', hasAttachments: true, channels }),
+      { kind: 'send', target: omniTarget, rawBody: '', channel: 'ops', channelOverride: 'ops' },
+    );
+    assert.equal(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '>ops', target: omniTarget, view: 'board', targetPageId: 'stream', channels }).kind,
+      'empty',
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: 'channel:ops ', target: omniTarget, view: 'board', targetPageId: 'stream', channels }),
+      { kind: 'promote', channel: { id: 'ops', label: 'ops' }, body: '' },
+    );
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '@alpha >ops ', target: omniTarget, view: 'board', targetPageId: 'stream', contextPrefill: '@alpha ', channels }),
+      { kind: 'promote', channel: { id: 'ops', label: 'ops' }, body: '@alpha ' },
+    );
+    for (const bad of ['>typo hello', 'channel:typo hello', 'channel:typo', '>imp::missing hi', 'channel:ops/bad hi', '>channel:ops hi']) {
+      const r = omniMod.resolveOmniboxSendRoute({ rawValue: bad, target: omniTarget, view: 'board', targetPageId: 'stream', channels });
+      assert.equal(r.kind, 'error', `expected error for ${JSON.stringify(bad)}`);
+      if (r.kind === 'error') assert.match(r.message, /Unknown channel/);
+    }
+    const staleChip = omniMod.resolveOmniboxSendRoute({
+      rawValue: 'hello', target: omniTarget, view: 'board', targetPageId: 'stream', channelOverride: 'deleted', channels,
+    });
+    assert.equal(staleChip.kind, 'error');
+    // Markdown blockquote with space after '>' sends literally to main off-composer.
+    assert.deepEqual(
+      omniMod.resolveOmniboxSendRoute({ rawValue: '> zzzz-quoted text', target: omniTarget, view: 'board', targetPageId: 'stream', channels }),
+      { kind: 'send', target: omniTarget, rawBody: '> zzzz-quoted text', channel: 'main' },
+    );
+
+    // 5. Fallback reply.send outbox -> OutboxRecord -> createReplySendExecutor -> commitReply -> POST /api/reply.
+    const fakeState = {
+      outbox: signal([{ clientOpId: 'op-mk-ops', status: 'queued', ops: [], action: { kind: 'channel.create', payload: { name: 'ops' } } }]),
+      enqueue: async (tx: Record<string, unknown>) => ({ ...tx, status: 'queued', createdAt: 456, attempts: 0 }),
+    };
+    const posted: Array<Record<string, unknown>> = [];
+    const backend = wb.createHttpWorkbenchBackend({
+      fetch: async (_url: string, init?: RequestInit) => {
+        posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true, message: { id: 'msg-r1' }, seq: 9 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    } as never);
+    const exec = omniMod.createReplySendExecutor({
+      getLastSeq: () => 9,
+      commit: (r) => backend.commitReply({
+        clientOpId: r.clientOpId,
+        target: r.target,
+        body: r.body,
+        mentions: r.mentions,
+        attachments: r.attachments,
+        ...(r.channel !== undefined ? { channel: r.channel } : {}),
+        ...(r.sourceView !== undefined ? { sourceView: r.sourceView } : {}),
+      }),
+    });
+
+    const opsEntry = await omniMod.enqueueReplySend(fakeState as never, {
+      target: omniTarget, body: 'to ops', mentions: [], attachments: [], channel: ' >OPS ', sourceView: 'v_custom',
+    });
+    assert.deepEqual(opsEntry.dependsOn, ['op-mk-ops']);
+    assert.equal(omniMod.outboxEntryToReplyRecord(opsEntry)?.channel, 'ops');
+    assert.equal((await exec(opsEntry, { signal: new AbortController().signal } as never)).ok, true);
+    assert.equal(posted.at(-1)?.['channel'], 'ops');
+    assert.equal(posted.at(-1)?.['source_view'], 'v_custom');
+
+    const mainEntry = await omniMod.enqueueReplySend(fakeState as never, {
+      target: omniTarget, body: 'to main', mentions: [], attachments: [], channel: 'MAIN', sourceView: 'settings',
+    });
+    assert.equal(mainEntry.dependsOn, undefined);
+    assert.equal(omniMod.outboxEntryToReplyRecord(mainEntry)?.channel, 'main');
+    assert.equal((await exec(mainEntry, { signal: new AbortController().signal } as never)).ok, true);
+    assert.equal(posted.at(-1)?.['channel'], 'main');
+
+    const fwEntry = await omniMod.enqueueReplySend(fakeState as never, {
+      target: omniTarget, body: 'to fw', mentions: [], attachments: [], channel: 'channel:imp::flywheel',
+    });
+    assert.equal(omniMod.outboxEntryToReplyRecord(fwEntry)?.channel, 'imp::flywheel');
+    assert.equal((await exec(fwEntry, { signal: new AbortController().signal } as never)).ok, true);
+    assert.equal(posted.at(-1)?.['channel'], 'imp::flywheel');
+
+    // Malformed channel rejected fail-closed across enqueueReplySend, normalizeReplyPayload, executor, and commitReply.
+    for (const bad of ['>', 'channel:', 'ops/bad', 'imp::', '__proto__']) {
+      await assert.rejects(() => omniMod.enqueueReplySend(fakeState as never, {
+        target: omniTarget, body: 'bad', mentions: [], attachments: [], channel: bad,
+      }));
+      const badEntry = {
+        ...opsEntry,
+        action: { kind: 'reply.send', payload: { target: { kind: 'omni' }, body: 'bad', mentions: [], attachments: [], channel: bad } },
+      };
+      assert.equal(omniMod.outboxEntryToReplyRecord(badEntry as never), null);
+      const badRes = await exec(badEntry as never, { signal: new AbortController().signal } as never);
+      assert.equal(badRes.ok, false);
+      if (!badRes.ok) assert.equal(badRes.kind, 'validation');
+      const badCommit = await backend.commitReply({
+        clientOpId: 'op-bad-ch', target: omniTarget, body: 'bad', mentions: [], attachments: [], channel: bad,
+      });
+      assert.equal(badCommit.ok, false);
+      if (!badCommit.ok) assert.equal(badCommit.retryable, false);
+    }
+  });
+
+  it('[task-418] resolves deferred composer and omnibox plugins generically from manifest metadata with G1/G8/settled gates', async () => {
+    const pagesMod = await import('../pages.ts');
+    const sha = 'a'.repeat(16);
+    const url = (name: string): string => `/plugin-assets/${name}/${sha}/ui/dist/index.js`;
+    const allow = (u: string): boolean => u.startsWith('/plugin-assets/');
+    const mkPage = (input: Parameters<typeof pagesMod.normalizeWorkbenchPageInput>[0]) =>
+      pagesMod.normalizeWorkbenchPageInput(input)!;
+
+    const entries = [
+      {
+        name: 'workbench', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: url('workbench'), omnibox: { enabled: true },
+        pages: [pagesMod.SETTINGS_PAGE_DESCRIPTOR, pagesMod.DRAFTS_PAGE_DESCRIPTOR],
+      },
+      {
+        name: 'zeta_comm', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: url('zeta_comm'), omnibox: { enabled: true },
+        pages: [mkPage({
+          id: 'stream', plugin: 'zeta_comm', title: 'Stream', icon: 'message-circle',
+          layout: 'split', widget: 'zeta_comm.feed', detailWidget: 'zeta_comm.thread',
+          detailParam: 'thread', params: ['thread', 'q'],
+        })],
+      },
+      {
+        name: 'chan_only', sha16: sha, trust: 'first-party' as const, ring: 'ring1b' as const,
+        entryUrl: url('chan_only'), omnibox: { enabled: false },
+        pages: [mkPage({
+          id: 'rooms', plugin: 'chan_only', title: 'Rooms', icon: 'inbox',
+          layout: 'pane', widget: 'chan_only.rooms', scopeParam: 'channel', params: ['channel'],
+        })],
+      },
+      {
+        name: 'work', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: url('work'), omnibox: { enabled: true },
+        pages: [mkPage({
+          id: 'board', plugin: 'work', title: 'Board', icon: 'check-square',
+          layout: 'split', widget: 'work.list', detailWidget: 'work.detail',
+          detailParam: 'task', params: ['task'],
+        })],
+      },
+      {
+        name: 'quiet', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: url('quiet'), omnibox: { enabled: false },
+        pages: [mkPage({ id: 'quiet', plugin: 'quiet', title: 'Quiet', icon: 'terminal', widget: 'quiet.main' })],
+      },
+      {
+        name: 'framed_1p', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: url('framed_1p'), omnibox: { enabled: false },
+        pages: [mkPage({
+          id: 'fthread', plugin: 'framed_1p', title: 'F', icon: 'box', mode: 'frame',
+          layout: 'split', frameUrl: `/plugin-assets/framed_1p/${sha}/ui/dist/p.js`,
+          detailFrameUrl: `/plugin-assets/framed_1p/${sha}/ui/dist/d.js`,
+          detailParam: 'thread', params: ['thread'],
+        })],
+      },
+      {
+        name: 'sandboxed_comm', sha16: sha, trust: 'sandboxed' as const, ring: 'ring2' as const,
+        entryUrl: url('sandboxed_comm'), omnibox: { enabled: true },
+        pages: [mkPage({
+          id: 'sbx', plugin: 'sandboxed_comm', title: 'Sbx', icon: 'box',
+          layout: 'split', widget: 'sandboxed_comm.f', detailWidget: 'sandboxed_comm.d',
+          detailParam: 'thread', params: ['thread'],
+        })],
+      },
+      {
+        name: 'tainted_comm', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        tainted: true, entryUrl: url('tainted_comm'), omnibox: { enabled: true },
+        pages: [mkPage({
+          id: 'tnt', plugin: 'tainted_comm', title: 'Tnt', icon: 'box',
+          scopeParam: 'channel', widget: 'tainted_comm.f', params: ['channel'],
+        })],
+      },
+      {
+        name: 'bad_url', sha16: sha, trust: 'first-party' as const, ring: 'ring1a' as const,
+        entryUrl: 'https://evil.example/index.js', omnibox: { enabled: true },
+        pages: [mkPage({
+          id: 'bad', plugin: 'bad_url', title: 'Bad', icon: 'box',
+          scopeParam: 'channel', widget: 'bad_url.f', params: ['channel'],
+        })],
+      },
+    ];
+
+    const resolveComp = (wb as Record<string, unknown>)['resolveDeferredComposerPlugins'] as (
+      e: readonly unknown[], d: readonly string[], s: ReadonlySet<string>, ok: (u: string) => boolean,
+    ) => readonly string[];
+    const resolveOmni = (wb as Record<string, unknown>)['resolveDeferredOmniboxPlugins'] as (
+      e: readonly unknown[], d: readonly string[], s: ReadonlySet<string>, ok: (u: string) => boolean,
+    ) => readonly string[];
+    assert.equal(typeof resolveComp, 'function', 'resolveDeferredComposerPlugins must be exported');
+    assert.equal(typeof resolveOmni, 'function', 'resolveDeferredOmniboxPlugins must be exported');
+
+    // Only eligible 1P module pages with split detailParam='thread' or scopeParam='channel' qualify (sorted).
+    assert.deepEqual(resolveComp(entries, [], new Set(), allow), ['chan_only', 'zeta_comm']);
+    // Disabled and already-settled (loaded or failed) plugins are excluded to prevent retry loops.
+    assert.deepEqual(resolveComp(entries, ['chan_only'], new Set(), allow), ['zeta_comm']);
+    assert.deepEqual(resolveComp(entries, ['chan_only'], new Set(['zeta_comm']), allow), []);
+    assert.deepEqual(resolveComp(entries, ['chan_only', 'zeta_comm'], new Set(), allow), []);
+    // Omnibox provider promotion honors [ui.omnibox].enabled === true, G1, disabled, and settled.
+    assert.deepEqual(resolveOmni(entries, [], new Set(), allow), ['work', 'zeta_comm']);
+    assert.deepEqual(resolveOmni(entries, ['work'], new Set(['zeta_comm']), allow), []);
   });
 });

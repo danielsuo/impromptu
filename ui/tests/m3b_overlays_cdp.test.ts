@@ -2200,7 +2200,11 @@ describe('M3b overlays headless Chrome CDP verification', () => {
     // Switch page modality to keyboard so real native :focus-visible outline is verified.
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
-    const r = await cdp.eval<Record<string, unknown>>(`
+    // Keep the headless page focused if Tab stepped past the last element (matches aux_popover_cdp.test.ts).
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    let r: Record<string, unknown>;
+    try {
+      r = await cdp.eval<Record<string, unknown>>(`
       await window.__resetStage();
       const stage = document.getElementById('stage');
 
@@ -2314,6 +2318,9 @@ describe('M3b overlays headless Chrome CDP verification', () => {
         pageErrors: window.__pageErrors,
       };
     `);
+    } finally {
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    }
     assert.equal(r['mountedCount'], 8);
     assert.deepEqual(r['contrastFailures'], []);
     assert.deepEqual(r['leakedListeners'], []);
@@ -3024,6 +3031,288 @@ describe('M3b overlays headless Chrome CDP verification', () => {
       assert.deepEqual(cdp.consoleErrors, []);
     } finally {
       await cdp.eval(`document.getElementById('t14-ta-css')?.remove();`);
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    }
+  });
+
+  it('15. task-fw-4f60ea782c3c85ed: <imp-menu> trigger="manual" & declarative <imp-button> menu/popover toggle cleanly on 2nd tap/key (443/375/1440)', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const pressKey = async (key: string, code: string, vk: number): Promise<void> => {
+      const text = key === 'Enter' ? '\r' : key === ' ' ? ' ' : undefined;
+      await cdp!.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+        ...(text ? { text, unmodifiedText: text } : {}),
+      });
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+    };
+    const pointOf = async (sel: string, xf = 0.5, yf = 0.5) => cdp!.eval<{ x: number; y: number }>(`
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) throw new Error('missing ' + ${JSON.stringify(sel)});
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width * ${xf}, y: r.top + r.height * ${yf} };
+    `);
+    const activate = async (sel: string, touch: boolean, xf = 0.5, yf = 0.5): Promise<void> => {
+      const { x, y } = await pointOf(sel, xf, yf);
+      await cdp!.eval(`
+        window.__t15Click = new Promise((res) => {
+          const tm = setTimeout(() => { window.removeEventListener('click', on, true); res(); }, 400);
+          const on = () => { clearTimeout(tm); setTimeout(res, 0); };
+          window.addEventListener('click', on, { capture: true, once: true });
+        });
+      `);
+      if (touch) {
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
+        await new Promise((r) => setTimeout(r, 25));
+        await cdp!.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      } else {
+        await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+        await cdp!.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+        await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      }
+      await cdp!.eval(`await window.__t15Click; delete window.__t15Click; await window.__raf(1);`);
+    };
+    const readMenu = () => cdp!.eval<{
+      open: boolean; anc: string | null; expA: string | null; expB: string | null;
+      active: string | null; activeItem: string | null; inert: boolean; pe: string;
+      btnAInert: boolean; log: boolean[]; outsideClicks: number; picked: string[];
+    }>(`
+      const m = document.getElementById('t15-menu');
+      const a = document.getElementById('t15-a');
+      const b = document.getElementById('t15-b');
+      return {
+        open: m.open,
+        anc: m.anchor?.id ?? null,
+        expA: a.getAttribute('aria-expanded'),
+        expB: b.getAttribute('aria-expanded'),
+        active: document.activeElement?.id || null,
+        activeItem: document.activeElement?.getAttribute('data-item-id') || null,
+        inert: m.inert,
+        pe: m.style.pointerEvents,
+        btnAInert: a.inert || a.style.pointerEvents === 'none',
+        log: [...window.__t15.log],
+        outsideClicks: window.__t15.outsideClicks,
+        picked: [...window.__t15.picked],
+      };
+    `);
+
+    try {
+      await cdp.eval(`
+        await window.__resetStage();
+        await Promise.all([import('/ui/components/button.js'), import('/ui/components/icon.js')]);
+        for (const f of ['button', 'icon']) {
+          if (!document.getElementById('t15-css-' + f)) {
+            const l = document.createElement('link');
+            l.id = 't15-css-' + f; l.rel = 'stylesheet'; l.href = '/ui/components/' + f + '.css';
+            await new Promise((res, rej) => { l.onload = res; l.onerror = rej; document.head.append(l); });
+          }
+        }
+        const stage = document.getElementById('stage');
+        const list = document.createElement('div');
+        list.id = 't15-list';
+        list.style.cssText = 'display:flex;gap:16px;padding:24px;align-items:center;flex-wrap:wrap;';
+        const mkIb = (id, label) => {
+          const b = document.createElement('imp-button');
+          b.id = id; b.variant = 'ghost'; b.size = 'sm'; b.iconOnly = true;
+          b.style.cssText = 'min-inline-size:44px;min-block-size:44px;';
+          b.setAttribute('aria-label', label);
+          const ic = document.createElement('imp-icon'); ic.name = 'more-horizontal'; ic.size = 'sm';
+          b.append(ic);
+          return b;
+        };
+        const btnA = mkIb('t15-a', 'Row A actions'); btnA.dataset.row = 'a'; btnA.setAttribute('aria-haspopup', 'menu'); btnA.setAttribute('aria-expanded', 'false');
+        const btnB = mkIb('t15-b', 'Row B actions'); btnB.dataset.row = 'b'; btnB.setAttribute('aria-haspopup', 'menu'); btnB.setAttribute('aria-expanded', 'false');
+        const out = document.createElement('button'); out.id = 't15-out'; out.textContent = 'Outside'; out.style.cssText = 'min-block-size:44px;min-inline-size:80px;';
+        const declBtn = mkIb('t15-decl-btn', 'Declarative menu');
+        const popBtn = mkIb('t15-pop-btn', 'Overflow popover');
+        const manPopBtn = mkIb('t15-mpop-btn', 'Manual popover');
+        list.append(btnA, btnB, out, declBtn, popBtn, manPopBtn);
+
+        window.__t15 = { log: [], outsideClicks: 0, picked: [] };
+        out.addEventListener('click', () => { window.__t15.outsideClicks++; });
+
+        // Delegated click listener mirrors the worst-case bubbling order; trigger="manual" must prevent double-toggle.
+        const menu = document.createElement('imp-menu');
+        menu.id = 't15-menu'; menu.placement = 'bottom-start'; menu.trigger = 'manual';
+        menu.addEventListener('imp-close', () => { menu.anchor = null; });
+        menu.addEventListener('imp-open-change', (e) => window.__t15.log.push(Boolean(e.detail.open)));
+        const openFor = (btn) => {
+          if (menu.open && menu.anchor === btn) { menu.hide(); return; }
+          const r = btn.dataset.row;
+          menu.items = [
+            { id: r + '-1', label: 'Inspect ' + r, onSelect: () => window.__t15.picked.push(r + '-1') },
+            { id: r + '-2', label: 'Delete ' + r },
+          ];
+          menu.show(btn);
+        };
+        list.addEventListener('click', (e) => {
+          const b = e.target.closest('[data-row]');
+          if (b) openFor(b);
+        });
+        list.addEventListener('imp-action', (e) => {
+          const b = e.target.closest('[data-row]');
+          if (b && e.detail?.modality === 'keyboard') openFor(b);
+        });
+
+        const declMenu = document.createElement('imp-menu');
+        declMenu.id = 't15-decl-menu'; declMenu.setAttribute('anchor', 't15-decl-btn');
+        declMenu.items = [{ id: 'd1', label: 'Decl 1' }];
+
+        const pop = document.createElement('imp-popover');
+        pop.id = 't15-pop'; pop.anchor = popBtn;
+        const popIn = document.createElement('button'); popIn.id = 't15-pop-in'; popIn.textContent = 'Inside';
+        pop.append(popIn);
+
+        const mpop = document.createElement('imp-popover');
+        mpop.id = 't15-mpop'; mpop.trigger = 'manual'; mpop.anchor = manPopBtn;
+        const mpopIn = document.createElement('button'); mpopIn.id = 't15-mpop-in'; mpopIn.textContent = 'Manual inside';
+        mpop.append(mpopIn);
+        manPopBtn.addEventListener('imp-action', () => mpop.toggle(manPopBtn));
+
+        stage.append(list, menu, declMenu, pop, mpop);
+        await window.__sleep(60);
+      `);
+
+      for (const [w, h, touch] of [[443, 862, true], [375, 812, true], [1440, 900, false]] as const) {
+        const tag = `${w}x${h}`;
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: touch });
+        await cdp.send('Emulation.setTouchEmulationEnabled', touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        if (touch) {
+          // Cancel any residual compositor touch-fling from the preceding drawer-swipe test
+          // (Chromium's GestureFlingCancel otherwise consumes the first tap's synthetic click).
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 2, y: 2, id: 1 }] });
+          await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        }
+        await cdp.eval(`window.__t15.log.length = 0; window.__t15.outsideClicks = 0; await window.__sleep(40); await window.__raf(2);`);
+
+        // 1st tap opens, 2nd tap on inner <imp-icon> closes immediately & stays closed, 3rd tap on padded edge reopens.
+        await activate('#t15-a imp-icon', touch);
+        let st = await readMenu();
+        assert.equal(st.open, true, `${tag}: 1st tap opens`);
+        assert.equal(st.expA, 'true');
+        assert.equal(st.inert, false);
+        assert.equal(st.pe, '');
+
+        await activate('#t15-a imp-icon', touch);
+        st = await readMenu();
+        assert.equal(st.open, false, `${tag}: 2nd tap on icon closes without double-toggle`);
+        assert.equal(st.expA, 'false');
+        assert.equal(st.active, 't15-a', `${tag}: focus restored to trigger`);
+        assert.equal(st.btnAInert, false);
+        await cdp.eval(`await window.__sleep(200);`);
+        assert.equal((await readMenu()).open, false, `${tag}: stays closed`);
+
+        await activate('#t15-a', touch, 0.12, 0.15);
+        st = await readMenu();
+        assert.equal(st.open, true, `${tag}: 3rd tap on padded edge reopens`);
+        assert.equal(st.inert, false);
+        assert.equal(st.pe, '');
+        assert.deepEqual(st.log, [true, false, true], `${tag}: exact 3 open-change transitions`);
+
+        // Rapid 4th close -> 5th mid-exit reopen (no stale suppression or stuck inert/pointer-events).
+        await activate('#t15-a', touch, 0.88, 0.85);
+        assert.equal((await readMenu()).open, false, `${tag}: 4th tap closes`);
+        await activate('#t15-a', touch);
+        st = await readMenu();
+        assert.equal(st.open, true, `${tag}: 5th rapid tap reopens`);
+        assert.equal(st.inert, false);
+        assert.equal(st.pe, '');
+
+        // Outside tap on sibling row B's trigger dismisses A only (task-135); next tap opens B.
+        await activate('#t15-b', touch);
+        st = await readMenu();
+        assert.equal(st.open, false, `${tag}: 1st tap on sibling dismisses A`);
+        assert.equal(st.expA, 'false');
+        assert.equal(st.expB, 'false');
+        await activate('#t15-b', touch);
+        st = await readMenu();
+        assert.equal(st.open, true, `${tag}: 2nd tap on sibling opens B`);
+        assert.equal(st.anc, 't15-b');
+        assert.equal(st.expB, 'true');
+
+        // Outside tap on plain button dismisses without clicking through.
+        await activate('#t15-out', touch);
+        st = await readMenu();
+        assert.equal(st.open, false, `${tag}: outside tap closes`);
+        assert.equal(st.expB, 'false');
+        assert.equal(st.outsideClicks, 0, `${tag}: outside click swallowed`);
+
+        // Declarative <imp-popover trigger="click"> & trigger="manual" on <imp-button> close on 2nd tap.
+        for (const [bSel, pSel] of [['#t15-pop-btn', '#t15-pop'], ['#t15-mpop-btn', '#t15-mpop']] as const) {
+          await activate(`${bSel} imp-icon`, touch);
+          assert.equal(await cdp.eval<boolean>(`return document.querySelector('${pSel}').open;`), true, `${tag}: ${pSel} open`);
+          await activate(`${bSel} imp-icon`, touch);
+          assert.equal(await cdp.eval<boolean>(`return document.querySelector('${pSel}').open;`), false, `${tag}: ${pSel} close on 2nd tap`);
+        }
+      }
+
+      // Desktop 1440x900 keyboard: Enter/Space/ArrowDown, retarget, Escape, Tab, item select, and <imp-button> declarative menu/popover.
+      await cdp.eval(`document.getElementById('t15-a').focus();`);
+      await pressKey('Enter', 'Enter', 13);
+      assert.equal((await readMenu()).open, true, 'Enter opens manual menu');
+      await cdp.eval(`document.getElementById('t15-a').focus();`);
+      await pressKey('Enter', 'Enter', 13);
+      let st = await readMenu();
+      assert.equal(st.open, false, '2nd Enter closes manual menu');
+      assert.equal(st.active, 't15-a');
+
+      await pressKey(' ', 'Space', 32);
+      assert.equal((await readMenu()).open, true, 'Space opens manual menu');
+      await cdp.eval(`document.getElementById('t15-a').focus();`);
+      await pressKey(' ', 'Space', 32);
+      assert.equal((await readMenu()).open, false, '2nd Space closes manual menu');
+
+      // Keyboard retarget A -> B in 1 step, Escape restores focus to B.
+      await pressKey('Enter', 'Enter', 13);
+      await cdp.eval(`document.getElementById('t15-b').focus();`);
+      await pressKey('Enter', 'Enter', 13);
+      st = await readMenu();
+      assert.equal(st.open, true);
+      assert.equal(st.anc, 't15-b');
+      assert.equal(st.expA, 'false');
+      assert.equal(st.expB, 'true');
+      assert.equal(st.activeItem, 'b-1');
+      await pressKey('Escape', 'Escape', 27);
+      st = await readMenu();
+      assert.equal(st.open, false);
+      assert.equal(st.active, 't15-b');
+
+      // Tab closes menu and advances focus to #t15-out; item select closes & restores focus.
+      await pressKey('Enter', 'Enter', 13);
+      await pressKey('Tab', 'Tab', 9);
+      st = await readMenu();
+      assert.equal(st.open, false, 'Tab closes menu');
+      assert.equal(st.active, 't15-out', 'Tab moves focus past trigger');
+      await cdp.eval(`document.getElementById('t15-a').focus();`);
+      await pressKey('Enter', 'Enter', 13);
+      await pressKey('Enter', 'Enter', 13);
+      st = await readMenu();
+      assert.equal(st.open, false, 'item select closes menu');
+      assert.equal(st.active, 't15-a');
+      assert.deepEqual(st.picked, ['a-1']);
+
+      // Declarative <imp-menu anchor="id"> & <imp-popover> on upgraded <imp-button> toggle via Enter & Space.
+      for (const [bId, oId] of [['t15-decl-btn', 't15-decl-menu'], ['t15-pop-btn', 't15-pop']] as const) {
+        await cdp.eval(`document.getElementById('${bId}').focus();`);
+        await pressKey('Enter', 'Enter', 13);
+        assert.equal(await cdp.eval<boolean>(`return document.getElementById('${oId}').open;`), true, `${oId}: Enter opens on imp-button`);
+        await cdp.eval(`document.getElementById('${bId}').focus();`);
+        await pressKey('Enter', 'Enter', 13);
+        assert.equal(await cdp.eval<boolean>(`return document.getElementById('${oId}').open;`), false, `${oId}: 2nd Enter closes on imp-button`);
+        await pressKey(' ', 'Space', 32);
+        assert.equal(await cdp.eval<boolean>(`return document.getElementById('${oId}').open;`), true, `${oId}: Space opens on imp-button`);
+        await cdp.eval(`document.getElementById('${bId}').focus();`);
+        await pressKey(' ', 'Space', 32);
+        assert.equal(await cdp.eval<boolean>(`return document.getElementById('${oId}').open;`), false, `${oId}: 2nd Space closes on imp-button`);
+      }
+      await cdp.eval(`document.getElementById('t15-decl-btn').focus();`);
+      await pressKey('ArrowDown', 'ArrowDown', 40);
+      assert.equal(await cdp.eval<boolean>(`return document.getElementById('t15-decl-menu').open;`), true, 'ArrowDown opens declarative menu');
+      await pressKey('Escape', 'Escape', 27);
+      assert.equal(await cdp.eval<boolean>(`return document.getElementById('t15-decl-menu').open;`), false);
+      assert.deepEqual(cdp.consoleErrors, []);
+    } finally {
+      await cdp.eval(`delete window.__t15; delete window.__t15Click; document.getElementById('t15-css-button')?.remove(); document.getElementById('t15-css-icon')?.remove();`);
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     }

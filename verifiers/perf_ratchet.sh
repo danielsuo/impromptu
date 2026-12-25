@@ -677,10 +677,12 @@ def _extract_static_esm_specs(js_src: str) -> list[str]:
     return out
 
 
-def _parse_asset_pack_lazy(asset_pack_path: Path) -> tuple[set[str], set[str], bool]:
-    """Reads LAZY_UI_JS, LAZY_UI_CSS, and whether GET / links all enabled plugins' CSS."""
+def _parse_asset_pack_lazy(
+    asset_pack_path: Path,
+) -> tuple[set[str], set[str], bool, set[str], set[str], bool, bool]:
+    """Reads lazy/extra UI slices, CSS scoping, and ESM/CSS packing flags from asset_pack.rs."""
     if not asset_pack_path.is_file():
-        return set(DEFAULT_LAZY_UI_JS), set(DEFAULT_LAZY_UI_CSS), False
+        return set(DEFAULT_LAZY_UI_JS), set(DEFAULT_LAZY_UI_CSS), False, set(), set(), False, False
     raw = asset_pack_path.read_text(encoding="utf-8", errors="ignore")
     head = strip_rs_comments(raw[:16384]) if "LAZY_UI_JS" in raw[:16384] and "LAZY_UI_CSS" in raw[:16384] else strip_rs_comments(raw)
     consts = dict(re.findall(r'\bconst\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;', head))
@@ -702,6 +704,10 @@ def _parse_asset_pack_lazy(asset_pack_path: Path) -> tuple[set[str], set[str], b
 
     lazy_js = _read_slice("LAZY_UI_JS", DEFAULT_LAZY_UI_JS)
     lazy_css = _read_slice("LAZY_UI_CSS", DEFAULT_LAZY_UI_CSS)
+    extra_js = _read_slice("EXTRA_UI_JS", frozenset())
+    extra_css = _read_slice("EXTRA_UI_CSS", frozenset())
+    has_esm_pack = "pack_ui_chunks(" in raw and "pack_plugin_chunks(" in raw
+    has_css_minify = "append_minified_css_chunk(" in raw
 
     # Detect unconditional `for bundle in enabled_plugins { ... append_plugin_css(...); }`
     # (ui/src/asset_pack.rs:1408-1413) until active-route-only plugin CSS lands.
@@ -719,7 +725,96 @@ def _parse_asset_pack_lazy(asset_pack_path: Path) -> tuple[set[str], set[str], b
                 ):
                     all_plugin_css = True
                     break
-    return lazy_js, lazy_css, all_plugin_css
+    return lazy_js, lazy_css, all_plugin_css, extra_js, extra_css, has_esm_pack, has_css_minify
+
+
+def _css_ident_like(ch: str) -> bool:
+    return ch.isalnum() or ch in "_-.%" or ord(ch) >= 0x80
+
+
+def _css_drop_space(prev: str, nxt: str) -> bool:
+    if prev == ":" and nxt in ";})":
+        return False
+    if prev == "," and nxt == ")":
+        return False
+    return prev in "{};,>~:(" or nxt in "{};,>~)"
+
+
+def _minify_css_bytes(data: bytes) -> bytes:
+    """Mirrors `append_minified_css_chunk` in ui/src/asset_pack.rs."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        src = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return b""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    pending_ws = False
+    ws = " \t\r\n\x0c"
+    while i < n:
+        ch = src[i]
+        if ch in ws:
+            pending_ws = True
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            prev_ident = bool(out) and _css_ident_like(out[-1])
+            end = src.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            if prev_ident and i < n and _css_ident_like(src[i]):
+                pending_ws = True
+            continue
+        if pending_ws:
+            if out and not _css_drop_space(out[-1], ch):
+                out.append(" ")
+            pending_ws = False
+        if ch == "}" and out and out[-1] == ";":
+            out.pop()
+        if ch in ('"', "'"):
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif c == q:
+                    break
+            continue
+        if ch == "\\":
+            out.append(ch)
+            i += 1
+            if i < n:
+                out.append(src[i])
+                i += 1
+            continue
+        if (
+            i + 4 <= n
+            and src[i:i + 4].lower() == "url("
+            and not (out and _css_ident_like(out[-1]))
+        ):
+            j = i + 4
+            while j < n and src[j] in ws:
+                j += 1
+            if j < n and src[j] not in ('"', "'"):
+                while i < n:
+                    c = src[i]
+                    out.append(c)
+                    i += 1
+                    if c == "\\" and i < n:
+                        out.append(src[i])
+                        i += 1
+                    elif c == ")":
+                        break
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out).encode("utf-8")
 
 
 def _resolve_ui_logical_js(lp: str) -> Path | None:
@@ -937,7 +1032,15 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
 
     # Cold `/` modulepreload + JS closure (mirrors collect_mvp_modulepreloads_for_route
     # in ui/src/asset_pack.rs:4960-5095).
-    lazy_js, lazy_css, all_plugin_css = _parse_asset_pack_lazy(ui_dir / "src" / "asset_pack.rs")
+    (
+        lazy_js,
+        lazy_css,
+        all_plugin_css,
+        extra_js,
+        extra_css,
+        has_esm_pack,
+        has_css_minify,
+    ) = _parse_asset_pack_lazy(ui_dir / "src" / "asset_pack.rs")
     manifest_keys: set[str] | None = None
     manifest_p = ui_dir / "dist" / "asset_manifest.json"
     if manifest_p.is_file():
@@ -982,6 +1085,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
     pl_by_name = {pl["name"]: pl for pl in enabled_plugins}
     seen_nodes: set[tuple[str, str]] = set()
     closure_paths: list[Path] = []
+    closure_nodes: list[tuple[str, str, Path]] = []
     bfs: deque[tuple[str, str, Path]] = deque()
 
     def _enqueue_ui(lp: str) -> None:
@@ -997,6 +1101,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
             return
         seen_nodes.add(node)
         closure_paths.append(fp)
+        closure_nodes.append(("ui", lp, fp))
         bfs.append(("ui", lp, fp))
 
     def _enqueue_pl(pname: str, rel: str) -> None:
@@ -1011,6 +1116,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
             return
         seen_nodes.add(node)
         closure_paths.append(fp)
+        closure_nodes.append((f"pl:{pname}", rel, fp))
         bfs.append((f"pl:{pname}", rel, fp))
 
     if shell_pl is not None:
@@ -1034,8 +1140,44 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
                     else:
                         _enqueue_pl(kind[3:], nxt)
 
-    cold_root_js_gz = sum(js_gz[p] if p in js_gz else _gz9_len(p.read_bytes()) for p in closure_paths)
-    modulepreload_count = len(closure_paths)
+    uses_extra_ui = any(k == "ui" and r in extra_js for k, r, _ in closure_nodes)
+    if has_esm_pack:
+        # Mirror `pack_ui_chunks` + `pack_plugin_chunks` coarse wire buckets so
+        # cold_root_modulepreload_count and cold_root_js_gz_bytes track packed chunks
+        # (and immediately jump if cold `/` pulls `@imp/components-extra` or a new worker).
+        buckets: dict[tuple[str, str], list[Path]] = {}
+        for kind, cur_rel, fp in closure_nodes:
+            if kind == "ui":
+                stem = cur_rel.rsplit("/", 1)[-1].removesuffix(".js")
+                if cur_rel in (
+                    "ui/boot.js",
+                    "ui/shell_boot.js",
+                    "ui/core/host/sse_worker.js",
+                ) or stem.endswith((".sw", ".worker")):
+                    bkey = ("ui-standalone", cur_rel)
+                elif cur_rel in extra_js:
+                    bkey = ("ui-chunk", "components-extra")
+                elif cur_rel.startswith("ui/theme/"):
+                    bkey = ("ui-chunk", "theme")
+                elif cur_rel.startswith("ui/core/"):
+                    bkey = ("ui-chunk", "core")
+                elif cur_rel.startswith("ui/components/"):
+                    bkey = ("ui-chunk", "components-shell")
+                else:
+                    bkey = ("ui-standalone", cur_rel)
+            elif cur_rel.startswith("ui/dist/"):
+                bkey = (kind, "entry")
+            else:
+                bkey = (kind, cur_rel)
+            buckets.setdefault(bkey, []).append(fp)
+        cold_root_js_gz = sum(
+            _gz9_len(b"\n".join(p.read_bytes() for p in sorted(fps)))
+            for fps in buckets.values()
+        )
+        modulepreload_count = len(buckets)
+    else:
+        cold_root_js_gz = sum(js_gz[p] if p in js_gz else _gz9_len(p.read_bytes()) for p in closure_paths)
+        modulepreload_count = len(closure_paths)
     # Also honor explicit <link rel="modulepreload"> tags in static shell/index HTML if larger.
     for html_name in ("index.html", "shell.html"):
         hp = ui_dir / "dist" / html_name
@@ -1072,12 +1214,25 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
                 if lp not in lazy_css:
                     ui_css_keys.append(lp)
 
+    def _read_css(p: Path) -> bytes:
+        raw_css = p.read_bytes()
+        return _minify_css_bytes(raw_css) if has_css_minify else raw_css
+
     ui_css_parts: list[bytes] = []
+    ui_extra_css_parts: list[bytes] = []
     for lp in ui_css_keys:
+        if lp in extra_css:
+            if uses_extra_ui:
+                cp = _resolve_ui_logical_css(lp)
+                if cp is not None:
+                    ui_extra_css_parts.append(_read_css(cp))
+            continue
         cp = _resolve_ui_logical_css(lp)
         if cp is not None:
-            ui_css_parts.append(cp.read_bytes())
+            ui_css_parts.append(_read_css(cp))
     cold_root_css_gz = _gz9_len(b"\n".join(ui_css_parts)) if ui_css_parts else 0
+    if ui_extra_css_parts:
+        cold_root_css_gz += _gz9_len(b"\n".join(ui_extra_css_parts))
 
     css_plugins: list[dict[str, Any]] = []
     if all_plugin_css:
@@ -1092,7 +1247,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
         for srel in pl["styles"]:
             sp = pl["dir"] / srel
             if sp.is_file():
-                parts.append(sp.read_bytes())
+                parts.append(_read_css(sp))
         if parts:
             cold_root_css_gz += _gz9_len(b"\n".join(parts))
 

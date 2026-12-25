@@ -29,6 +29,7 @@
       display: flex;
       flex-direction: column;
       min-inline-size: 0;
+      padding-block-start: var(--imp-space-1);
       padding-block-end: calc(var(--imp-space-2) + var(--imp-reserve-bottom, 0px));
     }
 
@@ -59,11 +60,11 @@
     }
 
     .imp-feed-text {
-      padding-block: var(--imp-space-2);
+      padding-block: calc(var(--imp-space-1) + var(--imp-space-0h));
       padding-inline: var(--imp-space-3);
       color: var(--imp-fg);
       font-size: var(--imp-fs-base);
-      line-height: var(--imp-lh-prose);
+      line-height: var(--imp-lh-code);
       overflow-wrap: break-word;
     }
 
@@ -72,7 +73,7 @@
       display: flex;
       align-items: center;
       gap: var(--imp-space-2);
-      padding-block: var(--imp-space-1);
+      padding-block: var(--imp-space-0h);
       padding-inline: var(--imp-space-3);
       color: var(--imp-on-accent-soft);
       font-size: var(--imp-fs-2xs);
@@ -92,7 +93,7 @@
     .imp-feed-unread-label {
       flex: none;
       padding-block: 0;
-      padding-inline: var(--imp-space-2);
+      padding-inline: calc(var(--imp-space-1) + var(--imp-space-0h));
       border: var(--imp-border-width) solid var(--imp-border-strong);
       border-radius: var(--imp-radius-full);
       background-color: var(--imp-accent-soft);

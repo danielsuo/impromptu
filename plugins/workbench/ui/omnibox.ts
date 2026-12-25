@@ -27,6 +27,7 @@ import {
   type OmniboxItem,
   type OmniboxProvider,
   type OmniboxProviderContext,
+  type OmniboxTarget,
   type PageSearchItem,
   type PageSearchSource,
   bindOmniboxHost,
@@ -58,11 +59,17 @@ import {
 } from '@imp/components/omnibox_helpers';
 import { toast } from '@imp/components/toast';
 import {
+  DEFAULT_COMPOSER_CHANNEL,
   DRAFTS_PAGE_ID,
+  MAX_CHANNEL_ID_LEN,
   MAX_PARAMS_PER_PAGE,
+  type WorkbenchComposerChannel,
   type WorkbenchComposerContribution,
+  isCanonicalChannelId,
   isValidPageId,
   isValidPageParamKey,
+  normalizeChannelId,
+  parseOptionalChannelId,
 } from './pages';
 import {
   type MentionCandidate,
@@ -305,6 +312,7 @@ export interface OmniboxDraft {
   readonly selectionEnd: number;
   readonly updatedMs: number;
   readonly origin?: OmniboxDraftOrigin;
+  readonly channelOverride?: string;
 }
 
 export interface DraftPersistence {
@@ -334,6 +342,7 @@ export interface OutboxRecord {
   readonly body: string;
   readonly mentions: readonly string[];
   readonly attachments: readonly OmniboxAttachment[];
+  readonly channel?: string;
   readonly sourceView?: string;
   readonly createdMs: number;
   readonly status: 'queued' | 'sending' | 'failed';
@@ -377,6 +386,40 @@ export interface ParsedSlashCommand {
   readonly name: string;
   readonly arg: string;
 }
+
+export interface ParsedChannelDirective {
+  readonly syntax: 'go' | 'prefix';
+  readonly rawChannel: string;
+  readonly channel: string | null;
+  readonly hasSpace: boolean;
+  readonly matchStart: number;
+  readonly matchEnd: number;
+  readonly body: string;
+  readonly rest: string;
+}
+
+export interface ResolveOmniboxSendRouteInput {
+  readonly rawValue: string;
+  readonly target: WorkbenchOmniboxTarget;
+  readonly view: string;
+  readonly targetPageId: string;
+  readonly channelOverride?: string | null;
+  readonly contextPrefill?: string;
+  readonly hasAttachments?: boolean;
+  readonly channels?: readonly WorkbenchComposerChannel[];
+}
+
+export type OmniboxSendRoute =
+  | {
+      readonly kind: 'send';
+      readonly target: WorkbenchOmniboxTarget;
+      readonly rawBody: string;
+      readonly channel?: string;
+      readonly channelOverride?: string;
+    }
+  | { readonly kind: 'promote'; readonly channel: WorkbenchComposerChannel; readonly body: string }
+  | { readonly kind: 'error'; readonly message: string }
+  | { readonly kind: 'empty' };
 
 export interface SlashAliasSpec {
   readonly slash: string;
@@ -577,6 +620,125 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
   };
 }
 
+const CHANNEL_TARGET_ITEM_PREFIX = 'workbench.target:channel:';
+const GO_CHANNEL_ITEM_MARKER = '.go:channel:';
+const GO_DIRECTIVE_RE = /^>([^\s>]\S*)(?:([ \t]+)([\s\S]*)|$)/;
+const PREFIX_DIRECTIVE_RE = /^channel:(\S+)(?:([ \t]+)([\s\S]*)|$)/i;
+const DEFAULT_MAIN_CHANNEL: WorkbenchComposerChannel = Object.freeze({
+  id: DEFAULT_COMPOSER_CHANNEL,
+  label: DEFAULT_COMPOSER_CHANNEL,
+});
+
+function matchChannelDirectiveAt(text: string, start: number): ParsedChannelDirective | null {
+  const slice = start > 0 ? text.slice(start) : text;
+  let syntax: ParsedChannelDirective['syntax'];
+  let m = GO_DIRECTIVE_RE.exec(slice);
+  let prefixLen = 1;
+  if (m) {
+    syntax = 'go';
+  } else {
+    m = PREFIX_DIRECTIVE_RE.exec(slice);
+    if (!m) return null;
+    syntax = 'prefix';
+    prefixLen = 8;
+  }
+  const rawChannel = m[1]!;
+  const sep = m[2] ?? '';
+  const hasSpace = sep.length > 0;
+  if (start > 0 && syntax === 'go' && !hasSpace) return null;
+  const rest = m[3] ?? '';
+  const lower = rawChannel.toLowerCase();
+  const channel = isCanonicalChannelId(lower) ? lower : null;
+  const matchEnd = start + prefixLen + rawChannel.length + sep.length;
+  const body = start > 0 ? `${text.slice(0, start)}${rest}` : rest;
+  return { syntax, rawChannel, channel, hasSpace, matchStart: start, matchEnd, body, rest };
+}
+
+/** Parses a leading `><channel>` or `channel:<name>` directive (also right after an active context prefill). */
+export function parseChannelDirective(text: string, contextPrefill = ''): ParsedChannelDirective | null {
+  if (!text) return null;
+  const direct = matchChannelDirectiveAt(text, 0);
+  if (direct) return direct;
+  if (contextPrefill.length > 0 && text.startsWith(contextPrefill)) {
+    return matchChannelDirectiveAt(text, contextPrefill.length);
+  }
+  return null;
+}
+
+/** Extracts a canonical channel ID from a generic `*.go:channel:<id>` or `workbench.target:channel:<id>` item ID. */
+export function extractGoChannelId(itemId: string): string | null {
+  if (typeof itemId !== 'string' || !itemId) return null;
+  let raw = '';
+  if (itemId.startsWith(CHANNEL_TARGET_ITEM_PREFIX)) {
+    raw = itemId.slice(CHANNEL_TARGET_ITEM_PREFIX.length);
+  } else {
+    const idx = itemId.indexOf(GO_CHANNEL_ITEM_MARKER);
+    if (idx <= 0) return null;
+    raw = itemId.slice(idx + GO_CHANNEL_ITEM_MARKER.length);
+  }
+  const lower = raw.toLowerCase();
+  return isCanonicalChannelId(lower) ? lower : null;
+}
+
+function normalizeKnownChannels(raw?: readonly WorkbenchComposerChannel[]): readonly WorkbenchComposerChannel[] {
+  if (!raw || raw.length === 0) return [DEFAULT_MAIN_CHANNEL];
+  const byId = new Map<string, WorkbenchComposerChannel>();
+  byId.set(DEFAULT_COMPOSER_CHANNEL, DEFAULT_MAIN_CHANNEL);
+  for (const c of raw) {
+    if (!c || typeof c.id !== 'string') continue;
+    const id = c.id.trim().toLowerCase();
+    if (!isCanonicalChannelId(id)) continue;
+    const label = typeof c.label === 'string' && c.label.trim() ? c.label.trim() : id;
+    const desc = typeof c.description === 'string' && c.description.trim() ? c.description.trim() : undefined;
+    byId.set(id, Object.freeze({ id, label, ...(desc ? { description: desc } : {}) }));
+  }
+  return [...byId.values()];
+}
+
+function findKnownChannel(
+  id: string | null,
+  channels?: readonly WorkbenchComposerChannel[],
+): WorkbenchComposerChannel | null {
+  if (!id) return null;
+  for (const c of normalizeKnownChannels(channels)) {
+    if (c.id === id) return c;
+  }
+  return null;
+}
+
+function unknownChannelHint(raw: string): string {
+  const shown = raw.trim().slice(0, MAX_CHANNEL_ID_LEN);
+  return `Unknown channel "${shown}" \u2014 type > to browse channels or remove the prefix`;
+}
+
+/** Resolves omnibox send target, stripped body, and explicit channel fail-closed against known channels. */
+export function resolveOmniboxSendRoute(input: ResolveOmniboxSendRouteInput): OmniboxSendRoute {
+  const hasAtt = input.hasAttachments === true;
+  const onComposerPage = Boolean(input.targetPageId) && input.view === input.targetPageId;
+  const baseTarget = input.target.kind === 'thread' && !onComposerPage ? OMNI_TARGET : input.target;
+  const dir = parseChannelDirective(input.rawValue, input.contextPrefill);
+  if (dir !== null) {
+    if (dir.syntax === 'go' && !dir.hasSpace && !hasAtt) return { kind: 'empty' };
+    const found = findKnownChannel(dir.channel, input.channels);
+    if (!found) return { kind: 'error', message: unknownChannelHint(dir.rawChannel) };
+    if (dir.rest.trim().length === 0 && !hasAtt) {
+      return { kind: 'promote', channel: found, body: dir.body };
+    }
+    return { kind: 'send', target: OMNI_TARGET, rawBody: dir.body, channel: found.id, channelOverride: found.id };
+  }
+  if (input.rawValue.trim().length === 0 && !hasAtt) return { kind: 'empty' };
+  const rawOv = typeof input.channelOverride === 'string' ? input.channelOverride.trim() : '';
+  if (rawOv) {
+    const found = findKnownChannel(normalizeChannelId(rawOv), input.channels);
+    if (!found) return { kind: 'error', message: unknownChannelHint(rawOv) };
+    return { kind: 'send', target: OMNI_TARGET, rawBody: input.rawValue, channel: found.id, channelOverride: found.id };
+  }
+  if (baseTarget.kind === 'omni' && !onComposerPage) {
+    return { kind: 'send', target: OMNI_TARGET, rawBody: input.rawValue, channel: DEFAULT_COMPOSER_CHANNEL };
+  }
+  return { kind: 'send', target: baseTarget, rawBody: input.rawValue };
+}
+
 function clampDraftText(text: string): string {
   if (utf8.encode(text).byteLength <= MAX_DRAFT_BYTES) return text;
   let hi = Math.min(text.length, MAX_DRAFT_BYTES);
@@ -677,9 +839,11 @@ export function normalizeDraft(raw: unknown): OmniboxDraft | null {
     : selStart;
   const updatedMs = typeof r['updatedMs'] === 'number' && Number.isFinite(r['updatedMs']) ? r['updatedMs'] : 0;
   const origin = normalizeDraftOrigin(r['origin']);
+  const channelOverride = normalizeChannelId(r['channelOverride']) ?? undefined;
   const draft: OmniboxDraft = {
     text, attachments: Object.freeze(atts), selectionStart: selStart, selectionEnd: selEnd, updatedMs,
     ...(origin ? { origin } : {}),
+    ...(channelOverride ? { channelOverride } : {}),
   };
   return isDraftEmpty(draft) ? null : Object.freeze(draft);
 }
@@ -691,6 +855,7 @@ export function mergeRestoredDraft(
   attachments: readonly OmniboxAttachment[],
   nowMs = Date.now(),
   origin?: OmniboxDraftOrigin,
+  channelOverride?: string | null,
 ): OmniboxDraft {
   const joined = existing.text.trim().length > 0 && body.length > 0
     ? `${existing.text}\n${body}`
@@ -699,6 +864,7 @@ export function mergeRestoredDraft(
   const seen = new Set(existing.attachments.map((a) => a.blobId));
   const merged = [...existing.attachments, ...attachments.filter((a) => !seen.has(a.blobId))];
   const orig = existing.origin ?? origin;
+  const chOv = existing.channelOverride ?? normalizeChannelId(channelOverride) ?? undefined;
   return Object.freeze({
     text,
     attachments: Object.freeze(merged),
@@ -706,6 +872,7 @@ export function mergeRestoredDraft(
     selectionEnd: text.length,
     updatedMs: nowMs,
     ...(orig ? { origin: orig } : {}),
+    ...(chOv ? { channelOverride: chOv } : {}),
   });
 }
 
@@ -752,6 +919,11 @@ function normalizeReplyPayload(
       }));
     }
   }
+  let channel: string | undefined;
+  if (r['channel'] !== undefined && r['channel'] !== null) {
+    if (!isCanonicalChannelId(r['channel'])) return null;
+    channel = r['channel'];
+  }
   let sourceView: string | undefined;
   if (r['sourceView'] !== undefined && r['sourceView'] !== null) {
     if (!isValidSourceView(r['sourceView'])) return null;
@@ -763,6 +935,7 @@ function normalizeReplyPayload(
     body: r['body'],
     mentions: Object.freeze(mentions),
     attachments: Object.freeze(attachments),
+    ...(channel !== undefined ? { channel } : {}),
     ...(sourceView !== undefined ? { sourceView } : {}),
     createdMs,
     status,
@@ -1232,6 +1405,7 @@ export async function enqueueReplySend(
   },
 ): Promise<OutboxEntry> {
   const sourceView = parseOptionalSourceView(input.sourceView);
+  const channel = parseOptionalChannelId(input.channel);
   const clientOpId = input.clientOpId?.trim() || mintClientOpId();
   const outbox = state.outbox.peek();
   const { opIds, blobRefs } = findPendingBlobUploads(outbox, input.attachments.map((a) => a.blobId));
@@ -1239,16 +1413,15 @@ export async function enqueueReplySend(
   const replyTo = input.target.kind === 'thread'
     ? input.target.threadId.trim()
     : (input.target.kind === 'task' ? (input.target.threadId?.trim() ?? '') : '');
-  const normCh = (input.channel ?? '').trim().toLowerCase().replace(/^(?:channel:|[>#])/, '').trim();
   for (const e of outbox) {
     if (e.clientOpId === clientOpId || e.status === 'acked') continue;
     if (replyTo) {
       if (e.clientOpId === replyTo || `msg-${e.clientOpId}` === replyTo) deps.add(e.clientOpId);
       else if (e.ops.some((op) => 'PutNode' in op && op.PutNode.id === replyTo)) deps.add(e.clientOpId);
     }
-    if (normCh && normCh !== 'main' && e.action?.kind === 'channel.create') {
+    if (channel && channel !== DEFAULT_COMPOSER_CHANNEL && e.action?.kind === 'channel.create') {
       const name = typeof e.action.payload['name'] === 'string' ? e.action.payload['name'].trim().toLowerCase() : '';
-      if (name === normCh) deps.add(e.clientOpId);
+      if (name === channel) deps.add(e.clientOpId);
     }
   }
   const targetJson: JsonObject = input.target.kind === 'thread'
@@ -1276,7 +1449,7 @@ export async function enqueueReplySend(
         body: input.body,
         mentions: [...input.mentions],
         attachments: attJson,
-        ...(normCh && normCh !== 'main' ? { channel: normCh } : {}),
+        ...(channel !== undefined ? { channel } : {}),
         ...(sourceView !== undefined ? { sourceView } : {}),
       },
     },
@@ -1337,6 +1510,7 @@ export function createReplySendExecutor(opts: {
 export interface WorkbenchOmniboxOptions {
   readonly view: ReadonlySignal<string>;
   readonly thread: ReadonlySignal<string>;
+  readonly defaultChannel?: ReadonlySignal<string>;
   readonly task?: ReadonlySignal<string>;
   readonly taskThreadId?: ReadonlySignal<string | null>;
   readonly taskReplyCommandId?: ReadonlySignal<string>;
@@ -1345,9 +1519,6 @@ export interface WorkbenchOmniboxOptions {
   readonly drafts: DraftStore;
   readonly omniDraftKey?: ReadonlySignal<string>;
   readonly getDraftOrigin?: (target: WorkbenchOmniboxTarget, key: string) => OmniboxDraftOrigin | undefined;
-  readonly onOpenDrafts?: () => void;
-  readonly onDraftsIntent?: () => void;
-  readonly draftsTriggerAnchor?: Element | null;
   readonly offline?: ReadonlySignal<boolean>;
   readonly dispatcher: Dispatcher;
   readonly keyEngine: KeyEngine;
@@ -1356,6 +1527,12 @@ export interface WorkbenchOmniboxOptions {
   readonly focusChoices?: ReadonlySignal<readonly FocusStepChoice[]>;
   /** Live plugin-owned composer contribution (`null` degrades cleanly to `data-composer-mode="commands"`). */
   readonly composer?: ReadonlySignal<WorkbenchComposerContribution | null>;
+  /** True while an enabled, unsettled first-party composer candidate plugin awaits lazy activation. */
+  readonly composerPending?: ReadonlySignal<boolean>;
+  /** Single-flight lazy activator for deferred composer candidate plugins (called only on interaction). */
+  readonly ensureComposer?: () => Promise<boolean>;
+  /** Optional bounded one-shot channel hydration wait after lazy composer activation. */
+  readonly ensureChannelsReady?: () => Promise<void> | null;
   readonly getPageTitle?: (pageId: string) => string | undefined;
   readonly isPluginDisabled?: (plugin: string) => boolean;
   readonly getMentionCandidates: () => readonly MentionCandidate[];
@@ -1367,7 +1544,7 @@ export interface WorkbenchOmniboxOptions {
   readonly onPrepareSendAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => Promise<void>;
   readonly onSentAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
   readonly onRestoreAttachments?: (atts: readonly OmniboxAttachment[], draftKey: string) => void;
-  readonly jumpToTarget?: (pageId: string, detailId?: string) => void;
+  readonly jumpToTarget?: (pageId: string, detailId?: string, channel?: string) => void;
   /** Pre-mounted dock elements adopted in place when upgrading from `omnibox_bar.ts`. */
   readonly existing?: { readonly wrap: HTMLDivElement; readonly box: ImpOmnibox };
   readonly signal: AbortSignal;
@@ -1379,7 +1556,12 @@ export interface MountedWorkbenchOmnibox {
   focus(selectIfFocused?: boolean): void;
   restoreTransientDraft(): void;
   insertMention(handle: string): void;
-  restoreDraft(target: WorkbenchOmniboxTarget, body: string, attachments: readonly OmniboxAttachment[]): void;
+  restoreDraft(
+    target: WorkbenchOmniboxTarget,
+    body: string,
+    attachments: readonly OmniboxAttachment[],
+    channelOverride?: string,
+  ): void;
   getDraftValue(): string;
   getActiveDraftKey(): string;
   flushActiveDraft(): void;
@@ -1410,9 +1592,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
   const target = computed(() => {
     const comp = opts.composer ? opts.composer.value : null;
-    if (opts.composer && !comp) return OMNI_TARGET;
+    const pend = Boolean(opts.composer && !comp && opts.composerPending?.value);
+    if (opts.composer && !comp && !pend) return OMNI_TARGET;
+    const onCompPage = !comp || opts.view.value === comp.targetPageId;
     return resolveOmniboxTarget(
-      opts.thread.value,
+      onCompPage ? opts.thread.value : '',
       opts.chipDismissed.value,
       opts.task?.value ?? '',
       opts.taskThreadId?.value ?? null,
@@ -1481,7 +1665,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   let lastRouteKey = activeKey;
   let overrideKey: string | null = null;
   const pendingOriginByKey = new Map<string, OmniboxDraftOrigin>();
+  const pendingOverrideByKey = new Map<string, string>();
+  let channelOverride: string | null = null;
   const notePendingOrigin = (k: string): void => {
+    if (k === activeKey && channelOverride && !pendingOverrideByKey.has(k)) {
+      pendingOverrideByKey.set(k, channelOverride);
+    }
     if (pendingOriginByKey.has(k) || opts.drafts.get(k).origin) return;
     const o = opts.getDraftOrigin?.(target.peek(), k);
     if (o) pendingOriginByKey.set(k, o);
@@ -1513,15 +1702,34 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   };
   const peekComposer = (): WorkbenchComposerContribution | null =>
     opts.composer ? opts.composer.peek() : null;
-  const isCommandsOnlyMode = (): boolean => opts.composer !== undefined && opts.composer.peek() === null;
+  const peekDefaultChannel = (): string =>
+    normalizeChannelId(opts.defaultChannel?.peek()) ?? DEFAULT_COMPOSER_CHANNEL;
+  const readKnownChannels = (comp: WorkbenchComposerContribution | null | undefined): readonly WorkbenchComposerChannel[] =>
+    normalizeKnownChannels(comp?.getChannels?.());
+  const isComposerPending = (): boolean =>
+    opts.composer !== undefined && opts.composer.peek() === null && Boolean(opts.composerPending?.peek());
+  const isCommandsOnlyMode = (): boolean =>
+    opts.composer !== undefined && opts.composer.peek() === null && !opts.composerPending?.peek();
+  let composerWaitInflight: Promise<void> | null = null;
+  let settleDeferredComposerRef: (() => void) | null = null;
+  const requestComposer = (): void => {
+    if (!opts.ensureComposer || opts.signal.aborted || composerWaitInflight || !isComposerPending()) return;
+    const p = opts.ensureComposer().then(() => undefined, () => undefined).finally(() => {
+      if (composerWaitInflight === p) composerWaitInflight = null;
+      settleDeferredComposerRef?.();
+    });
+    composerWaitInflight = p;
+  };
   const attachmentsAllowed = (): boolean => {
     const comp = peekComposer();
     return comp !== null && comp.supportsAttachments !== false;
   };
+  const canAcceptAttachments = (): boolean => attachmentsAllowed() || isComposerPending();
   const effectiveAttachmentSources = opts.attachmentSources
     ? computed<readonly OmniboxAttachmentSource[]>(() => {
         const comp = opts.composer ? opts.composer.value : undefined;
-        if (opts.composer !== undefined && (!comp || comp.supportsAttachments === false)) return [];
+        const pend = opts.composer !== undefined && comp === null && Boolean(opts.composerPending?.value);
+        if (opts.composer !== undefined && !pend && (!comp || comp.supportsAttachments === false)) return [];
         return opts.attachmentSources!.value;
       })
     : undefined;
@@ -1601,16 +1809,22 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   }
 
   interface PendingSend {
-    readonly target: WorkbenchOmniboxTarget;
+    target: WorkbenchOmniboxTarget;
     readonly taskReplyCommandId?: string;
     readonly sourceView?: string;
+    channel?: string;
+    channelOverride?: string;
     rawValue: string;
+    awaiting?: 'composer' | 'channels';
+    channelsChecked?: boolean;
+    goFallback?: boolean;
   }
 
   let attOrderSeq = 0;
   let pendingSeq = 0;
   const uploadLimiter = createConcurrencyLimiter(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
   const pendingByKey = new Map<string, PendingAttachment[]>();
+  const pendingFilesByKey = new Map<string, File[]>();
   const readyOrderByKey = new Map<string, Map<string, number>>();
   const pendingSendByKey = new Map<string, PendingSend>();
   const chipNodes = new Map<string, ChipNode>();
@@ -1621,19 +1835,20 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   const activePending = (): PendingAttachment[] => getPendingForKey(activeKey);
   const countUploadingForKey = (key: string): number =>
     getPendingForKey(key).filter((p) => p.status === 'uploading').length;
+  const countBufferedFilesForKey = (key: string): number => pendingFilesByKey.get(key)?.length ?? 0;
   const countFailedForKey = (key: string): number =>
     getPendingForKey(key).filter((p) => p.status === 'failed').length;
   const hasSendableAttachments = (): boolean =>
-    attachments.length > 0 || countUploadingForKey(activeKey) > 0;
+    attachments.length > 0 || countUploadingForKey(activeKey) > 0 || countBufferedFilesForKey(activeKey) > 0;
   const hasAnyActiveAttachment = (): boolean =>
-    attachments.length > 0 || activePending().length > 0;
+    attachments.length > 0 || activePending().length > 0 || countBufferedFilesForKey(activeKey) > 0;
 
   const getReadyCountForKey = (key: string): number =>
     key === activeKey ? attachments.length : opts.drafts.get(key).attachments.length;
   const isReadyInDraft = (key: string, blobId: string): boolean =>
     (key === activeKey ? attachments : opts.drafts.get(key).attachments).some((a) => a.blobId === blobId);
   const getTotalAttachmentCountForKey = (key: string): number =>
-    getReadyCountForKey(key) + getPendingForKey(key).length;
+    getReadyCountForKey(key) + getPendingForKey(key).length + countBufferedFilesForKey(key);
 
   const ensureReadyOrder = (key: string, blobId: string, preferred?: number): number => {
     let map = readyOrderByKey.get(key);
@@ -1664,10 +1879,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   const syncSendWaitUi = (): void => {
     const queued = pendingSendByKey.get(activeKey);
     const uploading = countUploadingForKey(activeKey);
-    if (queued && uploading > 0) {
-      const msg = uploading === 1
-        ? 'Uploading 1 attachment\u2026 will send when ready'
-        : `Uploading ${uploading} attachments\u2026 will send when ready`;
+    if (queued && (uploading > 0 || queued.awaiting)) {
+      const msg = uploading > 0
+        ? (uploading === 1
+          ? 'Uploading 1 attachment\u2026 will send when ready'
+          : `Uploading ${uploading} attachments\u2026 will send when ready`)
+        : 'Preparing composer\u2026 will send when ready';
       if (sendWaitLabel.textContent !== msg) sendWaitLabel.textContent = msg;
       sendWaitEl.hidden = false;
     } else {
@@ -1693,11 +1910,19 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }
   }, { signal: opts.signal });
 
+  const isBareKnownGoWithAttachment = (): boolean => {
+    if (!hasSendableAttachments() || isCommandsOnlyMode()) return false;
+    const dir = parseChannelDirective(box.value, opts.contextPrefill?.peek() ?? '');
+    if (!dir || dir.syntax !== 'go' || dir.hasSpace) return false;
+    const comp = peekComposer();
+    return Boolean(comp && findKnownChannel(dir.channel, readKnownChannels(comp)));
+  };
   const sendBtn = box.querySelector<HTMLButtonElement>('[data-part="send"]');
   const syncSendForAttachments = (): void => {
     if (!sendBtn) return;
-    if (box.value.trim().length > 0) return;
-    const ready = !box.loading && hasSendableAttachments() && !box.popupOpen;
+    const bareGoAtt = box.value.trim().length > 0 && isBareKnownGoWithAttachment();
+    if (box.value.trim().length > 0 && !bareGoAtt) return;
+    const ready = !box.loading && hasSendableAttachments() && (!box.popupOpen || bareGoAtt);
     if (sendBtn.disabled === ready) sendBtn.disabled = !ready;
     if (sendBtn.hasAttribute('data-ready') !== ready) sendBtn.toggleAttribute('data-ready', ready);
   };
@@ -2091,12 +2316,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           (a, b) => ensureReadyOrder(originKey, a.blobId) - ensureReadyOrder(originKey, b.blobId),
         );
         const orig = existing.origin ?? pendingOriginByKey.get(originKey);
+        const chOv = existing.channelOverride ?? pendingOverrideByKey.get(originKey);
         pendingOriginByKey.delete(originKey);
+        pendingOverrideByKey.delete(originKey);
         opts.drafts.set(originKey, {
           ...existing,
           attachments: Object.freeze(nextAtts),
           updatedMs: Date.now(),
           ...(orig ? { origin: orig } : {}),
+          ...(chOv ? { channelOverride: chOv } : {}),
         });
         added = true;
       }
@@ -2106,7 +2334,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   };
 
   const maybeFlushPendingSend = (key: string): void => {
-    if (!pendingSendByKey.has(key)) return;
+    const queued = pendingSendByKey.get(key);
+    if (!queued || queued.awaiting) return;
     if (countUploadingForKey(key) > 0) {
       if (key === activeKey) syncSendWaitUi();
       return;
@@ -2392,6 +2621,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const transient = isTransientCommand(box.value);
     if (text.length === 0 && attachments.length === 0) {
       if (!transient) savedSel = [0, 0];
+      if ((countUploadingForKey(activeKey) > 0 || countBufferedFilesForKey(activeKey) > 0) && channelOverride) {
+        pendingOverrideByKey.set(activeKey, channelOverride);
+      } else {
+        pendingOverrideByKey.delete(activeKey);
+      }
       opts.drafts.clear(activeKey);
       return;
     }
@@ -2407,10 +2641,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       ?? pendingOriginByKey.get(activeKey)
       ?? (overrideKey === null ? opts.getDraftOrigin?.(target.peek(), activeKey) : undefined);
     pendingOriginByKey.delete(activeKey);
+    pendingOverrideByKey.delete(activeKey);
     if (
       prev.text === text
       && prev.selectionStart === selStart
       && prev.selectionEnd === selEnd
+      && (prev.channelOverride ?? null) === channelOverride
       && prev.attachments.length === attachments.length
       && prev.attachments.every((a, i) => a.blobId === attachments[i]!.blobId)
       && (prev.origin !== undefined || origin === undefined)
@@ -2422,7 +2658,157 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       selectionEnd: selEnd,
       updatedMs: Date.now(),
       ...(origin ? { origin } : {}),
+      ...(channelOverride ? { channelOverride } : {}),
     });
+  };
+
+  let pendingPlaceholder: string | null = null;
+  let placeholderQueued = false;
+  const syncBoxPlaceholder = (nextPh: string, immediate: boolean): void => {
+    if (box.placeholder === nextPh && pendingPlaceholder === null) return;
+    pendingPlaceholder = nextPh;
+    const inp = box.inputElement;
+    if (inp && inp.placeholder !== nextPh) inp.placeholder = nextPh;
+    if (immediate || !doc.defaultView) {
+      pendingPlaceholder = null;
+      if (box.placeholder !== nextPh) box.placeholder = nextPh;
+      return;
+    }
+    if (placeholderQueued) return;
+    placeholderQueued = true;
+    queueMicrotask(() => {
+      placeholderQueued = false;
+      const ph = pendingPlaceholder;
+      pendingPlaceholder = null;
+      if (ph === null || opts.signal.aborted || box.dataset['searchView']) return;
+      if (box.placeholder !== ph) box.placeholder = ph;
+    });
+  };
+
+  const setBoxTargetPreserving = (
+    nextTarget: OmniboxTarget | null,
+    nextValue?: string,
+    nextSel?: readonly [number, number],
+  ): boolean => {
+    const cur = box.target;
+    const sameId = (cur?.id ?? '') === (nextTarget?.id ?? '');
+    const sameTarget = sameId
+      && (cur?.label ?? '') === (nextTarget?.label ?? '')
+      && (cur?.clearable ?? true) === (nextTarget?.clearable ?? true);
+    const prevVal = box.value;
+    const keepVal = nextValue ?? prevVal;
+    const inp = box.inputElement;
+    const keepSel: readonly [number, number] | null = nextSel
+      ?? (inp ? [inp.selectionStart ?? keepVal.length, inp.selectionEnd ?? keepVal.length] : null);
+    const prevSync = syncingTarget;
+    syncingTarget = true;
+    try {
+      if (!sameTarget) {
+        // Clear before switching target IDs so <imp-omnibox>'s internal per-target
+        // storage neither retains stale override text nor clobbers the live draft.
+        if (!sameId && box.value !== '') box.value = '';
+        box.target = nextTarget;
+      }
+      if (box.value !== keepVal || (nextValue !== undefined && !box.isConnected)) {
+        box.value = keepVal;
+      }
+      const changed = prevVal !== keepVal || !sameId;
+      if (inp && keepSel && (changed || (nextSel !== undefined && (keepVal.length > 0 || keepSel[0] !== 0 || keepSel[1] !== 0)))) {
+        const s = Math.max(0, Math.min(keepVal.length, keepSel[0]));
+        const e = Math.max(s, Math.min(keepVal.length, keepSel[1]));
+        inp.setSelectionRange(s, e);
+      }
+      return changed;
+    } finally {
+      syncingTarget = prevSync;
+    }
+  };
+
+  const syncChannelTargetUi = (
+    t: WorkbenchOmniboxTarget,
+    comp: WorkbenchComposerContribution | null | undefined,
+    immediate: boolean,
+    nextValue?: string,
+    nextSel?: readonly [number, number],
+  ): void => {
+    const commandsOnly = opts.composer !== undefined && comp === null && !isComposerPending();
+    const ov = !commandsOnly ? channelOverride : null;
+    let nextTarget: OmniboxTarget | null = null;
+    if (ov) {
+      const known = findKnownChannel(ov, readKnownChannels(comp));
+      nextTarget = { id: `channel:${ov}`, label: `> ${known?.label ?? ov}`, clearable: true };
+      wrap.dataset['channelOverride'] = ov;
+      wrap.dataset['targetChannel'] = ov;
+    } else {
+      delete wrap.dataset['channelOverride'];
+      if (!commandsOnly && t.kind === 'omni') {
+        wrap.dataset['targetChannel'] = peekDefaultChannel();
+      } else {
+        delete wrap.dataset['targetChannel'];
+      }
+    }
+    setBoxTargetPreserving(nextTarget, nextValue, nextSel);
+    if (!commandsOnly) {
+      const rootPh = comp?.placeholder || OMNI_PLACEHOLDER;
+      const detailPh = comp?.detailPlaceholder || THREAD_PLACEHOLDER;
+      const nextPh = !ov && (t.kind === 'thread' || t.kind === 'task') ? detailPh : rootPh;
+      syncBoxPlaceholder(nextPh, immediate);
+    }
+  };
+
+  const syncQueuedOverride = (nextOv: string | null): void => {
+    const queued = pendingSendByKey.get(activeKey);
+    if (!queued) return;
+    const comp = peekComposer();
+    if (nextOv) {
+      queued.target = OMNI_TARGET;
+      queued.channel = nextOv;
+      queued.channelOverride = nextOv;
+      return;
+    }
+    const qView = queued.sourceView ?? opts.view.peek();
+    const onComp = Boolean(comp?.targetPageId) && qView === comp!.targetPageId;
+    const curT = target.peek();
+    queued.target = curT.kind === 'thread' && !onComp ? OMNI_TARGET : curT;
+    delete queued.channelOverride;
+    if (queued.target.kind === 'omni' && !onComp) queued.channel = DEFAULT_COMPOSER_CHANNEL;
+    else delete queued.channel;
+  };
+
+  const applyChannelOverride = (
+    nextId: string | null,
+    nextValue: string,
+    nextSel: readonly [number, number],
+  ): void => {
+    const norm = nextId ? normalizeChannelId(nextId) : null;
+    channelOverride = norm;
+    const s = Math.max(0, Math.min(nextValue.length, nextSel[0]));
+    const e = Math.max(s, Math.min(nextValue.length, nextSel[1]));
+    const transient = isTransientCommand(nextValue);
+    if (!transient) {
+      preSlashText = null;
+      const pref = desiredPrefill();
+      activePrefill = pref.length > 0 && nextValue === pref ? pref : '';
+      savedSel = [s, e];
+    }
+    syncChannelTargetUi(target.peek(), opts.composer?.peek(), true, nextValue, [s, e]);
+    pendingDraftSel = doc.activeElement === box.inputElement ? null : [s, e];
+    wrap.dataset['commandMode'] = transient && box.popupOpen ? 'true' : 'false';
+    const queued = pendingSendByKey.get(activeKey);
+    if (queued && !transient) queued.rawValue = nextValue;
+    syncQueuedOverride(norm);
+    setHint('');
+    saveCurrentDraft();
+    syncSendForAttachments();
+  };
+
+  const clearChannelOverride = (): void => {
+    if (channelOverride === null) return;
+    const curVal = box.value;
+    const el = box.inputElement;
+    const s = el?.selectionStart ?? curVal.length;
+    const e = el?.selectionEnd ?? s;
+    applyChannelOverride(null, curVal, [s, e]);
   };
 
   const loadDraftForKey = (key: string): void => {
@@ -2432,14 +2818,12 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       activePrefill = '';
       preSlashText = null;
       attachments = [...d.attachments];
+      channelOverride = d.channelOverride
+        ?? (countUploadingForKey(key) > 0 || countBufferedFilesForKey(key) > 0 ? (pendingOverrideByKey.get(key) ?? null) : null);
       savedSel = [d.selectionStart, d.selectionEnd];
-      const valueChanged = box.value !== d.text;
-      if (valueChanged || !box.isConnected) box.value = d.text;
+      syncChannelTargetUi(target.peek(), opts.composer?.peek(), false, d.text, [d.selectionStart, d.selectionEnd]);
       const inp = box.inputElement;
       if (inp) {
-        if (valueChanged || d.text.length > 0 || d.selectionStart !== 0 || d.selectionEnd !== 0) {
-          inp.setSelectionRange(d.selectionStart, d.selectionEnd);
-        }
         pendingDraftSel = doc.activeElement === inp ? null : [d.selectionStart, d.selectionEnd];
       }
       wrap.dataset['commandMode'] = 'false';
@@ -2617,6 +3001,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     id: 'workbench.omnibox.mentions',
     triggers: ['@'],
     query: ({ query, signal }) => {
+      if (!syncingTarget && !signal?.aborted) requestComposer();
       const q = query.trim().replace(/^@+/, '').toLowerCase();
       const roleOnly = q.startsWith('role:');
       const roleSub = roleOnly ? q.slice(5) : q;
@@ -2673,10 +3058,42 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     return kept.length > 0 ? { ...prov, triggers: kept } : null;
   };
 
+  const channelTargetProvider: OmniboxProvider = {
+    id: 'workbench.omnibox.channel-target',
+    triggers: ['>'],
+    query: ({ query }) => {
+      const q = query.trim().toLowerCase();
+      if (!q || isCommandsOnlyMode()) return [];
+      const comp = peekComposer();
+      if (!comp?.getChannels) return [];
+      const icon = hasIcon('send') ? 'send' : 'inbox';
+      return readKnownChannels(comp)
+        .filter((ch) => ch.id.includes(q) || ch.label.toLowerCase().includes(q))
+        .map((ch, idx): OmniboxItem => ({
+          id: `${CHANNEL_TARGET_ITEM_PREFIX}${ch.id}`,
+          label: `Post to > ${ch.label}`,
+          description: 'Target channel without leaving this view',
+          category: 'Post to channel',
+          icon,
+          badge: 'target',
+          insertText: `>${ch.id} `,
+          keywords: [ch.id, ch.label],
+          scoreBoost: 40 - Math.min(20, idx),
+          onSelect: () => {
+            const cur = box.value;
+            applyChannelOverride(ch.id, cur, [cur.length, cur.length]);
+            box.openAndFocus();
+            box.inputElement?.setSelectionRange(cur.length, cur.length);
+          },
+        }));
+    },
+  };
+
   const syncProviders = (): void => {
     const extra = opts.extraProviders.value;
     const comp = opts.composer ? opts.composer.value : undefined;
-    const commandsOnly = opts.composer !== undefined && comp === null;
+    const pend = opts.composer !== undefined && comp === null && Boolean(opts.composerPending?.value);
+    const commandsOnly = opts.composer !== undefined && comp === null && !pend;
     // Re-evaluate open popup suggestions when dynamic page slash aliases change.
     if (!Array.isArray(opts.slashAliases)) {
       void (opts.slashAliases as ReadonlySignal<readonly SlashAliasSpec[]>).value;
@@ -2693,43 +3110,66 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       const hasPluginMentions = extra.some((p) => p.triggers?.includes('@'));
       const mentionWrapped = hasPluginMentions ? extra.map(wrapMentionProvider) : extra;
       const wrappedExtra = dedupeStoreOmniboxProviders(mentionWrapped);
+      const targetProvs = comp?.getChannels ? [channelTargetProvider] : [];
       box.providers = hasPluginMentions && mentions.length === 0
-        ? [slashProvider, ...wrappedExtra]
-        : [slashProvider, ...wrappedExtra, mentionProvider];
+        ? [slashProvider, ...wrappedExtra, ...targetProvs]
+        : [slashProvider, ...wrappedExtra, ...targetProvs, mentionProvider];
     });
   };
 
-  let pendingPlaceholder: string | null = null;
-  let placeholderQueued = false;
-  const syncBoxPlaceholder = (nextPh: string, immediate: boolean): void => {
-    if (box.placeholder === nextPh && pendingPlaceholder === null) return;
-    pendingPlaceholder = nextPh;
-    const inp = box.inputElement;
-    if (inp && inp.placeholder !== nextPh) inp.placeholder = nextPh;
-    if (immediate || !doc.defaultView) {
-      pendingPlaceholder = null;
-      if (box.placeholder !== nextPh) box.placeholder = nextPh;
-      return;
+  let inpComposing = false;
+  let channelPromoteWait: Promise<void> | null = null;
+  const tryPromoteInlineChannel = (
+    comp: WorkbenchComposerContribution | null | undefined,
+    allowWait = true,
+  ): boolean => {
+    if (inpComposing || !comp || isCommandsOnlyMode()) return false;
+    const val = box.value;
+    const dir = parseChannelDirective(val, desiredPrefill());
+    if (!dir || !dir.hasSpace) return false;
+    const found = findKnownChannel(dir.channel, readKnownChannels(comp));
+    if (found) {
+      const el = box.inputElement;
+      const removed = dir.matchEnd - dir.matchStart;
+      const shift = (pos: number): number => (
+        pos <= dir.matchStart
+          ? pos
+          : Math.max(dir.matchStart, Math.min(dir.body.length, pos - removed))
+      );
+      const rawStart = el?.selectionStart ?? val.length;
+      const rawEnd = el?.selectionEnd ?? rawStart;
+      applyChannelOverride(found.id, dir.body, [shift(rawStart), shift(rawEnd)]);
+      return true;
     }
-    if (placeholderQueued) return;
-    placeholderQueued = true;
-    queueMicrotask(() => {
-      placeholderQueued = false;
-      const ph = pendingPlaceholder;
-      pendingPlaceholder = null;
-      if (ph === null || opts.signal.aborted || box.dataset['searchView']) return;
-      if (box.placeholder !== ph) box.placeholder = ph;
-    });
+    if (allowWait && dir.channel && dir.channel !== DEFAULT_COMPOSER_CHANNEL && opts.ensureChannelsReady) {
+      const wait = opts.ensureChannelsReady();
+      if (wait && wait !== channelPromoteWait) {
+        channelPromoteWait = wait;
+        void wait.then(() => {
+          if (channelPromoteWait === wait) channelPromoteWait = null;
+          if (!opts.signal.aborted && !syncingTarget) tryPromoteInlineChannel(peekComposer(), false);
+        });
+      }
+    }
+    return false;
   };
 
+  let lastView = opts.view.peek();
+  let lastComposerPending = isComposerPending();
   const applyTargetUi = (
     t: WorkbenchOmniboxTarget,
     nextPrefill: string,
     comp: WorkbenchComposerContribution | null | undefined,
     immediate = false,
     omniKey = opts.omniDraftKey?.peek() || 'omni',
+    pend = isComposerPending(),
   ): void => {
-    const commandsOnly = opts.composer !== undefined && comp === null;
+    const wasPending = lastComposerPending;
+    lastComposerPending = pend;
+    const commandsOnly = opts.composer !== undefined && comp === null && !pend;
+    const curView = opts.view.peek();
+    const viewChanged = curView !== lastView;
+    lastView = curView;
     const routeKey = resolveKey(t, omniKey);
     if (routeKey !== lastRouteKey) {
       overrideKey = null;
@@ -2739,26 +3179,31 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const changed = key !== activeKey;
     if (changed) {
       const queued = pendingSendByKey.get(activeKey);
-      if (queued) queued.rawValue = currentProseText();
+      if (queued && !isTransientCommand(box.value)) queued.rawValue = currentProseText();
       saveCurrentDraft();
       activeKey = key;
+    } else if (
+      viewChanged
+      && channelOverride !== null
+      && (box.value.length === 0 || isUntouchedPrefill())
+      && !hasAnyActiveAttachment()
+      && !pendingSendByKey.has(activeKey)
+    ) {
+      channelOverride = null;
     }
     syncingTarget = true;
     try {
-      box.target = null;
       wrap.dataset['composerMode'] = commandsOnly ? 'commands' : 'compose';
+      if (pend) wrap.dataset['composerPending'] = 'true';
+      else delete wrap.dataset['composerPending'];
       if (commandsOnly) {
         if (box.dataset['bareQuery'] !== 'true') box.dataset['bareQuery'] = 'true';
         syncBoxPlaceholder(COMMANDS_PLACEHOLDER, immediate);
         filesEl.hidden = true;
         attachPickerRef?.close(false);
         syncMetaVisibility();
-      } else {
-        if (box.dataset['bareQuery'] !== undefined) delete box.dataset['bareQuery'];
-        const rootPh = comp?.placeholder || OMNI_PLACEHOLDER;
-        const detailPh = comp?.detailPlaceholder || THREAD_PLACEHOLDER;
-        const nextPh = t.kind === 'thread' || t.kind === 'task' ? detailPh : rootPh;
-        syncBoxPlaceholder(nextPh, immediate);
+      } else if (box.dataset['bareQuery'] !== undefined) {
+        delete box.dataset['bareQuery'];
       }
       wrap.dataset['targetKind'] = t.kind;
       wrap.dataset['targetKey'] = key;
@@ -2770,6 +3215,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         delete wrap.dataset['targetTask'];
         delete wrap.dataset['targetThread'];
       }
+      if (!changed) syncChannelTargetUi(t, comp, immediate);
     } finally {
       syncingTarget = false;
     }
@@ -2777,6 +3223,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (!commandsOnly) {
       renderAttachments();
       syncContextPrefill(nextPrefill, changed);
+      if (wasPending && comp && !changed) tryPromoteInlineChannel(comp, true);
     } else if (isUntouchedPrefill()) {
       activePrefill = '';
       syncingTarget = true;
@@ -2786,6 +3233,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         syncingTarget = false;
       }
     }
+    if (wasPending && !pend) queueMicrotask(() => settleDeferredComposerRef?.());
   };
 
   // Initial synchronous 0-RTT draft restore + contextual prefill.
@@ -2796,8 +3244,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const t = target.value;
     const prefill = opts.contextPrefill?.value ?? '';
     const comp = opts.composer ? opts.composer.value : undefined;
+    const pend = opts.composer !== undefined && comp === null && Boolean(opts.composerPending?.value);
     const ok = opts.omniDraftKey?.value || 'omni';
-    untrack(() => applyTargetUi(t, prefill, comp, false, ok));
+    void opts.defaultChannel?.value;
+    void opts.view.value;
+    untrack(() => applyTargetUi(t, prefill, comp, false, ok, pend));
   });
   const stopProviders = effect(syncProviders);
   const stopQueue = effect(() => {
@@ -2820,6 +3271,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     stopProviders();
     stopQueue();
     pendingSendByKey.clear();
+    pendingFilesByKey.clear();
     for (const list of pendingByKey.values()) {
       for (const entry of list) {
         entry.cancelled = true;
@@ -2836,8 +3288,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     if (syncingTarget) return;
     pendingDraftSel = null;
     const val = box.value;
+    if (tryPromoteInlineChannel(peekComposer(), true)) return;
     if (isTransientCommand(val) || (isCommandsOnlyMode() && val.trim().length > 0)) {
       if (preSlashText === null) preSlashText = isCommandsOnlyMode() ? '' : (opts.drafts.get(activeKey).text || activePrefill);
+      const queued = pendingSendByKey.get(activeKey);
+      if (queued?.awaiting && parseChannelDirective(val, desiredPrefill())?.hasSpace) queued.rawValue = val;
       wrap.dataset['commandMode'] = !isCommandsOnlyMode() && (val.startsWith('>') || val.startsWith('#')) && !box.popupOpen ? 'false' : 'true';
       setHint('');
       return;
@@ -2858,6 +3313,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
   box.addEventListener('imp-select', (ev: Event) => {
     const trig = (ev as CustomEvent<{ trigger?: string }>).detail?.trigger;
     if (trig === '?' || trig === '>' || trig === '/' || (trig === '#' && !box.hasAttribute('data-page-search'))) {
+      if (pendingSendByKey.get(activeKey)?.goFallback) cancelPendingSend(activeKey);
       preSlashText = null;
       wrap.dataset['commandMode'] = 'false';
       setHint('');
@@ -2901,8 +3357,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     return false;
   };
 
-  // Capture Enter on unrecognized /command (leak guard) and attachment-only submit.
-  let inpComposing = false;
+  // Capture Enter on unrecognized /command (leak guard), channel overrides, and attachment-only submit.
   const inp = box.inputElement;
   if (inp) {
     inp.addEventListener('select', () => {
@@ -2950,6 +3405,47 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           if (!opts.signal.aborted && !box.popupOpen) wrap.dataset['commandMode'] = 'false';
         });
       }
+      if (
+        plain
+        && ev.key === 'Backspace'
+        && channelOverride !== null
+        && !isCommandsOnlyMode()
+        && !box.popupOpen
+        && (inp.selectionStart ?? 0) === 0
+        && (inp.selectionEnd ?? 0) === 0
+      ) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        clearChannelOverride();
+        return;
+      }
+      if (
+        plain
+        && ev.key === 'Tab'
+        && box.popupOpen
+        && !isCommandsOnlyMode()
+        && !box.hasAttribute('data-page-search')
+        && inp.value.startsWith('>')
+        && !inp.value.includes('\n')
+      ) {
+        const comp = peekComposer();
+        const activeId = inp.getAttribute('aria-activedescendant');
+        const byId = activeId ? doc.getElementById(activeId) : null;
+        const activeOpt = (byId && box.contains(byId) ? byId : null)
+          ?? box.querySelector<HTMLElement>('[data-part="option"]:not([aria-disabled="true"])');
+        if (comp && activeOpt && activeOpt.getAttribute('aria-disabled') !== 'true') {
+          const chId = extractGoChannelId(activeOpt.dataset['itemId'] ?? '');
+          const found = findKnownChannel(chId, readKnownChannels(comp));
+          if (found) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            const dir = parseChannelDirective(inp.value);
+            const nextText = dir && dir.rest.length > 0 ? dir.body : (preSlashText ?? '');
+            applyChannelOverride(found.id, nextText, [nextText.length, nextText.length]);
+            return;
+          }
+        }
+      }
       const action = resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(doc.defaultView), composing: inpComposing });
       if (ev.key === 'Enter' && (plain || action === 'submit')) {
         const slash = parseSlashCommand(inp.value);
@@ -2964,6 +3460,28 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           }
           return;
         }
+        if (action === 'submit' && !box.loading && !isCommandsOnlyMode()) {
+          const comp = peekComposer();
+          const dir = (comp || isComposerPending()) ? parseChannelDirective(inp.value, desiredPrefill()) : null;
+          if (dir && dir.syntax === 'go' && (dir.hasSpace || hasSendableAttachments())) {
+            const found = comp ? findKnownChannel(dir.channel, readKnownChannels(comp)) : null;
+            const hasSelectedOption = box.popupOpen && inp.hasAttribute('aria-activedescendant');
+            const mayResolve = !found && hasSelectedOption && Boolean(dir.channel) && (
+              isComposerPending()
+              || (dir.channel !== DEFAULT_COMPOSER_CHANNEL && Boolean(opts.ensureChannelsReady?.()))
+            );
+            if (found || !hasSelectedOption || mayResolve) {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+              if (submitMessage(inp.value, false, undefined, undefined, false, hasSelectedOption && !found) && box.value !== '') {
+                syncingTarget = true;
+                try { box.value = ''; } finally { syncingTarget = false; }
+                syncSendForAttachments();
+              }
+              return;
+            }
+          }
+        }
         if (action === 'submit' && !box.loading && inp.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen) {
           ev.preventDefault();
           ev.stopImmediatePropagation();
@@ -2973,13 +3491,13 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }, { capture: true, signal: opts.signal });
 
     const handleFiles = (files: FileList | null): void => {
-      if (!files || files.length === 0 || !attachmentsAllowed()) return;
+      if (!files || files.length === 0 || !canAcceptAttachments()) return;
       attachPickerRef?.close(false);
-      stageFilesOptimistically(Array.from(files), activeKey);
+      stageOrBufferFiles(Array.from(files), activeKey);
     };
 
     inp.addEventListener('paste', (ev: ClipboardEvent) => {
-      if (!attachmentsAllowed()) return;
+      if (!canAcceptAttachments()) return;
       const files = ev.clipboardData?.files;
       if (files && files.length > 0) {
         ev.preventDefault();
@@ -2988,11 +3506,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }, { signal: opts.signal });
 
     wrap.addEventListener('dragover', (ev: DragEvent) => {
-      if (attachmentsAllowed() && ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
+      if (canAcceptAttachments() && ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
     }, { signal: opts.signal });
 
     wrap.addEventListener('drop', (ev: DragEvent) => {
-      if (!attachmentsAllowed()) return;
+      if (!canAcceptAttachments()) return;
       const files = ev.dataTransfer?.files;
       if (files && files.length > 0) {
         ev.preventDefault();
@@ -3001,11 +3519,25 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }, { signal: opts.signal });
   }
 
+  const stageOrBufferFiles = (files: readonly File[], originKey = activeKey): number => {
+    if (files.length === 0 || opts.signal.aborted) return 0;
+    if (attachmentsAllowed()) return stageFilesOptimistically(files, originKey);
+    if (!isComposerPending()) return 0;
+    notePendingOrigin(originKey);
+    const list = pendingFilesByKey.get(originKey) ?? [];
+    list.push(...files);
+    pendingFilesByKey.set(originKey, list);
+    if (originKey === activeKey) syncSendForAttachments();
+    requestComposer();
+    return files.length;
+  };
+
   const restoreDraftIntoTarget = (
     restoreTarget: WorkbenchOmniboxTarget,
     body: string,
     atts: readonly OmniboxAttachment[],
     explicitKey?: string,
+    restoreChannelOverride?: string | null,
   ): void => {
     const key = explicitKey ?? resolveKey(restoreTarget);
     const merged = mergeRestoredDraft(
@@ -3014,6 +3546,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       atts,
       Date.now(),
       opts.getDraftOrigin?.(restoreTarget, key),
+      restoreChannelOverride,
     );
     opts.drafts.set(key, merged);
     if (atts.length > 0) opts.onRestoreAttachments?.(atts, key);
@@ -3033,7 +3566,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     getOriginKey: () => activeKey,
     getSelectedBlobIds,
     getAttachmentCount: getTotalAttachmentCountForKey,
-    onStageFiles: (files, originKey) => stageFilesOptimistically(files, originKey),
+    onStageFiles: (files, originKey) => stageOrBufferFiles(files, originKey),
     onStageRecent: (item, originKey) => stageRecentOptimistically(item, originKey),
     onRemoveByBlobId: (blobId, originKey) => removeAttachmentByBlobId(blobId, originKey),
     onAttach: (att, originKey) => { appendAttachment(att, originKey); },
@@ -3045,42 +3578,6 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     signal: opts.signal,
   });
   attachPickerRef = attachPicker;
-
-  if (sendBtn && opts.onOpenDrafts) {
-    const actions = sendBtn.parentElement;
-    if (actions) {
-      const btn = doc.createElement('button');
-      btn.type = 'button';
-      btn.className = 'imp-wb-drafts-btn';
-      btn.dataset['part'] = 'drafts-trigger';
-      btn.hidden = true;
-      btn.appendChild(createIconEl(doc, 'edit', 'sm'));
-      const syncBtn = (): void => {
-        const n = countOmniboxDrafts(opts.drafts.snapshot());
-        btn.hidden = n === 0;
-        if (n > 0) {
-          btn.dataset['count'] = n > 99 ? '99+' : String(n);
-          const lbl = `Drafts (${n} saved)`;
-          btn.setAttribute('aria-label', lbl);
-          btn.title = lbl;
-        }
-        if (opts.view.peek() === DRAFTS_PAGE_ID) btn.setAttribute('aria-current', 'page');
-        else btn.removeAttribute('aria-current');
-      };
-      btn.addEventListener('pointerdown', (ev) => { if (ev.button === 0) opts.onDraftsIntent?.(); }, { passive: true, signal: opts.signal });
-      btn.addEventListener('click', () => { opts.onOpenDrafts?.(); }, { signal: opts.signal });
-      const anchor = opts.draftsTriggerAnchor;
-      if (anchor?.parentElement) {
-        btn.classList.add('imp-wb-icon-btn');
-        anchor.parentElement.insertBefore(btn, anchor);
-      } else {
-        actions.insertBefore(btn, actions.firstChild);
-      }
-      const offSub = opts.drafts.subscribe(syncBtn);
-      const stopView = effect(() => { void opts.view.value; untrack(syncBtn); });
-      opts.signal.addEventListener('abort', () => { offSub(); stopView(); btn.remove(); }, { once: true });
-    }
-  }
 
   if (sendBtn) {
     box.addEventListener('imp-input', syncSendForAttachments, { signal: opts.signal });
@@ -3095,11 +3592,17 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     // Capture phase runs ahead of <imp-omnibox>'s attachPress bubble listener, which otherwise
     // swallows clicks while text is empty even when draft attachments are ready to send.
     sendBtn.addEventListener('click', (ev) => {
-      if (!box.loading && box.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen) {
+      const emptyAtt = box.value.trim().length === 0 && hasSendableAttachments() && !box.popupOpen;
+      const bareGoAtt = !emptyAtt && isBareKnownGoWithAttachment();
+      if (!box.loading && (emptyAtt || bareGoAtt)) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
         const keep = (takeAttFocus() && ev.detail > 0) || (box.inputElement !== null && doc.activeElement === box.inputElement);
-        submitMessage('', keep);
+        if (submitMessage(bareGoAtt ? box.value : '', keep) && box.value !== '') {
+          syncingTarget = true;
+          try { box.value = ''; } finally { syncingTarget = false; }
+          syncSendForAttachments();
+        }
       }
     }, { capture: true, signal: opts.signal });
   }
@@ -3112,6 +3615,9 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     sentAttachments: readonly OmniboxAttachment[],
     taskReplyCommandId = '',
     sourceView?: string,
+    channel?: string,
+    sentChannelOverride?: string,
+    restoreTarget: WorkbenchOmniboxTarget = curTarget,
   ): void => {
     const trimmed = rawValue.trim();
     const body = rawValue.startsWith(' /') ? rawValue.slice(1) : trimmed;
@@ -3119,7 +3625,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
 
     const onDispatchFailure = (reason: string): void => {
       if (opts.signal.aborted) return;
-      restoreDraftIntoTarget(curTarget, body, sentAttachments, curKey);
+      restoreDraftIntoTarget(restoreTarget, body, sentAttachments, curKey, sentChannelOverride);
       toast({
         title: `Send failed: ${reason || 'rejected'}`,
         tone: 'danger',
@@ -3166,6 +3672,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
           mentions: [...mentions],
           attachments: [...sentAttachments],
           ...(replyTo ? { replyTo } : {}),
+          ...(channel ? { channel } : {}),
           ...(sourceView ? { sourceView } : {}),
         },
         { source: 'omnibox', target: box },
@@ -3191,12 +3698,18 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
         onDispatchFailure(err instanceof Error ? err.message : String(err));
       });
 
-    if (curTarget.kind !== 'task' && opts.view.peek() !== comp.targetPageId) {
+    const onCompNow = opts.view.peek() === comp.targetPageId;
+    const redirectedOnComp = onCompNow
+      && Boolean(sentChannelOverride)
+      && (restoreTarget.kind === 'thread' || sentChannelOverride !== peekDefaultChannel());
+    if (curTarget.kind !== 'task' && (!onCompNow || redirectedOnComp)) {
       const queuedNow = opts.offline?.peek() === true;
       const pageTitle = opts.getPageTitle?.(comp.targetPageId) ?? comp.targetPageId;
-      const label = queuedNow
-        ? (curTarget.kind === 'thread' ? 'Queued for Thread' : `Queued for ${pageTitle}`)
-        : (curTarget.kind === 'thread' ? 'Sent to Thread' : `Sent to ${pageTitle}`);
+      const dest = curTarget.kind === 'thread'
+        ? 'Thread'
+        : (sentChannelOverride ? `> ${sentChannelOverride}` : pageTitle);
+      const label = queuedNow ? `Queued for ${dest}` : `Sent to ${dest}`;
+      const jumpCh = curTarget.kind === 'thread' ? undefined : channel;
       toast({
         title: label,
         tone: 'neutral',
@@ -3206,7 +3719,11 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
               action: {
                 label: 'View',
                 onAction: () =>
-                  opts.jumpToTarget!(comp.targetPageId, curTarget.kind === 'thread' ? curTarget.threadId : undefined),
+                  opts.jumpToTarget!(
+                    comp.targetPageId,
+                    curTarget.kind === 'thread' ? curTarget.threadId : undefined,
+                    jumpCh,
+                  ),
               },
             }
           : {}),
@@ -3215,43 +3732,149 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     }
   };
 
-  const submitMessage = (rawValue: string, keepFocus = false, capturedSourceView?: string | null): boolean => {
+  const queuePendingChannelWait = (key: string, entry: PendingSend, prefill = ''): boolean => {
+    if (entry.channelsChecked || !opts.ensureChannelsReady) return false;
+    const dir = parseChannelDirective(entry.rawValue, prefill);
+    const reqCh = dir ? dir.channel : normalizeChannelId(entry.channelOverride);
+    if (!reqCh || reqCh === DEFAULT_COMPOSER_CHANNEL) return false;
+    const wait = opts.ensureChannelsReady();
+    if (!wait) return false;
+    const next: PendingSend = { ...entry, awaiting: 'channels', channelsChecked: true };
+    pendingSendByKey.set(key, next);
+    if (key === activeKey) {
+      setHint('');
+      syncSendWaitUi();
+    }
+    void wait.then(() => {
+      if (opts.signal.aborted) return;
+      const cur = pendingSendByKey.get(key);
+      if (cur === next && cur.awaiting === 'channels') {
+        delete cur.awaiting;
+        maybeFlushPendingSend(key);
+      }
+    });
+    return true;
+  };
+
+  const activateSelectedGoOption = (expectedValue: string): boolean => {
+    const el = box.inputElement;
+    if (!el || !box.popupOpen || box.value !== expectedValue) return false;
+    const activeId = el.getAttribute('aria-activedescendant');
+    const opt = activeId ? doc.getElementById(activeId) : null;
+    if (!opt || !box.contains(opt) || opt.getAttribute('aria-disabled') === 'true') return false;
+    opt.click();
+    return true;
+  };
+
+  const submitMessage = (
+    rawValue: string,
+    keepFocus = false,
+    capturedSourceView?: string | null,
+    capturedChannelOverride?: string | null,
+    channelsChecked = false,
+    goFallback = false,
+  ): boolean => {
     const slash = parseSlashCommand(rawValue);
     if (slash !== null) {
       void runDirectSlash(slash);
       return false;
     }
-    const comp = peekComposer();
-    if (!comp) {
-      return false;
-    }
-    const curTarget = target.peek();
+    const baseTarget = target.peek();
     const curKey = activeKey;
     const rawView = capturedSourceView === undefined ? opts.view.peek() : capturedSourceView;
     const sourceView = isValidSourceView(rawView) ? rawView : undefined;
-    const taskReplyCommandId = curTarget.kind === 'task' ? (opts.taskReplyCommandId?.peek() ?? '').trim() : '';
+    const effOverride = capturedChannelOverride !== undefined ? capturedChannelOverride : channelOverride;
+    const prefill = desiredPrefill();
+    const hasAtt = hasSendableAttachments();
+    const taskReplyCommandId = baseTarget.kind === 'task' ? (opts.taskReplyCommandId?.peek() ?? '').trim() : '';
+    const comp = peekComposer();
+    if (!comp) {
+      if (!isComposerPending() || !opts.ensureComposer) return false;
+      if (rawValue.trim().length === 0 && !hasAtt) return false;
+      const dir = parseChannelDirective(rawValue, prefill);
+      if (dir && dir.syntax === 'go' && !dir.hasSpace && !hasAtt) return false;
+      if (countFailedForKey(curKey) > 0) {
+        setHint('Retry or remove failed attachments before sending.');
+        return false;
+      }
+      attachPicker.close(false);
+      pendingSendByKey.set(curKey, {
+        target: baseTarget,
+        ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
+        ...(sourceView ? { sourceView } : {}),
+        ...(effOverride ? { channelOverride: effOverride } : {}),
+        rawValue,
+        awaiting: 'composer',
+        ...(goFallback ? { goFallback: true } : {}),
+      });
+      setHint('');
+      syncSendWaitUi();
+      requestComposer();
+      return false;
+    }
+    const routeView = typeof rawView === 'string' ? rawView : opts.view.peek();
+    const known = readKnownChannels(comp);
+    const route = resolveOmniboxSendRoute({
+      rawValue,
+      target: baseTarget,
+      view: routeView,
+      targetPageId: comp.targetPageId,
+      channelOverride: effOverride,
+      contextPrefill: prefill,
+      hasAttachments: hasAtt,
+      channels: known,
+    });
+    if (route.kind === 'error') {
+      if (queuePendingChannelWait(curKey, {
+        target: baseTarget,
+        ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
+        ...(sourceView ? { sourceView } : {}),
+        ...(effOverride ? { channelOverride: effOverride } : {}),
+        rawValue,
+        channelsChecked,
+        ...(goFallback ? { goFallback: true } : {}),
+      }, prefill)) {
+        return false;
+      }
+      if (goFallback && activateSelectedGoOption(rawValue)) return false;
+      setHint(route.message);
+      return false;
+    }
+    if (route.kind === 'promote') {
+      applyChannelOverride(route.channel.id, route.body, [route.body.length, route.body.length]);
+      return false;
+    }
+    if (route.kind === 'empty') return false;
     if (countFailedForKey(curKey) > 0) {
       setHint('Retry or remove failed attachments before sending.');
       return false;
     }
     if (countUploadingForKey(curKey) > 0) {
+      if (route.channelOverride && (channelOverride !== route.channelOverride || route.rawBody !== rawValue)) {
+        applyChannelOverride(route.channelOverride, route.rawBody, [route.rawBody.length, route.rawBody.length]);
+      }
+      const defCh = peekDefaultChannel();
+      const queuedChannel = route.channel
+        ?? (route.target.kind === 'omni' && findKnownChannel(defCh, known) ? defCh : undefined);
       attachPicker.close(false);
       pendingSendByKey.set(curKey, {
-        target: curTarget,
+        target: route.target,
         ...(taskReplyCommandId ? { taskReplyCommandId } : {}),
         ...(sourceView ? { sourceView } : {}),
-        rawValue,
+        ...(queuedChannel ? { channel: queuedChannel } : {}),
+        ...(route.channelOverride ? { channelOverride: route.channelOverride } : {}),
+        rawValue: route.rawBody,
       });
       setHint('');
       syncSendWaitUi();
       return false;
     }
-    const trimmed = rawValue.trim();
-    if (trimmed.length === 0 && attachments.length === 0) return false;
     const wasFocused = keepFocus || (box.inputElement !== null && doc.activeElement === box.inputElement);
     pendingSendByKey.delete(curKey);
+    pendingOverrideByKey.delete(curKey);
     box.dispatchEvent(new CustomEvent('imp-before-submit', { bubbles: false }));
     const sentAttachments = [...attachments];
+    const hadChip = box.target !== null;
 
     attachPicker.close(false);
     // Same-frame local clear + optimistic durable outbox commit.
@@ -3261,13 +3884,27 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       savedSel = [0, 0];
       preSlashText = null;
       activePrefill = '';
+      channelOverride = null;
       opts.drafts.clear(curKey);
     });
+    if (hadChip) syncChannelTargetUi(baseTarget, comp, true, '', [0, 0]);
+    else syncChannelTargetUi(baseTarget, comp, true);
     renderAttachments();
     setHint('');
     wrap.dataset['commandMode'] = 'false';
 
-    dispatchTargetMessage(comp, curTarget, curKey, rawValue, sentAttachments, taskReplyCommandId, sourceView);
+    dispatchTargetMessage(
+      comp,
+      route.target,
+      curKey,
+      route.rawBody,
+      sentAttachments,
+      taskReplyCommandId,
+      sourceView,
+      route.channel,
+      route.channelOverride,
+      baseTarget,
+    );
 
     // Keep focus and caret in the docked input when already focused (never steal when unfocused).
     if (wasFocused && box.mode === 'dock') retainComposerFocus(box.inputElement, sendBtn);
@@ -3305,7 +3942,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       syncSendWaitUi();
       const val = isTransientCommand(box.value) ? queued.rawValue : box.value;
       const wasFocused = box.inputElement !== null && doc.activeElement === box.inputElement;
-      if (submitMessage(val, false, queued.sourceView ?? null)) {
+      if (submitMessage(val, false, queued.sourceView ?? null, channelOverride ?? queued.channelOverride ?? null, queued.channelsChecked === true, queued.goFallback === true)) {
         syncingTarget = true;
         try {
           if (box.value !== '') box.value = '';
@@ -3320,22 +3957,96 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     const comp = peekComposer();
     if (!comp) return;
     const draft = opts.drafts.get(key);
-    const val = draft.text || queued.rawValue;
+    const val = parseChannelDirective(queued.rawValue)?.hasSpace ? queued.rawValue : (draft.text || queued.rawValue);
     const sentAttachments = [...draft.attachments];
-    if (val.trim().length === 0 && sentAttachments.length === 0) return;
+    const route = resolveOmniboxSendRoute({
+      rawValue: val,
+      target: queued.target,
+      view: queued.sourceView ?? opts.view.peek(),
+      targetPageId: comp.targetPageId,
+      channelOverride: queued.channelOverride ?? draft.channelOverride ?? null,
+      hasAttachments: sentAttachments.length > 0,
+      channels: readKnownChannels(comp),
+    });
+    if (route.kind !== 'send') {
+      if (route.kind === 'error') {
+        const effOv = queued.channelOverride ?? draft.channelOverride;
+        if (queuePendingChannelWait(key, { ...queued, rawValue: val, ...(effOv ? { channelOverride: effOv } : {}) })) return;
+        if (!queued.goFallback) toast({ title: route.message, tone: 'warn', durationMs: 5000, document: doc });
+      }
+      return;
+    }
     readyOrderByKey.delete(key);
+    pendingOverrideByKey.delete(key);
     opts.drafts.clear(key);
-    dispatchTargetMessage(comp, queued.target, key, val, sentAttachments, queued.taskReplyCommandId ?? '', queued.sourceView);
+    dispatchTargetMessage(
+      comp,
+      route.target,
+      key,
+      route.rawBody,
+      sentAttachments,
+      queued.taskReplyCommandId ?? '',
+      queued.sourceView,
+      route.channel ?? queued.channel,
+      route.channelOverride,
+      queued.target,
+    );
+  };
+
+  settleDeferredComposerRef = (): void => {
+    if (opts.signal.aborted || isComposerPending()) return;
+    const comp = peekComposer();
+    const allowAtt = attachmentsAllowed();
+    const blockedKeys = new Set<string>();
+    if (pendingFilesByKey.size > 0) {
+      const entries = [...pendingFilesByKey.entries()];
+      pendingFilesByKey.clear();
+      for (const [k, files] of entries) {
+        if (!allowAtt || stageFilesOptimistically(files, k) < files.length) blockedKeys.add(k);
+      }
+      syncSendForAttachments();
+    }
+    const noAttHint = 'Attachments are not supported by this composer.';
+    for (const [k, q] of [...pendingSendByKey.entries()]) {
+      if (q.awaiting !== 'composer') continue;
+      if (!comp) {
+        if (q.goFallback && k === activeKey && activateSelectedGoOption(q.rawValue)) {
+          cancelPendingSend(k);
+        } else {
+          cancelPendingSend(k, 'Composer unavailable \u2014 type / for commands or ? to jump.');
+        }
+        continue;
+      }
+      if (blockedKeys.has(k)) {
+        cancelPendingSend(k, allowAtt ? undefined : noAttHint);
+        continue;
+      }
+      delete q.awaiting;
+      maybeFlushPendingSend(k);
+    }
+    if (comp && !allowAtt && blockedKeys.has(activeKey)) setHint(noAttHint);
   };
 
   box.addEventListener('imp-action', (ev: Event) => {
-    const detail = (ev as CustomEvent<{ id?: string; value?: string; sourceView?: string }>).detail;
+    const detail = (ev as CustomEvent<{ id?: string; value?: string; sourceView?: string; goFallback?: boolean }>).detail;
     if (!detail) return;
+    if (detail.id === 'clear-target') {
+      ev.preventDefault();
+      if (channelOverride !== null) {
+        clearChannelOverride();
+      } else if (target.peek().kind !== 'omni') {
+        opts.chipDismissed.value = true;
+      }
+      return;
+    }
     if (detail.id === 'submit') {
       const ok = submitMessage(
         typeof detail.value === 'string' ? detail.value : box.value,
         false,
         typeof detail.sourceView === 'string' ? detail.sourceView : undefined,
+        undefined,
+        false,
+        detail.goFallback === true,
       );
       if (!ok) ev.preventDefault();
     }
@@ -3357,6 +4068,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     target,
     element: box,
     focus(selectIfFocused = true) {
+      requestComposer();
       const el = box.inputElement;
       if (!el) return;
       const already = doc.activeElement === el;
@@ -3388,6 +4100,7 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
     },
     insertMention(handle) {
       if (isCommandsOnlyMode()) return;
+      requestComposer();
       const clean = handle.trim().replace(/^@+/, '');
       if (!clean) return;
       const token = `@${clean} `;
@@ -3409,13 +4122,15 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       box.openAndFocus();
       box.inputElement?.setSelectionRange(next.length, next.length);
     },
-    restoreDraft(restoreTarget, body, atts) {
-      restoreDraftIntoTarget(restoreTarget, body, atts);
+    restoreDraft(restoreTarget, body, atts, restoreChannelOverride) {
+      requestComposer();
+      restoreDraftIntoTarget(restoreTarget, body, atts, undefined, restoreChannelOverride);
     },
     getDraftValue: () => box.value,
     getActiveDraftKey: () => activeKey,
     flushActiveDraft: saveCurrentDraft,
     activateDraft(key, shouldFocus = true) {
+      requestComposer();
       const rk = resolveKey(target.peek());
       if (key !== activeKey) saveCurrentDraft();
       lastRouteKey = rk;
@@ -3443,10 +4158,18 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       loadDraftForKey(activeKey);
     },
     resetActiveDraft(key) {
+      if (key === undefined) {
+        pendingFilesByKey.clear();
+        for (const [k, q] of [...pendingSendByKey.entries()]) if (q.awaiting) pendingSendByKey.delete(k);
+      } else {
+        pendingFilesByKey.delete(key);
+        if (pendingSendByKey.get(key)?.awaiting) pendingSendByKey.delete(key);
+      }
       if (key !== undefined && key !== activeKey) return;
       if (key === undefined) {
         overrideKey = null;
         pendingOriginByKey.clear();
+        pendingOverrideByKey.clear();
         activeKey = resolveKey(target.peek());
         lastRouteKey = activeKey;
         wrap.dataset['targetKey'] = activeKey;
@@ -8430,6 +9153,7 @@ registerOmniboxModule({
   createConcurrencyLimiter,
   classifyAttachmentPreviewKind,
   isRetryableUploadError,
+  countOmniboxDrafts,
   isVisibleOmniboxDraft,
   normalizeDraftOrigin,
   parseRecentAttachment,

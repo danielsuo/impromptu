@@ -3,7 +3,7 @@ import { type ImpClient, createImpClient, getDefaultImpClient } from '@imp/core/
 import { type CommandSpec, type Dispatcher, createDispatcher, mintClientOpId } from '@imp/core/dispatch';
 import { type ConfirmSeal, createConfirmSeal } from '@imp/core/doors';
 import { type DrivableRegistry, createDrivableRegistry } from '@imp/core/drivable';
-import { type FocusLayer, getTopFocusLayer, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible } from '@imp/core/focus';
+import { type FocusLayer, getActiveModalRoot, getTopFocusLayer, hasOpenOverlay, isEditableElement, isElementInert, isElementVisible } from '@imp/core/focus';
 import { type IdbStorage, createIdbStorage, createLeaderLock, getIdbFactory, getWebStorage, onCrossTabPurge } from '@imp/core/idb';
 import { parseOptionalSourceView } from '@imp/components/omnibox_search';
 import {
@@ -28,7 +28,20 @@ import {
   createPluginSyncSignal,
 } from '@imp/core/mount';
 import { type PlatformAdapter, createPlatformAdapter, getPlatformAdapter } from '@imp/core/host/platform';
-import { type ReadonlySignal, type Signal, batch, computed, effect, signal, untrack } from '@imp/core/reactive';
+import { type IdleDeadlineLike, type Queue, type QueueStats, createQueue } from '@imp/core/queue';
+import {
+  type EffectScheduler,
+  type ReadonlySignal,
+  type RunnableEffect,
+  type Signal,
+  batch,
+  computed,
+  createScope,
+  effect,
+  setEffectScheduler,
+  signal,
+  untrack,
+} from '@imp/core/reactive';
 import {
   type JsonValue,
   type OutboxActionExecutor,
@@ -88,7 +101,7 @@ import { type FrameChordEventDetail, type FrameHostBridge, type ImpFrame } from 
 import { defineIcon } from '@imp/components/icon';
 import { defineMarkdown } from '@imp/components/markdown';
 import { isInHorizontalScroller } from '@imp/components/nav_stack';
-import { findPageSearch, installComposerFocusRestoreGuard, isImeComposing, registerPageSearchHost, shouldSuppressAutoFocus } from '@imp/components/omnibox';
+import { findPageSearch, installComposerFocusRestoreGuard, isImeComposing, prefersEnterNewline, registerPageSearchHost, resolveEnterKeyAction, shouldSuppressAutoFocus } from '@imp/components/omnibox';
 import { createScopeFilterOps, recoverFilterFocus } from '@imp/components/omnibox_search';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 import { type ImpPane, definePane, slidePane } from '@imp/components/pane';
@@ -114,6 +127,7 @@ import {
   RAIL_BREAKPOINT_PX,
   RAIL_EXPAND_BREAKPOINT_PX,
   type MountedWorkbenchBottombar,
+  type WorkbenchPageChordHint,
   type WorkbenchPageUnreadState,
   mountWorkbenchBottombar,
   resolveRailExpanded,
@@ -299,6 +313,7 @@ import {
   computePrincipalHash,
   createOfflineCache,
   createWorkbenchIdbStateStorage,
+  draftsChannelName,
   feedChannelPageKey,
   feedThreadPageKey,
   isFirstInstanceDb,
@@ -315,28 +330,42 @@ import {
   writeBootSession,
 } from './offline_cache';
 import {
+  DEFAULT_COMPOSER_CHANNEL,
   DRAFTS_PAGE_DESCRIPTOR,
   DRAFTS_PAGE_ID,
   SETTINGS_PAGE_DESCRIPTOR,
   SETTINGS_PAGE_ID,
+  WORKBENCH_VIEW_LIFECYCLE_EVENT,
   type WorkbenchComposerContribution,
+  type WorkbenchFieldDraftSnapshot,
   type WorkbenchNavLayout,
   type WorkbenchPageDescriptor,
   type WorkbenchPageInput,
   type WorkbenchPageRegistry,
   type WorkbenchPageRuntimeHook,
+  type WorkbenchViewLifecycleEventDetail,
+  type WorkbenchViewLifecycleSnapshot,
+  type WorkbenchViewLifecycleState,
+  type WorkbenchViewSnapshot,
+  type WorkbenchViewSnapshotInput,
+  type WorkbenchViewTransition,
+  type WorkbenchViewportStamp,
   buildWorkbenchPageRegistry,
   compactWorkbenchNavLayout,
+  createWorkbenchViewLifecycle,
+  formatDraftsNavIndicator,
   hasOnlySettingsPage,
   isPageDetailOpen,
   isValidPageId,
   isValidPageParamKey,
   moveWorkbenchNavItem,
+  normalizeChannelId,
   normalizeWorkbenchNavLayout,
   normalizeWorkbenchPageInput,
   pageDetailPaneId,
   pageParamDefault,
   pagePrimaryPaneId,
+  parseOptionalChannelId,
   parseWorkbenchPageDescriptor,
   reorderWorkbenchNav,
   resolveActiveRoutePage,
@@ -536,11 +565,21 @@ export const DEFAULT_WORKBENCH_PARAMS: WorkbenchParams = Object.freeze({
   modified: '',
 });
 
-/** Strict 3-shortcut built-in keymap (`specs/workbench.md` §2.5 & §6.2 #2). */
+/** Default built-in global keymap (`specs/workbench.md`). */
 export const DEFAULT_FOCUS_OMNI_CHORD = 'Mod+Shift+p';
 export const DEFAULT_FOCUS_OMNI_INPUT_CHORD = 'Mod+p';
 export const DEFAULT_OPEN_FEEDBACK_CHORD = 'Mod+Shift+f';
+const VIEW_SLOT_NUMBERS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+const VIEW_SLOT_CMD = 'layout.switch_view';
+const VIEW_SLOT_CMD_PREFIX = 'layout.switch_view_';
+const VIEW_SLOT_WHEN = "!focus.capture && !(focus.layer in ['modal', 'confirm'])";
+const VIEW_SLOT_CHORD_RE = /^Mod\+[1-9]$/;
+/** Default `Mod+1`..`Mod+9` chords mapped to 1-based pinned navigation view slots. */
+export const DEFAULT_VIEW_SLOT_CHORDS: readonly string[] = Object.freeze(
+  VIEW_SLOT_NUMBERS.map((slot) => `Mod+${slot}`),
+);
 export const BUILTIN_DEFAULT_CHORDS: readonly string[] = Object.freeze([
+  ...DEFAULT_VIEW_SLOT_CHORDS,
   DEFAULT_OPEN_FEEDBACK_CHORD,
   DEFAULT_FOCUS_OMNI_CHORD,
   DEFAULT_FOCUS_OMNI_INPUT_CHORD,
@@ -915,6 +954,7 @@ export interface ResolvedWorkbenchKeymap {
   readonly focusOmniChord: string;
   readonly focusOmniInputChord: string;
   readonly openFeedbackChord: string;
+  readonly viewSlotChords: readonly string[];
   readonly builtinChords: readonly string[];
   readonly userChords: readonly string[];
   readonly allChords: readonly string[];
@@ -927,32 +967,91 @@ function chordHasPrimaryMod(canonChord: string): boolean {
   return /(?:^|\+)(?:Mod|Ctrl|Meta|Alt)\+/.test(firstStroke);
 }
 
+function parseViewSlotCommand(cmd: string): number | null {
+  if (!cmd.startsWith(VIEW_SLOT_CMD_PREFIX) || cmd.length !== VIEW_SLOT_CMD_PREFIX.length + 1) return null;
+  const slot = cmd.charCodeAt(VIEW_SLOT_CMD_PREFIX.length) - 48;
+  return slot >= 1 && slot <= 9 ? slot : null;
+}
+
+function formatAriaKeyShortcut(canonChord: string, platform: KeyPlatform): string {
+  // WAI-ARIA separates alternative shortcuts by space, so omit multi-stroke sequences.
+  if (!canonChord || canonChord.includes(' ')) return '';
+  const parts = canonChord === '+'
+    ? ['+']
+    : canonChord.endsWith('++')
+      ? [...canonChord.slice(0, -2).split('+'), '+']
+      : canonChord.split('+');
+  const mods = new Set<string>();
+  for (const m of parts.slice(0, -1)) {
+    if (m === 'Mod') mods.add(platform === 'mac' ? 'Meta' : 'Control');
+    else if (m === 'Ctrl') mods.add('Control');
+    else mods.add(m);
+  }
+  const rawKey = parts[parts.length - 1]!;
+  const key = rawKey === '+' ? 'Plus' : (rawKey.length === 1 && mods.size > 0 ? rawKey.toUpperCase() : rawKey);
+  return [...(['Control', 'Alt', 'Shift', 'Meta'] as const).filter((m) => mods.has(m)), key].join('+');
+}
+
 /**
  * Resolves the active v2 Workbench keymap from optional user `ShortcutOverrides`.
- * With empty overrides, binds strictly `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p` (`preset: 'minimal'`).
+ * With empty overrides, binds strictly `Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p` (`preset: 'minimal'`).
  */
-export function resolveWorkbenchKeymap(overrides?: ShortcutOverrides): ResolvedWorkbenchKeymap {
+export function resolveWorkbenchKeymap(
+  overrides?: ShortcutOverrides,
+  platform: KeyPlatform = detectPlatform(),
+): ResolvedWorkbenchKeymap {
   const preset: KeymapPresetId = overrides?.preset ?? 'minimal';
   const resolveBuiltin = (raw: string | undefined, def: string): string => {
     if (raw === undefined) return def;
     if (raw === '') return '';
     return canonicalizeChord(raw) ?? def;
   };
+  const rawBindings = overrides?.bindings ?? {};
+  const unbindAllSlots = typeof rawBindings[VIEW_SLOT_CMD] === 'string' && rawBindings[VIEW_SLOT_CMD].trim() === '';
   let nextOmni = resolveBuiltin(overrides?.focusOmni, DEFAULT_FOCUS_OMNI_CHORD);
   let nextOmniInput = DEFAULT_FOCUS_OMNI_INPUT_CHORD;
   let nextFb = resolveBuiltin(overrides?.openFeedback, DEFAULT_OPEN_FEEDBACK_CHORD);
+  const nextSlots: string[] = unbindAllSlots ? VIEW_SLOT_NUMBERS.map(() => '') : [...DEFAULT_VIEW_SLOT_CHORDS];
   const custom: Record<string, string> = Object.create(null) as Record<string, string>;
-  for (const [cmd, raw] of Object.entries(overrides?.bindings ?? {})) {
+  for (const [cmd, raw] of Object.entries(rawBindings)) {
     const trimmed = raw.trim();
+    const slot = parseViewSlotCommand(cmd);
     if (cmd === 'workbench.omnibox.focus') {
       nextOmni = trimmed === '' ? '' : (canonicalizeChord(trimmed) ?? nextOmni);
     } else if (cmd === 'omnibox.focus') {
       nextOmniInput = trimmed === '' ? '' : (canonicalizeChord(trimmed) ?? nextOmniInput);
     } else if (cmd === 'workbench.feedback.open') {
       nextFb = trimmed === '' ? '' : (canonicalizeChord(trimmed) ?? nextFb);
+    } else if (cmd === VIEW_SLOT_CMD && trimmed === '') {
+      continue;
+    } else if (slot !== null) {
+      nextSlots[slot - 1] = trimmed === '' ? '' : (canonicalizeChord(trimmed) ?? nextSlots[slot - 1]!);
     } else if (trimmed !== '') {
       const canon = canonicalizeChord(trimmed);
       if (canon) custom[cmd] = canon;
+    }
+  }
+
+  // Displace untouched default Mod+1..9 slots whose first stroke is claimed by any user-layer chord
+  // (including platform-expanded Ctrl/Meta aliases and multi-stroke prefixes) without collision errors.
+  const firstStrokeKey = (canon: string): string => formatChord(canon.split(' ')[0] ?? '', platform);
+  const claimedFirstStrokes = new Set<string>();
+  const claimIfRebound = (next: string, def: string): void => {
+    if (next && next !== def) claimedFirstStrokes.add(firstStrokeKey(next));
+  };
+  claimIfRebound(nextOmni, DEFAULT_FOCUS_OMNI_CHORD);
+  claimIfRebound(nextOmniInput, DEFAULT_FOCUS_OMNI_INPUT_CHORD);
+  claimIfRebound(nextFb, DEFAULT_OPEN_FEEDBACK_CHORD);
+  for (let i = 0; i < VIEW_SLOT_NUMBERS.length; i++) {
+    claimIfRebound(nextSlots[i]!, DEFAULT_VIEW_SLOT_CHORDS[i]!);
+  }
+  for (const canon of Object.values(custom)) {
+    claimedFirstStrokes.add(firstStrokeKey(canon));
+  }
+  for (let i = 0; i < VIEW_SLOT_NUMBERS.length; i++) {
+    const def = DEFAULT_VIEW_SLOT_CHORDS[i]!;
+    if (nextSlots[i] === def && claimedFirstStrokes.has(firstStrokeKey(def))) {
+      nextSlots[i] = '';
     }
   }
 
@@ -961,29 +1060,42 @@ export function resolveWorkbenchKeymap(overrides?: ShortcutOverrides): ResolvedW
   const users: string[] = [];
   let needsSingleKeyPrefix = preset !== 'minimal';
 
-  const pushUserBinding = (chord: string, command: string): void => {
+  const pushUserBinding = (chord: string, command: string, baseWhen?: string): void => {
     const hasMod = chordHasPrimaryMod(chord);
     if (!hasMod) needsSingleKeyPrefix = true;
     users.push(chord);
+    const when = hasMod ? baseWhen : `!focus.editable && ${baseWhen ?? '!focus.capture'}`;
     regs.push({
       chord,
       command,
       layer: 'user',
-      ...(hasMod ? {} : { when: '!focus.editable && !focus.capture' }),
+      ...(when ? { when } : {}),
     });
   };
 
-  for (const [next, def, cmd] of [
+  const builtinEntries: ReadonlyArray<readonly [string, string, string, string?]> = [
     [nextOmni, DEFAULT_FOCUS_OMNI_CHORD, 'workbench.omnibox.focus'],
     [nextOmniInput, DEFAULT_FOCUS_OMNI_INPUT_CHORD, 'omnibox.focus'],
     [nextFb, DEFAULT_OPEN_FEEDBACK_CHORD, 'workbench.feedback.open'],
-  ] as const) {
+    ...VIEW_SLOT_NUMBERS.map((slot, i) => [
+      nextSlots[i]!,
+      DEFAULT_VIEW_SLOT_CHORDS[i]!,
+      `${VIEW_SLOT_CMD_PREFIX}${slot}`,
+      VIEW_SLOT_WHEN,
+    ] as const),
+  ];
+  for (const [next, def, cmd, baseWhen] of builtinEntries) {
     if (next !== def) {
       regs.push({ chord: def, command: null, layer: 'user' });
-      if (next) pushUserBinding(next, cmd);
+      if (next) pushUserBinding(next, cmd, baseWhen);
     } else {
       builtins.push(def);
-      regs.push({ chord: def, command: cmd, layer: 'plugin' });
+      regs.push({ chord: def, command: cmd, layer: 'plugin', ...(baseWhen ? { when: baseWhen } : {}) });
+    }
+  }
+  if (unbindAllSlots && preset !== 'minimal') {
+    for (const slot of VIEW_SLOT_NUMBERS) {
+      regs.push({ chord: `g ${slot}`, command: null, layer: 'user' });
     }
   }
 
@@ -999,6 +1111,7 @@ export function resolveWorkbenchKeymap(overrides?: ShortcutOverrides): ResolvedW
     focusOmniChord: nextOmni,
     focusOmniInputChord: nextOmniInput,
     openFeedbackChord: nextFb,
+    viewSlotChords: Object.freeze(nextSlots),
     builtinChords,
     userChords,
     allChords,
@@ -1015,6 +1128,7 @@ export interface WorkbenchBackend {
     readonly body: string;
     readonly mentions: readonly string[];
     readonly attachments: readonly OmniboxAttachment[];
+    readonly channel?: string;
     readonly sourceView?: string;
   }): Promise<CommitReplyOutcome>;
   uploadBlob(file: File, signal?: AbortSignal): Promise<OmniboxAttachment>;
@@ -1122,6 +1236,8 @@ export interface WorkbenchInspectSnapshot {
   readonly pendingRestartKeys: readonly string[];
   readonly disabledPlugins: readonly string[];
   readonly drivables: ReturnType<DrivableRegistry['enumerate']>;
+  readonly queue: QueueStats;
+  readonly viewLifecycle: WorkbenchViewLifecycleSnapshot;
 }
 
 /** Store sync delta or resync event broadcast to workbench plugin subscribers. */
@@ -1307,6 +1423,7 @@ export interface WorkbenchHandle {
   readonly widgets: WidgetRegistry;
   readonly constructions: WorkbenchConstructHost;
   readonly frameBridge: FrameHostBridge;
+  readonly queue: Queue;
   readonly state: StateController;
   readonly bottombar: MountedWorkbenchBottombar;
   readonly omnibox: MountedWorkbenchOmnibox;
@@ -1776,6 +1893,11 @@ const ESCAPE_OVERLAY_SELECTOR = [
   'dialog[open]',
   '.imp-wb-attach-picker[data-state="open"]',
 ].join(',');
+
+const VIEW_SWITCH_MODAL_SELECTOR =
+  'dialog[open],imp-dialog[open],imp-confirm-gate[open],imp-sheet[open][aria-modal="true"],imp-drawer[open][aria-modal="true"]';
+const VIEW_SWITCH_BLOCK_TARGET_SELECTOR =
+  '[data-focus-capture]:not([data-focus-capture="false"]),[data-shortcut-capture]:not([data-shortcut-capture="false"]),[aria-modal="true"],dialog[open],imp-confirm-gate';
 
 /** Returns active non-filter `detailParam` / `unwindParams` keys for a `[[ui.pages]]` route (or headless `thread`). */
 export function collectPageEscapeUnwindKeys(
@@ -3239,6 +3361,88 @@ function pageScopeFromParams(page: WorkbenchPageDescriptor | undefined, p: Reado
   return normalizePageScopeValue(page, p[page.scopeParam]);
 }
 
+export interface WorkbenchComposerRouteScope {
+  readonly onComposerPage: boolean;
+  readonly thread: string;
+  readonly scopeParam: string;
+  readonly scopeValue: string;
+  readonly omniDraftKey: string;
+  readonly defaultChannel: string;
+}
+
+const isThreadSplitPage = (pg: WorkbenchPageDescriptor): boolean =>
+  pg.layout === 'split' && pg.detailParam === 'thread';
+
+const isComposerCandidatePage = (pg: WorkbenchPageDescriptor): boolean =>
+  pg.mode === 'module' && (isThreadSplitPage(pg) || pg.scopeParam === 'channel');
+
+const isEligibleDeferredModule = (
+  e: WorkbenchPluginEntry,
+  dis: ReadonlySet<string>,
+  isAssetUrl: (url: string) => boolean,
+): e is WorkbenchPluginEntry & { readonly entryUrl: string } =>
+  e.name !== 'workbench' && !dis.has(e.name) && isFirstPartyPluginEntry(e) && !!e.entryUrl && isAssetUrl(e.entryUrl);
+
+function resolveDeferredPlugins(
+  entries: readonly WorkbenchPluginEntry[],
+  disabled: readonly string[],
+  settled: ReadonlySet<string>,
+  isAssetUrl: (url: string) => boolean,
+  match: (entry: WorkbenchPluginEntry) => boolean,
+): readonly string[] {
+  const ds = new Set(disabled);
+  return Object.freeze(
+    entries
+      .filter((e) => !settled.has(e.name) && isEligibleDeferredModule(e, ds, isAssetUrl) && match(e))
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b)),
+  );
+}
+
+/** Lists unsettled, enabled first-party plugins declaring composer-capable module page metadata. */
+export function resolveDeferredComposerPlugins(
+  entries: readonly WorkbenchPluginEntry[],
+  disabled: readonly string[],
+  settled: ReadonlySet<string>,
+  isAssetUrl: (url: string) => boolean,
+): readonly string[] {
+  return resolveDeferredPlugins(entries, disabled, settled, isAssetUrl, (e) =>
+    Boolean(e.pages?.some(isComposerCandidatePage)),
+  );
+}
+
+/** Lists unsettled, enabled first-party plugins opted into `[ui.omnibox].enabled = true`. */
+export function resolveDeferredOmniboxPlugins(
+  entries: readonly WorkbenchPluginEntry[],
+  disabled: readonly string[],
+  settled: ReadonlySet<string>,
+  isAssetUrl: (url: string) => boolean,
+): readonly string[] {
+  return resolveDeferredPlugins(entries, disabled, settled, isAssetUrl, (e) => e.omnibox?.enabled === true);
+}
+
+/** Scopes omnibox thread, draft key, and default channel strictly to the active composer's page. */
+export function resolveComposerRouteScope(
+  p: Readonly<Record<string, string | undefined>> & { readonly view: string },
+  reg: WorkbenchPageRegistry,
+  comp: Pick<WorkbenchComposerContribution, 'targetPageId' | 'detailParam' | 'scopeParam'> | null | undefined,
+): WorkbenchComposerRouteScope {
+  const cpg = (comp ? reg.byId.get(comp.targetPageId) : undefined)
+    ?? reg.pages.find(isThreadSplitPage);
+  const targetPageId = comp?.targetPageId ?? cpg?.id ?? '';
+  const onComposerPage = Boolean(targetPageId) && p.view === targetPageId;
+  const dk = comp?.detailParam ?? cpg?.detailParam ?? '';
+  const sk = comp?.scopeParam ?? cpg?.scopeParam ?? '';
+  const thread = onComposerPage && dk ? (p[dk] ?? '').trim() : '';
+  const rawScope = onComposerPage && sk ? normalizePageScopeValue(cpg, p[sk]) : '';
+  const scopeValue = sk === 'channel' && rawScope.toLowerCase() === DEFAULT_COMPOSER_CHANNEL ? '' : rawScope;
+  const omniDraftKey = scopeValue ? (sk === 'channel' ? `channel:${scopeValue}` : `omni:${sk}:${scopeValue}`) : 'omni';
+  const defaultChannel = sk === 'channel' && scopeValue
+    ? (normalizeChannelId(scopeValue) ?? DEFAULT_COMPOSER_CHANNEL)
+    : DEFAULT_COMPOSER_CHANNEL;
+  return Object.freeze({ onComposerPage, thread, scopeParam: sk, scopeValue, omniDraftKey, defaultChannel });
+}
+
 function viewFilterBucketKey(page: WorkbenchPageDescriptor | undefined, view: WorkbenchViewId, scopeValue = ''): string {
   if (!page?.scopeParam) return view;
   const sc = normalizePageScopeValue(page, scopeValue).toLowerCase();
@@ -3748,9 +3952,9 @@ export function createWorkbenchViewFilterStore(
       }
 
       // Preserve the active composer's open `detailParam` (e.g. `thread`) across in-session
-      // cross-page transitions so reply targeting and drafts stay
-      // intact while `serializeWorkbenchParams` omits unowned params from non-owner URLs.
-      // Navigating back to `composerTarget.pageId` clears it above unless explicitly patched.
+      // cross-page transitions while `serializeWorkbenchParams` omits unowned params from
+      // non-owner URLs and `resolveComposerRouteScope` keeps omnibox targeting scoped to
+      // `composerTarget.pageId`. Navigating back clears it above unless explicitly patched.
       const composerTarget = opts.getComposerTarget?.();
       if (
         composerTarget
@@ -5369,14 +5573,16 @@ function createLazyDraftStore(cfg: {
   readonly onRemoteUpdate: (key: string) => void;
   readonly onNonEmpty?: () => void;
 }): DraftStore {
-  const build = (m: LazyOmniboxModule, limit: number): DraftStore => m.createDraftStore(
+  const build = (m: LazyOmniboxModule, limit: number, reuseChan: BroadcastChannel | null = null): DraftStore => m.createDraftStore(
     cfg.custom ?? m.createBrowserDraftPersistence({
       cache: cfg.cache,
       instanceId: cfg.instanceId,
       principalHash: cfg.principalHash,
       storeId: cfg.storeId,
       ready: cfg.ready,
-      ...(cfg.liveSync ? {} : { channelFactory: null }),
+      ...(cfg.liveSync
+        ? (reuseChan ? { channelFactory: () => reuseChan } : {})
+        : { channelFactory: null }),
     }),
     { limit, isKeyLocked: cfg.isKeyLocked, onRemoteUpdate: cfg.onRemoteUpdate },
   );
@@ -5395,6 +5601,9 @@ function createLazyDraftStore(cfg: {
     for (const fn of [...subs]) { try { fn(reason, key); } catch { /* ignore listener error */ } }
   };
   let unsubReal: (() => void) | null = null;
+  let earlyChan: BroadcastChannel | null = null;
+  let earlyHandler: ((ev: MessageEvent) => void) | null = null;
+  const pendingRemote = new Map<string, unknown>();
   if (cfg.custom) {
     for (const [k, v] of Object.entries(cfg.custom.loadSync())) {
       if (v && (v.text || v.attachments.length > 0)) mem.set(k, v);
@@ -5403,7 +5612,11 @@ function createLazyDraftStore(cfg: {
   const attach = (m: LazyOmniboxModule): DraftStore | null => {
     if (disposed) return null;
     if (!real) {
-      real = build(m, limit);
+      const replayChan = earlyChan;
+      if (earlyChan && earlyHandler) earlyChan.removeEventListener('message', earlyHandler);
+      earlyChan = null;
+      earlyHandler = null;
+      real = build(m, limit, replayChan);
       if (clearedBeforeAttach) { clearedBeforeAttach = false; real.clearMemory(); }
       for (const [k, v] of ops.splice(0)) {
         if (v) real.set(k, v); else real.clear(k);
@@ -5411,6 +5624,16 @@ function createLazyDraftStore(cfg: {
       if (wantFlush) { wantFlush = false; real.flush(); }
       mem.clear();
       unsubReal = real.subscribe(notify);
+      notify('hydrate');
+      if (replayChan && pendingRemote.size > 0 && typeof MessageEvent === 'function') {
+        const queued = [...pendingRemote.values()];
+        pendingRemote.clear();
+        for (const data of queued) {
+          replayChan.dispatchEvent(new MessageEvent('message', { data }));
+        }
+      } else {
+        pendingRemote.clear();
+      }
     }
     return real;
   };
@@ -5434,6 +5657,20 @@ function createLazyDraftStore(cfg: {
         || (Array.isArray(v['attachments']) && v['attachments'].length > 0);
     });
   };
+  if (!cfg.custom && cfg.liveSync && typeof BroadcastChannel === 'function') {
+    try {
+      const ch = new BroadcastChannel(draftsChannelName(cfg.instanceId, cfg.principalHash, cfg.storeId));
+      earlyHandler = (ev: MessageEvent): void => {
+        if (disposed || !isRecord(ev.data) || typeof ev.data['key'] !== 'string' || ev.data['key'] === FEEDBACK_DRAFT_KEY) return;
+        const key = ev.data['key'];
+        if (ev.data['draft'] === null && mem.size === 0 && ops.length === 0 && !pendingRemote.has(key)) return;
+        if (pendingRemote.has(key) || pendingRemote.size < DEFAULT_DRAFT_LIMIT) pendingRemote.set(key, ev.data);
+        void ensure().catch(() => undefined);
+      };
+      ch.addEventListener('message', earlyHandler);
+      earlyChan = ch;
+    } catch { /* ignore unavailable BroadcastChannel */ }
+  }
   const bootEpoch = clearEpoch;
   void checkSaved().then((has) => {
     if (has && !disposed && clearEpoch === bootEpoch) {
@@ -5463,6 +5700,7 @@ function createLazyDraftStore(cfg: {
     },
     clearMemory: () => {
       clearEpoch += 1;
+      pendingRemote.clear();
       const r = syncReal();
       if (r) { r.clearMemory(); return; }
       const had = mem.size > 0 || ops.length > 0;
@@ -5483,7 +5721,22 @@ function createLazyDraftStore(cfg: {
         await r.hydrateAsync(fn);
       }
     },
-    dispose: () => { disposed = true; ops.length = 0; mem.clear(); unsubReal?.(); unsubReal = null; subs.clear(); real?.dispose(); },
+    dispose: () => {
+      disposed = true;
+      ops.length = 0;
+      pendingRemote.clear();
+      mem.clear();
+      if (earlyChan) {
+        if (earlyHandler) earlyChan.removeEventListener('message', earlyHandler);
+        try { earlyChan.close(); } catch { /* ignore */ }
+        earlyChan = null;
+        earlyHandler = null;
+      }
+      unsubReal?.();
+      unsubReal = null;
+      subs.clear();
+      real?.dispose();
+    },
   };
 }
 
@@ -5519,7 +5772,7 @@ function createLazyWorkbenchPageSearch(
           clearPendingStrip();
           watchAc.abort();
           real = m.createWorkbenchPageSearch(opts);
-          const stop = effect(() => { openSig.value = real!.open.value; activeSig.value = real!.activeActionId.value; });
+          const stop = effect(() => { openSig.value = real!.open.value; activeSig.value = real!.activeActionId.value; }, { lane: 'P0' });
           opts.signal.addEventListener('abort', stop, { once: true });
           for (const fn of ops.splice(0)) fn(real);
         }
@@ -6844,6 +7097,12 @@ export function createHttpWorkbenchBackend(
       } catch (err) {
         return { ok: false, retryable: false, status: 400, message: err instanceof Error ? err.message : 'Invalid source_view' };
       }
+      let channel: string | undefined;
+      try {
+        channel = parseOptionalChannelId(input.channel);
+      } catch (err) {
+        return { ok: false, retryable: false, status: 400, message: err instanceof Error ? err.message : 'Invalid channel' };
+      }
       const attLines = input.attachments.map((a) => {
         const url = `/api/blobs/${a.blobId}`;
         const mime = a.mime.split(';')[0]?.trim().toLowerCase() ?? '';
@@ -6858,6 +7117,7 @@ export function createHttpWorkbenchBackend(
         body: fullBody,
         to: [...input.mentions],
         client_op_id: input.clientOpId,
+        ...(channel !== undefined ? { channel } : {}),
         ...(sourceView !== undefined ? { source_view: sourceView } : {}),
       };
       if (input.target.kind === 'thread') {
@@ -7740,12 +8000,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (comp?.detailParam && reg.byId.has(comp.targetPageId)) {
       return { pageId: comp.targetPageId, detailParam: comp.detailParam };
     }
-    for (const pg of reg.pages) {
-      if (pg.layout === 'split' && pg.detailParam === 'thread') {
-        return { pageId: pg.id, detailParam: 'thread' };
-      }
-    }
-    return null;
+    const pg = reg.pages.find(isThreadSplitPage);
+    return pg ? { pageId: pg.id, detailParam: 'thread' } : null;
   };
   const findTaskDetailPage = (): { readonly pageId: string; readonly detailParam: 'task' } | null => {
     const disabledSet = new Set(disabledPlugins.peek());
@@ -7810,7 +8066,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
   const liveApprSig = signal<number | null>(null);
   const badgeCache = new Map<string, { readonly title: string; readonly indicator: ReadonlySignal<ChromeIndicator | null> }>();
-  const pageHookStacks = signal<readonly { readonly plugin: string; readonly hook: WorkbenchPageRuntimeHook }[]>(Object.freeze([]));
+  const draftsCount = signal(0);
+  const draftsIndicator = computed(() => formatDraftsNavIndicator(draftsCount.value));
+  const pageHookStacks = signal<readonly { readonly plugin: string; readonly hook: WorkbenchPageRuntimeHook }[]>(
+    Object.freeze([
+      Object.freeze({
+        plugin: 'workbench',
+        hook: Object.freeze({ id: DRAFTS_PAGE_ID, indicator: draftsIndicator }),
+      }),
+    ]),
+  );
   const rawPluginPageHooks = computed<ReadonlyMap<string, WorkbenchPageRuntimeHook>>(() => {
     const disabledSet = new Set(disabledPlugins.value);
     const reg = pageRegistry.value;
@@ -7994,13 +8259,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (cur === null || isFullSettingsSnapshot(cur)) {
       if (settingsFullSnapshot.peek() !== cur) settingsFullSnapshot.value = cur;
     }
-  });
+  }, { lane: 'P0' });
   const stopSyncFullSettingsBack = effect(() => {
     const full = settingsFullSnapshot.value;
     if (full !== null && settingsSnapshot.peek() !== full && isFullSettingsSnapshot(settingsSnapshot.peek())) {
       settingsSnapshot.value = full;
     }
-  });
+  }, { lane: 'P0' });
   ac.signal.addEventListener('abort', () => { stopSyncFullSettings(); stopSyncFullSettingsBack(); }, { once: true });
   const userNameMetaEl = doc.querySelector('meta[name="imp-user-name"]');
   const viewerFromHeader = userNameMetaEl?.getAttribute('data-source') === 'header';
@@ -8044,8 +8309,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const principalHash = isStaticShell && !userNameMetaEl && !inlinePluginManifest?.userName && bootSession?.principalHash
     ? bootSession.principalHash
     : computePrincipalHash(initialUserNameMeta, authRequired);
+  let bottombarRef: MountedWorkbenchBottombar | null = null;
+  let badgeCacheDisabled = false;
   const badgeCacheKey = `imp-ui-v2:badges:${instanceId}:${principalHash}:${storeId}`;
-  const clearBadgeCache = (): void => {
+  const clearBadgeCache = (clearOpts?: { readonly disable?: boolean }): void => {
+    if (clearOpts?.disable) badgeCacheDisabled = true;
+    bottombarRef?.clearSeededBadges(clearOpts);
     try { safeLocalStorage?.removeItem(badgeCacheKey); } catch { /* ignore */ }
   };
   let knownSchemaVersion = initialSchemaMeta ?? bootSession?.schemaVersion ?? 1;
@@ -8292,8 +8561,32 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const pluginsSettled = signal<boolean>(options.loadPlugins === false);
   const activePluginsSettled = signal<boolean>(options.loadPlugins === false);
   const settledPluginNames = signal<ReadonlySet<string>>(new Set());
+  const isPluginAssetUrl = (u: string): boolean => client.isPluginAssetUrl(u);
+  const deferredComposerPlugins = computed<readonly string[]>(() =>
+    options.loadPlugins === false
+      ? Object.freeze([])
+      : resolveDeferredComposerPlugins(
+          manifestEntries.value,
+          disabledPlugins.value,
+          settledPluginNames.value,
+          isPluginAssetUrl,
+        ),
+  );
+  const composerPending = computed<boolean>(
+    () => activeComposer.value === null && deferredComposerPlugins.value.length > 0,
+  );
   let promotePluginForView: ((viewId: string) => void) | null = null;
   let ensurePluginLoadedRef: ((pluginName: string) => Promise<boolean>) | null = null;
+  let ensureComposerRef: (() => Promise<boolean>) | null = null;
+  let ensureOmniboxPluginsRef: (() => Promise<boolean>) | null = null;
+  let lazyComposerPromoted = false;
+  let channelsReadyDone = false;
+  let channelsReadyInflight: Promise<void> | null = null;
+  const kickComposer = (): void => {
+    if (composerPending.peek() || (options.loadPlugins !== false && !manifestHydrated.peek())) {
+      void ensureComposerRef?.();
+    }
+  };
   let isPluginLoadedRef: ((pluginName: string) => boolean) | null = null;
   let warmPluginForView: ((viewId: string) => void) | null = null;
   let warmPluginForCommand: ((commandId: string) => void) | null = null;
@@ -8304,6 +8597,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let versionsDirty = false;
   let resetSettingsRemoteStateRef: ((wipeLive: boolean) => void) | null = null;
   let invalidateProvidersCacheRef: ((clearEntry: boolean) => void) | null = null;
+  let reconcileManifestRef: (() => Promise<void>) | null = null;
   let primeSettingsAuxRef: (() => Promise<void>) | null = null;
   let resetKeepAliveDetailsRef: ((remountActive?: boolean) => void) | null = null;
   let resetAttachmentRecentsRef: (() => void) | null = null;
@@ -8410,6 +8704,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const focusOmniChord = signal<string>(DEFAULT_FOCUS_OMNI_CHORD);
   const focusOmniInputChord = signal<string>(DEFAULT_FOCUS_OMNI_INPUT_CHORD);
   const openFeedbackChord = signal<string>(DEFAULT_OPEN_FEEDBACK_CHORD);
+  const viewSlotChords = signal<readonly string[]>(DEFAULT_VIEW_SLOT_CHORDS);
   const userBindings = signal<Readonly<Record<string, string>>>(Object.freeze({}));
 
   const recentErrors: string[] = [];
@@ -8418,6 +8713,195 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (!clean) return;
     if (recentErrors.length >= MAX_RECENT_ERRORS) recentErrors.shift();
     recentErrors.push(clean);
+  };
+
+  // Global P0/P1/P2 frame scheduler & 3-state view lifecycle (specs/instant-local-ui.md M1.4).
+  const errStr = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+  const sw = win as (Window & {
+    requestIdleCallback?: (cb: (d: IdleDeadlineLike) => void, opts?: { readonly timeout: number }) => number;
+    cancelIdleCallback?: (id: number) => void;
+    navigator?: Navigator & { scheduling?: { isInputPending?: () => boolean } };
+  }) | null;
+  const frameQueue = createQueue({
+    idleSliceMs: 8, idleFallbackMs: 48, idleTimeoutMs: 1_200,
+    host: {
+      ...(win?.requestAnimationFrame ? { requestAnimationFrame: (cb) => win.requestAnimationFrame(cb) } : {}),
+      ...(win?.cancelAnimationFrame ? { cancelAnimationFrame: (id) => win.cancelAnimationFrame(id) } : {}),
+      requestIdleCallback: sw?.requestIdleCallback
+        ? (cb, o) => (sw.requestIdleCallback ? sw.requestIdleCallback(cb, o) : (setTimeout(() => cb({ didTimeout: false, timeRemaining: () => 8 }), 48) as unknown as number))
+        : undefined,
+      cancelIdleCallback: sw?.cancelIdleCallback
+        ? (id) => (sw.cancelIdleCallback ? sw.cancelIdleCallback(id) : clearTimeout(id))
+        : undefined,
+      isHidden: () => doc.visibilityState === 'hidden',
+      onVisibilityChange: (cb) => (doc.addEventListener ? (doc.addEventListener('visibilitychange', cb), () => doc.removeEventListener('visibilitychange', cb)) : () => {}),
+      isInputPending: () => { try { return Boolean(sw?.navigator?.scheduling?.isInputPending?.()); } catch { return false; } },
+    },
+    onError: (e, l, p) => pushError(`queue ${l}${p ? ` (${p})` : ''}: ${errStr(e)}`),
+  });
+  const viewLifecycle = createWorkbenchViewLifecycle();
+  const paneToPage = new Map<string, string>();
+  const pageToPanes = new Map<string, Set<string>>();
+  const pausedFx = new Map<string, Map<string | RunnableEffect, RunnableEffect>>();
+  const inflightFx = new Map<string, Set<RunnableEffect>>();
+  const wrappedFx = new WeakMap<RunnableEffect, RunnableEffect>();
+  const pausedAnims = new Map<string, Animation[]>();
+  const frozenSnapshots = new Map<string, WorkbenchViewSnapshotInput>();
+  const lastExtra = new Map<string, JsonValue>();
+  const lastActiveParamsByPage = new Map<string, WorkbenchParams>();
+  const dirtyParamPanes = new Set<string>();
+  const leavingPages = new Set<string>();
+  const pendingResume = new Set<string>();
+  let curLifecycleActive: string | null = null;
+  let activeMountPageId: string | null = null;
+  let activeMountSignal: AbortSignal | null = null;
+  let p0Depth = 0;
+  let p0Input = false;
+  let inResizeSync = false;
+
+  const runP0 = <T,>(fn: () => T): T => {
+    p0Depth++;
+    try { return fn(); } finally { if (!--p0Depth && leavingPages.size) leavingPages.clear(); }
+  };
+  const onP0Input = (): void => {
+    if (ac.signal.aborted || p0Input) return;
+    p0Input = true;
+    queueMicrotask(() => { p0Input = false; });
+  };
+  for (const ev of ['keydown', 'beforeinput', 'input', 'click', 'change', 'submit']) {
+    doc.addEventListener?.(ev, onP0Input, { capture: true, passive: true, signal: ac.signal });
+  }
+  const slotPids = (w: string): [string, string] => [`slot:${w}`, `slot:${w}:${w}`];
+  const registerSlotPanes = (pg: string, w: string): void => {
+    let s = pageToPanes.get(pg);
+    if (!s) pageToPanes.set(pg, (s = new Set()));
+    for (const pid of slotPids(w)) {
+      const prev = paneToPage.get(pid);
+      if (prev && prev !== pg) pageToPanes.get(prev)?.delete(pid);
+      paneToPage.set(pid, pg); s.add(pid);
+    }
+  };
+  const unregisterSlotPanes = (w: string): void => {
+    for (const pid of slotPids(w)) {
+      frameQueue.cancelPane(pid); dirtyParamPanes.delete(pid);
+      const prev = paneToPage.get(pid);
+      if (!prev) continue;
+      paneToPage.delete(pid);
+      const s = pageToPanes.get(prev);
+      s?.delete(pid);
+      if (s && !s.size) pageToPanes.delete(prev);
+    }
+  };
+  const runInViewSlotScope = <T,>(pg: string | null, id: string, sig: AbortSignal, fn: () => T): T => {
+    const pp = activeMountPageId;
+    const ps = activeMountSignal;
+    activeMountPageId = pg; activeMountSignal = pg ? sig : null;
+    try {
+      return !pg || sig.aborted ? fn() : createScope({
+        signal: sig, owner: { id, onError: (e) => pushError(`slot ${id}: ${errStr(e)}`) },
+      }).run(fn);
+    } finally { activeMountPageId = pp; activeMountSignal = ps; }
+  };
+  const deferFx = (pg: string, e: RunnableEffect): void => {
+    if (e.disposed) return;
+    let b = pausedFx.get(pg);
+    if (!b) pausedFx.set(pg, (b = new Map()));
+    b.set(e.key !== undefined ? `${e.paneId ?? ''}\0${e.key}` : e, e);
+    viewLifecycle.markDirty(pg);
+  };
+  const wrapFx = (e: RunnableEffect): RunnableEffect => {
+    let w = wrappedFx.get(e);
+    if (!w) {
+      wrappedFx.set(e, (w = {
+        lane: e.lane, paneId: e.paneId, key: e.key,
+        get disposed() { return e.disposed; },
+        run() {
+          const pg = e.paneId ? paneToPage.get(e.paneId) : undefined;
+          if (pg) { inflightFx.get(pg)?.delete(e); if (viewLifecycle.isWarmFrozen(pg)) { deferFx(pg, e); return; } }
+          e.run();
+        },
+      }));
+    }
+    return w;
+  };
+  const baseSched = frameQueue.createEffectScheduler({ install: false });
+  const wbSched: EffectScheduler = {
+    schedule(e) {
+      if (ac.signal.aborted || e.disposed) return;
+      const pg = e.paneId ? paneToPage.get(e.paneId) : undefined;
+      if (pg && viewLifecycle.isWarmFrozen(pg) && !leavingPages.has(pg)) { deferFx(pg, e); return; }
+      if (e.lane === 'P0' || ((p0Depth || p0Input) && e.lane !== 'P2')) {
+        frameQueue.schedule('P0', () => { if (!e.disposed) e.run(); }, e.key !== undefined ? { paneId: e.paneId, key: e.key } : { paneId: e.paneId });
+        return;
+      }
+      if (pg) {
+        let s = inflightFx.get(pg);
+        if (!s) inflightFx.set(pg, (s = new Set()));
+        s.add(e);
+        baseSched.schedule(wrapFx(e));
+      } else baseSched.schedule(e);
+    },
+  };
+  const prevSched = setEffectScheduler(wbSched);
+  let schedOff = false;
+  const detachEffectScheduler = (): void => {
+    if (schedOff) return;
+    schedOff = true;
+    const c = setEffectScheduler(prevSched);
+    if (c !== wbSched) setEffectScheduler(c);
+    baseSched.detach();
+  };
+
+  interface BufferedViewDelta {
+    resync: Extract<WorkbenchStoreDeltaEvent, { readonly kind: 'resync' }> | null;
+    storeId: string | undefined;
+    txSeq: number;
+    lastSeq: number;
+    ops: Map<string, SyncDeltaOp>;
+    seq: number;
+    echoed: Set<string>;
+  }
+  const MAX_BUFFERED_VIEW_OPS = 256;
+  const bufferedDeltaFlushers = new Map<() => void, { readonly pageOf: () => string | null; readonly clear: () => void }>();
+  const recordBufferedDelta = (cur: BufferedViewDelta | null, ev: WorkbenchStoreDeltaEvent): BufferedViewDelta => {
+    const mkR = (r: Extract<WorkbenchStoreDeltaEvent, { readonly kind: 'resync' }>): BufferedViewDelta => ({
+      resync: r, storeId: r.storeId, txSeq: 0, lastSeq: 0, ops: new Map(), seq: 0, echoed: new Set(),
+    });
+    const gap = (): BufferedViewDelta => mkR({ kind: 'resync', ...(ev.storeId !== undefined ? { storeId: ev.storeId } : {}), reason: 'gap_exceeded' });
+    if (ev.kind === 'resync') return mkR(ev);
+    if (cur?.resync) return cur;
+    if (cur && cur.storeId !== ev.storeId) return gap();
+    const b: BufferedViewDelta = cur ?? { resync: null, storeId: ev.storeId, txSeq: ev.txSeq, lastSeq: ev.lastSeq, ops: new Map(), seq: 0, echoed: new Set() };
+    b.txSeq = Math.max(b.txSeq, ev.txSeq); b.lastSeq = Math.max(b.lastSeq, ev.lastSeq);
+    for (const o of ev.echoedOpIds ?? []) if (b.echoed.size < MAX_BUFFERED_VIEW_OPS) b.echoed.add(o);
+    const put = (k: string, op: SyncDeltaOp, pfx?: string): void => {
+      b.ops.delete(k);
+      if (pfx) for (const x of b.ops.keys()) if (x.startsWith(pfx)) b.ops.delete(x);
+      b.ops.set(k, op);
+    };
+    for (const op of ev.ops) {
+      if (op.kind === 'put_node' || op.kind === 'delete_node') {
+        const id = op.kind === 'put_node' ? op.node.id : op.id;
+        b.ops.delete(`nt:${id}`); put(`n:${id}`, op, `np:${id}\0`);
+      } else if (op.kind === 'set_tags') put(`nt:${op.id}`, op);
+      else if (op.kind === 'patch_node') b.ops.set(`np:${op.id}\0${++b.seq}`, op);
+      else if (op.kind === 'put_edge') put(`e:${op.edge.src}\0${op.edge.dst}\0${op.edge.kind}`, op);
+      else if (op.kind === 'delete_edge') put(`e:${op.src}\0${op.dst}\0${op.edgeKind ?? '*'}`, op);
+      else if (op.kind === 'table_put' || op.kind === 'table_delete') {
+        const tk = op.kind === 'table_put' ? `${op.row.table}\0${op.row.pk}` : `${op.table}\0${op.pk}`;
+        put(`t:${tk}`, op, `tp:${tk}\0`);
+      } else b.ops.set(op.kind === 'table_patch' ? `tp:${op.table}\0${op.pk}\0${++b.seq}` : `ev:${++b.seq}`, op);
+      if (b.ops.size > MAX_BUFFERED_VIEW_OPS) return gap();
+    }
+    return b;
+  };
+  const clearBufferedViewEvents = (pg?: string): void => {
+    for (const m of bufferedDeltaFlushers.values()) if (pg === undefined || m.pageOf() === pg) m.clear();
+  };
+  const clearViewSnaps = (): void => {
+    viewLifecycle.clearSnapshots();
+    frozenSnapshots.clear(); lastExtra.clear(); lastActiveParamsByPage.clear();
+    clearBufferedViewEvents();
   };
 
   const confirmSeal: ConfirmSeal = createConfirmSeal();
@@ -8504,28 +8988,75 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const agentQuotaDigests = new Map<string, string>();
   const storeDeltaListeners = new Set<(ev: WorkbenchStoreDeltaEvent) => void>();
   const storeDeltaTables = new Map<string, number>();
-  const subscribeStoreDelta: SubscribeStoreDelta = (listener, sig, tables) => {
+  const subscribeStoreDeltaScoped = (
+    listener: (ev: WorkbenchStoreDeltaEvent) => void,
+    sig: AbortSignal | undefined,
+    tables: readonly string[] | undefined,
+    paneId?: string,
+  ): (() => void) => {
     if (ac.signal.aborted || sig?.aborted) return () => {};
-    storeDeltaListeners.add(listener);
+    const boundPage = !paneId && sig && (sig === activeMountSignal || sig !== ac.signal) ? activeMountPageId : null;
+    const pageOf = (): string | null => (paneId ? (paneToPage.get(paneId) ?? null) : boundPage);
+    let pending: BufferedViewDelta | null = null;
+    const flush = (): void => {
+      const buf = pending;
+      pending = null;
+      if (!buf || ac.signal.aborted || sig?.aborted) return;
+      try {
+        if (buf.resync) {
+          listener(buf.resync);
+        } else if (buf.ops.size > 0 || buf.echoed.size > 0) {
+          listener({
+            kind: 'delta',
+            ...(buf.storeId !== undefined ? { storeId: buf.storeId } : {}),
+            txSeq: buf.txSeq,
+            lastSeq: buf.lastSeq,
+            ops: [...buf.ops.values()],
+            ...(buf.echoed.size > 0 ? { echoedOpIds: [...buf.echoed] } : {}),
+          });
+        }
+      } catch {
+        // Keep plugin delta subscribers isolated from the shell transport loop.
+      }
+    };
+    const wrapped = (ev: WorkbenchStoreDeltaEvent): void => {
+      const pg = pageOf();
+      if (pg && viewLifecycle.isWarmFrozen(pg)) {
+        pending = recordBufferedDelta(pending, ev);
+        viewLifecycle.markDirty(pg);
+        return;
+      }
+      listener(ev);
+    };
+    if (paneId || boundPage) {
+      bufferedDeltaFlushers.set(flush, { pageOf, clear: () => { pending = null; } });
+    }
+    storeDeltaListeners.add(wrapped);
     const watched = tables?.length ? [...new Set(tables)] : [];
     for (const tb of watched) storeDeltaTables.set(tb, (storeDeltaTables.get(tb) ?? 0) + 1);
     let done = false;
     const remove = (): void => {
       if (done) return;
       done = true;
-      storeDeltaListeners.delete(listener);
+      pending = null;
+      bufferedDeltaFlushers.delete(flush);
+      storeDeltaListeners.delete(wrapped);
       for (const tb of watched) {
         const n = (storeDeltaTables.get(tb) ?? 1) - 1;
         if (n <= 0) storeDeltaTables.delete(tb);
         else storeDeltaTables.set(tb, n);
       }
       sig?.removeEventListener('abort', remove);
+      ac.signal.removeEventListener('abort', remove);
     };
     sig?.addEventListener('abort', remove, { once: true });
     ac.signal.addEventListener('abort', remove, { once: true });
     return remove;
   };
+  const subscribeStoreDelta: SubscribeStoreDelta = (listener, sig, tables) =>
+    subscribeStoreDeltaScoped(listener, sig, tables);
   const notifyStoreDeltaListeners = (ev: WorkbenchStoreDeltaEvent): void => {
+    if (ev.kind === 'resync' || ev.ops.length > 0) viewLifecycle.markHibernatedDirty();
     if (storeDeltaListeners.size === 0) return;
     for (const fn of Array.from(storeDeltaListeners)) {
       try {
@@ -8598,9 +9129,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }, 1_500);
   };
   ac.signal.addEventListener('abort', resetChromeSummary, { once: true });
-  const subscribeScopedDelta: SubscribeScopedDelta = (filter, listener, sig) => {
+  const subscribeScopedDeltaForPane = (
+    filter: ScopedDeltaFilter,
+    listener: Parameters<SubscribeScopedDelta>[1],
+    sig?: AbortSignal,
+    paneId?: string,
+  ): (() => void) => {
     const nf = normalizeScopedDeltaFilter(filter);
-    return subscribeStoreDelta((ev) => {
+    return subscribeStoreDeltaScoped((ev) => {
       const evSid = ev.storeId ?? (state.sync.peek().storeId || storeId);
       if (ev.kind === 'resync') {
         if (nf.includeResync !== false) {
@@ -8616,8 +9152,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (matched.length > 0) {
         listener({ kind: 'delta', storeId: evSid, ops: matched });
       }
-    }, sig);
+    }, sig, undefined, paneId);
   };
+  const subscribeScopedDelta: SubscribeScopedDelta = (filter, listener, sig) =>
+    subscribeScopedDeltaForPane(filter, listener, sig);
   let approvalsInitialRefreshSent = false;
   const queriedQuotaTables = new Set<string>();
   let initialHeadSeq: number | null = null;
@@ -8893,7 +9431,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const scheduleEdgeSnapshotPersist = (): void => {
     if (!offlineCache || !liveSync || signedOut || ac.signal.aborted) return;
     if (edgePersistTimer !== null) return;
-    edgePersistTimer = setTimeout(persistEdgeSnapshotNow, EDGE_PERSIST_DEBOUNCE_MS);
+    edgePersistTimer = setTimeout(() => {
+      edgePersistTimer = null;
+      if (!offlineCache || !liveSync || signedOut || ac.signal.aborted) return;
+      frameQueue.schedule('P2', persistEdgeSnapshotNow, { key: 'wb:edge-snapshot', signal: ac.signal });
+    }, EDGE_PERSIST_DEBOUNCE_MS);
   };
   const applyCachedEdgePage = (hit: {
     readonly payload: unknown;
@@ -9805,6 +10347,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             let edgeTouched = false;
             let quotaTouched = false;
             let catalogTouched = false;
+            let manifestDirty = false;
             for (const op of ev.ops) {
               const opTable = deltaOpTableName(op);
               if (op.kind === 'put_node') {
@@ -9905,9 +10448,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 if (offlineCache) {
                   const oc = offlineCache;
                   const runStrip = (): void => { if (!ac.signal.aborted) void oc.stripDeletedNode(nid).catch(() => 0); };
-                  const ric = (win as (Window & { requestIdleCallback?: (cb: () => void) => number }) | null)?.requestIdleCallback;
-                  if (typeof ric === 'function') ric.call(win, runStrip);
-                  else setTimeout(runStrip, 0);
+                  frameQueue.schedule('P2', runStrip, { key: `wb:strip-node:${nid}`, signal: ac.signal });
                 }
               } else if (op.kind === 'delete_edge') {
                 const { src, dst, edgeKind } = op;
@@ -9971,8 +10512,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 approvals?.handleEvent(op.eventKind, op.target, op.payload);
               } else if (op.kind === 'emit_event' && op.eventKind === UI_CONSTRUCT_EVENT_KIND) {
                 constructHostRef?.handleEvent(op.payload, { seq: ev.lastSeq, source: 'sse' });
+              } else if (
+                op.kind === 'emit_event' &&
+                (op.eventKind === 'view.class.deleted' ||
+                  op.eventKind === 'view.class.restored' ||
+                  op.eventKind === 'view.instance.deleted' ||
+                  op.eventKind === 'view.instance.restored' ||
+                  op.eventKind === 'view.instance.moved' ||
+                  op.eventKind === 'view.journal.recovered')
+              ) {
+                manifestDirty = true;
               }
             }
+            if (manifestDirty && activePluginsSettled.peek() && reconcileManifestRef) void reconcileManifestRef();
             if (catalogTouched) catalogVersion.value = catalogVersion.peek() + 1;
             if (quotaTouched) quotaVersion.value = quotaVersion.peek() + 1;
             if (edgeLoadedSeq >= 0 && ev.lastSeq > edgeLoadedSeq) {
@@ -10067,6 +10619,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     cancelNavIntentPrefetch?.();
     if (signedOut || ac.signal.aborted) return;
     signedOut = true;
+    clearBadgeCache({ disable: true });
     wipeEdgeCache();
     resetSettingsRemoteStateRef?.(true);
     onClearFilters?.(false);
@@ -10312,6 +10865,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     viewId: params.peek().view,
     ...(initialSchemaMeta !== undefined ? { schemaVersion: initialSchemaMeta } : {}),
     transport: syncTransport,
+    queue: frameQueue,
     ...(stateStorage ? { storage: stateStorage, checkpointDebounceMs: 1_500 } : {}),
     locks: leaderLock,
     channelFactory: liveSync
@@ -10334,6 +10888,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       constructHostRef?.reset({ clearDismissed: true });
     },
   });
+  // Optimistic local mutations commit synchronously in the P0 lane.
+  {
+    const rawMutate = state.mutate.bind(state);
+    const rawEnqueue = state.enqueue.bind(state);
+    const rawEditQueued = state.editQueued.bind(state);
+    const rawCancelQueued = state.cancelQueued.bind(state);
+    state.mutate = (tx) => runP0(() => rawMutate(tx));
+    state.enqueue = (tx) => runP0(() => rawEnqueue(tx));
+    state.editQueued = (id, patch) => runP0(() => rawEditQueued(id, patch));
+    state.cancelQueued = (id, opts) => runP0(() => rawCancelQueued(id, opts));
+  }
   const isStateSyncOffline = (s: { readonly phase: string; readonly authRequired?: boolean }): boolean =>
     s.phase === 'offline' || s.phase === 'reconnecting' || s.authRequired === true;
   const isActionOffline = (): boolean =>
@@ -10363,10 +10928,35 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     sig?: AbortSignal,
   ): (() => void) => {
     if (sig?.aborted || ac.signal.aborted) return () => {};
-    storeEventListeners.add(listener);
+    const boundPage = sig && (sig === activeMountSignal || sig !== ac.signal) ? activeMountPageId : null;
+    let queued: WorkbenchStoreEventDetail[] = [];
+    const flush = (): void => {
+      const items = queued;
+      queued = [];
+      if (!items.length || ac.signal.aborted || sig?.aborted) return;
+      for (const ev of items) {
+        try { listener(ev); } catch { /* isolate plugin store event listeners */ }
+      }
+    };
+    const wrapped = (ev: WorkbenchStoreEventDetail): void => {
+      if (boundPage && viewLifecycle.isWarmFrozen(boundPage)) {
+        if (queued.length >= MAX_BUFFERED_VIEW_OPS) queued.shift();
+        queued.push(ev);
+        viewLifecycle.markDirty(boundPage);
+        return;
+      }
+      listener(ev);
+    };
+    if (boundPage) {
+      bufferedDeltaFlushers.set(flush, { pageOf: () => boundPage, clear: () => { queued = []; } });
+    }
+    storeEventListeners.add(wrapped);
     const remove = (): void => {
-      storeEventListeners.delete(listener);
+      queued = [];
+      bufferedDeltaFlushers.delete(flush);
+      storeEventListeners.delete(wrapped);
       sig?.removeEventListener('abort', remove);
+      ac.signal.removeEventListener('abort', remove);
     };
     sig?.addEventListener('abort', remove, { once: true });
     ac.signal.addEventListener('abort', remove, { once: true });
@@ -10501,6 +11091,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     evaluateWhen: (expr, target) => (keyEngineRef ? keyEngineRef.evaluateWhen(expr, target) : true),
     isOffline: isActionOffline,
   });
+  {
+    const rawDispatch = dispatcher.dispatch.bind(dispatcher);
+    dispatcher.dispatch = (cmd, args, ctx) => runP0(() => rawDispatch(cmd, args, ctx));
+  }
   const drivables = createDrivableRegistry(dispatcher);
   const webmcp = createWebMcpRegistry({
     dispatcher,
@@ -10522,7 +11116,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     evaluateWhen: (expr, target) => (keyEngineRef ? keyEngineRef.evaluateWhen(expr, target) : true),
   });
 
-  let getOrderedNavPagesRef: (() => readonly WorkbenchPageDescriptor[]) | null = null;
   const platform: KeyPlatform = options.platform ?? detectPlatform();
   const keyEngine = createKeyEngine({
     preset: 'minimal',
@@ -10545,13 +11138,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         } else if (command === 'theme.cycle_scheme') {
           command = 'workbench.theme.set';
           args = {};
-        } else if (command === 'layout.switch_view') {
-          const ordered = getOrderedNavPagesRef ? getOrderedNavPagesRef() : pageRegistry.peek().orderedNavPages;
-          const slotPage = ordered[(Number(args['slot']) || 0) - 1];
-          if (slotPage) {
-            command = `workbench.view.${slotPage.id}`;
-            args = {};
-          }
         }
       }
       void dispatcher.dispatch(command, args, {
@@ -10600,10 +11186,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
     };
     // Deliver inactive widgets first inside one batch so the active view wins any shared route bus.
+    // Already warm-frozen views skip unrelated sibling navigations and receive fresh params on resume.
     batch(() => {
       for (const mw of activeWidgetHandles.values()) {
-        if (reg.byWidgetKind.get(mw.kind)?.id === p.view) active.push(mw);
-        else send(mw);
+        const ownerPage = paneToPage.get(mw.paneId) ?? reg.byWidgetKind.get(mw.kind)?.id;
+        if (ownerPage === p.view) {
+          dirtyParamPanes.delete(mw.paneId);
+          active.push(mw);
+        } else if (ownerPage && viewLifecycle.isWarmFrozen(ownerPage)) {
+          dirtyParamPanes.add(mw.paneId);
+        } else {
+          send(mw);
+        }
       }
       for (const mw of active) send(mw);
     });
@@ -10623,13 +11217,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const sameParams = sameWorkbenchParams;
 
   const applySilentParams = (next: WorkbenchParams): void => {
-    if (ac.signal.aborted || sameParams(params.peek(), next)) return;
-    batch(() => {
+    const prev = params.peek();
+    if (ac.signal.aborted || sameParams(prev, next)) return;
+    if (next.view !== prev.view) lastActiveParamsByPage.set(prev.view, prev);
+    runP0(() => batch(() => {
       params.value = next;
       keyEngine.setContext('view.id', next.view);
       urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'replace');
       syncMountedWidgetParams(next);
-    });
+    }));
   };
 
   const actionLayouts = createWorkbenchActionLayoutStore({
@@ -10651,7 +11247,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const navUnpinnedIds = computed<readonly string[]>(() => Object.freeze(resolvedNav.value.unpinned.map((p) => p.id)));
   const navCustomized = computed<boolean>(() => resolvedNav.value.customized);
   const navCanUnpin = computed<boolean>(() => resolvedNav.value.canUnpin);
-  getOrderedNavPagesRef = () => resolvedNav.peek().pinned;
   const navToasts = createWorkingToasts(doc, ac.signal);
   const navPinHandlers = new Map<string, Set<WorkbenchNavPinHandler>>();
   const navPinFlights = new Map<string, AbortController>();
@@ -10669,6 +11264,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
   let clearDraftsMemoryRef: (() => void) | null = null;
   const clearPersistedAndActiveFilters = (persist = true): void => {
+    clearBadgeCache();
     clearDraftsMemoryRef?.();
     viewFilters.clearAll({ persist });
     railPrefs.clear({ persist });
@@ -11069,15 +11665,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const mode = opts?.history ?? 'push';
     const prevEntry = mode === 'push' ? captureNavEntry(prev) : null;
     if (next.view !== prev.view) {
+      lastActiveParamsByPage.set(prev.view, prev);
       omniboxRef?.element.closeModal();
     }
     if (didDraftContextChange(prev, next)) {
       omniboxRef?.flushActiveDraft();
       omniboxRef?.clearDraftOverride();
+    } else if (next.view !== prev.view) {
+      omniboxRef?.flushActiveDraft();
     }
     dismissMobileComposerOnPageNav(prev, next);
     viewFilters.commit(next, tr);
-    batch(() => {
+    runP0(() => batch(() => {
       if (prevEntry) {
         navStack.value = [...navStack.peek().slice(-47), prevEntry];
       } else {
@@ -11094,7 +11693,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       keyEngine.setContext('view.id', next.view);
       urlDriver.write(serializeCurrentParams(urlDriver.read(), next), mode);
       syncMountedWidgetParams(next);
-    });
+    }));
   };
 
   const setParams = (patch: Partial<WorkbenchParams>, opts?: { readonly history?: 'push' | 'replace' }): void => {
@@ -11189,7 +11788,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const stack = navStack.peek();
     const top = stack[stack.length - 1];
     let restoreEntry: NavStackEntry | null = null;
-    batch(() => {
+    runP0(() => batch(() => {
       chipDismissed.value = false;
       if (top && top.params.view === cur.view && (top.params[detailParam] ?? '') === defVal) {
         navStack.value = stack.slice(0, -1);
@@ -11201,7 +11800,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       params.value = nextParams;
       urlDriver.write(serializeCurrentParams(urlDriver.read(), nextParams), 'push');
       syncMountedWidgetParams(nextParams);
-    });
+    }));
     if (restoreEntry) {
       restoreViewScroll(nextParams, restoreEntry, cur);
     }
@@ -11240,12 +11839,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const prevEntry = captureNavEntry(cur);
         const next: WorkbenchParams = Object.freeze({ ...cur, thread: id });
         dismissMobileComposerOnPageNav(cur, next);
-        batch(() => {
+        runP0(() => batch(() => {
           navStack.value = [...navStack.peek().slice(-47), prevEntry];
           params.value = next;
           urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'push');
           syncMountedWidgetParams(next);
-        });
+        }));
         if (opts?.focusOmnibox) {
           queueMicrotask(() => {
             omniboxRef?.element.closeModal();
@@ -11277,12 +11876,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (closingId && closingId !== defVal) {
         omniboxRef?.flushActiveDraft();
         const nextParams: WorkbenchParams = Object.freeze({ ...cur, [target.detailParam]: defVal });
-        batch(() => {
+        runP0(() => batch(() => {
           chipDismissed.value = false;
           params.value = nextParams;
           urlDriver.write(serializeCurrentParams(urlDriver.read(), nextParams), 'replace');
           syncMountedWidgetParams(nextParams);
-        });
+        }));
         return true;
       }
     }
@@ -11316,7 +11915,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         dk && (cur[dk] ?? '') !== pageParamDefault(pg, dk) && (next[dk] ?? '') === pageParamDefault(pg, dk)
           ? `${pg.id}:${dk}:${cur[dk]}`
           : '';
-      batch(() => {
+      if (next.view !== cur.view) lastActiveParamsByPage.set(cur.view, cur);
+      runP0(() => batch(() => {
         if (!tr || next.view !== cur.view || (dk && (next[dk] ?? '') !== (cur[dk] ?? ''))) {
           chipDismissed.value = false;
         }
@@ -11324,7 +11924,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         keyEngine.setContext('view.id', next.view);
         urlDriver.write(serializeCurrentParams(urlDriver.read(), next), 'push');
         syncMountedWidgetParams(next);
-      });
+      }));
       if (closingDetail && restoreDetailOrigin(closingDetail, next, beforeFocus)) {
         return true;
       }
@@ -11403,8 +12003,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         curDetailKey && (cur[curDetailKey] ?? '') && !(prev[curDetailKey] ?? '')
           ? `${cur.view}:${curDetailKey}:${cur[curDetailKey]}`
           : '';
+      if (prev.view !== cur.view) lastActiveParamsByPage.set(cur.view, cur);
       viewFilters.record(prev);
-      batch(() => {
+      runP0(() => batch(() => {
         navStack.value = stack.slice(0, -1);
         if (prev.view !== cur.view || (curDetailKey && (prev[curDetailKey] ?? '') !== (cur[curDetailKey] ?? ''))) {
           chipDismissed.value = false;
@@ -11413,7 +12014,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         keyEngine.setContext('view.id', prev.view);
         urlDriver.write(serializeCurrentParams(urlDriver.read(), prev), 'push');
         syncMountedWidgetParams(prev);
-      });
+      }));
       if (prevValid) restoreViewScroll(prev, prevEntry, cur);
       if (!(closingDetail && restoreDetailOrigin(closingDetail, prev, beforeFocus)) && prevValid && hasDetailRoute(cur, reg)) {
         restoreNavFocus(prevEntry.focusEl, prev, beforeFocus);
@@ -11497,10 +12098,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     omniboxRef?.flushActiveDraft();
     if (didDraftContextChange(prev, parsed)) omniboxRef?.clearDraftOverride();
     dismissMobileComposerOnPageNav(prev, parsed);
+    if (parsed.view !== prev.view) lastActiveParamsByPage.set(prev.view, prev);
     viewFilters.record(parsed);
     const detailKey = getActiveDetailParam(parsed) || getActiveDetailParam(prev);
     let popped: NavStackEntry | null = null;
-    batch(() => {
+    runP0(() => batch(() => {
       const stack = navStack.peek();
       if (stack.length > 0) {
         const top = stack[stack.length - 1]!;
@@ -11513,7 +12115,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       params.value = parsed;
       keyEngine.setContext('view.id', parsed.view);
       syncMountedWidgetParams(parsed);
-    });
+    }));
     if (popped) restoreViewScroll(parsed, popped, prev);
   }, ac.signal);
 
@@ -11531,23 +12133,34 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     onRemoteUpdate: (key) => { omniboxRef?.syncRemoteDraft(key); },
     onNonEmpty: () => {
       if (omniboxRef) omniboxRef.syncRemoteDraft(omniboxRef.getActiveDraftKey());
+      syncDraftsCount();
     },
   });
+  const syncDraftsCount = (): void => {
+    const next = signedOut || ac.signal.aborted
+      ? 0
+      : (getLoadedOmniboxModule()?.countOmniboxDrafts(drafts.snapshot()) ?? 0);
+    if (draftsCount.peek() !== next) runP0(() => { draftsCount.value = next; });
+  };
+  const offDraftsCount = drafts.subscribe(syncDraftsCount);
+  ac.signal.addEventListener('abort', offDraftsCount, { once: true });
+  syncDraftsCount();
   const clearDraftsMemory = (): void => {
-    drafts.clearMemory();
-    omniboxRef?.resetActiveDraft();
+    channelsReadyDone = false;
+    runP0(() => {
+      drafts.clearMemory();
+      if (draftsCount.peek() !== 0) draftsCount.value = 0;
+      omniboxRef?.resetActiveDraft();
+      clearViewSnaps();
+    });
   };
   clearDraftsMemoryRef = clearDraftsMemory;
-  const omniDraftKey = computed<string>(() => {
-    const p = params.value;
-    const reg = pageRegistry.value;
-    const comp = activeComposer.value;
-    const cpg = (comp ? reg.byId.get(comp.targetPageId) : undefined)
-      ?? reg.pages.find((g) => g.layout === 'split' && g.detailParam === 'thread');
-    const sk = cpg?.scopeParam;
-    const sv = sk ? normalizePageScopeValue(cpg, p[sk]) : '';
-    return sv ? (sk === 'channel' ? `channel:${sv}` : `omni:${sk}:${sv}`) : 'omni';
-  });
+  const composerRouteScope = computed(() =>
+    resolveComposerRouteScope(params.value, pageRegistry.value, activeComposer.value),
+  );
+  const omniDraftKey = computed<string>(() => composerRouteScope.value.omniDraftKey);
+  const omniboxThread = computed<string>(() => composerRouteScope.value.thread);
+  const omniboxDefaultChannel = computed<string>(() => composerRouteScope.value.defaultChannel);
   const draftPinKey = (t: WorkbenchOmniboxTarget): string =>
     t.kind === 'omni' ? omniDraftKey.peek() : omniboxTargetKey(t);
   const pinDraftAttachments = async (draftKey: string, atts: readonly OmniboxAttachment[]): Promise<void> => {
@@ -11628,6 +12241,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (nextStoreId === lastAttachmentStoreId) return;
     lastAttachmentStoreId = nextStoreId;
     untrack(() => {
+      clearBadgeCache({ disable: true });
       clearDraftsMemory();
       resetAttachmentRecents();
       recentIdlePrefetched = false;
@@ -12185,13 +12799,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           body: rec.body,
           mentions: rec.mentions,
           attachments: rec.attachments,
+          ...(rec.channel !== undefined ? { channel: rec.channel } : {}),
           ...(rec.sourceView !== undefined ? { sourceView: rec.sourceView } : {}),
         }),
       onFailed: (rec) => {
         if (ac.signal.aborted) return;
         const restoreAndDismiss = (): void => {
           const key = draftPinKey(rec.target);
-          omniboxRef?.restoreDraft(rec.target, rec.body, rec.attachments);
+          const chOv = rec.target.kind === 'omni' && rec.channel && rec.channel !== omniboxDefaultChannel.peek()
+            ? rec.channel
+            : undefined;
+          omniboxRef?.restoreDraft(rec.target, rec.body, rec.attachments, chOv);
           void pinDraftAttachments(key, rec.attachments).finally(() => dismissReplyWhenFailed(rec.clientOpId));
         };
         if (rec.attachments.length > 0) {
@@ -12736,7 +13354,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
     }
     approvals?.syncTaskLink();
-  });
+  }, { lane: 'P0' });
 
   viewsEl.append(peekEdgeBtn, settingsPane, approvals.element);
 
@@ -12821,7 +13439,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       feedbackOpeningSig.value = ctrl.opening.value;
       feedbackQueuedCountSig.value = ctrl.queuedCount.value;
       feedbackLastCaptureSig.value = ctrl.lastCapture.value;
-    });
+    }, { lane: 'P0' });
     return ctrl;
   };
   const ensureFeedbackController = (): Promise<WorkbenchFeedbackController | null> => {
@@ -12942,6 +13560,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const feedbackChordLabel = computed<string>(() => {
     const c = openFeedbackChord.value;
     return c ? formatChord(c, platform) : '';
+  });
+  const pageChords = computed<ReadonlyMap<string, WorkbenchPageChordHint>>(() => {
+    const pinned = resolvedNav.value.pinned;
+    const chords = viewSlotChords.value;
+    const out = new Map<string, WorkbenchPageChordHint>();
+    const limit = Math.min(pinned.length, chords.length);
+    for (let i = 0; i < limit; i++) {
+      const chord = chords[i]!;
+      if (!chord) continue;
+      out.set(pinned[i]!.id, Object.freeze({
+        chord,
+        label: formatChord(chord, platform),
+        aria: formatAriaKeyShortcut(chord, platform),
+      }));
+    }
+    return out;
   });
 
   viewsEl.addEventListener(
@@ -13355,7 +13989,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     () => viewToolbars.value[view.value]?.tabs ?? null,
   );
 
-  let bottombarRef: MountedWorkbenchBottombar | null = null;
   const registerNavPinHandler = (
     owner: string | null,
     fn: WorkbenchNavPinHandler,
@@ -13607,20 +14240,55 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   });
   const navController = makeNavController(null);
 
+  const isViewSwitchBlocked = (target?: Element | null): boolean => {
+    const layer = getTopFocusLayer(doc);
+    if (layer === 'modal' || layer === 'confirm' || getActiveModalRoot(doc) !== null) return true;
+    if (isElementInert(shell) || isElementInert(viewsEl)) return true;
+    const modals = doc.querySelectorAll?.(VIEW_SWITCH_MODAL_SELECTOR);
+    if (modals) {
+      for (const el of modals) {
+        if (isElementVisible(el)) return true;
+      }
+    }
+    return Boolean(
+      target?.closest?.(VIEW_SWITCH_BLOCK_TARGET_SELECTOR)
+      || doc.activeElement?.closest?.(VIEW_SWITCH_BLOCK_TARGET_SELECTOR),
+    );
+  };
+  const dispatchFrameViewSlotChord = (chord: string, target: Element | null): boolean => {
+    if (!VIEW_SLOT_CHORD_RE.test(chord) && !viewSlotChords.peek().includes(chord)) return false;
+    if (isViewSwitchBlocked(target)) return false;
+    const hit = keyEngine.inspectKey(chord).find((entry) => entry.active && entry.binding.command);
+    if (!hit?.binding.command) return false;
+    void dispatcher.dispatch(hit.binding.command, hit.binding.args ?? {}, {
+      source: 'keyboard',
+      ...(target ? { target } : {}),
+    });
+    return true;
+  };
+
   // Forward escaped chords from sandboxed `mode = "frame"` pages into the shell dispatcher (deduped against frameHost).
   const handledFrameChords = new WeakSet<object>();
-  viewsEl.addEventListener('imp-frame-chord', (ev: Event) => {
-    if (ev.defaultPrevented) return;
-    const detail = (ev as CustomEvent<FrameChordEventDetail | undefined>).detail;
+  const handleFrameChord = (detail: FrameChordEventDetail | undefined, target: Element | null): void => {
     if (!detail?.chord || handledFrameChords.has(detail)) return;
     handledFrameChords.add(detail);
+    const opts = target ? { source: 'keyboard' as const, target } : { source: 'keyboard' as const };
     if (detail.chord === 'Mod+Shift+p') {
-      void dispatcher.dispatch('workbench.omnibox.focus', {}, { source: 'keyboard' });
+      void dispatcher.dispatch('workbench.omnibox.focus', {}, opts);
     } else if (detail.chord === 'Mod+Shift+f') {
-      void dispatcher.dispatch('workbench.feedback.open', {}, { source: 'keyboard' });
+      void dispatcher.dispatch('workbench.feedback.open', {}, opts);
     } else if (detail.chord === 'Escape') {
-      handleWorkbenchEscape(true, ev.target instanceof Element ? ev.target : null);
+      handleWorkbenchEscape(true, target);
+    } else {
+      dispatchFrameViewSlotChord(detail.chord, target);
     }
+  };
+  viewsEl.addEventListener('imp-frame-chord', (ev: Event) => {
+    if (ev.defaultPrevented) return;
+    handleFrameChord(
+      (ev as CustomEvent<FrameChordEventDetail | undefined>).detail,
+      ev.target instanceof Element ? ev.target : null,
+    );
   }, { signal: ac.signal });
 
   attachShellThemeLogoSync(doc, ac.signal);
@@ -13664,10 +14332,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     let body = '';
     let replyTo = '';
     let taskId = '';
+    let channel: string | null = null;
     let atts: OmniboxAttachment[] = [];
     if (entry.action?.kind === ACTION_REPLY_SEND) {
       const p = entry.action.payload;
       body = typeof p['body'] === 'string' ? p['body'] : '';
+      channel = normalizeChannelId(p['channel']);
       const t = isRecord(p['target']) ? p['target'] : null;
       if (t?.['kind'] === 'thread' && typeof t['threadId'] === 'string') replyTo = t['threadId'].trim();
       else if (t?.['kind'] === 'task' && typeof t['taskId'] === 'string') {
@@ -13679,6 +14349,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const mb = findMessagePutOp(entry);
       if (!mb) return false;
       body = typeof mb['body'] === 'string' ? mb['body'] : '';
+      channel = normalizeChannelId(mb['channel']);
       replyTo = (typeof mb['reply_to'] === 'string' && mb['reply_to'].trim())
         || (typeof mb['thread_id'] === 'string' && mb['thread_id'].trim())
         || '';
@@ -13690,8 +14361,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         ? Object.freeze({ kind: 'thread', threadId: replyTo, shortId: formatThreadShortId(replyTo) })
         : Object.freeze({ kind: 'omni' });
     const key = draftPinKey(target);
+    const chOv = target.kind === 'omni' && channel && channel !== omniboxDefaultChannel.peek() ? channel : undefined;
     if (atts.length > 0) await pinDraftAttachments(key, atts);
-    omniboxRef.restoreDraft(target, body, atts);
+    omniboxRef.restoreDraft(target, body, atts, chOv);
     return true;
   };
 
@@ -13921,6 +14593,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     pages: enabledPages,
     pageHooks,
     pageUnread,
+    pageChords,
     resolveNavWidget: (kind, pg) => resolveNavWidgetImpl(kind, pg),
     navWidgetsVersion,
     slots: chromeSlots,
@@ -13947,7 +14620,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     onExpandedChange: () => {
       shell.measure();
     },
-    ...(liveSync && safeLocalStorage
+    ...(liveSync && safeLocalStorage && !badgeCacheDisabled
       ? {
           badgeCache: {
             storage: safeLocalStorage,
@@ -13962,7 +14635,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   const contextPrefill = computed<string>(() => {
     const p = params.value;
-    if (!activeComposer.value) return '';
+    if (!activeComposer.value && !composerPending.value) return '';
     const hook = pageHooks.value.get(p.view);
     return hook?.getContextPrefill ? hook.getContextPrefill(p) : '';
   });
@@ -14027,9 +14700,49 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   };
 
+  const ensureChannelsReady = (): Promise<void> | null => {
+    if (!liveSync || !lazyComposerPromoted || channelsReadyDone || ac.signal.aborted || settingsOffline.peek() || !activeComposer.peek()?.getChannels) return null;
+    if (channelsReadyInflight) return channelsReadyInflight;
+    const qac = new AbortController();
+    const q = state.query({ kind: 'nodes', anyTags: ['plugin_channel', 'user_channel'], limit: 200 }, { signal: qac.signal });
+    const isDone = (c: string): boolean => c === 'complete' || c === 'stale-offline';
+    const initComp = q.peek().completeness;
+    if (isDone(initComp)) {
+      qac.abort();
+      if (initComp === 'complete') channelsReadyDone = true;
+      return null;
+    }
+    const run = new Promise<void>((resolve) => {
+      let done = false;
+      let stop: (() => void) | null = null;
+      const finish = (markDone: boolean): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        stop?.();
+        stop = null;
+        qac.abort();
+        ac.signal.removeEventListener('abort', onAbort);
+        if (markDone) channelsReadyDone = true;
+        if (channelsReadyInflight === run) channelsReadyInflight = null;
+        resolve();
+      };
+      const onAbort = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), 2_000);
+      ac.signal.addEventListener('abort', onAbort, { once: true });
+      stop = effect(() => {
+        const c = q.value.completeness;
+        if (isDone(c)) queueMicrotask(() => finish(c === 'complete'));
+      });
+    });
+    channelsReadyInflight = run;
+    return run;
+  };
+
   const omnibox = mountLazyWorkbenchOmnibox(bottombar.omniboxHost, {
     view,
-    thread,
+    thread: omniboxThread,
+    defaultChannel: omniboxDefaultChannel,
     task: omniboxTask,
     taskThreadId: omniboxTaskThreadId,
     taskReplyCommandId: omniboxTaskReplyCommandId,
@@ -14038,9 +14751,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     drafts,
     omniDraftKey,
     getDraftOrigin,
-    onOpenDrafts: () => { navigateView(DRAFTS_PAGE_ID); },
-    onDraftsIntent: () => { triggerNavIntentNow(`view:${DRAFTS_PAGE_ID}`); },
-    draftsTriggerAnchor: topbarPane.querySelector?.('button[data-action="reload-ui"]') ?? null,
     offline: settingsOffline,
     dispatcher,
     keyEngine,
@@ -14048,6 +14758,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     slashAliases: activeSlashAliases,
     focusChoices: activeFocusChoices,
     composer: activeComposer,
+    composerPending,
+    ensureComposer: () => ensureComposerRef?.() ?? Promise.resolve(Boolean(activeComposer.peek())),
+    ensureChannelsReady,
     getPageTitle: (pid) => pageRegistry.peek().byId.get(pid)?.title,
     isPluginDisabled: (plugin) => disabledPlugins.value.includes(plugin),
     getMentionCandidates: () => {
@@ -14098,12 +14811,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     onRestoreAttachments: (atts, draftKey) => {
       void pinDraftAttachments(draftKey, atts);
     },
-    jumpToTarget: (pageId, detailId) => {
+    jumpToTarget: (pageId, detailId, channel) => {
       const pg = pageRegistry.peek().byId.get(pageId);
       if (!pg) return;
+      const sk = activeComposer.peek()?.scopeParam ?? pg.scopeParam;
       if (detailId && pg.detailParam) {
         ensureSplitUncollapsed(pg.id);
         setParams({ view: pg.id, [pg.detailParam]: detailId }, { history: 'push' });
+      } else if (channel && sk === 'channel' && pg.params.includes(sk)) {
+        setParams({
+          view: pg.id,
+          [sk]: channel === DEFAULT_COMPOSER_CHANNEL ? '' : channel,
+          ...(pg.detailParam ? { [pg.detailParam]: pageParamDefault(pg, pg.detailParam) } : {}),
+        }, { history: 'push' });
       } else {
         navigateView(pg.id);
       }
@@ -14114,6 +14834,31 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     signal: ac.signal,
   });
   omniboxRef = omnibox;
+  if (options.loadPlugins !== false) {
+    for (const ev of ['focusin', 'pointerdown', 'keydown', 'input', 'imp-input', 'imp-open-change', 'paste', 'dragenter', 'drop'] as const) {
+      bottombar.omniboxHost.addEventListener(ev, kickComposer, { capture: true, passive: true, signal: ac.signal });
+    }
+    bottombar.omniboxHost.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key !== 'Enter' || (!activeComposer.peek() && !composerPending.peek())) return;
+      if (bottombar.omniboxHost.querySelector('.imp-wb-omnibox-meta')) return;
+      const box = omnibox.element, inp = box.inputElement;
+      if (!inp || ev.target !== inp || box.loading) return;
+      if (resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(win) }) !== 'submit') return;
+      const val = inp.value;
+      const m = /^>([^\s>]\S*)[ \t]+/.exec(val);
+      if (!m) return;
+      const hasSel = box.popupOpen && inp.hasAttribute('aria-activedescendant');
+      if (hasSel && !normalizeChannelId(m[1])) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (box.dispatchEvent(new CustomEvent('imp-action', {
+        bubbles: true, composed: true, cancelable: true,
+        detail: { id: 'submit', value: val, ...(hasSel ? { goFallback: true } : {}) },
+      }))) {
+        box.value = '';
+      }
+    }, { capture: true, signal: ac.signal });
+  }
 
   let lastSplitPaneFocus: 'detail' | 'page' | null = null;
   let lastSplitFocusKey = '';
@@ -14487,8 +15232,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   omnibox.element.addEventListener('imp-input', () => {
     autoBrowseTargetKey = null;
   }, { signal: ac.signal });
-  const focusOmniboxPlain = (): void => {
-    if (isElementInert(omnibox.element)) return;
+  const closeTransientOmniboxPopup = (): void => {
     if (pageSearch.open.peek()) pageSearch.close(false);
     const curKey = omniboxTargetKey(omnibox.target.peek());
     const isAutoBrowse = autoBrowseTargetKey !== null && autoBrowseTargetKey === curKey;
@@ -14496,8 +15240,23 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (omnibox.getDraftValue() === '?' && (omnibox.element.popupOpen || isAutoBrowse)) {
       omnibox.restoreTransientDraft();
     }
-    omnibox.element.closeModal();
+    omnibox.element.closeModal(false);
+  };
+  const focusOmniboxPlain = (): void => {
+    if (isElementInert(omnibox.element)) return;
+    closeTransientOmniboxPopup();
     omnibox.focus(false);
+  };
+  const switchViewSlot = (rawSlot: unknown, target?: Element | null): { readonly switched: boolean; readonly view: string } => {
+    const curView = params.peek().view;
+    if (isViewSwitchBlocked(target)) return { switched: false, view: curView };
+    const slot = typeof rawSlot === 'number' ? rawSlot : Number(rawSlot);
+    if (!Number.isInteger(slot) || slot < 1) return { switched: false, view: curView };
+    const slotPage = resolvedNav.peek().pinned[slot - 1];
+    if (!slotPage || slotPage.id === curView) return { switched: false, view: curView };
+    closeTransientOmniboxPopup();
+    navigateView(slotPage.id);
+    return { switched: params.peek().view === slotPage.id, view: params.peek().view };
   };
 
   const coreCommands: readonly CommandSpec[] = [
@@ -14557,6 +15316,26 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         return feedback.openDialog(trigger);
       },
     },
+    {
+      id: VIEW_SLOT_CMD,
+      title: 'Switch navigation view',
+      description: 'Switch to the 1-based Nth pinned view in the navigation bar.',
+      category: 'Navigation',
+      door: 'two-way',
+      capabilities: ['ui.navigate'],
+      expose: { omnibox: false, webmcp: 'never' },
+      run: (args, ctx) => switchViewSlot(args['slot'], ctx.target),
+    },
+    ...VIEW_SLOT_NUMBERS.map((slot): CommandSpec => ({
+      id: `${VIEW_SLOT_CMD_PREFIX}${slot}`,
+      title: `Switch to navigation view ${slot}`,
+      description: `Switch to pinned navigation view ${slot}.`,
+      category: 'Navigation',
+      door: 'two-way',
+      capabilities: ['ui.navigate'],
+      expose: { omnibox: false, webmcp: 'never' },
+      run: (_args, ctx) => switchViewSlot(slot, ctx.target),
+    })),
     {
       id: 'workbench.nav.back',
       title: 'Back',
@@ -14790,7 +15569,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           && (params.peek().view !== taskTarget.pageId || (params.peek()[taskTarget.detailParam] ?? '') !== taskId)
         ) {
           setParams({ view: taskTarget.pageId, [taskTarget.detailParam]: taskId }, { history: 'replace' });
-        } else if (!taskId && replyTo && compTarget && (params.peek()[compTarget.detailParam] ?? '') !== replyTo) {
+        } else if (
+          !taskId
+          && replyTo
+          && compTarget
+          && (params.peek().view !== compTarget.pageId || (params.peek()[compTarget.detailParam] ?? '') !== replyTo)
+        ) {
           setParams({ view: compTarget.pageId, [compTarget.detailParam]: replyTo }, { history: 'replace' });
         }
         if (attachments.length > 0) {
@@ -15174,24 +15958,28 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }, ac.signal);
   }
 
-  // --- Strict 3-shortcut keymap (`{ 'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p' }` ONLY by default) ---
+  // --- Default built-in keymap (`Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, `Mod+p`) ---
   let bindingAbort: AbortController | null = null;
-  let currentKeymap: ResolvedWorkbenchKeymap = resolveWorkbenchKeymap();
+  let currentKeymap: ResolvedWorkbenchKeymap = resolveWorkbenchKeymap(undefined, platform);
   const applyShortcutOverrides = (overrides?: ShortcutOverrides): void => {
     bindingAbort?.abort();
     const bac = new AbortController();
     bindingAbort = bac;
-    const resolved = resolveWorkbenchKeymap(overrides);
+    const resolved = resolveWorkbenchKeymap(overrides, platform);
     currentKeymap = resolved;
+    keyEngine.setPreset(resolved.preset);
+    keyEngine.setSingleKeyPrefixesEnabled(resolved.needsSingleKeyPrefix);
+    keyEngine.register(resolved.registrations, { signal: bac.signal });
+    const liveSlots = VIEW_SLOT_NUMBERS.map((slot) => keyEngine.chordsFor(`${VIEW_SLOT_CMD_PREFIX}${slot}`)[0] ?? '');
+    const prevSlots = viewSlotChords.peek();
+    const slotsChanged = liveSlots.some((c, i) => c !== prevSlots[i]);
     batch(() => {
       focusOmniChord.value = resolved.focusOmniChord;
       focusOmniInputChord.value = resolved.focusOmniInputChord;
       openFeedbackChord.value = resolved.openFeedbackChord;
+      if (slotsChanged) viewSlotChords.value = Object.freeze(liveSlots);
       userBindings.value = overrides?.bindings ?? Object.freeze({});
     });
-    keyEngine.setPreset(resolved.preset);
-    keyEngine.setSingleKeyPrefixesEnabled(resolved.needsSingleKeyPrefix);
-    keyEngine.register(resolved.registrations, { signal: bac.signal });
   };
   applyShortcutOverrides();
 
@@ -15383,6 +16171,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       void feedback.openDialog();
     } else if (detail?.key === 'Escape' || chord === 'Escape') {
       handleWorkbenchEscape(true, ev.target instanceof Element ? ev.target : null);
+    } else if (chord) {
+      dispatchFrameViewSlotChord(chord, ev.target instanceof Element ? ev.target : null);
     }
   }, { signal: ac.signal });
 
@@ -15498,6 +16288,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     cleanup: (() => void) | null;
     customFn: WorkbenchWidgetMount | undefined;
     fallbackKey: string;
+    pageId?: string | null;
+    host?: HTMLElement;
   }
   const mountedSlots = new Map<string, SlotMountState>();
   let mountedSettings: MountedWorkbenchSettings | null = null;
@@ -15518,6 +16310,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const prev = mountedSlots.get(id);
     if (!prev) return;
     mountedSlots.delete(id);
+    unregisterSlotPanes(id);
     try { prev.cleanup?.(); } catch { /* ignore */ }
     prev.abort.abort();
   };
@@ -15545,7 +16338,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     });
   };
 
-  let reconcileManifestRef: (() => Promise<void>) | null = null;
   let appliedInitialSearch = pendingAsyncManifestSearch;
   const pruneNavStack = (reg: WorkbenchPageRegistry, activeParams: WorkbenchParams): void => {
     const stack = navStack.peek();
@@ -15588,8 +16380,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const restored = viewFilters.hydrate(route.params) ?? route.params;
       const cur = params.peek();
       const cleaned = serializeWorkbenchParams(urlDriver.read(), restored, nextReg, configuredDefaultView.peek());
-      batch(() => {
+      runP0(() => batch(() => {
         if (!sameParams(cur, restored)) {
+          if (restored.view !== cur.view) lastActiveParamsByPage.set(cur.view, cur);
           params.value = restored;
           keyEngine.setContext('view.id', restored.view);
           syncMountedWidgetParams(restored);
@@ -15598,7 +16391,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           urlDriver.write(cleaned, 'replace');
         }
         if (regChanged) pruneNavStack(nextReg, restored);
-      });
+      }));
       return;
     }
     if (opts?.fromSettingsDefault && !hadExplicitView && navStack.peek().length === 0) {
@@ -15612,16 +16405,49 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
     }
     const cur = params.peek();
-    const reconciled = viewFilters.reconcilePages(cur);
-    if (reconciled && !sameParams(cur, reconciled)) {
-      applySilentParams(reconciled);
-    } else if (regChanged) {
-      const cleaned = serializeWorkbenchParams(urlDriver.read(), cur, nextReg, configuredDefaultView.peek());
-      if (cleaned.toString() !== urlDriver.read().toString()) {
-        urlDriver.write(cleaned, 'replace');
+    const removedPage = regChanged && !nextReg.byId.has(cur.view) ? prevReg.byId.get(cur.view) : undefined;
+    const ownerFallback = removedPage && removedPage.plugin !== 'workbench' && !disabledPlugins.peek().includes(removedPage.plugin)
+      ? nextReg.orderedNavPages.find((pg) => pg.plugin === removedPage.plugin)
+      : undefined;
+    if (ownerFallback) {
+      const redirected = viewFilters.resolveTransition(cur, { view: ownerFallback.id }, { resetDetail: true }).next;
+      viewFilters.reconcilePages(redirected);
+      if (!sameParams(cur, redirected)) applySilentParams(redirected);
+    } else {
+      const reconciled = viewFilters.reconcilePages(cur);
+      if (reconciled && !sameParams(cur, reconciled)) {
+        applySilentParams(reconciled);
+      } else if (regChanged) {
+        const cleaned = serializeWorkbenchParams(urlDriver.read(), cur, nextReg, configuredDefaultView.peek());
+        if (cleaned.toString() !== urlDriver.read().toString()) {
+          urlDriver.write(cleaned, 'replace');
+        }
       }
     }
     if (regChanged) {
+      const disabledNow = disabledPlugins.peek();
+      const removedIds = new Set<string>();
+      for (const pg of prevReg.pages) {
+        if (!nextReg.byId.has(pg.id) && !disabledNow.includes(pg.plugin)) {
+          removedIds.add(pg.id);
+          navPinFlights.get(pg.id)?.abort();
+          navPinFlights.delete(pg.id);
+          if (actionLayouts.get(pg.id) !== null) actionLayouts.set(pg.id, null);
+        }
+      }
+      const curNav = navLayouts.layout.peek();
+      if (curNav) {
+        const dropOrphanPromoted = manifestHydrated.peek() && disabledNow.length === 0;
+        const dropId = (id: string): boolean =>
+          removedIds.has(id) || (dropOrphanPromoted && id.startsWith('v_') && !nextReg.byId.has(id));
+        if (curNav.pinned.some(dropId) || curNav.unpinned.some(dropId)) {
+          const pruned = compactWorkbenchNavLayout(nextReg.pages, {
+            pinned: curNav.pinned.filter((id) => !dropId(id)),
+            unpinned: curNav.unpinned.filter((id) => !dropId(id)),
+          });
+          if (!sameWorkbenchNavLayout(curNav, pruned)) navLayouts.set(pruned);
+        }
+      }
       pruneNavStack(nextReg, params.peek());
     }
   };
@@ -15686,6 +16512,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         viewerUserName.value = nextUser;
         doc.querySelector('meta[name="imp-user-name"]')?.setAttribute('content', nextUser);
         if (prevUser !== '' || !initialHydrate) {
+          clearBadgeCache({ disable: true });
+          clearDraftsMemory();
           wipeEdgeCache({ keepActiveScopes: true, deletePersisted: true });
           if (liveSync && !isClientOffline()) void refreshActiveEdgeScopes(lastSeq.peek(), true);
           resetAttachmentRecentsRef?.();
@@ -15819,6 +16647,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     id: 'workbench.omnibox.go',
     triggers: ['>'],
     query: ({ query, signal: qSig }) => {
+      if (!qSig?.aborted) {
+        kickComposer();
+        if (query.trim().length > 0) void ensureOmniboxPluginsRef?.();
+      }
       const buildGo = (snap: SettingsSnapshot | null): readonly OmniboxItem[] =>
         buildWorkbenchGoItems({
           activeView: params.peek().view,
@@ -16568,9 +17400,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (sig?.aborted || ac.signal.aborted) return () => {};
     const parsed = normalizeWorkbenchPageInput(pageInput);
     if (!parsed) return () => {};
-    if (headlessStage.peek()) headlessStage.value = null;
-    runtimeRegisteredPages.value = Object.freeze([...runtimeRegisteredPages.peek(), parsed]);
-    reconcilePageRegistry();
+    runP0(() => {
+      if (headlessStage.peek()) headlessStage.value = null;
+      runtimeRegisteredPages.value = Object.freeze([...runtimeRegisteredPages.peek(), parsed]);
+      reconcilePageRegistry();
+    });
     let removed = false;
     const remove = (): void => {
       if (removed) return;
@@ -16578,8 +17412,10 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       sig?.removeEventListener('abort', remove);
       const next = runtimeRegisteredPages.peek().filter((p) => p !== parsed);
       if (next.length !== runtimeRegisteredPages.peek().length) {
-        runtimeRegisteredPages.value = Object.freeze(next);
-        reconcilePageRegistry();
+        runP0(() => {
+          runtimeRegisteredPages.value = Object.freeze(next);
+          reconcilePageRegistry();
+        });
       }
     };
     sig?.addEventListener('abort', remove, { once: true });
@@ -16587,41 +17423,49 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
 
   const registerWidget = (widgetId: string, mount: WorkbenchWidgetMount): (() => void) => {
-    widgetRegistry.value = Object.freeze({ ...widgetRegistry.peek(), [widgetId]: mount });
-    navWidgetsVersion.value = navWidgetsVersion.peek() + 1;
-    // Headless ad-hoc stage (strictly when loadPlugins === false && initialPages === undefined && 0 registered pages).
-    if (headlessStageEligible() && !pageRegistry.peek().byWidgetKind.has(widgetId)) {
-      const dot = widgetId.indexOf('.');
-      if (dot > 0 && dot < widgetId.length - 1) {
-        const prefix = widgetId.slice(0, dot);
-        if (prefix !== 'workbench') {
-          const cur = headlessStage.peek();
-          if (!cur) {
-            headlessStage.value = Object.freeze({ prefix, primaryWidget: widgetId });
-          } else if (cur.prefix === prefix && !cur.detailWidget && cur.primaryWidget !== widgetId) {
-            headlessStage.value = Object.freeze({ ...cur, detailWidget: widgetId });
+    runP0(() => {
+      widgetRegistry.value = Object.freeze({ ...widgetRegistry.peek(), [widgetId]: mount });
+      navWidgetsVersion.value = navWidgetsVersion.peek() + 1;
+      // Headless ad-hoc stage (strictly when loadPlugins === false && initialPages === undefined && 0 registered pages).
+      if (headlessStageEligible() && !pageRegistry.peek().byWidgetKind.has(widgetId)) {
+        const dot = widgetId.indexOf('.');
+        if (dot > 0 && dot < widgetId.length - 1) {
+          const prefix = widgetId.slice(0, dot);
+          if (prefix !== 'workbench') {
+            const cur = headlessStage.peek();
+            if (!cur) {
+              headlessStage.value = Object.freeze({ prefix, primaryWidget: widgetId });
+            } else if (cur.prefix === prefix && !cur.detailWidget && cur.primaryWidget !== widgetId) {
+              headlessStage.value = Object.freeze({ ...cur, detailWidget: widgetId });
+            }
           }
         }
       }
-    }
+    });
     return () => {
       const next = { ...widgetRegistry.peek() };
       if (next[widgetId] === mount) {
         delete next[widgetId];
-        widgetRegistry.value = Object.freeze(next);
-        navWidgetsVersion.value = navWidgetsVersion.peek() + 1;
+        runP0(() => {
+          widgetRegistry.value = Object.freeze(next);
+          navWidgetsVersion.value = navWidgetsVersion.peek() + 1;
+        });
       }
     };
   };
 
   const registerChromeSlot = (slot: ChromeSlotContribution): (() => void) => {
-    chromeSlots.value = [...chromeSlots.peek().filter((s) => s.id !== slot.id), slot];
+    runP0(() => {
+      chromeSlots.value = [...chromeSlots.peek().filter((s) => s.id !== slot.id), slot];
+    });
     return () => {
-      chromeSlots.value = chromeSlots.peek().filter((s) => s !== slot);
+      runP0(() => {
+        chromeSlots.value = chromeSlots.peek().filter((s) => s !== slot);
+      });
     };
   };
 
-  const registerPlugin = (c: WorkbenchPluginContribution): (() => void) => {
+  const registerPlugin = (c: WorkbenchPluginContribution): (() => void) => runP0(() => {
     const offs: (() => void)[] = [];
     const pushAll = <T,>(sig: { value: readonly T[]; peek(): readonly T[] }, added: readonly T[]): void => {
       if (!added.length) return;
@@ -16648,8 +17492,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         return p && id && label ? [Object.freeze({ ...raw, plugin: p, id, label, key: `${p}:${id}` })] : [];
       }));
     }
-    return () => { for (const fn of offs) fn(); };
-  };
+    return () => { runP0(() => { for (const fn of offs) fn(); }); };
+  });
 
   const readQueuedCount = (track: boolean): number => {
     const sync = track ? state.sync.value : state.sync.peek();
@@ -16785,6 +17629,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       return constructHostRef!;
     },
     frameBridge,
+    queue: frameQueue,
     state,
     bottombar,
     omnibox,
@@ -16813,15 +17658,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     subscribeScopedDelta,
     subscribeTraces: (scopes, sig) => storeTransport?.subscribeTraces(scopes, sig) ?? (() => {}),
     setMentionCandidates: (c) => {
-      batch(() => {
+      runP0(() => batch(() => {
         explicitMentions.value = true;
         mentionCandidates.value = [...c];
-      });
+      }));
     },
     activeBindings,
-    applyShortcutOverrides,
+    applyShortcutOverrides: (overrides) => runP0(() => applyShortcutOverrides(overrides)),
     isOffline: isActionOffline,
-    setOnline: (online) => {
+    setOnline: (online) => runP0(() => {
       forcedOffline = !online;
       if (!online) sseLive = false;
       syncPhase.value = online ? 'live' : 'offline';
@@ -16830,7 +17675,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         state.retryNow();
         if (bootstrapFailed) void hydrateBootstrap();
       }
-    },
+    }),
     persistSetting: (path, value, pOpts) => persistSettingIfAvailable(path, value, pOpts?.reset === true),
     refreshTables,
     subscribeStoreEvents,
@@ -16847,11 +17692,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       pendingRestartKeys: [...pendingRestartKeys.peek()],
       disabledPlugins: [...disabledPlugins.peek()],
       drivables: drivables.enumerate(),
+      queue: frameQueue.stats(),
+      viewLifecycle: viewLifecycle.inspect(),
     }),
     offlineCache,
     async signOut(soOpts) {
       if (signedOut) return;
       signedOut = true;
+      clearBadgeCache({ disable: true });
       clearDraftsMemory();
       cancelNavIntentPrefetch?.();
       wipeEdgeCache();
@@ -16874,7 +17722,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           cancelSettingsIdleWarm = null;
           resetSettingsRemoteState(true);
           resetChromeSummary();
-          clearBadgeCache();
+          clearBadgeCache({ disable: true });
           approvals?.reset();
           storeTransport?.pauseAuth();
           clearPersistedAndActiveFilters(!idbStorage);
@@ -16937,6 +17785,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (g[OFFLINE_CACHE_SYMBOL] === offlineCache) delete g[OFFLINE_CACHE_SYMBOL];
       }
       state.dispose();
+      clearViewSnaps();
+      viewLifecycle.clear();
+      curLifecycleActive = null;
+      for (const c of [pausedFx, inflightFx, pausedAnims, paneToPage, pageToPanes, dirtyParamPanes, pendingResume, bufferedDeltaFlushers, detailOriginButtons]) c.clear();
+      detachEffectScheduler();
+      frameQueue.dispose();
       idbStorage?.close();
       storeTransport?.close();
       ac.abort();
@@ -16979,16 +17833,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   };
   ensureSettingsHydratedRef = ensureSettingsHydrated;
 
-  const scheduleP2Idle = (task: () => void, delayMs = 48, idleTimeoutMs = 1_200): (() => void) => {
+  const scheduleP2Idle = (task: () => void, delayMs = 48, _idleTimeoutMs = 1_200): (() => void) => {
     if (ac.signal.aborted) return () => {};
     let cancelled = false;
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
-    let idleId: number | null = null;
-    const idleWin = win as (Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    }) | undefined;
+    let cancelP2: (() => void) | null = null;
     const cancel = (): void => {
       if (cancelled) return;
       cancelled = true;
@@ -17001,13 +17851,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         clearTimeout(timerId);
         timerId = null;
       }
-      if (idleId !== null && idleWin && typeof idleWin.cancelIdleCallback === 'function') {
-        idleWin.cancelIdleCallback(idleId);
-        idleId = null;
+      if (cancelP2) {
+        const stopP2 = cancelP2;
+        cancelP2 = null;
+        stopP2();
       }
     };
     const fire = (): void => {
-      idleId = null;
+      cancelP2 = null;
       timerId = null;
       if (cancelled || ac.signal.aborted) return;
       cancelled = true;
@@ -17018,11 +17869,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       rafId = null;
       timerId = null;
       if (cancelled || ac.signal.aborted) return;
-      if (idleWin && typeof idleWin.requestIdleCallback === 'function') {
-        idleId = idleWin.requestIdleCallback(fire, { timeout: idleTimeoutMs });
-      } else {
-        timerId = setTimeout(fire, delayMs);
-      }
+      cancelP2 = frameQueue.schedule('P2', fire, { signal: ac.signal });
     };
     ac.signal.addEventListener('abort', cancel, { once: true });
     if (win && typeof win.requestAnimationFrame === 'function') {
@@ -17058,33 +17905,47 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     host: HTMLElement,
     fallback: (host: HTMLElement, sig: AbortSignal) => void | (() => void),
     fallbackKey = 'default',
+    explicitPageId?: string,
   ): void => {
     const customFn = widgetRegistry.peek()[widgetId];
     const effectiveFallbackKey = customFn ? 'custom' : fallbackKey;
     const existing = mountedSlots.get(widgetId);
-    if (existing && existing.customFn === customFn && existing.fallbackKey === effectiveFallbackKey) return;
+    if (
+      existing
+      && existing.customFn === customFn
+      && existing.fallbackKey === effectiveFallbackKey
+      && (!existing.host || existing.host === host)
+    ) {
+      return;
+    }
+    const pageId = explicitPageId
+      ?? (typeof host.closest === 'function' ? host.closest('[data-wb-view]')?.getAttribute('data-wb-view') ?? null : null);
     unmountSlot(widgetId);
     host.replaceChildren();
+    if (pageId) registerSlotPanes(pageId, widgetId);
     const sac = new AbortController();
+    const slotPaneId = `slot:${widgetId}`;
     let cleanup: (() => void) | null = null;
-    if (customFn) {
-      const ret = customFn(host, {
-        widgetId,
-        params,
-        setParams,
-        openThread,
-        closeThread,
-        dispatcher,
-        state,
-        signal: sac.signal,
-        workbench: handle,
-      });
-      if (typeof ret === 'function') cleanup = ret;
-    } else {
-      const ret = fallback(host, sac.signal);
-      if (typeof ret === 'function') cleanup = ret;
-    }
-    mountedSlots.set(widgetId, { abort: sac, cleanup, customFn, fallbackKey: effectiveFallbackKey });
+    runInViewSlotScope(pageId, slotPaneId, sac.signal, () => {
+      if (customFn) {
+        const ret = customFn(host, {
+          widgetId,
+          params,
+          setParams,
+          openThread,
+          closeThread,
+          dispatcher,
+          state,
+          signal: sac.signal,
+          workbench: handle,
+        });
+        if (typeof ret === 'function') cleanup = ret;
+      } else {
+        const ret = fallback(host, sac.signal);
+        if (typeof ret === 'function') cleanup = ret;
+      }
+    });
+    mountedSlots.set(widgetId, { abort: sac, cleanup, customFn, fallbackKey: effectiveFallbackKey, pageId, host });
   };
 
   const unmountPageDomEntry = (entry: PageDomEntry): void => {
@@ -17124,6 +17985,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (!want.has(id)) {
         unmountPageDomEntry(entry);
         pageDom.delete(id);
+        cleanupRemovedView(id);
       }
     }
   };
@@ -17187,7 +18049,289 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const dk = getActiveDetailParam(p);
     return dk ? (p[dk] ?? '') : (p['thread'] ?? '');
   })();
+  const SKIP_IN_RE = /^(password|hidden|file|checkbox|radio|button|submit|reset|image|range|color)$/;
+  const SKIP_AC_RE = /^(current-password|new-password|one-time-code)$/;
+  const readViewportStamp = (w: number): WorkbenchViewportStamp => {
+    const t = themeSig.peek();
+    return { width: w, height: win?.innerHeight ?? 900, themeKey: `${t.id}:${t.scheme}:${t.contrast}:${t.density}:${t.textScale}:${+t.forcedColors}` };
+  };
+  const viewTargets = (id: string): { c: HTMLElement; s: Array<[string, HTMLElement]> } | null => {
+    if (id === SETTINGS_PAGE_ID) return { c: settingsPane, s: [['p', settingsSlot]] };
+    const e = pageDom.get(id);
+    return e ? { c: e.container, s: e.detailSlot ? [['p', e.primarySlot], ['d', e.detailSlot]] : [['p', e.primarySlot]] } : null;
+  };
+  const setViewState = (el: HTMLElement, st: WorkbenchViewLifecycleState): void => {
+    setDataFlag(el, 'viewState', st);
+    const cv = st === 'active' ? '' : 'hidden';
+    if (el.style && el.style.contentVisibility !== cv) el.style.contentVisibility = cv;
+  };
+  const emitLc = (pageId: string, state: WorkbenchViewLifecycleState, dirty = false, tr?: WorkbenchViewTransition): void => {
+    const detail: WorkbenchViewLifecycleEventDetail = Object.freeze({
+      pageId, state, dirty,
+      viewportChanged: tr?.viewportChanged ?? false,
+      themeChanged: tr?.themeChanged ?? false,
+      needsLayoutSync: tr?.needsLayoutSync ?? false,
+    });
+    const tg = viewTargets(pageId);
+    if (tg && typeof CustomEvent === 'function') {
+      for (const el of [tg.c, ...tg.s.map((x) => x[1])]) {
+        try { el.dispatchEvent(new CustomEvent(WORKBENCH_VIEW_LIFECYCLE_EVENT, { detail })); } catch { /* isolate */ }
+      }
+    }
+    const fn = pageHooks.peek().get(pageId)?.onViewStateChange;
+    if (fn) try { fn(state, detail); } catch (e) { pushError(`lifecycle ${pageId}: ${errStr(e)}`); }
+  };
+  const snapKey = (r: string, el: HTMLElement, i: number, field: boolean): string => {
+    const p = field ? `${r}:${el.tagName.toLowerCase()}` : r;
+    const k = (field ? el.getAttribute('data-draft-key') : null) || el.id || el.getAttribute(field ? 'name' : 'data-key') || el.getAttribute('data-part');
+    return k ? `${p}:${k}` : `${p}#${i}`;
+  };
+  const okField = (el: Element): el is HTMLInputElement | HTMLTextAreaElement => {
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'textarea' && tag !== 'input') return false;
+    const f = el as HTMLInputElement | HTMLTextAreaElement;
+    if (f.disabled || f.readOnly || f.hasAttribute('data-secret') || f.hasAttribute('data-no-snapshot')) return false;
+    if (f.closest?.('[data-secret],[data-no-snapshot]')) return false;
+    if (SKIP_AC_RE.test((f.getAttribute('autocomplete') ?? '').trim().toLowerCase())) return false;
+    return tag !== 'input' || !SKIP_IN_RE.test(((f as HTMLInputElement).type || f.getAttribute('type') || 'text').toLowerCase());
+  };
+  const readScroll = (h: HTMLElement | null): number | null => {
+    const sc = findPaneScrollElement(h);
+    return sc && sc.clientHeight > 0 ? sc.scrollTop : null;
+  };
+  const captureViewSnapshotInput = (pageId: string, viewport: WorkbenchViewportStamp, dirty = false): WorkbenchViewSnapshotInput => {
+    const tg = viewTargets(pageId);
+    const sp = lastActiveParamsByPage.get(pageId) ?? params.peek();
+    let streamKey = '';
+    let detailValue = '';
+    let primaryScrollTop: number | null = null;
+    let detailScrollTop: number | null = null;
+    let feedState: JsonValue | null = null;
+    const pp: Record<string, string> = {};
+    if (pageId === SETTINGS_PAGE_ID) {
+      primaryScrollTop = readScroll(settingsPane) ?? savedSettingsScrollTop;
+      if (primaryScrollTop !== null) savedSettingsScrollTop = primaryScrollTop;
+    } else {
+      const en = pageDom.get(pageId);
+      if (en) {
+        const pg = en.page;
+        streamKey = pageFeedStreamKey(pg, sp);
+        for (const k of pg.params) if (sp[k]) pp[k] = sp[k]!;
+        const fh = en.primarySlot.querySelector<FeedScrollHost>('imp-feed');
+        if (fh?.saveScroll) try { feedState = (fh.saveScroll() as unknown as JsonValue) ?? null; } catch { /* ignore */ }
+        primaryScrollTop = readScroll(en.primaryPane) ?? en.savedPrimaryScrollTop;
+        if (primaryScrollTop !== null && !fh) en.savedPrimaryScrollTop = primaryScrollTop;
+        if (en.detailPane) {
+          const ds = readScroll(en.detailPane);
+          detailScrollTop = ds ?? en.savedDetailScrollTop;
+          if (ds !== null && !en.lastDetailHidden && !en.detailScrollCaptured) { en.savedDetailScrollTop = ds; en.detailScrollCaptured = true; }
+          detailValue = (pg.detailParam ? (sp[pg.detailParam] ?? '') : '') || en.savedDetailValue;
+        }
+      }
+    }
+    const fields: WorkbenchFieldDraftSnapshot[] = [];
+    const openDetails: string[] = [];
+    const ae = doc.activeElement;
+    let focusKey: string | null = null;
+    for (const [r, sl] of tg?.s ?? []) {
+      if (!sl.querySelectorAll) continue;
+      const fs = sl.querySelectorAll('textarea, input');
+      for (let i = 0; i < fs.length && fields.length < 64; i++) {
+        const n = fs[i]!;
+        if (!okField(n)) continue;
+        const value = n.value ?? '';
+        const foc = ae === n;
+        if (!value && !foc) continue;
+        const key = snapKey(r, n, i, true);
+        if (foc) focusKey = key;
+        let ss: number | undefined;
+        let se: number | undefined;
+        try { if (typeof n.selectionStart === 'number') ss = n.selectionStart; if (typeof n.selectionEnd === 'number') se = n.selectionEnd; } catch { /* ignore */ }
+        fields.push({ key, value, ...(ss !== undefined ? { selectionStart: ss } : {}), ...(se !== undefined ? { selectionEnd: se } : {}) });
+      }
+      const ds = sl.querySelectorAll('details');
+      for (let i = 0; i < ds.length && openDetails.length < 64; i++) {
+        if ((ds[i] as HTMLDetailsElement).open) openDetails.push(snapKey(r, ds[i] as HTMLElement, i, false));
+      }
+    }
+    let extra: JsonValue | null = lastExtra.get(pageId) ?? null;
+    const cap = pageHooks.peek().get(pageId)?.captureSnapshot;
+    if (cap) {
+      const t0 = performance.now();
+      try {
+        const v = cap();
+        if (performance.now() - t0 <= 16) { extra = v ?? null; if (extra !== null) lastExtra.set(pageId, extra); else lastExtra.delete(pageId); }
+      } catch { /* keep last good snapshot */ }
+    }
+    return { pageId, streamKey, primaryScrollTop, detailScrollTop, detailValue, feedState, openDetails, fields, focusKey, extra, params: pp, dirty, viewport, capturedAtMs: Date.now() };
+  };
+  const restoreViewSnapshot = (id: string, snap: WorkbenchViewSnapshot): void => {
+    const rest = pageHooks.peek().get(id)?.restoreSnapshot;
+    let done = snap.extra === undefined || !rest;
+    const apply = (n: number): void => {
+      const tg = !ac.signal.aborted && params.peek().view === id ? viewTargets(id) : null;
+      if (!tg) return;
+      if (!tg.s[0]?.[1].childNodes.length && n < 2) {
+        (win?.requestAnimationFrame ? (f: () => void) => win.requestAnimationFrame(f) : queueMicrotask)(() => apply(n + 1));
+        return;
+      }
+      if (!done && rest && snap.extra !== undefined) {
+        done = true;
+        try { rest(snap.extra); } catch (e) { pushError(`restore ${id}: ${errStr(e)}`); }
+      }
+      const os = snap.openDetails?.length ? new Set(snap.openDetails) : null;
+      const fm = snap.fields?.length ? new Map(snap.fields.map((f) => [f.key, f])) : null;
+      if (os || fm) {
+        for (const [r, sl] of tg.s) {
+          if (!sl.querySelectorAll) continue;
+          if (os) sl.querySelectorAll('details').forEach((d, i) => { if (os.has(snapKey(r, d, i, false))) d.open = true; });
+          if (fm) {
+            sl.querySelectorAll('textarea, input').forEach((el, i) => {
+              if (!okField(el)) return;
+              const sv = fm.get(snapKey(r, el, i, true));
+              if (!sv) return;
+              if (!el.value && sv.value) { el.value = sv.value; try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch { /* ignore */ } }
+              if (el.value === sv.value && sv.selectionStart !== undefined && sv.selectionEnd !== undefined) {
+                try { el.setSelectionRange?.(sv.selectionStart, sv.selectionEnd); } catch { /* ignore */ }
+              }
+            });
+          }
+        }
+      }
+      const pt = snap.primaryScrollTop;
+      const dt = snap.detailScrollTop;
+      if (id === SETTINGS_PAGE_ID) {
+        if (pt && pt > 0) { savedSettingsScrollTop = pt; restorePaneScrollTop(settingsPane, pt, () => params.peek().view === SETTINGS_PAGE_ID); }
+        return;
+      }
+      const en = pageDom.get(id);
+      if (!en) return;
+      const pg = en.page;
+      if (pageFeedStreamKey(pg, params.peek()) === snap.streamKey) {
+        const fh = en.primarySlot.querySelector<FeedScrollHost>('imp-feed');
+        if (fh?.restoreScroll && snap.feedState !== undefined) fh.restoreScroll(snap.feedState as unknown as FeedScrollState);
+        else if (pt && pt > 0) {
+          en.savedPrimaryScrollTop = pt;
+          restorePaneScrollTop(en.primaryPane, pt, () => params.peek().view === pg.id && pageFeedStreamKey(pg, params.peek()) === snap.streamKey);
+        }
+      }
+      if (en.detailPane && dt && dt > 0 && snap.detailValue && pg.detailParam && (params.peek()[pg.detailParam] ?? '') === snap.detailValue) {
+        en.savedDetailScrollTop = dt; en.savedDetailValue = snap.detailValue;
+        restorePaneScrollTop(en.detailPane, dt, () => params.peek().view === pg.id && (params.peek()[pg.detailParam!] ?? '') === snap.detailValue);
+      }
+    };
+    apply(0);
+  };
+  const pauseViewAnimations = (id: string): void => {
+    const c = viewTargets(id)?.c;
+    if (!c?.getAnimations) return;
+    const list: Animation[] = [];
+    try { for (const a of c.getAnimations({ subtree: true })) if (a.playState === 'running') { a.pause(); list.push(a); } } catch { /* ignore */ }
+    if (list.length) pausedAnims.set(id, list); else pausedAnims.delete(id);
+  };
+  const clearOwnedSlot = (sid: string, host: HTMLElement): void => {
+    const ex = mountedSlots.get(sid);
+    if (ex && (!ex.host || ex.host === host)) unmountSlot(sid);
+    host.replaceChildren();
+  };
+  const dropStaleSlot = (wid: string | undefined, host: HTMLElement, reg: ReturnType<typeof widgetRegistry.peek>, reqCustom: boolean): void => {
+    if (!wid) return;
+    const m = mountedSlots.get(wid);
+    if (m && (reqCustom ? (m.customFn === undefined || reg[wid] !== m.customFn) : (m.customFn !== undefined && reg[wid] !== m.customFn))) {
+      clearOwnedSlot(wid, host);
+    }
+  };
+  const dropViewRuntime = (id: string, cancelAnims: boolean): void => {
+    pausedFx.delete(id); inflightFx.delete(id); pendingResume.delete(id);
+    frameQueue.cancelPane(`wb-lifecycle:${id}`);
+    const as = pausedAnims.get(id);
+    pausedAnims.delete(id);
+    if (cancelAnims && as) for (const a of as) try { a.cancel(); } catch { /* ignore */ }
+    clearBufferedViewEvents(id);
+  };
+  const freezeViewRuntime = (id: string): void => {
+    if (p0Depth) leavingPages.add(id);
+    frameQueue.cancelPane(`wb-lifecycle:${id}`);
+    if (pendingResume.delete(id)) viewLifecycle.markDirty(id);
+    for (const pid of pageToPanes.get(id) ?? []) frameQueue.cancelPane(pid);
+    const pend = inflightFx.get(id);
+    if (pend) { inflightFx.delete(id); for (const e of pend) deferFx(id, e); }
+    const tg = viewTargets(id);
+    if (tg) setViewState(tg.c, 'warm-frozen');
+  };
+  const hibernateView = (id: string, dirty: boolean, vp: WorkbenchViewportStamp): void => {
+    const raw = frozenSnapshots.get(id) ?? captureViewSnapshotInput(id, vp, dirty);
+    frozenSnapshots.delete(id);
+    viewLifecycle.storeSnapshot(id, dirty ? { ...raw, dirty: true } : raw);
+    if (id === SETTINGS_PAGE_ID) {
+      unmountSlot('workbench.settings'); settingsSlot.replaceChildren();
+    } else {
+      const en = pageDom.get(id);
+      if (en) {
+        const pg = en.page;
+        const fr = pg.mode === 'frame';
+        clearOwnedSlot(fr ? `frame:${pg.id}:primary` : (pg.widget ?? `page:${pg.id}`), en.primarySlot);
+        if (en.detailSlot) clearOwnedSlot(fr ? `frame:${pg.id}:detail` : (pg.detailWidget ?? `page:${pg.id}:detail`), en.detailSlot);
+        en.lastOpenSplitWidth = 0;
+      }
+    }
+    for (const pid of pageToPanes.get(id) ?? []) { frameQueue.cancelPane(pid); dirtyParamPanes.delete(pid); paneToPage.delete(pid); }
+    pageToPanes.delete(id);
+    dropViewRuntime(id, true);
+    const tg = viewTargets(id);
+    if (tg) { tg.c.hidden = true; setPaneInactive(tg.c, true); setViewState(tg.c, 'hibernated'); }
+    for (const [k, el] of detailOriginButtons) if (!el.isConnected) detailOriginButtons.delete(k);
+    const st = navStack.peek();
+    if (st.some((it) => it.focusEl && !it.focusEl.isConnected)) {
+      navStack.value = st.map((it) => (it.focusEl && !it.focusEl.isConnected ? Object.freeze({ ...it, focusEl: null }) : it));
+    }
+    emitLc(id, 'hibernated', dirty);
+  };
+  const resumeWarmView = (id: string, tr: WorkbenchViewTransition): void => {
+    frozenSnapshots.delete(id);
+    const as = pausedAnims.get(id);
+    if (as) { pausedAnims.delete(id); for (const a of as) try { if (a.playState === 'paused') a.play(); } catch { /* ignore */ } }
+    const panes = pageToPanes.get(id);
+    if (panes && dirtyParamPanes.size) {
+      const cp = params.peek();
+      const vw = viewerUserName.peek();
+      for (const pid of panes) {
+        if (!dirtyParamPanes.delete(pid)) continue;
+        const mw = activeWidgetHandles.get(pid);
+        if (mw) try { mw.setParams(viewFilters.projectWidgetParams(cp, mw.kind, vw)); } catch { /* ignore */ }
+      }
+    }
+    const hasBuf = tr.wasDirty || Boolean(pausedFx.get(id)?.size) || pendingResume.has(id);
+    if (hasBuf || tr.needsLayoutSync) {
+      if (hasBuf) pendingResume.add(id);
+      frameQueue.schedule('P1', () => {
+        if (ac.signal.aborted || viewLifecycle.getState(id) !== 'active') return;
+        pendingResume.delete(id);
+        if (hasBuf) {
+          batch(() => { for (const [fl, m] of [...bufferedDeltaFlushers]) if (m.pageOf() === id) fl(); });
+          const b = pausedFx.get(id);
+          if (b) { pausedFx.delete(id); for (const e of b.values()) if (!e.disposed) e.run(); }
+        }
+        if (tr.needsLayoutSync) {
+          if (tr.viewportChanged && win?.dispatchEvent && !inResizeSync) {
+            inResizeSync = true;
+            try { win.dispatchEvent(new Event('resize')); } finally { inResizeSync = false; }
+          }
+          pageDom.get(id)?.primarySlot.querySelector<FeedScrollHost>('imp-feed')?.restoreScroll?.();
+        }
+      }, { paneId: `wb-lifecycle:${id}`, key: 'resume', signal: ac.signal });
+    }
+    emitLc(id, 'active', tr.wasDirty, tr);
+  };
+  function cleanupRemovedView(id: string): void {
+    viewLifecycle.remove(id);
+    if (curLifecycleActive === id) curLifecycleActive = null;
+    frozenSnapshots.delete(id); lastExtra.delete(id); lastActiveParamsByPage.delete(id);
+    dropViewRuntime(id, false);
+  }
+
   resetKeepAliveDetailsRef = (remountActive = false): void => {
+    clearViewSnaps();
     const cur = params.peek();
     const hooks = pageHooks.peek();
     const reg = widgetRegistry.peek();
@@ -17237,8 +18381,32 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
     untrack(() => {
       syncPageDomContainers(pageReg);
-      shell.dataset['view'] = p.view;
-      shell.dataset['viewportMode'] = mode;
+      const hsStageOk = headlessStageEligible();
+      const hsEligible = hs !== null && hsStageOk;
+      const hsActive = hsEligible && (
+        (hs.adoptedView !== undefined && p.view === hs.adoptedView)
+        || (hs.adoptedView === undefined && !hadExplicitView && p.view === SETTINGS_PAGE_ID)
+      );
+      const awaitingAsyncRoute = !mfHydrated && appliedInitialSearch !== null && !explicitSettingsBoot;
+      const showSettings = !hsActive && !awaitingAsyncRoute && p.view === SETTINGS_PAGE_ID && (hsBootDone || !hsStageOk);
+      const activeLifecycleId = hsActive || awaitingAsyncRoute
+        ? null
+        : showSettings
+          ? SETTINGS_PAGE_ID
+          : pageDom.has(p.view)
+            ? p.view
+            : null;
+      const curVp = readViewportStamp(w);
+      // Read outgoing scroll/drafts/animations before mutating shell attributes to avoid forced sync layout.
+      let justCapturedId: string | null = null;
+      if (activeLifecycleId !== null && curLifecycleActive && curLifecycleActive !== activeLifecycleId) {
+        frozenSnapshots.set(curLifecycleActive, captureViewSnapshotInput(curLifecycleActive, curVp));
+        pauseViewAnimations(curLifecycleActive);
+        justCapturedId = curLifecycleActive;
+      }
+
+      setDataFlag(shell, 'view', p.view);
+      setDataFlag(shell, 'viewportMode', mode);
       if ((activeBootDone || pluginsDone) && shell.dataset['activePluginReady'] !== 'true') {
         shell.dataset['activePluginReady'] = 'true';
       }
@@ -17248,11 +18416,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
 
       // Reconcile headless ad-hoc stage when active.
-      const hsEligible = hs !== null && headlessStageEligible();
-      const hsActive = hsEligible && (
-        (hs.adoptedView !== undefined && p.view === hs.adoptedView)
-        || (hs.adoptedView === undefined && !hadExplicitView && p.view === SETTINGS_PAGE_ID)
-      );
       if (hsEligible && hs) {
         const hdom = ensureHeadlessDom(hs);
         hdom.split.hidden = !hsActive;
@@ -17324,6 +18487,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         lastHsTier = '';
       }
 
+      let lcTransition: WorkbenchViewTransition | null = null;
+      if (activeLifecycleId !== null) {
+        const prevPg = curLifecycleActive ? pageDom.get(curLifecycleActive)?.page : undefined;
+        const prevCanWarm = !prevPg || prevPg.mode !== 'frame';
+        lcTransition = viewLifecycle.activate(activeLifecycleId, curVp, { prevCanWarm });
+        curLifecycleActive = activeLifecycleId;
+        if (lcTransition.freeze) freezeViewRuntime(lcTransition.freeze);
+      }
+
       let showPeek = false;
       let peekSide: 'start' | 'end' = 'end';
 
@@ -17342,6 +18514,20 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           const split = entry.container as ImpSplit;
           const detailPane = entry.detailPane;
           const detailSlot = entry.detailSlot;
+          if (!isActive && !entry.lastActive && entry.lastTier !== '' && entry.container.hidden) {
+            const streamKey = pageFeedStreamKey(pg, p);
+            if (entry.lastFeedHidden && entry.lastHiddenFeedKey !== null && entry.lastHiddenFeedKey !== streamKey) {
+              entry.lastHiddenFeedKey = '';
+              entry.savedPrimaryScrollTop = null;
+            }
+            if (pg.mode !== 'frame') {
+              dropStaleSlot(pg.widget, entry.primarySlot, reg, false);
+              dropStaleSlot(pg.detailWidget, detailSlot, reg, true);
+            }
+            continue;
+          }
+          const needsResumeLayoutSync = Boolean(isActive && lcTransition?.active === pg.id && lcTransition.needsLayoutSync);
+          if (needsResumeLayoutSync) entry.lastOpenSplitWidth = 0;
           const sp = pg.split ?? {
             ratios: [0.64, 0.36] as const,
             minSizesPx: [360, 300] as const,
@@ -17368,9 +18554,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           const streamKey = pageFeedStreamKey(pg, p);
           const feedHost = entry.primarySlot.querySelector<FeedScrollHost>('imp-feed');
           if (!entry.lastFeedHidden && (primaryHidden || desktopSplit !== entry.lastDesktopSplit)) {
-            feedHost?.saveScroll?.();
+            if (justCapturedId !== pg.id) feedHost?.saveScroll?.();
             if (primaryHidden) {
-              if (!feedHost) {
+              if (!feedHost && justCapturedId !== pg.id) {
                 const sc = findPaneScrollElement(entry.primaryPane);
                 if (sc && sc.clientHeight > 0) entry.savedPrimaryScrollTop = sc.scrollTop;
               }
@@ -17400,7 +18586,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             setPaneInactive(detailPane, true);
           };
 
-          if (!entry.lastDetailHidden && detailInactive && !entry.detailScrollCaptured) {
+          if (!entry.lastDetailHidden && detailInactive && !entry.detailScrollCaptured && justCapturedId !== pg.id) {
             const dsc = findPaneScrollElement(detailPane);
             if (dsc && dsc.clientHeight > 0) {
               entry.savedDetailScrollTop = dsc.scrollTop;
@@ -17409,6 +18595,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
 
           if (entry.container.hidden !== !isActive) entry.container.hidden = !isActive;
+          if (isActive) setViewState(entry.container, 'active');
           setPaneInactive(entry.container, !isActive);
           setPaneInactive(entry.primaryPane, primaryHidden);
 
@@ -17492,7 +18679,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                     && curSizes.length === 2
                     && curSizes[0] === a
                     && curSizes[1] === b;
-                  if (!reuseWarmTracks && (wasDetailDomHidden || wasExiting || curSizes.length !== 2 || curSizes[0] !== a || curSizes[1] !== b)) {
+                  if (!reuseWarmTracks && (needsResumeLayoutSync || wasDetailDomHidden || wasExiting || curSizes.length !== 2 || curSizes[0] !== a || curSizes[1] !== b)) {
                     split.sizes = [a, b];
                   }
                   if (anyCollapsed) {
@@ -17573,7 +18760,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 if (reg[primWid] !== undefined || pluginDone) {
                   ensureSlotMounted(primWid, entry.primarySlot, (h) => {
                     mountPageStateCard(h, 'empty', pg.title, `No ${pg.title} widget registered yet.`);
-                  });
+                  }, 'default', pg.id);
                 } else if (mountedSlots.has(primWid)) {
                   unmountSlot(primWid);
                   entry.primarySlot.replaceChildren();
@@ -17587,7 +18774,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                     const detTitle = pg.detailTitle || pg.title;
                     ensureSlotMounted(detWid, detailSlot, (h) => {
                       mountPageStateCard(h, 'empty', detTitle, `No ${detTitle} widget registered yet.`);
-                    });
+                    }, 'default', pg.id);
                   } else if (mountedDet) {
                     unmountSlot(detWid);
                     detailSlot.replaceChildren();
@@ -17605,20 +18792,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               }
             }
           } else if (pg.mode !== 'frame') {
-            if (pg.widget) {
-              const mountedPrim = mountedSlots.get(pg.widget);
-              if (mountedPrim && mountedPrim.customFn !== undefined && reg[pg.widget] !== mountedPrim.customFn) {
-                unmountSlot(pg.widget);
-                entry.primarySlot.replaceChildren();
-              }
-            }
-            if (pg.detailWidget) {
-              const mountedDet = mountedSlots.get(pg.detailWidget);
-              if (mountedDet && (mountedDet.customFn === undefined || reg[pg.detailWidget] !== mountedDet.customFn)) {
-                unmountSlot(pg.detailWidget);
-                detailSlot.replaceChildren();
-              }
-            }
+            dropStaleSlot(pg.widget, entry.primarySlot, reg, false);
+            dropStaleSlot(pg.detailWidget, detailSlot, reg, true);
           }
 
           if (reopenSameDetail && entry.savedDetailScrollTop !== null && entry.savedDetailScrollTop > 0) {
@@ -17630,13 +18805,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             );
           }
         } else {
-          if (!entry.lastFeedHidden && !isActive) {
+          if (!entry.lastFeedHidden && !isActive && justCapturedId !== pg.id) {
             const sc = findPaneScrollElement(entry.primaryPane);
             if (sc && sc.clientHeight > 0) entry.savedPrimaryScrollTop = sc.scrollTop;
           }
           const wasHidden = entry.lastFeedHidden;
           entry.lastFeedHidden = !isActive;
-          entry.container.hidden = !isActive;
+          if (entry.container.hidden !== !isActive) entry.container.hidden = !isActive;
+          if (isActive) setViewState(entry.container, 'active');
           setPaneInactive(entry.container, !isActive);
           if (isActive) {
             if (pg.mode === 'frame' && pg.frameUrl) {
@@ -17645,7 +18821,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               if (reg[pg.widget] !== undefined || pluginDone) {
                 ensureSlotMounted(pg.widget, entry.primarySlot, (h) => {
                   mountPageStateCard(h, 'empty', pg.title, `No ${pg.title} widget registered yet.`);
-                });
+                }, 'default', pg.id);
               } else if (mountedSlots.has(pg.widget)) {
                 unmountSlot(pg.widget);
                 entry.primarySlot.replaceChildren();
@@ -17654,12 +18830,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             if (wasHidden && entry.savedPrimaryScrollTop !== null && entry.savedPrimaryScrollTop > 0) {
               restorePaneScrollTop(entry.primaryPane, entry.savedPrimaryScrollTop, () => params.peek().view === pg.id);
             }
-          } else if (pg.mode !== 'frame' && pg.widget) {
-            const mountedPrim = mountedSlots.get(pg.widget);
-            if (mountedPrim && mountedPrim.customFn !== undefined && reg[pg.widget] !== mountedPrim.customFn) {
-              unmountSlot(pg.widget);
-              entry.primarySlot.replaceChildren();
-            }
+          } else if (pg.mode !== 'frame') {
+            dropStaleSlot(pg.widget, entry.primarySlot, reg, false);
           }
         }
       }
@@ -17667,15 +18839,14 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       peekEdgeBtn.hidden = !showPeek;
       peekEdgeBtn.dataset['side'] = peekSide;
 
-      const awaitingAsyncRoute = !mfHydrated && appliedInitialSearch !== null && !explicitSettingsBoot;
-      const showSettings = !hsActive && !awaitingAsyncRoute && p.view === SETTINGS_PAGE_ID && (hsBootDone || !headlessStageEligible());
-      if (!lastSettingsHidden && !showSettings) {
+      if (!lastSettingsHidden && !showSettings && justCapturedId !== SETTINGS_PAGE_ID) {
         const ssc = findPaneScrollElement(settingsPane);
         if (ssc && ssc.clientHeight > 0) savedSettingsScrollTop = ssc.scrollTop;
       }
       const settingsWasHidden = lastSettingsHidden;
       lastSettingsHidden = !showSettings;
-      settingsPane.hidden = !showSettings;
+      if (settingsPane.hidden !== !showSettings) settingsPane.hidden = !showSettings;
+      if (showSettings) setViewState(settingsPane, 'active');
       setPaneInactive(settingsPane, !showSettings);
       if (showSettings) {
         cancelSettingsIdleWarm?.();
@@ -17689,6 +18860,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const initialLoad = initialSettingsPromise ?? ensureSettingsHydrated();
         initialSettingsPromise = initialLoad;
         let settingsDisposed = false;
+        registerSlotPanes(SETTINGS_PAGE_ID, 'workbench.settings');
         mountedSlots.set('workbench.settings', {
           abort: sac,
           cleanup: () => {
@@ -17697,6 +18869,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           },
           customFn: undefined,
           fallbackKey: 'settings',
+          pageId: SETTINGS_PAGE_ID,
+          host: settingsSlot,
         });
         const mountSettingsNow = (
           mod: LazySettingsModule,
@@ -17710,7 +18884,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             }
             settingsSlot.replaceChildren();
             providersStaleWhileHidden = false;
-            mountedSettings = mod.mountWorkbenchSettings(settingsSlot, {
+            mountedSettings = runInViewSlotScope(SETTINGS_PAGE_ID, 'slot:workbench.settings', sac.signal, () => mod.mountWorkbenchSettings(settingsSlot, {
             api: settingsApi,
             snapshot: settingsFullSnapshot,
             query: settingsQuery,
@@ -17888,7 +19062,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             }
           },
           signal: sac.signal,
-        });
+        }));
         };
         const cachesReady = (settingsFullSnapshot.peek() !== null || settingsCachePrimed)
           && (settingsAuxPrimed || peekSettingsAux() !== null);
@@ -17914,6 +19088,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             (err: unknown) => {
               if (settingsDisposed || sac.signal.aborted || ac.signal.aborted) return;
               mountedSlots.delete('workbench.settings');
+              unregisterSlotPanes('workbench.settings');
               pushError(`settings: ${err instanceof Error ? err.message : String(err)}`);
             },
           );
@@ -17939,20 +19114,30 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       if (!showSettings) {
         mountedSettings?.closePairingDialog();
       }
+      if (lcTransition) {
+        if (lcTransition.freeze) emitLc(lcTransition.freeze, 'warm-frozen', viewLifecycle.isDirty(lcTransition.freeze));
+        for (const evId of lcTransition.evict) hibernateView(evId, lcTransition.evictedDirty.has(evId), curVp);
+        if (lcTransition.fromState === 'warm-frozen') resumeWarmView(lcTransition.active, lcTransition);
+        else if (lcTransition.fromState === 'hibernated') {
+          if (lcTransition.snapshot) restoreViewSnapshot(lcTransition.active, lcTransition.snapshot);
+          emitLc(lcTransition.active, 'active', lcTransition.wasDirty, lcTransition);
+        } else if (lcTransition.fromState === 'cold') emitLc(lcTransition.active, 'active');
+      }
     });
-  });
+  }, { lane: 'P0' });
 
   const draftsQuery = computed<string>(() => (params.value.view === DRAFTS_PAGE_ID ? (params.value['q'] ?? '') : ''));
   registerWidget('workbench.drafts', (host, ctx) => {
     void loadDraftsModule().then(
       (mod) => {
         if (ctx.signal.aborted || ac.signal.aborted) return;
-        mod.mountWorkbenchDrafts(host, {
+        runInViewSlotScope(DRAFTS_PAGE_ID, 'slot:workbench.drafts', ctx.signal, () => mod.mountWorkbenchDrafts(host, {
           drafts,
           pages: pageRegistry,
           query: draftsQuery,
           setQuery: (q) => { if (params.peek().view === DRAFTS_PAGE_ID) setParams({ q }, { history: 'replace' }); },
           onResume: (key) => {
+            kickComposer();
             omnibox.flushActiveDraft();
             drafts.flush();
             const cur = drafts.get(key);
@@ -17980,6 +19165,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           },
           onDraftCleared: (key) => { omnibox.resetActiveDraft(key); },
           onRestoreDraft: (key, d: OmniboxDraft) => {
+            kickComposer();
             if (d.attachments.length) void pinDraftAttachments(key, d.attachments);
             omnibox.syncRemoteDraft(key);
           },
@@ -17989,11 +19175,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           },
           isPurged: () => signedOut,
           signal: ctx.signal,
-        });
+        }));
       },
       (err: unknown) => {
         if (ctx.signal.aborted || ac.signal.aborted) return;
         mountedSlots.delete('workbench.drafts');
+        unregisterSlotPanes('workbench.drafts');
         pushError(`drafts: ${err instanceof Error ? err.message : String(err)}`);
       },
     );
@@ -18252,11 +19439,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         }
         mounted = mw;
         activeWidgetHandles.set(paneId, mw);
-        mw.setParams(paramsToJsonObject(params.peek(), mw.kind));
+        const ownerPage = paneToPage.get(paneId);
+        if (ownerPage && viewLifecycle.isWarmFrozen(ownerPage)) {
+          dirtyParamPanes.add(paneId);
+        } else {
+          mw.setParams(paramsToJsonObject(params.peek(), mw.kind));
+        }
       }).catch((err: unknown) => {
         pushError(`widget ${kind}: ${err instanceof Error ? err.message : String(err)}`);
       });
       return () => {
+        if (lastHost === slotHost) lastHost = null;
         activeWidgetHandles.delete(paneId);
         mounted?.unmount();
         mounted = null;
@@ -18286,17 +19479,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     getRegistry: () => v2Widgets,
     getBridge: () => frameBridge,
     isOffline: isClientOffline,
-    onFrameChord: (detail, frame) => {
-      if (handledFrameChords.has(detail)) return;
-      handledFrameChords.add(detail);
-      if (detail.chord === 'Mod+Shift+p') {
-        void dispatcher.dispatch('workbench.omnibox.focus', undefined, { source: 'keyboard', target: frame });
-      } else if (detail.chord === 'Mod+Shift+f') {
-        void dispatcher.dispatch('workbench.feedback.open', undefined, { source: 'keyboard', target: frame });
-      } else if (detail.chord === 'Escape') {
-        handleWorkbenchEscape(true, frame);
-      }
-    },
+    onFrameChord: (detail, frame) => handleFrameChord(detail, frame),
     onBlockRegistered: (kind, _rec, blockSig) => bindBridgedViewWidget(kind, blockSig),
     onError: (msg) => pushError(msg),
   });
@@ -18324,7 +19507,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     allowFirstParty: true,
     isSurfaceTainted: (el) => drivables.isSurfaceTainted(el),
     chromeSummary,
-    subscribeScopedDelta,
+    subscribeScopedDelta: subscribeScopedDeltaForPane,
     onError: (err, paneId, kind) => {
       pushError(`widget ${kind} (${paneId}): ${err instanceof Error ? err.message : String(err)}`);
     },
@@ -18367,7 +19550,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     storage: options.connectEvents === false ? null : safeLocalStorage,
     dismissedStorageKey: wbStorageKey(instanceId, `constructDismissed:${storeId}`),
     onPersistSnapshot: (serialized) => {
-      void persistConstructSnapshot(serialized);
+      frameQueue.schedule('P2', () => {
+        void persistConstructSnapshot(serialized);
+      }, { key: 'wb:construct-snapshot', signal: ac.signal });
     },
     onNotify: ({ title, tone }) => {
       toast({ title, tone, durationMs: 3000, document: doc });
@@ -18434,7 +19619,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
 
   const stopDisabledBlocksSync = effect(() => {
     frameHost.reconcileDisabled(disabledPlugins.value);
-  });
+  }, { lane: 'P0' });
   ac.signal.addEventListener('abort', stopDisabledBlocksSync, { once: true });
 
   const mountV2Slot = (kind: string, paneId: string, tag: string, paramKind?: string) =>
@@ -18685,7 +19870,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     };
     const markPluginSettled = (n: string): void => setSettled(n, true);
     const isEligibleFirstPartyModule = (e: WorkbenchPluginEntry, dis: ReadonlySet<string>): e is EligibleFirstPartyEntry =>
-      e.name !== 'workbench' && !dis.has(e.name) && isFirstPartyPluginEntry(e) && !!e.entryUrl && client.isPluginAssetUrl(e.entryUrl);
+      isEligibleDeferredModule(e, dis, isPluginAssetUrl);
     const isRouteOwned = (e: EligibleFirstPartyEntry): boolean => Boolean(e.pages?.some((p) => p.mode === 'module'));
     const listPending = (entries: readonly WorkbenchPluginEntry[], dis: readonly string[], amb = false): EligibleFirstPartyEntry[] => {
       const ds = new Set(dis);
@@ -18717,6 +19902,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           if (cleanUser) viewerUserName.value = cleanUser;
         }
         const disabledSet = new Set<string>(manifest.disabled);
+        const prevByName = new Map(manifestEntries.peek().map((e) => [e.name, e]));
         const enabledByName = new Map(manifest.enabled.map((e) => [e.name, e]));
         const toUnload = new Set<string>(manifest.disabled);
         for (const name of loadedPlugins) {
@@ -18729,6 +19915,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           }
         }
         unloadDisabledPlugins(toUnload);
+        for (const name of settledPluginNames.peek()) {
+          if (!loadedPlugins.has(name) && enabledByName.get(name)?.entryUrl !== prevByName.get(name)?.entryUrl) {
+            setSettled(name, false);
+          }
+        }
         manifestEntries.value = Object.freeze([...manifest.enabled]);
         manifestPages.value = collectManifestPages(manifest.enabled, manifest.disabled);
         disabledPlugins.value = Object.freeze([...manifest.disabled]);
@@ -18896,7 +20087,37 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       const entry = !ds.has(name) ? manifestEntries.peek().find((e) => e.name === name) : undefined;
       return entry && isEligibleFirstPartyModule(entry, ds) ? ensurePluginEntryLoaded(entry) : Promise.resolve(true);
     };
+    let resolveManifestReady: () => void = () => {};
+    const manifestReady = new Promise<void>((res) => { resolveManifestReady = res; });
+    const promoteDeferred = (names: readonly string[]): Promise<boolean> =>
+      ac.signal.aborted || !names.length
+        ? Promise.resolve(false)
+        : Promise.all(names.map(promotePluginByName)).then((r) => !r.includes(false));
     ensurePluginLoadedRef = promotePluginByName;
+    ensureComposerRef = (): Promise<boolean> => {
+      const run = (): Promise<boolean> => {
+        if (ac.signal.aborted) return Promise.resolve(false);
+        if (activeComposer.peek()) return Promise.resolve(true);
+        const names = deferredComposerPlugins.peek();
+        if (!names.length) return Promise.resolve(false);
+        if (!lazyComposerPromoted || names.some((n) => !pluginInflight.has(n))) {
+          lazyComposerPromoted = true;
+          channelsReadyDone = false;
+        }
+        return promoteDeferred(names).then(() => Boolean(activeComposer.peek()));
+      };
+      return manifestHydrated.peek() ? run() : manifestReady.then(run);
+    };
+    ensureOmniboxPluginsRef = (): Promise<boolean> => {
+      const run = (): Promise<boolean> =>
+        promoteDeferred(resolveDeferredOmniboxPlugins(
+          manifestEntries.peek(),
+          disabledPlugins.peek(),
+          settledPluginNames.peek(),
+          isPluginAssetUrl,
+        ));
+      return manifestHydrated.peek() ? run() : manifestReady.then(run);
+    };
     isPluginLoadedRef = (name: string): boolean => loadedPlugins.has(name);
     promotePluginForView = (rawView: string): void => {
       if (ac.signal.aborted) return;
@@ -19133,6 +20354,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         } else void persistPluginManifest(manifest, true);
         latestManifestOk = manifest.ok !== false;
         applyLoadedManifest(manifest, manifest !== inlinePluginManifest);
+        resolveManifestReady();
         const loadRes = await loadAndRegisterEntries(manifest.enabled, manifest.disabled, hadExplicitView ? (initialSearch.get('view') ?? '') : '');
         if (ac.signal.aborted) return;
         activePluginsSettled.value = true;
@@ -19168,9 +20390,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               hintUiVersion: manifest.uiVersion || loadedUiBuildId,
             });
           };
-          const ric = (win as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
-          if (typeof ric === 'function') ric.call(win, schedule, { timeout: 2_000 });
-          else win.setTimeout(schedule, 250);
+          frameQueue.schedule('P2', schedule, { key: 'wb:sw-precache', signal: ac.signal });
         }
       })
       .catch((e: unknown) => {
@@ -19180,8 +20400,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         else nativeBridge?.markReady();
       })
       .finally(() => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted) { resolveManifestReady(); return; }
         manifestLoadedForCss = manifestHydrated.value = activePluginsSettled.value = true;
+        resolveManifestReady();
         if (!cssRecovery.hasUnloadedCriticalStyles()) releaseCssBootHold();
         if (win && cssRecovery.hasUnloadedStyles()) void cssRecovery.recover({ refreshManifest: true });
         if (!cancelDeferredSiblings && !pluginInflight.size) pluginsSettled.value = true;

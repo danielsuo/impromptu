@@ -119,7 +119,8 @@ change when contracts shift.
     exclusively owns submission, verified revision check, digest-matched
     `dev -> main` promotion (zero rebuild and zero re-test when unchanged, with
     `.prev` rollback and `/readyz` probe), and `status:done` closure;
-    `plugins/flywheel` is also the sole feedback-to-task promoter. `LandingGate`
+    `plugins/flywheel` is sole source-gated intake owner (triage, sources,
+    autofix, health; Pipeline: `/?view=tasks&tab=pipeline`). `LandingGate`
     enforces `status:done` readiness in `O(1)` from in-Store fields/snapshots;
     multi-round tasks trigger `eval_extract_cmd`; `Cleanup` / `flywheel_cleanup`
     reaps finished scoped workers, verified-clean workspaces (never dirty), and
@@ -159,7 +160,7 @@ sweeps):
     `WakeRouter` (`MentionsOnly` default: explicit `to`/`@mention` + typed
     lifecycle events; zero English keyword scanning, zero shadow watchers).
     `plugins/flywheel` (`MergeTrain` + `PromoteTrain`) solely owns submit,
-    stage, canary, promote, and feedback-to-task intake.
+    stage, canary, promote, and source-gated intake.
 4.  **Axiom 4 — One Human-Interrupt Primitive & One Access Model**: All design
     questions, prompts, waits, and time-boxed permission requests write one
     structured `Decision` contract backed by `waiting:<target>` +
@@ -208,26 +209,41 @@ sweeps):
     blocking I/O/`sleep`, `load_config_json`, or unbounded/seq-0 Store scans)
     and sync TS DOM modules use `*_render.ts` (zero network/storage I/O,
     `innerHTML` wipes, timers, or sync layout reads), enforced by `doctor.sh`.
--   **Instant (`0 ms`) Optimistic UI Actions**
-    ([`ui-interactions`](../../../../ui/skills/ui-interactions/SKILL.md) §2,
-    [`specs/visual-style.md`](../../../../specs/visual-style.md) §5.5):
-    Respond visually on the click frame even on slow RPCs. Apply `two-way`
-    mutations synchronously via non-destructive, generation-fenced overlays (no
-    pre-`200` cached-version bumps, per-item dedup, focus handoff on removal);
-    cue one `<imp-toast>` working indicator (`tone: 'info'`, `durationMs: 0`)
-    that morphs in place on settle (`ok`/`neutral` + `Undo`, `(queued)` when
-    outbox-backed, rollback + `warn`/`danger` on `409`/failure; dismiss on
-    `401`/scope switch/unmount). Confirm `one-way` actions via
-    `<imp-confirm-gate>` first (fail closed offline); show immediate working
-    feedback without faking completion for server-computed outcomes.
+-   **Instant (`0 ms`) UI & Interaction Completeness**
+    ([`ui-interactions`](../../../../ui/skills/ui-interactions/SKILL.md) §2/§7,
+    [`specs/visual-style.md`](../../../../specs/visual-style.md) §5.5,
+    [`references/ui.md`](references/ui.md) §1): Apply `two-way` edits at `0 ms`
+    via non-destructive, generation-fenced overlays (no pre-`200` version bump,
+    dedup, focus handoff) + one morphing `<imp-toast>` (`Undo`, `(queued)`, or
+    `409`/error rollback; clear on `401`/scope switch/unmount); gate `one-way`
+    via `<imp-confirm-gate>` (fail closed offline; never fake server-computed
+    results). Cover all expected user paths: (a) symmetric open/close (2nd tap
+    on trigger/inner icon closes, 3rd reopens; sibling 1-tap switch, or 1st-tap
+    dismiss + 2nd-tap open on click-swallowing `<imp-menu>`; outside/`Escape`/
+    `×`/Cancel/swipe/Back/`Tab`/item-select; `aria-expanded`, focus restore, `0`
+    stuck `inert`/scroll-lock); (b) mouse, coarse touch (`375x812`/`443x862`,
+    `>= 44px`), keyboard + IME/modifier, drag+keyboard parity; (c) row/count
+    update, draft safety, SSE `preserveDom`, 5 states, delete cleanup; (d) URL
+    reload/Back, `Escape` unwind, RTL, themes, density
+    (`ui/tests/interaction_roundtrip.ts`).
 
 ## 4. Progressive-Disclosure Reference Router
 
-Topic                                                               | Reference
-------------------------------------------------------------------- | ---------
-Kernel primitives, `Func`/`StateFn`, `imp`, anti-coupling (§6)      | [`references/kernel.md`](references/kernel.md)
-`Store` typed graph, CAS, hooks, `ProtectedWrites`, auth            | [`references/store.md`](references/store.md)
-`Spawn`, Actors, Store coordination, `pm`, `Workspace`, `Lightbulb` | [`references/swarm.md`](references/swarm.md)
-UI server, `plugin_graph`, `@imp/*` stack, feature map, CDP         | [`references/ui.md`](references/ui.md) · [`references/ui-architecture.md`](references/ui-architecture.md) · [`references/ui-feature-map.md`](references/ui-feature-map.md)
-Landing/cleanup/promotion runbooks, primitive & coupling matrices   | [`references/operations.md`](references/operations.md)
-Style, trust rings, live inspection & verification                  | [`../../../../specs/code-style.md`](../../../../specs/code-style.md) · [`../../../../specs/visual-style.md`](../../../../specs/visual-style.md) · [`../../../../specs/concentric-trust-rings.md`](../../../../specs/concentric-trust-rings.md) · [`../../../../skills/hacking-impromptu/SKILL.md`](../../../../skills/hacking-impromptu/SKILL.md) · [`../../../../skills/verify/SKILL.md`](../../../../skills/verify/SKILL.md)
+-   Kernel, `Func`/`StateFn`, `imp`, anti-coupling (§6):
+    [`kernel.md`](references/kernel.md)
+-   `Store` graph, CAS, hooks, `ProtectedWrites`, auth:
+    [`store.md`](references/store.md)
+-   `Spawn`, Actors, coordination, `pm`, `Workspace`, `Lightbulb`:
+    [`swarm.md`](references/swarm.md)
+-   UI server, `plugin_graph`, `@imp/*`, feature map, CDP:
+    [`ui.md`](references/ui.md) ·
+    [`ui-architecture.md`](references/ui-architecture.md) ·
+    [`ui-feature-map.md`](references/ui-feature-map.md)
+-   Landing/cleanup/promotion, primitive & coupling matrices:
+    [`operations.md`](references/operations.md)
+-   Style, trust rings, inspection & verification:
+    [`code-style`](../../../../specs/code-style.md) ·
+    [`visual-style`](../../../../specs/visual-style.md) ·
+    [`trust-rings`](../../../../specs/concentric-trust-rings.md) ·
+    [`hacking-impromptu`](../../../../skills/hacking-impromptu/SKILL.md) ·
+    [`verify`](../../../../skills/verify/SKILL.md)

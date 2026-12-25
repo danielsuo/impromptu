@@ -277,20 +277,22 @@ all atoms):
     -   *Fault recovery:* `<imp-error-boundary>` preserves LKG and offers retry
         or `view_class_revert` to `prev_version` / `lkg_version`.
 4.  **Delete Instance (`view_instance_delete`, `two_way`):**
-    -   Transitions `active -> soft_closed` (30 s default undo TTL, `<= 300 s`),
-        pauses instance-owned triggers, and records undo placement. On expiry or
-        `force_close`: sets `closed`, removes `placed_in` + `follows_selection`,
-        reaps instance-only `owns_trigger` jobs, clears `block:${instanceId}:*`
-        IDB keys, and deregisters any sole-owned `v_<page_key>` page. **Zero**
-        impact on `ViewClass`, sibling instances, `owned_data`, or
-        `shared_reads`.
+    -   Transitions `active -> soft_closed` (30 s default TTL, `<= 300 s`),
+        pauses triggers, and stashes `view:instance:<id>` tags, sibling
+        `link_bindings` / `follows_selection`, and overlay `instance_id` refs in
+        `view_deletion_journal` for lossless undo. On expiry/`force_close`: sets
+        `closed`, strips `view:*` index & `view:instance:<id>` tags, prunes
+        sibling links/edges, reaps triggers, clears `block:<instanceId>:*` keys,
+        and deregisters sole `v_<page_key>` pages (`0` impact on class/shared).
 5.  **Delete Class (3-Phase `one_way` Protocol; Builtins
     `E_VIEW_CLASS_BUILTIN`):**
     -   *Phase 1 (`view_class_delete_plan`, `read`):* Enumerate
-        `live_instances[]` (owner, workspace scope, pinned), `owned_triggers[]`,
-        `owned_data_summary`, `shared_reads_untouched[]`,
-        `registered_surfaces[]` (block IDs, `v_<page_key>` routes, `/slash`,
-        omnibox), and CAS `plan_hash`.
+        `live_instances[]`, `owned_triggers[]`, `owned_data_summary`,
+        `cross_app_impact` (`view:<slug>`, `view:slug:<slug>`,
+        `view:class:<id>`, `view:instance:<id>`, `view:v_<page>`, sibling links,
+        overlays), `shared_reads_untouched[]`, `registered_surfaces[]` (block
+        IDs, `v_<page_key>` routes, `/slash`, omnibox), and CAS `plan_hash`
+        (stale on new refs -> `E_PLAN_STALE`).
     -   *Phase 2 (Human-confirmed `view_class_delete`, `one_way`):* Choose both
         axes explicitly (audit JSON via `validate_view.py --kind delete-plan`;
         fails closed offline with `E_OFFLINE_ONE_WAY` and on mismatch with
@@ -309,11 +311,16 @@ all atoms):
             `<ui_dir>/.trash/<slug>-<ts>/`, symlink-checked)* | `purge_now`
             *(immediate delete after journal commit; requires
             `confirm.require_match == <slug>` in `<imp-confirm-gate>`)*.
-    -   *Phase 3 (Crash-safe execution):* Single CAS Store transaction writes
-        `view_deletion_journal`, updates class + instances + triggers +
-        `owned_data`, deregisters dynamic block/page/slash/omnibox entries
-        (redirecting cascaded tabs cleanly), completes confined filesystem
-        moves, and marks journal `completed` (replayed idempotently on restart).
+    -   *Phase 3 (Symmetric crash-safe cleanup):* Single CAS tx writes
+        `view_deletion_journal`, updates class/instances/triggers/`owned_data`,
+        strips cross-app `view:*` tags (reversible on trash +
+        `view_class_restore`, permanent on `purge_now` / expired `view_recover`
+        with `0` stale `/api/tags` residue; shared node bodies/non-`view:` tags
+        untouched; `retain` keeps `view_data_orphaned:<id>`), prunes sibling
+        links/edges, refreshes `[[ui.pages]]`/nav pins across tabs (redirecting
+        removed `v_<slug>` to `views` or default, purging `block:<inst>:*` /
+        `view:<class>:*` / `{block,widget}:views.<slug>:*` /
+        `views:page_defaults:*` while keeping drafts), moves files, completes.
 
 ## 4. Helper Script CLI Quick Reference
 

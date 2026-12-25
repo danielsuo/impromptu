@@ -2954,12 +2954,14 @@ function patchTaskRow(cur: TaskRow, entry: OutboxEntry, index: ReadonlyMap<strin
     ? (rawParked.length > 0 ? rawParked : null)
     : (clearsPark ? null : cur.parked_reason);
   const clearBlocker = (clearsPark || clearsCircuit) && status !== 'blocked';
+  const clearAuto = clearBlocker || explicitPark || status === 'blocked' || isTerminalStatus(status);
   return {
     ...base,
     ...(!clearsCircuit && prevCircuitOpen === true ? { circuit_open: true } : {}),
     ...(!clearsPark && prevParkedStage !== undefined ? { parked_stage: prevParkedStage } : {}),
     ...(nextParkedReason !== undefined ? { parked_reason: nextParkedReason } : {}),
     ...(clearBlocker ? { blocker: null, attention: null } : {}),
+    ...(clearAuto ? { auto_handling: null } : {}),
     ...(typeof body['title'] === 'string' ? { title: body['title'] } : {}),
     ...(typeof body['summary'] === 'string' ? { summary: body['summary'] } : {}),
     ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),

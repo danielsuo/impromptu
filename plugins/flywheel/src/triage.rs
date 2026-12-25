@@ -1111,6 +1111,12 @@ pub fn handle_triage_rpc_ext(
                     if s.eq_ignore_ascii_case("health") {
                         b.source_name.eq_ignore_ascii_case("health")
                             || b.source_name.starts_with("health:")
+                    } else if s.eq_ignore_ascii_case("self") {
+                        b.source_name.eq_ignore_ascii_case("self")
+                            || b.source_name.eq_ignore_ascii_case("health")
+                            || b.source_name
+                                .eq_ignore_ascii_case(crate::shift_left::SHIFT_LEFT_SOURCE_NAME)
+                            || b.source_name.starts_with("health:")
                     } else {
                         b.source_name == s
                     }

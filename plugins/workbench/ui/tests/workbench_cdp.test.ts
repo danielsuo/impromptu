@@ -857,17 +857,21 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.ok(rmRtl.rtlOverflow <= 1, `RTL overflow ${rmRtl.rtlOverflow}px`);
   });
 
-  it('Oracle #2: strict 3-shortcut default keymap (Mod+Shift+f, Mod+Shift+p, Mod+p) + 0 silent shortcuts + live [ui.shortcuts].bindings reload & Reset', async () => {
+  it('Oracle #2: strict default keymap (Mod+1..9, Mod+Shift+f, Mod+Shift+p, Mod+p) + 0 silent shortcuts + live [ui.shortcuts].bindings reload & Reset', async () => {
     const { cdp } = chrome;
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
 
-    // Verify activeBindings('builtin') is STRICTLY ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p'] AND dispatch
+    // Verify activeBindings('builtin') is strictly Mod+1..9, Mod+Shift+f, Mod+Shift+p, Mod+p AND dispatch
     // every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
+    const expectedBuiltins = [
+      'Mod+1', 'Mod+2', 'Mod+3', 'Mod+4', 'Mod+5', 'Mod+6', 'Mod+7', 'Mod+8', 'Mod+9',
+      'Mod+Shift+f', 'Mod+Shift+p', 'Mod+p',
+    ];
     const builtinList = await evalJs<string[]>(cdp, `[...window.__impWorkbench.activeBindings('builtin')].sort()`);
-    assert.deepEqual(builtinList, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+    assert.deepEqual(builtinList, expectedBuiltins);
     const inspectedBuiltins = await evalJs<string[]>(cdp, `[...window.__impWorkbench.inspect().builtinBindings].sort()`);
-    assert.deepEqual(inspectedBuiltins, ['Mod+Shift+f', 'Mod+Shift+p', 'Mod+p']);
+    assert.deepEqual(inspectedBuiltins, expectedBuiltins);
     const defaultKeyCheck = await evalJs<{
       viewAfterForbidden: string;
       dialogOpenAfterForbidden: boolean;
@@ -1282,6 +1286,696 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     );
   });
 
+  it('Oracle #2b: Mod+1..9 switches views in live nav bar order (1440x900 & 443x862, Linux/Win + macOS, drafts, modals, reorder/pin/disable, overrides)', async () => {
+    const { cdp } = chrome;
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+
+    const patchSettings = async (ops: ReadonlyArray<Record<string, unknown>>): Promise<void> => {
+      const snap = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+      const res = await fetch(`${srv.baseUrl}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ baseHash: snap.file.baseHash, ops }),
+      });
+      const body = await res.text();
+      assert.equal(res.status, 200, `PATCH /api/settings failed (${res.status}): ${body}`);
+      const nextHash = (JSON.parse(body) as { file: { baseHash: string } }).file.baseHash;
+      await evalJs(
+        cdp,
+        `(async () => {
+          for (let i = 0; i < 60; i++) {
+            const s = await window.__impWorkbench.hydrateSettings();
+            if (s && s.file && s.file.baseHash === ${JSON.stringify(nextHash)}) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        })()`,
+      );
+    };
+
+    // 1. Desktop 1440x900: exact nav order, 0ms same-tick switch, hints without visible badges,
+    //    same-view & out-of-range no-ops, modifier/IME guards, omnibox drafts & popups, page input, modals & frames.
+    const desktop = await evalJs<{
+      pinned: string[];
+      domOrder: string[];
+      hints: Array<{ id: string; aria: string | null; title: string | null; chord: string | null; tipDisabled: boolean; visibleKbd: number }>;
+      visited: Array<{ slot: number; sameTick: string; prevented: boolean }>;
+      sameView: { view: string; section: string; histDelta: number };
+      outOfRange: { view: string; histDelta: number };
+      forbidden: Array<{ label: string; view: string; prevented: boolean }>;
+      omniDraft: { sameTick: string; prevented: boolean; onSlot2: string; backOnSlot1: string };
+      pageSearchSwitch: { view: string; popupOpen: boolean; hasPageSearch: boolean; value: string };
+      slashPopupSwitch: { view: string; popupOpen: boolean };
+      pageInputSwitch: { view: string; value: string };
+      modals: {
+        dialog: { view: string; prevented: boolean };
+        feedback: { opened: boolean; view: string; prevented: boolean };
+        confirm: { view: string; prevented: boolean };
+        drawer: { view: string };
+        capture: { view: string; prevented: boolean };
+        frameInModal: string;
+      };
+      frameSwitch: { afterChord: string; afterKey: string; afterUnbound: string };
+      settingsCapture: { found: boolean; mapValView: string; mapValPrevented: boolean; chordView: string; chordPrevented: boolean };
+    }>(
+      cdp,
+      `(async () => {
+        const wb = window.__impWorkbench;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const fire = (key, mods = {}, target = document) => {
+          const ev = new KeyboardEvent('keydown', {
+            key,
+            keyCode: mods.keyCode ?? 0,
+            ctrlKey: Boolean(mods.ctrl),
+            metaKey: Boolean(mods.meta),
+            shiftKey: Boolean(mods.shift),
+            altKey: Boolean(mods.alt),
+            isComposing: Boolean(mods.composing),
+            bubbles: true,
+            cancelable: true,
+          });
+          target.dispatchEvent(ev);
+          return ev;
+        };
+        const pinned = [...wb.nav.pinned.peek()];
+        const nav = document.getElementById('imp-wb-nav');
+        const btns = [...nav.querySelectorAll('button[data-slot-id]')];
+        const domOrder = btns.map((b) => b.dataset.slotId);
+        const hints = btns.map((b) => {
+          const host = b.closest('[data-slot-host]');
+          const tip = host
+            ? [...host.querySelectorAll('imp-tooltip')].find((t) => !t.closest('imp-popover'))
+            : nav.querySelector('imp-tooltip[anchor="' + b.id + '"]');
+          return {
+            id: b.dataset.slotId,
+            aria: b.getAttribute('aria-keyshortcuts'),
+            title: b.getAttribute('title'),
+            chord: tip ? tip.getAttribute('chord') : null,
+            tipDisabled: tip ? tip.hasAttribute('disabled') : true,
+            visibleKbd: b.querySelectorAll('kbd, imp-kbd, [data-part="shortcut"]').length,
+          };
+        });
+
+        const visited = [];
+        for (let slot = 1; slot <= pinned.length; slot++) {
+          const ev = fire(String(slot), { ctrl: true });
+          visited.push({ slot, sameTick: wb.view.peek(), prevented: ev.defaultPrevented });
+          await raf2();
+        }
+        fire('1', { ctrl: true });
+        await raf2();
+
+        // Already on a view with an open unwind param: must no-op cleanly without resetting it or pushing history.
+        const settingsSlot = pinned.indexOf('settings') + 1;
+        await wb.dispatcher.dispatch('workbench.navigate', { view: 'settings', section: 'ui.shortcuts' });
+        await raf2();
+        const h0 = history.length;
+        fire(String(settingsSlot), { ctrl: true });
+        await raf2();
+        const sameView = { view: wb.view.peek(), section: wb.params.peek().section || '', histDelta: history.length - h0 };
+        fire('1', { ctrl: true });
+        await raf2();
+
+        // Out-of-range Mod+9 when < 9 views pinned: stays on slot 1 (never aliases to last view).
+        const h1 = history.length;
+        fire('9', { ctrl: true });
+        await raf2();
+        const outOfRange = { view: wb.view.peek(), histDelta: history.length - h1 };
+
+        // Sacred Mod+0, extra modifiers, wrong-platform Meta, and IME must not switch or preventDefault.
+        const forbidden = [];
+        for (const [label, key, mods] of [
+          ['Mod+0', '0', { ctrl: true }],
+          ['Mod+Shift+1', '!', { ctrl: true, shift: true }],
+          ['Mod+Shift+2-digit', '2', { ctrl: true, shift: true }],
+          ['Mod+Shift+2-sym', '@', { ctrl: true, shift: true }],
+          ['Mod+Alt+2', '2', { ctrl: true, alt: true }],
+          ['Ctrl+Meta+2', '2', { ctrl: true, meta: true }],
+          ['Meta+2', '2', { meta: true }],
+          ['IME-composing', '2', { ctrl: true, composing: true }],
+          ['IME-229', '2', { ctrl: true, keyCode: 229 }],
+        ]) {
+          const ev = fire(key, mods);
+          forbidden.push({ label, view: wb.view.peek(), prevented: ev.defaultPrevented });
+        }
+
+        // Docked omnibox focused with unsent draft.
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const inp = om.inputElement;
+        const setVal = (v) => {
+          inp.focus();
+          inp.value = v;
+          inp.setSelectionRange(v.length, v.length);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setVal('keep my draft');
+        await raf2();
+        const dEv = fire('2', { ctrl: true }, inp);
+        const dSameTick = wb.view.peek();
+        await raf2();
+        const onSlot2 = inp.value;
+        fire('1', { ctrl: true }, inp);
+        await raf2();
+        const omniDraft = { sameTick: dSameTick, prevented: dEv.defaultPrevented, onSlot2, backOnSlot1: inp.value };
+
+        // Transient '?' page-search popup closes cleanly and preserves saved draft.
+        om.openBrowse('?', 'needle');
+        for (let i = 0; i < 60; i++) {
+          if (om.hasAttribute('data-page-search') && om.popupOpen) break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        fire('2', { ctrl: true }, inp);
+        await raf2();
+        const pageSearchSwitch = {
+          view: wb.view.peek(),
+          popupOpen: Boolean(om.popupOpen),
+          hasPageSearch: om.hasAttribute('data-page-search'),
+          value: inp.value,
+        };
+        fire('1', { ctrl: true });
+        await raf2();
+
+        // Transient '/' omnibox popup closes cleanly on Mod+2.
+        setVal('/s');
+        for (let i = 0; i < 40; i++) {
+          if (om.popupOpen) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        fire('2', { ctrl: true }, inp);
+        await raf2();
+        const slashPopupSwitch = { view: wb.view.peek(), popupOpen: Boolean(om.popupOpen) };
+        setVal('');
+        fire('1', { ctrl: true });
+        await raf2();
+
+        // Regular page input focused switches cleanly without losing input value.
+        const viewsEl = document.getElementById('views');
+        const pageInp = document.createElement('input');
+        pageInp.type = 'text';
+        pageInp.value = 'local-note';
+        viewsEl.append(pageInp);
+        pageInp.focus();
+        fire('2', { ctrl: true }, pageInp);
+        await raf2();
+        const pageInputSwitch = { view: wb.view.peek(), value: pageInp.value };
+        pageInp.remove();
+        fire('1', { ctrl: true });
+        await raf2();
+
+        // Modal <imp-dialog>, Feedback dialog, <imp-confirm-gate>, modal <imp-drawer>, and [data-focus-capture].
+        const dlg = document.createElement('imp-dialog');
+        const dlgBtn = document.createElement('button');
+        dlgBtn.type = 'button';
+        dlgBtn.textContent = 'Stay';
+        dlg.append(dlgBtn);
+        document.body.append(dlg);
+        dlg.open = true;
+        await raf2();
+        dlgBtn.focus();
+        const dlgEv = fire('2', { ctrl: true }, dlgBtn);
+        viewsEl.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { frameId: 'fm', chord: 'Mod+2', dir: 'prev' } }));
+        const frameInModal = wb.view.peek();
+        const dialog = { view: wb.view.peek(), prevented: dlgEv.defaultPrevented };
+        dlg.open = false;
+        dlg.remove();
+        await raf2();
+
+        await wb.dispatcher.dispatch('workbench.feedback.open');
+        let fbDlg = null;
+        for (let i = 0; i < 60; i++) {
+          fbDlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"][open]');
+          if (fbDlg) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await raf2();
+        const fbEv = fire('2', { ctrl: true }, document.activeElement || document);
+        const feedback = { opened: Boolean(fbDlg), view: wb.view.peek(), prevented: fbEv.defaultPrevented };
+        if (fbDlg) {
+          fbDlg.close();
+          for (let i = 0; i < 40; i++) {
+            if (!fbDlg.isConnected && !document.getElementById('shell').inert) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+        }
+
+        const gate = document.createElement('imp-confirm-gate');
+        gate.title = 'Confirm probe';
+        gate.reversibility = 'one-way';
+        document.body.append(gate);
+        gate.open = true;
+        await raf2();
+        const gateEv = fire('2', { ctrl: true }, document.activeElement || document);
+        const confirm = { view: wb.view.peek(), prevented: gateEv.defaultPrevented };
+        gate.open = false;
+        gate.remove();
+        await raf2();
+
+        const drw = document.createElement('imp-drawer');
+        drw.modal = true;
+        const drwBtn = document.createElement('button');
+        drwBtn.type = 'button';
+        drwBtn.textContent = 'Inside';
+        drw.append(drwBtn);
+        document.body.append(drw);
+        drw.open = true;
+        await raf2();
+        drwBtn.focus();
+        fire('2', { ctrl: true }, drwBtn);
+        const drawer = { view: wb.view.peek() };
+        drw.open = false;
+        drw.remove();
+        await raf2();
+
+        const capInp = document.createElement('input');
+        capInp.type = 'text';
+        capInp.dataset.focusCapture = 'true';
+        viewsEl.append(capInp);
+        capInp.focus();
+        const capEv = fire('2', { ctrl: true }, capInp);
+        const capture = { view: wb.view.peek(), prevented: capEv.defaultPrevented };
+        capInp.remove();
+
+        // Forwarded imp-frame-chord & imp-frame-key switch views and honor unbinds.
+        viewsEl.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { frameId: 'f1', chord: 'Mod+2', dir: 'prev' } }));
+        const afterChord = wb.view.peek();
+        document.dispatchEvent(new CustomEvent('imp-frame-key', { detail: { chord: 'Mod+1' } }));
+        const afterKey = wb.view.peek();
+        wb.applyShortcutOverrides({ bindings: { 'layout.switch_view_2': '' } });
+        viewsEl.dispatchEvent(new CustomEvent('imp-frame-chord', { bubbles: true, detail: { frameId: 'f1', chord: 'Mod+2', dir: 'prev' } }));
+        const afterUnbound = wb.view.peek();
+        wb.applyShortcutOverrides({ bindings: {} });
+        const frameSwitch = { afterChord, afterKey, afterUnbound };
+
+        // Settings chord inputs block Mod+1 while focused.
+        fire(String(settingsSlot), { ctrl: true });
+        for (let i = 0; i < 60; i++) {
+          for (const k of ['cat:appearance', 'sec:ui', 'sec:ui.shortcuts']) {
+            document.querySelector('[data-disc-key="' + k + '"][aria-expanded="false"]')?.click();
+          }
+          if (document.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]') && document.querySelector('[data-setting-input="ui.shortcuts.toggle_omni"]')) break;
+          document.querySelector('[data-section-id="ui.shortcuts"]')?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const mapValHost = document.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]');
+        const chordHost = document.querySelector('[data-setting-input="ui.shortcuts.toggle_omni"]');
+        let settingsCapture = { found: false, mapValView: '', mapValPrevented: true, chordView: '', chordPrevented: true };
+        if (mapValHost && chordHost) {
+          const mv = mapValHost.querySelector('input') || mapValHost;
+          mv.focus();
+          const mvEv = fire('1', { ctrl: true }, mv);
+          const mapValView = wb.view.peek();
+          const ci = chordHost.querySelector('input') || chordHost;
+          ci.focus();
+          const ciEv = fire('1', { ctrl: true }, ci);
+          settingsCapture = { found: true, mapValView, mapValPrevented: mvEv.defaultPrevented, chordView: wb.view.peek(), chordPrevented: ciEv.defaultPrevented };
+          ci.blur();
+        }
+        fire('1', { ctrl: true });
+        await raf2();
+
+        return {
+          pinned, domOrder, hints, visited, sameView, outOfRange, forbidden,
+          omniDraft, pageSearchSwitch, slashPopupSwitch, pageInputSwitch,
+          modals: { dialog, feedback, confirm, drawer, capture, frameInModal },
+          frameSwitch, settingsCapture,
+        };
+      })()`,
+    );
+
+    assert.ok(desktop.pinned.length >= 6 && desktop.pinned.length < 9, `expected 6..8 default pinned views, got ${JSON.stringify(desktop.pinned)}`);
+    assert.equal(desktop.pinned[0], 'chat');
+    assert.equal(desktop.pinned[1], 'drafts');
+    assert.deepEqual(desktop.domOrder, desktop.pinned, 'rendered nav order matches resolvedNav.pinned');
+    desktop.hints.forEach((h, i) => {
+      const slot = i + 1;
+      assert.equal(h.aria, `Control+${slot}`, `${h.id} aria-keyshortcuts`);
+      assert.ok(h.title?.endsWith(`(Ctrl+${slot})`), `${h.id} expanded-rail title=${h.title}`);
+      assert.equal(h.chord, `Mod+${slot}`, `${h.id} tooltip chord`);
+      assert.equal(h.tipDisabled, true, `${h.id} tooltip stays suppressed in expanded rail`);
+      assert.equal(h.visibleKbd, 0, `${h.id} must have 0 visible shortcut badges`);
+    });
+    assert.deepEqual(
+      desktop.visited,
+      desktop.pinned.map((id, i) => ({ slot: i + 1, sameTick: id, prevented: true })),
+    );
+    assert.deepEqual(desktop.sameView, { view: 'settings', section: 'ui.shortcuts', histDelta: 0 });
+    assert.deepEqual(desktop.outOfRange, { view: 'chat', histDelta: 0 });
+    for (const f of desktop.forbidden) {
+      assert.deepEqual(f, { label: f.label, view: 'chat', prevented: false }, `${f.label} must not trigger`);
+    }
+    assert.deepEqual(desktop.omniDraft, { sameTick: 'drafts', prevented: true, onSlot2: 'keep my draft', backOnSlot1: 'keep my draft' });
+    assert.deepEqual(desktop.pageSearchSwitch, { view: 'drafts', popupOpen: false, hasPageSearch: false, value: 'keep my draft' });
+    assert.deepEqual(desktop.slashPopupSwitch, { view: 'drafts', popupOpen: false });
+    assert.deepEqual(desktop.pageInputSwitch, { view: 'drafts', value: 'local-note' });
+    assert.deepEqual(desktop.modals.dialog, { view: 'chat', prevented: false });
+    assert.deepEqual(desktop.modals.feedback, { opened: true, view: 'chat', prevented: false });
+    assert.deepEqual(desktop.modals.confirm, { view: 'chat', prevented: false });
+    assert.deepEqual(desktop.modals.drawer, { view: 'chat' });
+    assert.deepEqual(desktop.modals.capture, { view: 'chat', prevented: false });
+    assert.equal(desktop.modals.frameInModal, 'chat');
+    assert.deepEqual(desktop.frameSwitch, { afterChord: 'drafts', afterKey: 'chat', afterUnbound: 'chat' });
+    assert.deepEqual(desktop.settingsCapture, { found: true, mapValView: 'settings', mapValPrevented: false, chordView: 'settings', chordPrevented: false });
+
+    // Trusted hardware Ctrl+2 via CDP Input.dispatchKeyEvent.
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: '2', code: 'Digit2', windowsVirtualKeyCode: 50, modifiers: 2 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: '2', code: 'Digit2', windowsVirtualKeyCode: 50, modifiers: 2 });
+    assert.equal(await evalJs<string>(cdp, `window.__impWorkbench.view.peek()`), 'drafts', 'trusted Ctrl+2 opens slot 2');
+
+    // 2. Drag slot 4 to slot 2, unpin, pin promoted v_metrics (reaching slot 9 & slot 10), then reset.
+    const dragId = desktop.pinned[3]!;
+    const centerOf = (sel: string) => evalJs<{ x: number; y: number }>(
+      cdp,
+      `(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+    );
+    const fromPt = await centerOf(`#imp-wb-nav button[data-slot-id="${dragId}"]`);
+    const slot2Pt = await centerOf(`#imp-wb-nav button[data-slot-id="${desktop.pinned[1]!}"]`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fromPt.x, y: fromPt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: fromPt.x, y: fromPt.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fromPt.x, y: fromPt.y - 12, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: slot2Pt.x, y: slot2Pt.y - 4, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: slot2Pt.x, y: slot2Pt.y - 4, button: 'left', clickCount: 1 });
+
+    const dyn = await evalJs<{
+      draggedSlot2: string;
+      draggedAria: string | null;
+      afterDragMod2: string;
+      afterUnpinVisited: string[];
+      afterUnpinExpected: string[];
+      slot9Id: string;
+      afterMod9: string;
+      customViewHit: string;
+      slot10Aria: string | null;
+      slot10Chord: string | null;
+    }>(
+      cdp,
+      `(async () => {
+        const wb = window.__impWorkbench;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const fire = (k) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true }));
+        for (let i = 0; i < 40; i++) {
+          if (wb.nav.pinned.peek()[1] === ${JSON.stringify(dragId)}) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const draggedSlot2 = wb.nav.pinned.peek()[1];
+        const draggedAria = document.querySelector('#imp-wb-nav button[data-slot-id="${dragId}"]')?.getAttribute('aria-keyshortcuts') ?? null;
+        fire('1');
+        fire('2');
+        const afterDragMod2 = wb.view.peek();
+
+        // Unpin slot 2 -> subsequent slots shift up and unpinned view is never targeted.
+        wb.nav.setPinned(draggedSlot2, false, { silent: true });
+        await raf2();
+        const afterUnpinExpected = [...wb.nav.pinned.peek()];
+        const afterUnpinVisited = [];
+        for (let s = 1; s <= afterUnpinExpected.length; s++) {
+          fire(String(s));
+          afterUnpinVisited.push(wb.view.peek());
+        }
+        wb.nav.reset({ silent: true });
+        await raf2();
+
+        // Pin custom promoted v_metrics (plus enough extra pages to reach 10 pinned slots).
+        const offs = [];
+        const addCustom = (id, title) => {
+          offs.push(wb.registerPage({ id, plugin: 'ext_custom', title, icon: 'file', nav: 'none', navOrder: 90, mode: 'module', layout: 'pane', widget: 'ext_custom.' + id }));
+          wb.nav.setPinned(id, true, { silent: true });
+        };
+        addCustom('v_metrics', 'Metrics');
+        let n = 2;
+        while (wb.nav.pinned.peek().length < 10) {
+          addCustom('v_extra_' + n, 'Extra ' + n);
+          n++;
+        }
+        await raf2();
+        const p10 = [...wb.nav.pinned.peek()];
+        const customSlot = p10.indexOf('v_metrics') + 1;
+        fire('1');
+        fire(String(customSlot));
+        const customViewHit = wb.view.peek();
+        fire('1');
+        fire('9');
+        const afterMod9 = wb.view.peek();
+        const b10 = document.querySelector('#imp-wb-nav button[data-slot-id="' + p10[9] + '"]');
+        const t10 = b10 ? document.querySelector('#imp-wb-nav imp-tooltip[anchor="' + b10.id + '"]') : null;
+        const slot10Aria = b10?.getAttribute('aria-keyshortcuts') ?? null;
+        const slot10Chord = t10?.getAttribute('chord') ?? null;
+        fire('1');
+        wb.nav.reset({ silent: true });
+        for (const off of offs) off();
+        await raf2();
+        return {
+          draggedSlot2, draggedAria, afterDragMod2, afterUnpinVisited, afterUnpinExpected,
+          slot9Id: p10[8], afterMod9, customViewHit, slot10Aria, slot10Chord,
+        };
+      })()`,
+    );
+    assert.equal(dyn.draggedSlot2, dragId);
+    assert.equal(dyn.draggedAria, 'Control+2');
+    assert.equal(dyn.afterDragMod2, dragId);
+    assert.equal(dyn.afterUnpinExpected.includes(dragId), false);
+    assert.deepEqual(dyn.afterUnpinVisited, dyn.afterUnpinExpected);
+    assert.equal(dyn.customViewHit, 'v_metrics');
+    assert.equal(dyn.afterMod9, dyn.slot9Id);
+    assert.equal(dyn.slot10Aria, null);
+    assert.equal(dyn.slot10Chord, null);
+
+    // 3. Live [ui.shortcuts].bindings override, individual unbind, rebind, wholesale unbind, and reset.
+    await patchSettings([
+      { op: 'set', path: 'ui.shortcuts.bindings."workbench.view.settings"', value: 'Mod+1' },
+      { op: 'set', path: 'ui.shortcuts.bindings."layout.switch_view_2"', value: '' },
+      { op: 'set', path: 'ui.shortcuts.bindings."layout.switch_view_3"', value: 'Alt+3' },
+    ]);
+    const ovCheck = await evalJs<{
+      mod1View: string;
+      mod2Prevented: boolean;
+      mod2View: string;
+      mod3Prevented: boolean;
+      alt3View: string;
+      slot1Aria: string | null;
+      slot1Title: string | null;
+      slot2Aria: string | null;
+      slot3Aria: string | null;
+    }>(
+      cdp,
+      `(() => {
+        const wb = window.__impWorkbench;
+        const p = wb.nav.pinned.peek();
+        const fire = (key, mods) => {
+          const ev = new KeyboardEvent('keydown', { key, ...mods, bubbles: true, cancelable: true });
+          document.dispatchEvent(ev);
+          return ev;
+        };
+        const e2 = fire('2', { ctrlKey: true });
+        const mod2View = wb.view.peek();
+        const e3 = fire('3', { ctrlKey: true });
+        fire('1', { ctrlKey: true });
+        const mod1View = wb.view.peek();
+        fire('3', { altKey: true });
+        const alt3View = wb.view.peek();
+        const btn = (id) => document.querySelector('#imp-wb-nav button[data-slot-id="' + id + '"]');
+        return {
+          mod1View, mod2Prevented: e2.defaultPrevented, mod2View, mod3Prevented: e3.defaultPrevented, alt3View,
+          slot1Aria: btn(p[0])?.getAttribute('aria-keyshortcuts') ?? null,
+          slot1Title: btn(p[0])?.getAttribute('title') ?? null,
+          slot2Aria: btn(p[1])?.getAttribute('aria-keyshortcuts') ?? null,
+          slot3Aria: btn(p[2])?.getAttribute('aria-keyshortcuts') ?? null,
+        };
+      })()`,
+    );
+    assert.deepEqual(ovCheck, {
+      mod1View: 'settings',
+      mod2Prevented: false,
+      mod2View: 'chat',
+      mod3Prevented: false,
+      alt3View: desktop.pinned[2]!,
+      slot1Aria: null,
+      slot1Title: null,
+      slot2Aria: null,
+      slot3Aria: 'Alt+3',
+    });
+
+    await patchSettings([
+      { op: 'unset', path: 'ui.shortcuts.bindings' },
+      { op: 'set', path: 'ui.shortcuts.bindings."layout.switch_view"', value: '' },
+    ]);
+    const allOff = await evalJs<{ anyPrevented: boolean; view: string; hintsLeft: number }>(
+      cdp,
+      `(() => {
+        let anyPrevented = false;
+        for (let s = 1; s <= 9; s++) {
+          const ev = new KeyboardEvent('keydown', { key: String(s), ctrlKey: true, bubbles: true, cancelable: true });
+          document.dispatchEvent(ev);
+          if (ev.defaultPrevented) anyPrevented = true;
+        }
+        return {
+          anyPrevented,
+          view: window.__impWorkbench.view.peek(),
+          hintsLeft: document.querySelectorAll('#imp-wb-nav button[data-slot-id][aria-keyshortcuts]').length,
+        };
+      })()`,
+    );
+    assert.deepEqual(allOff, { anyPrevented: false, view: desktop.pinned[2]!, hintsLeft: 0 });
+
+    await patchSettings([{ op: 'unset', path: 'ui.shortcuts.bindings' }]);
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+    assert.equal(
+      await evalJs<string>(cdp, `(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true })); return window.__impWorkbench.view.peek(); })()`),
+      'chat',
+    );
+
+    // 4. Live plugin disable shifts Mod+N immediately (using an isolated server so srv stays untouched).
+    const srvDis = await startImpUiServer('[plugins.tasks]\nenabled = false\n');
+    try {
+      await navigateMvp(cdp, `${srvDis.baseUrl}/`);
+      const dis = await evalJs<{ pinned: string[]; visited: string[]; afterMod9: string }>(
+        cdp,
+        `(() => {
+          const wb = window.__impWorkbench;
+          const fire = (k) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true }));
+          const pinned = [...wb.nav.pinned.peek()];
+          const visited = pinned.map((_, i) => { fire(String(i + 1)); return wb.view.peek(); });
+          fire('1');
+          fire('9');
+          return { pinned, visited, afterMod9: wb.view.peek() };
+        })()`,
+      );
+      assert.equal(dis.pinned.includes('tasks'), false, `tasks must be omitted: ${JSON.stringify(dis.pinned)}`);
+      assert.deepEqual(dis.visited, dis.pinned);
+      assert.equal(dis.afterMod9, dis.pinned[0]);
+    } finally {
+      await srvDis.stop();
+    }
+
+    // 5. Mobile 443x862: trailing pinned items in More overflow still respond to exact Mod+N.
+    await setViewport(cdp, 443, 862, true);
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+    const mob = await evalJs<{
+      pinned: string[];
+      visible: string[];
+      visited: string[];
+      afterMod9: string;
+      titles: number;
+      overflowPx: number;
+      moreRowArias: Array<{ id: string; aria: string | null }>;
+    }>(
+      cdp,
+      `(async () => {
+        const wb = window.__impWorkbench;
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const fire = (k) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, ctrlKey: true, bubbles: true, cancelable: true }));
+        const pinned = [...wb.nav.pinned.peek()];
+        const btns = [...document.querySelectorAll('#imp-wb-nav button[data-slot-id]')];
+        const visible = btns.map((b) => b.dataset.slotId);
+        const titles = btns.filter((b) => b.hasAttribute('title')).length;
+        const visited = [];
+        for (let s = 1; s <= pinned.length; s++) {
+          fire(String(s));
+          visited.push(wb.view.peek());
+          await raf2();
+        }
+        fire('1');
+        fire('9');
+        const afterMod9 = wb.view.peek();
+        const overflowPx = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        let moreRowArias = [];
+        const moreBtn = document.getElementById('imp-wb-nav-customize');
+        if (moreBtn && visible.length < pinned.length) {
+          moreBtn.click();
+          for (let i = 0; i < 40; i++) {
+            if (document.querySelector('[data-nav-overflow-id]')) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          moreRowArias = [...document.querySelectorAll('[data-nav-overflow-id]')].map((r) => ({
+            id: r.dataset.navOverflowId,
+            aria: r.getAttribute('aria-keyshortcuts'),
+          }));
+          wb.bottombar.closeOverlays();
+          await raf2();
+        }
+        return { pinned, visible, visited, afterMod9, titles, overflowPx, moreRowArias };
+      })()`,
+    );
+    assert.ok(mob.visible.length < mob.pinned.length, `expected mobile More overflow: visible=${mob.visible.length} pinned=${mob.pinned.length}`);
+    assert.deepEqual(mob.visited, mob.pinned);
+    assert.equal(mob.afterMod9, mob.pinned[0]);
+    assert.equal(mob.titles, 0, 'mobile bottom bar avoids duplicate native title alongside imp-tooltip');
+    assert.ok(mob.overflowPx <= 1, `mobile 443x862 overflow ${mob.overflowPx}px`);
+    assert.deepEqual(
+      mob.moreRowArias,
+      mob.pinned.slice(mob.visible.length).map((id) => ({ id, aria: `Control+${mob.pinned.indexOf(id) + 1}` })),
+    );
+
+    // 6. macOS platform: Cmd+1..N switches, Ctrl+2 / Ctrl+Meta+2 / Cmd+0 / Cmd+Shift+2 / Cmd+Alt+2 do not.
+    const origUa = await evalJs<string>(cdp, `navigator.userAgent`);
+    const origPlat = await evalJs<string>(cdp, `navigator.platform`);
+    await setViewport(cdp, 1440, 900, false);
+    await cdp.send('Emulation.setUserAgentOverride', {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      platform: 'MacIntel',
+    });
+    try {
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      const mac = await evalJs<{
+        pinned: string[];
+        visited: string[];
+        allPrevented: boolean;
+        ignoredOk: boolean;
+        aria1: string | null;
+        title1: string | null;
+        kbd1: string | null;
+      }>(
+        cdp,
+        `(() => {
+          const wb = window.__impWorkbench;
+          const fire = (key, mods) => {
+            const ev = new KeyboardEvent('keydown', { key, ...mods, bubbles: true, cancelable: true });
+            document.dispatchEvent(ev);
+            return ev;
+          };
+          const pinned = [...wb.nav.pinned.peek()];
+          const ignored = [
+            fire('2', { ctrlKey: true }),
+            fire('2', { ctrlKey: true, metaKey: true }),
+            fire('0', { metaKey: true }),
+            fire('@', { metaKey: true, shiftKey: true }),
+            fire('2', { metaKey: true, altKey: true }),
+          ];
+          const ignoredOk = wb.view.peek() === pinned[0] && ignored.every((e) => !e.defaultPrevented);
+          let allPrevented = true;
+          const visited = pinned.map((_, i) => {
+            const ev = fire(String(i + 1), { metaKey: true });
+            if (!ev.defaultPrevented) allPrevented = false;
+            return wb.view.peek();
+          });
+          const b1 = document.querySelector('#imp-wb-nav button[data-slot-id="' + pinned[0] + '"]');
+          const t1 = b1 ? document.querySelector('#imp-wb-nav imp-tooltip[anchor="' + b1.id + '"]') : null;
+          return {
+            pinned, visited, allPrevented, ignoredOk,
+            aria1: b1?.getAttribute('aria-keyshortcuts') ?? null,
+            title1: b1?.getAttribute('title') ?? null,
+            kbd1: t1?.querySelector('.imp-tooltip-kbd')?.textContent ?? null,
+          };
+        })()`,
+      );
+      assert.equal(mac.ignoredOk, true, 'macOS must ignore Ctrl+2, Ctrl+Meta+2, Cmd+0, Cmd+Shift+2, Cmd+Alt+2');
+      assert.equal(mac.allPrevented, true, 'macOS Cmd+1..N must preventDefault');
+      assert.deepEqual(mac.visited, mac.pinned);
+      assert.equal(mac.aria1, 'Meta+1');
+      assert.equal(mac.title1, 'Chat (\u23181)');
+      assert.equal(mac.kbd1, '\u23181');
+    } finally {
+      await cdp.send('Emulation.setUserAgentOverride', { userAgent: origUa, platform: origPlat });
+    }
+
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #2b pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #2b consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #2b badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
   it('Oracle #3: Omnibox Omni/Thread target determinism, per-target drafts across Chat/Quota/Agents/Settings & F5 reload, code-fence @mention exclusion & offline FIFO outbox replay with 0 duplicates', async () => {
     const { cdp } = chrome;
     await navigateMvp(cdp, `${srv.baseUrl}/`);
@@ -1320,8 +2014,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
         const initialKind = getWrap().dataset.targetKind || '';
-        // 1. Type "A" in Omni
+        // 1. Type "A" in Omni (wait for lazy omnibox upgrade before switching targets)
         setVal('A');
+        for (let i = 0; i < 80 && !document.querySelector('.imp-wb-omnibox-meta'); i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
         await raf2();
 
         // 2. Open thread msg-42 in Chat: zero redundant inline chip, concise 'Reply in thread…' placeholder, type "B"
@@ -1332,7 +2029,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         setVal('B');
         await raf2();
 
-        // 3. Navigate Chat -> Quota -> Agents -> Settings: target & "B" MUST stay intact with NO thread chip (1-row <=52px)!
+        // 3. Navigate Chat -> Quota -> Agents -> Settings: defaults to omni/main (draft "A") with NO thread chip
+        //    (1-row <=52px) while keeping unsent thread draft "B" preserved in DraftStore (task-399).
         let preservedAcrossViews = true;
         let chipHiddenAcrossViews = true;
         let maxBarHeightAcrossViews = 0;
@@ -1344,7 +2042,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const barH = bar ? bar.getBoundingClientRect().height : 0;
           maxBarHeightAcrossViews = Math.max(maxBarHeightAcrossViews, barH);
           if (!info.hidden) chipHiddenAcrossViews = false;
-          if (getWrap().dataset.targetKind !== 'thread' || getVal() !== 'B') {
+          if (
+            getWrap().dataset.targetKind !== 'omni'
+            || getWrap().dataset.targetChannel !== 'main'
+            || getVal() !== 'A'
+            || window.__impWorkbench.drafts.get('thread:msg-42').text !== 'B'
+          ) {
             preservedAcrossViews = false;
           }
         }
@@ -1381,7 +2084,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(step1.initialKind, 'omni');
     assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
     assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? \u00b7 > \u00b7 # \u00b7 / \u00b7 @', 'thread composer must use succinct single-line trigger placeholder');
-    assert.equal(step1.preservedAcrossViews, true, 'thread target and draft "B" must persist across Quota/Agents/Settings');
+    assert.equal(step1.preservedAcrossViews, true, 'non-Chat views must default to omni/main (draft "A") while preserving thread draft "B"');
     assert.equal(step1.chipHiddenAcrossViews, true, 'omnibox must NEVER show thread chip across Quota/Agents/Settings');
     assert.ok(step1.maxBarHeightAcrossViews <= 52, `omnibox bar must stay 1-row <=52px across views (got ${step1.maxBarHeightAcrossViews}px)`);
     assert.equal(step1.restoredOmniDraft, 'A', 'closing thread must restore Omni draft "A"');
@@ -3756,7 +4459,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     );
 
     // 7a. Out-of-band PATCH /api/settings (simulating a second tab / CLI) propagates live via SSE store_event:
-    //     `<html data-theme>` updates AND custom shortcut `Mod+1` fires immediately without reload!
+    //     `<html data-theme>` updates AND custom `Mod+1` overrides default slot 1 without collision or reload!
     const snap0 = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
     const extPatch = await fetch(`${srv.baseUrl}/api/settings`, {
       method: 'PATCH',
@@ -3765,7 +4468,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         baseHash: snap0.file.baseHash,
         ops: [
           { op: 'set', path: 'ui.theme', value: 'terminal' },
-          { op: 'set', path: 'ui.shortcuts.bindings."workbench.view.chat"', value: 'Mod+1' },
+          { op: 'set', path: 'ui.shortcuts.bindings."workbench.view.settings"', value: 'Mod+1' },
         ],
       }),
     });
@@ -3780,6 +4483,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           await new Promise((r) => setTimeout(r, 40));
         }
         const theme = document.documentElement.dataset.theme || '';
+        document.querySelector('button[data-slot-id="chat"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         document.activeElement?.blur?.();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true }));
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -3788,9 +4493,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       })()`,
     );
     assert.equal(sseApplied.theme, 'terminal', 'SSE config.updated must live-apply ui.theme without reload');
-    assert.equal(sseApplied.viewAfterMod1, 'chat', 'SSE config.updated must live-reload [ui.shortcuts].bindings without reload');
+    assert.equal(sseApplied.viewAfterMod1, 'settings', 'SSE config.updated must live-reload [ui.shortcuts].bindings overriding Mod+1 without reload');
 
-    // Clean up external settings back to INITIAL_CONFIG_TOML.
+    // Clean up external settings back to INITIAL_CONFIG_TOML and verify default Mod+1 -> chat returns live.
     const extReset = await fetch(`${srv.baseUrl}/api/settings`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -3804,6 +4509,20 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     });
     assert.equal(extReset.status, 200);
     assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+    const viewAfterResetMod1 = await evalJs<string>(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 80; i++) {
+          if (document.documentElement.dataset.theme !== 'terminal') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+      })()`,
+    );
+    assert.equal(viewAfterResetMod1, 'chat', 'SSE reset must restore default Mod+1 -> slot 1 (chat)');
 
     // 7b. `/model custom-model-v2` and `/layout reset` via real Omnibox:
     const slashRes = await evalJs<{ modelPatched: boolean; layoutCleared: boolean }>(

@@ -1209,8 +1209,8 @@ async fn coarse_esm_chunks_serve_gzip_isolate_frames_and_rings_and_invalidate_on
     let root_html = root.body();
     let preloads = extract_modulepreloads(root_html);
     assert!(
-        preloads.len() <= 8,
-        "expected <= 8 active-route preloads, got {}: {preloads:?}",
+        preloads.len() <= 6,
+        "expected <= 6 active-route preloads, got {}: {preloads:?}",
         preloads.len()
     );
     assert!(!preloads.iter().any(|u| {
@@ -1218,6 +1218,8 @@ async fn coarse_esm_chunks_serve_gzip_isolate_frames_and_rings_and_invalidate_on
             || u.contains("lazy_panel.js")
             || u.contains("canvas_annotator")
             || u.contains("diff_view")
+            || u.contains("webmcp_server")
+            || u.contains("chunk-components-extra")
             || u.contains("off_plug")
             || u.contains("r2_plug")
     }));
@@ -1225,7 +1227,17 @@ async fn coarse_esm_chunks_serve_gzip_isolate_frames_and_rings_and_invalidate_on
         .iter()
         .filter(|u| u.starts_with(&format!("/assets/{mhash}/ui/")) && u.contains("/chunk-"))
         .collect();
-    assert_eq!(ui_chunk_urls.len(), 2, "preloads={preloads:?}");
+    assert_eq!(ui_chunk_urls.len(), 3, "preloads={preloads:?}");
+    assert!(ui_chunk_urls.iter().any(|u| u.contains("/chunk-theme-")));
+    assert!(ui_chunk_urls.iter().any(|u| u.contains("/chunk-core-")));
+    assert!(ui_chunk_urls.iter().any(|u| u.contains("/chunk-components-shell-")));
+    for alias in ["@imp/theme", "@imp/core", "@imp/components-shell", "@imp/components-extra"] {
+        assert!(root_html.contains(&format!("\"{alias}\"")), "importmap missing {alias}");
+    }
+    assert!(
+        !root_html.contains("data-imp-ui-extra-bundle"),
+        "cold / must defer ui/components-extra.css"
+    );
 
     // UI chunks are immutable, pre-gzipped, <= 2 MiB, and withheld from cross-origin frames
     // (same-origin CORP, zero Access-Control-Allow-Origin on GET and OPTIONS).
@@ -1254,6 +1266,23 @@ async fn coarse_esm_chunks_serve_gzip_isolate_frames_and_rings_and_invalidate_on
         assert_eq!(find_header(&raw.headers, "content-encoding"), None);
         assert_eq!(gunzip(&gz.bytes), raw.bytes);
         assert!(raw.bytes.len() <= 2 * 1024 * 1024);
+        // Every packed UI chunk advertises a deterministic, frame-isolated Source Map v3.
+        let sm_hdr = find_header(&gz.headers, "sourcemap")
+            .unwrap_or_else(|| panic!("missing SourceMap header on {url}"));
+        let base_name = url.rsplit('/').next().unwrap();
+        assert_eq!(sm_hdr, format!("{base_name}.map"));
+        let sm_resp =
+            raw_http(addr, "GET", &format!("{url}.map"), &[("Origin", "null")], None).await;
+        assert_eq!(sm_resp.status, 200, "{url}.map");
+        assert_eq!(
+            find_header(&sm_resp.headers, "cross-origin-resource-policy"),
+            Some("same-origin")
+        );
+        assert_eq!(find_header(&sm_resp.headers, "access-control-allow-origin"), None);
+        let sm_json: serde_json::Value = serde_json::from_str(sm_resp.body()).unwrap();
+        assert_eq!(sm_json["version"], 3);
+        assert_eq!(sm_json["file"], base_name);
+        assert!(!sm_json["sources"].as_array().unwrap().is_empty());
         let opt = raw_http(addr, "OPTIONS", url, &[("Origin", "null")], None).await;
         assert_eq!(opt.status, 204);
         assert_eq!(find_header(&opt.headers, "access-control-allow-origin"), None);
@@ -1343,6 +1372,46 @@ async fn coarse_esm_chunks_serve_gzip_isolate_frames_and_rings_and_invalidate_on
         .collect();
     assert!(wb_assets.iter().any(|u| u.ends_with("/ui/dist/boot.js")));
     assert!(wb_assets.iter().any(|u| u.ends_with("/ui/dist/index.js")));
+    // Canonical per-plugin `entry.bundle.js` alias + v3 source map resolve deterministically,
+    // and UI CSS bundles (`bundle.css` + `components-extra.css`) emit `SourceMap` headers.
+    let wb_entry = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/workbench/{wb_sha1}/ui/dist/entry.bundle.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(wb_entry.status, 200);
+    assert_eq!(find_header(&wb_entry.headers, "sourcemap"), Some("entry.bundle.js.map"));
+    let wb_entry_map = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/workbench/{wb_sha1}/ui/dist/entry.bundle.js.map"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(wb_entry_map.status, 200);
+    let wb_entry_map_json: serde_json::Value = serde_json::from_str(wb_entry_map.body()).unwrap();
+    assert_eq!(wb_entry_map_json["version"], 3);
+    assert_eq!(wb_entry_map_json["file"], "boot.js");
+    assert!(!wb_entry_map_json["sources"].as_array().unwrap().is_empty());
+    for css_name in ["bundle.css", "components-extra.css"] {
+        let css_resp =
+            raw_http(addr, "GET", &format!("/assets/{mhash}/ui/{css_name}"), &[], None).await;
+        assert_eq!(css_resp.status, 200, "{css_name}");
+        assert_eq!(
+            find_header(&css_resp.headers, "sourcemap"),
+            Some(format!("{css_name}.map").as_str())
+        );
+        let css_map =
+            raw_http(addr, "GET", &format!("/assets/{mhash}/ui/{css_name}.map"), &[], None).await;
+        assert_eq!(css_map.status, 200, "{css_name}.map");
+        let css_map_json: serde_json::Value = serde_json::from_str(css_map.body()).unwrap();
+        assert_eq!(css_map_json["version"], 3);
+        assert_eq!(css_map_json["file"], css_name);
+    }
     assert!(wb_assets.iter().any(|u| u.ends_with("/ui/dist/lazy_panel.js")));
     assert!(!wb_assets.iter().any(|u| u.ends_with("/ui/dist/shared.js")));
 

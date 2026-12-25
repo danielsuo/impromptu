@@ -1,7 +1,7 @@
 // Headless Chrome CDP test for the Tasks-owned Pipeline tab (`/?view=tasks&tab=pipeline`).
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, extname, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -635,7 +635,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       tones: string[]; flagsHidden: boolean[]; clips: string[]; rtlTransform: string;
       nestedBtns: number; rawSelects: number;
       laneAlign: Array<{ lane: string; stage: string; dLeft: number; dWidth: number }>;
-      visibleCmds: string[]; cycleText: string; dwellWorking: string; dwellSubmitted: string;
+      visibleCmds: string[]; visibleIcons: string[]; cycleText: string; dwellWorking: string; dwellSubmitted: string;
       plotsVisible: [boolean, boolean];
     }>(`(() => {
       const tiles = [...document.querySelectorAll('.tp-stage-tile')];
@@ -651,16 +651,19 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
         const sr = tiles[i].getBoundingClientRect();
         return { lane: c.dataset.laneCell, stage: c.dataset.laneStage, dLeft: Math.abs(cr.left - sr.left), dWidth: Math.abs(cr.width - sr.width) };
       });
-      const visibleCmds = [...document.querySelectorAll('.tp-lane-actions button')].filter((b) => {
+      const visibleBtns = [...document.querySelectorAll('.tp-lane-actions button')].filter((b) => {
         const r = b.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
-      }).map((b) => b.dataset.laneCmd);
+      });
+      const visibleCmds = visibleBtns.map((b) => b.dataset.laneCmd);
+      const visibleIcons = visibleBtns.map((b) => b.querySelector(':scope > imp-icon')?.getAttribute('name') ?? '');
       return {
         tones, flagsHidden, clips, rtlTransform,
         nestedBtns: document.querySelectorAll('.tp-root button button').length,
         rawSelects: document.querySelectorAll('.tp-root select').length,
         laneAlign,
         visibleCmds,
+        visibleIcons,
         cycleText: document.querySelector('[data-lane-cell="cycle"] .tp-lane-val').textContent,
         dwellWorking: document.querySelector('[data-dwell-stage="working"] .tp-dwell-val').textContent,
         dwellSubmitted: document.querySelector('[data-dwell-stage="submitted"] .tp-dwell-val').textContent,
@@ -684,6 +687,7 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       assert.ok(a.dLeft <= 2 && a.dWidth <= 2, `1:1 misalignment: ${JSON.stringify(a)}`);
     }
     assert.deepEqual(healthy.visibleCmds, ['pause_dispatch', 'open_agents', 'kick_submit', 'pause_submit', 'kick_promote', 'pause_promote']);
+    assert.deepEqual(healthy.visibleIcons, ['pause', 'bot', 'play', 'pause', 'play', 'pause']);
     assert.match(healthy.cycleText, /10m.*p90 20m/);
     assert.match(healthy.dwellWorking, /5m.*10m/);
     assert.equal(healthy.dwellSubmitted, '—');
@@ -715,26 +719,43 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
 
     // 3. Optimistic 0 ms working toast morphs in place + Undo, and rollback on failure.
     holdNextControl = true;
+    await evalJs(`window.__toggleIc = document.querySelector('[data-lane-slot="breaker-toggle"] > imp-icon')`);
     await clickTrusted('.tp-lane-actions [data-lane-cmd="pause_dispatch"]');
-    const optSnap = await evalJs<{ tone: string; label: string; toastText: string }>(`(() => {
+    const optSnap = await evalJs<{ tone: string; text: string; ariaLabel: string; title: string; busy: string | null; sameIcon: boolean; toastText: string }>(`(() => {
       const t = document.querySelector('imp-toast');
+      const b = document.querySelector('[data-lane-slot="breaker-toggle"]');
       window.__wt = t;
       return {
         tone: document.querySelector('[data-stage="queued"]').dataset.tone,
-        label: document.querySelector('[data-lane-slot="breaker-toggle"]').textContent,
+        text: b.textContent.trim(),
+        ariaLabel: b.getAttribute('aria-label') ?? '',
+        title: b.title,
+        busy: b.getAttribute('aria-busy'),
+        sameIcon: Boolean(window.__toggleIc) && b.querySelector(':scope > imp-icon') === window.__toggleIc,
         toastText: t?.textContent ?? '',
       };
     })()`);
     assert.equal(optSnap.tone, 'warn');
-    assert.match(optSnap.label, /Pausing/);
+    assert.equal(optSnap.text, '', 'busy lane button stays icon-only');
+    assert.match(optSnap.ariaLabel, /Pausing dispatch/);
+    assert.match(optSnap.title, /Pausing dispatch/);
+    assert.equal(optSnap.busy, 'true');
+    assert.equal(optSnap.sameIcon, true, 'busy state reuses existing <imp-icon>');
     assert.match(optSnap.toastText, /Pausing dispatch/);
     releaseControl?.();
     await waitFor(`document.querySelector('[data-lane-slot="breaker-toggle"]')?.dataset.laneCmd === 'resume_dispatch' && !document.querySelector('[data-lane-slot="breaker-toggle"]')?.disabled`, 'paused settled');
-    const settled = await evalJs<{ sameToast: boolean; text: string }>(`(() => ({
-      sameToast: Boolean(window.__wt && window.__wt.isConnected),
-      text: window.__wt?.textContent ?? '',
-    }))()`);
+    const settled = await evalJs<{ sameToast: boolean; text: string; icon: string; sameIcon: boolean }>(`(() => {
+      const ic = document.querySelector('[data-lane-slot="breaker-toggle"] > imp-icon');
+      return {
+        sameToast: Boolean(window.__wt && window.__wt.isConnected),
+        text: window.__wt?.textContent ?? '',
+        icon: ic?.getAttribute('name') ?? '',
+        sameIcon: Boolean(ic) && ic === window.__toggleIc,
+      };
+    })()`);
     assert.equal(settled.sameToast, true, 'working toast morphed in place');
+    assert.equal(settled.icon, 'play');
+    assert.equal(settled.sameIcon, true, 'pause->resume reuses existing <imp-icon>');
     assert.match(settled.text, /Dispatch paused/);
     assert.match(settled.text, /Resume dispatch/);
 
@@ -774,8 +795,10 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       window.__refs = {
         tile: document.querySelector('[data-stage="queued"]'),
         laneBtn: document.querySelector('[data-lane-slot="submit-kick"]'),
+        laneIcon: document.querySelector('[data-lane-slot="submit-kick"] > imp-icon'),
         row: document.querySelector('[data-pipeline-item="task-1"]'),
       };
+      window.__refs.laneBtn?.focus({ preventScroll: true });
       window.__tp.resetCls();
     })()`);
     liveTitleSuffix = ' (live)';
@@ -785,9 +808,12 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     const sameDom = await evalJs<boolean>(`(() =>
       window.__refs.tile === document.querySelector('[data-stage="queued"]') &&
       window.__refs.laneBtn === document.querySelector('[data-lane-slot="submit-kick"]') &&
+      Boolean(window.__refs.laneIcon) &&
+      window.__refs.laneIcon === document.querySelector('[data-lane-slot="submit-kick"] > imp-icon') &&
+      document.activeElement === window.__refs.laneBtn &&
       window.__refs.row === document.querySelector('[data-pipeline-item="task-1"]')
     )()`);
-    assert.equal(sameDom, true, 'preserveDom keeps stage, lane button, and item row elements');
+    assert.equal(sameDom, true, 'preserveDom keeps stage, lane button, imp-icon, focus, and item row elements');
     const sseCls = await evalJs<number>(`window.__tp.getCls()`);
     assert.ok(sseCls <= 0.01, `SSE CLS ${sseCls} > 0.01`);
 
@@ -863,7 +889,9 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
     await clickTrusted('.tp-lane-drawer .imp-drawer-close');
     await waitFor(`document.querySelector('.tp-lane-drawer')?.dataset.state === 'closed'`, 'promote drawer closed');
 
-    // 7. 5-viewport geometry, 0px overflow, row density, 1:1 alignment (desktop), >= 44px coarse hit boxes, CLS <= 0.01.
+    // 7. 5-viewport geometry (LTR & RTL), 0px overflow, row density, 1:1 alignment, >= 44px non-overlapping hit boxes, CLS <= 0.01.
+    const shotDir = process.env['IMP_TASKS_PIPELINE_SCREENSHOT_DIR'] ?? '';
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
     const viewports = [
       { w: 375, h: 812, mobile: true },
       { w: 443, h: 862, mobile: true },
@@ -872,59 +900,124 @@ describe('Tasks Pipeline tab CDP (task-403)', { skip: !CHROME && !REQUIRE_CDP ? 
       { w: 1680, h: 1822, mobile: false },
     ];
     for (const vp of viewports) {
-      await send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 1, mobile: vp.mobile });
+      await send('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: vp.mobile && shotDir ? 2 : 1, mobile: vp.mobile });
       await send('Emulation.setTouchEmulationEnabled', vp.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
-      await evalJs(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
-      await evalJs(`window.__tp.resetCls()`);
-      await new Promise((r) => setTimeout(r, 80));
-      const g = await evalJs<{
-        docOverflow: number; scrollOverflow: number; rootOverflow: number;
-        maxRowH: number; coarse: boolean; smallHits: string[];
-        maxAlignErr: number; cls: number;
-      }>(`(() => {
-        const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
-        const root = document.querySelector('.tp-root');
-        const rows = [...document.querySelectorAll('.tp-item-row')];
-        const maxRowH = Math.max(0, ...rows.map((r) => r.getBoundingClientRect().height));
-        const coarse = matchMedia('(any-pointer: coarse)').matches;
-        const smallHits = [];
-        if (coarse) {
-          for (const b of root.querySelectorAll('button')) {
-            const r = b.getBoundingClientRect();
-            if (r.width === 0 || r.height === 0) continue;
-            if (r.width < 43.5 || r.height < 43.5) {
-              smallHits.push((b.dataset.laneCmd || b.dataset.window || b.className) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+      for (const dir of ['ltr', 'rtl'] as const) {
+        await evalJs(`document.documentElement.dir = ${JSON.stringify(dir)}; new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        await evalJs(`window.__tp.resetCls()`);
+        await new Promise((r) => setTimeout(r, 80));
+        const g = await evalJs<{
+          docOverflow: number; scrollOverflow: number; rootOverflow: number; barOverflow: number;
+          maxRowH: number; coarse: boolean; smallHits: string[];
+          maxAlignErr: number; tops: number[]; lefts: number[]; rights: number[];
+          overlaps: number; clipped: string[]; badIcons: string[]; minFont: number;
+          cycleName: string; cycleVal: string; nameTopSkew: number; cls: number;
+        }>(`(() => {
+          const sc = document.querySelector('#pane-tasks .imp-tasks-scroll');
+          const root = document.querySelector('.tp-root');
+          const bar = root.querySelector('.tp-lane-bar');
+          const rows = [...document.querySelectorAll('.tp-item-row')];
+          const maxRowH = Math.max(0, ...rows.map((r) => r.getBoundingClientRect().height));
+          const coarse = matchMedia('(any-pointer: coarse)').matches;
+          const smallHits = [];
+          if (coarse) {
+            for (const b of root.querySelectorAll('button')) {
+              const r = b.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.width < 43.5 || r.height < 43.5) {
+                smallHits.push((b.dataset.laneCmd || b.dataset.window || b.className) + ':' + Math.round(r.width) + 'x' + Math.round(r.height));
+              }
             }
           }
+          const tiles = [...document.querySelectorAll('.tp-stage-tile')];
+          const lanes = [...document.querySelectorAll('.tp-lane-cell')];
+          let maxAlignErr = 0;
+          const tops = [], lefts = [], rights = [];
+          for (let i = 0; i < lanes.length; i++) {
+            const cr = lanes[i].getBoundingClientRect();
+            const sr = tiles[i].getBoundingClientRect();
+            tops.push(Math.round(cr.top));
+            lefts.push(cr.left);
+            rights.push(cr.right);
+            maxAlignErr = Math.max(maxAlignErr, Math.abs(cr.left - sr.left), Math.abs(cr.width - sr.width));
+          }
+          const laneBtns = [...bar.querySelectorAll('button')].filter((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          let overlaps = 0;
+          for (let i = 0; i < laneBtns.length; i++) {
+            const a = laneBtns[i].getBoundingClientRect();
+            for (let j = i + 1; j < laneBtns.length; j++) {
+              const b = laneBtns[j].getBoundingClientRect();
+              if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 &&
+                  Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) overlaps++;
+            }
+          }
+          const clipped = [], badIcons = [];
+          for (const b of bar.querySelectorAll('.tp-lane-btn')) {
+            const r = b.getBoundingClientRect();
+            const cr = b.closest('.tp-lane-cell').getBoundingClientRect();
+            const id = b.dataset.laneCmd || 'btn';
+            if (r.left < cr.left - 0.5 || r.right > cr.right + 0.5 || r.top < cr.top - 0.5 || r.bottom > cr.bottom + 0.5) {
+              clipped.push(id);
+            }
+            const ic = b.querySelector(':scope > imp-icon');
+            const svg = ic?.querySelector('svg');
+            const paths = svg ? svg.querySelectorAll('path').length : 0;
+            if (!ic || b.children.length !== 1 || b.textContent.trim() !== '' ||
+                ic.getAttribute('size') !== 'sm' || ic.getAttribute('aria-hidden') !== 'true' ||
+                ic.hasAttribute('data-missing') || paths < 1 ||
+                !(b.getAttribute('aria-label') || '').trim() || !b.title.trim()) {
+              badIcons.push(id);
+            }
+          }
+          const names = [...bar.querySelectorAll('.tp-lane-name')];
+          const nameTops = names.map((n) => n.getBoundingClientRect().top);
+          const minFont = Math.min(...[...bar.querySelectorAll('.tp-lane-name, .tp-lane-val')].map((el) => parseFloat(getComputedStyle(el).fontSize)));
+          return {
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            scrollOverflow: sc ? sc.scrollWidth - sc.clientWidth : 0,
+            rootOverflow: root.scrollWidth - root.clientWidth,
+            barOverflow: bar.scrollWidth - bar.clientWidth,
+            maxRowH, coarse, smallHits, maxAlignErr, tops, lefts, rights,
+            overlaps, clipped, badIcons, minFont,
+            cycleName: bar.querySelector('.tp-cycle-pill .tp-lane-name')?.textContent?.trim() ?? '',
+            cycleVal: bar.querySelector('.tp-cycle-pill .tp-lane-val')?.textContent?.trim() ?? '',
+            nameTopSkew: Number((Math.max(...nameTops) - Math.min(...nameTops)).toFixed(2)),
+            cls: window.__tp.getCls(),
+          };
+        })()`);
+        const tag = `${vp.w}x${vp.h}/${dir}`;
+        assert.ok(g.docOverflow <= 0, `${tag} docOverflow=${g.docOverflow}`);
+        assert.ok(g.scrollOverflow <= 0, `${tag} scrollOverflow=${g.scrollOverflow}`);
+        assert.ok(g.rootOverflow <= 0, `${tag} rootOverflow=${g.rootOverflow}`);
+        assert.ok(g.barOverflow <= 0, `${tag} barOverflow=${g.barOverflow}`);
+        assert.ok(g.maxRowH <= (vp.mobile ? 56 : 40), `${tag} maxRowH=${g.maxRowH}`);
+        assert.equal(new Set(g.tops).size, 1, `${tag} all 5 lanes share one row (tops=${g.tops.join(',')})`);
+        assert.ok(g.maxAlignErr <= 1, `${tag} 1:1 lane align err=${g.maxAlignErr}`);
+        for (let i = 1; i < 5; i++) {
+          if (dir === 'ltr') assert.ok(g.lefts[i]! > g.lefts[i - 1]!, `${tag} monotonic LTR order`);
+          else assert.ok(g.rights[i]! < g.rights[i - 1]!, `${tag} mirrored RTL order`);
         }
-        const tiles = [...document.querySelectorAll('.tp-stage-tile')];
-        const lanes = [...document.querySelectorAll('.tp-lane-cell')];
-        let maxAlignErr = 0;
-        for (let i = 0; i < lanes.length; i++) {
-          const cr = lanes[i].getBoundingClientRect();
-          const sr = tiles[i].getBoundingClientRect();
-          maxAlignErr = Math.max(maxAlignErr, Math.abs(cr.left - sr.left), Math.abs(cr.width - sr.width));
+        assert.equal(g.overlaps, 0, `${tag} 0px lane hit-box overlap`);
+        assert.deepEqual(g.clipped, [], `${tag} unclipped lane action buttons`);
+        assert.deepEqual(g.badIcons, [], `${tag} valid icon-only <imp-icon> lane buttons`);
+        assert.ok(g.minFont >= 11, `${tag} minFont=${g.minFont}`);
+        assert.ok(g.nameTopSkew <= 2, `${tag} aligned lane heading baseline (skew=${g.nameTopSkew})`);
+        assert.equal(g.cycleName, vp.mobile ? 'Cycle' : 'Cycle (24h)', `${tag} Cycle heading`);
+        if (vp.mobile) {
+          assert.equal(g.cycleVal, '10m', `${tag} concise mobile Cycle p50`);
+          assert.equal(g.coarse, true, `${tag} expected any-pointer: coarse`);
+          assert.deepEqual(g.smallHits, [], `${tag} small coarse hit boxes`);
         }
-        return {
-          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          scrollOverflow: sc ? sc.scrollWidth - sc.clientWidth : 0,
-          rootOverflow: root.scrollWidth - root.clientWidth,
-          maxRowH, coarse, smallHits, maxAlignErr,
-          cls: window.__tp.getCls(),
-        };
-      })()`);
-      const tag = `${vp.w}x${vp.h}`;
-      assert.ok(g.docOverflow <= 0, `${tag} docOverflow=${g.docOverflow}`);
-      assert.ok(g.scrollOverflow <= 0, `${tag} scrollOverflow=${g.scrollOverflow}`);
-      assert.ok(g.rootOverflow <= 0, `${tag} rootOverflow=${g.rootOverflow}`);
-      assert.ok(g.maxRowH <= (vp.mobile ? 56 : 40), `${tag} maxRowH=${g.maxRowH}`);
-      if (vp.mobile) {
-        assert.equal(g.coarse, true, `${tag} expected any-pointer: coarse`);
-        assert.deepEqual(g.smallHits, [], `${tag} small coarse hit boxes`);
-      } else {
-        assert.ok(g.maxAlignErr <= 2, `${tag} 1:1 lane align err=${g.maxAlignErr}`);
+        assert.ok(g.cls <= 0.01, `${tag} CLS=${g.cls}`);
+        if (shotDir && ((dir === 'ltr' && (vp.w === 375 || vp.w === 443 || vp.w === 1440)) || (dir === 'rtl' && vp.w === 443))) {
+          const cap = await send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+          writeFileSync(resolve(shotDir, `tp_${vp.w}_${dir}.png`), Buffer.from(cap.data, 'base64'));
+        }
       }
-      assert.ok(g.cls <= 0.01, `${tag} CLS=${g.cls}`);
+      await evalJs(`document.documentElement.dir = 'ltr'`);
       if (vp.w === 375) {
         await clickTrusted('[data-lane="submit"]');
         await waitFor(`document.querySelector('.tp-lane-sheet')?.dataset.state === 'open' && document.querySelector('.tp-lane-sheet .imp-sheet-title')?.textContent === 'Submit Lane'`, 'mobile lane sheet open');

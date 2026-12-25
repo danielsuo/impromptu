@@ -21,6 +21,7 @@ import {
   type ScopeFacetPill,
   type StageCounts,
   type TaskAttention,
+  type TaskAutoHandling,
   type TaskFilterInput,
   type TaskFilterState,
   type TaskInboxItem,
@@ -56,6 +57,7 @@ import {
   parseTaskFilterTokens,
   primaryAreaOfTask,
   resolveTaskAttention,
+  resolveTaskAutoHandling,
   resolveWaitingEntryKind,
   serializeTaskFilterTokens,
   stripAgentPrincipal,
@@ -152,9 +154,24 @@ export interface NeedsYouEmptyStrip {
   readonly trainKind: 'merge_train' | 'approved' | 'none';
 }
 
+export interface AutoHandlingEntry {
+  readonly key: string;
+  readonly task: TaskRow;
+  readonly autoHandling: TaskAutoHandling;
+  readonly parentTitle: string | null;
+  readonly rootId: string | null;
+  readonly rootTitle: string | null;
+  readonly unresolvedPrereqs: readonly TaskPrereqEntry[];
+  readonly primaryArea: string | null;
+  readonly unblocksCount: number;
+  readonly priority: number;
+  readonly sinceMs: number;
+}
+
 export interface StageRowItem {
   readonly task: TaskRow;
   readonly attention: TaskAttention | null;
+  readonly autoHandling?: TaskAutoHandling | null;
   readonly unblocksCount: number;
   readonly ancestorTrail: readonly { readonly id: string; readonly title: string }[];
   readonly rootId: string | null;
@@ -203,6 +220,7 @@ export interface GlobalViewProjection {
   readonly allNeedsYou: NeedsYouBuckets;
   readonly showNeedsYou: boolean;
   readonly emptyStrip: NeedsYouEmptyStrip;
+  readonly autoHandling: readonly AutoHandlingEntry[];
   readonly blocked: StageSection;
   readonly inProgress: StageSection;
   readonly inReview: StageSection;
@@ -304,7 +322,7 @@ export interface TaskFilterShortcut {
 
 const MAX_TASK_DEPTH = 8;
 
-function cmpNeedsYou(a: NeedsYouEntry, b: NeedsYouEntry): number {
+function cmpNeedsYou(a: NeedsYouEntry | AutoHandlingEntry, b: NeedsYouEntry | AutoHandlingEntry): number {
   const ub = b.unblocksCount - a.unblocksCount;
   if (ub !== 0) return ub;
   const pr = a.priority - b.priority;
@@ -978,9 +996,11 @@ export function projectGlobalView(
   const makeRow = (t: TaskRow): StageRowItem => {
     const { trail, rootId, rootTitle } = resolveTrailAndRoot(t, mergedById);
     const bm = batchByTask.get(t.id);
+    const att = attById.get(t.id) ?? null;
     return Object.freeze({
       task: t,
-      attention: attById.get(t.id) ?? null,
+      attention: att,
+      autoHandling: att ? null : resolveTaskAutoHandling(t),
       unblocksCount: unblocksMap.get(t.id) ?? t.unblocks_count ?? 0,
       ancestorTrail: trail,
       rootId,
@@ -1001,6 +1021,7 @@ export function projectGlobalView(
     approved: { rows: [], total: 0, blocked: 0, inNy: 0 },
     todo: { rows: [], total: 0, blocked: 0, inNy: 0 },
   };
+  const autoHandling: AutoHandlingEntry[] = [];
   const doneRows: StageRowItem[] = [];
   const archivedRows: StageRowItem[] = [];
   let localDone30m = 0;
@@ -1050,9 +1071,28 @@ export function projectGlobalView(
     if (promoted) {
       acc.inNy += 1;
     } else {
-      acc.rows.push(makeRow(t));
+      const row = makeRow(t);
+      acc.rows.push(row);
+      if (showNeedsYou && row.autoHandling) {
+        const ah = row.autoHandling;
+        autoHandling.push(Object.freeze({
+          key: `auto:${t.id}`,
+          task: t,
+          autoHandling: ah,
+          parentTitle: row.ancestorTrail.at(-1)?.title ?? t.parent_title ?? null,
+          rootId: row.rootId,
+          rootTitle: row.rootTitle,
+          unresolvedPrereqs: row.unresolvedPrereqs,
+          primaryArea: row.primaryArea,
+          unblocksCount: Math.max(row.unblocksCount, ah.unblocks_count),
+          priority: t.priority,
+          sinceMs: ah.since_ms > 0 ? ah.since_ms : t.updated_at,
+        }));
+      }
     }
   }
+
+  autoHandling.sort(cmpNeedsYou);
 
   stageAcc.blocked.rows.sort(
     (a, b) => b.unblocksCount - a.unblocksCount || a.task.priority - b.task.priority || a.stageAgeMs - b.stageAgeMs || a.task.id.localeCompare(b.task.id),
@@ -1129,6 +1169,7 @@ export function projectGlobalView(
     allNeedsYou,
     showNeedsYou,
     emptyStrip,
+    autoHandling: Object.freeze(autoHandling),
     blocked: mkStage('blocked', 'Blocked / Stalled'),
     inProgress: mkStage('in_progress', 'In Progress'),
     inReview: mkStage('in_review', 'In Review'),
